@@ -12,12 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Unordered whole-partition decimal window aggregation (`OVER (PARTITION BY ...)` without
+//! `ORDER BY`, frame, or `FILTER`), built on `primitives::key_pack::PackedLayout`,
+//! `primitives::open_addr::OpenAddrTable`, and `operators::hash_agg::ColumnarAccs`.
+
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
-use goose_ir::hash::TableMap;
+use goose_ir::Expr;
 use goose_ir::properties::column_slot;
 use goose_vector::Bitmap;
 use goose_vector::DictionaryVector;
@@ -27,8 +32,13 @@ use parking_lot::Mutex;
 
 use crate::ExecError;
 use crate::MemoryReservation;
-use crate::operators::hash_agg::DecimalAverage;
-use crate::operators::hash_agg::WideDecimal;
+use crate::operators::hash_agg::AggSpec;
+use crate::operators::hash_agg::ColumnarAccs;
+use crate::operators::hash_agg::HashAggMode;
+use crate::operators::hash_agg::numeric::wide_decimal::DECIMAL_LIMBS_BYTES;
+use crate::operators::hash_agg::packed;
+use crate::operators::hash_agg::slot::TypedAccCol;
+use crate::operators::hash_agg::table::KeyColReader;
 use crate::operators::window::Arc;
 use crate::operators::window::FlatVector;
 use crate::operators::window::RowVector;
@@ -38,254 +48,179 @@ use crate::operators::window::Vector;
 use crate::operators::window::WindowExpr;
 use crate::operators::window::WindowFunc;
 use crate::pool::MorselThreadPool;
+use crate::primitives::key_pack::PackedLayout;
+use crate::primitives::key_pack::PackedWord;
+use crate::primitives::key_pack::U192;
+use crate::primitives::open_addr::MIN_TABLE_SLOTS;
+use crate::primitives::open_addr::OpenAddrTable;
+use crate::primitives::open_addr::ProbeInput;
+use crate::primitives::scatter_agg_acc::fixed_accumulators;
 
 const PARALLEL_MIN_ROWS: usize = 32_768;
-const FLAG_K0_NULL: u8 = 1 << 0;
-const FLAG_K1_NULL: u8 = 1 << 1;
-const FLAG_VAL_VALID: u8 = 1 << 2;
-const KEY_NULL_MASK: u8 = FLAG_K0_NULL | FLAG_K1_NULL;
-
-#[derive(Clone, Copy, Default)]
-struct DecimalGroup {
-    total: WideDecimal,
-    extremum: i128,
-    count: usize,
-}
+const TILE: usize = 64;
+const FLAG_KEY_VALID: u8 = 1 << 0;
+const FLAG_VAL_VALID: u8 = 1 << 1;
 
 #[derive(Clone, Copy)]
-enum FinalValue {
-    Null,
-    Float(f64),
-    Decimal(i128),
+struct DecimalWindowSpec<'a> {
+    value_slot: usize,
+    func: WindowFunc,
+    ty: &'a DataType,
+    schema: &'a Schema,
+    specs: &'a Arc<Vec<AggSpec>>,
+    acc_stride: usize,
 }
 
-impl DecimalGroup {
-    #[inline]
-    pub fn update(&mut self, func: WindowFunc, value: i128) {
-        match func {
-            WindowFunc::Min if self.count == 0 || value < self.extremum => self.extremum = value,
-            WindowFunc::Max if self.count == 0 || value > self.extremum => self.extremum = value,
-            WindowFunc::Sum | WindowFunc::Avg => self.total.add(value),
-            _ => {}
-        }
-        self.count += 1;
-    }
-
-    pub fn merge(&mut self, func: WindowFunc, other: &Self) {
-        if other.count == 0 {
-            return;
-        }
-        match func {
-            WindowFunc::Min if self.count == 0 || other.extremum < self.extremum => {
-                self.extremum = other.extremum;
-            }
-            WindowFunc::Max if self.count == 0 || other.extremum > self.extremum => {
-                self.extremum = other.extremum;
-            }
-            WindowFunc::Sum | WindowFunc::Avg => self.total.merge(other.total),
-            _ => {}
-        }
-        self.count += other.count;
-    }
-
-    pub fn finish(
-        &self,
-        func: WindowFunc,
-        ty: &DataType,
-        scale: i8,
-    ) -> exn::Result<ScalarValue, ExecError> {
-        match self.finish_raw(func, ty, scale)? {
-            FinalValue::Null => Ok(ScalarValue::Null(ty.clone())),
-            FinalValue::Float(v) => Ok(ScalarValue::Float64(v)),
-            FinalValue::Decimal(c) => {
-                let DataType::Decimal(precision, scale) = ty else {
-                    return Err(ExecError::internal("Invalid decimal window result type").into());
-                };
-                Ok(ScalarValue::Decimal128(c, *precision, *scale))
-            }
-        }
-    }
-
-    fn finish_raw(
-        &self,
-        func: WindowFunc,
-        ty: &DataType,
-        scale: i8,
-    ) -> exn::Result<FinalValue, ExecError> {
-        if func == WindowFunc::Avg {
-            return Ok(DecimalAverage {
-                total: self.total,
-                count: self.count as u64,
-                scale,
-            }
-            .value()
-            .map_or(FinalValue::Null, FinalValue::Float));
-        }
-        if self.count == 0 {
-            return Ok(FinalValue::Null);
-        }
-        let DataType::Decimal(precision, _) = ty else {
-            return Err(ExecError::internal("Invalid decimal window result type").into());
-        };
-        let coefficient = if func == WindowFunc::Sum {
-            self.total.sum()?
-        } else {
-            self.extremum
-        };
-        if coefficient.unsigned_abs() >= 10u128.pow((*precision).into()) {
-            return Err(ExecError::overflow("Window decimal SUM overflow").into());
-        }
-        Ok(FinalValue::Decimal(coefficient))
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct PackedKey {
-    k0: i64,
-    k1: i64,
-    nulls: u8,
-}
-
-#[derive(Clone, Copy)]
-enum GroupSlot {
-    Acc(DecimalGroup),
-    Done(FinalValue),
-}
-
-fn group_table_bytes(cap: usize) -> usize {
-    if cap == 0 {
-        return 0;
-    }
-    let buckets = cap.saturating_mul(8).div_ceil(7).next_power_of_two().max(4);
-    let slot_stride = std::mem::size_of::<(PackedKey, GroupSlot)>() + 1;
-    buckets.saturating_mul(slot_stride).saturating_add(16)
-}
-
-#[inline(always)]
-fn partition_index(k0: i64, k1: i64, key_nulls: u8, mask: usize) -> usize {
-    let h = goose_ir::hash::hash_u64(
-        goose_ir::hash::hash_u64(k0 as u64)
-            ^ (k1 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            ^ (u64::from(key_nulls) << 61),
+fn build_agg_spec(
+    input_type: &DataType,
+    func: WindowFunc,
+    output_type: &DataType,
+) -> (Arc<Vec<AggSpec>>, usize) {
+    let agg_func = match func {
+        WindowFunc::Min => AggFunc::Min,
+        WindowFunc::Max => AggFunc::Max,
+        WindowFunc::Sum => AggFunc::Sum,
+        WindowFunc::Avg => AggFunc::Avg,
+        _ => unreachable!("decimal_window only admits Min/Max/Sum/Avg"),
+    };
+    let wide_decimal_sum = matches!(
+        (func, input_type, output_type),
+        (
+            WindowFunc::Sum,
+            DataType::Decimal(in_p, _),
+            DataType::Decimal(38, _)
+        ) if *in_p > 18
     );
-    (h as usize) & mask
-}
-
-enum IntKeyView<'a> {
-    I32(&'a [i32], Option<&'a Bitmap>),
-    I64(&'a [i64], Option<&'a Bitmap>),
-}
-
-impl<'a> IntKeyView<'a> {
-    pub fn from_flat(flat: &'a FlatVector) -> exn::Result<Self, ExecError> {
-        match flat {
-            FlatVector::Int32 { values, nulls } => Ok(Self::I32(values.as_slice(), nulls.as_ref())),
-            FlatVector::Int64 { values, nulls } => Ok(Self::I64(values.as_slice(), nulls.as_ref())),
-            _ => Err(ExecError::internal("Invalid integer window key").into()),
-        }
-    }
-
-    #[inline(always)]
-    pub fn get(&self, row: usize) -> (i64, bool) {
-        match self {
-            Self::I32(vals, nulls) => {
-                if nulls.is_none_or(|b| b.is_set(row)) {
-                    (i64::from(vals[row]), false)
-                } else {
-                    (0, true)
-                }
-            }
-            Self::I64(vals, nulls) => {
-                if nulls.is_none_or(|b| b.is_set(row)) {
-                    (vals[row], false)
-                } else {
-                    (0, true)
-                }
-            }
-        }
-    }
+    let acc_stride = if func == WindowFunc::Avg || wide_decimal_sum {
+        DECIMAL_LIMBS_BYTES
+    } else {
+        size_of::<i128>() + size_of::<u8>()
+    };
+    let spec = AggSpec {
+        func: agg_func,
+        arg_expr: Some(Expr::Literal(ScalarValue::Null(input_type.clone()))),
+        extra_arg: None,
+        extra_type: DataType::Null,
+        filter_expr: None,
+        order_by: Arc::from([]),
+        distinct: false,
+        ignore_nulls: false,
+        limit: None,
+        wide_decimal_sum,
+        input_type: input_type.clone(),
+        output_type: output_type.clone(),
+        name: String::new(),
+    };
+    (Arc::new(vec![spec]), acc_stride)
 }
 
 #[inline(always)]
-fn read_packed_key(
-    k0_view: &IntKeyView<'_>,
-    k1_view: Option<&IntKeyView<'_>>,
-    row: usize,
-) -> (i64, i64, u8) {
-    let (k0, k0_null) = k0_view.get(row);
-    let (k1, k1_null) = k1_view.map_or((0, false), |v| v.get(row));
-    let key_nulls = (u8::from(k0_null) * FLAG_K0_NULL) | (u8::from(k1_null) * FLAG_K1_NULL);
-    (k0, k1, key_nulls)
+fn hash_packed_key<K: PackedWord>(key: K, is_null: bool) -> u64 {
+    if is_null { 0 } else { key.hash() }
+}
+
+#[inline(always)]
+fn part_index(hash: u64, part_mask: usize) -> usize {
+    // Use high hash bits for partitioning so low bits remain independent for per-partition
+    // open-addressing probing.
+    ((hash >> 48) as usize) & part_mask
+}
+
+/// Packs a batch's partition key columns into `out_keys`.
+///
+/// For single-column layouts (`keys.len() == 1`), returns the key column's optional validity
+/// bitmap so callers track SQL `NULL` via `OpenAddrTable::keys.null_group`. Multi-column
+/// layouts encode per-column null bits inline in `K` and always return `None`.
+fn pack_batch_keys<K: PackedWord>(
+    batch: &RowVector,
+    keys: &[usize],
+    layout: &PackedLayout,
+    out_keys: &mut Vec<K>,
+) -> Option<Bitmap> {
+    let n = batch.num_rows;
+    out_keys.clear();
+    out_keys.resize(n, K::default());
+    if keys.len() == 1 {
+        let flat = batch.column(keys[0]).to_flat();
+        let reader = KeyColReader::from_flat(&flat);
+        packed::encode(out_keys, layout.fields[0], &reader);
+        return flat.nulls().cloned();
+    }
+    for (&slot, &field) in keys.iter().zip(&layout.fields) {
+        let flat = batch.column(slot).to_flat();
+        let reader = KeyColReader::from_flat(&flat);
+        packed::encode(out_keys, field, &reader);
+    }
+    None
+}
+
+/// Probes one `<= 64`-row tile into `table`, admitting key storage and accumulator growth
+/// against `charge`.
+#[inline]
+fn probe_tile<K: PackedWord>(
+    table: &mut OpenAddrTable<K>,
+    keys: &[K],
+    valid_mask: Option<u64>,
+    gids: &mut [u32],
+    acc_stride: usize,
+    charge: &mut MemoryReservation,
+) -> exn::Result<(), ExecError> {
+    let len = keys.len();
+    let mut hashes = [0u64; TILE];
+    for i in 0..len {
+        let is_null = valid_mask.is_some_and(|bits| (bits >> i) & 1 == 0);
+        hashes[i] = hash_packed_key(keys[i], is_null);
+    }
+    table.probe_groups(
+        ProbeInput {
+            keys,
+            hashes: &hashes[..len],
+            valid_mask,
+        },
+        &mut gids[..len],
+        |key_bytes, acc_cap| {
+            charge.try_resize(key_bytes.saturating_add(acc_cap.saturating_mul(acc_stride)))
+        },
+    )
 }
 
 #[inline]
-fn for_each_batch_key(
-    batch: &RowVector,
-    keys: &[usize],
-    mut visit: impl FnMut(usize, i64, i64, u8),
-) -> exn::Result<(), ExecError> {
-    let k0_flat = batch.column(keys[0]).to_flat();
-    let k0_view = IntKeyView::from_flat(&k0_flat)?;
-    if keys.len() == 1 {
-        for row in 0..batch.num_rows {
-            let (k0, _, key_nulls) = read_packed_key(&k0_view, None, row);
-            visit(row, k0, 0, key_nulls);
-        }
-    } else {
-        let k1_flat = batch.column(keys[1]).to_flat();
-        let k1_view = IntKeyView::from_flat(&k1_flat)?;
-        for row in 0..batch.num_rows {
-            let (k0, k1, key_nulls) = read_packed_key(&k0_view, Some(&k1_view), row);
-            visit(row, k0, k1, key_nulls);
+fn bitmap_tile_mask(bitmap: Option<&Bitmap>, start: usize, len: usize) -> Option<u64> {
+    let bm = bitmap?;
+    let mut mask = 0u64;
+    let mut any_null = false;
+    for i in 0..len {
+        if bm.is_set(start + i) {
+            mask |= 1u64 << i;
+        } else {
+            any_null = true;
         }
     }
-    Ok(())
+    any_null.then_some(mask)
 }
 
-fn emit_parallel_col<T: Copy + Default + Send + Sync + 'static>(
-    batch: &RowVector,
-    keys: &[usize],
-    part_maps: &[TableMap<PackedKey, GroupSlot>],
-    part_mask: usize,
-    extract: impl Fn(FinalValue) -> Option<T>,
-) -> exn::Result<(goose_vector::AlignedBuffer<T>, Option<Bitmap>), ExecError> {
-    let n = batch.num_rows;
-    let mut vals = MutableBuffer::<T>::with_capacity(n);
-    let mut valid = MutableBitmap::with_capacity(n);
-    let mut has_null = false;
-    for_each_batch_key(batch, keys, |_, k0, k1, key_nulls| {
-        let p = partition_index(k0, k1, key_nulls, part_mask);
-        let key = PackedKey {
-            k0,
-            k1,
-            nulls: key_nulls,
-        };
-        let GroupSlot::Done(done) = *part_maps[p]
-            .get(&key)
-            .expect("every input key was inserted in pass 2")
-        else {
-            unreachable!("Pass 2 finalizes all slots");
-        };
-        match extract(done) {
-            Some(v) => {
-                vals.push(v);
-                valid.push(true);
-            }
-            None => {
-                vals.push(T::default());
-                valid.push(false);
-                has_null = true;
-            }
+#[inline]
+fn flags_tile_mask(flags: &[u8]) -> Option<u64> {
+    let mut mask = 0u64;
+    let mut any_null = false;
+    for (i, &f) in flags.iter().enumerate() {
+        if (f & FLAG_KEY_VALID) != 0 {
+            mask |= 1u64 << i;
+        } else {
+            any_null = true;
         }
-    })?;
-    Ok((vals.freeze(), has_null.then(|| valid.freeze())))
+    }
+    any_null.then_some(mask)
 }
 
-#[derive(Default)]
-struct ScatterShard {
-    keys: Vec<(i64, i64)>,
-    values: Vec<i128>,
-    flags: Vec<u8>,
+fn finalize_single_col(table: &OpenAddrTable<impl Copy>) -> exn::Result<FlatVector, ExecError> {
+    let mut cols = table
+        .accs
+        .emit_columns(0, table.num_groups(), HashAggMode::Single)?;
+    Ok(cols
+        .pop()
+        .expect("single decimal aggregate emits one column")
+        .to_flat())
 }
 
 // With no ordering every row is a peer. A whole-partition aggregate needs one
@@ -299,10 +234,10 @@ pub fn decimal_window(
     reservation: &mut MemoryReservation,
     check: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
 ) -> exn::Result<Option<Vec<RowVector>>, ExecError> {
-    if !expr.order_by.is_empty()
+    if batches.iter().any(|b| b.selection.is_some())
+        || !expr.order_by.is_empty()
         || expr.frame.is_some()
         || expr.filter.is_some()
-        || expr.partition_by.len() > 2
         || !matches!(
             expr.func,
             WindowFunc::Min | WindowFunc::Max | WindowFunc::Sum | WindowFunc::Avg
@@ -316,16 +251,14 @@ pub fn decimal_window(
     let Some(value_slot) = column_slot(arg, input) else {
         return Ok(None);
     };
-    let DataType::Decimal(_, scale) = input.field(value_slot).data_type else {
+    let input_type = &input.field(value_slot).data_type;
+    if !matches!(input_type, DataType::Decimal(..)) {
         return Ok(None);
-    };
+    }
     let Some(keys) = expr
         .partition_by
         .iter()
-        .map(|key| {
-            column_slot(key, input)
-                .filter(|&i| matches!(input.field(i).data_type, DataType::Int32 | DataType::Int64))
-        })
+        .map(|key| column_slot(key, input))
         .collect::<Option<Vec<_>>>()
     else {
         return Ok(None);
@@ -339,44 +272,103 @@ pub fn decimal_window(
         return Ok(None);
     }
 
+    let (specs, acc_stride) = build_agg_spec(input_type, expr.func, &ty);
     let spec = DecimalWindowSpec {
         value_slot,
         func: expr.func,
         ty: &ty,
-        scale,
         schema,
+        specs: &specs,
+        acc_stride,
     };
     let total_rows: usize = batches.iter().map(|b| b.num_rows).sum();
-    if workers > 1 && batches.len() >= 2 && total_rows >= PARALLEL_MIN_ROWS {
-        let parallel_res = if keys.is_empty() {
-            parallel_ungrouped(batches, &spec, (workers, total_rows), reservation, check)
-        } else {
-            parallel_partitioned(
-                batches,
-                &keys,
-                &spec,
-                (workers, total_rows),
-                reservation,
-                check,
-            )
-        };
-        match parallel_res {
-            Ok(Some(out)) => return Ok(Some(out)),
-            Ok(None) => {}
-            Err(err) => return Err(err),
+    let allow_parallel = workers > 1 && batches.len() >= 2 && total_rows >= PARALLEL_MIN_ROWS;
+
+    if keys.is_empty() {
+        if allow_parallel
+            && let Some(out) =
+                parallel_ungrouped(batches, &spec, (workers, total_rows), reservation, check)?
+        {
+            return Ok(Some(out));
         }
+        return sequential_ungrouped(batches, &spec, reservation, check).map(Some);
     }
 
-    sequential_decimal_window(batches, &keys, &spec, reservation, check).map(Some)
+    let key_types: Vec<DataType> = keys
+        .iter()
+        .map(|&slot| input.field(slot).data_type.clone())
+        .collect();
+    let non_null: Vec<bool> = keys
+        .iter()
+        .map(|&slot| {
+            batches
+                .iter()
+                .all(|b| b.num_rows == 0 || !b.column(slot).may_have_nulls())
+        })
+        .collect();
+    let Some(layout) = PackedLayout::fixed(&key_types, &non_null) else {
+        return Ok(None);
+    };
+
+    if layout.bits <= 64 {
+        run_partitioned::<u64>(
+            batches,
+            &keys,
+            &layout,
+            &spec,
+            (allow_parallel, workers, total_rows),
+            reservation,
+            check,
+        )
+        .map(Some)
+    } else if layout.bits <= 128 {
+        run_partitioned::<u128>(
+            batches,
+            &keys,
+            &layout,
+            &spec,
+            (allow_parallel, workers, total_rows),
+            reservation,
+            check,
+        )
+        .map(Some)
+    } else {
+        run_partitioned::<U192>(
+            batches,
+            &keys,
+            &layout,
+            &spec,
+            (allow_parallel, workers, total_rows),
+            reservation,
+            check,
+        )
+        .map(Some)
+    }
 }
 
-#[derive(Clone, Copy)]
-struct DecimalWindowSpec<'a> {
-    value_slot: usize,
-    func: WindowFunc,
-    ty: &'a DataType,
-    scale: i8,
-    schema: &'a Schema,
+fn run_partitioned<K: PackedWord + Send + Sync + 'static>(
+    batches: &[RowVector],
+    keys: &[usize],
+    layout: &PackedLayout,
+    spec: &DecimalWindowSpec<'_>,
+    (allow_parallel, workers, total_rows): (bool, usize, usize),
+    reservation: &mut MemoryReservation,
+    check: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
+) -> exn::Result<Vec<RowVector>, ExecError> {
+    if allow_parallel
+        && let Some(out) = parallel_partitioned::<K>(
+            batches,
+            keys,
+            layout,
+            spec,
+            (workers, total_rows),
+            reservation,
+            check,
+        )?
+    {
+        return Ok(out);
+    }
+    sequential_partitioned::<K>(batches, keys, layout, spec, reservation, check)
 }
 
 fn parallel_ungrouped(
@@ -388,10 +380,9 @@ fn parallel_ungrouped(
 ) -> exn::Result<Option<Vec<RowVector>>, ExecError> {
     let DecimalWindowSpec {
         value_slot,
-        func,
-        ty,
-        scale,
         schema,
+        specs,
+        ..
     } = *spec;
     let eff = MorselThreadPool::effective_workers(total_rows, 16, workers).min(batches.len());
     let largest = batches.iter().map(|b| b.num_rows).max().unwrap_or_default();
@@ -407,46 +398,86 @@ fn parallel_ungrouped(
     let num_chunks = eff.saturating_mul(4).min(batches.len()).max(1);
     let chunk_size = batches.len().div_ceil(num_chunks);
     let active_chunks = batches.len().div_ceil(chunk_size);
-    let partials: Vec<exn::Result<DecimalGroup, ExecError>> =
+    let partials: Vec<exn::Result<ColumnarAccs, ExecError>> =
         MorselThreadPool::global().map(active_chunks, eff, |ci| {
             let start = ci * chunk_size;
             let end = (start + chunk_size).min(batches.len());
-            let mut local = DecimalGroup::default();
+            let mut local = fixed_accumulators(specs, 1);
             for batch in &batches[start..end] {
                 check()?;
                 if batch.num_rows == 0 {
                     continue;
                 }
-                let FlatVector::Decimal128 { values, nulls, .. } =
-                    batch.column(value_slot).to_flat()
-                else {
-                    return Err(ExecError::internal("Invalid decimal window input").into());
-                };
-                match nulls {
-                    None => {
-                        for &v in values.as_slice() {
-                            local.update(func, v);
-                        }
-                    }
-                    Some(bits) => {
-                        for (i, &v) in values.as_slice().iter().enumerate() {
-                            if bits.is_set(i) {
-                                local.update(func, v);
-                            }
-                        }
-                    }
-                }
+                local.cols[0].update_global(
+                    &specs[0],
+                    batch.num_rows,
+                    &[],
+                    Some(batch.column(value_slot)),
+                );
             }
             Ok(local)
         });
 
-    let mut total = DecimalGroup::default();
+    let mut total = fixed_accumulators(specs, 1);
     for part in partials {
-        total.merge(func, &part?);
+        let part = part?;
+        total.merge_group_from(0, &part, 0);
     }
     drop(temporary);
 
-    let scalar = total.finish(func, ty, scale)?;
+    let scalar = total
+        .emit_columns(0, 1, HashAggMode::Single)?
+        .pop()
+        .expect("single decimal aggregate emits one column")
+        .get_scalar(0);
+    emit_constant_batches(batches, schema, &scalar, reservation, check).map(Some)
+}
+
+fn sequential_ungrouped(
+    batches: &[RowVector],
+    spec: &DecimalWindowSpec<'_>,
+    reservation: &mut MemoryReservation,
+    check: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
+) -> exn::Result<Vec<RowVector>, ExecError> {
+    let DecimalWindowSpec {
+        value_slot,
+        schema,
+        specs,
+        ..
+    } = *spec;
+    let mut temporary =
+        MemoryReservation::new(reservation.pool().cloned(), "WindowExec group state");
+    let largest = batches.iter().map(|b| b.num_rows).max().unwrap_or_default();
+    temporary.try_grow(largest.saturating_mul(48))?;
+    let mut total = fixed_accumulators(specs, 1);
+    for batch in batches {
+        check()?;
+        if batch.num_rows == 0 {
+            continue;
+        }
+        total.cols[0].update_global(
+            &specs[0],
+            batch.num_rows,
+            &[],
+            Some(batch.column(value_slot)),
+        );
+    }
+    drop(temporary);
+    let scalar = total
+        .emit_columns(0, 1, HashAggMode::Single)?
+        .pop()
+        .expect("single decimal aggregate emits one column")
+        .get_scalar(0);
+    emit_constant_batches(batches, schema, &scalar, reservation, check)
+}
+
+fn emit_constant_batches(
+    batches: &[RowVector],
+    schema: &Schema,
+    scalar: &ScalarValue,
+    reservation: &mut MemoryReservation,
+    check: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
+) -> exn::Result<Vec<RowVector>, ExecError> {
     let descriptors = batches.len().saturating_mul(256 + schema.len() * 16);
     reservation.try_grow(descriptors)?;
     let out_schema = Arc::new(schema.clone());
@@ -464,12 +495,63 @@ fn parallel_ungrouped(
             });
         }
     }
-    Ok(Some(result))
+    Ok(result)
 }
 
-fn parallel_partitioned(
+struct ScatterShard<K> {
+    keys: Vec<K>,
+    values: Vec<i128>,
+    flags: Vec<u8>,
+}
+
+struct FinalizedPartition<K> {
+    table: OpenAddrTable<K>,
+    values: FlatVector,
+}
+
+fn emit_parallel_col<K: PackedWord, T: Copy + Default + Send + Sync + 'static>(
+    batch: &RowVector,
+    keys: &[usize],
+    layout: &PackedLayout,
+    part_maps: &[Option<FinalizedPartition<K>>],
+    part_mask: usize,
+    keys_buf: &mut Vec<K>,
+    extract: impl Fn(&FlatVector, usize) -> Option<T>,
+) -> (goose_vector::AlignedBuffer<T>, Option<Bitmap>) {
+    let key_nulls = pack_batch_keys(batch, keys, layout, keys_buf);
+    let n = batch.num_rows;
+    let mut vals = MutableBuffer::<T>::with_capacity(n);
+    let mut valid = MutableBitmap::with_capacity(n);
+    let mut has_null = false;
+    for (row, &key) in keys_buf.iter().enumerate() {
+        let is_null = key_nulls.as_ref().is_some_and(|b| !b.is_set(row));
+        let h = hash_packed_key(key, is_null);
+        let part = part_maps[part_index(h, part_mask)]
+            .as_ref()
+            .expect("every input key was inserted in pass 2");
+        let gid = part
+            .table
+            .lookup_group(&key, h, is_null)
+            .expect("every input key was inserted in pass 2") as usize;
+        match extract(&part.values, gid) {
+            Some(v) => {
+                vals.push(v);
+                valid.push(true);
+            }
+            None => {
+                vals.push(T::default());
+                valid.push(false);
+                has_null = true;
+            }
+        }
+    }
+    (vals.freeze(), has_null.then(|| valid.freeze()))
+}
+
+fn parallel_partitioned<K: PackedWord + Send + Sync + 'static>(
     batches: &[RowVector],
     keys: &[usize],
+    layout: &PackedLayout,
     spec: &DecimalWindowSpec<'_>,
     (workers, total_rows): (usize, usize),
     reservation: &mut MemoryReservation,
@@ -479,8 +561,9 @@ fn parallel_partitioned(
         value_slot,
         func,
         ty,
-        scale,
         schema,
+        specs,
+        acc_stride,
     } = *spec;
     let eff = MorselThreadPool::effective_workers(total_rows, 16, workers).min(batches.len());
     let num_parts = (eff * 2).next_power_of_two().clamp(16, 128);
@@ -489,13 +572,18 @@ fn parallel_partitioned(
 
     let mut temporary =
         MemoryReservation::new(reservation.pool().cloned(), "WindowExec parallel scatter");
-    // 33 bytes per scattered row (16B keys + 16B decimal + 1B flags) plus per-worker flat decode.
+    // Exact per-row scatter footprint (`K` + `i128` + 1B flags) plus per-worker flat decode.
+    let scatter_row_bytes = size_of::<K>() + size_of::<i128>() + 1;
+    let decode_per_row = keys
+        .len()
+        .saturating_mul(16)
+        .saturating_add(size_of::<K>())
+        .saturating_add(16);
     let scatter_bytes = total_rows
-        .saturating_mul(33)
-        .saturating_add(eff.saturating_mul(largest).saturating_mul(48));
+        .saturating_mul(scatter_row_bytes)
+        .saturating_add(eff.saturating_mul(largest).saturating_mul(decode_per_row));
     if let Err(err) = temporary.try_grow(scatter_bytes) {
         if err.code == ErrorCode::MemoryLimitExceeded {
-            // Fall back to the lower-memory sequential path (which spills if still over budget).
             return Ok(None);
         }
         return Err(err);
@@ -503,24 +591,27 @@ fn parallel_partitioned(
 
     let pool = MorselThreadPool::global();
     // Pass 1: Exact per-worker partition count followed by exact-capacity scatter so skewed hot
-    // keys never over-allocate beyond `total_rows * 33` bytes.
+    // keys never over-allocate beyond `total_rows * scatter_row_bytes`.
     let batch_chunks = batches.len().div_ceil(eff).max(1);
     let active_workers = batches.len().div_ceil(batch_chunks);
-    let scattered: Vec<exn::Result<Vec<ScatterShard>, ExecError>> =
+    let scattered: Vec<exn::Result<Vec<ScatterShard<K>>, ExecError>> =
         pool.map(active_workers, active_workers, |wi| {
             let start = wi * batch_chunks;
             let end = (start + batch_chunks).min(batches.len());
             let mut counts = vec![0usize; num_parts];
+            let mut key_buf = Vec::new();
             for batch in &batches[start..end] {
                 check()?;
                 if batch.num_rows == 0 {
                     continue;
                 }
-                for_each_batch_key(batch, keys, |_, k0, k1, key_nulls| {
-                    counts[partition_index(k0, k1, key_nulls, part_mask)] += 1;
-                })?;
+                let key_nulls = pack_batch_keys(batch, keys, layout, &mut key_buf);
+                for (row, &key) in key_buf.iter().enumerate() {
+                    let is_null = key_nulls.as_ref().is_some_and(|b| !b.is_set(row));
+                    counts[part_index(hash_packed_key(key, is_null), part_mask)] += 1;
+                }
             }
-            let mut shards: Vec<ScatterShard> = counts
+            let mut shards: Vec<ScatterShard<K>> = counts
                 .iter()
                 .map(|&c| ScatterShard {
                     keys: Vec::with_capacity(c),
@@ -539,19 +630,23 @@ fn parallel_partitioned(
                     return Err(ExecError::internal("Invalid decimal window input").into());
                 };
                 let vals = values.as_slice();
-                for_each_batch_key(batch, keys, |row, k0, k1, key_nulls| {
+                let key_nulls = pack_batch_keys(batch, keys, layout, &mut key_buf);
+                for (row, &key) in key_buf.iter().enumerate() {
+                    let key_valid = key_nulls.as_ref().is_none_or(|b| b.is_set(row));
                     let val_valid = nulls.as_ref().is_none_or(|b| b.is_set(row));
-                    let flags = key_nulls | (u8::from(val_valid) * FLAG_VAL_VALID);
-                    let shard = &mut shards[partition_index(k0, k1, key_nulls, part_mask)];
-                    shard.keys.push((k0, k1));
+                    let flags = (u8::from(key_valid) * FLAG_KEY_VALID)
+                        | (u8::from(val_valid) * FLAG_VAL_VALID);
+                    let p = part_index(hash_packed_key(key, !key_valid), part_mask);
+                    let shard = &mut shards[p];
+                    shard.keys.push(key);
                     shard.values.push(vals[row]);
                     shard.flags.push(flags);
-                })?;
+                }
             }
             Ok(shards)
         });
 
-    let mut per_part_inputs: Vec<Mutex<Vec<ScatterShard>>> = (0..num_parts)
+    let mut per_part_inputs: Vec<Mutex<Vec<ScatterShard<K>>>> = (0..num_parts)
         .map(|_| Mutex::new(Vec::with_capacity(active_workers)))
         .collect();
     for worker_res in scattered {
@@ -562,67 +657,86 @@ fn parallel_partitioned(
         }
     }
 
-    // Pass 2: Parallel per-partition aggregation and in-place finalization. Each partition owns
-    // its own reservation, charges rehash peaks before growing, and reuses the single table in
-    // place so two hash tables are never live simultaneously.
+    // Pass 2: Parallel per-partition `OpenAddrTable<K>` aggregation and finalization.
     let mem_pool = reservation.pool().cloned();
     let aborted = AtomicBool::new(false);
-    type PartitionMap = (TableMap<PackedKey, GroupSlot>, MemoryReservation);
-    let part_maps_res: Vec<exn::Result<PartitionMap, ExecError>> =
+    let val_width = if func == WindowFunc::Avg { 8 } else { 16 };
+    type PartitionOut<K> = (Option<FinalizedPartition<K>>, MemoryReservation);
+    let part_maps_res: Vec<exn::Result<PartitionOut<K>, ExecError>> =
         pool.map(num_parts, eff.min(num_parts), |p| {
             let shards = std::mem::take(&mut *per_part_inputs[p].lock());
             let mut part_charge =
                 MemoryReservation::new(mem_pool.clone(), "WindowExec parallel groups");
-            if aborted.load(Ordering::Relaxed) {
-                return Ok((TableMap::default(), part_charge));
+            if shards.is_empty() || aborted.load(Ordering::Relaxed) {
+                return Ok((None, part_charge));
             }
             check()?;
-            let mut groups: TableMap<PackedKey, GroupSlot> = TableMap::default();
+            let mut table = OpenAddrTable::<K>::with_accumulators(MIN_TABLE_SLOTS, specs, 16);
+            if let Err(err) = part_charge.try_resize(table.approx_memory_bytes()) {
+                aborted.store(true, Ordering::Relaxed);
+                return Err(err);
+            }
+            let mut gids = [0u32; TILE];
             for shard in shards {
                 if aborted.load(Ordering::Relaxed) {
-                    return Ok((TableMap::default(), part_charge));
+                    return Ok((None, part_charge));
                 }
                 check()?;
-                for ((&(k0, k1), &val), &flags) in
-                    shard.keys.iter().zip(&shard.values).zip(&shard.flags)
-                {
-                    let key = PackedKey {
-                        k0,
-                        k1,
-                        nulls: flags & KEY_NULL_MASK,
-                    };
-                    let val_valid = (flags & FLAG_VAL_VALID) != 0;
-                    if let Some(GroupSlot::Acc(state)) = groups.get_mut(&key) {
-                        if val_valid {
-                            state.update(func, val);
-                        }
+                let n = shard.keys.len();
+                let mut offset = 0;
+                while offset < n {
+                    let len = (n - offset).min(TILE);
+                    let valid_mask = if keys.len() == 1 {
+                        flags_tile_mask(&shard.flags[offset..offset + len])
                     } else {
-                        if groups.len() == groups.capacity() {
-                            let cur_bytes = group_table_bytes(groups.capacity());
-                            let next_bytes =
-                                group_table_bytes(groups.capacity().saturating_mul(2).max(4));
-                            let peak_bytes = cur_bytes.saturating_add(next_bytes);
-                            if let Err(err) = part_charge.try_resize(peak_bytes) {
-                                aborted.store(true, Ordering::Relaxed);
-                                return Err(err);
-                            }
-                        }
-                        let mut state = DecimalGroup::default();
-                        if val_valid {
-                            state.update(func, val);
-                        }
-                        groups.insert(key, GroupSlot::Acc(state));
-                        part_charge.try_resize(group_table_bytes(groups.capacity()))?;
+                        None
+                    };
+                    if let Err(err) = probe_tile(
+                        &mut table,
+                        &shard.keys[offset..offset + len],
+                        valid_mask,
+                        &mut gids,
+                        acc_stride,
+                        &mut part_charge,
+                    ) {
+                        aborted.store(true, Ordering::Relaxed);
+                        return Err(err);
                     }
+                    let TypedAccCol::Numeric(acc) = &mut table.accs.cols[0] else {
+                        unreachable!("decimal window uses NumericAcc");
+                    };
+                    let chunk_flags = &shard.flags[offset..offset + len];
+                    acc.update_decimal_slice(
+                        &shard.values[offset..offset + len],
+                        gids[..len]
+                            .iter()
+                            .enumerate()
+                            .filter(|&(i, _)| (chunk_flags[i] & FLAG_VAL_VALID) != 0)
+                            .map(|(i, &g)| (g as usize, i)),
+                    );
+                    offset += len;
                 }
             }
-            for slot in groups.values_mut() {
-                let GroupSlot::Acc(st) = *slot else {
-                    unreachable!("Pass 2 only inserts Acc slots");
-                };
-                *slot = GroupSlot::Done(st.finish_raw(func, ty, scale)?);
+            let finalized = finalize_single_col(&table)?;
+            // Release accumulator state now that finalized per-group values are materialized.
+            table.accs = ColumnarAccs::unpaired(Arc::new(Vec::new()));
+            let finalized_bytes = table
+                .num_groups()
+                .saturating_mul(val_width)
+                .saturating_add(table.num_groups().div_ceil(8));
+            if let Err(err) =
+                part_charge.try_resize(table.approx_memory_bytes().saturating_add(finalized_bytes))
+            {
+                aborted.store(true, Ordering::Relaxed);
+                return Err(err);
             }
-            Ok((groups, part_charge))
+            Ok((
+                Some(FinalizedPartition {
+                    table,
+                    values: finalized,
+                }),
+                part_charge,
+            ))
         });
 
     drop(per_part_inputs);
@@ -632,8 +746,8 @@ fn parallel_partitioned(
     let mut part_charges = Vec::with_capacity(num_parts);
     for m in part_maps_res {
         match m {
-            Ok((map, charge)) => {
-                part_maps.push(map);
+            Ok((part, charge)) => {
+                part_maps.push(part);
                 part_charges.push(charge);
             }
             Err(err) if err.code == ErrorCode::MemoryLimitExceeded => return Ok(None),
@@ -641,15 +755,13 @@ fn parallel_partitioned(
         }
     }
 
-    // Account for concurrent key to_flat() decoding in Pass 3 (e.g. dictionary-encoded keys)
-    // before mutating the caller's persistent output reservation.
     let mut emit_decode = MemoryReservation::new(
         reservation.pool().cloned(),
         "WindowExec parallel emit decode",
     );
     let emit_decode_bytes = eff
         .saturating_mul(largest)
-        .saturating_mul(keys.len().saturating_mul(16));
+        .saturating_mul(keys.len().saturating_mul(16).saturating_add(size_of::<K>()));
     if let Err(err) = emit_decode.try_grow(emit_decode_bytes) {
         if err.code == ErrorCode::MemoryLimitExceeded {
             return Ok(None);
@@ -657,10 +769,8 @@ fn parallel_partitioned(
         return Err(err);
     }
 
-    // Reserve flat output column buffers + batch descriptors before Pass 3. If flat output
-    // exceeds the remaining budget (e.g. narrow dictionary output on sequential fits while flat
-    // Decimal128 does not), fall back cleanly to the sequential dictionary path.
-    let val_width = if func == WindowFunc::Avg { 8 } else { 16 };
+    // Reserve flat output column buffers + batch descriptors before Pass 3; fall back cleanly to
+    // the sequential dictionary path when flat output exceeds remaining memory.
     let out_bytes = total_rows
         .saturating_mul(val_width)
         .saturating_add(total_rows.div_ceil(8))
@@ -678,7 +788,7 @@ fn parallel_partitioned(
         _ => None,
     };
 
-    // Pass 3: Parallel chunked probe to emit flat Float64 / Decimal128 output vectors in place.
+    // Pass 3: Parallel chunked probe to emit flat Float64 / Decimal128 output vectors.
     let emit_chunks = eff.saturating_mul(4).min(batches.len()).max(1);
     let emit_chunk_size = batches.len().div_ceil(emit_chunks);
     let active_emit_chunks = batches.len().div_ceil(emit_chunk_size);
@@ -687,6 +797,7 @@ fn parallel_partitioned(
             let start = ci * emit_chunk_size;
             let end = (start + emit_chunk_size).min(batches.len());
             let mut chunk_out = Vec::with_capacity(end - start);
+            let mut keys_buf = Vec::new();
             for batch in &batches[start..end] {
                 check()?;
                 if batch.num_rows == 0 {
@@ -694,21 +805,39 @@ fn parallel_partitioned(
                 }
                 let n = batch.num_rows;
                 let vector = if func == WindowFunc::Avg {
-                    let (values, nulls) =
-                        emit_parallel_col(batch, keys, &part_maps, part_mask, |done| match done {
-                            FinalValue::Float(v) => Some(v),
-                            FinalValue::Null => None,
-                            _ => unreachable!("Avg returns finalized Float or Null"),
-                        })?;
+                    let (values, nulls) = emit_parallel_col(
+                        batch,
+                        keys,
+                        layout,
+                        &part_maps,
+                        part_mask,
+                        &mut keys_buf,
+                        |flat, gid| match flat {
+                            FlatVector::Float64 { values, nulls } => nulls
+                                .as_ref()
+                                .is_none_or(|b| b.is_set(gid))
+                                .then(|| values[gid]),
+                            _ => unreachable!("Avg emits FlatVector::Float64"),
+                        },
+                    );
                     Vector::Flat(FlatVector::Float64 { values, nulls })
                 } else {
                     let (precision, out_scale) = dec_meta.expect("Decimal result type");
-                    let (values, nulls) =
-                        emit_parallel_col(batch, keys, &part_maps, part_mask, |done| match done {
-                            FinalValue::Decimal(c) => Some(c),
-                            FinalValue::Null => None,
-                            _ => unreachable!("Min/Max/Sum returns finalized Decimal or Null"),
-                        })?;
+                    let (values, nulls) = emit_parallel_col(
+                        batch,
+                        keys,
+                        layout,
+                        &part_maps,
+                        part_mask,
+                        &mut keys_buf,
+                        |flat, gid| match flat {
+                            FlatVector::Decimal128 { values, nulls, .. } => nulls
+                                .as_ref()
+                                .is_none_or(|b| b.is_set(gid))
+                                .then(|| values[gid]),
+                            _ => unreachable!("Min/Max/Sum emits FlatVector::Decimal128"),
+                        },
+                    );
                     Vector::Flat(FlatVector::Decimal128 {
                         values,
                         precision,
@@ -740,9 +869,10 @@ fn parallel_partitioned(
     Ok(Some(result))
 }
 
-fn sequential_decimal_window(
+fn sequential_partitioned<K: PackedWord>(
     batches: &[RowVector],
     keys: &[usize],
+    layout: &PackedLayout,
     spec: &DecimalWindowSpec<'_>,
     reservation: &mut MemoryReservation,
     check: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
@@ -750,107 +880,87 @@ fn sequential_decimal_window(
     let DecimalWindowSpec {
         value_slot,
         func,
-        ty,
-        scale,
         schema,
+        specs,
+        acc_stride,
+        ..
     } = *spec;
-    let mut temporary =
-        MemoryReservation::new(reservation.pool().cloned(), "WindowExec group state");
+    let mut decode_res =
+        MemoryReservation::new(reservation.pool().cloned(), "WindowExec group decode");
     let largest = batches.iter().map(|b| b.num_rows).max().unwrap_or_default();
-    // Expanding dictionary values and keys may require fresh flat buffers.
-    temporary.try_grow(largest.saturating_mul(48))?;
+    decode_res.try_grow(largest.saturating_mul(48))?;
+    let mut table_res =
+        MemoryReservation::new(reservation.pool().cloned(), "WindowExec group state");
     let descriptors = batches.len().saturating_mul(256 + schema.len() * 16);
     reservation.try_grow(descriptors)?;
+
+    let mut table = OpenAddrTable::<K>::with_accumulators(MIN_TABLE_SLOTS, specs, 16);
+    table_res.try_resize(table.approx_memory_bytes())?;
     let mut indices = Vec::with_capacity(batches.len());
-    let mut states = vec![DecimalGroup::default()];
-    let mut groups = TableMap::default();
-    let mut capacity = 0;
+    let mut key_buf = Vec::new();
     for batch in batches {
         check()?;
-        let FlatVector::Decimal128 { values, nulls, .. } = batch.column(value_slot).to_flat()
-        else {
-            return Err(ExecError::internal("Invalid decimal window input").into());
-        };
-        if keys.is_empty() {
-            for (i, &value) in values.iter().enumerate() {
-                if nulls.as_ref().is_none_or(|b| b.is_set(i)) {
-                    states[0].update(func, value);
-                }
-            }
+        if batch.num_rows == 0 {
             continue;
         }
-        reservation.try_grow(batch.num_rows.saturating_mul(8))?;
-        let partition: Vec<_> = keys.iter().map(|&i| batch.column(i).to_flat()).collect();
-        let mut gids = Vec::with_capacity(batch.num_rows);
-        for row in 0..batch.num_rows {
-            let mut key = [0i128; 2];
-            for (slot, col) in key.iter_mut().zip(&partition) {
-                *slot = if col.nulls().is_some_and(|b| !b.is_set(row)) {
-                    i128::MIN
-                } else {
-                    match col {
-                        FlatVector::Int32 { values, .. } => i128::from(values[row]),
-                        FlatVector::Int64 { values, .. } => i128::from(values[row]),
-                        _ => return Err(ExecError::internal("Invalid integer window key").into()),
-                    }
-                };
-            }
-            let gid = if let Some(&gid) = groups.get(&key) {
-                gid
-            } else {
-                if groups.len() == capacity {
-                    let next = capacity.max(4) * 2;
-                    // Covers the old and growing hash tables, aggregate states,
-                    // scalar finalization and the dictionary value buffer.
-                    temporary.try_grow((next - capacity) * 384)?;
-                    capacity = next;
-                }
-                let gid = groups.len() as u32;
-                if gid != 0 {
-                    states.push(DecimalGroup::default());
-                }
-                groups.insert(key, gid);
-                gid
-            };
-            if nulls.as_ref().is_none_or(|b| b.is_set(row)) {
-                states[gid as usize].update(func, values[row]);
-            }
-            gids.push(gid);
+        reservation.try_grow(batch.num_rows.saturating_mul(size_of::<u32>()))?;
+        let key_nulls = pack_batch_keys(batch, keys, layout, &mut key_buf);
+        let n = batch.num_rows;
+        let mut gids = vec![0u32; n];
+        let mut offset = 0;
+        while offset < n {
+            let len = (n - offset).min(TILE);
+            let valid_mask = bitmap_tile_mask(key_nulls.as_ref(), offset, len);
+            probe_tile(
+                &mut table,
+                &key_buf[offset..offset + len],
+                valid_mask,
+                &mut gids[offset..offset + len],
+                acc_stride,
+                &mut table_res,
+            )?;
+            offset += len;
         }
+        let val_flat = batch.column(value_slot).to_flat();
+        let TypedAccCol::Numeric(acc) = &mut table.accs.cols[0] else {
+            unreachable!("decimal window uses NumericAcc");
+        };
+        acc.update(
+            &val_flat,
+            gids.iter().enumerate().map(|(r, &g)| (g as usize, r)),
+        );
         indices.push(gids);
     }
-    let results = states
-        .iter()
-        .map(|s| s.finish(func, ty, scale))
-        .collect::<Result<Vec<_>, _>>()?;
-    let dictionary = if keys.is_empty() {
-        None
-    } else {
-        reservation.try_grow(results.len().saturating_mul(32))?;
-        Some(Arc::new(
-            Vector::from_scalars(ty, &results)
-                .map_err(ExecError::from_vector)?
-                .to_flat(),
-        ))
-    };
-    let schema = Arc::new(schema.clone());
+
+    let val_width = if func == WindowFunc::Avg { 8 } else { 16 };
+    let dict_bytes = table
+        .num_groups()
+        .saturating_mul(val_width)
+        .saturating_add(table.num_groups().div_ceil(8));
+    reservation.try_grow(dict_bytes)?;
+    let dict_values = Arc::new(finalize_single_col(&table)?);
+    drop(table);
+    drop(table_res);
+    drop(decode_res);
+
+    let out_schema = Arc::new(schema.clone());
     let mut indices = indices.into_iter();
     let mut result = Vec::with_capacity(batches.len());
     for batch in batches {
         check()?;
-        let vector = match &dictionary {
-            Some(values) => Vector::Dictionary(DictionaryVector {
-                indices: indices.next().expect("one group index per batch").into(),
-                values: values.clone(),
-                nulls: None,
-            }),
-            None => Vector::new_constant(results[0].clone(), batch.num_rows),
-        };
         if batch.num_rows != 0 {
+            let vector = Vector::Dictionary(DictionaryVector {
+                indices: indices
+                    .next()
+                    .expect("one group index vector per non-empty batch")
+                    .into(),
+                values: dict_values.clone(),
+                nulls: None,
+            });
             let mut columns = batch.columns.clone();
             columns.push(vector);
             result.push(RowVector {
-                schema: schema.clone(),
+                schema: out_schema.clone(),
                 columns,
                 num_rows: batch.num_rows,
                 selection: None,

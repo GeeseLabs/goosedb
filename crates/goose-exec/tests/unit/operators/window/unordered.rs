@@ -393,9 +393,9 @@ fn parallel_skewed_single_hot_key_stays_within_exact_budget() {
         .unwrap()
         .unwrap();
         if expect_parallel {
-            // Parallel exact scatter reserves >= 262,144 * 33 = 8,650,752 B.
+            // Parallel exact scatter uses packed u64 keys: >= 262,144 * 25 = 6,553,600 B.
             assert!(
-                pool.peak_bytes() >= 262_144 * 33,
+                pool.peak_bytes() >= 262_144 * 25,
                 "expected parallel scatter path, peak={}",
                 pool.peak_bytes()
             );
@@ -483,4 +483,232 @@ fn parallel_output_reservation_oom_falls_back_to_sequential_dictionary() {
     );
     drop(r_tight);
     assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn parallel_unordered_decimal_supports_multi_key_and_u192_packed_layouts() {
+    let in_schema = Arc::new(
+        Schema::new(vec![
+            Field::new("k0", DataType::Int64, true),
+            Field::new("k1", DataType::Int64, true),
+            Field::new("k2", DataType::Date32, true),
+            Field::new("k3", DataType::Boolean, true),
+            Field::new("v", DataType::Decimal(15, 2), true),
+        ])
+        .with_global_ids(),
+    );
+    let mut batches = Vec::new();
+    for b in 0..10usize {
+        let n = 4000usize;
+        let mut k0 = Vec::with_capacity(n);
+        let mut k0_v = Vec::with_capacity(n);
+        let mut k1 = Vec::with_capacity(n);
+        let mut k1_v = Vec::with_capacity(n);
+        let mut k2 = Vec::with_capacity(n);
+        let mut k2_v = Vec::with_capacity(n);
+        let mut k3 = MutableBitmap::with_capacity(n);
+        let mut k3_v = Vec::with_capacity(n);
+        let mut vals = Vec::with_capacity(n);
+        let mut val_v = Vec::with_capacity(n);
+        for i in 0..n {
+            let g = (b * n + i) % 61;
+            k0.push(if g == 0 { i64::MIN } else { g as i64 });
+            k0_v.push(g != 1);
+            k1.push(if g == 2 { i64::MAX } else { (g * 3) as i64 });
+            k1_v.push(g != 3);
+            k2.push((g % 11) as i32);
+            k2_v.push(g != 4);
+            k3.push(g.is_multiple_of(2));
+            k3_v.push(g != 5);
+            vals.push(((b * n + i) as i128) * 50 - 1000);
+            val_v.push(g != 6 && i % 4 != 0);
+        }
+        let cols = vec![
+            Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from(k0),
+                nulls: Some(bitmap_from_bools(&k0_v)),
+            }),
+            Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from(k1),
+                nulls: Some(bitmap_from_bools(&k1_v)),
+            }),
+            Vector::Flat(FlatVector::Date32 {
+                values: AlignedBuffer::from(k2),
+                nulls: Some(bitmap_from_bools(&k2_v)),
+            }),
+            Vector::Flat(FlatVector::Boolean {
+                values: k3.freeze(),
+                nulls: Some(bitmap_from_bools(&k3_v)),
+            }),
+            Vector::Flat(FlatVector::Decimal128 {
+                values: AlignedBuffer::from(vals),
+                precision: 15,
+                scale: 2,
+                nulls: Some(bitmap_from_bools(&val_v)),
+            }),
+        ];
+        batches.push(RowVector::new(in_schema.clone(), cols).unwrap());
+    }
+
+    // 1) Two nullable Int64 keys (130 bits -> U192 packed table)
+    // 2) Four mixed-type nullable keys (165 bits -> U192 packed table)
+    // 3) Two narrow nullable keys: Date32 + Boolean (35 bits -> u64 packed table)
+    for part_cols in [
+        vec![
+            goose_ir::col_ref(in_schema.field(0)),
+            goose_ir::col_ref(in_schema.field(1)),
+        ],
+        vec![
+            goose_ir::col_ref(in_schema.field(0)),
+            goose_ir::col_ref(in_schema.field(1)),
+            goose_ir::col_ref(in_schema.field(2)),
+            goose_ir::col_ref(in_schema.field(3)),
+        ],
+        vec![
+            goose_ir::col_ref(in_schema.field(2)),
+            goose_ir::col_ref(in_schema.field(3)),
+        ],
+    ] {
+        for (func, out_ty) in [
+            (WindowFunc::Sum, DataType::Decimal(38, 2)),
+            (WindowFunc::Avg, DataType::Float64),
+            (WindowFunc::Min, DataType::Decimal(15, 2)),
+            (WindowFunc::Max, DataType::Decimal(15, 2)),
+        ] {
+            let mut fields = in_schema.fields.clone();
+            fields.push(Field::new("w", out_ty.clone(), true));
+            let out_schema = Schema::new(fields.into_vec());
+            let expr = WindowExpr {
+                func,
+                args: vec![goose_ir::col_ref(in_schema.field(4))],
+                partition_by: part_cols.clone(),
+                order_by: vec![],
+                frame: None,
+                filter: None,
+                data_type: out_ty.clone(),
+                ignore_nulls: false,
+            };
+            let mut r_seq = MemoryReservation::new(None, "seq");
+            let mut r_par = MemoryReservation::new(None, "par");
+            let seq = decimal_window(
+                &batches,
+                &in_schema,
+                &expr,
+                &out_schema,
+                1,
+                &mut r_seq,
+                &|| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+            let par = decimal_window(
+                &batches,
+                &in_schema,
+                &expr,
+                &out_schema,
+                4,
+                &mut r_par,
+                &|| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(seq.len(), par.len());
+            for (sb, pb) in seq.iter().zip(&par) {
+                let sc = sb.column(5);
+                let pc = pb.column(5);
+                for r in 0..sb.num_rows {
+                    assert_eq!(sc.get_scalar(r), pc.get_scalar(r));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unordered_decimal_respects_runtime_nulls_and_rejects_selection_vectors() {
+    // Declare keys non-null in Schema while supplying actual NULLs in the vector to verify
+    // runtime `may_have_nulls()` drives PackedLayout null-bit allocation.
+    let in_schema = Arc::new(
+        Schema::new(vec![
+            Field::new("k0", DataType::Int32, false),
+            Field::new("k1", DataType::Int32, false),
+            Field::new("v", DataType::Decimal(15, 2), false),
+        ])
+        .with_global_ids(),
+    );
+    let batch = RowVector::new(
+        in_schema.clone(),
+        vec![
+            Vector::Flat(FlatVector::Int32 {
+                values: AlignedBuffer::from(vec![0, 0]),
+                nulls: Some(bitmap_from_bools(&[false, true])),
+            }),
+            Vector::Flat(FlatVector::Int32 {
+                values: AlignedBuffer::from(vec![0, 0]),
+                nulls: None,
+            }),
+            Vector::Flat(FlatVector::Decimal128 {
+                values: AlignedBuffer::from(vec![100, 200]),
+                precision: 15,
+                scale: 2,
+                nulls: None,
+            }),
+        ],
+    )
+    .unwrap();
+    let mut fields = in_schema.fields.clone();
+    fields.push(Field::new("w", DataType::Decimal(38, 2), true));
+    let out_schema = Schema::new(fields.into_vec());
+    let expr = WindowExpr {
+        func: WindowFunc::Sum,
+        args: vec![goose_ir::col_ref(in_schema.field(2))],
+        partition_by: vec![
+            goose_ir::col_ref(in_schema.field(0)),
+            goose_ir::col_ref(in_schema.field(1)),
+        ],
+        order_by: vec![],
+        frame: None,
+        filter: None,
+        data_type: DataType::Decimal(38, 2),
+        ignore_nulls: false,
+    };
+    let mut r = MemoryReservation::new(None, "drift");
+    let out = decimal_window(
+        std::slice::from_ref(&batch),
+        &in_schema,
+        &expr,
+        &out_schema,
+        1,
+        &mut r,
+        &|| Ok(()),
+    )
+    .unwrap()
+    .unwrap();
+    // Row 0 has k0 = NULL (sum 100), Row 1 has k0 = 0 (sum 200) — must stay distinct.
+    assert_eq!(
+        out[0].column(3).get_scalar(0),
+        goose_ir::ScalarValue::Decimal128(100, 38, 2)
+    );
+    assert_eq!(
+        out[0].column(3).get_scalar(1),
+        goose_ir::ScalarValue::Decimal128(200, 38, 2)
+    );
+
+    // Selection-bearing batch must decline the unordered fast path cleanly.
+    let sel_batch = batch.with_selection(goose_vector::SelectivityVector::from_bitmap(
+        bitmap_from_bools(&[false, true]),
+    ));
+    assert!(
+        decimal_window(
+            &[sel_batch],
+            &in_schema,
+            &expr,
+            &out_schema,
+            1,
+            &mut r,
+            &|| Ok(()),
+        )
+        .unwrap()
+        .is_none()
+    );
 }

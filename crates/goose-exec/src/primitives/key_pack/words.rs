@@ -218,6 +218,35 @@ pub(crate) fn widen_enc(a: IntEnc, b: IntEnc) -> IntEnc {
 }
 
 impl PackedLayout {
+    /// Fixed-width packed layout for `1..=8` primitive columns up to 192 bits.
+    ///
+    /// Single-column layouts omit an inline null tag because
+    /// [`crate::primitives::open_addr::OpenAddrTable`] tracks SQL `NULL` out-of-band via
+    /// `null_group`, keeping every `<= 64`-bit scalar key in a single `u64` word. Multi-column
+    /// layouts reserve one inline null bit for each nullable column.
+    pub(crate) fn fixed(types: &[DataType], non_null: &[bool]) -> Option<Self> {
+        if types.is_empty() || types.len() > 8 {
+            return None;
+        }
+        let mut packer = KeyPacker::new(192);
+        let mut fields = Vec::with_capacity(types.len());
+        let inline_nulls = types.len() > 1;
+        for (i, ty) in types.iter().enumerate() {
+            let width = fixed_bits(ty)?;
+            let tagged = inline_nulls && !non_null.get(i).copied().unwrap_or(false);
+            let (offset, null_bit) = packer.push(width, tagged)?;
+            fields.push(FieldBits {
+                offset,
+                null_bit,
+                enc: IntEnc::Full,
+            });
+        }
+        Some(Self {
+            fields,
+            bits: packer.bits,
+        })
+    }
+
     /// Schema-determined packed layout reserving one null bit per key column so
     /// packed words and hashes remain invariant across batches, drivers and spills.
     /// Restricts 2-column schemas to <= 64 bits so 2-column Int32 pairs keep the
