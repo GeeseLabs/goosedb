@@ -349,7 +349,7 @@ fn features_report_each_operator() {
 
 #[test]
 fn recursive_definitions_detach_and_reattach_unchanged() {
-    let schema = || Schema::new(vec![int("a").with_qualifier("r")]);
+    let schema = || Schema::new(vec![int("a").with_qualifier("r").with_id(ColumnId(1))]);
     let reference = |id| LogicalPlan::CteRef {
         id,
         schema: schema(),

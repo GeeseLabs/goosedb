@@ -41,7 +41,6 @@ use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::StageExecutionMode;
 use goose_ir::TableScanSpec;
-use goose_ir::col;
 use goose_ir::count_star;
 use goose_ir::sum;
 use goose_vector::MemoryTableSource;
@@ -80,7 +79,8 @@ fn fixture(repeats: i64) -> (Catalog, Plan, Plan) {
     let schema = Schema::new(vec![
         Field::new("k", DataType::Int64, false),
         Field::new("i", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
     let batches = (0..36)
         .map(|chunk| {
             let ids = chunk * 512..(chunk + 1) * 512;
@@ -106,7 +106,7 @@ fn fixture(repeats: i64) -> (Catalog, Plan, Plan) {
     let fact = Plan::Scan {
         spec: TableScanSpec::new("fact", schema),
     };
-    let dim_schema = Schema::new(vec![Field::new("d", DataType::Int64, false)]);
+    let dim_schema = Schema::new(vec![Field::new("d", DataType::Int64, false)]).with_global_ids();
     let keys: Vec<_> = (0..repeats * 32)
         .map(|i| V::Int64(7 + (i % 32) * 1009))
         .collect();
@@ -130,11 +130,13 @@ fn fixture(repeats: i64) -> (Catalog, Plan, Plan) {
 }
 
 fn join(left: Box<Plan>, right: Box<Plan>) -> Plan {
+    let lk = goose_ir::col_ref(left.schema().field(0));
+    let rk = goose_ir::col_ref(right.schema().field(0));
     Plan::HashJoin {
         schema: left.schema().merge(&right.schema()),
         left,
         right,
-        on: vec![(col("k"), col("d"))],
+        on: vec![(lk, rk)],
         null_equals_null: vec![false],
         join_type: JoinType::Inner,
         filter: None,
@@ -204,9 +206,12 @@ fn tcp_barrier_skew_and_global_order_match_local() {
     );
     cfg.stage_execution_mode = StageExecutionMode::Batch;
     cfg.pipeline_overlap_enabled = false;
+    let k_col = goose_ir::col_ref(fact.schema().field(0));
+    let i_col = goose_ir::col_ref(fact.schema().field(1));
+    let d_col = goose_ir::col_ref(dim.schema().field(0));
     let hash = join(
-        exchange(fact.clone(), Partitioning::Hash(vec![col("k")], 3)),
-        exchange(dim, Partitioning::Hash(vec![col("d")], 3)),
+        exchange(fact.clone(), Partitioning::Hash(vec![k_col.clone()], 3)),
+        exchange(dim, Partitioning::Hash(vec![d_col], 3)),
     );
     let p = compare(&local, &hash, &cfg, false);
     // Producer zero identifies the filter published by a completed exchange.
@@ -221,25 +226,25 @@ fn tcp_barrier_skew_and_global_order_match_local() {
     cfg.aqe_skew_factor = 3;
     cfg.aqe_skew_bucket_min_bytes = 16 << 10;
     let agg = Plan::HashAgg {
-        input: exchange(fact.clone(), Partitioning::Hash(vec![col("k")], 3)),
-        group_exprs: vec![col("k")],
-        aggr_exprs: vec![count_star(), sum(col("i"))],
+        input: exchange(fact.clone(), Partitioning::Hash(vec![k_col.clone()], 3)),
+        group_exprs: vec![k_col.clone()],
+        aggr_exprs: vec![count_star(), sum(i_col.clone())],
         mode: HashAggMode::Single,
         default_groups: vec![],
         default_key_positions: vec![],
-        schema: Schema::new(
-            ["k", "n", "s"]
-                .map(|s| Field::new(s, DataType::Int64, false))
-                .to_vec(),
-        ),
+        schema: Schema::new(vec![
+            fact.schema().field(0).clone(),
+            Field::new("n", DataType::Int64, false).with_id(goose_ir::next_column_id()),
+            Field::new("s", DataType::Int64, false).with_id(goose_ir::next_column_id()),
+        ]),
     };
     let p = compare(&agg, &agg, &cfg, false);
     assert!(p.aqe.skew_splits > 0 && p.aqe.skew_hot_buckets > 0);
     let sort = Plan::Sort {
         input: exchange(fact, Partitioning::Single),
         exprs: vec![
-            SortExpr::new(col("k"), false, true),
-            SortExpr::new(col("i"), true, false),
+            SortExpr::new(k_col, false, true),
+            SortExpr::new(i_col, true, false),
         ],
     };
     let p = compare(&sort, &sort, &cfg, true);

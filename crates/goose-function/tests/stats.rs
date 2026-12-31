@@ -20,14 +20,17 @@ use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::col;
+use goose_ir::col_ref;
 use goose_ir::domain::ObservedDomain;
 use goose_ir::domain::ProvenDomain;
 use goose_ir::lit;
+use goose_ir::next_column_id;
 
 #[test]
 fn floating_row_groups_require_complete_nan_counts() {
     let dt = DataType::Float64;
-    let schema = Schema::new(vec![Field::new("f", dt.clone(), true)]);
+    let f = Field::new("f", dt.clone(), true).with_id(next_column_id());
+    let schema = Schema::new(vec![f.clone()]);
     let group = |nan_count| ColumnStats {
         min: Some(ScalarValue::Float64(-1.0)),
         max: Some(ScalarValue::Float64(1.0)),
@@ -36,7 +39,7 @@ fn floating_row_groups_require_complete_nan_counts() {
     };
     let plan = |a, b| planning_stats([Some((4, a)), Some((4, b))].into_iter()).unwrap();
     let finite = group(Some(0));
-    for predicate in [col("f").gt(lit(1.0f64)), col("f").gte(lit(2.0f64))] {
+    for predicate in [col_ref(&f).gt(lit(1.0f64)), col_ref(&f).gte(lit(2.0f64))] {
         let (_, d) = ProvenDomain::from_predicate(&predicate, &schema).unwrap();
         let excluded = |s| {
             ObservedDomain::from_stats(&dt, &s, 8)

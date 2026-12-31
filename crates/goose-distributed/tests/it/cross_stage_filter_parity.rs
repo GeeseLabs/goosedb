@@ -34,7 +34,7 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
 use goose_ir::binary;
-use goose_ir::col;
+use goose_ir::col_ref;
 use goose_ir::lit;
 use goose_vector::RowVector;
 use goose_vector::TableSource;
@@ -68,7 +68,7 @@ impl Tables {
             .iter()
             .map(|name| Field::new(*name, DataType::Int64, true))
             .collect();
-        let schema = Schema::new(fields);
+        let schema = Schema::new(fields).with_global_ids();
         let vectors = (0..columns.len())
             .map(|c| {
                 (0..rows)
@@ -96,14 +96,21 @@ fn exchange(input: PhysicalPlan, partitioning: Partitioning) -> PhysicalPlan {
     }
 }
 
+fn col_in(plan: &PhysicalPlan, name: &str) -> goose_ir::Expr {
+    let schema = plan.schema();
+    col_ref(schema.field(schema.index_of(name).unwrap()))
+}
+
 fn join(left: PhysicalPlan, right: PhysicalPlan, l: &str, r: &str) -> PhysicalPlan {
+    let l_expr = col_in(&left, l);
+    let r_expr = col_in(&right, r);
     PhysicalPlan::HashJoin {
         build_side: Default::default(),
         schema: left.schema().merge(&right.schema()),
         left: Box::new(left),
         right: Box::new(right),
         join_type: JoinType::Inner,
-        on: vec![(col(l), col(r))],
+        on: vec![(l_expr, r_expr)],
         null_equals_null: vec![false],
         filter: None,
         output_projection: None,
@@ -111,7 +118,7 @@ fn join(left: PhysicalPlan, right: PhysicalPlan, l: &str, r: &str) -> PhysicalPl
 }
 
 fn equals_one(mut input: PhysicalPlan, column: &str) -> PhysicalPlan {
-    let predicate = binary(col(column), BinaryOp::Eq, lit(1i64));
+    let predicate = binary(col_in(&input, column), BinaryOp::Eq, lit(1i64));
     if let PhysicalPlan::Scan { spec } = &mut input {
         spec.filters.push(predicate.clone());
     }
@@ -319,9 +326,11 @@ fn declined_scan_filter_keeps_results_whether_or_not_it_waits() {
                 _ => Some(row),
             },
         );
+        let wr_order = col_in(&returns, "wr_order");
+        let ws_order = col_in(&sales, "ws_order");
         let inner = join(
-            exchange(returns, Partitioning::Hash(vec![col("wr_order")], 2)),
-            exchange(sales, Partitioning::Hash(vec![col("ws_order")], 2)),
+            exchange(returns, Partitioning::Hash(vec![wr_order], 2)),
+            exchange(sales, Partitioning::Hash(vec![ws_order], 2)),
             "wr_order",
             "ws_order",
         );

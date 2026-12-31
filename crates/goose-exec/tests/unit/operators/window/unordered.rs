@@ -65,11 +65,14 @@ fn bitmap_from_bools(flags: &[bool]) -> Bitmap {
 
 #[test]
 fn parallel_unordered_decimal_matches_sequential_with_nulls_and_extremes() {
-    let in_schema = Arc::new(Schema::new(vec![
-        Field::new("k0", DataType::Int64, true),
-        Field::new("k1", DataType::Int32, true),
-        Field::new("v", DataType::Decimal(15, 2), true),
-    ]));
+    let in_schema = Arc::new(
+        Schema::new(vec![
+            Field::new("k0", DataType::Int64, true),
+            Field::new("k1", DataType::Int32, true),
+            Field::new("v", DataType::Decimal(15, 2), true),
+        ])
+        .with_global_ids(),
+    );
     // 40,000 rows across 10 batches triggers parallel path (>= 32,768 rows).
     // Includes i64::MIN, i64::MAX, 0, NULL keys, all-NULL value group, and duplicate keys.
     let mut batches = Vec::new();
@@ -207,10 +210,13 @@ fn parallel_unordered_decimal_matches_sequential_with_nulls_and_extremes() {
 
 #[test]
 fn parallel_unordered_decimal_falls_back_cleanly_under_tight_memory() {
-    let in_schema = Arc::new(Schema::new(vec![
-        Field::new("k0", DataType::Int64, false),
-        Field::new("v", DataType::Decimal(15, 2), false),
-    ]));
+    let in_schema = Arc::new(
+        Schema::new(vec![
+            Field::new("k0", DataType::Int64, false),
+            Field::new("v", DataType::Decimal(15, 2), false),
+        ])
+        .with_global_ids(),
+    );
     let mut batches = Vec::new();
     for b in 0..10usize {
         let n = 4000usize;
@@ -270,10 +276,13 @@ fn parallel_unordered_decimal_falls_back_cleanly_under_tight_memory() {
 
 #[test]
 fn parallel_ungrouped_falls_back_on_tight_budget_without_leaking_descriptors() {
-    let in_schema = Arc::new(Schema::new(vec![
-        Field::new("k0", DataType::Int64, false),
-        Field::new("v", DataType::Decimal(15, 2), false),
-    ]));
+    let in_schema = Arc::new(
+        Schema::new(vec![
+            Field::new("k0", DataType::Int64, false),
+            Field::new("v", DataType::Decimal(15, 2), false),
+        ])
+        .with_global_ids(),
+    );
     // 4 batches x 16,384 rows = 65,536 rows: parallel decode needs 4 * 16384 * 16 = 1 MiB,
     // while sequential needs 768 KiB (largest * 48) + descriptors.
     let mut batches = Vec::new();
@@ -332,10 +341,13 @@ fn parallel_ungrouped_falls_back_on_tight_budget_without_leaking_descriptors() {
 
 #[test]
 fn parallel_skewed_single_hot_key_stays_within_exact_budget() {
-    let in_schema = Arc::new(Schema::new(vec![
-        Field::new("k0", DataType::Int64, false),
-        Field::new("v", DataType::Decimal(15, 2), false),
-    ]));
+    let in_schema = Arc::new(
+        Schema::new(vec![
+            Field::new("k0", DataType::Int64, false),
+            Field::new("v", DataType::Decimal(15, 2), false),
+        ])
+        .with_global_ids(),
+    );
     // 256 batches x 1,024 rows = 262,144 rows on a single hot key.
     // Exact scatter + decode is ~8.84 MiB (vs >16 MiB with naive pre-allocation).
     let mut batches = Vec::new();
@@ -406,10 +418,13 @@ fn parallel_skewed_single_hot_key_stays_within_exact_budget() {
 
 #[test]
 fn parallel_output_reservation_oom_falls_back_to_sequential_dictionary() {
-    let in_schema = Arc::new(Schema::new(vec![
-        Field::new("k0", DataType::Int64, false),
-        Field::new("v", DataType::Decimal(15, 2), false),
-    ]));
+    let in_schema = Arc::new(
+        Schema::new(vec![
+            Field::new("k0", DataType::Int64, false),
+            Field::new("v", DataType::Decimal(15, 2), false),
+        ])
+        .with_global_ids(),
+    );
     // 8,192 batches x 8 rows = 65,536 rows on a single hot key with Decimal SUM:
     // parallel scatter fits (~2.16 MiB), flat Decimal128 output + descriptors (~3.55 MiB)
     // exceeds 3 MiB, while sequential dictionary output (~3.02 MiB) fits cleanly.

@@ -180,10 +180,12 @@ fn one_traversal_propagates_through_deep_chain() {
         };
     }
     let (out, changed) = JoinReductions
-        .optimize(LogicalPlan::Filter {
-            input: Box::new(node),
-            predicate: col("k16").gt(lit(0i64)),
-        })
+        .optimize(goose_ir::test_support::bind_test_plan(
+            LogicalPlan::Filter {
+                input: Box::new(node),
+                predicate: col("k16").gt(lit(0i64)),
+            },
+        ))
         .unwrap();
     assert!(changed);
     out.try_visit(&mut |p| {

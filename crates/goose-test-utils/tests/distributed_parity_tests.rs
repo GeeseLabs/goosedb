@@ -2008,16 +2008,17 @@ fn committed_broadcast_filters_only_eligible_earlier_probe_stages() {
     use goose_ir::Partitioning;
     use goose_ir::TableScanSpec;
     use goose_ir::binary;
-    use goose_ir::col;
     use goose_ir::lit;
     let cfg = ExecutionConfig::default().with_num_drivers(2);
     let local = join_domain_catalog(cfg.clone());
     let workers = TestWorkerCluster::start(2, &cfg);
     let tcp = tcp_with_catalog(&local, &workers, 2);
-    let schema = local.catalog()["fact"].schema().clone();
+    let schema = local.catalog()["fact"].schema().with_global_ids();
+    let k_col = goose_ir::col_ref(schema.field(0));
+    let v_col = goose_ir::col_ref(schema.field(1));
     let scan = |name| TableScanSpec::new(name, schema.clone());
     let dim = PhysicalPlan::Filter {
-        predicate: binary(col("v"), BinaryOp::Eq, lit(1i64)),
+        predicate: binary(v_col, BinaryOp::Eq, lit(1i64)),
         input: Box::new(PhysicalPlan::Scan { spec: scan("dim") }),
     };
     let exchanged = |input, partitioning| {
@@ -2039,7 +2040,7 @@ fn committed_broadcast_filters_only_eligible_earlier_probe_stages() {
                 ),
                 right: exchanged(dim.clone(), Partitioning::Broadcast),
                 join_type: kind,
-                on: vec![(col("k"), col("k"))],
+                on: vec![(k_col.clone(), k_col.clone())],
                 null_equals_null: vec![],
                 filter: None,
                 schema: schema.clone(),
@@ -2076,7 +2077,6 @@ fn small_probe_prunes_nested_broadcast_build_without_losing_unmatched_rows() {
     use goose_ir::Partitioning;
     use goose_ir::TableScanSpec;
     use goose_ir::binary;
-    use goose_ir::col;
     use goose_ir::lit;
     let mut cfg = ExecutionConfig::default().with_num_drivers(2);
     cfg.pipeline_overlap_enabled = false;
@@ -2084,7 +2084,9 @@ fn small_probe_prunes_nested_broadcast_build_without_losing_unmatched_rows() {
     let local = join_domain_catalog(cfg.clone());
     let workers = TestWorkerCluster::start(2, &cfg);
     let tcp = tcp_with_catalog(&local, &workers, 2);
-    let schema = local.catalog()["fact"].schema().clone();
+    let schema = local.catalog()["fact"].schema().with_global_ids();
+    let k_col = goose_ir::col_ref(schema.field(0));
+    let v_col = goose_ir::col_ref(schema.field(1));
     let scan = |name| PhysicalPlan::Scan {
         spec: TableScanSpec::new(name, schema.clone()),
     };
@@ -2096,12 +2098,15 @@ fn small_probe_prunes_nested_broadcast_build_without_losing_unmatched_rows() {
     };
     let probe = PhysicalPlan::Filter {
         input: Box::new(scan("dim")),
-        predicate: binary(col("v"), BinaryOp::Eq, lit(1i64)),
+        predicate: binary(v_col.clone(), BinaryOp::Eq, lit(1i64)),
     };
-    let build = exchange(scan("fact"), Partitioning::Hash(vec![col("k")], 2));
+    let build = exchange(scan("fact"), Partitioning::Hash(vec![k_col.clone()], 2));
     let fallible_probe = PhysicalPlan::Project {
         input: Box::new(probe.clone()),
-        exprs: vec![col("k"), binary(col("v"), BinaryOp::IntDiv, col("v"))],
+        exprs: vec![
+            k_col.clone(),
+            binary(v_col.clone(), BinaryOp::IntDiv, v_col),
+        ],
         schema: schema.clone(),
     };
     for (kind, probe, expected, shuffled) in [
@@ -2123,7 +2128,7 @@ fn small_probe_prunes_nested_broadcast_build_without_losing_unmatched_rows() {
             build_side: Default::default(),
             left: Box::new(probe.clone()),
             right: exchange(*build.clone(), Partitioning::Broadcast),
-            on: vec![(col("k"), col("k"))],
+            on: vec![(k_col.clone(), k_col.clone())],
             null_equals_null: vec![],
             join_type: kind,
             filter: None,
@@ -2159,14 +2164,15 @@ fn reduced_partitioned_inputs_prune_the_peer_before_shuffle() {
     use goose_ir::Partitioning;
     use goose_ir::TableScanSpec;
     use goose_ir::binary;
-    use goose_ir::col;
     use goose_ir::lit;
 
     let mut cfg = ExecutionConfig::default().with_num_drivers(2);
     cfg.pipeline_overlap_enabled = false;
     cfg.aqe_target_stage_bytes_per_worker = 1024;
     let mut local = join_domain_catalog(cfg.clone());
-    let schema = local.catalog()["fact"].schema().clone();
+    let schema = local.catalog()["fact"].schema().with_global_ids();
+    let k_col = goose_ir::col_ref(schema.field(0));
+    let v_col = goose_ir::col_ref(schema.field(1));
     let keys: Vec<_> = (0..8192).map(ScalarValue::Int64).collect();
     local.register_memory(
         "peer",
@@ -2191,13 +2197,13 @@ fn reduced_partitioned_inputs_prune_the_peer_before_shuffle() {
     };
     let hash = |p| PhysicalPlan::Exchange {
         input: Box::new(p),
-        partitioning: Partitioning::Hash(vec![col("k")], 2),
+        partitioning: Partitioning::Hash(vec![k_col.clone()], 2),
     };
     let join = |left, right| PhysicalPlan::HashJoin {
         build_side: Default::default(),
         left: Box::new(left),
         right: Box::new(right),
-        on: vec![(col("k"), col("k"))],
+        on: vec![(k_col.clone(), k_col.clone())],
         null_equals_null: vec![],
         join_type: JoinType::Inner,
         filter: None,
@@ -2207,7 +2213,7 @@ fn reduced_partitioned_inputs_prune_the_peer_before_shuffle() {
     for reduced_left in [true, false] {
         let reduced = PhysicalPlan::Filter {
             input: Box::new(hash(scan("dim"))),
-            predicate: binary(col("v"), BinaryOp::Eq, lit(1i64)),
+            predicate: binary(v_col.clone(), BinaryOp::Eq, lit(1i64)),
         };
         let target = hash(scan("fact"));
         let (left, right) = if reduced_left {
@@ -2236,7 +2242,7 @@ fn reduced_partitioned_inputs_prune_the_peer_before_shuffle() {
     // actually emits sixteen rows across just two peer keys.
     let dimension = PhysicalPlan::Filter {
         input: Box::new(scan("keys")),
-        predicate: binary(col("v"), BinaryOp::Eq, lit(1i64)),
+        predicate: binary(v_col, BinaryOp::Eq, lit(1i64)),
     };
     let nested = join(hash(scan("fact")), hash(dimension));
     let plan = join(hash(nested), hash(scan("peer")));
@@ -2272,12 +2278,13 @@ fn committed_scan_membership_prunes_the_next_shuffle_on_a_different_key() {
     use goose_ir::Partitioning;
     use goose_ir::ScanKeySet;
     use goose_ir::TableScanSpec;
-    use goose_ir::col;
     let mut cfg = ExecutionConfig::default().with_num_drivers(2);
     cfg.pipeline_overlap_enabled = false;
     cfg.aqe_broadcast_join_threshold_bytes = 0;
     let mut local = join_domain_catalog(cfg.clone());
-    let schema = local.catalog()["fact"].schema().clone();
+    let schema = local.catalog()["fact"].schema().with_global_ids();
+    let k_col = goose_ir::col_ref(schema.field(0));
+    let v_col = goose_ir::col_ref(schema.field(1));
     let dir = TestDir::new("committed_scan_membership");
     let path = dir.join("lookup.parquet");
     let keys = (0..16384).map(ScalarValue::Int64).collect();
@@ -2296,10 +2303,10 @@ fn committed_scan_membership_prunes_the_next_shuffle_on_a_different_key() {
     local.register_parquet("fact", vec![path]).unwrap();
     let workers = TestWorkerCluster::with_storage(2, &cfg, &goose_io::io_storage_provider());
     let tcp = tcp_with_catalog(&local, &workers, 2);
-    let exchange = |spec, key| {
+    let exchange = |spec, key: goose_ir::Expr| {
         Box::new(PhysicalPlan::Exchange {
             input: Box::new(PhysicalPlan::Scan { spec }),
-            partitioning: Partitioning::Hash(vec![col(key)], 2),
+            partitioning: Partitioning::Hash(vec![key], 2),
         })
     };
     let mut lookup = TableScanSpec::new("lookup", schema.clone());
@@ -2312,9 +2319,9 @@ fn committed_scan_membership_prunes_the_next_shuffle_on_a_different_key() {
     }];
     let join = |lookup| PhysicalPlan::HashJoin {
         build_side: Default::default(),
-        left: exchange(lookup, "v"),
-        right: exchange(TableScanSpec::new("fact", schema.clone()), "k"),
-        on: vec![(col("v"), col("k"))],
+        left: exchange(lookup, v_col.clone()),
+        right: exchange(TableScanSpec::new("fact", schema.clone()), k_col.clone()),
+        on: vec![(v_col.clone(), k_col.clone())],
         null_equals_null: vec![],
         join_type: JoinType::Inner,
         filter: None,
@@ -2349,7 +2356,7 @@ fn committed_scan_membership_prunes_the_next_shuffle_on_a_different_key() {
             input: Box::new(source),
             partitioning: Partitioning::Broadcast,
         }),
-        on: vec![(col("k"), col("k"))],
+        on: vec![(k_col.clone(), k_col.clone())],
         null_equals_null: vec![],
         join_type: JoinType::Inner,
         filter: None,
@@ -2361,7 +2368,11 @@ fn committed_scan_membership_prunes_the_next_shuffle_on_a_different_key() {
             input: Box::new(PhysicalPlan::Scan {
                 spec: TableScanSpec::new("dim", schema.clone()),
             }),
-            predicate: goose_ir::binary(col("k"), goose_ir::BinaryOp::Eq, goose_ir::lit(selected)),
+            predicate: goose_ir::binary(
+                k_col.clone(),
+                goose_ir::BinaryOp::Eq,
+                goose_ir::lit(selected),
+            ),
         });
         let (batches, profile) =
             goose_distributed::Coordinator::execute(&chain, tcp.config(), tcp.catalog()).unwrap();
@@ -2390,7 +2401,11 @@ fn committed_scan_membership_prunes_the_next_shuffle_on_a_different_key() {
         },
         |input, _| PhysicalPlan::Filter {
             input: Box::new(input),
-            predicate: goose_ir::binary(col("k"), goose_ir::BinaryOp::GtEq, goose_ir::lit(0i64)),
+            predicate: goose_ir::binary(
+                k_col.clone(),
+                goose_ir::BinaryOp::GtEq,
+                goose_ir::lit(0i64),
+            ),
         },
     );
     let config = ExecutionConfig {
@@ -2648,7 +2663,6 @@ fn eight_worker_filter_pool_keeps_wide_exact_key_range_without_halving() {
     use goose_ir::Partitioning;
     use goose_ir::Schema;
     use goose_ir::TableScanSpec;
-    use goose_ir::col;
 
     let mut cfg = ExecutionConfig::default().with_num_drivers(2);
     cfg.pipeline_overlap_enabled = false;
@@ -2658,7 +2672,10 @@ fn eight_worker_filter_pool_keeps_wide_exact_key_range_without_halving() {
     let schema = Schema::new(vec![
         Field::new("k", DataType::Int64, false),
         Field::new("v", DataType::Int64, true),
-    ]);
+    ])
+    .with_global_ids();
+    let k_col = goose_ir::col_ref(schema.field(0));
+    let v_col = goose_ir::col_ref(schema.field(1));
     let mut base = SessionContext::with_config(cfg.clone());
     // 600,000 rows with `v IS NOT NULL` (0.95 selectivity => 570,000 estimated rows)
     // requests 262,144 words (2 MiB) for KeyRange, while only 2 rows actually pass
@@ -2701,18 +2718,18 @@ fn eight_worker_filter_pool_keeps_wide_exact_key_range_without_halving() {
             input: Box::new(PhysicalPlan::Scan {
                 spec: TableScanSpec::new("probe", schema.clone()),
             }),
-            partitioning: Partitioning::Hash(vec![col("k")], 8),
+            partitioning: Partitioning::Hash(vec![k_col.clone()], 8),
         }),
         right: Box::new(PhysicalPlan::Exchange {
             input: Box::new(PhysicalPlan::Filter {
                 input: Box::new(PhysicalPlan::Scan {
                     spec: TableScanSpec::new("build", schema.clone()),
                 }),
-                predicate: Expr::IsNotNull(Box::new(col("v"))),
+                predicate: Expr::IsNotNull(Box::new(v_col)),
             }),
-            partitioning: Partitioning::Hash(vec![col("k")], 8),
+            partitioning: Partitioning::Hash(vec![k_col.clone()], 8),
         }),
-        on: vec![(col("k"), col("k"))],
+        on: vec![(k_col.clone(), k_col)],
         null_equals_null: vec![],
         join_type: JoinType::Inner,
         filter: None,
@@ -2749,7 +2766,6 @@ fn co_partitioned_probe_takes_a_multi_key_filter_from_its_shuffled_build() {
     use goose_ir::Partitioning;
     use goose_ir::TableScanSpec;
     use goose_ir::binary;
-    use goose_ir::col;
     use goose_ir::lit;
 
     const WORKERS: usize = 4;
@@ -2767,6 +2783,7 @@ fn co_partitioned_probe_takes_a_multi_key_filter_from_its_shuffled_build() {
                 .map(|n| Field::new(*n, DataType::Int64, false))
                 .collect(),
         )
+        .with_global_ids()
     };
     let column = |values: Vec<i64>| {
         values
@@ -2811,10 +2828,15 @@ fn co_partitioned_probe_takes_a_multi_key_filter_from_its_shuffled_build() {
         partsupp.clone(),
         vec![row_batch(&partsupp, &[column(ps_part), column(ps_supp)])],
     );
-    let exchange = |input: PhysicalPlan, key: &str| {
+    let l_partkey = goose_ir::col_ref(lineitem.field(0));
+    let l_suppkey = goose_ir::col_ref(lineitem.field(1));
+    let p_partkey = goose_ir::col_ref(part.field(0));
+    let ps_partkey = goose_ir::col_ref(partsupp.field(0));
+    let ps_suppkey = goose_ir::col_ref(partsupp.field(1));
+    let exchange = |input: PhysicalPlan, key: goose_ir::Expr| {
         Box::new(PhysicalPlan::Exchange {
             input: Box::new(input),
-            partitioning: Partitioning::Hash(vec![col(key)], WORKERS),
+            partitioning: Partitioning::Hash(vec![key], WORKERS),
         })
     };
     let scan = |name: &str, schema: &Schema| PhysicalPlan::Scan {
@@ -2824,9 +2846,9 @@ fn co_partitioned_probe_takes_a_multi_key_filter_from_its_shuffled_build() {
     // the filtered partsupp build has a top-level exchange.
     let left = PhysicalPlan::HashJoin {
         build_side: Default::default(),
-        left: exchange(scan("lineitem", &lineitem), "l_partkey"),
-        right: exchange(scan("part", &part), "p_partkey"),
-        on: vec![(col("l_partkey"), col("p_partkey"))],
+        left: exchange(scan("lineitem", &lineitem), l_partkey.clone()),
+        right: exchange(scan("part", &part), p_partkey.clone()),
+        on: vec![(l_partkey.clone(), p_partkey)],
         null_equals_null: vec![],
         join_type: JoinType::Inner,
         filter: None,
@@ -2836,7 +2858,7 @@ fn co_partitioned_probe_takes_a_multi_key_filter_from_its_shuffled_build() {
     let build = PhysicalPlan::Filter {
         input: Box::new(scan("partsupp", &partsupp)),
         predicate: binary(
-            binary(col("ps_partkey"), BinaryOp::Mod, lit(100i64)),
+            binary(ps_partkey.clone(), BinaryOp::Mod, lit(100i64)),
             BinaryOp::Eq,
             lit(0i64),
         ),
@@ -2844,11 +2866,8 @@ fn co_partitioned_probe_takes_a_multi_key_filter_from_its_shuffled_build() {
     let plan = PhysicalPlan::HashJoin {
         build_side: Default::default(),
         left: Box::new(left),
-        right: exchange(build, "ps_partkey"),
-        on: vec![
-            (col("l_partkey"), col("ps_partkey")),
-            (col("l_suppkey"), col("ps_suppkey")),
-        ],
+        right: exchange(build, ps_partkey.clone()),
+        on: vec![(l_partkey, ps_partkey), (l_suppkey, ps_suppkey)],
         null_equals_null: vec![],
         join_type: JoinType::Inner,
         filter: None,

@@ -238,7 +238,7 @@ fn collected_result_holds_its_memory_across_input_batches() {
 fn subquery_join_charges_build_and_probe_while_both_inputs_are_live() {
     let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
     let mut scan = |table: &str| {
-        let schema = Schema::new(vec![Field::new(table, DataType::Utf8, false)]);
+        let schema = Schema::new(vec![Field::new(table, DataType::Utf8, false)]).with_global_ids();
         let key =
             Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("k".repeat(48 * 1024))])
                 .unwrap();
@@ -249,15 +249,21 @@ fn subquery_join_charges_build_and_probe_while_both_inputs_are_live() {
         );
         LogicalPlan::TableScan(TableScanSpec::new(table, schema))
     };
+    let left_scan = scan("needle");
+    let right_scan = scan("member");
+    let needle_field = left_scan.schema().field(0).clone();
+    let member_field = right_scan.schema().field(0).clone();
+    let present_field =
+        Field::new("present", DataType::Boolean, true).with_id(goose_ir::next_column_id());
     let join = LogicalPlan::Join {
-        left: Box::new(scan("needle")),
-        right: Box::new(scan("member")),
-        kind: goose_ir::JoinKind::mark_in(col("needle"), col("member")),
+        left: Box::new(left_scan),
+        right: Box::new(right_scan),
+        kind: goose_ir::JoinKind::mark_in(
+            goose_ir::col_ref(&needle_field),
+            goose_ir::col_ref(&member_field),
+        ),
         condition: None,
-        schema: Schema::new(vec![
-            Field::new("needle", DataType::Utf8, false),
-            Field::new("present", DataType::Boolean, true),
-        ]),
+        schema: Schema::new(vec![needle_field, present_field.clone()]),
     };
     let config = ExecutionConfig::default().with_num_drivers(1);
     let plan = PhysicalPlanner::new(&config, &catalog).plan(&join).unwrap();
@@ -279,7 +285,7 @@ fn subquery_join_charges_build_and_probe_while_both_inputs_are_live() {
 
     let filtered = LogicalPlan::Filter {
         input: Box::new(join),
-        predicate: goose_ir::unary(goose_ir::UnaryOp::Not, col("present")),
+        predicate: goose_ir::unary(goose_ir::UnaryOp::Not, goose_ir::col_ref(&present_field)),
     };
     let plan = PhysicalPlanner::new(&config, &catalog)
         .plan(&filtered)
@@ -1976,11 +1982,13 @@ fn multi_driver_pull_stream_bounds_inflight_channel_charge_to_one_batch() {
     let left_schema = Schema::new(vec![
         Field::new("lk", DataType::Int64, false),
         Field::new("l_id", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
     let right_schema = Schema::new(vec![
         Field::new("rk", DataType::Int64, false),
         Field::new("r_pad", DataType::Utf8, false),
-    ]);
+    ])
+    .with_global_ids();
 
     let right_rows = 24_000usize;
     let left_rows = 32_768usize;
@@ -2055,12 +2063,9 @@ fn multi_driver_pull_stream_bounds_inflight_channel_charge_to_one_batch() {
             )) as Arc<dyn TableSource>,
         ),
     ]);
-    let joined_schema = Schema::new(vec![
-        Field::new("lk", DataType::Int64, false),
-        Field::new("l_id", DataType::Int64, false),
-        Field::new("rk", DataType::Int64, false),
-        Field::new("r_pad", DataType::Utf8, false),
-    ]);
+    let joined_schema = left_schema.merge(&right_schema);
+    let lk_col = goose_ir::col_ref(left_schema.field(0));
+    let rk_col = goose_ir::col_ref(right_schema.field(0));
     let limit = 1024 * 1024;
     let config = ExecutionConfig::default()
         .with_num_drivers(4)
@@ -2074,7 +2079,7 @@ fn multi_driver_pull_stream_bounds_inflight_channel_charge_to_one_batch() {
             right_schema,
         ))),
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        condition: Some(col("lk").eq(col("rk"))),
+        condition: Some(lk_col.eq(rk_col)),
         schema: joined_schema,
     };
     let plan = PhysicalPlanner::new(&config, &catalog).plan(&join).unwrap();
@@ -3286,7 +3291,7 @@ fn distributed_sort_releases_runs_for_shuffle_decode() {
 #[test]
 fn merge_join_limit_stops_inside_a_spanning_tie_without_spill() {
     let sorted = |name: &str| {
-        let schema = Schema::new(vec![Field::new(name, DataType::Int64, false)]);
+        let schema = Schema::new(vec![Field::new(name, DataType::Int64, false)]).with_global_ids();
         let key = goose_ir::col_ref(schema.field(0));
         let input = PhysicalPlan::Values {
             schema: schema.clone(),

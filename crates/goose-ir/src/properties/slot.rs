@@ -15,7 +15,6 @@
 //! Column-slot resolution, projection remapping, ordering keys, and constant extraction.
 
 use std::borrow::Cow;
-use std::cell::OnceCell;
 use std::collections::HashMap;
 
 use crate::AggFunc;
@@ -26,7 +25,6 @@ use crate::ScalarFunc;
 use crate::ScalarValue;
 use crate::Schema;
 use crate::SortExpr;
-use crate::memo::FastMap;
 use crate::types::ColumnIdIndex;
 use crate::types::ColumnMatch;
 
@@ -83,9 +81,19 @@ std::thread_local! {
     pub static TEST_SLOT_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Bind a column exactly as evaluation does, using authoritative [`ColumnId`] when bound and
-/// rejecting ambiguous bare name matches when unbound.
+/// Bind a column using its authoritative [`ColumnId`].
 pub fn column_slot(e: &Expr, schema: &Schema) -> Option<usize> {
+    let Expr::Column { id, .. } = e else {
+        return None;
+    };
+    #[cfg(feature = "test-utils")]
+    TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + schema.len());
+    schema.unique_index_of_id(*id)
+}
+
+/// Bind a pushed-down scan filter column against an external physical storage schema
+/// (Parquet, Iceberg, `.goose`, or Arrow metadata) whose fields carry no planner [`ColumnId`].
+pub fn physical_column_slot(e: &Expr, physical_schema: &Schema) -> Option<usize> {
     let Expr::Column {
         id,
         qualifier,
@@ -95,36 +103,24 @@ pub fn column_slot(e: &Expr, schema: &Schema) -> Option<usize> {
     else {
         return None;
     };
-    #[cfg(feature = "test-utils")]
-    TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + schema.len());
-    if id.is_bound()
-        && let Some(slot) = schema.match_id(*id)
-    {
-        return slot.unique.then_some(slot.first);
-    }
-    let i = schema.resolve_column(*id, qualifier.as_deref(), name)?;
+    let i = physical_schema.resolve_column(*id, qualifier.as_deref(), name)?;
     let ambiguous = if let Some(q) = qualifier.as_deref() {
-        schema.fields[i + 1..]
+        physical_schema.fields[i + 1..]
             .iter()
             .any(|f| f.qualifier.as_deref() == Some(q) && f.name == *name)
     } else {
-        let field = &schema.fields[i].name;
-        schema.fields[i + 1..].iter().any(|f| &f.name == field)
+        let field = &physical_schema.fields[i].name;
+        physical_schema.fields[i + 1..]
+            .iter()
+            .any(|f| &f.name == field)
     };
     (!ambiguous).then_some(i)
 }
 
-pub(crate) struct NameIndex<'a> {
-    pub(crate) by_name: FastMap<&'a str, ColumnMatch>,
-    pub(crate) by_qualified: FastMap<(&'a str, &'a str), ColumnMatch>,
-}
-
-/// Index the first match used by evaluation and whether it is unique enough
-/// for a rewrite. A duplicate bound ID must never fall back to a name lookup.
+/// O(1) [`ColumnId`] slot index over a [`Schema`].
 pub struct SchemaSlotIndex<'a> {
     schema: &'a Schema,
     by_id: Cow<'a, ColumnIdIndex>,
-    names: OnceCell<NameIndex<'a>>,
 }
 
 impl<'a> SchemaSlotIndex<'a> {
@@ -134,35 +130,7 @@ impl<'a> SchemaSlotIndex<'a> {
         Self {
             schema,
             by_id: schema.column_id_index(),
-            names: OnceCell::new(),
         }
-    }
-
-    pub(crate) fn name_index(&self) -> &NameIndex<'a> {
-        self.names.get_or_init(|| {
-            let mut by_name =
-                FastMap::with_capacity_and_hasher(self.schema.len(), Default::default());
-            let mut by_qualified = FastMap::default();
-            for (first, field) in self.schema.fields.iter().enumerate() {
-                let slot = ColumnMatch {
-                    first,
-                    unique: true,
-                };
-                let duplicate = |s: &mut ColumnMatch| s.unique = false;
-                let name = field.name.as_str();
-                by_name.entry(name).and_modify(duplicate).or_insert(slot);
-                if let Some(q) = field.qualifier.as_deref() {
-                    by_qualified
-                        .entry((q, name))
-                        .and_modify(duplicate)
-                        .or_insert(slot);
-                }
-            }
-            NameIndex {
-                by_name,
-                by_qualified,
-            }
-        })
     }
 
     pub fn schema(&self) -> &'a Schema {
@@ -170,51 +138,23 @@ impl<'a> SchemaSlotIndex<'a> {
     }
 
     pub fn first_by_id(&self, id: ColumnId) -> Option<usize> {
+        #[cfg(feature = "test-utils")]
+        TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + 1);
         self.by_id.get(id).map(|s| s.first)
     }
 
-    fn lookup(&self, id: ColumnId, qualifier: Option<&str>, name: &str) -> Option<ColumnMatch> {
+    fn lookup_id(&self, id: ColumnId) -> Option<ColumnMatch> {
         #[cfg(feature = "test-utils")]
         TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + 1);
-        if id.is_bound() {
-            if let Some(slot) = self.by_id.get(id) {
-                return Some(slot);
-            }
-            if self.by_id.bound_count() == self.schema.len() {
-                return None;
-            }
-        }
-        let names = self.name_index();
-        let slot = if let Some(q) = qualifier {
-            *names.by_qualified.get(&(q, name))?
-        } else {
-            *names.by_name.get(name)?
-        };
-        (!id.is_bound() || !self.schema.field(slot.first).id.is_bound()).then_some(slot)
-    }
-
-    /// Same first match as [`Schema::resolve_column`], including ID-less fallback.
-    pub fn resolve_column(
-        &self,
-        id: ColumnId,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Option<usize> {
-        self.lookup(id, qualifier, name).map(|slot| slot.first)
+        self.by_id.get(id)
     }
 
     /// Indexed equivalent of [`column_slot`].
     pub fn unique_slot(&self, expr: &Expr) -> Option<usize> {
-        let Expr::Column {
-            id,
-            qualifier,
-            name,
-            ..
-        } = expr
-        else {
+        let Expr::Column { id, .. } = expr else {
             return None;
         };
-        let slot = self.lookup(*id, qualifier.as_deref(), name)?;
+        let slot = self.lookup_id(*id)?;
         slot.unique.then_some(slot.first)
     }
 
@@ -257,7 +197,7 @@ fn replay_slots(producer: &Schema, consumer: &Schema, physical: bool) -> Vec<Opt
     let mut first = vec![None; producer.len()];
     for field in &consumer.fields {
         let source = index
-            .lookup(field.column_id(), None, &field.name)
+            .lookup_id(field.column_id())
             .filter(|s| s.unique && producer.field(s.first).data_type == field.data_type)
             .map(|s| s.first)
             .filter(|&i| {
@@ -273,8 +213,7 @@ fn replay_slots(producer: &Schema, consumer: &Schema, physical: bool) -> Vec<Opt
     slots
 }
 
-/// Build a reference only when it resolves uniquely back to the requested slot.
-/// Keep the usual bare spelling when possible and qualify ID-less name collisions.
+/// Build a reference only when its [`ColumnId`] resolves uniquely back to the requested slot.
 pub fn resolved_col_ref(schema: &Schema, i: usize) -> Option<Expr> {
     checked_col_ref(schema, i, |e| column_slot(e, schema))
 }
@@ -286,18 +225,7 @@ fn checked_col_ref(
 ) -> Option<Expr> {
     let field = schema.fields.get(i)?;
     let bare = crate::col_ref(field);
-    if resolve(&bare) == Some(i) {
-        return Some(bare);
-    }
-    if field.column_id().is_bound() {
-        return None;
-    }
-    let qualified = crate::col_typed(
-        Some(field.qualifier.clone()?),
-        &field.name,
-        field.data_type.clone(),
-    );
-    (resolve(&qualified) == Some(i)).then_some(qualified)
+    (resolve(&bare) == Some(i)).then_some(bare)
 }
 
 // Amortize the index over repeated references in a wide projection. Small

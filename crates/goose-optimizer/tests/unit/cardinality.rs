@@ -481,7 +481,6 @@ fn foreign_key_overlap_requires_filtered_key_and_bounds_the_fact() {
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::TableScanSpec;
-    use goose_ir::col;
     let stats = MockStats::default().with_ndvs([
         ("fact", "k", 100),
         ("unique", "k", 10_000),
@@ -490,14 +489,18 @@ fn foreign_key_overlap_requires_filtered_key_and_bounds_the_fact() {
     let scan = |t| {
         LogicalPlan::TableScan(TableScanSpec::new(
             t,
-            Schema::new(vec![Field::new("k", DataType::Int64, false)]),
+            Schema::new(vec![
+                Field::new("k", DataType::Int64, false).with_id(goose_ir::next_column_id()),
+            ]),
         ))
     };
     let (f, d, n) = (scan("fact"), scan("unique"), scan("nonunique"));
-    let key = col("k");
+    let fk = goose_ir::col_ref(f.schema().field(0));
+    let dk = goose_ir::col_ref(d.schema().field(0));
+    let nk = goose_ir::col_ref(n.schema().field(0));
     let fact = (
         &f,
-        &key,
+        &fk,
         CardinalityEstimate {
             base_rows: 1_000_000.,
             est_rows: 400_000.,
@@ -508,16 +511,16 @@ fn foreign_key_overlap_requires_filtered_key_and_bounds_the_fact() {
         est_rows: 10.,
     };
     assert_eq!(
-        foreign_key_estimate(fact, (&d, &key, dim), 400., &stats),
+        foreign_key_estimate(fact, (&d, &dk, dim), 400., &stats),
         Some(4_000.)
     );
-    assert!(foreign_key_estimate(fact, (&n, &key, dim), 400., &stats).is_none());
+    assert!(foreign_key_estimate(fact, (&n, &nk, dim), 400., &stats).is_none());
     assert!(
         foreign_key_estimate(
             fact,
             (
                 &d,
-                &key,
+                &dk,
                 CardinalityEstimate {
                     est_rows: 10_000.,
                     ..dim

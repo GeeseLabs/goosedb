@@ -209,14 +209,9 @@ pub(crate) fn is_positional_distinct_aggregate(plan: &LogicalPlan) -> bool {
     group_exprs.iter().enumerate().all(|(i, expr)| {
         matches!(
             expr,
-            Expr::Column {
-                id,
-                name,
-                qualifier,
-                ..
-            } if match &index {
-                Some(idx) => idx.resolve_column(*id, qualifier.as_deref(), name) == Some(i),
-                None => input_schema.resolve_column(*id, qualifier.as_deref(), name) == Some(i),
+            Expr::Column { id, .. } if match &index {
+                Some(idx) => idx.first_by_id(*id) == Some(i),
+                None => input_schema.index_of_id(*id) == Some(i),
             }
         )
     })

@@ -55,12 +55,12 @@ const S: usize = 4;
 
 fn schema() -> Schema {
     Schema::new(vec![
-        Field::new("seq", DataType::Int64, false),
-        Field::new("k", DataType::Int64, true),
-        Field::new("grp", DataType::Int64, false),
-        Field::new("f", DataType::Float64, true),
-        Field::new("s", DataType::Utf8, false),
-        Field::new("payload", DataType::Utf8, false),
+        Field::new("seq", DataType::Int64, false).with_id(goose_ir::ColumnId(1)),
+        Field::new("k", DataType::Int64, true).with_id(goose_ir::ColumnId(2)),
+        Field::new("grp", DataType::Int64, false).with_id(goose_ir::ColumnId(3)),
+        Field::new("f", DataType::Float64, true).with_id(goose_ir::ColumnId(4)),
+        Field::new("s", DataType::Utf8, false).with_id(goose_ir::ColumnId(5)),
+        Field::new("payload", DataType::Utf8, false).with_id(goose_ir::ColumnId(6)),
     ])
 }
 
@@ -520,7 +520,7 @@ fn topn_scan_schedule_checks_cancellation_every_256_splits() {
     use goose_vector::IoMorsel;
     use goose_vector::ScanMorsels;
 
-    let schema = Schema::new(vec![Field::new("seq", DataType::Int64, false)]);
+    let schema = Schema::new(vec![Field::new("seq", DataType::Int64, false)]).with_global_ids();
     let rows: i64 = 1_200;
     let values: Vec<_> = (0..rows)
         .map(|i| ScalarValue::Int64((i * 7_919) % rows))

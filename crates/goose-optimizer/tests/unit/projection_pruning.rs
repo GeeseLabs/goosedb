@@ -168,7 +168,7 @@ fn wide_cte_replay_indexes_the_producer_once_only_when_narrowing() {
         assert!(inputs.iter().all(|p| p.schema_ref().len() == WIDTH / 2));
         let work = TEST_REPLAY_FIELDS.get() + TEST_PRUNE_FIELD_COMPARISONS.get();
         // The extra pass over Values builds the producer projection.
-        assert_eq!(work, if values { 31 * WIDTH } else { 30 * WIDTH });
+        assert_eq!(work, if values { 29 * WIDTH } else { 28 * WIDTH });
     }
 }
 

@@ -206,27 +206,29 @@ fn column_identity_prefers_bound_ids_over_spelling() {
         bound(1, "a", "x"),
         col_typed(Some("a".into()), "x", DataType::Int64)
     );
-    assert_ne!(col("x"), col_typed(Some("a".into()), "x", DataType::Null));
-    assert_ne!(col("x"), col("y"));
     assert_eq!(col("x"), typed("x", DataType::Utf8));
+    assert_eq!(hash_of(&col("x")), hash_of(&typed("x", DataType::Utf8)));
+    assert_ne!(col("x"), col("y"));
+    assert_ne!(col("x"), qualified_col("a", "x"));
 
-    let outer = |depth, nullable| Expr::OuterColumn {
-        id: ColumnId::UNBOUND,
+    let outer = |id, depth, nullable| Expr::OuterColumn {
+        id: ColumnId(id),
         qualifier: None,
         name: "x".into(),
         data_type: DataType::Int64,
         nullable,
         depth,
     };
-    assert_eq!(outer(1, true), outer(1, false));
-    assert_eq!(hash_of(&outer(1, true)), hash_of(&outer(1, false)));
-    assert_ne!(outer(1, true), outer(2, true));
-    assert_ne!(outer(1, true), col("x"));
-    assert!(!outer(1, false).nullable(&Schema::empty()));
-    assert!(outer(1, true).nullable(&Schema::empty()));
-    assert_eq!(outer(1, true).get_type(), DataType::Int64);
+    assert_eq!(outer(1, 1, true), outer(1, 1, false));
+    assert_eq!(hash_of(&outer(1, 1, true)), hash_of(&outer(1, 1, false)));
+    assert_ne!(outer(1, 1, true), outer(2, 1, true));
+    assert_ne!(outer(1, 1, true), outer(1, 2, true));
+    assert_ne!(outer(1, 1, true), bound(1, "a", "x"));
+    assert!(!outer(1, 1, false).nullable(&Schema::empty()));
+    assert!(outer(1, 1, true).nullable(&Schema::empty()));
+    assert_eq!(outer(1, 1, true).get_type(), DataType::Int64);
     assert_eq!(
-        outer(1, true).data_type(&Schema::empty()),
+        outer(1, 1, true).data_type(&Schema::empty()),
         Ok(DataType::Int64)
     );
 }
@@ -474,7 +476,7 @@ fn output_names_and_fields_cover_modifiers() {
     );
 
     let by_name = col("a").to_field(&schema).expect("field");
-    assert_eq!(by_name.column_id(), ColumnId(7));
+    assert_eq!(by_name.column_id(), ColumnId::UNBOUND);
     let by_id = col_with_id(ColumnId(7), None, "a", DataType::Int64)
         .to_named_field(&schema, "renamed")
         .expect("field");
@@ -661,12 +663,14 @@ fn operator_classification_tables() {
     assert_eq!(AggFunc::ArgMin.partial_width(), 2);
     assert_eq!(AggFunc::Min.partial_width(), 1);
 
-    let order = [SortExpr::new(col("x"), true, false)];
-    assert!(AggFunc::Mode.valid_ordered_set(&[col("x")], &order));
-    assert!(!AggFunc::Mode.valid_ordered_set(&[col("y")], &order));
-    assert!(!AggFunc::Mode.valid_ordered_set(&[col("x")], &[]));
-    assert!(!AggFunc::PercentileDisc.valid_ordered_set(&[col("x")], &order));
-    assert!(AggFunc::PercentileDisc.valid_ordered_set(&[col("x"), lit(0.5_f64)], &order));
+    let x = col_with_id(ColumnId(1), None, "x", DataType::Int64);
+    let y = col_with_id(ColumnId(2), None, "y", DataType::Int64);
+    let order = [SortExpr::new(x.clone(), true, false)];
+    assert!(AggFunc::Mode.valid_ordered_set(std::slice::from_ref(&x), &order));
+    assert!(!AggFunc::Mode.valid_ordered_set(&[y], &order));
+    assert!(!AggFunc::Mode.valid_ordered_set(std::slice::from_ref(&x), &[]));
+    assert!(!AggFunc::PercentileDisc.valid_ordered_set(std::slice::from_ref(&x), &order));
+    assert!(AggFunc::PercentileDisc.valid_ordered_set(&[x, lit(0.5_f64)], &order));
     assert!(AggFunc::Count.valid_ordered_set(&[], &[]));
 }
 

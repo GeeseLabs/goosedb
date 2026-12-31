@@ -22,6 +22,7 @@ use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
 use goose_ir::TableScanSpec;
 use goose_ir::col;
+use goose_ir::col_ref;
 use goose_ir::stats::CardinalityEstimate;
 use goose_ir::stats::Estimate;
 use goose_ir::stats::Provenance;
@@ -61,6 +62,15 @@ fn an_inner_join_delivers_hash_keys_from_both_sides() {
     );
 }
 
+fn bound_edge(leaves: &[LogicalPlan], l: usize, r: usize, lk: &str, rk: &str) -> EquiEdge {
+    EquiEdge {
+        left_leaf: l,
+        right_leaf: r,
+        left_expr: col_ref(leaves[l].schema().field_by_name(lk).unwrap()),
+        right_expr: col_ref(leaves[r].schema().field_by_name(rk).unwrap()),
+    }
+}
+
 #[test]
 fn additional_witness_can_save_a_later_repartition_under_the_same_cost_model() {
     let scans = [
@@ -76,7 +86,10 @@ fn additional_witness_can_save_a_later_repartition_under_the_same_cost_model() {
                 name,
                 Schema::new(
                     cols.into_iter()
-                        .map(|column| Field::new(column, DataType::Int64, true))
+                        .map(|column| {
+                            Field::new(column, DataType::Int64, true)
+                                .with_id(goose_ir::next_column_id())
+                        })
                         .collect(),
                 ),
             ))
@@ -84,12 +97,7 @@ fn additional_witness_can_save_a_later_repartition_under_the_same_cost_model() {
         .collect();
     let edges: Vec<_> = [(1, "x", "a"), (2, "y", "b"), (3, "x", "c")]
         .into_iter()
-        .map(|(i, l, r)| EquiEdge {
-            left_leaf: 0,
-            right_leaf: i,
-            left_expr: col(l),
-            right_expr: col(r),
-        })
+        .map(|(i, l, r)| bound_edge(&leaves, 0, i, l, r))
         .collect();
     let ests: Vec<_> = [4., 4., 4., 10.]
         .into_iter()
@@ -338,18 +346,8 @@ fn layout_rejects_type_coerced_keys_and_disjoint_key_graphs() {
         scan_plan("c", &[("k2", DataType::Int64)]),
     ];
     let disjoint_edges = vec![
-        EquiEdge {
-            left_leaf: 0,
-            right_leaf: 1,
-            left_expr: col("k1"),
-            right_expr: col("k1"),
-        },
-        EquiEdge {
-            left_leaf: 1,
-            right_leaf: 2,
-            left_expr: col("k2"),
-            right_expr: col("k2"),
-        },
+        bound_edge(&disjoint_leaves, 0, 1, "k1", "k1"),
+        bound_edge(&disjoint_leaves, 1, 2, "k2", "k2"),
     ];
     let ests: Vec<_> = [100., 100., 100.]
         .into_iter()
@@ -369,18 +367,8 @@ fn layout_rejects_type_coerced_keys_and_disjoint_key_graphs() {
         scan_plan("d2", &[("k2", DataType::Int64)]),
     ];
     let coerced_edges = vec![
-        EquiEdge {
-            left_leaf: 0,
-            right_leaf: 1,
-            left_expr: col("k"),
-            right_expr: col("k1"),
-        },
-        EquiEdge {
-            left_leaf: 0,
-            right_leaf: 2,
-            left_expr: col("k"),
-            right_expr: col("k2"),
-        },
+        bound_edge(&coerced_leaves, 0, 1, "k", "k1"),
+        bound_edge(&coerced_leaves, 0, 2, "k", "k2"),
     ];
     let (_, coerced_rows) = subset_estimates(&ests, &coerced_edges);
     assert!(Layout::new(&coerced_leaves, &coerced_edges, &coerced_rows, network).is_none());
@@ -398,30 +386,10 @@ fn composite_crossing_edges_and_multi_witness_frontier_are_monotone_and_determin
         scan_plan("d3", &[("c2", DataType::Int64)]),
     ];
     let edges = vec![
-        EquiEdge {
-            left_leaf: 0,
-            right_leaf: 1,
-            left_expr: col("k1"),
-            right_expr: col("a1"),
-        },
-        EquiEdge {
-            left_leaf: 0,
-            right_leaf: 1,
-            left_expr: col("k2"),
-            right_expr: col("a2"),
-        },
-        EquiEdge {
-            left_leaf: 0,
-            right_leaf: 2,
-            left_expr: col("k1"),
-            right_expr: col("b1"),
-        },
-        EquiEdge {
-            left_leaf: 0,
-            right_leaf: 3,
-            left_expr: col("k2"),
-            right_expr: col("c2"),
-        },
+        bound_edge(&leaves, 0, 1, "k1", "a1"),
+        bound_edge(&leaves, 0, 1, "k2", "a2"),
+        bound_edge(&leaves, 0, 2, "k1", "b1"),
+        bound_edge(&leaves, 0, 3, "k2", "c2"),
     ];
     let ests: Vec<_> = [1_000., 500., 800., 600.]
         .into_iter()
@@ -487,12 +455,7 @@ fn eight_table_star_graph_partitioned_search_and_join_reorder_consistency() {
     ];
     let edges: Vec<_> = edge_specs
         .iter()
-        .map(|&(i, lk, rk)| EquiEdge {
-            left_leaf: 0,
-            right_leaf: i,
-            left_expr: col(lk),
-            right_expr: col(rk),
-        })
+        .map(|&(i, lk, rk)| bound_edge(&leaves, 0, i, lk, rk))
         .collect();
     let ests: Vec<_> = [50_000., 50., 20_000., 100., 15_000., 200., 8_000., 12_000.]
         .into_iter()
@@ -645,11 +608,14 @@ fn ten_and_twelve_table_snowflake_graphs_preserve_all_leaves_and_schema() {
         })
         .collect();
     let edges9: Vec<_> = (1..9usize)
-        .map(|i| EquiEdge {
-            left_leaf: 0,
-            right_leaf: i,
-            left_expr: col(if i % 2 == 0 { "k0" } else { "k1" }),
-            right_expr: col(format!("c{i}")),
+        .map(|i| {
+            bound_edge(
+                &leaves9,
+                0,
+                i,
+                if i % 2 == 0 { "k0" } else { "k1" },
+                &format!("c{i}"),
+            )
         })
         .collect();
     let ests9: Vec<_> = [
@@ -969,30 +935,10 @@ fn composite_three_way_and_subset_joins_exploit_hash_colocation_in_dp() {
         scan_plan("c", &[("c1", DataType::Int64), ("c2", DataType::Int64)]),
     ];
     let edges_comp = vec![
-        EquiEdge {
-            left_leaf: 0,
-            right_leaf: 1,
-            left_expr: col("a1"),
-            right_expr: col("b1"),
-        },
-        EquiEdge {
-            left_leaf: 0,
-            right_leaf: 1,
-            left_expr: col("a2"),
-            right_expr: col("b2"),
-        },
-        EquiEdge {
-            left_leaf: 1,
-            right_leaf: 2,
-            left_expr: col("b1"),
-            right_expr: col("c1"),
-        },
-        EquiEdge {
-            left_leaf: 1,
-            right_leaf: 2,
-            left_expr: col("b2"),
-            right_expr: col("c2"),
-        },
+        bound_edge(&leaves_comp, 0, 1, "a1", "b1"),
+        bound_edge(&leaves_comp, 0, 1, "a2", "b2"),
+        bound_edge(&leaves_comp, 1, 2, "b1", "c1"),
+        bound_edge(&leaves_comp, 1, 2, "b2", "c2"),
     ];
     let ests_comp: Vec<_> = [10_000., 10_000., 10_000.]
         .into_iter()
@@ -1034,24 +980,9 @@ fn composite_three_way_and_subset_joins_exploit_hash_colocation_in_dp() {
         scan_plan("d2", &[("b1", DataType::Int64)]),
     ];
     let edges_sub = vec![
-        EquiEdge {
-            left_leaf: 0,
-            right_leaf: 1,
-            left_expr: col("k1"),
-            right_expr: col("a1"),
-        },
-        EquiEdge {
-            left_leaf: 0,
-            right_leaf: 1,
-            left_expr: col("k2"),
-            right_expr: col("a2"),
-        },
-        EquiEdge {
-            left_leaf: 1,
-            right_leaf: 2,
-            left_expr: col("a1"),
-            right_expr: col("b1"),
-        },
+        bound_edge(&leaves_sub, 0, 1, "k1", "a1"),
+        bound_edge(&leaves_sub, 0, 1, "k2", "a2"),
+        bound_edge(&leaves_sub, 1, 2, "a1", "b1"),
     ];
     // Equal-sized leaves make (fact ⋈ d1) and (d1 ⋈ d2) identical on local join_work,
     // so subset hash alignment decisively picks the tree that joins d1 and d2 first.

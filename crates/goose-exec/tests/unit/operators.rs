@@ -684,7 +684,11 @@ fn unique_final_agg_passthrough_bypasses_when_unique_and_falls_back_on_duplicate
         Field::new("fk", DataType::Int64, true),
         Field::new("yr", DataType::Int32, false),
         Field::new("amt", DataType::Float64, true),
-    ]);
+    ])
+    .with_global_ids();
+    let fk_col = goose_ir::col_ref(fact_schema.field(0));
+    let yr_col = goose_ir::col_ref(fact_schema.field(1));
+    let amt_col = goose_ir::col_ref(fact_schema.field(2));
     let fact_batch = batch(vec![
         (
             "fk",
@@ -725,7 +729,10 @@ fn unique_final_agg_passthrough_bypasses_when_unique_and_falls_back_on_duplicate
         let dim_schema = Schema::new(vec![
             Field::new("sk", DataType::Int64, false),
             Field::new("cid", DataType::Utf8, true),
-        ]);
+        ])
+        .with_global_ids();
+        let sk_col = goose_ir::col_ref(dim_schema.field(0));
+        let cid_col = goose_ir::col_ref(dim_schema.field(1));
         let dim_batch = batch(vec![
             (
                 "sk",
@@ -753,7 +760,7 @@ fn unique_final_agg_passthrough_bypasses_when_unique_and_falls_back_on_duplicate
         );
         let avg_expr = Expr::Aggregate {
             func: AggFunc::Avg,
-            args: vec![col("amt")],
+            args: vec![amt_col.clone()],
 
             order_by: Vec::new(),
             distinct: false,
@@ -763,16 +770,18 @@ fn unique_final_agg_passthrough_bypasses_when_unique_and_falls_back_on_duplicate
             limit: None,
         };
         let partial_schema = Schema::new(vec![
-            Field::new("fk", DataType::Int64, true),
-            Field::new("yr", DataType::Int32, false),
-            Field::new("__avg_sum_0", DataType::Float64, true),
-            Field::new("__avg_cnt_0", DataType::Int64, false),
+            fact_schema.field(0).clone(),
+            fact_schema.field(1).clone(),
+            Field::new("__avg_sum_0", DataType::Float64, true).with_id(goose_ir::next_column_id()),
+            Field::new("__avg_cnt_0", DataType::Int64, false).with_id(goose_ir::next_column_id()),
         ]);
+        let avg_sum_col = goose_ir::col_ref(partial_schema.field(2));
+        let avg_cnt_col = goose_ir::col_ref(partial_schema.field(3));
         let partial = PhysicalPlan::HashAgg {
             input: Box::new(PhysicalPlan::Scan {
                 spec: TableScanSpec::new("fact", fact_schema.clone()),
             }),
-            group_exprs: vec![col("fk"), col("yr")],
+            group_exprs: vec![fk_col.clone(), yr_col.clone()],
             aggr_exprs: vec![avg_expr.clone()],
             mode: HashAggMode::Partial,
             default_groups: vec![],
@@ -787,7 +796,7 @@ fn unique_final_agg_passthrough_bypasses_when_unique_and_falls_back_on_duplicate
                 spec: TableScanSpec::new("dim", dim_schema),
             }),
             join_type: JoinType::Inner,
-            on: vec![(col("fk"), col("sk"))],
+            on: vec![(fk_col.clone(), sk_col.clone())],
             filter: None,
             schema: join_schema,
             null_equals_null: Vec::new(),
@@ -795,65 +804,73 @@ fn unique_final_agg_passthrough_bypasses_when_unique_and_falls_back_on_duplicate
         };
         // Keep two copies of a partial key here, then drop the first one. Both
         // copies retain its provenance through a verified unique build.
-        let join = if include_sk_in_final {
+        let (join, yr_out_col) = if include_sk_in_final {
             let mut schema = join.schema();
-            let mut exprs: Vec<_> = schema.fields.iter().map(|f| col(&f.name)).collect();
-            exprs.push(col("yr"));
-            schema
-                .fields
-                .push(Field::new("year_again", DataType::Int32, false));
-            PhysicalPlan::Project {
-                input: Box::new(join),
-                exprs,
-                schema,
-            }
-        } else {
-            join
-        };
-        let (proj_exprs, proj_schema, final_groups, final_schema) = if include_sk_in_final {
+            let mut exprs: Vec<_> = schema.fields.iter().map(goose_ir::col_ref).collect();
+            exprs.push(yr_col.clone());
+            let year_again_field = Field::new("year_again", DataType::Int32, false)
+                .with_id(goose_ir::next_column_id());
+            let year_again_col = goose_ir::col_ref(&year_again_field);
+            schema.fields.push(year_again_field);
             (
-                vec![
-                    col("sk"),
-                    col("cid"),
-                    col("year_again"),
-                    col("__avg_sum_0"),
-                    col("__avg_cnt_0"),
-                ],
-                Schema::new(vec![
-                    Field::new("sk", DataType::Int64, false),
-                    Field::new("cid", DataType::Utf8, true),
-                    Field::new("yr", DataType::Int32, false),
-                    Field::new("__avg_sum_0", DataType::Float64, true),
-                    Field::new("__avg_cnt_0", DataType::Int64, false),
-                ]),
-                vec![col("sk"), col("cid"), col("yr")],
-                Schema::new(vec![
-                    Field::new("sk", DataType::Int64, false),
-                    Field::new("cid", DataType::Utf8, true),
-                    Field::new("yr", DataType::Int32, false),
-                    Field::new("avg_amt", DataType::Float64, true),
-                ]),
+                PhysicalPlan::Project {
+                    input: Box::new(join),
+                    exprs,
+                    schema,
+                },
+                year_again_col,
             )
         } else {
+            (join, yr_col.clone())
+        };
+        let (proj_exprs, proj_schema, final_groups, final_schema) = if include_sk_in_final {
+            let ps = Schema::new(vec![
+                Field::new("sk", DataType::Int64, false),
+                Field::new("cid", DataType::Utf8, true),
+                Field::new("yr", DataType::Int32, false),
+                Field::new("__avg_sum_0", DataType::Float64, true),
+                Field::new("__avg_cnt_0", DataType::Int64, false),
+            ])
+            .with_global_ids();
+            let fg = vec![
+                goose_ir::col_ref(ps.field(0)),
+                goose_ir::col_ref(ps.field(1)),
+                goose_ir::col_ref(ps.field(2)),
+            ];
+            let fs = Schema::new(vec![
+                ps.field(0).clone(),
+                ps.field(1).clone(),
+                ps.field(2).clone(),
+                Field::new("avg_amt", DataType::Float64, true).with_id(goose_ir::next_column_id()),
+            ]);
             (
-                vec![
-                    col("cid"),
-                    col("yr"),
-                    col("__avg_sum_0"),
-                    col("__avg_cnt_0"),
-                ],
-                Schema::new(vec![
-                    Field::new("cid", DataType::Utf8, true),
-                    Field::new("yr", DataType::Int32, false),
-                    Field::new("__avg_sum_0", DataType::Float64, true),
-                    Field::new("__avg_cnt_0", DataType::Int64, false),
-                ]),
-                vec![col("cid"), col("yr")],
-                Schema::new(vec![
-                    Field::new("cid", DataType::Utf8, true),
-                    Field::new("yr", DataType::Int32, false),
-                    Field::new("avg_amt", DataType::Float64, true),
-                ]),
+                vec![sk_col, cid_col, yr_out_col, avg_sum_col, avg_cnt_col],
+                ps,
+                fg,
+                fs,
+            )
+        } else {
+            let ps = Schema::new(vec![
+                Field::new("cid", DataType::Utf8, true),
+                Field::new("yr", DataType::Int32, false),
+                Field::new("__avg_sum_0", DataType::Float64, true),
+                Field::new("__avg_cnt_0", DataType::Int64, false),
+            ])
+            .with_global_ids();
+            let fg = vec![
+                goose_ir::col_ref(ps.field(0)),
+                goose_ir::col_ref(ps.field(1)),
+            ];
+            let fs = Schema::new(vec![
+                ps.field(0).clone(),
+                ps.field(1).clone(),
+                Field::new("avg_amt", DataType::Float64, true).with_id(goose_ir::next_column_id()),
+            ]);
+            (
+                vec![cid_col, yr_out_col, avg_sum_col, avg_cnt_col],
+                ps,
+                fg,
+                fs,
             )
         };
         let proj = PhysicalPlan::Project {
@@ -961,7 +978,7 @@ fn merge_join_limit_never_evaluates_later_residual_errors() {
     use goose_ir::lit;
 
     let side = |name: &str| {
-        let schema = Schema::new(vec![Field::new(name, DataType::Int64, false)]);
+        let schema = Schema::new(vec![Field::new(name, DataType::Int64, false)]).with_global_ids();
         let key = col_ref(schema.field(0));
         let plan = PhysicalPlan::Sort {
             input: Box::new(PhysicalPlan::Values {

@@ -411,14 +411,14 @@ fn drain_and_unify_rollup_input_handles_multi_dict_flat_tail_nulls_and_tight_poo
     let schema = Schema::new(vec![
         goose_ir::Field::new("cat", DataType::Utf8, true),
         goose_ir::Field::new("amt", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
+    let cat = goose_ir::col_ref(schema.field(0));
+    let amt = goose_ir::col_ref(schema.field(1));
     let schema_arc = Arc::new(schema.clone());
     let projections = vec![
-        vec![goose_ir::col("cat"), goose_ir::col("amt")],
-        vec![
-            Expr::Literal(ScalarValue::Null(DataType::Utf8)),
-            goose_ir::col("amt"),
-        ],
+        vec![cat, amt.clone()],
+        vec![Expr::Literal(ScalarValue::Null(DataType::Utf8)), amt],
     ];
     let defaults = vec![vec![ScalarValue::Null(DataType::Utf8)]];
 

@@ -120,11 +120,15 @@ fn c3_hash_join_build_barrier_pipelined_probe_tcp() {
     let probe_schema = Schema::new(vec![
         Field::new("pk", DataType::Int64, false),
         Field::new("pv", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
     let build_schema = Schema::new(vec![
         Field::new("bk", DataType::Int64, false),
         Field::new("bv", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
+    let pk_col = goose_ir::col_ref(probe_schema.field(0));
+    let bk_col = goose_ir::col_ref(build_schema.field(0));
 
     let mut probe_batches = Vec::new();
     for chunk in 0..8i64 {
@@ -158,12 +162,7 @@ fn c3_hash_join_build_barrier_pipelined_probe_tcp() {
         )),
     );
 
-    let join_schema = Schema::new(vec![
-        Field::new("pk", DataType::Int64, false),
-        Field::new("pv", DataType::Int64, false),
-        Field::new("bk", DataType::Int64, false),
-        Field::new("bv", DataType::Int64, false),
-    ]);
+    let join_schema = probe_schema.merge(&build_schema);
 
     // 1. Broadcast build barrier + pipelined RoundRobin probe.
     let bcast_join = PhysicalPlan::HashJoin {
@@ -179,7 +178,7 @@ fn c3_hash_join_build_barrier_pipelined_probe_tcp() {
             }),
             partitioning: Partitioning::Broadcast,
         }),
-        on: vec![(col("pk"), col("bk"))],
+        on: vec![(pk_col.clone(), bk_col.clone())],
         null_equals_null: vec![],
         join_type: JoinType::Inner,
         filter: None,
@@ -194,15 +193,15 @@ fn c3_hash_join_build_barrier_pipelined_probe_tcp() {
             input: Box::new(PhysicalPlan::Scan {
                 spec: TableScanSpec::new("probe_t", probe_schema.clone()),
             }),
-            partitioning: Partitioning::Hash(vec![col("pk")], 2),
+            partitioning: Partitioning::Hash(vec![pk_col.clone()], 2),
         }),
         right: Box::new(PhysicalPlan::Exchange {
             input: Box::new(PhysicalPlan::Scan {
                 spec: TableScanSpec::new("build_t", build_schema.clone()),
             }),
-            partitioning: Partitioning::Hash(vec![col("bk")], 2),
+            partitioning: Partitioning::Hash(vec![bk_col.clone()], 2),
         }),
-        on: vec![(col("pk"), col("bk"))],
+        on: vec![(pk_col.clone(), bk_col.clone())],
         null_equals_null: vec![],
         join_type: JoinType::Inner,
         filter: None,
@@ -218,7 +217,7 @@ fn c3_hash_join_build_barrier_pipelined_probe_tcp() {
         right: Box::new(PhysicalPlan::Scan {
             spec: TableScanSpec::new("build_t", build_schema.clone()),
         }),
-        on: vec![(col("pk"), col("bk"))],
+        on: vec![(pk_col, bk_col)],
         null_equals_null: vec![],
         join_type: JoinType::Inner,
         filter: None,
@@ -269,7 +268,11 @@ fn c3_skewed_hash_agg_final_single_and_distinct_tcp() {
         Field::new("k", DataType::Int64, true),
         Field::new("cnt", DataType::Int64, false),
         Field::new("val", DataType::Float64, true),
-    ]);
+    ])
+    .with_global_ids();
+    let k_col = goose_ir::col_ref(schema.field(0));
+    let cnt_col = goose_ir::col_ref(schema.field(1));
+    let val_col = goose_ir::col_ref(schema.field(2));
 
     // Build heavily skewed input: 36 chunks x 512 rows where 85% of rows share k=7 or k=NULL,
     // plus 200 distinct light keys spread across all hash buckets.
@@ -319,19 +322,19 @@ fn c3_skewed_hash_agg_final_single_and_distinct_tcp() {
 
     // 1. Skewed HashAgg(Final): COUNT(*) + SUM(Float64) + MIN(Float64) + MAX(Float64)
     let final_schema = Schema::new(vec![
-        Field::new("k", DataType::Int64, true),
-        Field::new("c", DataType::Int64, false),
-        Field::new("s", DataType::Float64, true),
+        schema.field(0).clone(),
+        Field::new("c", DataType::Int64, false).with_id(goose_ir::next_column_id()),
+        Field::new("s", DataType::Float64, true).with_id(goose_ir::next_column_id()),
     ]);
     let final_plan = PhysicalPlan::HashAgg {
         input: Box::new(PhysicalPlan::Exchange {
             input: Box::new(PhysicalPlan::Scan {
                 spec: TableScanSpec::new("skew_agg_t", schema.clone()),
             }),
-            partitioning: Partitioning::Hash(vec![col("k")], 3),
+            partitioning: Partitioning::Hash(vec![k_col.clone()], 3),
         }),
-        group_exprs: vec![col("k")],
-        aggr_exprs: vec![count_star(), sum(col("val"))],
+        group_exprs: vec![k_col.clone()],
+        aggr_exprs: vec![count_star(), sum(val_col.clone())],
         default_groups: vec![],
         default_key_positions: vec![],
         mode: HashAggMode::Final,
@@ -354,14 +357,14 @@ fn c3_skewed_hash_agg_final_single_and_distinct_tcp() {
 
     // 2. Skewed HashAgg(Single): COUNT(*) + SUM(Int64) + AVG(Float64)
     let single_schema = Schema::new(vec![
-        Field::new("k", DataType::Int64, true),
-        Field::new("c", DataType::Int64, false),
-        Field::new("s", DataType::Int64, true),
-        Field::new("a", DataType::Float64, true),
+        schema.field(0).clone(),
+        Field::new("c", DataType::Int64, false).with_id(goose_ir::next_column_id()),
+        Field::new("s", DataType::Int64, true).with_id(goose_ir::next_column_id()),
+        Field::new("a", DataType::Float64, true).with_id(goose_ir::next_column_id()),
     ]);
     let avg_expr = Expr::Aggregate {
         func: AggFunc::Avg,
-        args: vec![col("val")],
+        args: vec![val_col],
         distinct: false,
         ignore_nulls: false,
         limit: None,
@@ -374,10 +377,10 @@ fn c3_skewed_hash_agg_final_single_and_distinct_tcp() {
             input: Box::new(PhysicalPlan::Scan {
                 spec: TableScanSpec::new("skew_agg_t", schema.clone()),
             }),
-            partitioning: Partitioning::Hash(vec![col("k")], 3),
+            partitioning: Partitioning::Hash(vec![k_col.clone()], 3),
         }),
-        group_exprs: vec![col("k")],
-        aggr_exprs: vec![count_star(), sum(col("cnt")), avg_expr],
+        group_exprs: vec![k_col.clone()],
+        aggr_exprs: vec![count_star(), sum(cnt_col), avg_expr],
         default_groups: vec![],
         default_key_positions: vec![],
         mode: HashAggMode::Single,
@@ -401,17 +404,17 @@ fn c3_skewed_hash_agg_final_single_and_distinct_tcp() {
     );
 
     // 3. Skewed global Distinct (including NULL keys and hot duplicate keys)
-    let distinct_schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
+    let distinct_schema = Schema::new(vec![schema.field(0).clone()]);
     let distinct_plan = PhysicalPlan::Distinct {
         input: Box::new(PhysicalPlan::Exchange {
             input: Box::new(PhysicalPlan::Project {
                 input: Box::new(PhysicalPlan::Scan {
                     spec: TableScanSpec::new("skew_agg_t", schema.clone()),
                 }),
-                exprs: vec![col("k")],
+                exprs: vec![k_col.clone()],
                 schema: distinct_schema.clone(),
             }),
-            partitioning: Partitioning::Hash(vec![col("k")], 3),
+            partitioning: Partitioning::Hash(vec![k_col], 3),
         }),
         partial: false,
     };
@@ -1077,11 +1080,15 @@ fn c3_release_timing_evidence() {
     let probe_schema = Schema::new(vec![
         Field::new("pk", DataType::Int64, false),
         Field::new("pv", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
     let build_schema = Schema::new(vec![
         Field::new("bk", DataType::Int64, false),
         Field::new("bv", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
+    let pk_col = goose_ir::col_ref(probe_schema.field(0));
+    let bk_col = goose_ir::col_ref(build_schema.field(0));
     let mut probe_batches = Vec::new();
     for chunk in 0..64i64 {
         let rows: Vec<Vec<ScalarValue>> = (0..4096i64)
@@ -1111,12 +1118,7 @@ fn c3_release_timing_evidence() {
             vec![batch_from_rows(&build_schema, &build_rows)],
         )),
     );
-    let join_schema = Schema::new(vec![
-        Field::new("pk", DataType::Int64, false),
-        Field::new("pv", DataType::Int64, false),
-        Field::new("bk", DataType::Int64, false),
-        Field::new("bv", DataType::Int64, false),
-    ]);
+    let join_schema = probe_schema.merge(&build_schema);
     let join_plan = PhysicalPlan::HashJoin {
         left: Box::new(PhysicalPlan::Exchange {
             input: Box::new(PhysicalPlan::Scan {
@@ -1130,7 +1132,7 @@ fn c3_release_timing_evidence() {
             }),
             partitioning: Partitioning::Broadcast,
         }),
-        on: vec![(col("pk"), col("bk"))],
+        on: vec![(pk_col, bk_col)],
         null_equals_null: vec![],
         join_type: JoinType::Inner,
         filter: None,

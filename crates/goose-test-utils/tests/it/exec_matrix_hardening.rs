@@ -210,6 +210,7 @@ fn join_multisets_preserve_residual_misses() {
             Field::new(key, D::Float64, true),
             Field::new(id, D::Int64, false),
         ])
+        .with_global_ids()
     };
     let l = side("lk", "li");
     let r = side("rk", "ri");
@@ -496,7 +497,8 @@ fn ordered_groups_topn_and_spilled_frames() {
     let schema = Schema::new(vec![
         Field::new("k", D::Int64, false),
         Field::new("i", D::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
     let mut ctx = SessionContext::with_config(
         ExecutionConfig::default()
             .with_num_drivers(2)

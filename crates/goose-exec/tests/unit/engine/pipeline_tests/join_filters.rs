@@ -235,11 +235,15 @@ fn incoming_advisory_rf_forwards_to_inner_build_and_skips_null_safe_or_outer() {
     let probe_schema = Schema::new(vec![
         Field::new("pk", DataType::Int64, true),
         Field::new("pv", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
     let build_schema = Schema::new(vec![
         Field::new("bk", DataType::Int64, true),
         Field::new("bv", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
+    let pk_col = goose_ir::col_ref(probe_schema.field(0));
+    let bk_col = goose_ir::col_ref(build_schema.field(0));
     let n = 500i64;
     let mut p_keys: Vec<ScalarValue> = (0..n).map(ScalarValue::Int64).collect();
     p_keys.push(ScalarValue::Null(DataType::Int64));
@@ -293,7 +297,7 @@ fn incoming_advisory_rf_forwards_to_inner_build_and_skips_null_safe_or_outer() {
                 spec: TableScanSpec::new("build_t", build_schema.clone()),
             }),
             join_type,
-            on: vec![(goose_ir::col("pk"), goose_ir::col("bk"))],
+            on: vec![(pk_col.clone(), bk_col.clone())],
             null_equals_null: vec![null_safe],
             filter: None,
             output_projection: None,
@@ -382,13 +386,12 @@ fn left_build_reuses_only_a_completed_inner_domain_and_preserves_unmatched_rows(
     use goose_ir::BinaryOp;
     use goose_ir::Expr;
     use goose_ir::JoinType;
-    use goose_ir::col;
     use goose_vector::MemoryTableSource;
 
     let mut catalog = std::collections::HashMap::new();
     let path = std::env::temp_dir().join(format!("{}.parquet", goose_io::new_run_id()));
     let mut scan = |name: &str, keys: Vec<i64>| {
-        let schema = Schema::new(vec![Field::new(name, DataType::Int64, true)]);
+        let schema = Schema::new(vec![Field::new(name, DataType::Int64, true)]).with_global_ids();
         let values: Vec<_> = keys.into_iter().map(ScalarValue::Int64).collect();
         let batch = RowVector::new(
             Arc::new(schema.clone()),
@@ -409,7 +412,7 @@ fn left_build_reuses_only_a_completed_inner_domain_and_preserves_unmatched_rows(
     let fact = scan("fk", vec![0, 1, 2]);
     let mut dimension = scan("dk", (0..512).collect());
     dimension.filters.push(Expr::BinaryExpr {
-        left: Box::new(col("dk")),
+        left: Box::new(goose_ir::col_ref(dimension.schema.field(0))),
         op: BinaryOp::Lt,
         right: Box::new(Expr::Literal(ScalarValue::Int64(2))),
         data_type: DataType::Boolean,
@@ -422,14 +425,16 @@ fn left_build_reuses_only_a_completed_inner_domain_and_preserves_unmatched_rows(
     for (producer_null_safe, consumer_null_safe, expected_build) in
         [(false, false, 2), (true, false, 512), (false, true, 512)]
     {
-        let join = |left: PhysicalPlan, spec: TableScanSpec, ty, key: &str, null_safe| {
+        let join = |left: PhysicalPlan, spec: TableScanSpec, ty, null_safe| {
+            let fk_col = goose_ir::col_ref(left.schema().field(0));
+            let rhs_col = goose_ir::col_ref(spec.schema.field(0));
             let mut fields = left.schema().fields;
             fields.extend(spec.schema.fields.clone());
             PhysicalPlan::HashJoin {
                 left: Box::new(left),
                 right: Box::new(PhysicalPlan::Scan { spec }),
                 join_type: ty,
-                on: vec![(col("fk"), col(key))],
+                on: vec![(fk_col, rhs_col)],
                 null_equals_null: vec![null_safe],
                 filter: None,
                 output_projection: None,
@@ -441,16 +446,9 @@ fn left_build_reuses_only_a_completed_inner_domain_and_preserves_unmatched_rows(
             PhysicalPlan::Scan { spec: fact.clone() },
             dimension.clone(),
             JoinType::Inner,
-            "dk",
             producer_null_safe,
         );
-        let plan = join(
-            inner,
-            detail.clone(),
-            JoinType::Left,
-            "rk",
-            consumer_null_safe,
-        );
+        let plan = join(inner, detail.clone(), JoinType::Left, consumer_null_safe);
         let (out, prof) = crate::engine::execute_node(&plan, &ctx, &mut None).unwrap();
         assert_eq!(
             prof.children[1].metrics.rows_out, expected_build,

@@ -184,7 +184,7 @@ fn join_reorder_projects_prune_dead_columns_and_preserve_fallible_evaluation() {
 
 #[test]
 fn top_n_uses_candidate_heap_for_small_limits_and_columnar_sort_for_large_limits() {
-    let schema = fields(&["k", "v"]);
+    let schema = fields(&["k", "v"]).with_global_ids();
     let catalog = HashMap::from([(
         "t".to_owned(),
         Arc::new(Stats(schema.clone())) as Arc<dyn TableSource>,
@@ -196,7 +196,7 @@ fn top_n_uses_candidate_heap_for_small_limits_and_columnar_sort_for_large_limits
             .plan(&L::Limit {
                 input: Box::new(L::Sort {
                     input: Box::new(L::TableScan(TableScanSpec::new("t", schema.clone()))),
-                    exprs: vec![SortExpr::new(col("v"), false, false)],
+                    exprs: vec![SortExpr::new(col_ref(schema.field(1)), false, false)],
                 }),
                 skip: 0,
                 fetch: Some(fetch),
@@ -375,24 +375,25 @@ fn union_topn_maps_by_slot_and_keeps_final_order() {
 
 #[test]
 fn recursive_size_uses_projected_bytes_domains_and_query_scoped_ctes() {
-    let schema = fields(&["k", "v"]);
+    let schema = fields(&["k", "v"]).with_global_ids();
+    let k = col_ref(schema.field(0));
     let catalog = HashMap::from([(
         "t".to_owned(),
         Arc::new(Stats(schema.clone())) as Arc<dyn TableSource>,
     )]);
     let mut s = size::PlanSizer::new(&catalog);
-    let mut spec = TableScanSpec::new("t", schema);
+    let mut spec = TableScanSpec::new("t", schema.clone());
     spec.projection = Some(vec![0]);
     assert_eq!(s.size(&L::TableScan(spec.clone())).est_bytes, 8_000_000);
     let keys = Expr::InList {
-        expr: Box::new(col("k")),
+        expr: Box::new(k.clone()),
         list: vec![lit(1i64), lit(3i64)],
         negated: false,
     };
     spec.filters = vec![
         keys.clone(),
-        col("k").gte(lit(1i64)),
-        col("k").lte(lit(3i64)),
+        k.clone().gte(lit(1i64)),
+        k.clone().lte(lit(3i64)),
     ];
     let filtered = L::Filter {
         input: Box::new(L::TableScan(spec)),
@@ -403,13 +404,14 @@ fn recursive_size_uses_projected_bytes_domains_and_query_scoped_ctes() {
         (f.est_rows, f.est_bytes, f.base_rows),
         (20_000., 160_000, 1_000_000.)
     );
+    let agg_schema = Schema::new(vec![schema.field(0).clone()]);
     let agg = L::Aggregate {
         input: Box::new(filtered),
-        group_exprs: vec![col("k")],
+        group_exprs: vec![k.clone()],
         aggr_exprs: vec![],
         grouping_sets: vec![],
         default_groups: vec![],
-        schema: fields(&["k"]),
+        schema: agg_schema.clone(),
     };
     let cte_ref = L::CteRef {
         id: 7,
@@ -441,17 +443,20 @@ fn recursive_size_uses_projected_bytes_domains_and_query_scoped_ctes() {
         input: Box::new(l),
         window_exprs: vec![],
         partition_limit: None,
-        schema: fields(&["k", "w"]),
+        schema: Schema::new(vec![
+            schema.field(0).clone(),
+            Field::new("w", DataType::Int64, false).with_id(goose_ir::next_column_id()),
+        ]),
     };
     assert_eq!(s.size(&win).est_bytes, 16);
     let proj = L::Project {
         input: Box::new(win),
-        exprs: vec![col("k")],
-        schema: fields(&["k"]),
+        exprs: vec![k.clone()],
+        schema: agg_schema,
     };
     let expand = L::Aggregate {
         input: Box::new(proj),
-        group_exprs: vec![col("k")],
+        group_exprs: vec![k],
         grouping_sets: vec![
             goose_ir::GroupingSet {
                 id: 0,
@@ -637,22 +642,31 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
     let scan_plan = |name: &str| PhysicalPlan::Scan {
         spec: TableScanSpec::new(name, fields(&[name]).with_global_ids()),
     };
-    let selected = PhysicalPlan::Filter {
-        input: Box::new(scan_plan("dk")),
-        predicate: col("dk").lt(lit(4i64)),
+    let col_in = |plan: &PhysicalPlan, name: &str| {
+        let s = plan.schema();
+        col_ref(s.field(s.index_of(name).unwrap()))
     };
-    let inner =
-        |left: PhysicalPlan, right: PhysicalPlan, l: &str, r: &str| PhysicalPlan::HashJoin {
+    let dk_scan = scan_plan("dk");
+    let dk_col = col_in(&dk_scan, "dk");
+    let selected = PhysicalPlan::Filter {
+        input: Box::new(dk_scan),
+        predicate: dk_col.lt(lit(4i64)),
+    };
+    let inner = |left: PhysicalPlan, right: PhysicalPlan, l: &str, r: &str| {
+        let l_expr = col_in(&left, l);
+        let r_expr = col_in(&right, r);
+        PhysicalPlan::HashJoin {
             build_side: Default::default(),
             schema: left.schema().merge(&right.schema()),
             left: Box::new(left),
             right: Box::new(right),
             join_type: JoinType::Inner,
-            on: vec![(col(l), col(r))],
+            on: vec![(l_expr, r_expr)],
             null_equals_null: vec![],
             filter: None,
             output_projection: None,
-        };
+        }
+    };
     let first = inner(scan_plan("fk"), selected, "fk", "dk");
     let broadcast = PhysicalPlan::Exchange {
         input: Box::new(first.clone()),
@@ -669,10 +683,12 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
         cardinality::published_probe_keys(&broadcast, 1, &catalog),
         None
     );
+    let sk_scan = scan_plan("sk");
+    let sk_col = col_in(&sk_scan, "sk");
     let sibling = PhysicalPlan::Project {
-        input: Box::new(scan_plan("sk")),
-        exprs: vec![col("sk")],
-        schema: fields(&["alias"]),
+        input: Box::new(sk_scan),
+        exprs: vec![sk_col],
+        schema: fields(&["alias"]).with_global_ids(),
     };
     for probe in ["fk", "dk"] {
         let plan = inner(first.clone(), sibling.clone(), probe, "alias");
@@ -688,7 +704,7 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
     let local = cfg.clone().with_morsel_size(8);
     // The upper join constrains a payload of the preceding build, not its join
     // key. Its membership must be applied to that specific scan occurrence.
-    let order_schema = fields(&["order_id", "customer_id"]);
+    let order_schema = fields(&["order_id", "customer_id"]).with_global_ids();
     let ids: Vec<_> = (0..512).map(ScalarValue::Int64).collect();
     let customers: Vec<_> = (0..512).map(|i| ScalarValue::Int64(i % 100)).collect();
     let order_batch = RowVector::new(
@@ -709,23 +725,31 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
         spec: TableScanSpec::new("orders", order_schema),
     };
     let fact_orders = inner(scan_plan("fk"), orders, "fk", "order_id");
-    let few = col("dk").lt(lit(4i64));
+    let dk_filter_scan = scan_plan("dk");
+    let dk_filter_col = col_in(&dk_filter_scan, "dk");
+    let few = dk_filter_col.clone().lt(lit(4i64));
     for (kind, predicate, estimated_small, count, routed) in [
         (JoinType::Inner, few.clone(), true, 24, true),
         (JoinType::Left, few.clone(), true, 512, false),
         // The estimate allows reordering, but 500 of the 512 build rows survive.
-        (JoinType::Inner, col("dk").lt(lit(500i64)), true, 512, false),
+        (
+            JoinType::Inner,
+            dk_filter_col.clone().lt(lit(500i64)),
+            true,
+            512,
+            false,
+        ),
         // Only four survive, but the estimated union covers over half the input.
         (
             JoinType::Inner,
-            few.clone().or(col("dk").lt(lit(2i64))),
+            few.clone().or(dk_filter_col.lt(lit(2i64))),
             false,
             24,
             false,
         ),
     ] {
         let dimension = PhysicalPlan::Filter {
-            input: Box::new(scan_plan("dk")),
+            input: Box::new(dk_filter_scan.clone()),
             predicate,
         };
         assert_eq!(
@@ -757,7 +781,8 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
         let schema = Schema::new(vec![
             Field::new("product", DataType::Int64, false),
             Field::new("amount", ty.clone(), false),
-        ]);
+        ])
+        .with_global_ids();
         let products = (0..512)
             .map(|i| ScalarValue::Int64(i % 64))
             .collect::<Vec<_>>();
@@ -785,17 +810,18 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
             "measure".into(),
             Arc::new(ParquetTableSource::open("measure", vec![path]).unwrap()),
         );
+        let group_schema = Schema::new(vec![
+            schema.field(0).clone(),
+            Field::new("total", DataType::Decimal(38, 0), true).with_id(goose_ir::next_column_id()),
+        ]);
         let group = PhysicalPlan::HashAgg {
             input: Box::new(PhysicalPlan::Scan {
-                spec: TableScanSpec::new("measure", schema),
+                spec: TableScanSpec::new("measure", schema.clone()),
             }),
             mode: HashAggMode::Single,
-            group_exprs: vec![col("product")],
-            aggr_exprs: vec![goose_ir::sum(goose_ir::col_typed(None, "amount", ty))],
-            schema: Schema::new(vec![
-                Field::new("product", DataType::Int64, false),
-                Field::new("total", DataType::Decimal(38, 0), true),
-            ]),
+            group_exprs: vec![col_ref(schema.field(0))],
+            aggr_exprs: vec![goose_ir::sum(col_ref(schema.field(1)))],
+            schema: group_schema.clone(),
             default_key_positions: vec![],
             default_groups: vec![],
         };
@@ -805,11 +831,11 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
         );
         let having = PhysicalPlan::Filter {
             input: Box::new(group.clone()),
-            predicate: col("total").gt(lit(0i64)),
+            predicate: col_ref(group_schema.field(1)).gt(lit(0i64)),
         };
         let probe = inner(scan_plan("fk"), having.clone(), "fk", "product");
         let dimension = PhysicalPlan::Filter {
-            input: Box::new(scan_plan("dk")),
+            input: Box::new(dk_filter_scan.clone()),
             predicate: few.clone(),
         };
         let chain = inner(probe, dimension.clone(), "fk", "dk");
@@ -827,19 +853,22 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
             let elide_dimension = |probe, key| {
                 let mut plan = inner(probe, dimension.clone(), key, "dk");
                 if let PhysicalPlan::HashJoin {
+                    left,
                     output_projection,
                     schema,
                     ..
                 } = &mut plan
                 {
                     *output_projection = Some((vec![0], vec![]));
-                    *schema = fields(&[key]);
+                    *schema = Schema::new(vec![left.schema().field(0).clone()]);
                 }
                 plan
             };
+            let sk_small_scan = scan_plan("sk");
+            let sk_small_col = col_in(&sk_small_scan, "sk");
             let small = PhysicalPlan::Filter {
-                input: Box::new(scan_plan("sk")),
-                predicate: col("sk").lt(lit(2i64)),
+                input: Box::new(sk_small_scan),
+                predicate: sk_small_col.lt(lit(2i64)),
             };
             let seeded = inner(scan_plan("fk"), small, "fk", "sk");
             let plan = elide_dimension(inner(seeded, having.clone(), "fk", "product"), "fk");
@@ -866,7 +895,9 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
                 "{tree}"
             );
 
-            let raw = Schema::new(vec![Field::new("fk32", DataType::Int32, false)]);
+            let raw =
+                Schema::new(vec![Field::new("fk32", DataType::Int32, false)]).with_global_ids();
+            let fk32_col = col_ref(raw.field(0));
             let values = (0..512).map(ScalarValue::Int32).collect::<Vec<_>>();
             let batch = RowVector::new(
                 Arc::new(raw.clone()),
@@ -883,8 +914,8 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
                 input: Box::new(PhysicalPlan::Scan {
                     spec: TableScanSpec::new("fk32", raw),
                 }),
-                exprs: vec![goose_ir::cast(col("fk32"), DataType::Int64)],
-                schema: fields(&["wide"]),
+                exprs: vec![goose_ir::cast(fk32_col, DataType::Int64)],
+                schema: fields(&["wide"]).with_global_ids(),
             };
             let plan = elide_dimension(inner(wide, having.clone(), "wide", "product"), "wide");
             let (rows, profile) = Coordinator::execute(&plan, &local, &catalog).unwrap();
@@ -900,7 +931,7 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
                 "{tree}"
             );
 
-            let product = goose_ir::col_typed(None, "product", DataType::Int64);
+            let product = col_ref(group_schema.field(0));
             for (expr, expected) in [
                 (
                     goose_ir::binary(
@@ -930,7 +961,8 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
     }
     for kind in [JoinType::Inner, JoinType::LeftSemi] {
         let mut nested = inner(scan_plan("sk"), scan_plan("dk"), "sk", "dk");
-        if let PhysicalPlan::HashJoin {
+        let sk_field = if let PhysicalPlan::HashJoin {
+            left,
             join_type,
             output_projection,
             schema,
@@ -939,8 +971,12 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
         {
             *join_type = kind;
             *output_projection = Some((vec![0], vec![]));
-            *schema = fields(&["sk"]);
-        }
+            let f = left.schema().field(0).clone();
+            *schema = Schema::new(vec![f.clone()]);
+            f
+        } else {
+            unreachable!()
+        };
         let plan = inner(first.clone(), nested.clone(), "fk", "sk");
         let (out, profile) = Coordinator::execute(&plan, &local, &catalog).unwrap();
         assert_eq!(out.iter().map(RowVector::active_rows).sum::<usize>(), 4);
@@ -952,7 +988,7 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
         );
 
         if let PhysicalPlan::HashJoin { filter, .. } = &mut nested {
-            *filter = Some(goose_ir::cast(col("sk"), DataType::Int8).lt(lit(10i8)));
+            *filter = Some(goose_ir::cast(col_ref(&sk_field), DataType::Int8).lt(lit(10i8)));
         }
         let plan = inner(first.clone(), nested, "fk", "sk");
         let err = Coordinator::execute(&plan, &local, &catalog).unwrap_err();
@@ -966,13 +1002,19 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
     assert_eq!(out.iter().map(RowVector::active_rows).sum::<usize>(), 512);
     // Filtering the sibling to the four matched keys could hide its narrowing
     // cast error on independent build rows.
+    let sk_fallible_scan = scan_plan("sk");
+    let sk_fallible_col = col_in(&sk_fallible_scan, "sk");
     let fallible = PhysicalPlan::Project {
-        input: Box::new(scan_plan("sk")),
-        exprs: vec![col("sk"), goose_ir::cast(col("sk"), DataType::Int8)],
+        input: Box::new(sk_fallible_scan),
+        exprs: vec![
+            sk_fallible_col.clone(),
+            goose_ir::cast(sk_fallible_col, DataType::Int8),
+        ],
         schema: Schema::new(vec![
             Field::new("alias", DataType::Int64, false),
             Field::new("checked", DataType::Int8, false),
-        ]),
+        ])
+        .with_global_ids(),
     };
     let plan = inner(first, fallible, "fk", "alias");
     assert!(Coordinator::execute(&plan, &local, &catalog).is_err());
@@ -1035,19 +1077,22 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
         "fk",
         "sk",
     );
-    let key = |name| Partitioning::Hash(vec![col(name)], 2);
+    let dk_nested_scan = scan_plan("dk");
+    let dk_nested_col = col_in(&dk_nested_scan, "dk");
     let dimension = PhysicalPlan::Filter {
-        input: Box::new(scan_plan("dk")),
+        input: Box::new(dk_nested_scan),
         // Every residue modulo 64 is present; a residue mask cannot reject any row.
         predicate: goose_ir::binary(
-            col("dk").lt(lit(64_i64)),
+            dk_nested_col.clone().lt(lit(64_i64)),
             goose_ir::BinaryOp::Or,
-            col("dk").eq(lit(511_i64)),
+            dk_nested_col.eq(lit(511_i64)),
         ),
     };
+    let probe_fk = col_in(&probe, "fk");
+    let dim_dk = col_in(&dimension, "dk");
     let nested = inner(
-        exchange(probe, key("fk")),
-        exchange(dimension, key("dk")),
+        exchange(probe, Partitioning::Hash(vec![probe_fk], 2)),
+        exchange(dimension, Partitioning::Hash(vec![dim_dk], 2)),
         "fk",
         "dk",
     );
@@ -1102,19 +1147,23 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
         (JoinType::LeftAnti, true, 2),
     ] {
         let scan = |name: &str| PhysicalPlan::Scan {
-            spec: TableScanSpec::new(name, catalog[name].schema().clone()),
+            spec: TableScanSpec::new(name, catalog[name].schema().with_global_ids()),
         };
-        let left = exchange(scan("preserved"), key("preserved"));
+        let left_scan = scan("preserved");
+        let left_key = col_in(&left_scan, "preserved");
+        let left = exchange(left_scan, Partitioning::Hash(vec![left_key.clone()], 2));
         let left = if kind == JoinType::LeftAnti && !null_safe {
             PhysicalPlan::Project {
                 schema: left.schema(),
-                exprs: vec![col("preserved")],
+                exprs: vec![left_key.clone()],
                 input: Box::new(left),
             }
         } else {
             left
         };
-        let right = exchange(scan("fact"), key("fact"));
+        let right_scan = scan("fact");
+        let right_key = col_in(&right_scan, "fact");
+        let right = exchange(right_scan, Partitioning::Hash(vec![right_key.clone()], 2));
         let schema = if kind == JoinType::Left {
             left.schema().merge(&right.schema())
         } else {
@@ -1125,7 +1174,7 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
             left: Box::new(left),
             right: Box::new(right),
             join_type: kind,
-            on: vec![(col("preserved"), col("fact"))],
+            on: vec![(left_key, right_key)],
             filter: None,
             null_equals_null: vec![null_safe],
             schema,
@@ -1591,11 +1640,11 @@ fn catalog_statistics_retain_join_preferences_and_explicit_broadcast_limit() {
         }
     }
     let catalog = HashMap::new();
-    let plan = join(
+    let plan = bind_test_plan(join(
         values("a", &[1]),
         values("b", &[1, 2, 3, 4]),
         JoinType::Inner,
-    );
+    ));
     let local = ExecutionConfig::default();
     let cold = PhysicalPlanner::new(&local, &catalog).plan(&plan).unwrap();
     let empty = PhysicalPlanner::new_with_stats(&local, &catalog, Some(&Empty))
@@ -1628,14 +1677,14 @@ fn explain_compares_required_order_and_distributed_join_properties() {
         skip: 0,
         fetch: Some(3),
     };
-    let ordered = L::Limit {
+    let ordered = bind_test_plan(L::Limit {
         input: Box::new(L::Sort {
             input: Box::new(inner),
             exprs: keys,
         }),
         skip: 0,
         fetch: Some(1),
-    };
+    });
     let trace = planner.explain_for_workers(&ordered, 1).unwrap();
     assert!(
         trace.contains("-> OrderedLimit") && trace.contains("-> BoundedHeap"),
@@ -1645,11 +1694,11 @@ fn explain_compares_required_order_and_distributed_join_properties() {
     let cfg = ExecutionConfig::default()
         .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
     let planner = PhysicalPlanner::new(&cfg, &catalog);
-    let chain = join(
+    let chain = bind_test_plan(join(
         join(values("a", &[1, 2]), values("b", &[1]), JoinType::Inner),
         values("c", &[1, 2, 3]),
         JoinType::Inner,
-    );
+    ));
     let trace = planner.explain_for_workers(&chain, 4).unwrap();
     assert_eq!(
         trace.matches("join distribution (exchange bytes)").count(),
@@ -1677,7 +1726,7 @@ fn grouped_join_compares_parent_key_partition_with_natural_grouping() {
     let mut cfg = ExecutionConfig::default()
         .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
     cfg.broadcast_threshold_bytes = 0;
-    let logical = join(grouped, values("fk", &[1, 2]), JoinType::Inner);
+    let logical = bind_test_plan(join(grouped, values("fk", &[1, 2]), JoinType::Inner));
     let explain = PhysicalPlanner::new(&cfg, &catalog)
         .explain_for_workers(&logical, 4)
         .unwrap();
@@ -1691,28 +1740,37 @@ fn grouped_join_compares_parent_key_partition_with_natural_grouping() {
 
 #[test]
 fn physical_order_requires_exposed_key_prefix_and_reestablishes_after_gather() {
-    let key = |name: &str, asc, nulls_first| SortExpr::new(col(name), asc, nulls_first);
-    let keys = vec![key("a", true, false), key("b", false, true)];
+    let base_schema = fields(&["a", "b"]).with_global_ids();
+    let (ca, cb) = (col_ref(base_schema.field(0)), col_ref(base_schema.field(1)));
+    let keys = vec![
+        SortExpr::new(ca.clone(), true, false),
+        SortExpr::new(cb.clone(), false, true),
+    ];
     let base = PhysicalPlan::Values {
-        schema: fields(&["a", "b"]),
+        schema: base_schema,
         rows: vec![],
     };
     let sorted = base.clone().require_order(&keys);
+    let proj_schema = fields(&["b", "x"]).with_global_ids();
+    let (pb, px) = (col_ref(proj_schema.field(0)), col_ref(proj_schema.field(1)));
     let mut project = PhysicalPlan::Project {
         input: Box::new(sorted.clone()),
-        exprs: vec![col("b"), col("a")],
-        schema: fields(&["b", "x"]),
+        exprs: vec![cb, ca],
+        schema: proj_schema,
     };
-    assert!(project.ordered_on(&[key("x", true, false), key("b", false, true)]));
-    assert!(project.ordered_on(&[key("x", true, false)]));
-    assert!(!project.ordered_on(&[key("b", false, true)]));
-    assert!(!project.ordered_on(&[key("x", true, true)]));
-    assert!(!project.ordered_on(&[key("x", false, false)]));
+    assert!(project.ordered_on(&[
+        SortExpr::new(px.clone(), true, false),
+        SortExpr::new(pb.clone(), false, true),
+    ]));
+    assert!(project.ordered_on(&[SortExpr::new(px.clone(), true, false)]));
+    assert!(!project.ordered_on(&[SortExpr::new(pb.clone(), false, true)]));
+    assert!(!project.ordered_on(&[SortExpr::new(px.clone(), true, true)]));
+    assert!(!project.ordered_on(&[SortExpr::new(px, false, false)]));
     if let PhysicalPlan::Project { exprs, .. } = &mut project {
         exprs[1] = lit(99i64);
     }
     assert!(project.produces_ordered_rows());
-    assert!(!project.ordered_on(&[key("b", false, true)]));
+    assert!(!project.ordered_on(&[SortExpr::new(pb, false, true)]));
     let computed = base.require_order(&[SortExpr::new(lit(8i64), true, false)]);
     assert!(computed.produces_ordered_rows());
     assert!(!computed.ordered_on(&keys));
@@ -1726,8 +1784,8 @@ fn physical_order_requires_exposed_key_prefix_and_reestablishes_after_gather() {
         PhysicalPlan::Sort { .. }
     ));
 
-    let by_k = vec![key("k", false, false)];
-    let query = L::Limit {
+    let by_k = vec![SortExpr::new(col("k"), false, false)];
+    let query = bind_test_plan(L::Limit {
         input: Box::new(L::Limit {
             input: Box::new(L::Sort {
                 input: Box::new(L::Sort {
@@ -1741,7 +1799,7 @@ fn physical_order_requires_exposed_key_prefix_and_reestablishes_after_gather() {
         }),
         skip: 1,
         fetch: Some(2),
-    };
+    });
     for mode in [
         ExecutionMode::Local,
         ExecutionMode::DistributedInProcess { num_workers: 3 },
@@ -1781,14 +1839,14 @@ fn global_topn_costs_and_memory_admission_change_implementations_not_rows() {
         };
         let planner = PhysicalPlanner::new(&cfg, &catalog);
         let input = values("k", &nums);
-        let query = L::Limit {
+        let query = bind_test_plan(L::Limit {
             input: Box::new(L::Sort {
                 input: Box::new(input),
                 exprs: keys.clone(),
             }),
             skip: 0,
             fetch: Some(fetch),
-        };
+        });
         let (plan, choices) = planner.plan_with_choices(&query, 3, true).unwrap();
         let trace = choices.join("\n");
         let (_, tree_trace) = planner.plan_with_trace(&query, 3).unwrap();
@@ -1830,11 +1888,12 @@ fn bounded_property_memo_reuses_proofs_and_falls_back_deterministically() {
         skip: 0,
         fetch: Some(fetch),
     };
-    let mut inputs = vec![top(1), top(1)];
-    inputs.extend((2..=18).map(top));
+    let dup = bind_test_plan(top(1));
+    let mut inputs = vec![dup.clone(), dup];
+    inputs.extend((2..=18).map(|f| bind_test_plan(top(f))));
     let query = L::Union {
         inputs,
-        schema: fields(&["k"]),
+        schema: fields(&["k"]).with_global_ids(),
     };
     let (p, trace) = planner.plan_with_trace(&query, 1).unwrap();
     let repeated = planner.plan_with_trace(&query, 1).unwrap().1;
@@ -1858,12 +1917,12 @@ fn physical_filter_rows_uses_group_key_ndv_for_final_hash_agg() {
     let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
     catalog.insert("t".into(), Arc::new(Stats(schema.clone())));
     let scan = PhysicalPlan::Scan {
-        spec: TableScanSpec::new("t", schema),
+        spec: TableScanSpec::new("t", schema.clone()),
     };
     let partial_schema = fields(&["key", "key"]).with_global_ids();
     let partial = PhysicalPlan::HashAgg {
         input: Box::new(scan),
-        group_exprs: vec![col("v"), col("k")],
+        group_exprs: vec![col_ref(schema.field(1)), col_ref(schema.field(0))],
         aggr_exprs: vec![],
         mode: HashAggMode::Partial,
         schema: partial_schema.clone(),
@@ -3288,7 +3347,9 @@ fn distributed_mixed_and_multi_distinct_aggregates_use_three_stage_plan() {
         default_groups: vec![],
         schema: grp_out,
     };
-    let grp_plan = PhysicalPlanner::new(&cfg, &catalog).plan(&grp_agg).unwrap();
+    let grp_plan = PhysicalPlanner::new(&cfg, &catalog)
+        .plan(&bind_test_plan(grp_agg))
+        .unwrap();
     let grp_tree = grp_plan.display_tree();
     assert!(
         !grp_tree.contains("HashAggExec (Single)")
@@ -4097,7 +4158,7 @@ fn non_equi_joins_broadcast_the_smaller_input() {
 #[test]
 fn partitioned_sink_hashes_rows_by_partition_columns() {
     use goose_ir::SinkWriteMode;
-    let schema = fields(&["p", "v"]);
+    let schema = fields(&["p", "v"]).with_global_ids();
     let catalog = HashMap::from([(
         "t".to_owned(),
         Arc::new(Stats(schema.clone())) as Arc<dyn TableSource>,
@@ -4247,14 +4308,14 @@ fn filtered_distinct_aggregates_plan_in_distributed_phases() {
                 )
                 .collect(),
         );
-        let logical = L::Aggregate {
+        let logical = bind_test_plan(L::Aggregate {
             input: Box::new(L::TableScan(TableScanSpec::new("t", schema.clone()))),
             group_exprs,
             aggr_exprs: aggr_exprs.clone(),
             grouping_sets: vec![],
             default_groups: vec![],
             schema: out,
-        };
+        });
         let plan = PhysicalPlanner::new(&distributed, &catalog)
             .plan(&logical)
             .unwrap();

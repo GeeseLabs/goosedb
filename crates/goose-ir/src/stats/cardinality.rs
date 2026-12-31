@@ -130,13 +130,7 @@ fn resolved_filter_evidence(
         filters.iter().flat_map(split_conjunction_ref),
         &cur.schema(),
         &|field| {
-            let origin = resolve_column_origin(
-                cur,
-                field.column_id(),
-                field.qualifier.as_deref(),
-                &field.name,
-                ctes,
-            )?;
+            let origin = resolve_column_origin(cur, field.column_id(), ctes)?;
             // Base-table NULL counts cannot describe rows added by outer joins.
             if origin.null_padded {
                 return None;

@@ -292,7 +292,7 @@ fn tpcds_plans_verify() {
 }
 
 fn int(name: &str) -> Field {
-    Field::new(name, DataType::Int64, false)
+    Field::new(name, DataType::Int64, false).with_id(goose_ir::next_column_id())
 }
 
 fn scan(table: &str, columns: &[&str]) -> PhysicalPlan {
@@ -302,14 +302,15 @@ fn scan(table: &str, columns: &[&str]) -> PhysicalPlan {
 }
 
 fn final_agg(input: PhysicalPlan) -> PhysicalPlan {
+    let k_field = input.schema().field(0).clone();
     PhysicalPlan::HashAgg {
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(input),
-        group_exprs: vec![col("k")],
+        group_exprs: vec![goose_ir::col_ref(&k_field)],
         aggr_exprs: vec![],
         mode: HashAggMode::Final,
-        schema: Schema::new(vec![int("k")]),
+        schema: Schema::new(vec![k_field]),
     }
 }
 
@@ -388,9 +389,11 @@ fn distributed_final_aggregate_needs_partitioned_input() {
         ),
         "{err}"
     );
+    let base = scan("t", &["k"]);
+    let k_col = goose_ir::col_ref(base.schema().field(0));
     let partitioned = final_agg(PhysicalPlan::Exchange {
-        input: Box::new(scan("t", &["k"])),
-        partitioning: Partitioning::Hash(vec![col("k")], 4),
+        input: Box::new(base),
+        partitioning: Partitioning::Hash(vec![k_col], 4),
     });
     assert_eq!(partitioned.verify(), Ok(()));
     assert_eq!(partitioned.verify_for_workers(4), Ok(()));
@@ -443,15 +446,20 @@ fn verify_v2_checks_cte_contract_ordering_broadcast_and_strict_column_id() {
 
     // 1. CteRef declaring Hash(k, 4) when enclosing PhysicalCteDef delivers Any ->
     //    CteContractMismatch.
+    let bad_cte_scan = scan("t", &["k"]);
+    let bad_cte_schema = bad_cte_scan.schema();
     let bad_cte = PhysicalPlan::WithCtes {
         ctes: vec![PhysicalCteDef {
             id: 1,
-            plan: scan("t", &["k"]),
+            plan: bad_cte_scan,
         }],
         body: Box::new(PhysicalPlan::CteRef {
             id: 1,
-            schema: Schema::new(vec![Field::new("k", DataType::Int64, false)]),
-            partitioning: Some(Partitioning::Hash(vec![col("k")], 4)),
+            schema: bad_cte_schema.clone(),
+            partitioning: Some(Partitioning::Hash(
+                vec![col_ref(bad_cte_schema.field(0))],
+                4,
+            )),
         }),
     };
     assert!(
@@ -467,25 +475,35 @@ fn verify_v2_checks_cte_contract_ordering_broadcast_and_strict_column_id() {
     );
 
     // Matching CteRef contract passes.
+    let good_cte_scan = scan("t", &["k"]);
+    let good_cte_schema = good_cte_scan.schema();
+    let good_ref_schema = Schema::new(vec![int("k")]);
     let good_cte = PhysicalPlan::WithCtes {
         ctes: vec![PhysicalCteDef {
             id: 1,
             plan: PhysicalPlan::Exchange {
-                input: Box::new(scan("t", &["k"])),
-                partitioning: Partitioning::Hash(vec![col("k")], 4),
+                input: Box::new(good_cte_scan),
+                partitioning: Partitioning::Hash(vec![col_ref(good_cte_schema.field(0))], 4),
             },
         }],
         body: Box::new(PhysicalPlan::CteRef {
             id: 1,
-            schema: Schema::new(vec![Field::new("k", DataType::Int64, false)]),
-            partitioning: Some(Partitioning::Hash(vec![col("k")], 4)),
+            schema: good_ref_schema.clone(),
+            partitioning: Some(Partitioning::Hash(
+                vec![col_ref(good_ref_schema.field(0))],
+                4,
+            )),
         }),
     };
     assert_eq!(good_cte.verify_for_workers(4), Ok(()));
 
     // 2. Ordering closure check on root.
     let unordered = scan("t", &["k"]);
-    let req_order = vec![SortExpr::new(col("k"), true, false)];
+    let req_order = vec![SortExpr::new(
+        col_ref(unordered.schema().field(0)),
+        true,
+        false,
+    )];
     assert!(matches!(
         unordered.verify_for_workers_with_order(1, &req_order),
         Err(VerifyError {
@@ -505,13 +523,15 @@ fn verify_v2_checks_cte_contract_ordering_broadcast_and_strict_column_id() {
         input: Box::new(scan("r", &["k"])),
         partitioning: Partitioning::Broadcast,
     };
+    let lk = col_ref(l.schema().field(0));
+    let rk = col_ref(r.schema().field(0));
     let bad_bcast_join = PhysicalPlan::HashJoin {
         build_side: BuildSide::Right,
         schema: l.schema().merge(&r.schema()),
         left: Box::new(l),
         right: Box::new(r),
         join_type: JoinType::Right,
-        on: vec![(col("k"), col("k"))],
+        on: vec![(lk, rk)],
         null_equals_null: vec![],
         filter: None,
         output_projection: None,

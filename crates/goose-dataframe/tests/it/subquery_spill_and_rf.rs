@@ -439,7 +439,8 @@ fn r5_02_shifted_subdivision_boundaries_fallback_preserves_rg_pruning_and_exact_
     let schema = Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("k", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
     let rg0_rows: Vec<Vec<ScalarValue>> = (0..1024i64)
         .map(|i| vec![ScalarValue::Int64(i), ScalarValue::Int64(i)])
         .collect();
@@ -454,7 +455,10 @@ fn r5_02_shifted_subdivision_boundaries_fallback_preserves_rg_pruning_and_exact_
         rg1_reads: Arc::clone(&rg1_reads),
     });
 
-    let build_schema = Schema::new(vec![Field::new("bk", DataType::Int64, false)]);
+    let build_schema =
+        Schema::new(vec![Field::new("bk", DataType::Int64, false)]).with_global_ids();
+    let k_col = goose_ir::col_ref(schema.field(1));
+    let bk_col = goose_ir::col_ref(build_schema.field(0));
     // 4,000 rows filtered to `200 <= bk < 800` (selectivity 0.15 < RF_MAX_SELECTIVITY) so the
     // Inner join reliably emits a local RuntimeFilter onto `shifted_fact`.
     let build_rows: Vec<Vec<ScalarValue>> =
@@ -476,14 +480,14 @@ fn r5_02_shifted_subdivision_boundaries_fallback_preserves_rg_pruning_and_exact_
             }),
             predicate: Expr::BinaryExpr {
                 left: Box::new(Expr::BinaryExpr {
-                    left: Box::new(col("bk")),
+                    left: Box::new(bk_col.clone()),
                     op: BinaryOp::GtEq,
                     right: Box::new(Expr::Literal(ScalarValue::Int64(200))),
                     data_type: DataType::Boolean,
                 }),
                 op: BinaryOp::And,
                 right: Box::new(Expr::BinaryExpr {
-                    left: Box::new(col("bk")),
+                    left: Box::new(bk_col.clone()),
                     op: BinaryOp::Lt,
                     right: Box::new(Expr::Literal(ScalarValue::Int64(800))),
                     data_type: DataType::Boolean,
@@ -493,22 +497,18 @@ fn r5_02_shifted_subdivision_boundaries_fallback_preserves_rg_pruning_and_exact_
         })
     };
 
-    let join_schema = Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("k", DataType::Int64, false),
-        Field::new("bk", DataType::Int64, false),
-    ]);
+    let join_schema = schema.merge(&build_schema);
     let left_join_schema = Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("k", DataType::Int64, false),
-        Field::new("bk", DataType::Int64, true),
+        schema.field(0).clone(),
+        schema.field(1).clone(),
+        build_schema.field(0).clone().with_nullable(true),
     ]);
     let plan_rf = PhysicalPlan::HashJoin {
         left: Box::new(PhysicalPlan::Scan {
             spec: TableScanSpec::new("shifted_fact", schema.clone()),
         }),
         right: filtered_dim(),
-        on: vec![(col("k"), col("bk"))],
+        on: vec![(k_col.clone(), bk_col.clone())],
         null_equals_null: vec![],
         join_type: JoinType::Inner,
         filter: None,
@@ -522,7 +522,7 @@ fn r5_02_shifted_subdivision_boundaries_fallback_preserves_rg_pruning_and_exact_
                 spec: TableScanSpec::new("shifted_fact", schema),
             }),
             right: filtered_dim(),
-            on: vec![(col("k"), col("bk"))],
+            on: vec![(k_col, bk_col.clone())],
             null_equals_null: vec![],
             join_type: JoinType::Left,
             filter: None,
@@ -530,7 +530,7 @@ fn r5_02_shifted_subdivision_boundaries_fallback_preserves_rg_pruning_and_exact_
             output_projection: None,
             schema: left_join_schema,
         }),
-        predicate: Expr::IsNotNull(Box::new(col("bk"))),
+        predicate: Expr::IsNotNull(Box::new(bk_col)),
     };
 
     let server = WorkLeaseServer::start("127.0.0.1:0", None).unwrap();
@@ -1111,7 +1111,8 @@ fn r5_02_elided_exact_rf_morsels_replan_slots_no_unmatched_leak() {
     let schema = Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("k", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
     let rg0_rows: Vec<Vec<ScalarValue>> = (0..1024i64)
         .map(|i| vec![ScalarValue::Int64(i), ScalarValue::Int64(i)])
         .collect();
@@ -1126,7 +1127,11 @@ fn r5_02_elided_exact_rf_morsels_replan_slots_no_unmatched_leak() {
         rg1_reads: Arc::clone(&rg1_reads),
     });
 
-    let build_schema = Schema::new(vec![Field::new("bk", DataType::Int64, false)]);
+    let build_schema =
+        Schema::new(vec![Field::new("bk", DataType::Int64, false)]).with_global_ids();
+    let id_col = goose_ir::col_ref(schema.field(0));
+    let k_col = goose_ir::col_ref(schema.field(1));
+    let bk_col = goose_ir::col_ref(build_schema.field(0));
     let build_rows: Vec<Vec<ScalarValue>> =
         (0..4_000i64).map(|k| vec![ScalarValue::Int64(k)]).collect();
     let build_src = Arc::new(MemoryTableSource::new(
@@ -1146,14 +1151,14 @@ fn r5_02_elided_exact_rf_morsels_replan_slots_no_unmatched_leak() {
             }),
             predicate: Expr::BinaryExpr {
                 left: Box::new(Expr::BinaryExpr {
-                    left: Box::new(col("bk")),
+                    left: Box::new(bk_col.clone()),
                     op: BinaryOp::GtEq,
                     right: Box::new(Expr::Literal(ScalarValue::Int64(200))),
                     data_type: DataType::Boolean,
                 }),
                 op: BinaryOp::And,
                 right: Box::new(Expr::BinaryExpr {
-                    left: Box::new(col("bk")),
+                    left: Box::new(bk_col.clone()),
                     op: BinaryOp::Lt,
                     right: Box::new(Expr::Literal(ScalarValue::Int64(800))),
                     data_type: DataType::Boolean,
@@ -1164,13 +1169,13 @@ fn r5_02_elided_exact_rf_morsels_replan_slots_no_unmatched_leak() {
     };
 
     // LeftSemi projecting ONLY `id` (dropping join key `k`): triggers `BuiltJoin::ElidedExactRf`.
-    let out_schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let out_schema = Schema::new(vec![schema.field(0).clone()]);
     let plan_elided = PhysicalPlan::HashJoin {
         left: Box::new(PhysicalPlan::Scan {
             spec: TableScanSpec::new("elided_shifted_fact", schema.clone()),
         }),
         right: filtered_dim(),
-        on: vec![(col("k"), col("bk"))],
+        on: vec![(k_col.clone(), bk_col.clone())],
         null_equals_null: vec![],
         join_type: JoinType::LeftSemi,
         filter: None,
@@ -1181,9 +1186,9 @@ fn r5_02_elided_exact_rf_morsels_replan_slots_no_unmatched_leak() {
 
     // Non-RF peer uses Left + IsNotNull(bk) + Project(id) so it receives zero local RFs.
     let left_join_schema = Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("k", DataType::Int64, false),
-        Field::new("bk", DataType::Int64, true),
+        schema.field(0).clone(),
+        schema.field(1).clone(),
+        build_schema.field(0).clone().with_nullable(true),
     ]);
     let plan_no_rf = PhysicalPlan::Project {
         input: Box::new(PhysicalPlan::Filter {
@@ -1192,7 +1197,7 @@ fn r5_02_elided_exact_rf_morsels_replan_slots_no_unmatched_leak() {
                     spec: TableScanSpec::new("elided_shifted_fact", schema),
                 }),
                 right: filtered_dim(),
-                on: vec![(col("k"), col("bk"))],
+                on: vec![(k_col, bk_col.clone())],
                 null_equals_null: vec![],
                 join_type: JoinType::Left,
                 filter: None,
@@ -1200,9 +1205,9 @@ fn r5_02_elided_exact_rf_morsels_replan_slots_no_unmatched_leak() {
                 output_projection: None,
                 schema: left_join_schema,
             }),
-            predicate: Expr::IsNotNull(Box::new(col("bk"))),
+            predicate: Expr::IsNotNull(Box::new(bk_col)),
         }),
-        exprs: vec![col("id")],
+        exprs: vec![id_col],
         schema: out_schema,
     };
 

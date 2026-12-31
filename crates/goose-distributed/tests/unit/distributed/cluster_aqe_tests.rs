@@ -105,6 +105,7 @@ fn test_schema() -> Schema {
         Field::new("k", DataType::Int64, false),
         Field::new("v", DataType::Utf8, false),
     ])
+    .with_global_ids()
 }
 
 fn scan_plan(table: &str, projection: Option<Vec<usize>>, filters: Vec<Expr>) -> PhysicalPlan {
@@ -539,15 +540,15 @@ fn small_dimension_leaf_dispatches_one_fragment_while_large_fact_fans_out() {
 }
 
 fn hash_input(rows: Vec<Vec<ScalarValue>>) -> PhysicalPlan {
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("id", DataType::Int64, false),
+    ])
+    .with_global_ids();
+    let k = goose_ir::col_ref(schema.field(0));
     PhysicalPlan::Exchange {
-        input: Box::new(PhysicalPlan::Values {
-            schema: Schema::new(vec![
-                Field::new("k", DataType::Int64, true),
-                Field::new("id", DataType::Int64, false),
-            ]),
-            rows,
-        }),
-        partitioning: Partitioning::Hash(vec![col("k")], 4),
+        input: Box::new(PhysicalPlan::Values { schema, rows }),
+        partitioning: Partitioning::Hash(vec![k], 4),
     }
 }
 
@@ -645,10 +646,6 @@ fn build_swap_over_committed_inputs_preserves_rows_nulls_and_column_order() {
     let build: Vec<_> = (0..1_280)
         .map(|i| vec![key(i % 48), ScalarValue::Int64(i)])
         .collect();
-    let pair = Schema::new(vec![
-        Field::new("k", DataType::Int64, true),
-        Field::new("id", DataType::Int64, false),
-    ]);
     let cases = [
         (JoinType::Inner, None),
         (JoinType::Inner, Some((vec![1], vec![1, 0]))),
@@ -658,6 +655,10 @@ fn build_swap_over_committed_inputs_preserves_rows_nulls_and_column_order() {
         (JoinType::LeftSemi, Some((vec![1], vec![]))),
     ];
     for (join_type, projection) in cases {
+        let left_plan = hash_input(probe.clone());
+        let right_plan = hash_input(build.clone());
+        let ls = left_plan.schema();
+        let rs = right_plan.schema();
         let padded = |f: &Field| {
             let mut f = f.clone();
             f.nullable |= join_type == JoinType::Left;
@@ -666,26 +667,29 @@ fn build_swap_over_committed_inputs_preserves_rows_nulls_and_column_order() {
         let schema = match &projection {
             Some((l, r)) => Schema::new(
                 l.iter()
-                    .map(|&i| pair.field(i).clone())
-                    .chain(r.iter().map(|&i| padded(pair.field(i))))
+                    .map(|&i| ls.field(i).clone())
+                    .chain(r.iter().map(|&i| padded(rs.field(i))))
                     .collect(),
             ),
-            None if join_type == JoinType::LeftSemi => pair.clone(),
+            None if join_type == JoinType::LeftSemi => ls.clone(),
             None => Schema::new(
-                pair.fields
+                ls.fields
                     .iter()
                     .cloned()
-                    .chain(pair.fields.iter().map(padded))
+                    .chain(rs.fields.iter().map(padded))
                     .collect(),
             ),
         };
         let plan = PhysicalPlan::Exchange {
             input: Box::new(PhysicalPlan::HashJoin {
                 build_side: BuildSide::Right,
-                left: Box::new(hash_input(probe.clone())),
-                right: Box::new(hash_input(build.clone())),
+                left: Box::new(left_plan),
+                right: Box::new(right_plan),
                 join_type,
-                on: vec![(col("k"), col("k"))],
+                on: vec![(
+                    goose_ir::col_ref(ls.field(0)),
+                    goose_ir::col_ref(rs.field(0)),
+                )],
                 null_equals_null: vec![false],
                 filter: None,
                 schema,
@@ -898,15 +902,20 @@ fn hash_join_plan(
     join_type: JoinType,
     filter: Option<Expr>,
 ) -> PhysicalPlan {
+    let ls = left.schema();
+    let rs = right.schema();
+    let lk = goose_ir::col_ref(ls.field(0));
+    let rk = goose_ir::col_ref(rs.field(0));
+    let schema = ls.merge(&rs);
     PhysicalPlan::HashJoin {
         build_side: BuildSide::Right,
         left: Box::new(left),
         right: Box::new(right),
         join_type,
-        on: vec![(col("k"), col("k"))],
+        on: vec![(lk, rk)],
         null_equals_null: vec![false],
         filter,
-        schema: test_schema().merge(&test_schema()),
+        schema,
         output_projection: None,
     }
 }

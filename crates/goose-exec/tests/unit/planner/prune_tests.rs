@@ -20,12 +20,17 @@ fn scan_composes_existing_projection_in_output_order() {
         Field::new("x", DataType::Int64, false),
         Field::new("y", DataType::Int64, false),
         Field::new("z", DataType::Int64, true),
-    ]);
+    ])
+    .with_global_ids();
     let mut spec = TableScanSpec::new("t", schema.clone());
     spec.projection = Some(vec![0, 2]);
     let mut input = PhysicalPlan::Scan { spec };
     let output = schema.project(&[2, 0]).unwrap();
-    assert!(absorb_project(&mut input, &[col("z"), col("x")], &output));
+    assert!(absorb_project(
+        &mut input,
+        &[col_ref(schema.field(2)), col_ref(schema.field(0))],
+        &output
+    ));
     assert_eq!(input.schema(), output);
 }
 
@@ -62,10 +67,11 @@ fn restored_cte_input(
 #[test]
 fn project_composes_with_restored_cte_layout() {
     let shared = cte_layout("unused");
+    let v = col_ref(shared.field(1));
     let plan = restored_cte_input(shared.clone(), |input| PhysicalPlan::Project {
         input,
-        exprs: vec![col("v")],
-        schema: Schema::new(vec![Field::new("out", DataType::Int64, false)]),
+        exprs: vec![v],
+        schema: Schema::new(vec![Field::new("out", DataType::Int64, false)]).with_global_ids(),
     });
     let PhysicalPlan::Project {
         input,
@@ -80,23 +86,25 @@ fn project_composes_with_restored_cte_layout() {
     assert_eq!(schema.field(0).name, "out");
 }
 
-fn aggregate_cte(shared: Schema, mode: HashAggMode) -> PhysicalPlan {
+fn aggregate_cte(shared: Schema, arg: Expr, mode: HashAggMode) -> PhysicalPlan {
     restored_cte_input(shared, |input| PhysicalPlan::HashAgg {
         input,
         mode,
         group_exprs: vec![],
-        aggr_exprs: vec![goose_ir::sum(col("v"))],
+        aggr_exprs: vec![goose_ir::sum(arg)],
         default_groups: vec![],
         default_key_positions: vec![],
-        schema: Schema::new(vec![Field::new("total", DataType::Int64, true)]),
+        schema: Schema::new(vec![Field::new("total", DataType::Int64, true)]).with_global_ids(),
     })
 }
 
 #[test]
 fn raw_aggregate_reads_restored_cte_directly() {
     let shared = cte_layout("unused");
+    let v = col_ref(shared.field(1));
     for mode in [HashAggMode::Single, HashAggMode::Partial] {
-        let PhysicalPlan::HashAgg { input, .. } = aggregate_cte(shared.clone(), mode) else {
+        let PhysicalPlan::HashAgg { input, .. } = aggregate_cte(shared.clone(), v.clone(), mode)
+        else {
             unreachable!();
         };
         assert!(matches!(*input, PhysicalPlan::CteRef { .. }));
@@ -105,14 +113,15 @@ fn raw_aggregate_reads_restored_cte_directly() {
 }
 
 #[test]
-fn restored_cte_keeps_projection_for_ambiguous_aggregate_argument() {
+fn restored_cte_keeps_projection_for_unbound_aggregate_argument() {
     let shared = cte_layout("v");
-    let PhysicalPlan::HashAgg { input, .. } = aggregate_cte(shared.clone(), HashAggMode::Single)
+    let PhysicalPlan::HashAgg { input, .. } =
+        aggregate_cte(shared.clone(), col("v"), HashAggMode::Single)
     else {
         unreachable!();
     };
     let PhysicalPlan::Project { input, exprs, .. } = *input else {
-        panic!("bare v must still bind to the second column");
+        panic!("unbound v must keep the projection over the restored CTE");
     };
     assert!(matches!(*input, PhysicalPlan::CteRef { .. }));
     assert_eq!(exprs, vec![col_ref(shared.field(1))]);
@@ -120,17 +129,22 @@ fn restored_cte_keeps_projection_for_ambiguous_aggregate_argument() {
 
 #[test]
 fn expand_checks_all_projections_against_restored_cte() {
-    for first in ["unused", "v"] {
-        let shared = cte_layout(first);
+    for (bound, expect_direct) in [(true, true), (false, false)] {
+        let shared = cte_layout("v");
+        let second = if bound {
+            col_ref(shared.field(1))
+        } else {
+            col("v")
+        };
         let plan = restored_cte_input(shared.clone(), |input| PhysicalPlan::Expand {
             input,
-            projections: vec![vec![col_ref(shared.field(1))], vec![col("v")]],
+            projections: vec![vec![col_ref(shared.field(1))], vec![second]],
             schema: shared.project(&[1]).unwrap(),
         });
         let PhysicalPlan::Expand { input, .. } = plan else {
             unreachable!();
         };
-        assert_eq!(matches!(*input, PhysicalPlan::CteRef { .. }), first != "v");
+        assert_eq!(matches!(*input, PhysicalPlan::CteRef { .. }), expect_direct);
     }
 }
 

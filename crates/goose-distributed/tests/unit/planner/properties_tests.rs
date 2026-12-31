@@ -19,7 +19,7 @@ use super::*;
 
 #[test]
 fn distinct_reestablishes_replication_and_round_robin_after_global_dedup() {
-    let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
+    let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]).with_global_ids();
     let spec = TableScanSpec::new("base", schema.clone());
     let logical = LogicalPlan::distinct(LogicalPlan::TableScan(spec.clone()));
     for partition in [Partitioning::Broadcast, Partitioning::RoundRobin(3)] {
@@ -51,7 +51,8 @@ fn distinct_reestablishes_replication_and_round_robin_after_global_dedup() {
 }
 #[test]
 fn ordered_distinct_delivers_order_after_hash_deduplication() {
-    let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
+    let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]).with_global_ids();
+    let k = col_ref(schema.field(0));
     let rows = [Some(1), None, Some(2), Some(1), None]
         .map(|v| vec![v.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64)]);
     let input = PhysicalPlan::Values {
@@ -59,7 +60,7 @@ fn ordered_distinct_delivers_order_after_hash_deduplication() {
         rows: rows.to_vec(),
     };
     let mut required = OutputLayout::partition(Partitioning::Single, 1, false);
-    required.order = vec![SortExpr::new(col("k"), false, false)];
+    required.order = vec![SortExpr::new(k, false, false)];
     required.distinct = true;
     let plan = required.enforce(input);
     assert!(
@@ -117,7 +118,8 @@ fn compound_plans_do_not_promote_replicated_keys() {
 }
 #[test]
 fn partition_keys_do_not_escape_an_exchange_or_a_streaming_partial() {
-    let schema = Schema::new(vec![Field::new("key", DataType::Int64, true)]);
+    let schema = Schema::new(vec![Field::new("key", DataType::Int64, true)]).with_global_ids();
+    let key = col_ref(schema.field(0));
     let spec = TableScanSpec::new("t", schema.clone());
     let logical = LogicalPlan::distinct(LogicalPlan::TableScan(spec.clone()));
     let scan = PhysicalPlan::Scan { spec };
@@ -132,7 +134,7 @@ fn partition_keys_do_not_escape_an_exchange_or_a_streaming_partial() {
     for part in [
         Partitioning::Single,
         Partitioning::Broadcast,
-        Partitioning::Hash(vec![col("key")], 4),
+        Partitioning::Hash(vec![key.clone()], 4),
     ] {
         let moved = OutputLayout::partition(part.clone(), 4, false).enforce(partial.clone());
         let facts = KeyFacts::of(&moved, &props, 4, &[]);
@@ -146,7 +148,7 @@ fn partition_keys_do_not_escape_an_exchange_or_a_streaming_partial() {
     }
     let aggregate = PhysicalPlan::HashAgg {
         input: Box::new(scan),
-        group_exprs: vec![col("key")],
+        group_exprs: vec![key],
         aggr_exprs: vec![],
         default_groups: vec![],
         default_key_positions: vec![],
@@ -162,22 +164,26 @@ fn runtime_filter_proof_requires_typed_aliases_and_every_project_expression_to_b
     let schema = Schema::new(vec![
         Field::new("raw", DataType::Int64, true),
         Field::new("text", DataType::Utf8, true),
-    ]);
+    ])
+    .with_global_ids();
+    let raw = col_ref(schema.field(0));
+    let text = col_ref(schema.field(1));
     let spec = TableScanSpec::new("t", schema);
     let logical = LogicalPlan::TableScan(spec.clone());
     let scan = PhysicalPlan::Scan { spec };
+    let renamed_id = goose_ir::next_column_id();
     let project = |other, ty| PhysicalPlan::Project {
         input: Box::new(scan.clone()),
-        exprs: vec![col("raw"), other],
+        exprs: vec![raw.clone(), other],
         schema: Schema::new(vec![
-            Field::new("renamed", ty, true),
-            Field::new("v", DataType::Int64, true),
+            Field::new("renamed", ty, true).with_id(renamed_id),
+            Field::new("v", DataType::Int64, true).with_id(goose_ir::next_column_id()),
         ]),
     };
     let null = goose_ir::lit(ScalarValue::Null(DataType::Int64));
     let pure = project(null.clone(), DataType::Int64);
     let props = LogicalProperties::derive(&logical);
-    let keys = [col("renamed")];
+    let keys = [col_ref(pure.schema().field(0))];
     let goal = KeyFacts::of(&pure, &props, 1, &keys);
     assert_eq!(goal.lineage.len(), 1);
     let filtered = PhysicalPlan::Filter {
@@ -187,7 +193,7 @@ fn runtime_filter_proof_requires_typed_aliases_and_every_project_expression_to_b
     assert!(KeyFacts::of(&filtered, &props, 1, &keys).covers(&goal));
     for blocked in [
         project(
-            goose_ir::cast(col("text"), DataType::Int64),
+            goose_ir::cast(text.clone(), DataType::Int64),
             DataType::Int64,
         ),
         project(null, DataType::Int32),
@@ -212,15 +218,18 @@ fn rows(a: &str, b: &str, t: DataType) -> P {
         schema: Schema::new(vec![
             Field::new(a, t, true),
             Field::new(b, DataType::Int64, true),
-        ]),
+        ])
+        .with_global_ids(),
         rows: vec![],
     }
 }
+fn col_in(p: &P, name: &str) -> Expr {
+    let s = p.schema();
+    col_ref(s.field(s.index_of(name).unwrap()))
+}
 fn hash(p: P, keys: &[&str]) -> P {
-    exchange(
-        p,
-        Partitioning::Hash(keys.iter().map(|n| col(*n)).collect(), 4),
-    )
+    let exprs = keys.iter().map(|n| col_in(&p, n)).collect();
+    exchange(p, Partitioning::Hash(exprs, 4))
 }
 fn shuffles(p: &P) -> usize {
     p.display_tree().matches("ShuffleExchangeExec").count()
@@ -229,14 +238,16 @@ fn shuffles(p: &P) -> usize {
 fn ordered_typed_join_subset_preserves_only_the_owner_side() {
     let l = hash(rows("a", "b", DataType::Int64), &["b"]);
     let r = hash(rows("x", "y", DataType::Int64), &["x"]);
-    let (l, r) = align_join(l, r, vec![col("a"), col("b")], vec![col("x"), col("y")], 4);
+    let (ca, cb) = (col_in(&l, "a"), col_in(&l, "b"));
+    let (cx, cy) = (col_in(&r, "x"), col_in(&r, "y"));
+    let (l, r) = align_join(l, r, vec![ca, cb.clone()], vec![cx, cy.clone()], 4);
     assert_eq!((shuffles(&l), shuffles(&r)), (1, 2));
-    let hash_keys = |n: &str| PhysicalLayout::Hash {
-        keys: vec![vec![(col(n), DataType::Int64)]],
+    let hash_keys = |e: &Expr| PhysicalLayout::Hash {
+        keys: vec![vec![(e.clone(), DataType::Int64)]],
         workers: 4,
     };
-    assert_eq!(delivered_distribution(&r), hash_keys("y"));
-    let (l, r) = align_join(l, r, vec![col("b")], vec![col("y")], 4);
+    assert_eq!(delivered_distribution(&r), hash_keys(&cy));
+    let (l, r) = align_join(l, r, vec![cb.clone()], vec![cy.clone()], 4);
     assert_eq!((shuffles(&l), shuffles(&r)), (1, 2));
     let schema = l.schema().merge(&r.schema());
     for (kind, expected) in [
@@ -244,21 +255,21 @@ fn ordered_typed_join_subset_preserves_only_the_owner_side() {
             JoinType::Inner,
             PhysicalLayout::Hash {
                 keys: vec![vec![
-                    (col("b"), DataType::Int64),
-                    (col("y"), DataType::Int64),
+                    (cb.clone(), DataType::Int64),
+                    (cy.clone(), DataType::Int64),
                 ]],
                 workers: 4,
             },
         ),
-        (JoinType::Left, hash_keys("b")),
-        (JoinType::Right, hash_keys("y")),
+        (JoinType::Left, hash_keys(&cb)),
+        (JoinType::Right, hash_keys(&cy)),
         (JoinType::Full, PhysicalLayout::Any),
     ] {
         let j = P::HashJoin {
             build_side: Default::default(),
             left: Box::new(l.clone()),
             right: Box::new(r.clone()),
-            on: vec![(col("b"), col("y"))],
+            on: vec![(cb.clone(), cy.clone())],
             join_type: kind,
             filter: None,
             null_equals_null: Vec::new(),
@@ -269,7 +280,7 @@ fn ordered_typed_join_subset_preserves_only_the_owner_side() {
         let reduced = P::HashAgg {
             schema: schema.clone(),
             input: Box::new(j),
-            group_exprs: schema.fields.iter().map(|f| col(&f.name)).collect(),
+            group_exprs: schema.fields.iter().map(col_ref).collect(),
             aggr_exprs: vec![],
             default_groups: vec![],
             default_key_positions: vec![],
@@ -279,9 +290,10 @@ fn ordered_typed_join_subset_preserves_only_the_owner_side() {
     }
     let l_i32 = hash(rows("a", "b", DataType::Int32), &["a"]);
     let r_i64 = hash(rows("x", "y", DataType::Int64), &["x"]);
-    let mismatch = JoinAlignment::new(&l_i32, &r_i64, &[(col("a"), col("x"))], 4, 1, 1);
-    assert_eq!(mismatch.left, Some(vec![col("a")]));
-    assert_eq!(mismatch.right, Some(vec![col("x")]));
+    let (la, rx) = (col_in(&l_i32, "a"), col_in(&r_i64, "x"));
+    let mismatch = JoinAlignment::new(&l_i32, &r_i64, &[(la.clone(), rx.clone())], 4, 1, 1);
+    assert_eq!(mismatch.left, Some(vec![la]));
+    assert_eq!(mismatch.right, Some(vec![rx]));
     let (l, r) = mismatch.apply(l_i32, r_i64);
     assert_eq!((shuffles(&l), shuffles(&r)), (1, 1));
 }
@@ -293,20 +305,22 @@ fn grouping_defaults_require_exact_keys_while_local_ctes_and_aliases_preserve_ha
         schema: cte_plan.schema(),
         partitioning: hash_partitioning(&cte_plan),
     };
+    let (pa, pb) = (col_in(&p, "a"), col_in(&p, "b"));
     let q = P::Project {
         input: Box::new(p),
-        exprs: vec![col("a"), col("b")],
+        exprs: vec![pa, pb.clone()],
         schema: rows("a", "z", DataType::Int64).schema(),
     };
-    let part = Partitioning::Hash(vec![col("a"), col("z")], 4);
+    let (qa, qz) = (col_in(&q, "a"), col_in(&q, "z"));
+    let part = Partitioning::Hash(vec![qa, qz.clone()], 4);
     assert_eq!(shuffles(&require(q.clone(), part.clone(), true)), 0);
     assert_eq!(shuffles(&require(q.clone(), part.clone(), false)), 1);
     let mut cast = q.clone();
     if let P::Project { exprs, .. } = &mut cast {
-        exprs[1] = goose_ir::cast(col("b"), DataType::Int64)
+        exprs[1] = goose_ir::cast(pb, DataType::Int64)
     }
     assert_eq!(delivered_distribution(&cast), PhysicalLayout::Any);
-    let (l, r) = align_join(q.clone(), q, vec![col("z")], vec![col("z")], 4);
+    let (l, r) = align_join(q.clone(), q, vec![qz.clone()], vec![qz], 4);
     assert_eq!((shuffles(&l), shuffles(&r)), (0, 0));
     let single = require(l, Partitioning::Single, false);
     assert_eq!(
@@ -385,18 +399,26 @@ fn rehash_elision_requires_matching_order_width_and_direct_projection() {
     let schema = Schema::new(vec![
         Field::new("k", DataType::Int32, true),
         Field::new("v", DataType::Int32, true),
-    ]);
+    ])
+    .with_global_ids();
+    let ck = col_ref(schema.field(0));
+    let cv = col_ref(schema.field(1));
     let source = PhysicalPlan::Values {
         schema: schema.clone(),
         rows: vec![],
     };
-    let keys = vec![col("k"), col("v")];
+    let keys = vec![ck.clone(), cv.clone()];
     for (outer, width, projected, expected) in [
-        (keys.clone(), 2, vec![col("k"), col("v")], 1),
-        (keys.clone(), 3, vec![col("k"), col("v")], 2),
-        (vec![col("v"), col("k")], 2, vec![col("k"), col("v")], 2),
-        (vec![col("k")], 2, vec![col("k"), col("v")], 2),
-        (keys.clone(), 2, vec![col("k"), goose_ir::lit(1)], 2),
+        (keys.clone(), 2, vec![ck.clone(), cv.clone()], 1),
+        (keys.clone(), 3, vec![ck.clone(), cv.clone()], 2),
+        (
+            vec![cv.clone(), ck.clone()],
+            2,
+            vec![ck.clone(), cv.clone()],
+            2,
+        ),
+        (vec![ck.clone()], 2, vec![ck.clone(), cv.clone()], 2),
+        (keys.clone(), 2, vec![ck.clone(), goose_ir::lit(1)], 2),
     ] {
         let plan = exchange(
             P::Project {
@@ -420,12 +442,14 @@ fn rehash_elision_requires_matching_order_width_and_direct_projection() {
 #[test]
 fn join_alignment_two_step_lookahead_and_explain_trace() {
     let catalog = HashMap::new();
-    let on = vec![(col("a"), col("x")), (col("b"), col("y"))];
 
     // 1. Opposite-side preservation: left (110B) is hashed on `b`, right (100B) is hashed on `a`.
     //    Greedy keeps left (`b`) -> 100B + 120B = 220B. Lookahead keeps right (`a`) -> 110B + 0B.
     let l = hash(rows("a", "b", DataType::Int64), &["b"]);
     let r = hash(rows("x", "y", DataType::Int64), &["x"]);
+    let (ca, cb) = (col_in(&l, "a"), col_in(&l, "b"));
+    let (cx, cy) = (col_in(&r, "x"), col_in(&r, "y"));
+    let on = vec![(ca.clone(), cx.clone()), (cb.clone(), cy.clone())];
     let mut sizes = size::PlanSizer::new(&catalog);
     sizes.trace = Some(Vec::new());
     let align = JoinAlignment::with_lookahead(
@@ -442,7 +466,7 @@ fn join_alignment_two_step_lookahead_and_explain_trace() {
         },
         &mut sizes,
     );
-    assert_eq!(align.left, Some(vec![col("a")]));
+    assert_eq!(align.left, Some(vec![ca.clone()]));
     assert_eq!(align.right, None);
     let trace = sizes.trace.as_ref().unwrap().join("\n");
     assert!(
@@ -453,12 +477,14 @@ fn join_alignment_two_step_lookahead_and_explain_trace() {
     // 2. Expanding join re-alignment: left (100B) is hashed on `b`, right (80B) is unaligned,
     //    parent shuffle is 250B. Re-shuffling both to `a` (180B) beats 80B + 250B = 330B.
     let r_any = rows("x", "y", DataType::Int64);
+    let (rx, ry) = (col_in(&r_any, "x"), col_in(&r_any, "y"));
+    let on_any = vec![(ca.clone(), rx.clone()), (cb, ry.clone())];
     let mut sizes = size::PlanSizer::new(&catalog);
     sizes.trace = Some(Vec::new());
     let align = JoinAlignment::with_lookahead(
         &l,
         &r_any,
-        &on,
+        &on_any,
         4,
         LookaheadSpec {
             lbytes: 100,
@@ -469,8 +495,8 @@ fn join_alignment_two_step_lookahead_and_explain_trace() {
         },
         &mut sizes,
     );
-    assert_eq!(align.left, Some(vec![col("a")]));
-    assert_eq!(align.right, Some(vec![col("x")]));
+    assert_eq!(align.left, Some(vec![ca]));
+    assert_eq!(align.right, Some(vec![rx]));
     assert!(
         sizes
             .trace
@@ -487,7 +513,7 @@ fn join_alignment_two_step_lookahead_and_explain_trace() {
     let align = JoinAlignment::with_lookahead(
         &l,
         &r_any,
-        &on,
+        &on_any,
         4,
         LookaheadSpec {
             lbytes: 100,
@@ -499,7 +525,7 @@ fn join_alignment_two_step_lookahead_and_explain_trace() {
         &mut sizes,
     );
     assert_eq!(align.left, None);
-    assert_eq!(align.right, Some(vec![col("y")]));
+    assert_eq!(align.right, Some(vec![ry.clone()]));
     assert!(
         sizes
             .trace
@@ -515,7 +541,7 @@ fn join_alignment_two_step_lookahead_and_explain_trace() {
     let align = JoinAlignment::with_lookahead(
         &l,
         &r_any,
-        &on,
+        &on_any,
         4,
         LookaheadSpec {
             lbytes: 100,
@@ -527,7 +553,7 @@ fn join_alignment_two_step_lookahead_and_explain_trace() {
         &mut sizes,
     );
     assert_eq!(align.left, None);
-    assert_eq!(align.right, Some(vec![col("y")]));
+    assert_eq!(align.right, Some(vec![ry]));
 }
 
 #[test]
@@ -535,28 +561,26 @@ fn union_hash_distribution_intersects_equivalence_classes_across_branches() {
     let schema = Schema::new(vec![
         Field::new("k1", DataType::Int64, true),
         Field::new("k2", DataType::Int64, true),
-    ]);
+    ])
+    .with_global_ids();
     let l = hash(rows("k1", "v1", DataType::Int64), &["k1"]);
     let r = hash(rows("k2", "v2", DataType::Int64), &["k2"]);
+    let (lk1, rk2) = (col_in(&l, "k1"), col_in(&r, "k2"));
+    let join_schema = l.schema().merge(&r.schema());
     // Branch 1: Inner join on k1 = k2 projects (k1, k2), delivering equivalence class [[k1, k2]].
     let join_branch = P::Project {
         input: Box::new(P::HashJoin {
             build_side: Default::default(),
             left: Box::new(l),
             right: Box::new(r),
-            on: vec![(col("k1"), col("k2"))],
+            on: vec![(lk1.clone(), rk2.clone())],
             join_type: JoinType::Inner,
             null_equals_null: vec![],
             filter: None,
-            schema: Schema::new(vec![
-                Field::new("k1", DataType::Int64, true),
-                Field::new("v1", DataType::Int64, true),
-                Field::new("k2", DataType::Int64, true),
-                Field::new("v2", DataType::Int64, true),
-            ]),
+            schema: join_schema,
             output_projection: None,
         }),
-        exprs: vec![col("k1"), col("k2")],
+        exprs: vec![lk1, rk2],
         schema: schema.clone(),
     };
     // Branch 2: Hash exchange on k1 only, delivering [[k1]].
@@ -568,7 +592,7 @@ fn union_hash_distribution_intersects_equivalence_classes_across_branches() {
     assert_eq!(
         delivered_distribution(&union),
         PhysicalLayout::Hash {
-            keys: vec![vec![(col("k1"), DataType::Int64)]],
+            keys: vec![vec![(col_ref(schema.field(0)), DataType::Int64)]],
             workers: 4
         }
     );

@@ -37,7 +37,6 @@ use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_ir::col;
 use goose_vector::AlignedBuffer;
 use goose_vector::DictionaryVector;
 use goose_vector::RowVector;
@@ -141,7 +140,8 @@ fn distinct_load_limits_and_equal_hashes_preserve_group_counts() {
 
 #[test]
 fn rollup_reuses_ids_across_dictionary_growth_and_reordered_labels() {
-    let schema = Schema::new(vec![Field::new("k", DataType::Utf8, false)]);
+    let schema = Schema::new(vec![Field::new("k", DataType::Utf8, false)]).with_global_ids();
+    let k = goose_ir::col_ref(schema.field(0));
     let mut labels: Vec<_> = (0..257)
         .map(|i| ScalarValue::Utf8(format!("shared prefix label {i}")))
         .collect();
@@ -165,7 +165,7 @@ fn rollup_reuses_ids_across_dictionary_growth_and_reordered_labels() {
     let unified = drain_and_unify_rollup_input(
         BatchStream::from_references(vec![first.clone(), second.clone()]),
         &schema,
-        &[vec![col("k")]],
+        &[vec![k]],
         1,
         &[],
         &ExecutionContext::local(&config, &catalog),
@@ -185,7 +185,8 @@ fn rollup_reuses_ids_across_dictionary_growth_and_reordered_labels() {
 
 #[test]
 fn fused_except_overflow_matches_grouping_across_shard_resizes() {
-    let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
+    let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]).with_global_ids();
+    let k = goose_ir::col_ref(schema.field(0));
     let values = |keys: Vec<i64>| PhysicalPlan::Values {
         schema: schema.clone(),
         rows: keys
@@ -205,13 +206,13 @@ fn fused_except_overflow_matches_grouping_across_shard_resizes() {
             )),
             right: Box::new(values(vec![1, 3])),
             join_type: JoinType::LeftAnti,
-            on: vec![(col("k"), col("k"))],
+            on: vec![(k.clone(), k.clone())],
             null_equals_null: vec![true],
             filter: None,
             schema: schema.clone(),
             output_projection: None,
         }),
-        group_exprs: vec![col("k")],
+        group_exprs: vec![k],
         aggr_exprs: vec![],
         mode: HashAggMode::Single,
         default_groups: vec![],

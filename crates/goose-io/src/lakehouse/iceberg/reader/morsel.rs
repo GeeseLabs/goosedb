@@ -425,7 +425,7 @@ fn collect_iceberg_filter_variant_uses(
     paths: &mut HashMap<usize, Vec<Vec<String>>>,
 ) {
     if let Some((col @ Expr::Column { .. }, path, _)) = expr.exact_variant_path()
-        && let Some(ci) = goose_ir::properties::column_slot(col, schema)
+        && let Some(ci) = goose_ir::properties::physical_column_slot(col, schema)
     {
         if path.is_empty() {
             opaque[ci] = true;
@@ -441,7 +441,7 @@ fn collect_iceberg_filter_variant_uses(
         Expr::IsNull(inner) | Expr::IsNotNull(inner)
             if matches!(inner.as_ref(), Expr::Column { .. }) => {}
         Expr::Column { .. } => {
-            if let Some(ci) = goose_ir::properties::column_slot(expr, schema) {
+            if let Some(ci) = goose_ir::properties::physical_column_slot(expr, schema) {
                 opaque[ci] = true;
             }
         }

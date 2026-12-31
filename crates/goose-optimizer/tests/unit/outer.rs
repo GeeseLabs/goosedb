@@ -28,9 +28,17 @@ use goose_optimizer::test_utils::bindings::slot;
 use goose_optimizer::test_utils::outer::*;
 #[test]
 fn null_extension_survives_empty_not_in_and_disjunction() {
-    let side = Schema::new(vec![Field::new("nullable_side", DataType::Int64, true)]);
-    let side = |e: &Expr| slot(e, &side).is_some();
-    let value = Box::new(col("nullable_side"));
+    let side_schema = Schema::new(vec![
+        Field::new("nullable_side", DataType::Int64, true).with_id(goose_ir::next_column_id()),
+    ]);
+    let side = |e: &Expr| slot(e, &side_schema).is_some();
+    let value = Box::new(goose_ir::col_ref(side_schema.field(0)));
+    let other = goose_ir::col_with_id(
+        goose_ir::next_column_id(),
+        None,
+        "other_side",
+        DataType::Int64,
+    );
     let membership = |list, negated| Expr::InList {
         expr: value.clone(),
         list,
@@ -43,7 +51,7 @@ fn null_extension_survives_empty_not_in_and_disjunction() {
         &Expr::BinaryExpr {
             left: Box::new(Expr::IsNotNull(value)),
             op: BinaryOp::Or,
-            right: Box::new(Expr::IsNull(Box::new(col("other_side")))),
+            right: Box::new(Expr::IsNull(Box::new(other))),
             data_type: DataType::Boolean,
         },
         &side
@@ -313,11 +321,21 @@ fn inner_below_left_handles_nested_left_joins_with_projects() {
 
 #[test]
 fn searched_case_rejects_null_extension_only_when_every_arm_is_null_under_side() {
-    let right = Schema::new(vec![
+    let right_schema = Schema::new(vec![
         Field::new("r_val", DataType::Float64, true),
         Field::new("r_flag", DataType::Boolean, true),
-    ]);
-    let right = |e: &Expr| slot(e, &right).is_some();
+    ])
+    .with_global_ids();
+    let r_val = goose_ir::col_ref(right_schema.field(0));
+    let r_flag = goose_ir::col_ref(right_schema.field(1));
+    let l_val = goose_ir::col_with_id(goose_ir::next_column_id(), None, "l_val", DataType::Float64);
+    let l_fallback = goose_ir::col_with_id(
+        goose_ir::next_column_id(),
+        None,
+        "l_fallback",
+        DataType::Float64,
+    );
+    let right = |e: &Expr| slot(e, &right_schema).is_some();
     let null_f64 = Expr::Literal(goose_ir::ScalarValue::Null(DataType::Float64));
 
     // Correlated scalar-subquery pattern (e.g. TPC-DS Q01/Q06/Q30/Q32/Q81/Q92, TPC-H Q20):
@@ -325,8 +343,8 @@ fn searched_case_rejects_null_extension_only_when_every_arm_is_null_under_side()
     // END
     let inner_case = Expr::Case {
         operand: None,
-        when_then: vec![(Expr::IsNull(Box::new(col("r_flag"))), null_f64.clone())],
-        else_expr: Some(Box::new(col("r_val"))),
+        when_then: vec![(Expr::IsNull(Box::new(r_flag.clone())), null_f64.clone())],
+        else_expr: Some(Box::new(r_val.clone())),
         data_type: DataType::Float64,
     };
     let outer_case = Expr::Case {
@@ -336,7 +354,7 @@ fn searched_case_rejects_null_extension_only_when_every_arm_is_null_under_side()
         data_type: DataType::Float64,
     };
     let cmp = Expr::BinaryExpr {
-        left: Box::new(col("l_val")),
+        left: Box::new(l_val.clone()),
         op: BinaryOp::Gt,
         right: Box::new(outer_case),
         data_type: DataType::Boolean,
@@ -346,12 +364,12 @@ fn searched_case_rejects_null_extension_only_when_every_arm_is_null_under_side()
     // COUNT(*) decorrelation pattern (THEN 0 ELSE r_val) is NOT null-rejecting.
     let count_case = Expr::Case {
         operand: None,
-        when_then: vec![(Expr::IsNull(Box::new(col("r_flag"))), lit(0.0_f64))],
-        else_expr: Some(Box::new(col("r_val"))),
+        when_then: vec![(Expr::IsNull(Box::new(r_flag)), lit(0.0_f64))],
+        else_expr: Some(Box::new(r_val.clone())),
         data_type: DataType::Float64,
     };
     let count_cmp = Expr::BinaryExpr {
-        left: Box::new(col("l_val")),
+        left: Box::new(l_val),
         op: BinaryOp::Gt,
         right: Box::new(count_case),
         data_type: DataType::Boolean,
@@ -370,8 +388,8 @@ fn searched_case_rejects_null_extension_only_when_every_arm_is_null_under_side()
     // CASE whose ELSE returns a non-strict left column must not reject right null-extension.
     let left_fallback_case = Expr::Case {
         operand: None,
-        when_then: vec![(lit(true), col("r_val"))],
-        else_expr: Some(Box::new(col("l_fallback"))),
+        when_then: vec![(lit(true), r_val)],
+        else_expr: Some(Box::new(l_fallback)),
         data_type: DataType::Float64,
     };
     assert!(!strict(&left_fallback_case, &right));
@@ -379,19 +397,21 @@ fn searched_case_rejects_null_extension_only_when_every_arm_is_null_under_side()
 
 #[test]
 fn three_valued_rejection_distinguishes_false_from_unknown() {
-    let side = |e: &Expr| *e == col("x");
+    let x = goose_ir::col_with_id(goose_ir::next_column_id(), None, "x", DataType::Int64);
+    let y = goose_ir::col_with_id(goose_ir::next_column_id(), None, "y", DataType::Int64);
+    let side = |e: &Expr| *e == x;
     let not = |e| goose_ir::unary(UnaryOp::Not, e);
-    let cmp = col("x").eq(lit(1i64));
-    let is_null = Expr::IsNull(Box::new(col("x")));
-    let present = Expr::IsNotNull(Box::new(col("x")));
-    let other = col("y").eq(lit(1i64));
+    let cmp = x.clone().eq(lit(1i64));
+    let is_null = Expr::IsNull(Box::new(x.clone()));
+    let present = Expr::IsNotNull(Box::new(x.clone()));
+    let other = y.clone().eq(lit(1i64));
     for e in [
         present.clone(),
         not(is_null.clone()),
         not(cmp.clone()),
         cmp.clone().and(other.clone()),
         cmp.clone().or(present.clone()),
-        goose_ir::try_cast(col("x"), DataType::Int32).eq(lit(1i32)),
+        goose_ir::try_cast(x.clone(), DataType::Int32).eq(lit(1i32)),
     ] {
         assert!(rejects(&e, &side), "{e}");
     }
@@ -399,9 +419,9 @@ fn three_valued_rejection_distinguishes_false_from_unknown() {
         is_null,
         not(present),
         cmp.clone().or(other),
-        goose_ir::binary(col("x"), BinaryOp::IsDistinctFrom, lit(1i64)),
+        goose_ir::binary(x.clone(), BinaryOp::IsDistinctFrom, lit(1i64)),
         goose_ir::binary(
-            col("x"),
+            x.clone(),
             BinaryOp::IsNotDistinctFrom,
             lit(ScalarValue::Null(DataType::Int64)),
         ),
@@ -414,12 +434,12 @@ fn three_valued_rejection_distinguishes_false_from_unknown() {
         high: Box::new(lit(3i64)),
         negated: false,
     };
-    assert!(strict(&between(col("x"), lit(1i64)), &side));
-    assert!(!rejects(&not(between(lit(5i64), col("x"))), &side));
+    assert!(strict(&between(x.clone(), lit(1i64)), &side));
+    assert!(!rejects(&not(between(lit(5i64), x.clone())), &side));
     for negated in [true, false] {
         assert!(!strict(
             &Expr::InList {
-                expr: Box::new(col("x")),
+                expr: Box::new(x.clone()),
                 list: vec![],
                 negated
             },
@@ -428,7 +448,7 @@ fn three_valued_rejection_distinguishes_false_from_unknown() {
     }
     let case = |fallback| Expr::Case {
         operand: None,
-        when_then: vec![(cmp.clone(), lit(true)), (col("y"), lit(false))],
+        when_then: vec![(cmp.clone(), lit(true)), (y.clone(), lit(false))],
         else_expr: fallback,
         data_type: DataType::Boolean,
     };
@@ -439,10 +459,11 @@ fn three_valued_rejection_distinguishes_false_from_unknown() {
 
 #[test]
 fn only_strict_string_calls_and_null_fallbacks_propagate_null() {
-    let side = |e: &Expr| *e == col("x");
+    let x = goose_ir::col_with_id(goose_ir::next_column_id(), None, "x", DataType::Utf8);
+    let side = |e: &Expr| *e == x;
     let call = |func, fallback| Expr::ScalarFunction {
         func,
-        args: vec![col("x"), fallback],
+        args: vec![x.clone(), fallback],
         data_type: DataType::Utf8,
     };
     let text = lit(ScalarValue::Utf8("fallback".into()));
@@ -453,7 +474,7 @@ fn only_strict_string_calls_and_null_fallbacks_propagate_null() {
         &call(ScalarFunc::Coalesce, lit(ScalarValue::Null(DataType::Utf8))),
         &side
     ));
-    assert!(strict(&call(ScalarFunc::Coalesce, col("x")), &side));
+    assert!(strict(&call(ScalarFunc::Coalesce, x.clone()), &side));
 }
 
 #[test]

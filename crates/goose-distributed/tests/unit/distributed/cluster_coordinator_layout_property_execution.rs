@@ -23,7 +23,6 @@ use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_ir::col;
 use proptest::prelude::*;
 
 use super::super::stage_layout::Layouts;
@@ -145,9 +144,10 @@ fn colocated(output: &[(usize, Row)], keys: &[usize]) -> bool {
 fn projection(input: P, schema: &Schema) -> P {
     let mut fields = schema.fields.clone();
     fields.reverse();
-    let exprs = fields.iter().map(|f| col(&f.name)).collect();
+    let exprs = fields.iter().map(goose_ir::col_ref).collect();
     for f in &mut fields {
         f.name = format!("alias_{}", f.name);
+        f.id = goose_ir::next_column_id();
     }
     P::Project {
         input: Box::new(input),
@@ -204,17 +204,17 @@ fn check_adaptive_group(
     extra: Vec<i32>,
 ) {
     let catalog = HashMap::new();
-    let schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]);
-    let rs = Schema::new(vec![Field::new("rk", DataType::Int32, false)]);
+    let schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]).with_global_ids();
+    let rs = Schema::new(vec![Field::new("rk", DataType::Int32, false)]).with_global_ids();
     // Place the hot key on every probe worker before any hash exchange.
     let probe: Vec<_> = std::iter::repeat_n(0, workers_used).chain(extra).collect();
     let values = |s: &Schema, v: Vec<i32>| P::Values {
         schema: s.clone(),
         rows: v.into_iter().map(|k| vec![ScalarValue::Int32(k)]).collect(),
     };
-    let hash = |input: P, key| P::Exchange {
+    let hash = |input: P, field: &Field| P::Exchange {
         input: Box::new(input),
-        partitioning: Partitioning::Hash(vec![col(key)], workers_used),
+        partitioning: Partitioning::Hash(vec![goose_ir::col_ref(field)], workers_used),
     };
     let grouped = Case {
         schema: schema.clone(),
@@ -224,9 +224,12 @@ fn check_adaptive_group(
         inputs: vec![],
     };
     let join = P::HashJoin {
-        left: Box::new(hash(values(&schema, probe.clone()), "k")),
-        right: Box::new(hash(values(&rs, (-3..=3).collect()), "rk")),
-        on: vec![(col("k"), col("rk"))],
+        left: Box::new(hash(values(&schema, probe.clone()), schema.field(0))),
+        right: Box::new(hash(values(&rs, (-3..=3).collect()), rs.field(0))),
+        on: vec![(
+            goose_ir::col_ref(schema.field(0)),
+            goose_ir::col_ref(rs.field(0)),
+        )],
         join_type: JoinType::Inner,
         filter: None,
         null_equals_null: vec![],
@@ -375,7 +378,8 @@ fn check_satisfaction(case: Case, tables: Vec<Table>, matching: bool, subset: bo
                         Field::new(format!("peer_{}", f.name), f.data_type.clone(), f.nullable)
                     })
                     .collect(),
-            ),
+            )
+            .with_global_ids(),
             rows: table.rows.iter().rev().cloned().collect(),
         };
         let (probe, build) = if req == Partitioning::Broadcast {

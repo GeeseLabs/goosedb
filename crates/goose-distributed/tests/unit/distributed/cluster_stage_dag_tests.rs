@@ -784,7 +784,7 @@ impl PlannedTable {
             .collect();
         Self {
             name,
-            schema: Schema::new(fields),
+            schema: Schema::new(fields).with_global_ids(),
             rows,
             bytes: Some(rows * 8 * columns.len() as u64),
             columns: columns.to_vec(),
@@ -843,16 +843,27 @@ impl TableSource for PlannedTable {
 }
 
 fn broadcast_join(left: PhysicalPlan, right: PhysicalPlan, on: &[(&str, &str)]) -> PhysicalPlan {
+    let ls = left.schema();
+    let rs = right.schema();
+    let on_exprs = on
+        .iter()
+        .map(|&(l, r)| {
+            (
+                goose_ir::col_ref(ls.field(ls.index_of(l).unwrap())),
+                goose_ir::col_ref(rs.field(rs.index_of(r).unwrap())),
+            )
+        })
+        .collect();
     PhysicalPlan::HashJoin {
         build_side: Default::default(),
-        schema: left.schema().merge(&right.schema()),
+        schema: ls.merge(&rs),
         left: Box::new(left),
         right: Box::new(PhysicalPlan::Exchange {
             input: Box::new(right),
             partitioning: Partitioning::Broadcast,
         }),
         join_type: JoinType::Inner,
-        on: on.iter().map(|&(l, r)| (col(l), col(r))).collect(),
+        on: on_exprs,
         null_equals_null: vec![false; on.len()],
         filter: None,
         output_projection: None,
@@ -861,7 +872,11 @@ fn broadcast_join(left: PhysicalPlan, right: PhysicalPlan, on: &[(&str, &str)]) 
 
 /// Selects `column = 1` for each column, both in the scan and above it as the planner does.
 fn filtered(mut input: PhysicalPlan, columns: &[&str]) -> PhysicalPlan {
-    let equals_one = |column: &&str| binary(col(*column), BinaryOp::Eq, lit(1i64));
+    let schema = input.schema();
+    let equals_one = |column: &&str| {
+        let field = schema.field(schema.index_of(column).unwrap());
+        binary(goose_ir::col_ref(field), BinaryOp::Eq, lit(1i64))
+    };
     if let PhysicalPlan::Scan { spec } = &mut input {
         spec.filters = columns.iter().map(equals_one).collect();
     }
