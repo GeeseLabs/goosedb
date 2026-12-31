@@ -25,9 +25,6 @@
 //! require tie-breaking (`exact == false`), equal-prefix runs resolve ties using the full SQL
 //! order.
 
-mod encode;
-mod kernels;
-
 use std::cmp::Ordering;
 use std::mem::MaybeUninit;
 
@@ -35,26 +32,24 @@ use goose_ir::SortExpr;
 use goose_vector::FlatVector;
 use parking_lot::Mutex;
 
-pub use self::encode::ColEncoding;
-#[cfg(feature = "test-utils")]
-pub use self::encode::ColKeyLayout;
-pub use self::encode::KeyLayout;
-pub use self::kernels::radix_sort_fixed_bytes;
-pub use self::kernels::radix_sort_u64;
-pub use self::kernels::radix_sort_u128;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::operators::ordering::sort_row_indices;
+pub use crate::operators::sort::radix_kernels::radix_sort_fixed_bytes;
+pub use crate::operators::sort::radix_kernels::radix_sort_u64;
+pub use crate::operators::sort::radix_kernels::radix_sort_u128;
 use crate::pool::MorselThreadPool;
-
-/// Maximum fixed-width normalized sort key byte width.
-pub const MAX_KEY_BYTES: usize = 48;
+pub use crate::primitives::key_pack::ColEncoding;
+#[cfg(feature = "test-utils")]
+pub use crate::primitives::key_pack::ColKeyLayout;
+pub use crate::primitives::key_pack::KeyLayout;
+pub use crate::primitives::key_pack::MAX_KEY_BYTES;
 
 /// Minimum row count to launch parallel MSD scatter.
-const PARALLEL_RADIX_MIN_ROWS: usize = 16_384;
+pub(crate) const PARALLEL_RADIX_MIN_ROWS: usize = 16_384;
 
 /// Maximum bucket size handled by insertion/comparison sort before LSD passes.
-const SMALL_BUCKET_LIMIT: usize = 256;
+pub(crate) const SMALL_BUCKET_LIMIT: usize = 256;
 
 fn resolve_ties_in_place<K: Copy + Eq + Send + Sync>(
     items: &mut [(K, u32)],

@@ -18,6 +18,7 @@ mod kway_merge;
 pub mod merge;
 pub mod merge_ranges;
 pub mod radix;
+pub(crate) mod radix_kernels;
 pub mod topn;
 
 use std::cmp::Ordering;
