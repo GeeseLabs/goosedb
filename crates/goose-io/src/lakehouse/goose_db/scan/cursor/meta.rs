@@ -357,9 +357,14 @@ impl GooseMorselCursor {
             None => (None, None),
         };
         let field_dt = self.morsel.schema.field(col_i).data_type.clone();
-        let (page_count, data_len, narrow_dec) = {
+        let (page_count, data_len, physical_type, narrow_dec) = {
             let p = &self.cols[col_i].chunk.paged;
-            (p.page_count, p.data_len, p.is_narrow_decimal(&field_dt))
+            (
+                p.page_count,
+                p.data_len,
+                p.physical_type,
+                p.is_narrow_decimal(&field_dt),
+            )
         };
         let index = PageIndex::decode(&idx_bytes, page_count, data_len)?;
         self.register_page_layout(&index)?;
@@ -396,6 +401,7 @@ impl GooseMorselCursor {
             dict,
             fsst,
             raw_zdict: zdict_bytes,
+            physical_type,
             narrow_decimal_i64: narrow_dec,
             prefetched_data: shared_prefetched_data,
             page_dict_masks,

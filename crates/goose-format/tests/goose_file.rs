@@ -361,7 +361,7 @@ fn multi_stripe_all_types_round_trip_and_page_decode() {
             let mut ctx = StripeDecomp::new();
             let decode_ctx = ColumnDecodeContext {
                 field,
-                narrow_decimal_i64: narrow_dec,
+                physical_type: meta.physical_type,
                 emit_narrow_i64: false,
                 dict: dict.as_ref(),
                 fsst: fsst.as_ref(),

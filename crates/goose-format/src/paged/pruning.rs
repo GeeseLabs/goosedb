@@ -25,6 +25,7 @@ use crate::fsst::literal_like_prefix;
 use crate::paged::index::PageEntry;
 use crate::paged::index::PageMinMax;
 use crate::schema::micros_to_nanos;
+use crate::schema::micros_to_nanos_i128;
 
 #[inline]
 fn scalar_as_i64(s: &ScalarValue, data_type: &DataType) -> Option<i64> {
@@ -89,6 +90,11 @@ fn single_pred_prunes_page(entry: &PageEntry, data_type: &DataType, pred: &Early
                 {
                     cmp_range_pruned(*lo, *hi, *op, *v)
                 }
+                (PageMinMax::I128(lo, hi), ScalarValue::TimestampMicros(v))
+                    if *data_type == DataType::TimestampMicros =>
+                {
+                    cmp_range_pruned(*lo, *hi, *op, micros_to_nanos_i128(*v))
+                }
                 (PageMinMax::F64(lo, hi), s) => {
                     scalar_as_f64(s).is_some_and(|v| cmp_range_pruned(*lo, *hi, *op, v))
                 }
@@ -128,6 +134,13 @@ fn single_pred_prunes_page(entry: &PageEntry, data_type: &DataType, pred: &Early
                     ScalarValue::Decimal128(bh, _, sh),
                 ) if col_dec_scale == Some(*sl) && col_dec_scale == Some(*sh) => {
                     *hi < *al || *lo > *bh
+                }
+                (
+                    PageMinMax::I128(lo, hi),
+                    ScalarValue::TimestampMicros(al),
+                    ScalarValue::TimestampMicros(bh),
+                ) if *data_type == DataType::TimestampMicros => {
+                    *hi < micros_to_nanos_i128(*al) || *lo > micros_to_nanos_i128(*bh)
                 }
                 (PageMinMax::F64(lo, hi), a, b) => scalar_as_f64(a)
                     .zip(scalar_as_f64(b))
@@ -244,6 +257,19 @@ fn runtime_filter_prunes_page(entry: &PageEntry, data_type: &DataType, rf: &Runt
             if rf_type_matches(false) =>
         {
             *hi < *min || *lo > *max
+        }
+        (
+            PageMinMax::I128(lo, hi),
+            RuntimeFilterKind::Int {
+                width: IntFilterWidth::Int64,
+                min,
+                max,
+                ..
+            },
+        ) if *data_type == DataType::TimestampMicros
+            && rf.logical_type() == Some(&DataType::TimestampMicros) =>
+        {
+            *hi < micros_to_nanos_i128(*min) || *lo > micros_to_nanos_i128(*max)
         }
         (
             PageMinMax::I128(lo, hi),

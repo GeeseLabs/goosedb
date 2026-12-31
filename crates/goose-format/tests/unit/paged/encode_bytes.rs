@@ -117,7 +117,7 @@ mod tests {
             let mut scratch = PageDecodeScratch::new();
             let ctx = ColumnDecodeContext {
                 field: &field,
-                narrow_decimal_i64: false,
+                physical_type: goose_format::schema::PhysicalType::Binary,
                 emit_narrow_i64: false,
                 dict: dict.as_ref(),
                 fsst: fsst.as_ref(),
@@ -471,7 +471,7 @@ mod tests {
             let mut matched = Vec::new();
             let decode_ctx = ColumnDecodeContext {
                 field: &field,
-                narrow_decimal_i64: false,
+                physical_type: goose_format::schema::PhysicalType::Binary,
                 emit_narrow_i64: false,
                 dict: None,
                 fsst: Some(&tbl),

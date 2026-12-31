@@ -289,6 +289,7 @@ pub struct SharedColMeta {
     pub dict: Option<SharedDict>,
     pub(crate) fsst: Option<Arc<FsstTable>>,
     pub(crate) raw_zdict: Option<Bytes>,
+    pub(crate) physical_type: crate::goose_db::schema::PhysicalType,
     pub(crate) narrow_decimal_i64: bool,
     /// Optional whole-column data slice prefetched once on unfiltered sub-stripe scans so all
     /// morsels of a split stripe share a single coalesced I/O without per-morsel syscalls.

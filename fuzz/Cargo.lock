@@ -1109,6 +1109,7 @@ dependencies = [
  "goose-function",
  "goose-ir",
  "goose-vector",
+ "hashcrew",
  "lz4_flex",
  "rkyv",
  "zstd",

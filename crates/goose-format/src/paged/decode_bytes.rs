@@ -17,6 +17,7 @@ use std::sync::Arc;
 use exn::Result;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
+use goose_ir::VariantRef;
 use goose_vector::AlignedBuffer;
 use goose_vector::BinaryView;
 use goose_vector::BinaryViewBuilder;
@@ -30,6 +31,7 @@ use goose_vector::SelectivityVector;
 use goose_vector::StringBuffer;
 use goose_vector::StringView;
 use goose_vector::StringViewBuilder;
+use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
 use crate::IoError;
@@ -681,8 +683,9 @@ pub(crate) fn decode_plain_bytes_to_vector(
     }
 }
 
-/// Zero-copy decoder for an owned decompressed `PageEncoding::Plain` Utf8/Binary page: transfers
-/// ownership of `raw` directly into `StringBuffer::Owned` with zero payload copying.
+/// Zero-copy decoder for an owned decompressed `PageEncoding::Plain` Utf8/Binary/Variant page:
+/// transfers ownership of `raw` directly into `StringBuffer::Owned` for Utf8/Binary with zero
+/// payload copying, and validates Variant rows via `VariantRef::from_bytes`.
 pub fn decode_plain_bytes_owned(
     raw: Vec<u8>,
     num_rows: usize,
@@ -692,6 +695,21 @@ pub fn decode_plain_bytes_owned(
     let is_utf8 = match data_type {
         DataType::Utf8 => true,
         DataType::Binary => false,
+        DataType::Variant => {
+            let (nulls, body_start, all_null) = decode_null_header(&raw, num_rows)?;
+            if all_null {
+                return Ok(Vector::Constant(ConstantVector::new(
+                    ScalarValue::Null(DataType::Variant),
+                    num_rows,
+                )));
+            }
+            return decode_plain_variant_to_vector(
+                &raw[body_start..],
+                num_rows,
+                nulls,
+                &mut scratch.tmp_u64,
+            );
+        }
         _ => exn::bail!(IoError::data_corruption(
             "Plain owned byte decoder called on non-bytes column"
         )),
@@ -825,6 +843,120 @@ fn build_plain_byte_views_selected<V: Copy + Default + From<StringView> + Send +
         Arc::new(vec![StringBuffer::Owned(Arc::new(slab))])
     };
     Ok((views.freeze(), buffers, is_utf8 && whole_ascii))
+}
+
+pub(crate) fn decode_plain_variant_to_vector(
+    body: &[u8],
+    num_rows: usize,
+    nulls: Option<Bitmap>,
+    tmp: &mut Vec<u64>,
+) -> Result<Vector, IoError> {
+    let (min_l, bw, data_start) = parse_plain_bytes_header(body, num_rows)?;
+    let data = &body[data_start..];
+    let mut builder = VariantVectorBuilder::with_capacity_and_bytes(num_rows, data.len());
+    if bw == 0 {
+        let _ = num_rows
+            .checked_mul(min_l)
+            .filter(|&n| n <= data.len())
+            .ok_or_else(|| IoError::data_corruption("Truncated plain Variant payload"))?;
+        for i in 0..num_rows {
+            if nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
+                builder.append_null();
+            } else {
+                let start = i * min_l;
+                let v = VariantRef::from_bytes(&data[start..start + min_l]).map_err(|_| {
+                    IoError::data_corruption("Invalid Variant payload in Goose page")
+                })?;
+                builder
+                    .try_append_variant(v)
+                    .map_err(IoError::from_vector)?;
+            }
+        }
+    } else {
+        unpack_u64_lanes(&body[5..data_start], num_rows, bw, tmp);
+        let mut pos = 0usize;
+        for (i, &d) in tmp.iter().enumerate() {
+            let slen = min_l
+                .checked_add(d as usize)
+                .ok_or_else(|| IoError::data_corruption("Plain Variant length overflow"))?;
+            let end = pos
+                .checked_add(slen)
+                .filter(|&e| e <= data.len())
+                .ok_or_else(|| IoError::data_corruption("Truncated plain Variant payload"))?;
+            if nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
+                builder.append_null();
+            } else {
+                let v = VariantRef::from_bytes(&data[pos..end]).map_err(|_| {
+                    IoError::data_corruption("Invalid Variant payload in Goose page")
+                })?;
+                builder
+                    .try_append_variant(v)
+                    .map_err(IoError::from_vector)?;
+            }
+            pos = end;
+        }
+    }
+    Ok(Vector::Flat(builder.finish()))
+}
+
+pub(crate) fn decode_plain_variant_selected_to_vector(
+    body: &[u8],
+    num_rows: usize,
+    nulls: Option<Bitmap>,
+    active_rows: &[u32],
+    tmp: &mut Vec<u64>,
+) -> Result<Vector, IoError> {
+    let (min_l, bw, data_start) = parse_plain_bytes_header(body, num_rows)?;
+    let data = &body[data_start..];
+    let out_rows = active_rows.len();
+    let mut builder = VariantVectorBuilder::with_capacity_and_bytes(out_rows, 0);
+    if bw == 0 {
+        let _ = num_rows
+            .checked_mul(min_l)
+            .filter(|&n| n <= data.len())
+            .ok_or_else(|| IoError::data_corruption("Truncated plain Variant payload"))?;
+        for (out_idx, &r) in active_rows.iter().enumerate() {
+            if nulls.as_ref().is_some_and(|n| !n.is_set(out_idx)) {
+                builder.append_null();
+            } else {
+                let start = (r as usize) * min_l;
+                let v = VariantRef::from_bytes(&data[start..start + min_l]).map_err(|_| {
+                    IoError::data_corruption("Invalid Variant payload in Goose page")
+                })?;
+                builder
+                    .try_append_variant(v)
+                    .map_err(IoError::from_vector)?;
+            }
+        }
+    } else {
+        unpack_u64_lanes(&body[5..data_start], num_rows, bw, tmp);
+        let mut pos = 0usize;
+        let mut ai = 0usize;
+        for (row_idx, &d) in tmp.iter().enumerate() {
+            let slen = min_l
+                .checked_add(d as usize)
+                .ok_or_else(|| IoError::data_corruption("Plain Variant length overflow"))?;
+            let end = pos
+                .checked_add(slen)
+                .filter(|&e| e <= data.len())
+                .ok_or_else(|| IoError::data_corruption("Truncated plain Variant payload"))?;
+            if ai < out_rows && active_rows[ai] as usize == row_idx {
+                if nulls.as_ref().is_some_and(|n| !n.is_set(ai)) {
+                    builder.append_null();
+                } else {
+                    let v = VariantRef::from_bytes(&data[pos..end]).map_err(|_| {
+                        IoError::data_corruption("Invalid Variant payload in Goose page")
+                    })?;
+                    builder
+                        .try_append_variant(v)
+                        .map_err(IoError::from_vector)?;
+                }
+                ai += 1;
+            }
+            pos = end;
+        }
+    }
+    Ok(Vector::Flat(builder.finish()))
 }
 
 /// Selective decoder for `PageEncoding::Plain` Utf8/Binary pages: skips UTF-8 validation and

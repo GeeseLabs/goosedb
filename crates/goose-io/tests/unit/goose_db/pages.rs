@@ -590,7 +590,7 @@ fn mixed_stripe_filter_on_non_paged_column_returns_matching_rows() {
         .map(|i| ScalarValue::Utf8(format!("val-{i}")))
         .collect();
     let data = batch(&schema, &[ks, vs]);
-    // Column `k` uses `Frame` pages, column `v` uses adaptive pages -> mixed page encodings.
+    // Column `k` uses `Plain` pages, column `v` uses adaptive pages -> mixed page encodings.
     let mut fragment = GooseFragment::new(
         Cursor::new(Vec::new()),
         &schema,
@@ -598,7 +598,7 @@ fn mixed_stripe_filter_on_non_paged_column_returns_matching_rows() {
             column_options: [(
                 "k".into(),
                 GooseColumnWriteOptions {
-                    encoding: Some("frame".into()),
+                    encoding: Some("plain".into()),
                     compression: None,
                 },
             )]

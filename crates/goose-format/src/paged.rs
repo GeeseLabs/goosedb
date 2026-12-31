@@ -177,14 +177,13 @@ pub enum PageEncoding {
     Rle = 4,
     DictBitPack = 5,
     Fsst = 6,
-    Frame = 7,
     SubBlocks = 8,
     ByteStreamSplit = 9,
     /// Patched frame-of-reference over 1,024-lane transposed bit-packing (see `pfor`).
     PforFastLanes1024 = 10,
     /// Adaptive lossless decimal-scaled floating-point codec (`f32`/`f64`; see `alp`).
     AlpFloat = 11,
-    /// Typed object fields followed by a sparse residual Variant frame.
+    /// Typed object fields followed by a sparse residual plain Variant payload.
     VariantShredded = 12,
 }
 
@@ -198,7 +197,6 @@ impl PageEncoding {
             4 => Self::Rle,
             5 => Self::DictBitPack,
             6 => Self::Fsst,
-            7 => Self::Frame,
             8 => Self::SubBlocks,
             9 => Self::ByteStreamSplit,
             10 => Self::PforFastLanes1024,

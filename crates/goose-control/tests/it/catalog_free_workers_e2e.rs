@@ -1229,7 +1229,7 @@ fn goose_write_options_survive_local_and_distributed_appends() {
     let control = directory_warehouse(config.clone(), &dir, true);
     control
         .execute_sql(
-            "CREATE TABLE measurements(id BIGINT NOT NULL ENCODING 'delta', label VARCHAR NOT NULL ENCODING 'frame' COMPRESSION 'lz4') USING GOOSE WITH (
+            "CREATE TABLE measurements(id BIGINT NOT NULL ENCODING 'delta', label VARCHAR NOT NULL ENCODING 'plain' COMPRESSION 'lz4') USING GOOSE WITH (
                 profile = 'compact_archive', compression = 'zstd(1)',
                 row_group_size = 65536, target_column_chunk_bytes = 32768, row_group_rows = 4096
             )",
@@ -1275,7 +1275,7 @@ fn goose_write_options_survive_local_and_distributed_appends() {
                     (
                         "label".into(),
                         goose_io::GooseColumnWriteOptions {
-                            encoding: Some("frame".into()),
+                            encoding: Some("plain".into()),
                             compression: Some("lz4".into())
                         }
                     ),

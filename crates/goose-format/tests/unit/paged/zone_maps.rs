@@ -80,23 +80,23 @@ mod tests {
             let mut rows = values.clone();
             rows.push(ScalarValue::Null(dt.clone()));
             let flat = Vector::from_scalars(&dt, &rows).unwrap();
-            assert_eq!(bounds(&flat, EncodingChoice::Frame), expected, "{dt}");
+            assert_eq!(bounds(&flat, EncodingChoice::Plain), expected, "{dt}");
 
             let codes: Vec<u32> = (0..rows.len() as u32).rev().chain([0, 0]).collect();
             let codes = AlignedBuffer::from_slice(&codes);
             let dictionary = Vector::from_dictionary(codes, flat, None).unwrap();
-            assert_eq!(bounds(&dictionary, EncodingChoice::Frame), expected, "{dt}");
+            assert_eq!(bounds(&dictionary, EncodingChoice::Plain), expected, "{dt}");
 
             let constant = Vector::new_constant(values[0].clone(), 5);
             let only = Some((values[0].clone(), values[0].clone()));
-            assert_eq!(bounds(&constant, EncodingChoice::Frame), only, "{dt}");
+            assert_eq!(bounds(&constant, EncodingChoice::Plain), only, "{dt}");
             let nulls = Vector::new_null(dt.clone(), 5);
-            assert_eq!(bounds(&nulls, EncodingChoice::Frame), None, "{dt}");
+            assert_eq!(bounds(&nulls, EncodingChoice::Plain), None, "{dt}");
         }
     }
 
     #[test]
-    fn frame_bounds_are_absent_when_a_row_is_nan() {
+    fn plain_bounds_are_absent_when_a_row_is_nan() {
         for nan in [
             ScalarValue::Float32(f32::NAN),
             ScalarValue::Float64(-f64::NAN),
@@ -109,13 +109,13 @@ mod tests {
                 vec![nan],
             ] {
                 let vector = Vector::from_scalars(&dt, &rows).unwrap();
-                assert_eq!(bounds(&vector, EncodingChoice::Frame), None, "{rows:?}");
+                assert_eq!(bounds(&vector, EncodingChoice::Plain), None, "{rows:?}");
             }
         }
     }
 
     #[test]
-    fn timestamps_outside_the_nanosecond_range_have_no_bounds() {
+    fn timestamps_outside_i64_nanosecond_range_preserve_i128_bounds() {
         let limit = i64::MAX / 1000;
         let timestamps = |values: &[i64]| {
             let values: Vec<_> = values
@@ -135,14 +135,35 @@ mod tests {
         for outside in [limit + 1, -limit - 2, i64::MIN, i64::MAX] {
             for rows in [&[0, outside, 1][..], &[outside]] {
                 let vector = timestamps(rows);
-                assert_eq!(bounds(&vector, EncodingChoice::Auto), None, "{rows:?}");
+                let lo = *rows.iter().min().unwrap();
+                let hi = *rows.iter().max().unwrap();
+                assert_eq!(
+                    bounds(&vector, EncodingChoice::Auto),
+                    Some((
+                        ScalarValue::TimestampMicros(lo),
+                        ScalarValue::TimestampMicros(hi)
+                    )),
+                    "{rows:?}"
+                );
             }
         }
         let entries = timestamps(&[0, i64::MAX]);
         let codes = |codes: &[u32]| AlignedBuffer::from_slice(codes);
         let unused = Vector::from_dictionary(codes(&[0, 0]), entries.clone(), None).unwrap();
-        assert!(bounds(&unused, EncodingChoice::Auto).is_some());
+        assert_eq!(
+            bounds(&unused, EncodingChoice::Auto),
+            Some((
+                ScalarValue::TimestampMicros(0),
+                ScalarValue::TimestampMicros(0)
+            ))
+        );
         let used = Vector::from_dictionary(codes(&[0, 1]), entries, None).unwrap();
-        assert_eq!(bounds(&used, EncodingChoice::Auto), None);
+        assert_eq!(
+            bounds(&used, EncodingChoice::Auto),
+            Some((
+                ScalarValue::TimestampMicros(0),
+                ScalarValue::TimestampMicros(i64::MAX)
+            ))
+        );
     }
 }

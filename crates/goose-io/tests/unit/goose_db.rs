@@ -66,7 +66,6 @@ use goose_format::test_utils::StripeSizing;
 use goose_io::ObjectStoreScanMode;
 use goose_io::goose_db::*;
 use goose_io::goose_format::paged::PageDecodeScratch;
-use goose_io::goose_format::paged::PageMinMax;
 use goose_io::goose_format::paged::PagedColumnMeta;
 use goose_io::goose_format::paged::decode_plain_bytes_owned;
 use goose_io::goose_format::paged::page_pruned_by_predicates;
@@ -624,7 +623,7 @@ fn explicit_codecs_write_paged_pages_and_check_page_crc() {
         ("zstd", PageCodec::Zstd),
         ("zstd(22)", PageCodec::Zstd),
     ] {
-        for encoding in ["plain", "frame", "byte_stream_split"] {
+        for encoding in ["plain", "byte_stream_split"] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("codec.goose");
             let data = ints(&(0..16384).map(|n| n / 8).collect::<Vec<_>>());
@@ -633,7 +632,6 @@ fn explicit_codecs_write_paged_pages_and_check_page_crc() {
             let index = read_page_index(&path, &chunk);
             let expected_encoding = match encoding {
                 "plain" => PageEncoding::Plain,
-                "frame" => PageEncoding::Frame,
                 _ => PageEncoding::ByteStreamSplit,
             };
             assert_eq!(index.pages.len(), 4, "{name} {encoding}");
@@ -709,59 +707,70 @@ fn mount_frame(payload: &[u8]) -> RowVector {
 }
 
 #[test]
-fn frame_encoding_keeps_stripe_zone_maps_for_ordered_types() {
+fn wide_timestamps_and_high_cardinality_hll_stats_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
-    let cases = [
-        (
-            one_column(
-                DataType::Int64,
-                vec![
-                    ScalarValue::Int64(7),
-                    ScalarValue::Null(DataType::Int64),
-                    ScalarValue::Int64(-3),
-                ],
-            ),
-            Some((ScalarValue::Int64(-3), ScalarValue::Int64(7))),
-        ),
-        (
-            one_column(
-                DataType::Utf8,
-                vec![ScalarValue::Utf8("b".into()), ScalarValue::Utf8("a".into())],
-            ),
-            Some((ScalarValue::Utf8("a".into()), ScalarValue::Utf8("b".into()))),
-        ),
-        (
-            one_column(
-                DataType::Float64,
-                vec![ScalarValue::Float64(1.0), ScalarValue::Float64(f64::NAN)],
-            ),
-            None,
-        ),
-    ];
-    for (data, bounds) in cases {
-        let path = dir.path().join("frame.goose");
-        let db = write_with_options(&path, &data, &[("v", Some("frame"), None)]);
-        let chunk = first_chunk(&db, 0);
-        assert!(
-            read_page_index(&path, &chunk)
-                .pages
-                .iter()
-                .all(|page| page.encoding() == PageEncoding::Frame
-                    && page.min_max == PageMinMax::None)
-        );
-        assert_eq!(
-            chunk.min.clone().zip(chunk.max.clone()),
-            bounds,
-            "{}",
-            data.schema.field(0).data_type
-        );
-        let got = RowVector::concat(data.schema.clone(), &scan(&db.open_table("data"))).unwrap();
-        for row in 0..data.num_rows {
-            assert_eq!(
-                format!("{:?}", got.get_row(row)),
-                format!("{:?}", data.get_row(row))
+    let limit = i64::MAX / 1_000;
+    let wide_lo = -limit - 5_000_000;
+    let wide_hi = limit + 5_000_000;
+    let ts_data = one_column(
+        DataType::TimestampMicros,
+        vec![
+            ScalarValue::TimestampMicros(wide_hi),
+            ScalarValue::Null(DataType::TimestampMicros),
+            ScalarValue::TimestampMicros(wide_lo),
+            ScalarValue::TimestampMicros(0),
+        ],
+    );
+    let ts_path = dir.path().join("wide_ts.goose");
+    let db = write_with_options(&ts_path, &ts_data, &[("v", Some("auto"), None)]);
+    let chunk = first_chunk(&db, 0);
+    assert_eq!(
+        chunk.paged.physical_type,
+        goose_format::schema::PhysicalType::Int128
+    );
+    assert_eq!(
+        chunk.min.clone().zip(chunk.max.clone()),
+        Some((
+            ScalarValue::TimestampMicros(wide_lo),
+            ScalarValue::TimestampMicros(wide_hi),
+        ))
+    );
+    let got = RowVector::concat(ts_data.schema.clone(), &scan(&db.open_table("data"))).unwrap();
+    for row in 0..ts_data.num_rows {
+        assert_eq!(got.get_row(row), ts_data.get_row(row));
+    }
+
+    // Regression guard: multi-stripe high-cardinality (> 4,096 distinct) columns retain HLL NDV
+    // estimates instead of dropping HLL at the old 4,096 threshold.
+    let n_rows = 40_000usize;
+    let n_distinct = 10_000usize;
+    let vals: Vec<ScalarValue> = (0..n_rows)
+        .map(|i| ScalarValue::Utf8(format!("user_{:05}", i % n_distinct)))
+        .collect();
+    let hll_data = one_column(DataType::Utf8, vals);
+    let hll_path = dir.path().join("hll_gt_4096.goose");
+    let mut frag = GooseFragment::new(
+        Cursor::new(Vec::new()),
+        &hll_data.schema,
+        &GooseWriteOptions {
+            stripe_rows: Some(20_000),
+            ..GooseWriteOptions::default()
+        },
+    )
+    .unwrap();
+    frag.write_batch(&hll_data).unwrap();
+    std::fs::write(&hll_path, frag.finish().unwrap().0.into_inner()).unwrap();
+    let hll_db = inspect(&hll_path);
+    let table = hll_db.open_table("data");
+    let stats = table.column_stats("v").expect("column stats");
+    match stats.distinct_count {
+        Some(goose_ir::stats::Estimate::Capped { point, .. }) => {
+            assert!(
+                (7_500..=12_500).contains(&point),
+                "expected HLL NDV estimate near 10,000, got {point}"
             );
         }
+        other => panic!("expected Capped HLL estimate for >4,096 NDV column, got {other:?}"),
     }
 }
 
@@ -1016,7 +1025,7 @@ fn all_false_dictionary_mask_keeps_non_dictionary_pages() {
 
 #[test]
 fn compact_encodings_charge_logical_bytes_before_decode() {
-    for name in ["rle", "for", "frame"] {
+    for name in ["rle", "for", "plain"] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("budget.goose");
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
@@ -1204,7 +1213,6 @@ fn native_types_round_trip_in_goose_encodings() {
         let encodings = [
             "plain",
             "dictionary",
-            "frame",
             "rle",
             "for",
             "delta",

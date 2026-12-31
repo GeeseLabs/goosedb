@@ -390,6 +390,7 @@ impl GooseTableSource {
                     dict,
                     fsst,
                     raw_zdict: raw_zdict[i].take(),
+                    physical_type: p.physical_type,
                     narrow_decimal_i64: narrow_dec,
                     prefetched_data: raw_data[i].take(),
                     page_dict_masks: raw_masks[i].take(),

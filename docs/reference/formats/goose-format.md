@@ -22,7 +22,7 @@ A `.goose` file is an immutable, single-table columnar snapshot (`FILE_VERSION =
 | **Floats** | `Float32`, `Float64` | Preserves exact `-0.0` and `NaN` bit patterns; supports ALP and `byte_stream_split`. |
 | **Decimals** | `Decimal(1..=38, s)` | 64-bit physical lanes for `p <= 18`; 128-bit lanes for `19 <= p <= 38`. |
 | **Strings & Bytes** | `Utf8`, `Binary` | Per-stripe dictionary, FSST compressed symbol tables (`Utf8`), or `1 MiB` blob sub-blocks. |
-| **Temporal (UTC)** | `Date32`, `TimestampMicros` | Nanosecond fast path with lossless microsecond frame fallback outside `1677..2262`. |
+| **Temporal (UTC)** | `Date32`, `TimestampMicros` | 1ns Unix-nanosecond encoding (`Int64` inside `1677..2262`, widening to `Int128` with full `PageMinMax::I128` zone maps outside). |
 | **Semi-Structured** | `Variant` | Shredded typed subcolumns paired with a residual binary `Variant` frame. |
 
 ## Reading & Writing `.goose` Files

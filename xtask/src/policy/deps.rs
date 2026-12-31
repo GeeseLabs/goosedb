@@ -178,6 +178,7 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "goose-function",
             "goose-ir",
             "goose-vector",
+            "hashcrew",
             "lz4_flex",
             "rkyv",
             "zstd",

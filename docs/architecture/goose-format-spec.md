@@ -74,7 +74,7 @@ The `rkyv` archive contains the schema, row and storage totals, a `StripeBatch`,
 
 `ScalarPool` packs `N` byte slices using `offsets` (`N + 1` entries) and `data`; an empty slice denotes an omitted bound. Bound type tags are:
 
-- `1` Boolean, `2..=5` `Int8..Int64`, `6..=9` `UInt8..UInt64`, `10` `Float32`, `11` `Float64`, `12` `Utf8`, `13` `Binary`, `14` `Date32`, `15` Unix-nanosecond timestamp, `16` `Decimal128`.
+- `1` Boolean, `2..=5` `Int8..Int64`, `6..=9` `UInt8..UInt64`, `10` `Float32`, `11` `Float64`, `12` `Utf8`, `13` `Binary`, `14` `Date32`, `15` `i64` Unix-nanosecond timestamp, `16` `Decimal128`, `21` `i128` Unix-nanosecond wide timestamp.
 - `17` (`Utf8`) and `18` (`Binary`) mark lower bounds truncated to a 64-byte prefix; truncated upper bounds increment the rightmost advanceable byte or Unicode scalar within 64 bytes under tag `12` or `13` (or omit the upper bound if none fits; legacy tags `19` and `20` are treated as unbounded).
 - Bounds are omitted for columns containing NaN, `Variant` or `Null` columns, and timestamps outside the `i64` nanosecond window.
 
@@ -103,7 +103,7 @@ Every column pairs one of seven `PhysicalType` tags with a `GooseLogicalType` en
 | `Boolean` | `1` | 1-bit flags |
 | `Int64` | `2` | Signed 64-bit integers |
 | `UInt64` | `3` | Unsigned 64-bit integers |
-| `Float64` | `4` | IEEE-754 binary64 bit patterns (`Float32` widened on `Plain`/`Constant` pages, native width in `AlpFloat`) |
+| `Float64` | `4` | IEEE-754 floating-point bit patterns (`Float32` stored at native 4-byte width in `Plain`/`Constant`/`ByteStreamSplit`/`AlpFloat`; `Float64` at 8-byte width) |
 | `Int128` | `5` | Signed 128-bit integers |
 | `Binary` | `6` | Variable-length byte slices |
 
@@ -114,7 +114,7 @@ Every column pairs one of seven `PhysicalType` tags with a `GooseLogicalType` en
 | `Int64` / `UInt64` | `Int64` / `UInt64` | none |
 | `Float32` / `Float64` | `Float64` | `LogicalFloat { bit_width: 32 }` / none |
 | `Date32` | `Int64` | `LogicalDate` (days since 1970-01-01) |
-| `TimestampMicros` | `Int64` | `LogicalTimestamp` (Unix nanoseconds; out-of-range chunks fall back to microsecond `Frame` pages without stripe bounds) |
+| `TimestampMicros` | `Int64` or `Int128` | `LogicalTimestamp` (`i64` Unix nanoseconds when every non-null value in the chunk fits; wide chunks widen to `Int128` `i128` Unix nanoseconds with full `PageMinMax::I128` zone maps) |
 | `Decimal(p <= 18, s)` / `Decimal(p > 18, s)` | `Int64` / `Int128` | `LogicalDecimal { precision, scale }` |
 | `Utf8` / `Binary` / `Variant` | `Binary` | `LogicalUtf8` / none / `LogicalVariant` |
 | `Null` | `Null` | none |
@@ -173,7 +173,7 @@ Defined TLV record kinds:
 
 Page encoding tags describe stored data. SQL accepts a subset of these names. The writer can choose `PforFastLanes1024` and `AlpFloat` automatically.
 
-Each decompressed page except `Frame`, `SubBlocks` and `VariantShredded` begins with a 1-byte null header.
+Each decompressed page except `SubBlocks` and `VariantShredded` begins with a 1-byte null header.
 
 - `0`: no NULL rows (body follows immediately).
 - `1`: all rows are NULL (empty body).
@@ -183,19 +183,18 @@ Contiguous bit-packed lanes pack `bw`-bit unsigned integers LSB-first starting a
 
 | `PageEncoding` | Tag | Body layout after null header |
 | --- | --- | --- |
-| `Constant` | `0` | Single value: 8 B (`Int64`/`UInt64`/`Float64`), 16 B (`Int128`), 1 B (`Boolean`), or `len: u32` + bytes (`Binary`). Omitted when all rows are NULL. |
-| `Plain` | `1` | `num_rows` fixed-width values (8 B, or 16 B for `Int128`), packed validity-order bits for `Boolean`, or byte strings (`min_len: u32`, `bw: u8`, bit-packed `len - min_len` lanes, concatenated bytes). |
+| `Constant` | `0` | Single value: 4 B (`Float32`), 8 B (`Int64`/`UInt64`/`Float64`), 16 B (`Int128`), 1 B (`Boolean`), or `len: u32` + bytes (`Binary`/`Utf8`/`Variant`). Omitted when all rows are NULL (including `Null` columns). |
+| `Plain` | `1` | `num_rows` fixed-width values (4 B for `Float32`, 8 B for 64-bit types, or 16 B for `Int128`), packed validity-order bits for `Boolean`, or byte strings (`min_len: u32`, `bw: u8`, bit-packed `len - min_len` lanes, concatenated bytes) for `Utf8`/`Binary`/`Variant`. |
 | `ForBitPack` | `2` | `min: i64` (`u64` for `UInt64`), `bw: u8`, contiguous LSB-first `value - min` lanes. |
 | `DeltaBitPack` | `3` | `first: i64`, `bw: u8`, contiguous LSB-first zigzag deltas for rows `1..num_rows`. |
 | `Rle` | `4` | `runs: u32`, `values_len: u32`, run values encoded as a `ForBitPack` body, followed by `runs` LEB128 `run_len - 1` counts. |
 | `DictBitPack` | `5` | `bw: u8`, contiguous LSB-first dictionary codes indexing the stripe's `dict` sidecar (up to `65,536` entries, `MAX_DICT_CARD`). |
 | `Fsst` | `6` | `Plain` byte-string layout over FSST-compressed symbol streams using the chunk's `fsst` sidecar (`0xFF` escapes a literal byte). Equality and prefix `LIKE` predicates evaluate directly on encoded bytes. |
-| `Frame` | `7` | Single-column `GooseFrame` vector payload carrying its own validity bitmap (no outer null header). |
 | `SubBlocks` | `8` | Concatenated sub-blocks described by `STAT_KIND_SUB_BLOCKS` (at most `1 MiB` each, `MAX_PAGE_SUB_BLOCK_BYTES`); each sub-block is an independently compressed `Plain` byte-string page with its own null header. |
-| `ByteStreamSplit` | `9` | `W` byte-transposed lanes of `num_rows` bytes (`byte b` of row `r` at `b * num_rows + r`), where `W = 8` for 64-bit types and `W = 16` for `Int128`. |
+| `ByteStreamSplit` | `9` | `W` byte-transposed lanes of `num_rows` bytes (`byte b` of row `r` at `b * num_rows + r`), where `W = 4` for `Float32`, `W = 8` for 64-bit types, and `W = 16` for `Int128`. |
 | `PforFastLanes1024` | `10` | Patched frame-of-reference (`base: i64`, `bw: u8`, `exc_count: u16`), followed by `num_rows / 1024` 1,024-value transposed FastLanes blocks (`bw * 128` B each: 16 interleaved `u64` lanes where logical index `j` maps to lane `j % 16`, row `j / 16`) plus an LSB-first tail of `ceil((num_rows % 1024) * bw / 8)` B. When `exc_count > 0`, appends `exc_bw: u8`, `exc_count` strictly increasing `u16` row indices, and `ceil(exc_count * exc_bw / 8)` LSB-first high-bit patches (`delta >> bw`). |
 | `AlpFloat` | `11` | Adaptive lossless decimal-scaled floats (`flags: u8` where `0 = f64` and `1 = f32`, `e: u8`, `f: u8` with `f <= e`, `bw: u8`, `min_enc` as 8 B `i64` or 4 B `i32`, `exc_count: u16`), followed by 16 word-interleaved bit-packed lanes over `blocks = num_rows / 16` (`16 * ceil(blocks * bw / 8)` B) plus a sequential tail (`ceil((num_rows % 16) * bw / 8)` B) for `round(v * 10^e * 10^-f) - min_enc`, then `exc_count` strictly increasing `u16` row indices and `exc_count` raw IEEE-754 8 B / 4 B exception bit patterns for any value whose reconstruction is not bit-exact. |
-| `VariantShredded` | `12` | A `u8` count of typed object fields, each with a kind, name and length-prefixed body. An optional suffix stores row numbers and a residual frame. |
+| `VariantShredded` | `12` | A `u8` count of typed object fields, each with a kind, name and length-prefixed body. An optional suffix stores row numbers and a residual `Plain` `Variant` page. |
 
 | `PageCodec` | Tag | Stored payload |
 | --- | --- | --- |
