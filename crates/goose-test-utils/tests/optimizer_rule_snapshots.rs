@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use goose_exec::PhysicalPlanner;
 use goose_io::MemoryTableSource;
+use goose_ir::ColumnLengthStats;
 use goose_ir::ColumnProjection;
 use goose_ir::ColumnStatistics;
 use goose_ir::DataType;
@@ -29,6 +30,7 @@ use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::LogicalPlan;
+use goose_ir::PartitionLengthSummary;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::stats::Estimate;
@@ -2384,6 +2386,7 @@ const REGISTERED_RULE_SNAPSHOTS: &[(&str, &str)] = &[
     ("CommonSubplans", "common_subplans"),
     ("JoinReorder", "join_reorder"),
     ("EagerDistinctPushdown", "eager_distinct_pushdown"),
+    ("MinMaxLengthFold", "min_max_length_fold"),
     ("SubColumnProjection", "sub_column_projection"),
 ];
 
@@ -2499,6 +2502,208 @@ fn rule_sub_column_projection() {
             RuleCase {
                 name: "negative_full_and_length_keeps_full_column",
                 sql: "SELECT LOWER(url), AVG(LENGTH(url)) FROM pages GROUP BY 1 ORDER BY 1 NULLS LAST",
+                expect_fired: false,
+            },
+        ],
+    );
+}
+
+struct LengthStatsMemoryTable {
+    inner: MemoryTableSource,
+    url_stats: ColumnLengthStats,
+    partitions: Vec<PartitionLengthSummary>,
+}
+
+impl TableSource for LengthStatsMemoryTable {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn schema(&self) -> &Schema {
+        self.inner.schema()
+    }
+
+    fn column_length_stats(&self, name: &str) -> Option<ColumnLengthStats> {
+        (name == "url").then_some(self.url_stats)
+    }
+
+    fn length_partitions(
+        &self,
+        length_columns: &[&str],
+        filter_columns: &[&str],
+    ) -> Option<Vec<PartitionLengthSummary>> {
+        Some(
+            self.partitions
+                .iter()
+                .map(|p| PartitionLengthSummary {
+                    num_rows: p.num_rows,
+                    has_deletes: p.has_deletes,
+                    length_stats: length_columns
+                        .iter()
+                        .map(|&c| if c == "url" { p.length_stats[0] } else { None })
+                        .collect(),
+                    filter_stats: filter_columns
+                        .iter()
+                        .map(|&c| {
+                            if c == "id" {
+                                p.filter_stats[0].clone()
+                            } else {
+                                None
+                            }
+                        })
+                        .collect(),
+                })
+                .collect(),
+        )
+    }
+
+    fn plan_morsels(
+        &self,
+        req: goose_vector::ScanPlanRequest<'_>,
+    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        self.inner.plan_morsels(req)
+    }
+
+    fn read_morsel(
+        &self,
+        morsel: &IoMorsel,
+        morsel_size: usize,
+    ) -> exn::Result<Vec<RowVector>, IoError> {
+        self.inner.read_morsel(morsel, morsel_size)
+    }
+
+    fn estimated_row_count(&self) -> Option<Estimate<u64>> {
+        self.inner.estimated_row_count()
+    }
+
+    fn estimated_size_bytes(&self) -> Option<u64> {
+        self.inner.estimated_size_bytes()
+    }
+}
+
+#[test]
+fn rule_min_max_length_fold() {
+    let mut ctx = SessionContext::new();
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("url", DataType::Utf8, true),
+    ]);
+    // Partition 0 (id 1..3): "a" (1B/1C), NULL, "café" (5B/4C)
+    // Partition 1 (id 10..11): "https://example.com" (19B/19C), "你好世界!!" (14B/6C)
+    let batch = make_batch(
+        &schema,
+        vec![
+            vec![
+                ScalarValue::Int32(1),
+                ScalarValue::Int32(2),
+                ScalarValue::Int32(3),
+                ScalarValue::Int32(10),
+                ScalarValue::Int32(11),
+            ],
+            vec![
+                ScalarValue::Utf8("a".into()),
+                ScalarValue::Null(DataType::Utf8),
+                ScalarValue::Utf8("café".into()),
+                ScalarValue::Utf8("https://example.com".into()),
+                ScalarValue::Utf8("你好世界!!".into()),
+            ],
+        ],
+    );
+    let p0_ls = ColumnLengthStats {
+        min_byte_len: 1,
+        max_byte_len: 5,
+        min_char_len: 1,
+        max_char_len: 4,
+        total_rows: 3,
+        null_count: 1,
+        has_non_null: true,
+        all_ascii: false,
+        exact: true,
+    };
+    let p1_ls = ColumnLengthStats {
+        min_byte_len: 14,
+        max_byte_len: 19,
+        min_char_len: 6,
+        max_char_len: 19,
+        total_rows: 2,
+        null_count: 0,
+        has_non_null: true,
+        all_ascii: false,
+        exact: true,
+    };
+    let global_ls = ColumnLengthStats {
+        min_byte_len: 1,
+        max_byte_len: 19,
+        min_char_len: 1,
+        max_char_len: 19,
+        total_rows: 5,
+        null_count: 1,
+        has_non_null: true,
+        all_ascii: false,
+        exact: true,
+    };
+    let partitions = vec![
+        PartitionLengthSummary {
+            num_rows: 3,
+            has_deletes: false,
+            length_stats: vec![Some(p0_ls)],
+            filter_stats: vec![Some(ColumnStatistics {
+                min_value: Some(ScalarValue::Int32(1)),
+                max_value: Some(ScalarValue::Int32(3)),
+                null_count: Some(0),
+                nan_count: Some(0),
+                distinct_count: None,
+            })],
+        },
+        PartitionLengthSummary {
+            num_rows: 2,
+            has_deletes: false,
+            length_stats: vec![Some(p1_ls)],
+            filter_stats: vec![Some(ColumnStatistics {
+                min_value: Some(ScalarValue::Int32(10)),
+                max_value: Some(ScalarValue::Int32(11)),
+                null_count: Some(0),
+                nan_count: Some(0),
+                distinct_count: None,
+            })],
+        },
+    ];
+    ctx.register_table(
+        "pages",
+        Arc::new(LengthStatsMemoryTable {
+            inner: MemoryTableSource::new("pages", schema, vec![batch]),
+            url_stats: global_ls,
+            partitions,
+        }),
+    );
+
+    run_rule_suite(
+        &ctx,
+        "MinMaxLengthFold",
+        "min_max_length_fold",
+        &[
+            RuleCase {
+                name: "positive_unfiltered_exact_length_fold",
+                sql: "SELECT MIN(LENGTH(url)), MAX(LENGTH(url)), MIN(OCTET_LENGTH(url)), MAX(OCTET_LENGTH(url)), COUNT(*) FROM pages",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_filtered_partition_bound_voting_max",
+                sql: "SELECT MAX(LENGTH(url)), MAX(OCTET_LENGTH(url)) FROM pages WHERE id >= 2",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_partial_bound_blocks_min_fold",
+                sql: "SELECT MIN(LENGTH(url)) FROM pages WHERE id >= 2",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_mixed_avg_stays_scan",
+                sql: "SELECT MIN(LENGTH(url)), AVG(LENGTH(url)) FROM pages",
                 expect_fired: false,
             },
         ],

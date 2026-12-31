@@ -1,0 +1,28 @@
+---
+source: crates/goose-test-utils/tests/optimizer_rule_snapshots.rs
+---
+== positive_unfiltered_exact_length_fold
+SELECT MIN(LENGTH(url)), MAX(LENGTH(url)), MIN(OCTET_LENGTH(url)), MAX(OCTET_LENGTH(url)), COUNT(*) FROM pages
+---- optimized
+Values: 1 rows, schema=[MIN(LENGTH(url)): Int32, MAX(LENGTH(url)): Int32, MIN(OCTET_LENGTH(url)): Int32, MAX(OCTET_LENGTH(url)): Int32, COUNT(*): Int64]
+
+
+== positive_filtered_partition_bound_voting_max
+SELECT MAX(LENGTH(url)), MAX(OCTET_LENGTH(url)) FROM pages WHERE id >= 2
+---- optimized
+Values: 1 rows, schema=[MAX(LENGTH(url)): Int32, MAX(OCTET_LENGTH(url)): Int32]
+
+
+== negative_partial_bound_blocks_min_fold
+SELECT MIN(LENGTH(url)) FROM pages WHERE id >= 2
+---- optimized
+Aggregate: groupBy=[[]], aggr=[[MIN(LENGTH(url))]]
+└─ Filter: (id >= 2)
+   └─ TableScan: pages projection=[*], filters=[(id >= 2)]
+
+
+== negative_mixed_avg_stays_scan
+SELECT MIN(LENGTH(url)), AVG(LENGTH(url)) FROM pages
+---- optimized
+Aggregate: groupBy=[[]], aggr=[[MIN(LENGTH(url)), AVG(LENGTH(url))]]
+└─ TableScan: pages projection=[url]

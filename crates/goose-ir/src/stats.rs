@@ -70,6 +70,20 @@ pub struct ColumnLengthStats {
     pub exact: bool,
 }
 
+/// Per-partition (e.g., stripe) length and filter-column statistics used by optimizer
+/// partition-bound voting (`MinMaxLengthFold`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartitionLengthSummary {
+    pub num_rows: u64,
+    /// `true` when row-level deletes may apply to this partition (forces conservative `NoInfo`).
+    pub has_deletes: bool,
+    /// Persisted length bounds for each requested target length column (in caller order).
+    /// `None` indicates missing/legacy stats (`NoInfo` unless the partition is pruned).
+    pub length_stats: Vec<Option<ColumnLengthStats>>,
+    /// Marginal value statistics for each requested filter column (in caller order).
+    pub filter_stats: Vec<Option<ColumnStatistics>>,
+}
+
 /// Read-only statistics provider used by cost-based optimization rules and physical planning.
 pub trait StatisticsProvider: Send + Sync {
     fn distinct_estimate(&self, table: &str, column: &str) -> Option<Estimate<u64>> {
@@ -106,6 +120,16 @@ pub trait StatisticsProvider: Send + Sync {
     /// Persisted byte/character length range summary for a `Utf8` or `Binary` column when
     /// available across all contributing files without invalidating deletes.
     fn column_length_stats(&self, _table: &str, _column: &str) -> Option<ColumnLengthStats> {
+        None
+    }
+    /// Per-partition length and filter-column statistics for partition-bound aggregate voting.
+    /// Returns `None` when the table cannot expose immutable, delete-aware partition summaries.
+    fn table_length_partitions(
+        &self,
+        _table: &str,
+        _length_columns: &[&str],
+        _filter_columns: &[&str],
+    ) -> Option<Vec<PartitionLengthSummary>> {
         None
     }
     /// Estimated matching rows in the unfiltered source, summed over physical splits.

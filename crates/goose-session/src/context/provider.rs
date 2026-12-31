@@ -922,4 +922,14 @@ impl StatisticsProvider for SessionContext {
     ) -> Option<goose_ir::ColumnLengthStats> {
         self.resident_source(table)?.column_length_stats(column)
     }
+
+    fn table_length_partitions(
+        &self,
+        table: &str,
+        length_columns: &[&str],
+        filter_columns: &[&str],
+    ) -> Option<Vec<goose_ir::PartitionLengthSummary>> {
+        self.resident_source(table)?
+            .length_partitions(length_columns, filter_columns)
+    }
 }

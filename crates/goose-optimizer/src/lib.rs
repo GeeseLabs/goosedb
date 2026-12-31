@@ -108,6 +108,7 @@ pub enum BuiltinRuleId {
     EagerDistinctPushdown,
     JoinReorder,
     ReorderWindows,
+    MinMaxLengthFold,
     SubColumnProjection,
 }
 
@@ -140,7 +141,9 @@ impl BuiltinRuleId {
             | Self::JoinReorder => features.intersects(PlanFeatures::HAS_JOIN),
             Self::PredicatePushdown => features
                 .intersects(PlanFeatures::HAS_FILTER.union(PlanFeatures::HAS_JOIN_CONDITION)),
-            Self::GroupedMembership => features.intersects(PlanFeatures::HAS_AGGREGATE),
+            Self::GroupedMembership | Self::MinMaxLengthFold => {
+                features.intersects(PlanFeatures::HAS_AGGREGATE)
+            }
             Self::EagerDistinctPushdown => {
                 features.contains(PlanFeatures::HAS_AGGREGATE)
                     && features.contains(PlanFeatures::HAS_INNER_OR_CROSS_JOIN)
@@ -326,7 +329,8 @@ const POST_LAYOUT_NARROW_RULES: &[&dyn OptimizerRule] = &[
 const POST_LAYOUT_EAGER_DISTINCT: &[&dyn OptimizerRule] =
     &[&rules::eager_distinct::EagerDistinctPushdown];
 
-const POST_LAYOUT_SUB_COLUMN_RULES: &[&dyn OptimizerRule] = &[&rules::SubColumnProjection];
+const POST_LAYOUT_SUB_COLUMN_RULES: &[&dyn OptimizerRule] =
+    &[&rules::MinMaxLengthFold, &rules::SubColumnProjection];
 
 impl Optimizer {
     pub fn new() -> Self {

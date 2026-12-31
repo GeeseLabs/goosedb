@@ -237,6 +237,9 @@ impl TableSource for GooseTableSource {
     }
 
     fn column_length_stats(&self, name: &str) -> Option<goose_ir::ColumnLengthStats> {
+        if self.pre_pruned > 0 {
+            return None;
+        }
         let index = self.schema.index_of(name)?;
         let sum = self.column_summaries.get(index)?;
         let lr = sum.length_range.known()?;
@@ -251,6 +254,79 @@ impl TableSource for GooseTableSource {
             all_ascii: lr.all_ascii,
             exact: lr.exact,
         })
+    }
+
+    fn length_partitions(
+        &self,
+        length_columns: &[&str],
+        filter_columns: &[&str],
+    ) -> Option<Vec<goose_ir::PartitionLengthSummary>> {
+        if self.pre_pruned > 0 {
+            return None;
+        }
+        let len_indices: Vec<usize> = length_columns
+            .iter()
+            .map(|name| self.schema.index_of(name))
+            .collect::<Option<_>>()?;
+        let flt_indices: Vec<usize> = filter_columns
+            .iter()
+            .map(|name| self.schema.index_of(name))
+            .collect::<Option<_>>()?;
+
+        let mut partitions = Vec::new();
+        for f in &self.files {
+            for s_idx in 0..f.file.num_stripes() {
+                let sv = f.file.stripe(s_idx).ok()?;
+                let s_rows = sv.num_rows();
+                let mut length_stats = Vec::with_capacity(len_indices.len());
+                for &col_idx in &len_indices {
+                    let lr = f.file.stripe_length_range(s_idx, col_idx);
+                    let null_count = sv.column(col_idx).ok().map(|c| c.null_count());
+                    length_stats.push(lr.zip(null_count).map(|(lr, nc)| {
+                        goose_ir::ColumnLengthStats {
+                            min_byte_len: lr.min_byte_len,
+                            max_byte_len: lr.max_byte_len,
+                            min_char_len: lr.min_char_len,
+                            max_char_len: lr.max_char_len,
+                            total_rows: s_rows,
+                            null_count: nc,
+                            has_non_null: lr.has_non_null,
+                            all_ascii: lr.all_ascii,
+                            exact: lr.exact,
+                        }
+                    }));
+                }
+                let mut filter_stats = Vec::with_capacity(flt_indices.len());
+                for &col_idx in &flt_indices {
+                    let dt = &self.schema.field(col_idx).data_type;
+                    let cs = sv.column(col_idx).ok().and_then(|c| {
+                        let st = c.stats(dt).ok()?;
+                        // Float stripes in `.goose` omit min/max whenever any NaN is present,
+                        // so `Some(min)` & `Some(max)` proves zero NaNs in this stripe.
+                        let nan_count = if dt.is_float() {
+                            (st.min.is_some() && st.max.is_some()).then_some(0)
+                        } else {
+                            Some(0)
+                        };
+                        Some(goose_ir::ColumnStatistics {
+                            min_value: st.min,
+                            max_value: st.max,
+                            null_count: st.null_count,
+                            nan_count,
+                            distinct_count: None,
+                        })
+                    });
+                    filter_stats.push(cs);
+                }
+                partitions.push(goose_ir::PartitionLengthSummary {
+                    num_rows: s_rows,
+                    has_deletes: false,
+                    length_stats,
+                    filter_stats,
+                });
+            }
+        }
+        Some(partitions)
     }
 
     fn distinct_estimate(&self, name: &str) -> Option<goose_ir::stats::Estimate<u64>> {
