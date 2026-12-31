@@ -34,6 +34,7 @@ use crate::primitives::lane_ir::Reg;
 use crate::primitives::lane_ir::host_call::HostArg;
 use crate::primitives::lane_ir::host_call::HostCallOp;
 use crate::primitives::lane_ir::host_call::HostCallSpec;
+use crate::primitives::lane_ir::lower::EnvSlot;
 use crate::primitives::lane_ir::lower::LaneLowerer;
 use crate::primitives::lane_ir::lower::LaneRegion;
 use crate::primitives::lane_ir::lower::LoweredVal;
@@ -452,17 +453,21 @@ impl LaneLowerer {
         let mut captured = Vec::new();
         if self.projected {
             child.projected = true;
-            child.env = vec![None; self.env.len()];
-            child.env_base_utf8 = self.env_base_utf8.clone();
-            for (slot, bound) in self.env.iter().enumerate() {
-                if let Some(val) = bound {
-                    let (child_reg, child_lane_ty) = child.alloc_typed_reg(&val.data_type)?;
-                    captured.push((val.reg, val.lane_ty, val.data_type.clone()));
-                    child.env[slot] = Some(LoweredVal {
-                        reg: child_reg,
-                        lane_ty: child_lane_ty,
-                        data_type: val.data_type.clone(),
-                    });
+            child.env = Vec::with_capacity(self.env.len());
+            for bound in &self.env {
+                match bound {
+                    EnvSlot::BaseCol { .. } | EnvSlot::Constant { .. } => {
+                        child.env.push(bound.clone());
+                    }
+                    EnvSlot::Value(val) => {
+                        let (child_reg, child_lane_ty) = child.alloc_typed_reg(&val.data_type)?;
+                        captured.push((val.reg, val.lane_ty, val.data_type.clone()));
+                        child.env.push(EnvSlot::Value(LoweredVal {
+                            reg: child_reg,
+                            lane_ty: child_lane_ty,
+                            data_type: val.data_type.clone(),
+                        }));
+                    }
                 }
             }
         }

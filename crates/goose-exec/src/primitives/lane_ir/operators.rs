@@ -45,6 +45,7 @@ use crate::primitives::lane_ir::TileRegisterFile;
 use crate::primitives::lane_ir::TileSlice;
 use crate::primitives::lane_ir::TileVecFile;
 use crate::primitives::lane_ir::eval_tile_masked_with_host;
+use crate::primitives::lane_ir::lower::EnvSlot;
 use crate::primitives::lane_ir::lower::LaneRegion;
 use crate::primitives::lane_ir::materializer::LaneMaterializer;
 use crate::primitives::lane_ir::materializer::LaneOutSpec;
@@ -561,6 +562,80 @@ impl LaneProjection {
             lane_outputs,
             slots,
             fallback_program,
+        })
+    }
+
+    /// Finalizes a lowered `(Filter | Project)+` chain into output projection bindings directly
+    /// from the lowerer's final `EnvSlot` environment.
+    pub(in crate::primitives) fn from_chain(
+        lowerer: LaneLowerer,
+        output_schema: &Schema,
+    ) -> Option<Self> {
+        if lowerer.env.len() != output_schema.len() {
+            return None;
+        }
+        let mut slots = Vec::with_capacity(lowerer.env.len());
+        let mut lane_outputs = Vec::new();
+        let mut materialized = TableMap::default();
+        let mut passthrough_slots = Vec::new();
+
+        for (i, binding) in lowerer.env.iter().enumerate() {
+            let out_dt = &output_schema.field(i).data_type;
+            match binding {
+                EnvSlot::Constant { value, data_type } => {
+                    if data_type != out_dt {
+                        return None;
+                    }
+                    slots.push(ProjectSlot::Constant(value.clone()));
+                }
+                EnvSlot::BaseCol {
+                    base_slot,
+                    data_type,
+                } => {
+                    if data_type != out_dt {
+                        return None;
+                    }
+                    let source = ProjectSource::Column(*base_slot);
+                    if output_schema.len() > 1 {
+                        let first = *materialized.entry((source, out_dt)).or_insert(i);
+                        if first != i {
+                            slots.push(ProjectSlot::Reuse(first));
+                            continue;
+                        }
+                    }
+                    passthrough_slots.push(*base_slot);
+                    slots.push(ProjectSlot::PassThrough(*base_slot));
+                }
+                EnvSlot::Value(val) => {
+                    if &val.data_type != out_dt {
+                        return None;
+                    }
+                    let source = ProjectSource::Register(val.reg);
+                    if output_schema.len() > 1 {
+                        let first = *materialized.entry((source, out_dt)).or_insert(i);
+                        if first != i {
+                            slots.push(ProjectSlot::Reuse(first));
+                            continue;
+                        }
+                    }
+                    lane_outputs.push(LaneOutSpec {
+                        reg: val.reg,
+                        data_type: out_dt.clone(),
+                    });
+                    slots.push(ProjectSlot::LaneOut);
+                }
+            }
+        }
+        let program = lowerer.finish_with_inputs(&passthrough_slots);
+        let dictionary_inputs = (lane_outputs.len() == 1 && program.insts.len() <= 5)
+            .then(|| program.all_loaded_cols());
+        Some(Self {
+            dictionary_inputs,
+            prefer_dense_columns: false,
+            program,
+            lane_outputs,
+            slots,
+            fallback_program: None,
         })
     }
 

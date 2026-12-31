@@ -1094,6 +1094,57 @@ pub mod primitives {
                 .map_err(crate::ExecError::from_vector)
         }
     }
+    pub mod fused_filter_project {
+        use std::sync::Arc;
+
+        use goose_ir::Schema;
+        use goose_vector::RowVector;
+
+        use crate::error::ExecError;
+        use crate::metrics::ExecutionProfileNode;
+        use crate::operators::filter::FilterOp;
+        use crate::operators::project::ProjectOp;
+        use crate::primitives::fused_filter_project::FusedFilterProjectOp;
+        use crate::primitives::fused_filter_project::FusedStep;
+
+        pub enum ChainStep {
+            Filter { op: FilterOp, name: String },
+            Project { op: ProjectOp, name: String },
+        }
+
+        pub struct FusedChainHarness(Box<FusedFilterProjectOp>);
+
+        impl FusedChainHarness {
+            pub fn try_compile(
+                input_schema: Arc<Schema>,
+                steps: Vec<ChainStep>,
+                host: Arc<goose_ir::GlobalContext>,
+            ) -> Option<Self> {
+                let internal = steps
+                    .into_iter()
+                    .map(|s| match s {
+                        ChainStep::Filter { op, name } => FusedStep::Filter { op, name },
+                        ChainStep::Project { op, name } => FusedStep::Project { op, name },
+                    })
+                    .collect();
+                FusedFilterProjectOp::try_compile_chain(input_schema, internal, host)
+                    .ok()
+                    .map(Self)
+            }
+
+            pub fn process(&self, batch: RowVector) -> exn::Result<Option<RowVector>, ExecError> {
+                self.0.process(batch)
+            }
+
+            pub fn profile_node(&self, child: ExecutionProfileNode) -> ExecutionProfileNode {
+                self.0.profile_node(child)
+            }
+
+            pub fn program_stats(&self) -> (usize, usize) {
+                self.0.program_stats()
+            }
+        }
+    }
     pub mod open_addr {
         pub use crate::primitives::open_addr::*;
     }

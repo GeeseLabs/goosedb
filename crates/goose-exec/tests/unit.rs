@@ -17,6 +17,7 @@ mod unit {
     mod expr_compile;
     mod expr_eval;
     mod flow;
+    mod fused_chain;
     mod key_pack;
     mod lane_ir_host_calls;
     mod memory_pool;
