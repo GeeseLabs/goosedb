@@ -309,15 +309,15 @@ fn raw_aggregate_inputs_keep_the_filter_evaluation_domain() {
                 DataType::Utf8,
             ),
         ],
-        distinct: true,
+        distinct: false,
         order_by: vec![goose_ir::SortExpr::new(x + lit(1_i64), true, false)],
-        filter: None,
+        filter: Some(Box::new(col_ref(schema.field(1)))),
         data_type: DataType::Utf8,
         ignore_nulls: false,
         limit: None,
     };
     check(
-        &[ordered],
+        &[aggregates[0].clone(), ordered],
         Boolean(true),
         true,
         Err(ErrorCode::DivisionByZero),
