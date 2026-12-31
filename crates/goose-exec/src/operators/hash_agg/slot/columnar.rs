@@ -17,17 +17,26 @@
 use std::sync::Arc;
 
 use goose_ir::AggFunc;
+use goose_ir::DataType;
+use goose_vector::ConcreteType;
 use goose_vector::FlatVector;
 use goose_vector::Vector;
+use goose_vector::concrete;
 
 use crate::error::ExecError;
 use crate::operators::hash_agg::numeric::Int64Col;
+use crate::operators::hash_agg::numeric::PartialCol;
+use crate::operators::hash_agg::numeric::merge_avg;
+use crate::operators::hash_agg::numeric::merge_int_avg;
 use crate::operators::hash_agg::numeric::non_negative_count;
 use crate::operators::hash_agg::slot::AggSlot;
 use crate::operators::hash_agg::slot::AggSpec;
 use crate::operators::hash_agg::slot::HashAggMode;
 use crate::operators::hash_agg::slot::TypedAccCol;
 use crate::operators::hash_agg::slot::signed_sum_from_parts;
+use crate::operators::hash_agg::slot::typed::encode_u64_extremum;
+use crate::operators::hash_agg::slot::typed::update_float_extremum;
+use crate::operators::hash_agg::slot::typed::update_integer_extremum;
 use crate::operators::hash_agg::table::AggHashTable;
 use crate::operators::hash_agg::table::GroupKeyStore;
 
@@ -48,7 +57,7 @@ impl<'a> PartialRows<'a> {
         }
     }
 
-    fn pairs(&self) -> impl Iterator<Item = (usize, usize)> {
+    pub(crate) fn pairs(&self) -> impl Iterator<Item = (usize, usize)> {
         let selected = self.selected;
         self.gids.iter().enumerate().map(move |(i, &gid)| {
             (
@@ -133,6 +142,124 @@ impl<'a> PartialRows<'a> {
             }
         }
         Ok(2)
+    }
+
+    /// Read a single-column partial in its wire type, including constant and null states.
+    fn values<T: ConcreteType>(
+        &self,
+    ) -> exn::Result<impl Iterator<Item = (usize, T::DatumRef<'a>)>, ExecError> {
+        let Some(column @ (Vector::Flat(_) | Vector::Constant(_))) = self.states.first() else {
+            exn::bail!(ExecError::internal("Missing flat aggregate partial state"));
+        };
+        let view = column
+            .view::<T>()
+            .ok_or_else(|| ExecError::invalid_sql("Invalid aggregate partial type"))?;
+        Ok(self
+            .pairs()
+            .filter_map(move |(g, r)| view.get(r).map(|v| (g, v))))
+    }
+
+    pub(crate) fn merge_unsigned_sum<T: Copy>(
+        &self,
+        sums: &mut [T],
+        has_val: &mut [u8],
+        checked_add: impl Fn(T, i128) -> Option<T>,
+    ) -> exn::Result<usize, ExecError> {
+        for (g, v) in self.values::<concrete::UInt64Type>()? {
+            sums[g] = checked_add(sums[g], i128::from(v.0))
+                .ok_or_else(|| ExecError::overflow("Unsigned SUM overflow"))?;
+            has_val[g] = 1;
+        }
+        Ok(1)
+    }
+
+    pub(crate) fn merge_float_sum(
+        &self,
+        sums: &mut [f64],
+        has_val: &mut [u8],
+    ) -> exn::Result<usize, ExecError> {
+        for (g, v) in self.values::<concrete::Float64Type>()? {
+            sums[g] += v.0;
+            has_val[g] = 1;
+        }
+        Ok(1)
+    }
+
+    pub(crate) fn merge_int_avg<T: Copy>(
+        &self,
+        sums: &mut [T],
+        counts: &mut [u64],
+        add: impl Fn(T, i128) -> Option<T>,
+    ) -> exn::Result<usize, ExecError> {
+        merge_int_avg(self.states, self.pairs(), sums, counts, add)
+    }
+
+    pub(crate) fn merge_float_avg(
+        &self,
+        sums: &mut [f64],
+        counts: &mut [u64],
+    ) -> exn::Result<usize, ExecError> {
+        let err = "Invalid partial AVG";
+        let sum = PartialCol::<f64>::decode(
+            self.states.first(),
+            err,
+            "Missing flat aggregate partial state",
+        )?;
+        let count = self.int64(1, err)?;
+        merge_avg(
+            self.pairs(),
+            sums,
+            counts,
+            |r| Some((sum.get(r)?, count.get(r)?)),
+            |a, b| Some(a + b),
+        )?;
+        Ok(2)
+    }
+
+    pub(crate) fn merge_integer_extremum<T: Copy + Ord>(
+        &self,
+        ty: &DataType,
+        vals: &mut [T],
+        has_val: &mut [u8],
+        is_min: bool,
+        encode: impl Fn(i128) -> T,
+    ) -> exn::Result<usize, ExecError> {
+        // Both signed and unsigned wire values widen exactly before the destination encoding.
+        goose_vector::macroweave::splice!((Kind, Ty) in [
+            (Int8, Int8Type), (Int16, Int16Type), (Int32, Int32Type), (Int64, Int64Type),
+            (UInt8, UInt8Type), (UInt16, UInt16Type), (UInt32, UInt32Type), (UInt64, UInt64Type),
+            (Date32, Date32Type), (TimestampMicros, TimestampMicrosType)
+        ] {
+            match ty {
+                #(DataType::Kind => {
+                    for (g, v) in self.values::<concrete::Ty>()? {
+                        update_integer_extremum(vals, has_val, g, encode(i128::from(v.0)), is_min);
+                    }
+                })*
+                _ => exn::bail!(ExecError::internal("Invalid integer extremum type")),
+            }
+        });
+        Ok(1)
+    }
+
+    pub(crate) fn merge_float_extremum(
+        &self,
+        ty: &DataType,
+        vals: &mut [f64],
+        has_val: &mut [u8],
+        is_min: bool,
+    ) -> exn::Result<usize, ExecError> {
+        let mut update = |g, v| update_float_extremum(vals, has_val, g, v, is_min);
+        if *ty == DataType::Float32 {
+            for (g, v) in self.values::<concrete::Float32Type>()? {
+                update(g, f64::from(v.0));
+            }
+        } else {
+            for (g, v) in self.values::<concrete::Float64Type>()? {
+                update(g, v.0);
+            }
+        }
+        Ok(1)
     }
 }
 
@@ -287,47 +414,38 @@ impl ColumnarAccs {
                 TypedAccCol::SumI64 { sums, has_val } if spec.has_signed_sum_state() => {
                     partials.merge_signed_sum(sums, has_val, i128::checked_add)?
                 }
-                TypedAccCol::Avg { sums, counts } => {
-                    let f0 = flat(0)?;
-                    let FlatVector::Float64 {
-                        values: s,
-                        nulls: sn,
-                    } = f0.as_flat()
-                    else {
-                        return Err(exn::Exn::new(ExecError::invalid_sql("Invalid partial AVG")));
-                    };
-                    match partials.int64(1, "Invalid partial AVG")? {
-                        Int64Col::Flat {
-                            values: c,
-                            nulls: cn,
-                        } => {
-                            for (g, r) in pairs {
-                                if sn.as_ref().is_none_or(|n| n.is_set(r))
-                                    && cn.is_none_or(|n| n.is_set(r))
-                                {
-                                    let partial = non_negative_count(c[r])?;
-                                    sums[g] += s[r];
-                                    counts[g] += partial;
-                                }
-                            }
-                        }
-                        Int64Col::Const(Some(c_val)) => {
-                            let mut partial = None;
-                            for (g, r) in pairs {
-                                if sn.as_ref().is_none_or(|n| n.is_set(r)) {
-                                    let c = match partial {
-                                        Some(c) => c,
-                                        None => *partial.insert(non_negative_count(c_val)?),
-                                    };
-                                    sums[g] += s[r];
-                                    counts[g] += c;
-                                }
-                            }
-                        }
-                        Int64Col::Const(None) => {}
-                    }
-                    2
+                TypedAccCol::SumI64 { sums, has_val } if spec.output_type == DataType::UInt64 => {
+                    partials.merge_unsigned_sum(sums, has_val, i128::checked_add)?
                 }
+                TypedAccCol::SumF64 { sums, has_val } if spec.output_type == DataType::Float64 => {
+                    partials.merge_float_sum(sums, has_val)?
+                }
+                TypedAccCol::Avg { sums, counts } => partials.merge_float_avg(sums, counts)?,
+                TypedAccCol::ExtremumI64 {
+                    vals,
+                    has_val,
+                    is_min,
+                } => {
+                    let encode = |value: i128| {
+                        if spec.output_type == DataType::UInt64 {
+                            encode_u64_extremum(value as u64)
+                        } else {
+                            value as i64
+                        }
+                    };
+                    partials.merge_integer_extremum(
+                        &spec.output_type,
+                        vals,
+                        has_val,
+                        *is_min,
+                        encode,
+                    )?
+                }
+                TypedAccCol::ExtremumF64 {
+                    vals,
+                    has_val,
+                    is_min,
+                } => partials.merge_float_extremum(&spec.output_type, vals, has_val, *is_min)?,
                 TypedAccCol::Fallback(slots) if spec.func.is_extended() => {
                     let width = spec.partial_col_count();
                     let first = flat(0)?;

@@ -289,6 +289,34 @@ fn update_extremum<T: Copy>(
     }
 }
 
+/// Ordinary integer extrema use signed slots, including for unsigned BIGINT.
+#[inline]
+pub(super) fn encode_u64_extremum(value: u64) -> i64 {
+    (value as i64) ^ i64::MIN
+}
+
+#[inline]
+pub(crate) fn update_integer_extremum<T: Copy + Ord>(
+    vals: &mut [T],
+    has_val: &mut [u8],
+    gid: usize,
+    v: T,
+    is_min: bool,
+) {
+    update_extremum(vals, has_val, gid, v, is_min, |a, b| a < b, |a, b| a > b);
+}
+
+#[inline]
+pub(crate) fn update_float_extremum(
+    vals: &mut [f64],
+    has_val: &mut [u8],
+    gid: usize,
+    v: f64,
+    is_min: bool,
+) {
+    update_extremum(vals, has_val, gid, v, is_min, f64_lt_sql, f64_gt_sql);
+}
+
 impl TypedAccCol {
     pub fn new(spec: &AggSpec) -> Self {
         if spec.distinct {
@@ -522,7 +550,7 @@ impl TypedAccCol {
                     ..
                 },
             ) if hb[src] != 0 => {
-                update_extremum(va, ha, dst, vb[src], *is_min, |a, b| a < b, |a, b| a > b);
+                update_integer_extremum(va, ha, dst, vb[src], *is_min);
             }
             (
                 Self::ExtremumF64 {
@@ -536,7 +564,7 @@ impl TypedAccCol {
                     ..
                 },
             ) if hb[src] != 0 => {
-                update_extremum(va, ha, dst, vb[src], *is_min, f64_lt_sql, f64_gt_sql);
+                update_float_extremum(va, ha, dst, vb[src], *is_min);
             }
             (Self::SumI64 { .. }, Self::SumI64 { .. })
             | (Self::SumF64 { .. }, Self::SumF64 { .. })
@@ -584,13 +612,13 @@ impl TypedAccCol {
                 let v = match sv {
                     ScalarValue::Date32(x) => i64::from(*x),
                     ScalarValue::TimestampMicros(x) => *x,
-                    ScalarValue::UInt64(x) => (*x as i64) ^ i64::MIN,
+                    ScalarValue::UInt64(x) => encode_u64_extremum(*x),
                     _ => match sv.as_integer() {
                         Some(v) => v as i64,
                         None => return,
                     },
                 };
-                update_extremum(vals, has_val, gid, v, *is_min, |a, b| a < b, |a, b| a > b);
+                update_integer_extremum(vals, has_val, gid, v, *is_min);
             }
             Self::ExtremumF64 {
                 vals,
@@ -598,7 +626,7 @@ impl TypedAccCol {
                 is_min,
             } => {
                 if let Some(v) = scalar_as_f64(sv) {
-                    update_extremum(vals, has_val, gid, v, *is_min, f64_lt_sql, f64_gt_sql);
+                    update_float_extremum(vals, has_val, gid, v, *is_min);
                 }
             }
             Self::Distinct(col) => col.add(gid, sv),

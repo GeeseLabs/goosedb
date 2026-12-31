@@ -24,12 +24,19 @@ use crate::error::ExecError;
 use crate::operators::hash_agg::AggSpec;
 use crate::operators::hash_agg::DecimalAverage;
 use crate::operators::hash_agg::HashAggMode;
+use crate::operators::hash_agg::numeric::merge_decimal_limbs;
+use crate::operators::hash_agg::numeric::visit_decimal_coefficients;
+use crate::operators::hash_agg::numeric::visit_decimal_limbs;
+use crate::operators::hash_agg::numeric::wide_decimal::SUM_OVERFLOW;
+use crate::operators::hash_agg::numeric::wide_decimal::add_extreme;
+use crate::operators::hash_agg::numeric::wide_decimal::add_sum;
 use crate::operators::hash_agg::slot::build_validity_from_flags;
 use crate::operators::hash_agg::slot::columnar::PartialRows;
 use crate::operators::hash_agg::slot::emit::emit_count_col;
 use crate::operators::hash_agg::slot::emit::emit_int_avg_partial;
 use crate::operators::hash_agg::slot::emit::emit_integer_sum;
-use crate::operators::ordering::sql_cmp_f64;
+use crate::operators::hash_agg::slot::typed::update_float_extremum;
+use crate::operators::hash_agg::slot::typed::update_integer_extremum;
 use crate::primitives::lane_ir::LaneType;
 use crate::primitives::span::Wide128;
 use crate::primitives::span::Wide192;
@@ -184,10 +191,6 @@ impl PrimitiveAccSpec {
                 | Self::MinDecimal { .. }
                 | Self::MaxDecimal { .. }
         )
-    }
-
-    pub(crate) fn supports_partial_merge(&self) -> bool {
-        matches!(self, Self::CountStar | Self::CountCol | Self::SumI64 { .. })
     }
 
     /// Byte footprint per group for memory reservation estimates.
@@ -545,7 +548,7 @@ impl PrimitiveAccCol {
             ) => {
                 if sh[src_gid] != 0 {
                     ds[dst_gid].merge(ss[src_gid]);
-                    dh[dst_gid] = 1;
+                    dh[dst_gid] |= sh[src_gid];
                 }
             }
             (
@@ -618,17 +621,7 @@ impl PrimitiveAccCol {
                 },
             ) => {
                 if sh[src_gid] != 0 {
-                    let v = sv[src_gid];
-                    if dh[dst_gid] == 0
-                        || if *is_min {
-                            v < dv[dst_gid]
-                        } else {
-                            v > dv[dst_gid]
-                        }
-                    {
-                        dv[dst_gid] = v;
-                        dh[dst_gid] = 1;
-                    }
+                    update_integer_extremum(dv, dh, dst_gid, sv[src_gid], *is_min);
                 }
             }
             (
@@ -645,17 +638,7 @@ impl PrimitiveAccCol {
                 },
             ) => {
                 if sh[src_gid] != 0 {
-                    let v = sv[src_gid];
-                    if dh[dst_gid] == 0
-                        || if *is_min {
-                            v < dv[dst_gid]
-                        } else {
-                            v > dv[dst_gid]
-                        }
-                    {
-                        dv[dst_gid] = v;
-                        dh[dst_gid] = 1;
-                    }
+                    update_integer_extremum(dv, dh, dst_gid, sv[src_gid], *is_min);
                 }
             }
             (
@@ -698,16 +681,7 @@ impl PrimitiveAccCol {
                 },
             ) => {
                 if sh[src_gid] != 0 {
-                    let v = sv[src_gid];
-                    let better = if *is_min {
-                        sql_cmp_f64(v, dv[dst_gid]).is_lt()
-                    } else {
-                        sql_cmp_f64(v, dv[dst_gid]).is_gt()
-                    };
-                    if dh[dst_gid] == 0 || better {
-                        dv[dst_gid] = v;
-                        dh[dst_gid] = 1;
-                    }
+                    update_float_extremum(dv, dh, dst_gid, sv[src_gid], *is_min);
                 }
             }
             _ => unreachable!("Mismatched PrimitiveAccCol variants during merge"),
@@ -829,17 +803,15 @@ impl PrimitiveAccCol {
                     ]);
                 }
                 let mut buf = MutableBuffer::<i128>::with_capacity(len);
-                let limit = 10u128.pow(38);
                 for (&s, &f) in sums.iter().zip(flags) {
-                    if f != 0 {
-                        let v = s
-                            .narrow_i128()
-                            .filter(|v| v.unsigned_abs() < limit)
-                            .ok_or_else(|| ExecError::overflow("Decimal SUM overflow"))?;
-                        buf.push(v);
-                    } else {
-                        buf.push(0);
+                    if f & SUM_OVERFLOW != 0 {
+                        exn::bail!(ExecError::overflow("Decimal SUM overflow"));
                     }
+                    buf.push(if f != 0 {
+                        s.to_wide_decimal().sum()?
+                    } else {
+                        0
+                    });
                 }
                 Ok(vec![Vector::Flat(FlatVector::Decimal128 {
                     values: buf.freeze(),
@@ -1182,23 +1154,96 @@ impl PrimitiveAccTable {
     }
 
     /// Merge aggregate states following the key columns of a spilled partial batch.
-    pub(crate) fn merge_partials(
+    pub fn merge_partials(
         &mut self,
         gids: &[u32],
         selected: &[usize],
         columns: &[Vector],
     ) -> exn::Result<(), ExecError> {
+        let add_wide = |sum: Wide128, value| sum.checked_add(Wide128::from_i128(value));
         let mut offset = 0;
         for col in &mut self.cols {
-            let partials = PartialRows::new(gids, selected, &columns[offset..]);
+            let states = &columns[offset..];
+            let partials = PartialRows::new(gids, selected, states);
             offset += match col {
                 PrimitiveAccCol::Count { counts, .. } => partials.merge_count(counts)?,
                 PrimitiveAccCol::SumI64 { sums, has_val, .. } => {
-                    partials.merge_signed_sum(sums, has_val, |sum, value| {
-                        sum.checked_add(Wide128::from_i128(value))
+                    partials.merge_signed_sum(sums, has_val, add_wide)?
+                }
+                PrimitiveAccCol::SumU64 { sums, has_val } => {
+                    partials.merge_unsigned_sum(sums, has_val, add_wide)?
+                }
+                PrimitiveAccCol::SumF64 { sums, has_val } => {
+                    partials.merge_float_sum(sums, has_val)?
+                }
+                PrimitiveAccCol::SumDecimal {
+                    sums,
+                    has_val,
+                    wide: true,
+                    ..
+                } => visit_decimal_limbs(states, partials.pairs(), true, |group, value, count| {
+                    sums[group].merge(Wide192::from_wide_decimal(value));
+                    has_val[group] |= u8::from(count != 0);
+                    Ok(())
+                })?,
+                PrimitiveAccCol::SumDecimal {
+                    sums,
+                    has_val,
+                    wide: false,
+                    ..
+                } => {
+                    visit_decimal_coefficients(states, partials.pairs(), |group, value| {
+                        // A narrow SUM retains any i128 prefix overflow, even after cancellation.
+                        let Some(mut total) = sums[group].narrow_i128() else {
+                            has_val[group] |= SUM_OVERFLOW;
+                            return;
+                        };
+                        add_sum(&mut total, &mut has_val[group], value);
+                        sums[group] = Wide192::ZERO;
+                        sums[group].add_wide128(Wide128::from_i128(total));
                     })?
                 }
-                _ => exn::bail!(ExecError::internal("Unsupported primitive partial state")),
+                PrimitiveAccCol::AvgI64 { sums, counts } => {
+                    partials.merge_int_avg(sums, counts, add_wide)?
+                }
+                PrimitiveAccCol::AvgDecimal { sums, counts, .. } => {
+                    merge_decimal_limbs(states, partials.pairs(), false, counts, |group, value| {
+                        sums[group].merge(Wide192::from_wide_decimal(value))
+                    })?
+                }
+                PrimitiveAccCol::AvgF64 { sums, counts } => {
+                    partials.merge_float_avg(sums, counts)?
+                }
+                PrimitiveAccCol::ExtremumI64 {
+                    vals,
+                    has_val,
+                    is_min,
+                    output_type,
+                } => partials
+                    .merge_integer_extremum(output_type, vals, has_val, *is_min, |v| v as i64)?,
+                PrimitiveAccCol::ExtremumU64 {
+                    vals,
+                    has_val,
+                    is_min,
+                    output_type,
+                } => partials
+                    .merge_integer_extremum(output_type, vals, has_val, *is_min, |v| v as u64)?,
+                PrimitiveAccCol::ExtremumDecimal {
+                    vals,
+                    has_val,
+                    is_min,
+                    ..
+                } => visit_decimal_coefficients(states, partials.pairs(), |group, value| {
+                    let mut current = vals[group].to_i128();
+                    add_extreme(&mut current, &mut has_val[group], *is_min, value);
+                    vals[group] = Wide128::from_i128(current);
+                })?,
+                PrimitiveAccCol::ExtremumF64 {
+                    vals,
+                    has_val,
+                    is_min,
+                    output_type,
+                } => partials.merge_float_extremum(output_type, vals, has_val, *is_min)?,
             };
         }
         Ok(())

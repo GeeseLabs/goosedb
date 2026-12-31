@@ -31,7 +31,6 @@ use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::lane_ir::eval_tile;
 use crate::primitives::lane_ir::tile_mask_for_len;
 use crate::primitives::open_addr::ProbeInput;
-use crate::primitives::scatter_agg::PrimitiveAccSpec;
 use crate::primitives::scatter_agg::probe_groups;
 use crate::primitives::span::HostBatchView;
 use crate::primitives::span::Wide128;
@@ -49,13 +48,6 @@ pub(crate) struct PackedReplay<'a> {
 impl<'a> PackedReplay<'a> {
     pub(crate) fn try_new(plan: &'a FusedAggPlan) -> Option<Self> {
         let layout = plan.key_layout.as_ref()?;
-        if !plan
-            .agg_specs
-            .iter()
-            .all(PrimitiveAccSpec::supports_partial_merge)
-        {
-            return None;
-        }
         let mut lowerer = LaneLowerer::from_schema(plan.agg_exec.partial_state_schema());
         let mut values = Vec::with_capacity(layout.fields.len());
         let mut non_null = Vec::new();
