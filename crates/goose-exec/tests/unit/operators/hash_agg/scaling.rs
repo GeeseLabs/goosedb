@@ -1562,7 +1562,15 @@ fn merging_existing_groups_needs_no_replacement_and_a_new_key_pays_the_peak() {
     retained.try_grow(256).unwrap();
     let mut competitor = MemoryReservation::new(Some(pool.clone()), "competitor");
     competitor.try_grow(512).unwrap();
+    // Hit-only donors exercise both sides of the index growth threshold.
+    // Even with a full COUNT column the payload must stay in place.
+    let mut full = make(0..32);
+    let bytes = full.approx_memory_bytes();
+    full.merge_from(&mut make(31..32), &mut retained).unwrap();
+    assert_eq!(full.approx_memory_bytes(), bytes);
+    let bytes = table.approx_memory_bytes();
     table.merge_from(&mut make(0..44), &mut retained).unwrap();
+    assert_eq!(table.approx_memory_bytes(), bytes);
     assert_eq!(
         (table.num_groups, table.slots.len(), retained.bytes()),
         (44, 64, 256)

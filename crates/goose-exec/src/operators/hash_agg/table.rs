@@ -380,10 +380,6 @@ impl<K: GroupKeyStore> AggHashTable<K> {
                 self.rehash_to(target);
             }
         }
-        self.reserve_payload(extra);
-    }
-
-    fn reserve_payload(&mut self, extra: usize) {
         if K::CACHE_HASH {
             self.hashes.reserve(extra);
         }
@@ -398,32 +394,31 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     ) -> exn::Result<(), crate::error::ExecError> {
         self.check_group_capacity(other.num_groups)?;
         let before = self.num_groups;
-        let extra = other.num_groups.min(self.num_groups.max(64) / 2);
         let ctx = self
             .keys
             .prepare_merge(&mut other.keys, self.num_groups, other.num_groups);
-        if retained.pool().is_some() {
-            if self.needs_slots(other.num_groups) {
-                // A donor has one row per group. Count misses before applying any partial states.
-                let misses = (0..other.num_groups)
-                    .filter(|&gid| {
-                        if other.keys.null_group() == Some(gid as u32) {
-                            return false;
-                        }
-                        let hash = other.keys.hash_at(&other.hashes, gid);
-                        !self.contains_key(hash, |group| {
-                            self.keys.eq_stored(group, &other.keys, gid, &ctx)
-                        })
-                    })
-                    .count();
-                if let Err(error) = self.admit_groups(misses, retained) {
-                    self.keys.finish_merge(before, before, &other.keys, ctx);
-                    return Err(error);
-                }
-            }
-            self.reserve_payload(extra);
-        } else {
+        // Only an untracked merge can preallocate for hypothetical misses.
+        // Even one duplicate could otherwise double every full payload column.
+        if retained.pool().is_none() {
+            let extra = other.num_groups.min(self.num_groups.max(64) / 2);
             self.reserve_for_additional(extra);
+        } else if self.needs_slots(other.num_groups) {
+            // A donor has one row per group. Count misses before applying any partial states.
+            let misses = (0..other.num_groups)
+                .filter(|&gid| {
+                    if other.keys.null_group() == Some(gid as u32) {
+                        return false;
+                    }
+                    let hash = other.keys.hash_at(&other.hashes, gid);
+                    !self.contains_key(hash, |group| {
+                        self.keys.eq_stored(group, &other.keys, gid, &ctx)
+                    })
+                })
+                .count();
+            if let Err(error) = self.admit_groups(misses, retained) {
+                self.keys.finish_merge(before, before, &other.keys, ctx);
+                return Err(error);
+            }
         }
         if self.accs.has_flat_distinct() {
             let mut gid_map = Vec::with_capacity(other.num_groups);
