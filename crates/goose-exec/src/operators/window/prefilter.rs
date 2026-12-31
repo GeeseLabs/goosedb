@@ -36,12 +36,12 @@ use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::operators::hash_agg::table::KeyColReader;
 use crate::operators::ordering::comparator;
-use crate::operators::sort::radix::KeyLayout;
 use crate::operators::window::WindowKeys;
 use crate::operators::window::keys;
 use crate::operators::window::partition_sort::OrderPartitionOpts;
 use crate::operators::window::partition_sort::order_partition;
 use crate::pool::MorselThreadPool;
+use crate::primitives::key_pack::KeyLayout;
 
 pub(crate) fn competing_partition_keys(keys: &[Expr], schema: &Schema) -> bool {
     keys.iter()

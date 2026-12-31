@@ -38,10 +38,7 @@ use crate::operators::window::ordered_prefix::finalize_f64_exact;
 use crate::operators::window::ordered_prefix::finalize_i64;
 use crate::operators::window::ordered_prefix::finalize_u64;
 use crate::pool::MorselThreadPool;
-use crate::primitives::key_pack::pack_ordered_u64_chunk;
-
-/// Uninitialized `(sort key, row)` slot of a packed sort buffer.
-type PackedSlot = MaybeUninit<(u64, u32)>;
+use crate::primitives::key_pack::pack_ordered_u64_parallel;
 
 /// Builds `(packed_key, row)` pairs in parallel while tracking key bounds, sortedness, and
 /// whether input row indices are already strictly ascending.
@@ -50,59 +47,7 @@ pub(crate) fn build_packed_one(
     col: &PackedCol<'_>,
     workers: usize,
 ) -> (Vec<(u64, u32)>, u64, u64, bool, bool) {
-    let n = rows.len();
-    let mut buf: Vec<(u64, u32)> = Vec::with_capacity(n);
-    if n == 0 {
-        return (buf, 0, 0, true, true);
-    }
-    let eff = MorselThreadPool::effective_workers(n, 16, workers);
-    if eff <= 1 || n < PARALLEL_RADIX_MIN_ROWS {
-        let stats = pack_ordered_u64_chunk(rows, col, &mut buf.spare_capacity_mut()[..n]);
-        // SAFETY: `pack_ordered_u64_chunk` initialized every slot in `0..n`.
-        unsafe { buf.set_len(n) };
-        return (
-            buf,
-            stats.min_key,
-            stats.max_key,
-            stats.sorted,
-            stats.rows_asc,
-        );
-    }
-
-    let chunk_size = n.div_ceil(eff);
-    let num_chunks = n.div_ceil(chunk_size);
-    let mut rem = &mut buf.spare_capacity_mut()[..n];
-    let mut dst_chunks: Vec<Mutex<&mut [PackedSlot]>> = Vec::with_capacity(num_chunks);
-    for ci in 0..num_chunks {
-        let len = chunk_size.min(n - ci * chunk_size);
-        let (head, tail) = rem.split_at_mut(len);
-        dst_chunks.push(Mutex::new(head));
-        rem = tail;
-    }
-    let stats = MorselThreadPool::global().map(num_chunks, eff, |ci| {
-        let start = ci * chunk_size;
-        let end = (start + chunk_size).min(n);
-        let mut dst = dst_chunks[ci].lock();
-        pack_ordered_u64_chunk(&rows[start..end], col, &mut dst)
-    });
-    drop(dst_chunks);
-    // SAFETY: disjoint chunk slices covered `0..n` and every worker wrote every slot.
-    unsafe { buf.set_len(n) };
-
-    let mut min_key = stats[0].min_key;
-    let mut max_key = stats[0].max_key;
-    let mut sorted = stats[0].sorted;
-    let mut rows_asc = stats[0].rows_asc;
-    for w in stats.windows(2) {
-        let (prev, cur) = (w[0], w[1]);
-        min_key = min_key.min(cur.min_key);
-        max_key = max_key.max(cur.max_key);
-        sorted &= cur.sorted
-            && (prev.last_key < cur.first_key
-                || (prev.last_key == cur.first_key && prev.last_row <= cur.first_row));
-        rows_asc &= cur.rows_asc && prev.last_row < cur.first_row;
-    }
-    (buf, min_key, max_key, sorted, rows_asc)
+    pack_ordered_u64_parallel(rows, col, PARALLEL_RADIX_MIN_ROWS, workers)
 }
 
 /// Sorts packed `(u64, u32)` pairs in ascending `(key, row)` order, reusing the shared

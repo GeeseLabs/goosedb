@@ -52,10 +52,14 @@ pub use crate::primitives::key_pack::layout::PackedKeyWidth;
 pub(crate) use crate::primitives::key_pack::layout::integral_group_key;
 pub(crate) use crate::primitives::key_pack::layout::null_group_bitmap;
 pub(crate) use crate::primitives::key_pack::layout::unpack_word_keys;
+pub use crate::primitives::key_pack::ordered::ColEncoding;
+#[cfg(feature = "test-utils")]
+pub use crate::primitives::key_pack::ordered::ColKeyLayout;
+pub use crate::primitives::key_pack::ordered::KeyLayout;
+pub use crate::primitives::key_pack::ordered::MAX_KEY_BYTES;
 pub use crate::primitives::key_pack::ordered::OrderedKeyCol;
 pub(crate) use crate::primitives::key_pack::ordered::order_tag;
-pub(crate) use crate::primitives::key_pack::ordered::pack_ordered_u64_chunk;
-pub(crate) use crate::primitives::key_pack::ordered::write_ordered;
+pub(crate) use crate::primitives::key_pack::ordered::pack_ordered_u64_parallel;
 pub use crate::primitives::key_pack::words::FieldBits;
 pub use crate::primitives::key_pack::words::IntEnc;
 pub use crate::primitives::key_pack::words::Packed;
