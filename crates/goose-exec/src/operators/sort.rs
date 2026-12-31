@@ -774,14 +774,8 @@ pub(crate) fn exprs_referenced_columns<'a>(
     let mut unresolved = false;
     for expr in exprs {
         expr.any_expr(&mut |node| {
-            if let goose_ir::Expr::Column {
-                id,
-                qualifier,
-                name,
-                ..
-            } = node
-            {
-                if let Some(slot) = schema.resolve_column(*id, qualifier.as_deref(), name) {
+            if matches!(node, goose_ir::Expr::Column { .. }) {
+                if let Some(slot) = goose_ir::properties::physical_column_slot(node, schema) {
                     referenced[slot] = true;
                 } else {
                     unresolved = true;

@@ -547,19 +547,28 @@ fn make_i64_opt_batch(schema: Arc<Schema>, cols: Vec<Vec<Option<i64>>>) -> RowVe
 
 #[test]
 fn subquery_grace_spill_left_mark_left_mark_in_and_single_full_semantics() {
-    let probe_schema = Arc::new(Schema::new(vec![
-        Field::new("pk", DataType::Int64, true),
-        Field::new("pid", DataType::Int64, false),
-    ]));
-    let build_schema = Arc::new(Schema::new(vec![
-        Field::new("bk", DataType::Int64, true),
-        Field::new("bval", DataType::Int64, true),
-    ]));
+    let probe_schema = Arc::new(
+        Schema::new(vec![
+            Field::new("pk", DataType::Int64, true),
+            Field::new("pid", DataType::Int64, false),
+        ])
+        .with_global_ids(),
+    );
+    let build_schema = Arc::new(
+        Schema::new(vec![
+            Field::new("bk", DataType::Int64, true),
+            Field::new("bval", DataType::Int64, true),
+        ])
+        .with_global_ids(),
+    );
     let mark_out_schema = Arc::new(Schema::new(vec![
-        Field::new("pk", DataType::Int64, true),
-        Field::new("pid", DataType::Int64, false),
-        Field::new("mark", DataType::Boolean, true),
+        probe_schema.field(0).clone(),
+        probe_schema.field(1).clone(),
+        Field::new("mark", DataType::Boolean, true).with_id(goose_ir::next_column_id()),
     ]));
+    let pk_col = goose_ir::col_ref(probe_schema.field(0));
+    let bk_col = goose_ir::col_ref(build_schema.field(0));
+    let bval_col = goose_ir::col_ref(build_schema.field(1));
 
     let probe_batch = make_i64_opt_batch(
         Arc::clone(&probe_schema),
@@ -584,8 +593,8 @@ fn subquery_grace_spill_left_mark_left_mark_in_and_single_full_semantics() {
         Arc::clone(&probe_schema),
         Arc::clone(&build_schema),
         Arc::clone(&mark_out_schema),
-        vec![col("pk")],
-        vec![col("bk")],
+        vec![pk_col.clone()],
+        vec![bk_col.clone()],
         None,
         8,
         16 * 1024 * 1024,
@@ -625,7 +634,7 @@ fn subquery_grace_spill_left_mark_left_mark_in_and_single_full_semantics() {
     // 1b. LeftMark with residual filter (`bval > 250`): key 10 (bval=100,200) becomes false,
     //     only key 30 (bval=300) remains true.
     let residual = Expr::BinaryExpr {
-        left: Box::new(col("bval")),
+        left: Box::new(bval_col),
         op: BinaryOp::Gt,
         right: Box::new(Expr::Literal(ScalarValue::Int64(250))),
         data_type: DataType::Boolean,
@@ -637,8 +646,8 @@ fn subquery_grace_spill_left_mark_left_mark_in_and_single_full_semantics() {
         Arc::clone(&probe_schema),
         Arc::clone(&build_schema),
         Arc::clone(&mark_out_schema),
-        vec![col("pk")],
-        vec![col("bk")],
+        vec![pk_col.clone()],
+        vec![bk_col.clone()],
         Some(residual),
         8,
         16 * 1024 * 1024,
@@ -695,8 +704,8 @@ fn subquery_grace_spill_left_mark_left_mark_in_and_single_full_semantics() {
         Arc::clone(&probe_schema),
         Arc::clone(&build_schema),
         Arc::clone(&mark_out_schema),
-        vec![col("pk")],
-        vec![col("bk")],
+        vec![pk_col.clone()],
+        vec![bk_col.clone()],
         None,
         16,
         16 * 1024 * 1024,
@@ -749,8 +758,8 @@ fn subquery_grace_spill_left_mark_left_mark_in_and_single_full_semantics() {
         Arc::clone(&probe_schema),
         Arc::clone(&build_schema),
         Arc::clone(&mark_out_schema),
-        vec![col("pk")],
-        vec![col("bk")],
+        vec![pk_col.clone()],
+        vec![bk_col.clone()],
         None,
         16,
         16 * 1024 * 1024,
@@ -798,8 +807,8 @@ fn subquery_grace_spill_left_mark_left_mark_in_and_single_full_semantics() {
         Arc::clone(&probe_schema),
         Arc::clone(&build_schema),
         Arc::clone(&mark_out_schema),
-        vec![col("pk")],
-        vec![col("bk")],
+        vec![pk_col.clone()],
+        vec![bk_col.clone()],
         None,
         16,
         16 * 1024 * 1024,
@@ -994,8 +1003,8 @@ fn subquery_grace_spill_left_mark_left_mark_in_and_single_full_semantics() {
         Arc::clone(&probe_schema),
         Arc::clone(&build_schema),
         Arc::clone(&mark_out_schema),
-        vec![col("pk")],
-        vec![col("bk")],
+        vec![pk_col.clone()],
+        vec![bk_col.clone()],
         Some(res_pred),
         8,
         16 * 1024 * 1024,

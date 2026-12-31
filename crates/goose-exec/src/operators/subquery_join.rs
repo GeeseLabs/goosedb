@@ -55,13 +55,8 @@ impl<'a> ResidualProjection<'a> {
         let combined = left.merge(right);
         let mut referenced = vec![false; combined.len()];
         predicate.any_expr(&mut |node| {
-            if let Expr::Column {
-                id,
-                qualifier,
-                name,
-                ..
-            } = node
-                && let Some(idx) = combined.resolve_column(*id, qualifier.as_deref(), name)
+            if let Expr::Column { id, .. } = node
+                && let Some(idx) = combined.index_of_id(*id)
             {
                 referenced[idx] = true;
             }

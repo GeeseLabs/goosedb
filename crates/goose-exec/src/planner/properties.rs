@@ -43,7 +43,7 @@ pub use enforcer::apply_enforcer;
 pub use enforcer::exchange;
 pub use enforcer::plan_enforcer;
 pub(crate) use enforcer::sort;
-use goose_ir::ColumnId;
+use goose_ir::BoundColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Schema;
@@ -72,7 +72,7 @@ pub use crate::planner::filter_lineage::join_input_slots;
 /// Bit-exact expression key for non-column property keys (e.g. `COALESCE`/`CAST`/arithmetic).
 ///
 /// Reuses `goose_ir::memo::{physical_expr_eq, physical_expr_hash}` so float encodings,
-/// decimal precision/scale, and bound [`ColumnId`]s never collide.
+/// decimal precision/scale, and bound [`BoundColumnId`]s never collide.
 #[derive(Clone, Debug)]
 pub struct CanonicalExpr(pub Expr);
 
@@ -108,11 +108,11 @@ impl fmt::Display for CanonicalExpr {
 
 /// Normalized key in physical distribution and ordering properties.
 ///
-/// Prefers authoritative [`ColumnId`] identity; retains [`CanonicalExpr`] only for
+/// Prefers proven-bound [`BoundColumnId`] identity; retains [`CanonicalExpr`] only for
 /// non-column expressions or unbound column references.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PropKey {
-    Column(ColumnId),
+    Column(BoundColumnId),
     Expr(CanonicalExpr),
 }
 
@@ -120,9 +120,9 @@ impl PropKey {
     /// Construct a [`PropKey`] from an IR expression.
     pub fn from_expr(expr: &Expr, _schema: &Schema) -> Self {
         if let Expr::Column { id, .. } = expr
-            && id.is_bound()
+            && let Some(bound) = id.to_bound()
         {
-            return Self::Column(*id);
+            return Self::Column(bound);
         }
         Self::Expr(CanonicalExpr::new(expr.clone()))
     }
@@ -130,7 +130,7 @@ impl PropKey {
     /// Resolve this key to an output slot in `schema`, when it represents a direct column.
     pub fn to_slot(&self, schema: &Schema) -> Option<usize> {
         match self {
-            Self::Column(id) => schema.unique_index_of_id(*id),
+            Self::Column(id) => schema.unique_index_of_bound_id(*id),
             Self::Expr(ce) => column_slot(ce.expr(), schema),
         }
     }
@@ -138,11 +138,10 @@ impl PropKey {
     /// Convert back to an executable [`Expr`] over `schema` for enforcer synthesis.
     pub fn to_expr(&self, schema: &Schema) -> Option<Expr> {
         match self {
-            Self::Column(id) if id.is_bound() => {
+            Self::Column(_) => {
                 let slot = self.to_slot(schema)?;
                 Some(col_ref(schema.field(slot)))
             }
-            Self::Column(_) => None,
             Self::Expr(ce) => Some(ce.expr().clone()),
         }
     }

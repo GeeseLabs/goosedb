@@ -55,14 +55,8 @@ fn residual_inputs(
     let combined = left.merge(right);
     let mut needed = vec![false; combined.len()];
     let unresolved = filter.any_expr(&mut |e| {
-        if let Expr::Column {
-            id,
-            qualifier,
-            name,
-            ..
-        } = e
-        {
-            let Some(slot) = combined.resolve_column(*id, qualifier.as_deref(), name) else {
+        if let Expr::Column { id, .. } = e {
+            let Some(slot) = combined.index_of_id(*id) else {
                 return true;
             };
             needed[slot] = true;

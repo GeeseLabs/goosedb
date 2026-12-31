@@ -98,18 +98,9 @@ fn classify_expr_side(expr: &Expr, left_schema: &Schema, right_schema: &Schema) 
     let mut ambiguous = false;
     expr.any_expr(&mut |node| {
         match node {
-            Expr::Column {
-                id,
-                qualifier,
-                name,
-                ..
-            } => {
-                let in_left = left_schema
-                    .resolve_column(*id, qualifier.as_deref(), name)
-                    .is_some();
-                let in_right = right_schema
-                    .resolve_column(*id, qualifier.as_deref(), name)
-                    .is_some();
+            Expr::Column { id, .. } => {
+                let in_left = left_schema.index_of_id(*id).is_some();
+                let in_right = right_schema.index_of_id(*id).is_some();
                 match (in_left, in_right) {
                     (true, false) => has_left = true,
                     (false, true) => has_right = true,

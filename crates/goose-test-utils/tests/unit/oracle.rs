@@ -22,7 +22,8 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
-use goose_ir::col;
+use goose_ir::col_ref;
+use goose_ir::next_column_id;
 use goose_session::SessionContext;
 use goose_test_utils::eval_oracle;
 
@@ -34,7 +35,8 @@ fn distinct_two_arg_aggregate_filters_values_and_extras_in_lockstep() {
     let schema = Schema::new(vec![
         Field::new("v", DataType::Utf8, false),
         Field::new("sep", DataType::Utf8, false),
-    ]);
+    ])
+    .with_global_ids();
     let values = LogicalPlan::Values {
         schema: schema.clone(),
         rows: vec![
@@ -45,13 +47,13 @@ fn distinct_two_arg_aggregate_filters_values_and_extras_in_lockstep() {
     };
     let agg = Expr::Aggregate {
         func: AggFunc::StringAgg,
-        args: vec![col("v"), col("sep")],
+        args: vec![col_ref(schema.field(0)), col_ref(schema.field(1))],
         distinct: true,
         ignore_nulls: false,
         limit: None,
         order_by: vec![
-            SortExpr::new(col("v"), true, false),
-            SortExpr::new(col("sep"), true, false),
+            SortExpr::new(col_ref(schema.field(0)), true, false),
+            SortExpr::new(col_ref(schema.field(1)), true, false),
         ],
         filter: None,
         data_type: DataType::Utf8,
@@ -62,7 +64,9 @@ fn distinct_two_arg_aggregate_filters_values_and_extras_in_lockstep() {
         group_exprs: Vec::new(),
         grouping_sets: Vec::new(),
         aggr_exprs: vec![agg],
-        schema: Schema::new(vec![Field::new("out", DataType::Utf8, true)]),
+        schema: Schema::new(vec![
+            Field::new("out", DataType::Utf8, true).with_id(next_column_id()),
+        ]),
     };
     let rows = eval_oracle(&plan, &ctx).unwrap();
     assert_eq!(rows, vec![vec![ScalarValue::Utf8("a|b".into())]]);
@@ -76,7 +80,8 @@ fn ordered_aggregate_uses_sql_numeric_ordering_for_mixed_types() {
     let schema = Schema::new(vec![
         Field::new("tag", DataType::Utf8, false),
         Field::new("k", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
     let values = LogicalPlan::Values {
         schema: schema.clone(),
         rows: vec![
@@ -86,11 +91,11 @@ fn ordered_aggregate_uses_sql_numeric_ordering_for_mixed_types() {
     };
     let agg = Expr::Aggregate {
         func: AggFunc::StringAgg,
-        args: vec![col("tag")],
+        args: vec![col_ref(schema.field(0))],
         distinct: false,
         ignore_nulls: false,
         limit: None,
-        order_by: vec![SortExpr::new(col("k"), true, false)],
+        order_by: vec![SortExpr::new(col_ref(schema.field(1)), true, false)],
         filter: None,
         data_type: DataType::Utf8,
     };
@@ -100,7 +105,9 @@ fn ordered_aggregate_uses_sql_numeric_ordering_for_mixed_types() {
         group_exprs: Vec::new(),
         grouping_sets: Vec::new(),
         aggr_exprs: vec![agg],
-        schema: Schema::new(vec![Field::new("out", DataType::Utf8, true)]),
+        schema: Schema::new(vec![
+            Field::new("out", DataType::Utf8, true).with_id(next_column_id()),
+        ]),
     };
     let rows = eval_oracle(&plan, &ctx).unwrap();
     assert_eq!(rows, vec![vec![ScalarValue::Utf8("two,ten".into())]]);
@@ -114,7 +121,8 @@ fn with_ctes_scopes_lexically_across_subqueries_shadowing_and_errors() {
     use goose_ir::lit;
 
     let ctx = SessionContext::new();
-    let int_schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
+    let int_schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]).with_global_ids();
+    let x_col = col_ref(int_schema.field(0));
     let val_plan = |v: i64| LogicalPlan::Values {
         schema: int_schema.clone(),
         rows: vec![vec![ScalarValue::Int64(v)]],
@@ -140,7 +148,7 @@ fn with_ctes_scopes_lexically_across_subqueries_shadowing_and_errors() {
             LogicalPlan::Project {
                 input: Box::new(cte_ref(1)),
                 exprs: vec![binary(
-                    col("x"),
+                    x_col.clone(),
                     BinaryOp::Add,
                     Expr::ScalarSubquery(Box::new(cte_ref(2))),
                 )],
@@ -161,7 +169,7 @@ fn with_ctes_scopes_lexically_across_subqueries_shadowing_and_errors() {
                 id: 2,
                 plan: LogicalPlan::Project {
                     input: Box::new(cte_ref(1)),
-                    exprs: vec![binary(col("x"), BinaryOp::Add, lit(1_i64))],
+                    exprs: vec![binary(x_col, BinaryOp::Add, lit(1_i64))],
                     schema: int_schema.clone(),
                 },
             },

@@ -322,14 +322,8 @@ impl HashJoinTable {
         }
         let needs_compact = batches.iter().any(|b| b.selection.is_some());
         let key_ordinal = |expr: &Expr| {
-            if let Expr::Column {
-                id,
-                qualifier,
-                name,
-                ..
-            } = expr
-            {
-                build_schema.resolve_column(*id, qualifier.as_deref(), name)
+            if let Expr::Column { id, .. } = expr {
+                build_schema.index_of_id(*id)
             } else {
                 None
             }

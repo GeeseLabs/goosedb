@@ -19,6 +19,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::num::NonZeroU32;
 use std::ops::Deref;
 use std::ops::DerefMut;
 use std::sync::Arc;
@@ -437,6 +438,76 @@ impl DataType {
     }
 }
 
+/// Non-zero logical column identifier proving at the type level that a column is
+/// bound to a query plan (`NonZeroU32`, so `Option<BoundColumnId>` stays 4 bytes).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+#[repr(transparent)]
+pub struct BoundColumnId(pub NonZeroU32);
+
+impl BoundColumnId {
+    #[inline]
+    pub const fn new(raw: u32) -> Option<Self> {
+        match NonZeroU32::new(raw) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn from_non_zero(raw: NonZeroU32) -> Self {
+        Self(raw)
+    }
+
+    #[inline]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+
+    #[inline]
+    pub const fn as_column_id(self) -> ColumnId {
+        ColumnId(self.0.get())
+    }
+}
+
+impl From<BoundColumnId> for ColumnId {
+    #[inline]
+    fn from(id: BoundColumnId) -> Self {
+        id.as_column_id()
+    }
+}
+
+impl PartialEq<ColumnId> for BoundColumnId {
+    #[inline]
+    fn eq(&self, other: &ColumnId) -> bool {
+        self.0.get() == other.0
+    }
+}
+
+impl PartialEq<BoundColumnId> for ColumnId {
+    #[inline]
+    fn eq(&self, other: &BoundColumnId) -> bool {
+        self.0 == other.0.get()
+    }
+}
+
+impl fmt::Display for BoundColumnId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#{}", self.0)
+    }
+}
+
 /// Unique logical column identifier scoped within a bound query plan.
 ///
 /// `ColumnId::UNBOUND` (`ColumnId(0)`) denotes an unbound / hand-constructed expression or field
@@ -470,6 +541,12 @@ impl ColumnId {
     pub const fn bound(self) -> Option<Self> {
         if self.is_bound() { Some(self) } else { None }
     }
+
+    /// Narrow to the non-zero [`BoundColumnId`] typestate when bound.
+    #[inline]
+    pub const fn to_bound(self) -> Option<BoundColumnId> {
+        BoundColumnId::new(self.0)
+    }
 }
 
 impl fmt::Display for ColumnId {
@@ -480,15 +557,21 @@ impl fmt::Display for ColumnId {
 
 static NEXT_COLUMN_ID: AtomicU32 = AtomicU32::new(1);
 
+/// Allocates a globally unique [`BoundColumnId`].
+#[inline]
+pub fn next_bound_column_id() -> BoundColumnId {
+    loop {
+        let id = NEXT_COLUMN_ID.fetch_add(1, AtomicOrdering::Relaxed);
+        if let Some(bound) = BoundColumnId::new(id) {
+            return bound;
+        }
+    }
+}
+
 /// Allocates a globally unique non-zero [`ColumnId`].
 #[inline]
 pub fn next_column_id() -> ColumnId {
-    let id = NEXT_COLUMN_ID.fetch_add(1, AtomicOrdering::Relaxed);
-    ColumnId(if id == 0 {
-        NEXT_COLUMN_ID.fetch_add(1, AtomicOrdering::Relaxed)
-    } else {
-        id
-    })
+    next_bound_column_id().as_column_id()
 }
 
 /// A column field inside a `Schema`.
@@ -598,16 +681,16 @@ pub struct ColumnMatch {
 /// Bound IDs for repeated lookups on a single schema.
 #[derive(Clone, Debug, Default)]
 pub struct ColumnIdIndex {
-    slots: HashMap<ColumnId, ColumnMatch>,
+    slots: HashMap<BoundColumnId, ColumnMatch>,
     bound: usize,
 }
 
 impl ColumnIdIndex {
     fn insert(&mut self, id: ColumnId, first: usize) {
-        if id.is_bound() {
+        if let Some(bound) = id.to_bound() {
             self.bound += 1;
             self.slots
-                .entry(id)
+                .entry(bound)
                 .and_modify(|slot| slot.unique = false)
                 .or_insert(ColumnMatch {
                     first,
@@ -617,6 +700,10 @@ impl ColumnIdIndex {
     }
 
     pub fn get(&self, id: ColumnId) -> Option<ColumnMatch> {
+        self.get_bound(id.to_bound()?)
+    }
+
+    pub fn get_bound(&self, id: BoundColumnId) -> Option<ColumnMatch> {
         self.slots.get(&id).copied()
     }
 
@@ -667,8 +754,8 @@ impl SchemaIndex {
         self.by_name.get(name).copied()
     }
 
-    fn index_of_id(&self, id: ColumnId) -> Option<usize> {
-        self.by_id.get(id).map(|slot| slot.first)
+    fn index_of_bound_id(&self, id: BoundColumnId) -> Option<usize> {
+        self.by_id.get_bound(id).map(|slot| slot.first)
     }
 
     fn index_of_qualified(&self, qualifier: &str, name: &str) -> Option<usize> {
@@ -868,8 +955,7 @@ impl Schema {
         {
             let mut positions: Vec<usize> = required
                 .iter()
-                .filter(|id| id.is_bound())
-                .filter_map(|&id| index.index_of_id(id))
+                .filter_map(|&id| id.to_bound().and_then(|b| index.index_of_bound_id(b)))
                 .collect();
             positions.sort_unstable();
             positions.dedup();
@@ -960,14 +1046,16 @@ impl Schema {
         self.fields.iter().position(|f| f.name == name)
     }
 
-    pub fn index_of_id(&self, id: ColumnId) -> Option<usize> {
-        if !id.is_bound() {
-            return None;
-        }
+    pub fn index_of_bound_id(&self, id: BoundColumnId) -> Option<usize> {
         if let Some(index) = self.fields.get_index() {
-            return index.index_of_id(id);
+            return index.index_of_bound_id(id);
         }
-        self.fields.iter().position(|f| f.id == id)
+        let raw = id.as_column_id();
+        self.fields.iter().position(|f| f.id == raw)
+    }
+
+    pub fn index_of_id(&self, id: ColumnId) -> Option<usize> {
+        self.index_of_bound_id(id.to_bound()?)
     }
 
     /// Reuse the schema's ID index for a batch of lookups. Narrow or
@@ -983,21 +1071,32 @@ impl Schema {
         Cow::Owned(ids)
     }
 
+    /// Return the first matching position for a proven-bound ID and whether it is unambiguous.
+    pub fn match_bound_id(&self, id: BoundColumnId) -> Option<ColumnMatch> {
+        if let Some(index) = self.fields.get_index() {
+            return index.by_id.get_bound(id);
+        }
+        let first = self.index_of_bound_id(id)?;
+        let raw = id.as_column_id();
+        let unique = self.fields[first + 1..].iter().all(|f| f.id != raw);
+        Some(ColumnMatch { first, unique })
+    }
+
     /// Return the first matching position and whether it is unambiguous.
     pub fn match_id(&self, id: ColumnId) -> Option<ColumnMatch> {
-        if let Some(index) = self.fields.get_index() {
-            return index.by_id.get(id);
-        }
-        let first = self.index_of_id(id)?;
-        let unique = self.fields[first + 1..].iter().all(|f| f.id != id);
-        Some(ColumnMatch { first, unique })
+        self.match_bound_id(id.to_bound()?)
+    }
+
+    /// Return the unique slot matching a proven-bound ID.
+    pub fn unique_index_of_bound_id(&self, id: BoundColumnId) -> Option<usize> {
+        let slot = self.match_bound_id(id)?;
+        slot.unique.then_some(slot.first)
     }
 
     /// A physical property can follow a bound ID only when it identifies one slot.
     /// Evaluation can still use the first match via [`Self::index_of_id`].
     pub fn unique_index_of_id(&self, id: ColumnId) -> Option<usize> {
-        let slot = self.match_id(id)?;
-        slot.unique.then_some(slot.first)
+        self.unique_index_of_bound_id(id.to_bound()?)
     }
 
     /// Resolves a bound reference by [`ColumnId`]. Fields supplied by Arrow and other

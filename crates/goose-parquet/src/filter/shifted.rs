@@ -18,6 +18,7 @@ use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::properties::physical_column_slot;
 use parquet::file::metadata::FileMetaData;
 use parquet::file::metadata::RowGroupMetaData;
 
@@ -112,16 +113,10 @@ pub(crate) fn at_row_group(
     file: &FileMetaData,
 ) -> Option<(usize, EarlyPredicate)> {
     let shift = Shift::parse(expr)?;
-    let Expr::Column {
-        id,
-        qualifier,
-        name,
-        data_type,
-    } = shift.column
-    else {
+    let Expr::Column { data_type, .. } = shift.column else {
         return None;
     };
-    let idx = schema.resolve_column(*id, qualifier.as_deref(), name)?;
+    let idx = physical_column_slot(shift.column, schema)?;
     let field = schema.field(idx);
     if field.data_type != *data_type || !matches!(data_type, DataType::Int32 | DataType::Int64) {
         return None;

@@ -28,6 +28,7 @@ use goose_exec::ProfileOperatorKind as Kind;
 use goose_exec::execute_physical_plan;
 use goose_exec::execute_physical_plan_stream;
 use goose_io::DiskSpillRuntime;
+use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::GlobalContext;
@@ -36,7 +37,7 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::TableScanSpec;
-use goose_ir::col;
+use goose_ir::col_ref;
 use goose_session::SessionContext;
 use goose_test_utils::fixtures::TestDir;
 use goose_vector::RowVector;
@@ -173,7 +174,13 @@ fn sweep(
 }
 
 // Feed independent slabs so the charged build footprint includes the full payload.
-fn scan(ctx: &mut SessionContext, name: &str, keys: &[usize], width: usize) -> Box<PhysicalPlan> {
+fn scan(
+    ctx: &mut SessionContext,
+    name: &str,
+    keys: &[usize],
+    width: usize,
+    base_id: u32,
+) -> Box<PhysicalPlan> {
     let mut fields = vec![Field::new(name, DataType::Int64, false)];
     if width > 0 {
         fields.push(Field::new("payload", DataType::Utf8, false));
@@ -198,13 +205,25 @@ fn scan(ctx: &mut SessionContext, name: &str, keys: &[usize], width: usize) -> B
         })
         .collect();
     ctx.register_memory(name, (*schema).clone(), batches);
+    let plan_schema = Schema::new(
+        schema
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| f.clone().with_id(ColumnId(base_id + i as u32)))
+            .collect(),
+    );
     Box::new(PhysicalPlan::Scan {
-        spec: TableScanSpec::new(name, (*schema).clone()),
+        spec: TableScanSpec::new(name, plan_schema),
     })
 }
 
 fn join(left: Box<PhysicalPlan>, right: Box<PhysicalPlan>, join_type: JoinType) -> PhysicalPlan {
     let mut schema = left.schema();
+    let on = vec![(
+        col_ref(left.schema().field(0)),
+        col_ref(right.schema().field(0)),
+    )];
     if join_type == JoinType::Inner {
         schema.fields.extend(right.schema().fields);
     }
@@ -213,7 +232,7 @@ fn join(left: Box<PhysicalPlan>, right: Box<PhysicalPlan>, join_type: JoinType) 
         left,
         right,
         join_type,
-        on: vec![(col("p"), col("k"))],
+        on,
         filter: None,
         schema,
         null_equals_null: vec![],
@@ -252,8 +271,8 @@ impl HashJoinRegimeBench {
             for join_type in [JoinType::Inner, JoinType::LeftSemi] {
                 for width in [16, 256] {
                     let mut ctx = session();
-                    let left = scan(&mut ctx, "p", &probe, 0);
-                    let right = scan(&mut ctx, "k", &keys, width);
+                    let left = scan(&mut ctx, "p", &probe, 0, 1);
+                    let right = scan(&mut ctx, "k", &keys, width, 2);
                     let plan = join(left, right, join_type);
                     let id = format!("join/{join_type:?}/{skew}/{width}");
                     // Allow half the payload and 24 bytes of key and view per build row.
@@ -290,8 +309,9 @@ impl SortTopNRegimeBench {
         let mut ctx = session();
         let n = 8192;
         let keys: Vec<_> = (0..n).map(|i| i * STRIDE % n).collect();
-        let input = scan(&mut ctx, "k", &keys, 16);
-        let key = SortExpr::new(col("k"), true, false);
+        let input = scan(&mut ctx, "k", &keys, 16, 1);
+        let input_schema = input.schema();
+        let key = SortExpr::new(col_ref(input_schema.field(0)), true, false);
         let top = PhysicalPlan::TopN {
             input: input.clone(),
             exprs: vec![key.clone()],
@@ -299,7 +319,10 @@ impl SortTopNRegimeBench {
         };
         let sort = PhysicalPlan::Sort {
             input,
-            exprs: vec![key, SortExpr::new(col("payload"), true, false)],
+            exprs: vec![
+                key,
+                SortExpr::new(col_ref(input_schema.field(1)), true, false),
+            ],
         };
         let pools = [Tight(MIB / 4), Medium(MIB / 2), Ample(8 * MIB)];
         let mut out = sweep(

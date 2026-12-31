@@ -611,18 +611,8 @@ pub(crate) fn try_match_stacked_witness(
         let mut all_resolved = true;
         for pred in cond_preds.iter().chain(shared_residual.iter()) {
             let _ = pred.any_expr(&mut |n| {
-                if let Expr::Column {
-                    id,
-                    qualifier,
-                    name,
-                    ..
-                } = n
-                {
-                    if let Some(slot) =
-                        base_spec
-                            .schema
-                            .resolve_column(*id, qualifier.as_deref(), name)
-                    {
+                if let Expr::Column { id, .. } = n {
+                    if let Some(slot) = base_spec.schema.index_of_id(*id) {
                         proj_cols.push(slot);
                     } else {
                         all_resolved = false;

@@ -492,12 +492,15 @@ mod spill_tests {
 
     #[test]
     fn guarded_partition_replay_releases_unrelated_spill_payloads() {
-        let input = Arc::new(Schema::new(vec![
-            Field::new("flag", DataType::Boolean, false),
-            Field::new("payload", DataType::Utf8, false),
-            Field::new("c", DataType::Utf8, false),
-            Field::new("d", DataType::Int64, false),
-        ]));
+        let input = Arc::new(
+            Schema::new(vec![
+                Field::new("flag", DataType::Boolean, false),
+                Field::new("payload", DataType::Utf8, false),
+                Field::new("c", DataType::Utf8, false),
+                Field::new("d", DataType::Int64, false),
+            ])
+            .with_global_ids(),
+        );
         let batches = (0..32)
             .map(|chunk| {
                 let mut payload =
@@ -530,11 +533,14 @@ mod spill_tests {
         expr.order_by.clear();
         expr.partition_by = vec![Expr::Case {
             operand: None,
-            when_then: vec![(col("flag"), goose_ir::cast(col("c"), DataType::Int64))],
+            when_then: vec![(
+                goose_ir::col_ref(input.field(0)),
+                goose_ir::cast(goose_ir::col_ref(input.field(2)), DataType::Int64),
+            )],
             else_expr: Some(Box::new(goose_ir::binary(
                 lit(1_i64),
                 goose_ir::BinaryOp::IntDiv,
-                col("d"),
+                goose_ir::col_ref(input.field(3)),
             ))),
             data_type: DataType::Int64,
         }];

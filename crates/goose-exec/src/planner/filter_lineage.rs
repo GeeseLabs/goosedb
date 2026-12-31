@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Track passthrough columns by [`ColumnId`] (with positional fallback for unbound schemas).
+//! Track passthrough columns by [`BoundColumnId`] (with positional fallback for unbound schemas).
 //! A join still checks every key and residual. Stop at operators that change row membership
 //! independently of the key.
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use goose_ir::BinaryOp;
-use goose_ir::ColumnId;
+use goose_ir::BoundColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
@@ -548,10 +548,10 @@ fn compatible_bound_types(probe_ty: &DataType, build_ty: &DataType) -> bool {
     )
 }
 
-/// Active column-to-scan-target lineage map keyed by [`ColumnId`] with positional
+/// Active column-to-scan-target lineage map keyed by [`BoundColumnId`] with positional
 /// fallback for unbound physical slots.
 struct ColumnLineage {
-    by_key: HashMap<ColumnId, String>,
+    by_key: HashMap<BoundColumnId, String>,
     by_slot: Vec<Option<String>>,
 }
 
@@ -560,9 +560,9 @@ impl ColumnLineage {
         let mut by_key = HashMap::new();
         for (field, target) in schema.fields.iter().zip(&slots) {
             if let Some(target) = target
-                && field.column_id().is_bound()
+                && let Some(bound) = field.column_id().to_bound()
             {
-                by_key.insert(field.column_id(), target.clone());
+                by_key.insert(bound, target.clone());
             }
         }
         Self {
@@ -585,9 +585,9 @@ impl ColumnLineage {
 
     fn get(&self, schema: &Schema, slot: usize) -> Option<&str> {
         let field = schema.fields.get(slot)?;
-        if field.column_id().is_bound() {
+        if let Some(bound) = field.column_id().to_bound() {
             self.by_key
-                .get(&field.column_id())
+                .get(&bound)
                 .map(String::as_str)
                 .or_else(|| self.by_slot.get(slot)?.as_deref())
         } else {
@@ -656,16 +656,18 @@ fn collect_residual_bounds(
 pub struct GroupedColumns {
     /// Unambiguous output-name -> raw scan column name mapping for name-based runtime filters.
     pub names: HashMap<String, String>,
-    /// Stable [`ColumnId`] -> raw scan column name mapping.
-    pub targets: HashMap<ColumnId, String>,
+    /// Stable [`BoundColumnId`] -> raw scan column name mapping.
+    pub targets: HashMap<BoundColumnId, String>,
     // Maximum absolute coefficient and scale, indexed by aggregate output slot.
     pub decimal_bounds: HashMap<usize, NumericBound>,
 }
 
 impl GroupedColumns {
-    /// Resolve the raw scan column target for an aggregate output `field` by its [`ColumnId`].
+    /// Resolve the raw scan column target for an aggregate output `field` by its [`BoundColumnId`].
     pub fn target_for_field(&self, field: &Field) -> Option<&str> {
-        self.targets.get(&field.column_id()).map(String::as_str)
+        self.targets
+            .get(&field.column_id().to_bound()?)
+            .map(String::as_str)
     }
 }
 
@@ -805,8 +807,8 @@ fn grouped_layout(
         let Some(name) = build_scan_column(input, slot) else {
             continue;
         };
-        if out_field.column_id().is_bound() {
-            targets.insert(out_field.column_id(), name.clone());
+        if let Some(bound) = out_field.column_id().to_bound() {
+            targets.insert(bound, name.clone());
         }
         if LineageUse::Filter.field(schema, i).is_some() {
             columns.insert(out_field.name.clone(), name);

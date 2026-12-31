@@ -1846,7 +1846,8 @@ mod multikey_rf_tests {
 fn spillable_build_admits_direct_lookup_only_beside_the_salted_footprint() {
     use goose_exec::test_utils::memory_pool::estimate_batches_bytes;
 
-    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let schema =
+        Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]).with_global_ids());
     let rows = 4096;
     let batches = vec![int_batch(&schema, 0..rows as i64)];
     let input = estimate_batches_bytes(&batches);
@@ -1858,7 +1859,7 @@ fn spillable_build_admits_direct_lookup_only_beside_the_salted_footprint() {
         let mut collector = MemoryReservation::new(Some(pool.clone()), "TestCollector");
         collector.try_grow(input).unwrap();
         let charge = (&mut collector, retained);
-        let keys = [col("k")];
+        let keys = [goose_ir::col_ref(schema.field(0))];
         let table = charged(
             batches.clone(),
             &keys,
@@ -2256,13 +2257,17 @@ fn release_redundant_keys_drops_encoded_keys_shrinks_pool_and_preserves_probe() 
     };
 
     // 1. Direct (dense unique single Int64 key)
-    let direct_schema = Arc::new(Schema::new(vec![
-        Field::new("k", DataType::Int64, false),
-        Field::new("v", DataType::Int64, false),
-    ]));
+    let direct_schema = Arc::new(
+        Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ])
+        .with_global_ids(),
+    );
     let n = n as i64;
+    let direct_key = goose_ir::col_ref(direct_schema.field(0));
     let direct_batch = scalar_batch(direct_schema, &[&ints(0..n), &ints((0..n).map(|i| i * 10))]);
-    let mut direct_ht = build(direct_batch, &[col("k")]);
+    let mut direct_ht = build(direct_batch, &[direct_key]);
     let is_direct = |ht: &HashJoinTable| ht.index.as_ref().unwrap().unique_direct_info().is_some();
     assert!(is_direct(&direct_ht));
     release(&mut direct_ht, &[DataType::Int32], true);
@@ -2274,13 +2279,20 @@ fn release_redundant_keys_drops_encoded_keys_shrinks_pool_and_preserves_probe() 
     drop(direct_ht);
 
     // 2. DomainU128 (wide multi-key Int64 + Int64)
-    let wide_schema = Arc::new(Schema::new(vec![
-        Field::new("k0", DataType::Int64, false),
-        Field::new("k1", DataType::Int64, false),
-    ]));
+    let wide_schema = Arc::new(
+        Schema::new(vec![
+            Field::new("k0", DataType::Int64, false),
+            Field::new("k1", DataType::Int64, false),
+        ])
+        .with_global_ids(),
+    );
     let wide = |offset| ints((0..n).map(|i| i * 1_000_000_000_000 + offset));
+    let wide_keys = [
+        goose_ir::col_ref(wide_schema.field(0)),
+        goose_ir::col_ref(wide_schema.field(1)),
+    ];
     let wide_batch = scalar_batch(wide_schema, &[&wide(0), &wide(3)]);
-    let mut wide_ht = build(wide_batch, &[col("k0"), col("k1")]);
+    let mut wide_ht = build(wide_batch, &wide_keys);
     release(&mut wide_ht, &[DataType::Int64, DataType::Int64], true);
     let wide_probe =
         [42_000_000_000_000, 42_000_000_000_003].map(|key| flat(&DataType::Int64, &ints([key])));
@@ -2289,17 +2301,24 @@ fn release_redundant_keys_drops_encoded_keys_shrinks_pool_and_preserves_probe() 
 
     // 3. DomainU64 narrow multi-key (Int32 + Int32) frees redundant keys; Generic Utf8 (short and
     //    long) retains keys and charge.
-    let narrow_schema = Arc::new(Schema::new(vec![
-        Field::new("k0", DataType::Int32, false),
-        Field::new("k1", DataType::Int32, false),
-    ]));
+    let narrow_schema = Arc::new(
+        Schema::new(vec![
+            Field::new("k0", DataType::Int32, false),
+            Field::new("k1", DataType::Int32, false),
+        ])
+        .with_global_ids(),
+    );
     let narrow_i32 = |offset: i32| {
         (0..64i32)
             .map(|i| ScalarValue::Int32(i + offset))
             .collect::<Vec<_>>()
     };
+    let narrow_keys = [
+        goose_ir::col_ref(narrow_schema.field(0)),
+        goose_ir::col_ref(narrow_schema.field(1)),
+    ];
     let narrow_batch = scalar_batch(narrow_schema, &[&narrow_i32(0), &narrow_i32(100)]);
-    let mut narrow_ht = build(narrow_batch, &[col("k0"), col("k1")]);
+    let mut narrow_ht = build(narrow_batch, &narrow_keys);
     release(&mut narrow_ht, &[DataType::Int32, DataType::Int32], true);
     let narrow_probe = [19i32, 119i32].map(|k| flat(&DataType::Int32, &[ScalarValue::Int32(k)]));
     assert_eq!(probe_hits(&narrow_ht, &narrow_probe, 1), [vec![19]]);

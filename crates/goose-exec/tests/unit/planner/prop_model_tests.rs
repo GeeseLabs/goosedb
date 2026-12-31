@@ -39,7 +39,7 @@ use goose_exec::test_utils::planner::properties::derive_delivered;
 use goose_exec::test_utils::planner::properties::order_satisfies;
 use goose_exec::test_utils::planner::properties::plan_enforcer;
 use goose_exec::test_utils::planner::trace::format_logical_facts;
-use goose_ir::ColumnId;
+use goose_ir::BoundColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
@@ -52,12 +52,12 @@ use goose_ir::TableScanSpec;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFunc;
 use goose_ir::col_ref;
-use goose_ir::next_column_id;
+use goose_ir::next_bound_column_id;
 use goose_ir::properties::LogicalProperties;
 
-fn bound_field(name: &str, dt: DataType) -> (Field, ColumnId) {
-    let id = next_column_id();
-    let f = Field::new(name, dt, false).with_id(id);
+fn bound_field(name: &str, dt: DataType) -> (Field, BoundColumnId) {
+    let id = next_bound_column_id();
+    let f = Field::new(name, dt, false).with_id(id.into());
     (f, id)
 }
 
@@ -498,7 +498,7 @@ fn layout_property_hash_matching_agrees_across_search_and_execution() {
                     };
                 let props = required
                     .iter()
-                    .map(|&i| PropKey::Column(schema.field(i).column_id()))
+                    .map(|&i| PropKey::Column(schema.field(i).column_id().to_bound().unwrap()))
                     .collect();
                 let req = if subset {
                     RequiredProps::hash_subset(props, workers)

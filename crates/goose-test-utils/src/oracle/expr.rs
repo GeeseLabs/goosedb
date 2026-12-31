@@ -44,14 +44,10 @@ fn bind_oracle_outer(
                 let mut changed = false;
                 match &mut node {
                     Expr::OuterColumn {
-                        id,
-                        qualifier,
-                        name,
-                        depth: d,
-                        ..
+                        id, name, depth: d, ..
                     } if *d == depth => {
                         let idx = schema
-                            .resolve_column(*id, qualifier.as_deref(), name)
+                            .index_of_id(*id)
                             .ok_or_else(|| IrError::ColumnNotFound(name.clone()))?;
                         node = Expr::Literal(row[idx].clone());
                         changed = true;
@@ -359,19 +355,10 @@ pub(crate) fn eval_expr(
                 ScalarValue::Boolean(*negated)
             })
         }
-        Expr::Column {
-            id,
-            qualifier,
-            name,
-            ..
-        } => {
-            let idx = schema
-                .resolve_column(*id, qualifier.as_deref(), name)
-                .ok_or_else(|| {
-                    TestUtilError::invalid_sql(format!(
-                        "Oracle: column '{name}' not found in {schema}"
-                    ))
-                })?;
+        Expr::Column { id, name, .. } => {
+            let idx = schema.index_of_id(*id).ok_or_else(|| {
+                TestUtilError::invalid_sql(format!("Oracle: column '{name}' not found in {schema}"))
+            })?;
             Ok(row[idx].clone())
         }
         Expr::Literal(sv) => Ok(sv.clone()),
