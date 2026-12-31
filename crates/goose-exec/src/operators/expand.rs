@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -66,10 +67,19 @@ impl ExpandOp {
             .as_deref()
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn process(
         &self,
         batch: RowVector,
         mut emit: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
+    ) -> exn::Result<(), ExecError> {
+        self.process_until(batch, |out| emit(out).map(ControlFlow::Continue))
+    }
+
+    pub(crate) fn process_until(
+        &self,
+        batch: RowVector,
+        mut emit: impl FnMut(RowVector) -> exn::Result<ControlFlow<()>, ExecError>,
     ) -> exn::Result<(), ExecError> {
         let batch = batch.compact();
         self.metrics.add_rows_in(batch.num_rows as u64);
@@ -93,7 +103,9 @@ impl ExpandOp {
             self.metrics.add_rows_out(out.num_rows as u64);
             self.metrics.add_batches_out(1);
             self.metrics.add_wall_ns(start.elapsed().as_nanos() as u64);
-            emit(out)?;
+            if emit(out)?.is_break() {
+                break;
+            }
         }
         Ok(())
     }

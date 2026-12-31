@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod aggregate_errors;
+mod fanout;
 mod narrow_types;
 #[path = "../common/rows.rs"]
 mod rows;
