@@ -262,8 +262,15 @@ mod merge_budget_tests {
             true,
             false,
         );
-        // Check both competing keys and competing operations inside one key.
-        for keys in [keys.clone(), Arc::new(vec![keys[0].clone(), compound])] {
+        // Check both competing keys (key 1 cast precedes key 2 div) and a single compound key
+        // (tile 0's `1 DIV 0` precedes tile 4+'s `"bad"` cast consistently across pool limits).
+        for (keys, expected_code) in [
+            (keys.clone(), ErrorCode::TypeMismatch),
+            (
+                Arc::new(vec![keys[0].clone(), compound]),
+                ErrorCode::DivisionByZero,
+            ),
+        ] {
             // The 768 KiB REPEAT output fits only in the larger pool.
             for limit in [4 << 20, 512 << 10] {
                 let pool = MemoryPool::new(limit);
@@ -281,7 +288,7 @@ mod merge_budget_tests {
                 sort.ingest(batch("bad", 1)).unwrap();
                 assert_eq!(sort.buffered.len(), 2);
                 let err = sort.flush_buffered_to_disk_with(None, None).unwrap_err();
-                assert_eq!(err.code, ErrorCode::TypeMismatch);
+                assert_eq!(err.code, expected_code);
                 drop(sort);
                 assert_eq!(pool.reserved_bytes(), 0);
             }
@@ -340,9 +347,8 @@ mod merge_budget_tests {
                 .iter()
                 .all(|key| key.compiled().unwrap().len() == 1)
         );
-        // Live kernel metering observes the single ~1 MiB transient prefix while keeping peak
-        // well below 2 MiB across all 32 keys, and only the small Boolean outputs remain charged.
-        assert!(pool.peak_bytes() >= 1024 * 1000);
+        // Tile-fused `STARTS_WITH/ENDS_WITH(CONCAT(...))` releases each 64-row prefix
+        // immediately, keeping peak well below 2 MiB and retaining only small Boolean outputs.
         assert!(pool.peak_bytes() < 2 << 20);
         assert!(charge.bytes() < 64 << 10);
         drop(keys);

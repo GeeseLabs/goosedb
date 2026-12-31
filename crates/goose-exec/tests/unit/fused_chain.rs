@@ -178,9 +178,7 @@ fn assert_rows_eq(actual: Option<RowVector>, expected: Option<RowVector>) {
 
 #[test]
 fn filter_filter_chain_matches_unfused_and_preserves_metrics() {
-    let host = GlobalContext::isolated()
-        .env("GOOSE_EXEC_PRIMITIVES", "1")
-        .build();
+    let host = GlobalContext::isolated().build();
     let _guard = host.enter();
     let schema = base_schema();
 
@@ -243,9 +241,7 @@ fn filter_filter_chain_matches_unfused_and_preserves_metrics() {
 
 #[test]
 fn project_filter_chain_keeps_computed_values_in_registers() {
-    let host = GlobalContext::isolated()
-        .env("GOOSE_EXEC_PRIMITIVES", "1")
-        .build();
+    let host = GlobalContext::isolated().build();
     let _guard = host.enter();
     let schema = base_schema();
     let proj_schema = Arc::new(Schema::new(vec![
@@ -309,9 +305,7 @@ fn project_filter_chain_keeps_computed_values_in_registers() {
 
 #[test]
 fn project_project_chain_handles_passthrough_constants_and_try_capture() {
-    let host = GlobalContext::isolated()
-        .env("GOOSE_EXEC_PRIMITIVES", "1")
-        .build();
+    let host = GlobalContext::isolated().build();
     let _guard = host.enter();
     let schema = base_schema();
 
@@ -429,9 +423,7 @@ fn project_project_chain_handles_passthrough_constants_and_try_capture() {
 
 #[test]
 fn interleaved_four_step_chain_preserves_semantics_profile_and_memory() {
-    let host = GlobalContext::isolated()
-        .env("GOOSE_EXEC_PRIMITIVES", "1")
-        .build();
+    let host = GlobalContext::isolated().build();
     let _guard = host.enter();
     let schema = base_schema();
 
@@ -521,9 +513,7 @@ fn interleaved_four_step_chain_preserves_semantics_profile_and_memory() {
 
 #[test]
 fn prefilter_and_dropped_project_errors_still_fire_in_fused_chain() {
-    let host = GlobalContext::isolated()
-        .env("GOOSE_EXEC_PRIMITIVES", "1")
-        .build();
+    let host = GlobalContext::isolated().build();
     let _guard = host.enter();
     let schema = base_schema();
     let mid_schema = Arc::new(Schema::new(vec![

@@ -292,71 +292,11 @@ impl SpillRun {
     // Eager operands run left to right across the entire logical input.
     // Once a child has succeeded everywhere it can safely be recomputed
     // block by block while checking its parent.
-    #[stacksafe::stacksafe]
     pub fn validate_key(&self, stage: &WindowStage<'_>, key: &Expr) -> exn::Result<(), ExecError> {
-        let ops = sort::count_fallible_ops(key, &stage.input_schema);
-        if ops == 0 {
+        if sort::count_fallible_ops(key, &stage.input_schema) == 0 {
             return Ok(());
         }
         let program = PreparedValue::new(stage.pool.as_ref());
-        if ops > 1 {
-            match key {
-                Expr::IsNull(expr) | Expr::IsNotNull(expr) | Expr::TryCast { expr, .. } => {
-                    return self.validate_key(stage, expr);
-                }
-                Expr::Cast { expr, .. } | Expr::UnaryExpr { expr, .. } => {
-                    self.validate_key(stage, expr)?;
-                }
-                Expr::BinaryExpr {
-                    left, op, right, ..
-                } if !op.is_logical() => {
-                    self.validate_key(stage, left)?;
-                    self.validate_key(stage, right)?;
-                }
-                Expr::ScalarFunction { func, args, .. }
-                    if *func != goose_ir::ScalarFunc::Coalesce =>
-                {
-                    for arg in args {
-                        self.validate_key(stage, arg)?;
-                    }
-                }
-                _ => {
-                    // Guarded branches cannot run independently. Keep their
-                    // masks intact using the same admitted merge as sort.
-                    let mut input = stage.charge();
-                    let count = self.reader.num_batches();
-                    input.try_grow(count.saturating_mul(size_of::<RowVector>()))?;
-                    let referenced =
-                        sort::exprs_referenced_columns(std::iter::once(key), &stage.input_schema);
-                    let mut batches = Vec::with_capacity(count);
-                    for index in 0..count {
-                        let (mut batch, mut charge) = self.read_charged(stage, index)?;
-                        if referenced.contains(&false) {
-                            // All columns can share one mounted spill slab. Keep
-                            // slot numbers stable and copy the key inputs off it.
-                            for (column, &used) in batch.columns.iter_mut().zip(&referenced) {
-                                if !used {
-                                    *column = Vector::new_null(column.data_type(), batch.num_rows);
-                                }
-                            }
-                            charge.try_grow(materialization_bytes(&batch))?;
-                            batch = materialize_slice(&batch)?;
-                        }
-                        // The batch headers were admitted with the Vec above.
-                        let retained = batch.approx_memory_bytes() - size_of::<RowVector>();
-                        input.take_charge(&mut charge, retained)?;
-                        batches.push(batch);
-                    }
-                    let merged = sort::merged_validation_input(&batches, key, &mut input, &|| {
-                        stage.check()
-                    })?;
-                    if let Some(batch) = merged.as_ref().or_else(|| batches.first()) {
-                        stage.validate_partition_key(batch, key, &program)?;
-                    }
-                    return Ok(());
-                }
-            }
-        }
         for index in 0..self.reader.num_batches() {
             let (batch, _charge) = self.read_charged(stage, index)?;
             stage.validate_partition_key(&batch, key, &program)?;

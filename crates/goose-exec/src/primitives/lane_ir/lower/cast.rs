@@ -39,15 +39,15 @@ impl LaneLowerer {
                 if (i16::from(*s2) - i16::from(*s1)).unsigned_abs() > 38 {
                     return None;
                 }
+                if try_cast {
+                    return None;
+                }
                 if s1 == s2 && v.lane_ty == LaneType::Wide128 && *p2 >= 38 {
                     return Some(LoweredVal {
                         reg: v.reg,
                         lane_ty: LaneType::Wide128,
                         data_type: target_dt.clone(),
                     });
-                }
-                if try_cast {
-                    return None;
                 }
                 let dst = self.alloc_reg(LaneType::Wide128)?;
                 self.emit(LaneInst::Scale128 {

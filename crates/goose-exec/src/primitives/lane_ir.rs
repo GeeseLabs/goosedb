@@ -20,7 +20,9 @@
 //! is carried as a 64-bit validity bitmask per SSA register and runtime arithmetic/cast
 //! errors are recorded into a 64-byte-aligned `err_bits` bitmap for host inspection.
 
+pub(crate) mod dict_project;
 pub(crate) mod eval;
+pub(crate) mod filter_eval;
 pub(crate) mod host_call;
 pub(crate) mod load;
 pub(crate) mod lower;
@@ -35,6 +37,7 @@ pub(crate) use eval::eval_tile_masked;
 pub(crate) use eval::eval_tile_masked_with_host;
 #[cfg(feature = "test-utils")]
 pub use eval::run_program_batch;
+pub(crate) use filter_eval::LaneFilterEval;
 use goose_function::FuncRegistry;
 use goose_function::FunctionError;
 use goose_ir::BinaryOp;
@@ -48,7 +51,6 @@ use goose_vector::Vector;
 pub use host_call::TileHostEnv;
 pub use host_call::TileVecFile;
 pub use lower::LaneLowerer;
-pub(crate) use operators::LaneFilterEval;
 pub(crate) use operators::LaneProjectEval;
 
 use crate::error::ExecError;
@@ -76,7 +78,6 @@ pub enum KernelErrorKind {
     HostError = 6,
 }
 
-#[cfg(feature = "test-utils")]
 impl KernelErrorKind {
     pub fn into_exec_error(self) -> ExecError {
         match self {
@@ -428,6 +429,8 @@ pub struct LaneProgram {
     pub(crate) const_vecs: Vec<ScalarValue>,
     /// Host vector callout table referenced by [`LaneInst::CallVectorFn`].
     pub(crate) host_calls: Vec<HostCallSpec>,
+    /// Last instruction index that reads each vector slot (`u32::MAX` if live out).
+    pub(crate) vec_slot_last_use: Vec<u32>,
     /// Base input column indices read via [`LaneInst::LoadVecCol`].
     loaded_vec_cols: Vec<usize>,
     /// True iff evaluating this program requires a [`TileHostEnv`].
@@ -608,6 +611,18 @@ impl TileOutcome {
             return vecs.and_then(TileVecFile::take_host_error);
         }
         self.sql_error(program, regs)
+    }
+
+    /// Always recovers a concrete SQL [`ExecError`] for an active tile fault (`error_mask != 0`).
+    #[cold]
+    pub(crate) fn into_exec_error_with_host(
+        self,
+        program: &LaneProgram,
+        regs: &TileRegisterFile,
+        vecs: Option<&mut TileVecFile>,
+    ) -> exn::Exn<ExecError> {
+        self.sql_error_with_host(program, regs, vecs)
+            .unwrap_or_else(|| exn::Exn::new(self.error_kind.into_exec_error()))
     }
 
     /// Recover the ordinary diagnostic for the first live arithmetic or cast fault.

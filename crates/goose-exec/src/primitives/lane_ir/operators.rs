@@ -12,19 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Standalone 64-lane `FilterOp` / `ProjectOp` evaluators and shared lane materialization
-//! utilities reused by [`crate::primitives::fused_filter_project`].
+//! Unified 64-lane register-tile projection evaluators (`LaneProjection`, `LaneProjectEval`)
+//! and shared tile-scratch helpers for [`crate::expr_compile::CompiledProgram`],
+//! [`crate::operators::project::ProjectOp`], and
+//! [`crate::primitives::fused_filter_project::FusedFilterProjectOp`].
 
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use goose_ir::BinaryOp;
 use goose_ir::DataType;
+use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::hash::TableMap;
 use goose_vector::Bitmap;
-use goose_vector::MutableBuffer;
+use goose_vector::FlatVector;
+use goose_vector::QueryDeadline;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
@@ -32,10 +35,9 @@ use goose_vector::eval_memory::EvalScratchGuard;
 
 use crate::error::ExecError;
 use crate::expr_compile::CompiledProgram;
-use crate::expr_compile::dag::DagBlock;
 use crate::expr_compile::dag::Op;
-use crate::expr_compile::eval::project_column;
-use crate::expr_compile::filter::schedule;
+use crate::expr_compile::prepare::bitmap_bytes;
+use crate::expr_compile::prepare::resolve_active;
 use crate::primitives::lane_ir::LaneLowerer;
 use crate::primitives::lane_ir::LaneProgram;
 use crate::primitives::lane_ir::Reg;
@@ -44,12 +46,15 @@ use crate::primitives::lane_ir::TileHostEnv;
 use crate::primitives::lane_ir::TileRegisterFile;
 use crate::primitives::lane_ir::TileSlice;
 use crate::primitives::lane_ir::TileVecFile;
+use crate::primitives::lane_ir::dict_project::DictOutputSplit;
 use crate::primitives::lane_ir::eval_tile_masked_with_host;
+use crate::primitives::lane_ir::host_call::TileVecValue;
 use crate::primitives::lane_ir::lower::EnvSlot;
 use crate::primitives::lane_ir::lower::LaneRegion;
 use crate::primitives::lane_ir::materializer::LaneMaterializer;
 use crate::primitives::lane_ir::materializer::LaneOutSpec;
 use crate::primitives::lane_ir::materializer::lane_output_est_bytes;
+use crate::primitives::lane_ir::materializer::project_column;
 use crate::primitives::lane_ir::materializer::supports_lane_materialization;
 use crate::primitives::lane_ir::tile_mask_for_len;
 use crate::primitives::span::HostBatchView;
@@ -108,7 +113,10 @@ pub(crate) fn with_lane_regs<R>(num_regs: usize, f: impl FnOnce(&mut TileRegiste
 }
 
 #[inline]
-fn with_filter_out_indices<R>(len: usize, f: impl FnOnce(&mut [u32]) -> R) -> R {
+pub(in crate::primitives::lane_ir) fn with_filter_out_indices<R>(
+    len: usize,
+    f: impl FnOnce(&mut [u32]) -> R,
+) -> R {
     if len <= MAX_REUSED_INDICES_CAP {
         let mut f = Some(f);
         let reused = LANE_INDICES_SCRATCH.try_with(|cell| {
@@ -165,221 +173,101 @@ impl Drop for KeptIndicesBuf {
     }
 }
 
-/// Compiled 64-lane register-tile evaluator for standalone [`crate::operators::filter::FilterOp`].
-#[derive(Clone, Debug)]
-pub(crate) struct LaneFilterEval {
-    program: LaneProgram,
-    /// Single-column simple comparisons keep `CompiledFilter`'s `O(dict_size)` fast path when
-    /// the column is dictionary-encoded.
-    simple_single_col: Option<usize>,
+/// Builds a synthetic `len`-row batch placing `col_vec` at `col_idx` and zero-cost `Null`
+/// placeholders at all other columns for `O(dict_size)` or `O(1)` constant evaluation.
+pub(in crate::primitives::lane_ir) fn synthetic_single_col_batch(
+    schema: &Arc<Schema>,
+    col_idx: usize,
+    col_vec: Vector,
+) -> exn::Result<RowVector, ExecError> {
+    let len = col_vec.len();
+    let cols = schema
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            if i == col_idx {
+                col_vec.clone()
+            } else {
+                Vector::new_null(f.data_type.clone(), len)
+            }
+        })
+        .collect();
+    RowVector::new_with_rows(Arc::clone(schema), cols, len).map_err(ExecError::from_vector)
 }
 
-impl LaneFilterEval {
-    pub(crate) fn try_compile(
-        predicate: &CompiledProgram,
-        input_schema: Arc<Schema>,
-    ) -> Option<Self> {
-        let mut lowerer = LaneLowerer::from_schema(Arc::clone(&input_schema)).with_host_calls();
-        lowerer.lower_bound_filter(predicate, &input_schema)?;
-        let simple_single_col = lowerer.simple_filter_column();
-        let program = lowerer.finish();
-        Some(Self {
-            program,
-            simple_single_col,
+/// Builds a 1-row batch slicing each constant column of `batch` to row 0.
+pub(in crate::primitives::lane_ir) fn constant_one_row_batch(
+    batch: &RowVector,
+) -> exn::Result<RowVector, ExecError> {
+    let cols = batch
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, col)| match col {
+            Vector::Constant(cv) => Vector::new_constant(cv.value().clone(), 1),
+            _ => Vector::new_null(batch.schema.field(i).data_type.clone(), 1),
         })
+        .collect();
+    RowVector::new_with_rows(Arc::clone(&batch.schema), cols, 1).map_err(ExecError::from_vector)
+}
+
+#[inline]
+pub(in crate::primitives::lane_ir) fn all_loaded_cols_constant(
+    program: &LaneProgram,
+    batch: &RowVector,
+) -> bool {
+    let loaded = program.all_loaded_cols();
+    !loaded.is_empty()
+        && loaded
+            .iter()
+            .all(|&c| matches!(batch.columns.get(c), Some(Vector::Constant(_))))
+}
+
+#[inline]
+pub(in crate::primitives::lane_ir) fn check_deadline() -> exn::Result<(), ExecError> {
+    if QueryDeadline::current().remaining_ms() == Some(0) {
+        exn::bail!(ExecError::cancelled("Query deadline exceeded"));
     }
+    Ok(())
+}
 
-    pub(crate) fn try_eval(
-        &self,
-        batch: &RowVector,
-        active: Option<&SelectivityVector>,
-    ) -> Option<exn::Result<SelectivityVector, ExecError>> {
-        if !crate::primitives::pipeline::primitives_enabled_for_host(
-            &crate::pool::active_driver_host(),
-        ) {
-            return None;
-        }
-        if !self.program.matches_input(batch) {
-            return None;
-        }
-        if self
-            .simple_single_col
-            .is_some_and(|c| matches!(batch.columns[c], Vector::Dictionary(_)))
-        {
-            return None;
-        }
-        if active.is_some_and(SelectivityVector::is_empty_selection) {
-            return Some(Ok(SelectivityVector::empty(batch.num_rows)));
-        }
-
-        let n = batch.num_rows;
-        let num_regs = self.program.num_regs();
-        let dense_active_bm = active.and_then(|sel| {
-            if sel.active_count().saturating_mul(4) >= n {
-                sel.bitmap()
-            } else {
-                None
-            }
-        });
-        let view = HostBatchView::with_selection(
-            batch,
-            Some(&self.program.used_cols),
-            active.filter(|_| dense_active_bm.is_none()),
-        )?;
-
-        let has_host = self.program.has_host_ops();
-        let mut vecs = has_host.then(|| TileVecFile::for_program(&self.program));
-
-        if let Some(sel_indices) = view.sel_slice() {
-            let active_n = sel_indices.len();
-            let mut scratch = EvalScratchGuard::default();
-            if let Err(err) = scratch.try_reserve_total(active_n.saturating_mul(size_of::<u32>())) {
-                return Some(Err(ExecError::from_vector(err)));
-            }
-            with_filter_out_indices(active_n, |out_indices| {
-                let mut out_pos = 0usize;
-                let result = with_lane_regs(num_regs, |regs| {
-                    let mut base = 0usize;
-                    while base < active_n {
-                        let tile_len = (active_n - base).min(TILE_LANES);
-                        let tile_mark = if has_host {
-                            goose_vector::eval_memory::held_bytes()
-                        } else {
-                            0
-                        };
-                        let mut host_env = vecs.as_mut().map(|v| TileHostEnv { batch, vecs: v });
-                        // SAFETY: `view` borrows live column and selection slices for
-                        // `0..active_n`.
-                        let out = unsafe {
-                            eval_tile_masked_with_host(
-                                &self.program,
-                                view.cols_slice(),
-                                &mut [],
-                                TileSlice {
-                                    sel: Some(sel_indices),
-                                    base_idx: base,
-                                    tile_len,
-                                    active_mask: tile_mask_for_len(tile_len),
-                                },
-                                regs,
-                                host_env.as_mut(),
-                            )
-                        };
-                        let _tile_release = TileEvalRelease(if has_host {
-                            goose_vector::eval_memory::held_bytes().saturating_sub(tile_mark)
-                        } else {
-                            0
-                        });
-                        if out.error_mask != 0 {
-                            let err = out.sql_error_with_host(&self.program, regs, vecs.as_mut());
-                            if let Some(v) = vecs.as_mut() {
-                                v.clear_tile();
-                            }
-                            return Err(err);
-                        }
-                        let mask = out.active_mask;
-                        if mask == u64::MAX && tile_len == TILE_LANES {
-                            out_indices[out_pos..out_pos + TILE_LANES]
-                                .copy_from_slice(&sel_indices[base..base + TILE_LANES]);
-                            out_pos += TILE_LANES;
-                        } else if mask != 0 {
-                            let mut m = mask;
-                            while m != 0 {
-                                let tz = m.trailing_zeros() as usize;
-                                out_indices[out_pos] = sel_indices[base + tz];
-                                out_pos += 1;
-                                m &= m - 1;
-                            }
-                        }
-                        if let Some(v) = vecs.as_mut() {
-                            v.clear_tile();
-                        }
-                        base += tile_len;
-                    }
-                    Ok(())
-                });
-                if let Err(error) = result {
-                    return error.map(Err);
-                }
-                Some(
-                    SelectivityVector::try_from_sorted_u32_indices(
-                        n,
-                        &out_indices[..out_pos],
-                        |bytes| scratch.try_reserve_additional(bytes),
-                    )
-                    .map_err(ExecError::from_vector),
-                )
-            })
+pub(in crate::primitives::lane_ir) fn masked_constant_vector(
+    sv: ScalarValue,
+    dt: &DataType,
+    rows: usize,
+    mask: &Bitmap,
+) -> exn::Result<Vector, ExecError> {
+    if sv.is_null() {
+        return Ok(Vector::new_null(dt.clone(), rows));
+    }
+    if let ScalarValue::Boolean(b) = sv {
+        let mut scratch = EvalScratchGuard::default();
+        let values = if b {
+            mask.clone()
         } else {
-            let num_words = n.div_ceil(64);
-            let mut scratch = EvalScratchGuard::default();
-            if let Err(err) = scratch.try_reserve_total(
-                MutableBuffer::<u64>::allocation_bytes_for_capacity(num_words),
-            ) {
-                return Some(Err(ExecError::from_vector(err)));
-            }
-            let mut words = MutableBuffer::<u64>::zeroed(num_words);
-            let result = with_lane_regs(num_regs, |regs| {
-                let mut base = 0usize;
-                let mut word_idx = 0usize;
-                while base < n {
-                    let tile_len = (n - base).min(TILE_LANES);
-                    let init_mask = match dense_active_bm {
-                        Some(bm) => bm.get_word(word_idx) & tile_mask_for_len(tile_len),
-                        None => tile_mask_for_len(tile_len),
-                    };
-                    if init_mask != 0 {
-                        let tile_mark = if has_host {
-                            goose_vector::eval_memory::held_bytes()
-                        } else {
-                            0
-                        };
-                        let mut host_env = vecs.as_mut().map(|v| TileHostEnv { batch, vecs: v });
-                        // SAFETY: `view` borrows live dense column slices for `0..n`.
-                        let out = unsafe {
-                            eval_tile_masked_with_host(
-                                &self.program,
-                                view.cols_slice(),
-                                &mut [],
-                                TileSlice {
-                                    sel: None,
-                                    base_idx: base,
-                                    tile_len,
-                                    active_mask: init_mask,
-                                },
-                                regs,
-                                host_env.as_mut(),
-                            )
-                        };
-                        let _tile_release = TileEvalRelease(if has_host {
-                            goose_vector::eval_memory::held_bytes().saturating_sub(tile_mark)
-                        } else {
-                            0
-                        });
-                        if out.error_mask != 0 {
-                            let err = out.sql_error_with_host(&self.program, regs, vecs.as_mut());
-                            if let Some(v) = vecs.as_mut() {
-                                v.clear_tile();
-                            }
-                            return Err(err);
-                        }
-                        words[word_idx] = out.active_mask;
-                        if let Some(v) = vecs.as_mut() {
-                            v.clear_tile();
-                        }
-                    }
-                    base += tile_len;
-                    word_idx += 1;
-                }
-                Ok(())
-            });
-            if let Err(error) = result {
-                return error.map(Err);
-            }
-            let bm = Bitmap::from_raw_words(words.freeze(), n);
-            Some(Ok(SelectivityVector::from_bitmap(bm)))
-        }
+            scratch
+                .try_reserve_total(bitmap_bytes(rows))
+                .map_err(ExecError::from_vector)?;
+            Bitmap::new_all_unset(rows)
+        };
+        scratch.transfer_to_scope();
+        return Ok(Vector::Flat(FlatVector::Boolean {
+            values,
+            nulls: Some(mask.clone()),
+        }));
     }
+    let base = Vector::new_constant(sv, rows);
+    let bytes = base.cast_workspace(dt, true);
+    let mut scratch = EvalScratchGuard::default();
+    scratch
+        .try_reserve_total(bytes)
+        .map_err(ExecError::from_vector)?;
+    let masked = base
+        .with_active_rows(Some(mask))
+        .map_err(ExecError::from_vector)?;
+    scratch.transfer_to_scope();
+    Ok(masked)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -389,75 +277,76 @@ enum ProjectSource {
 }
 
 #[derive(Clone, Debug)]
-enum ProjectSlot {
+pub(in crate::primitives::lane_ir) enum ProjectSlot {
     PassThrough(usize),
     Constant(ScalarValue),
     LaneOut,
     Reuse(usize),
-    Fallback,
 }
 
-/// Keep reused arithmetic temporaries in registers. Published values already
-/// need a buffer, even when another expression reads them.
-fn unshared_integer_arithmetic(block: &DagBlock, slots: &[ProjectSlot]) -> bool {
-    let mut shared = 0;
-    for node in &block.nodes {
-        if node.output_type != DataType::Int64 {
-            return false;
-        }
-        match node.op.as_ref() {
-            Op::Column(_) | Op::Literal(_) => {}
-            Op::Binary(b) if matches!(b.op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) => {
-                shared += usize::from(node.uses > 1);
-            }
-            _ => return false,
-        }
-    }
-    if shared == 0 {
-        return true;
-    }
-    // DAG uses include every output alias. Only the first occurrence gets
-    // a LaneOut slot, so each exported definition counts once.
-    let exported = slots
-        .iter()
-        .zip(&block.outputs)
-        .filter(|&(slot, &id)| matches!(slot, ProjectSlot::LaneOut) && block.nodes[id].uses > 1)
-        .count();
-    shared == exported
-}
-
-/// A standalone comparison of direct BIGINT inputs can write its result
-/// bitmap in one pass. Computed operands can still benefit from register fusion.
-fn direct_integer_comparison(block: &DagBlock) -> bool {
-    let [id] = block.outputs[..] else {
-        return false;
-    };
-    let result = &block.nodes[id];
-    matches!(result.op.as_ref(), Op::Binary(b) if b.op.is_comparison())
-        && !block.used_slots.is_empty()
-        && result.inputs.iter().all(|&id| {
-            let input = &block.nodes[id];
-            input.output_type == DataType::Int64
-                && matches!(
-                    input.op.as_ref(),
-                    Op::Column(_) | Op::Literal(ScalarValue::Int64(_))
-                )
-        })
+#[inline]
+fn is_reinterpret_cast_pair(from: &DataType, to: &DataType) -> bool {
+    matches!(
+        (from, to),
+        (DataType::TimestampMicros, DataType::Int64)
+            | (DataType::Int64, DataType::TimestampMicros)
+            | (DataType::Date32, DataType::Int32)
+            | (DataType::Int32, DataType::Date32)
+    )
 }
 
 /// Output bindings for a projection with optional leading filters. The caller materializes
 /// these slots at the original row positions or packs the surviving rows into a dense batch.
 #[derive(Clone, Debug)]
-pub(in crate::primitives) struct LaneProjection {
-    dictionary_inputs: Option<Vec<usize>>,
-    prefer_dense_columns: bool,
+pub(crate) struct LaneProjection {
+    pub(in crate::primitives::lane_ir) single_col: Option<usize>,
+    pub(in crate::primitives::lane_ir) has_volatile: bool,
+    pub(in crate::primitives::lane_ir) all_infallible: bool,
+    reinterpret_cast: Option<(usize, DataType)>,
+    /// Per `lane_outputs` entry: `Some(inactive_value)` for `Op::NullIfValidity` outputs that
+    /// produce a non-null Boolean vector with `inactive_value` on masked-out rows.
+    nullif_validity_inactive: Vec<Option<bool>>,
+    dict_split: Option<Box<DictOutputSplit>>,
     pub(in crate::primitives) program: LaneProgram,
     pub(in crate::primitives) lane_outputs: Vec<LaneOutSpec>,
     slots: Vec<ProjectSlot>,
-    pub(in crate::primitives) fallback_program: Option<Arc<DagBlock>>,
 }
 
 impl LaneProjection {
+    pub(in crate::primitives::lane_ir) fn from_parts(
+        single_col: Option<usize>,
+        all_infallible: bool,
+        nullif_validity_inactive: Vec<Option<bool>>,
+        program: LaneProgram,
+        lane_outputs: Vec<LaneOutSpec>,
+        slots: Vec<ProjectSlot>,
+    ) -> Self {
+        Self {
+            single_col,
+            has_volatile: false,
+            all_infallible,
+            reinterpret_cast: None,
+            nullif_validity_inactive,
+            dict_split: None,
+            program,
+            lane_outputs,
+            slots,
+        }
+    }
+    pub(crate) fn try_compile_for_types(
+        bound: &CompiledProgram,
+        input_schema: Arc<Schema>,
+        output_types: &[DataType],
+    ) -> Option<Self> {
+        let fields: Vec<Field> = output_types
+            .iter()
+            .enumerate()
+            .map(|(i, dt)| Field::nullable(format!("c{i}"), dt.clone()))
+            .collect();
+        let output_schema = Schema::new(fields);
+        Self::try_compile(bound, input_schema, &output_schema, None)
+    }
+
     pub(in crate::primitives) fn try_compile(
         bound: &CompiledProgram,
         input_schema: Arc<Schema>,
@@ -472,11 +361,29 @@ impl LaneProjection {
         if block.outputs.len() != output_schema.len() {
             return None;
         }
+        let has_volatile = block.has_volatile();
+        let all_infallible = bound.is_infallible();
+        let reinterpret_cast = if block.outputs.len() == 1 {
+            let out_node = &block.nodes[block.outputs[0]];
+            let out_dt = &output_schema.field(0).data_type;
+            if let (Op::Cast(false), &[in_id]) = (out_node.op.as_ref(), out_node.inputs.as_slice())
+                && let Op::Column(col_idx) = block.nodes[in_id].op.as_ref()
+                && is_reinterpret_cast_pair(&input_schema.field(*col_idx).data_type, out_dt)
+            {
+                Some((*col_idx, out_dt.clone()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let mut region = LaneRegion::new(block);
         let mut slots = Vec::with_capacity(block.outputs.len());
         let mut lane_outputs = Vec::new();
+        let mut nullif_validity_inactive = Vec::new();
+        let mut lane_node_specs = Vec::new();
         let mut materialized = TableMap::default();
-        let mut fallback = Vec::new();
 
         for (i, &id) in block.outputs.iter().enumerate() {
             let out_dt = &output_schema.field(i).data_type;
@@ -511,14 +418,8 @@ impl LaneProjection {
             {
                 ProjectSource::Register(reg)
             } else {
-                if !node.infallible {
-                    lowerer.defer_output();
-                }
-                fallback.push(id);
-                slots.push(ProjectSlot::Fallback);
-                continue;
+                return None;
             };
-            // A widening cast can reuse a register with a different logical type.
             if block.outputs.len() > 1 {
                 let first = *materialized.entry((source, out_dt)).or_insert(i);
                 if first != i {
@@ -533,42 +434,46 @@ impl LaneProjection {
                         reg,
                         data_type: out_dt.clone(),
                     });
+                    let inactive_val = match node.op.as_ref() {
+                        Op::NullIfValidity(negated) => Some(!*negated),
+                        _ => None,
+                    };
+                    nullif_validity_inactive.push(inactive_val);
+                    lane_node_specs.push((
+                        id,
+                        out_dt.clone(),
+                        inactive_val,
+                        bound.is_output_infallible(i),
+                    ));
                     slots.push(ProjectSlot::LaneOut);
                 }
             }
         }
-        // Filters still produce a selection when no projected value needs a register.
-        if !has_filters && lane_outputs.is_empty() {
-            return None;
-        }
+        let dict_split = if !has_filters && !has_volatile && lane_outputs.len() > 1 {
+            DictOutputSplit::try_compile(bound, block, &input_schema, &lane_node_specs)
+        } else {
+            None
+        };
         let program = lowerer.finish_with_inputs(&block.used_slots);
-        // Retain the bound kernels and nested guards of unsupported outputs.
-        let fallback_program = (!fallback.is_empty()).then(|| schedule(block, &fallback));
-        // Only register inputs count for the dictionary shortcut.
-        let dictionary_inputs = (lane_outputs.len() == 1 && program.insts.len() <= 5)
-            .then(|| program.all_loaded_cols());
+        let loaded = program.all_loaded_cols();
+        let single_col = (!has_volatile && loaded.len() == 1).then(|| loaded[0]);
         Some(Self {
-            dictionary_inputs,
-            prefer_dense_columns: !has_filters
-                && fallback_program.is_none()
-                && !program.has_host_ops()
-                && (direct_integer_comparison(block)
-                    || (output_schema
-                        .fields
-                        .iter()
-                        .all(|f| f.data_type == DataType::Int64)
-                        && unshared_integer_arithmetic(block, &slots))),
+            single_col,
+            has_volatile,
+            all_infallible,
+            reinterpret_cast,
+            nullif_validity_inactive,
+            dict_split,
             program,
             lane_outputs,
             slots,
-            fallback_program,
         })
     }
 
     /// Finalizes a lowered `(Filter | Project)+` chain into output projection bindings directly
     /// from the lowerer's final `EnvSlot` environment.
     pub(in crate::primitives) fn from_chain(
-        lowerer: LaneLowerer,
+        mut lowerer: LaneLowerer,
         output_schema: &Schema,
     ) -> Option<Self> {
         if lowerer.env.len() != output_schema.len() {
@@ -578,6 +483,7 @@ impl LaneProjection {
         let mut lane_outputs = Vec::new();
         let mut materialized = TableMap::default();
         let mut passthrough_slots = Vec::new();
+        let mut live_regs = Vec::new();
 
         for (i, binding) in lowerer.env.iter().enumerate() {
             let out_dt = &output_schema.field(i).data_type;
@@ -618,6 +524,7 @@ impl LaneProjection {
                             continue;
                         }
                     }
+                    live_regs.push(val.reg);
                     lane_outputs.push(LaneOutSpec {
                         reg: val.reg,
                         data_type: out_dt.clone(),
@@ -626,16 +533,23 @@ impl LaneProjection {
                 }
             }
         }
+        for reg in live_regs {
+            lowerer.mark_live_out(reg);
+        }
         let program = lowerer.finish_with_inputs(&passthrough_slots);
-        let dictionary_inputs = (lane_outputs.len() == 1 && program.insts.len() <= 5)
-            .then(|| program.all_loaded_cols());
+        let loaded = program.all_loaded_cols();
+        let single_col = (lane_outputs.len() == 1 && loaded.len() == 1).then(|| loaded[0]);
+        let nullif_validity_inactive = vec![None; lane_outputs.len()];
         Some(Self {
-            dictionary_inputs,
-            prefer_dense_columns: false,
+            single_col,
+            has_volatile: false,
+            all_infallible: false,
+            reinterpret_cast: None,
+            nullif_validity_inactive,
+            dict_split: None,
             program,
             lane_outputs,
             slots,
-            fallback_program: None,
         })
     }
 
@@ -680,7 +594,6 @@ impl LaneProjection {
 
     pub(in crate::primitives) fn needs_kept_indices(&self) -> bool {
         self.lane_outputs.is_empty()
-            || self.fallback_program.is_some()
             || self
                 .slots
                 .iter()
@@ -695,14 +608,23 @@ impl LaneProjection {
         batch: &RowVector,
         selected: Option<&[u32]>,
         lanes: Vec<LaneMaterializer>,
-        fallback: Vec<Vector>,
     ) -> exn::Result<Vec<Vector>, ExecError> {
-        // Computed-only projections can omit row indices even when filtered.
+        self.assemble_with_mask(rows, batch, selected, None, lanes)
+    }
+
+    fn assemble_with_mask(
+        &self,
+        rows: usize,
+        batch: &RowVector,
+        selected: Option<&[u32]>,
+        inactive_mask: Option<&Bitmap>,
+        lanes: Vec<LaneMaterializer>,
+    ) -> exn::Result<Vec<Vector>, ExecError> {
         debug_assert!(selected.is_none_or(|indices| indices.len() == rows));
         let mut gathered = EvalScratchGuard::default();
         let mut widened = EvalScratchGuard::default();
+        let mut lane_idx = 0usize;
         let mut lanes = lanes.into_iter();
-        let mut fallback = fallback.into_iter();
         let mut cols: Vec<Vector> = Vec::with_capacity(self.slots.len());
         for slot in &self.slots {
             let col = match slot {
@@ -713,103 +635,406 @@ impl LaneProjection {
                     &mut gathered,
                     &mut widened,
                 )?,
-                ProjectSlot::Constant(sv) => Vector::new_constant(sv.clone(), rows),
-                ProjectSlot::LaneOut => lanes.next().expect("lane output").into_vector(rows)?,
+                ProjectSlot::Constant(sv) => {
+                    if let Some(mask) = inactive_mask {
+                        masked_constant_vector(sv.clone(), &sv.data_type(), rows, mask)?
+                    } else {
+                        Vector::new_constant(sv.clone(), rows)
+                    }
+                }
+                ProjectSlot::LaneOut => {
+                    let spec = &self.lane_outputs[lane_idx];
+                    let inactive_val = self.nullif_validity_inactive[lane_idx];
+                    lane_idx += 1;
+                    lanes
+                        .next()
+                        .expect("lane output")
+                        .into_vector_with_inactive(rows, &spec.data_type, inactive_val)?
+                }
                 ProjectSlot::Reuse(first) => cols[*first].clone(),
-                ProjectSlot::Fallback => fallback.next().expect("fallback output"),
             };
             cols.push(col);
         }
         debug_assert_eq!(lanes.len(), 0);
-        debug_assert_eq!(fallback.len(), 0);
+        widened.transfer_to_scope();
+        Ok(cols)
+    }
+
+    pub(in crate::primitives::lane_ir) fn assemble_vectors(
+        &self,
+        rows: usize,
+        batch: &RowVector,
+        selected: Option<&[u32]>,
+        inactive_mask: Option<&Bitmap>,
+        lane_vecs: Vec<Vector>,
+    ) -> exn::Result<Vec<Vector>, ExecError> {
+        let mut gathered = EvalScratchGuard::default();
+        let mut widened = EvalScratchGuard::default();
+        let mut lane_vecs = lane_vecs.into_iter();
+        let mut cols: Vec<Vector> = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            let col = match slot {
+                ProjectSlot::PassThrough(idx) => project_column(
+                    batch.column(*idx),
+                    &self.program.input_schema.field(*idx).data_type,
+                    selected,
+                    &mut gathered,
+                    &mut widened,
+                )?,
+                ProjectSlot::Constant(sv) => {
+                    if let Some(mask) = inactive_mask {
+                        masked_constant_vector(sv.clone(), &sv.data_type(), rows, mask)?
+                    } else {
+                        Vector::new_constant(sv.clone(), rows)
+                    }
+                }
+                ProjectSlot::LaneOut => lane_vecs.next().expect("lane output vector"),
+                ProjectSlot::Reuse(first) => cols[*first].clone(),
+            };
+            cols.push(col);
+        }
+        debug_assert_eq!(lane_vecs.len(), 0);
         widened.transfer_to_scope();
         Ok(cols)
     }
 
     #[inline]
     pub(in crate::primitives) fn prefers_dictionary(&self, batch: &RowVector) -> bool {
-        self.dictionary_inputs.as_ref().is_some_and(|cols| {
-            cols.iter()
-                .any(|&c| matches!(batch.columns[c], Vector::Dictionary(_)))
+        self.single_col.is_some_and(|c| {
+            matches!(
+                batch.columns.get(c),
+                Some(Vector::Dictionary(d)) if d.values.len().saturating_mul(2) < batch.num_rows
+            )
         })
     }
-}
 
-/// Standalone [`crate::operators::project::ProjectOp`] evaluator preserving the input selection.
-#[derive(Clone, Debug)]
-pub(crate) struct LaneProjectEval(LaneProjection);
-
-impl LaneProjectEval {
-    pub(crate) fn try_compile(
-        bound: &CompiledProgram,
-        input_schema: Arc<Schema>,
-        output_schema: &Schema,
-    ) -> Option<Self> {
-        LaneProjection::try_compile(bound, input_schema, output_schema, None).map(Self)
-    }
-
-    pub(crate) fn prefers_whole_columns(&self, batch: &RowVector) -> bool {
-        // Small batches amortize the column kernel setup poorly. Compare
-        // lane_ir/{materialize,whole_batch}/AllOutputs in the operator benchmarks.
-        const MIN_ROWS: usize = 4096;
-        self.0.prefer_dense_columns
-            && batch.num_rows >= MIN_ROWS
-            && batch.selection.is_none()
-            && self
-                .0
-                .program
-                .checked_slots
-                .iter()
-                .all(|&slot| matches!(batch.columns.get(slot), Some(Vector::Flat(_))))
-    }
-
-    pub(crate) fn try_eval(
+    /// Evaluates all projection outputs against `batch` and optional `active` mask (intersected
+    /// with `batch.selection`), preserving row positions.
+    pub(crate) fn eval(
         &self,
         batch: &RowVector,
-    ) -> Option<exn::Result<Vec<Vector>, ExecError>> {
-        if !crate::primitives::pipeline::primitives_enabled_for_host(
-            &crate::pool::active_driver_host(),
-        ) {
-            return None;
-        }
-        if !self.0.program.matches_input(batch) || self.0.prefers_dictionary(batch) {
-            return None;
+        active: Option<&SelectivityVector>,
+        preserve_dictionaries: bool,
+        mask_inactive_slots: bool,
+    ) -> exn::Result<Vec<Vector>, ExecError> {
+        let effective = resolve_active(batch, active)?;
+        self.eval_resolved(
+            batch,
+            effective.as_deref(),
+            preserve_dictionaries,
+            mask_inactive_slots,
+        )
+    }
+
+    pub(crate) fn eval_resolved(
+        &self,
+        batch: &RowVector,
+        active: Option<&SelectivityVector>,
+        preserve_dictionaries: bool,
+        mask_inactive_slots: bool,
+    ) -> exn::Result<Vec<Vector>, ExecError> {
+        let num_rows = batch.num_rows;
+        let partial_mask = active.filter(|sel| !sel.is_all_selected());
+        let inactive_bm = if mask_inactive_slots {
+            partial_mask.and_then(SelectivityVector::bitmap)
+        } else {
+            None
+        };
+        if num_rows == 0 || active.is_some_and(SelectivityVector::is_empty_selection) {
+            let lane_vecs = self
+                .lane_outputs
+                .iter()
+                .zip(&self.nullif_validity_inactive)
+                .map(|(s, &inactive_val)| match inactive_val {
+                    Some(v) => Vector::new_constant(ScalarValue::Boolean(v), num_rows),
+                    None => Vector::new_null(s.data_type.clone(), num_rows),
+                })
+                .collect();
+            return self.assemble_vectors(num_rows, batch, None, inactive_bm, lane_vecs);
         }
 
-        let LaneProjection {
-            program,
-            lane_outputs,
-            fallback_program,
-            ..
-        } = &self.0;
+        // Pure pass-through / constant projection: zero-copy assembly without entering tile loop.
+        if self.lane_outputs.is_empty() && self.program.insts.is_empty() {
+            return self.assemble_with_mask(num_rows, batch, None, inactive_bm, Vec::new());
+        }
+
+        // Zero-copy temporal <-> integer cast on Dictionary/Flat inputs.
+        if let Some((col_idx, ref target_dt)) = self.reinterpret_cast
+            && partial_mask.is_none()
+        {
+            match &batch.columns[col_idx] {
+                Vector::Dictionary(dict) => {
+                    let cast_vals =
+                        goose_function::eval_cast(&dict.values.to_vector(), None, target_dt)
+                            .map_err(ExecError::from_function)?;
+                    let out = Vector::from_dictionary(
+                        dict.indices.clone(),
+                        cast_vals,
+                        dict.nulls.clone(),
+                    )
+                    .map_err(ExecError::from_vector)?;
+                    return Ok(vec![out]);
+                }
+                Vector::Flat(_) => {
+                    let out = goose_function::eval_cast(&batch.columns[col_idx], None, target_dt)
+                        .map_err(ExecError::from_function)?;
+                    return Ok(vec![out]);
+                }
+                _ => {}
+            }
+        }
+
+        // All-constant inputs (or 0-column constant expressions): evaluate once in O(1).
+        if !self.has_volatile
+            && !self.lane_outputs.is_empty()
+            && (self.program.all_loaded_cols().is_empty()
+                || all_loaded_cols_constant(&self.program, batch))
+        {
+            let one_row = constant_one_row_batch(batch)?;
+            let one_scalars = self.eval_temp_scalars(&one_row)?;
+            let mut lane_vecs = Vec::with_capacity(one_scalars.len());
+            for ((spec, &inactive_val), sv) in self
+                .lane_outputs
+                .iter()
+                .zip(&self.nullif_validity_inactive)
+                .zip(one_scalars)
+            {
+                if let (Some(inactive_b), Some(sel)) = (inactive_val, partial_mask)
+                    && let ScalarValue::Boolean(active_b) = sv
+                {
+                    if active_b == inactive_b {
+                        lane_vecs.push(Vector::new_constant(
+                            ScalarValue::Boolean(active_b),
+                            num_rows,
+                        ));
+                    } else if let Some(bm) = sel.bitmap() {
+                        if active_b {
+                            lane_vecs.push(Vector::Flat(FlatVector::Boolean {
+                                values: bm.clone(),
+                                nulls: None,
+                            }));
+                        } else {
+                            let mut scratch = EvalScratchGuard::default();
+                            scratch
+                                .try_reserve_total(bitmap_bytes(num_rows))
+                                .map_err(ExecError::from_vector)?;
+                            let inverted = bm.bitwise_not();
+                            scratch.transfer_to_scope();
+                            lane_vecs.push(Vector::Flat(FlatVector::Boolean {
+                                values: inverted,
+                                nulls: None,
+                            }));
+                        }
+                    } else {
+                        lane_vecs.push(Vector::new_constant(
+                            ScalarValue::Boolean(active_b),
+                            num_rows,
+                        ));
+                    }
+                    continue;
+                }
+                if sv.is_null() {
+                    lane_vecs.push(Vector::new_null(spec.data_type.clone(), num_rows));
+                } else if let Some(mask) = partial_mask.and_then(SelectivityVector::bitmap) {
+                    lane_vecs.push(masked_constant_vector(sv, &spec.data_type, num_rows, mask)?);
+                } else {
+                    lane_vecs.push(Vector::new_constant(sv, num_rows));
+                }
+            }
+            return self.assemble_vectors(num_rows, batch, None, inactive_bm, lane_vecs);
+        }
+
+        // `O(dict_size)` single-column dictionary projection (supports masked active subsets via
+        // `dict.active_codes`, preserving dictionary codes whenever `dict.values.len() < num_rows`
+        // or `preserve_dictionaries`).
+        if let Some(col_idx) = self.single_col
+            && self.lane_outputs.len() == 1
+            && (partial_mask.is_none() || self.nullif_validity_inactive[0].is_none())
+            && let Vector::Dictionary(dict) = &batch.columns[col_idx]
+            && !dict.values.is_empty()
+            && (preserve_dictionaries || dict.values.len() < num_rows)
+            && let Some(res) =
+                self.try_eval_dictionary_project(batch, col_idx, dict, partial_mask, inactive_bm)
+        {
+            return res;
+        }
+
+        // Multi-output projection with single-column dictionary-eligible outputs (e.g.
+        // `[UPPER(dict_col), a + b]`): preserve dictionary encoding in `O(|dict|)` without
+        // flattening dictionary inputs, falling back to lockstep tile execution if a fallible
+        // split output cannot prove zero SQL errors across all active rows.
+        if let Some(split) = &self.dict_split
+            && split.has_active_dictionary(batch, preserve_dictionaries)
+            && let Some(res) = split.try_eval(
+                self,
+                batch,
+                active,
+                partial_mask,
+                inactive_bm,
+                preserve_dictionaries,
+            )
+        {
+            return res;
+        }
+
+        // Single-tile zero-copy handoff for a single Vector output (`Utf8`/`Binary`/`Variant`)
+        // avoids copying large single-tile host results into a second builder.
+        if num_rows <= TILE_LANES
+            && partial_mask.is_none()
+            && self.lane_outputs.len() == 1
+            && LaneLowerer::lane_type_of(&self.lane_outputs[0].data_type).is_none()
+            && let Some(res) = self.try_eval_single_tile_vec_direct(batch)
+        {
+            let vec = res?;
+            return self.assemble_vectors(num_rows, batch, None, None, vec![vec]);
+        }
+
+        let mats = self.eval_tiles_mats(batch, active, true)?;
+        self.assemble_with_mask(num_rows, batch, None, inactive_bm, mats)
+    }
+
+    fn try_eval_single_tile_vec_direct(
+        &self,
+        batch: &RowVector,
+    ) -> Option<exn::Result<Vector, ExecError>> {
+        let num_rows = batch.num_rows;
+        let program = &self.program;
+        if !program.has_host_ops() {
+            return None;
+        }
+        let view = HostBatchView::with_selection(batch, Some(&program.used_cols), None)?;
+        let mut vecs = TileVecFile::for_program(program);
+        let spec = &self.lane_outputs[0];
+        let full_mask = tile_mask_for_len(num_rows);
+        let tile_mark = goose_vector::eval_memory::held_bytes();
+        let outcome = with_lane_regs(program.num_regs(), |regs| {
+            let mut host_env = TileHostEnv {
+                batch,
+                vecs: &mut vecs,
+            };
+            // SAFETY: `view` borrows live 1-tile spans for `0..num_rows`.
+            let out = unsafe {
+                eval_tile_masked_with_host(
+                    program,
+                    view.cols_slice(),
+                    &mut [],
+                    TileSlice {
+                        sel: None,
+                        base_idx: 0,
+                        tile_len: num_rows,
+                        active_mask: full_mask,
+                    },
+                    regs,
+                    Some(&mut host_env),
+                )
+            };
+            if out.error_mask != 0 {
+                let err = out.into_exec_error_with_host(program, regs, Some(&mut vecs));
+                vecs.clear_tile();
+                let delta = goose_vector::eval_memory::held_bytes().saturating_sub(tile_mark);
+                goose_vector::eval_memory::release_eval_bytes(delta);
+                return Err(err);
+            }
+            let slot = program.vec_slot(spec.reg);
+            let vmask = regs.valid[spec.reg.0 as usize] & full_mask;
+            if vmask == 0 {
+                vecs.clear_tile();
+                let delta = goose_vector::eval_memory::held_bytes().saturating_sub(tile_mark);
+                goose_vector::eval_memory::release_eval_bytes(delta);
+                return Ok(Some(Vector::new_null(spec.data_type.clone(), num_rows)));
+            }
+            let taken = match std::mem::replace(&mut vecs.slots[slot], TileVecValue::AllNull) {
+                TileVecValue::Dense {
+                    values,
+                    exact_nulls: true,
+                } if values.len() == num_rows => Some(values),
+                other => {
+                    vecs.slots[slot] = other;
+                    None
+                }
+            };
+            vecs.clear_tile();
+            if taken.is_none() {
+                let delta = goose_vector::eval_memory::held_bytes().saturating_sub(tile_mark);
+                goose_vector::eval_memory::release_eval_bytes(delta);
+            }
+            Ok(taken)
+        });
+        match outcome {
+            Ok(Some(vec)) => Some(Ok(vec)),
+            Ok(None) => None,
+            Err(err) => Some(Err(err)),
+        }
+    }
+
+    pub(in crate::primitives::lane_ir) fn eval_temp_scalars(
+        &self,
+        one_row: &RowVector,
+    ) -> exn::Result<Vec<ScalarValue>, ExecError> {
+        let before = goose_vector::eval_memory::held_bytes();
+        let mats = match self.eval_tiles_mats(one_row, None, false) {
+            Ok(m) => m,
+            Err(err) => {
+                let delta = goose_vector::eval_memory::held_bytes().saturating_sub(before);
+                goose_vector::eval_memory::release_eval_bytes(delta);
+                return Err(err);
+            }
+        };
+        let mut scalars = Vec::with_capacity(mats.len());
+        for (spec, mat) in self.lane_outputs.iter().zip(mats) {
+            let v = match mat.into_vector_with_inactive(1, &spec.data_type, None) {
+                Ok(v) => v,
+                Err(err) => {
+                    let delta = goose_vector::eval_memory::held_bytes().saturating_sub(before);
+                    goose_vector::eval_memory::release_eval_bytes(delta);
+                    return Err(err);
+                }
+            };
+            scalars.push(v.get_scalar(0));
+        }
+        let delta = goose_vector::eval_memory::held_bytes().saturating_sub(before);
+        goose_vector::eval_memory::release_eval_bytes(delta);
+        Ok(scalars)
+    }
+
+    pub(in crate::primitives::lane_ir) fn eval_tiles_mats(
+        &self,
+        batch: &RowVector,
+        active: Option<&SelectivityVector>,
+        transfer_to_scope: bool,
+    ) -> exn::Result<Vec<LaneMaterializer>, ExecError> {
+        let program = &self.program;
+        let lane_outputs = &self.lane_outputs;
         let num_rows = batch.num_rows;
         let num_regs = program.num_regs();
-        let dense_sel_bm = batch.selection.as_ref().and_then(|sel| {
+        let dense_sel_bm = active.and_then(|sel| {
             if sel.active_count().saturating_mul(4) >= num_rows {
                 sel.bitmap()
             } else {
                 None
             }
         });
-        let view = HostBatchView::with_selection(
+        let Some(view) = HostBatchView::with_selection(
             batch,
             Some(&program.used_cols),
-            batch.selection.as_ref().filter(|_| dense_sel_bm.is_none()),
-        )?;
+            active.filter(|_| dense_sel_bm.is_none()),
+        ) else {
+            exn::bail!(ExecError::internal(
+                "HostBatchView rejected validated projection batch"
+            ));
+        };
 
         let est_bytes = lane_output_est_bytes(lane_outputs, num_rows);
         let mut scratch = EvalScratchGuard::default();
-        if let Err(err) = scratch.try_reserve_total(est_bytes) {
-            return Some(Err(ExecError::from_vector(err)));
-        }
+        scratch
+            .try_reserve_total(est_bytes)
+            .map_err(ExecError::from_vector)?;
 
-        let mut mats = match self.0.try_materializers(num_rows) {
-            Ok(m) => m,
-            Err(err) => return Some(Err(err)),
-        };
-        if view.sel_slice().is_some() {
+        let mut mats = self.try_materializers(num_rows)?;
+        if let Some(sel_indices) = view.sel_slice() {
+            let has_gaps = sel_indices.len() < num_rows;
             for mat in &mut mats {
-                mat.pad_sparse_init(num_rows);
+                mat.pad_sparse_init(num_rows, has_gaps);
             }
         }
 
@@ -821,6 +1046,9 @@ impl LaneProjectEval {
                 let active_n = sel_indices.len();
                 let mut base = 0usize;
                 while base < active_n {
+                    if (base & 0xFFFF) == 0 {
+                        check_deadline()?;
+                    }
                     let tile_len = (active_n - base).min(TILE_LANES);
                     let full_mask = tile_mask_for_len(tile_len);
                     let tile_mark = if has_host {
@@ -851,7 +1079,7 @@ impl LaneProjectEval {
                         0
                     });
                     if out.error_mask != 0 {
-                        let err = out.sql_error_with_host(&self.0.program, regs, vecs.as_mut());
+                        let err = out.into_exec_error_with_host(program, regs, vecs.as_mut());
                         if let Some(v) = vecs.as_mut() {
                             v.clear_tile();
                         }
@@ -874,7 +1102,7 @@ impl LaneProjectEval {
                             if let Some(v) = vecs.as_mut() {
                                 v.clear_tile();
                             }
-                            return Err(Some(err));
+                            return Err(err);
                         }
                     }
                     if let Some(v) = vecs.as_mut() {
@@ -887,6 +1115,9 @@ impl LaneProjectEval {
                 let offsets = std::array::from_fn::<_, TILE_LANES, _>(|i| i as u8);
                 let mut word_idx = 0usize;
                 while base < num_rows {
+                    if (base & 0xFFFF) == 0 {
+                        check_deadline()?;
+                    }
                     let tile_len = (num_rows - base).min(TILE_LANES);
                     let full_mask = tile_mask_for_len(tile_len);
                     let init_mask = match dense_sel_bm {
@@ -922,7 +1153,7 @@ impl LaneProjectEval {
                             0
                         });
                         if out.error_mask != 0 {
-                            let err = out.sql_error_with_host(&self.0.program, regs, vecs.as_mut());
+                            let err = out.into_exec_error_with_host(program, regs, vecs.as_mut());
                             if let Some(v) = vecs.as_mut() {
                                 v.clear_tile();
                             }
@@ -941,7 +1172,7 @@ impl LaneProjectEval {
                                 if let Some(v) = vecs.as_mut() {
                                     v.clear_tile();
                                 }
-                                return Err(Some(err));
+                                return Err(err);
                             }
                         }
                         if let Some(v) = vecs.as_mut() {
@@ -949,7 +1180,7 @@ impl LaneProjectEval {
                         }
                     } else {
                         for mat in &mut mats {
-                            mat.pad_to(base + tile_len);
+                            mat.pad_to_masked(base, base + tile_len);
                         }
                     }
                     base += tile_len;
@@ -958,29 +1189,167 @@ impl LaneProjectEval {
             }
             Ok(())
         });
-        if let Err(error) = result {
-            return error.map(Err);
+        result?;
+
+        if transfer_to_scope {
+            let actual_fixed: usize = lane_outputs
+                .iter()
+                .zip(&self.nullif_validity_inactive)
+                .zip(&mats)
+                .map(|((spec, &inactive_val), mat)| {
+                    mat.fixed_retained_bytes(&spec.data_type, num_rows, inactive_val)
+                })
+                .sum();
+            scratch
+                .try_resize(actual_fixed)
+                .map_err(ExecError::from_vector)?;
+            scratch.transfer_to_scope();
+        }
+        Ok(mats)
+    }
+
+    /// Evaluates projection outputs strictly on the compacted slice of row indices `rows`,
+    /// returning `rows.len()`-element vectors without compacting unused input columns.
+    pub(crate) fn eval_on_rows(
+        &self,
+        batch: &RowVector,
+        rows: &[u32],
+    ) -> exn::Result<Vec<Vector>, ExecError> {
+        let out_len = rows.len();
+        if out_len == 0 {
+            let lane_vecs = self
+                .lane_outputs
+                .iter()
+                .map(|s| Vector::new_null(s.data_type.clone(), 0))
+                .collect();
+            return self.assemble_vectors(0, batch, Some(rows), None, lane_vecs);
+        }
+        if self.lane_outputs.is_empty() && self.program.insts.is_empty() {
+            return self.assemble(out_len, batch, Some(rows), Vec::new());
         }
 
-        let fb_cols = if let Some(fb) = fallback_program {
-            match fb.eval(batch, batch.selection.as_ref(), false) {
-                Ok(cols) => cols,
-                Err(err)
-                    if batch.selection.is_some()
-                        && !matches!(
-                            err.code,
-                            goose_ir::ErrorCode::Cancelled
-                                | goose_ir::ErrorCode::MemoryLimitExceeded
-                        ) =>
-                {
-                    return None;
-                }
-                Err(err) => return Some(Err(err)),
-            }
-        } else {
-            Vec::new()
+        let program = &self.program;
+        let lane_outputs = &self.lane_outputs;
+        let num_regs = program.num_regs();
+        let Some(view) = HostBatchView::with_selection(batch, Some(&program.used_cols), None)
+        else {
+            exn::bail!(ExecError::internal(
+                "HostBatchView rejected validated eval_on_rows batch"
+            ));
         };
 
-        Some(self.0.assemble(num_rows, batch, None, mats, fb_cols))
+        let est_bytes = lane_output_est_bytes(lane_outputs, out_len);
+        let mut scratch = EvalScratchGuard::default();
+        scratch
+            .try_reserve_total(est_bytes)
+            .map_err(ExecError::from_vector)?;
+
+        let mut mats = self.try_materializers(out_len)?;
+        let has_host = program.has_host_ops();
+        let mut vecs = has_host.then(|| TileVecFile::for_program(program));
+        let offsets = std::array::from_fn::<_, TILE_LANES, _>(|i| i as u8);
+
+        let result = with_lane_regs(num_regs, |regs| {
+            let mut base = 0usize;
+            while base < out_len {
+                if (base & 0xFFFF) == 0 {
+                    check_deadline()?;
+                }
+                let tile_len = (out_len - base).min(TILE_LANES);
+                let full_mask = tile_mask_for_len(tile_len);
+                let tile_mark = if has_host {
+                    goose_vector::eval_memory::held_bytes()
+                } else {
+                    0
+                };
+                let mut host_env = vecs.as_mut().map(|v| TileHostEnv { batch, vecs: v });
+                // SAFETY: `view` borrows live spans and `rows` is valid for `0..out_len`.
+                let out = unsafe {
+                    eval_tile_masked_with_host(
+                        program,
+                        view.cols_slice(),
+                        &mut [],
+                        TileSlice {
+                            sel: Some(rows),
+                            base_idx: base,
+                            tile_len,
+                            active_mask: full_mask,
+                        },
+                        regs,
+                        host_env.as_mut(),
+                    )
+                };
+                let _tile_release = TileEvalRelease(if has_host {
+                    goose_vector::eval_memory::held_bytes().saturating_sub(tile_mark)
+                } else {
+                    0
+                });
+                if out.error_mask != 0 {
+                    let err = out.into_exec_error_with_host(program, regs, vecs.as_mut());
+                    if let Some(v) = vecs.as_mut() {
+                        v.clear_tile();
+                    }
+                    return Err(err);
+                }
+                let lanes = (tile_len < TILE_LANES).then_some(&offsets[..tile_len]);
+                let tile_view = TileRegView {
+                    program,
+                    regs,
+                    vecs: vecs.as_ref(),
+                };
+                for (spec, mat) in lane_outputs.iter().zip(mats.iter_mut()) {
+                    if let Err(err) = mat.append_tile(base, full_mask, lanes, tile_view, spec.reg) {
+                        if let Some(v) = vecs.as_mut() {
+                            v.clear_tile();
+                        }
+                        return Err(err);
+                    }
+                }
+                if let Some(v) = vecs.as_mut() {
+                    v.clear_tile();
+                }
+                base += tile_len;
+            }
+            Ok(())
+        });
+        result?;
+
+        let actual_fixed: usize = lane_outputs
+            .iter()
+            .zip(&self.nullif_validity_inactive)
+            .zip(&mats)
+            .map(|((spec, &inactive_val), mat)| {
+                mat.fixed_retained_bytes(&spec.data_type, out_len, inactive_val)
+            })
+            .sum();
+        scratch
+            .try_resize(actual_fixed)
+            .map_err(ExecError::from_vector)?;
+        scratch.transfer_to_scope();
+        self.assemble(out_len, batch, Some(rows), mats)
+    }
+}
+
+/// Standalone [`crate::operators::project::ProjectOp`] evaluator preserving the input selection.
+#[derive(Clone, Debug)]
+pub(crate) struct LaneProjectEval(LaneProjection);
+
+impl LaneProjectEval {
+    pub(crate) fn try_compile(
+        bound: &CompiledProgram,
+        input_schema: Arc<Schema>,
+        output_schema: &Schema,
+    ) -> Option<Self> {
+        LaneProjection::try_compile(bound, input_schema, output_schema, None).map(Self)
+    }
+
+    pub(crate) fn try_eval(
+        &self,
+        batch: &RowVector,
+    ) -> Option<exn::Result<Vec<Vector>, ExecError>> {
+        if !self.0.program.matches_input(batch) {
+            return None;
+        }
+        Some(self.0.eval(batch, batch.selection.as_ref(), false, false))
     }
 }

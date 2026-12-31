@@ -43,7 +43,6 @@ use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::Field;
-use goose_ir::GlobalContext;
 use goose_ir::ScalarValue as V;
 use goose_ir::Schema;
 use goose_ir::UnaryOp;
@@ -966,14 +965,7 @@ fn run_sql_with_mode(
     num_drivers: usize,
     batch_size: usize,
     memory_limit: Option<usize>,
-    primitives_on: bool,
 ) -> (Vec<NormRow>, u64) {
-    let env_val = if primitives_on { "1" } else { "0" };
-    let _guard = GlobalContext::builder_from_host()
-        .env("GOOSE_EXEC_PRIMITIVES", env_val)
-        .build()
-        .enter();
-
     let cfg = ExecutionConfig::default()
         .with_num_drivers(num_drivers)
         .with_batch_size(batch_size)
@@ -1013,7 +1005,7 @@ fn run_sql_with_mode(
         assert_eq!(
             p.reserved_bytes(),
             0,
-            "memory pool leak detected (reserved_bytes != 0) for sql={sql}, drivers={num_drivers}, limit={memory_limit:?}, prim={primitives_on}"
+            "memory pool leak detected (reserved_bytes != 0) for sql={sql}, drivers={num_drivers}, limit={memory_limit:?}"
         );
     }
     (rows, spilled)
@@ -1145,10 +1137,10 @@ fn fused_agg_chaos_spill_mixed_fallback_and_cancel_oracle() {
     // transition_to_fallback, mixed-state merges, and finalize-merge spill!).
     let mut observed_spill = false;
     for sql in queries {
-        let (baseline, _) = run_sql_with_mode(sql, &[("t", morsels.clone())], 1, 512, None, false);
-        for &drivers in &[1usize, 2, 4, 8] {
+        let (baseline, _) = run_sql_with_mode(sql, &[("t", morsels.clone())], 1, 512, None);
+        for &drivers in &[2usize, 4, 8] {
             let (prim_unbounded, _) =
-                run_sql_with_mode(sql, &[("t", morsels.clone())], drivers, 512, None, true);
+                run_sql_with_mode(sql, &[("t", morsels.clone())], drivers, 512, None);
             assert_eq!(
                 prim_unbounded, baseline,
                 "unbounded mismatch: drivers={drivers} sql={sql}"
@@ -1161,14 +1153,8 @@ fn fused_agg_chaos_spill_mixed_fallback_and_cancel_oracle() {
             (4, 256 * 1024),
             (4, 512 * 1024),
         ] {
-            let (prim_tight, spilled) = run_sql_with_mode(
-                sql,
-                &[("t", morsels.clone())],
-                drivers,
-                512,
-                Some(limit),
-                true,
-            );
+            let (prim_tight, spilled) =
+                run_sql_with_mode(sql, &[("t", morsels.clone())], drivers, 512, Some(limit));
             if spilled > 0 {
                 observed_spill = true;
             }
@@ -1185,10 +1171,6 @@ fn fused_agg_chaos_spill_mixed_fallback_and_cancel_oracle() {
 
     // Step 2: Early error drop & early cancellation drop -> hard assert pool.reserved_bytes() == 0!
     {
-        let _guard = GlobalContext::builder_from_host()
-            .env("GOOSE_EXEC_PRIMITIVES", "1")
-            .build()
-            .enter();
         let cfg = ExecutionConfig::default()
             .with_num_drivers(4)
             .with_batch_size(512);
@@ -1295,11 +1277,26 @@ fn fused_agg_chaos_spill_mixed_fallback_and_cancel_oracle() {
         ],
     )
     .unwrap();
-    for sql in [
-        "SELECT COUNT(*), SUM(p.weight) FROM probe p WHERE EXISTS (SELECT 1 FROM events e WHERE e.grp = p.grp AND e.ts < p.ts)",
-        "SELECT COUNT(*), SUM(p.weight) FROM probe p WHERE p.grp NOT IN (SELECT e.grp FROM events e WHERE e.ts < 10)",
+    let exists_cnt: i64 = (0..200i64).filter(|&i| i > 2 * (i % 10)).count() as i64;
+    let exists_sum: i64 = (0..200i64)
+        .filter(|&i| i > 2 * (i % 10))
+        .map(|i| i * 3)
+        .sum();
+    let not_in_cnt: i64 = (0..200i64).filter(|&i| (i % 10) >= 5).count() as i64;
+    let not_in_sum: i64 = (0..200i64).filter(|&i| (i % 10) >= 5).map(|i| i * 3).sum();
+    for (sql, expected_cnt, expected_sum) in [
+        (
+            "SELECT COUNT(*), SUM(p.weight) FROM probe p WHERE EXISTS (SELECT 1 FROM events e WHERE e.grp = p.grp AND e.ts < p.ts)",
+            exists_cnt,
+            exists_sum,
+        ),
+        (
+            "SELECT COUNT(*), SUM(p.weight) FROM probe p WHERE p.grp NOT IN (SELECT e.grp FROM events e WHERE e.ts < 10)",
+            not_in_cnt,
+            not_in_sum,
+        ),
     ] {
-        let (prim, _) = run_sql_with_mode(
+        let (multi, _) = run_sql_with_mode(
             sql,
             &[
                 ("probe", vec![probe_batch.clone()]),
@@ -1308,22 +1305,28 @@ fn fused_agg_chaos_spill_mixed_fallback_and_cancel_oracle() {
             2,
             64,
             None,
-            true,
         );
-        let (base, _) = run_sql_with_mode(
+        let (single, _) = run_sql_with_mode(
             sql,
             &[
                 ("probe", vec![probe_batch.clone()]),
                 ("events", vec![events_batch.clone()]),
             ],
-            2,
-            64,
+            1,
+            128,
             None,
-            false,
         );
         assert_eq!(
-            prim, base,
-            "CandidateJoin/NotIn regression mismatch for {sql}"
+            multi, single,
+            "CandidateJoin/NotIn multi-driver mismatch for {sql}"
+        );
+        assert_eq!(
+            multi,
+            vec![vec![
+                (V::Int64(expected_cnt), false),
+                (V::Int64(expected_sum), false),
+            ]],
+            "CandidateJoin/NotIn exact result mismatch for {sql}"
         );
     }
 }

@@ -39,7 +39,6 @@ use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::Field;
-use goose_ir::GlobalContext;
 use goose_ir::JoinType;
 use goose_ir::ScalarValue as V;
 use goose_ir::Schema;
@@ -169,15 +168,7 @@ fn run_physical(
     plan: &PhysicalPlan,
     num_drivers: usize,
     batch_size: usize,
-    primitives_on: bool,
 ) -> (Vec<RowVector>, ExecutionProfileNode) {
-    let global = GlobalContext::isolated()
-        .env(
-            "GOOSE_EXEC_PRIMITIVES",
-            if primitives_on { "1" } else { "0" },
-        )
-        .build();
-    let _guard = global.enter();
     let cfg = ExecutionConfig::default()
         .with_num_drivers(num_drivers)
         .with_batch_size(batch_size)
@@ -328,29 +319,29 @@ fn fused_partial_global_empty_input_matches_multi_column_schema_and_finalizes() 
         partial_expected_cols > aggs.len(),
         "multi-column partial state expected"
     );
-    let (partial_on, _) = run_physical(Arc::clone(&source), &partial_plan, 4, 256, true);
-    let (partial_off, _) = run_physical(Arc::clone(&source), &partial_plan, 4, 256, false);
-    assert_eq!(partial_on.len(), 1);
-    assert_eq!(partial_on[0].num_rows, 1);
-    assert_eq!(partial_on[0].columns.len(), partial_expected_cols);
+    let (partial_par, _) = run_physical(Arc::clone(&source), &partial_plan, 4, 256);
+    let (partial_ser, _) = run_physical(Arc::clone(&source), &partial_plan, 1, 256);
+    assert_eq!(partial_par.len(), 1);
+    assert_eq!(partial_par[0].num_rows, 1);
+    assert_eq!(partial_par[0].columns.len(), partial_expected_cols);
     assert_eq!(
-        collect_sorted_rows(&partial_on),
-        collect_sorted_rows(&partial_off)
+        collect_sorted_rows(&partial_par),
+        collect_sorted_rows(&partial_ser)
     );
 
     // 2. Partial -> Final produces exact global empty aggregate result (COUNT=0,
     //    SUM/AVG/MIN/MAX=NULL).
     let two_phase = build_two_phase_agg_plan(projected, vec![], aggs);
-    let (final_on, _) = run_physical(Arc::clone(&source), &two_phase, 4, 256, true);
-    let (final_off, _) = run_physical(Arc::clone(&source), &two_phase, 4, 256, false);
+    let (final_par, _) = run_physical(Arc::clone(&source), &two_phase, 4, 256);
+    let (final_ser, _) = run_physical(Arc::clone(&source), &two_phase, 1, 256);
     assert_eq!(
-        collect_sorted_rows(&final_on),
-        collect_sorted_rows(&final_off)
+        collect_sorted_rows(&final_par),
+        collect_sorted_rows(&final_ser)
     );
-    assert_eq!(final_on[0].num_rows, 1);
-    assert_eq!(final_on[0].columns[0].get_scalar(0), V::Int64(0));
-    assert_eq!(final_on[0].columns[1].get_scalar(0), V::Int64(0));
-    for (ci, col) in final_on[0].columns.iter().enumerate().take(9).skip(2) {
+    assert_eq!(final_par[0].num_rows, 1);
+    assert_eq!(final_par[0].columns[0].get_scalar(0), V::Int64(0));
+    assert_eq!(final_par[0].columns[1].get_scalar(0), V::Int64(0));
+    for (ci, col) in final_par[0].columns.iter().enumerate().take(9).skip(2) {
         assert!(col.get_scalar(0).is_null(), "col {ci}");
     }
 }
@@ -409,16 +400,19 @@ fn fused_partial_grouped_64_and_128_and_global_multi_driver_parity() {
         let two_phase = build_two_phase_agg_plan(projected.clone(), groups.clone(), aggs.clone());
         let single = build_agg_plan(projected.clone(), groups, aggs.clone(), HashAggMode::Single);
 
-        let (two_on, _) = run_physical(Arc::clone(&source), &two_phase, 4, 256, true);
-        let (two_off, _) = run_physical(Arc::clone(&source), &two_phase, 4, 256, false);
-        let (single_off, _) = run_physical(Arc::clone(&source), &single, 4, 256, false);
+        let (two_par, _) = run_physical(Arc::clone(&source), &two_phase, 4, 256);
+        let (two_ser, _) = run_physical(Arc::clone(&source), &two_phase, 1, 256);
+        let (single_ser, _) = run_physical(Arc::clone(&source), &single, 1, 256);
 
-        let r_on = collect_sorted_rows(&two_on);
-        let r_off = collect_sorted_rows(&two_off);
-        let r_single = collect_sorted_rows(&single_off);
-        assert_eq!(r_on, r_off, "{label}: primitives ON vs OFF mismatch");
-        assert_eq!(r_on, r_single, "{label}: Partial->Final vs Single mismatch");
-        assert!(!r_on.is_empty(), "{label}: expected non-empty result");
+        let r_par = collect_sorted_rows(&two_par);
+        let r_ser = collect_sorted_rows(&two_ser);
+        let r_single = collect_sorted_rows(&single_ser);
+        assert_eq!(r_par, r_ser, "{label}: 4-driver vs 1-driver mismatch");
+        assert_eq!(
+            r_par, r_single,
+            "{label}: Partial->Final vs Single mismatch"
+        );
+        assert!(!r_par.is_empty(), "{label}: expected non-empty result");
     }
 }
 
@@ -438,15 +432,7 @@ fn run_sql_with_profile(
     tables: Vec<(&str, Schema, Vec<RowVector>)>,
     num_drivers: usize,
     batch_size: usize,
-    primitives_on: bool,
 ) -> Result<(SortedRows, ExecutionProfileNode), ErrorCode> {
-    let global = GlobalContext::isolated()
-        .env(
-            "GOOSE_EXEC_PRIMITIVES",
-            if primitives_on { "1" } else { "0" },
-        )
-        .build();
-    let _guard = global.enter();
     let cfg = ExecutionConfig::default()
         .with_num_drivers(num_drivers)
         .with_batch_size(batch_size)
@@ -602,9 +588,19 @@ fn fused_filter_project_parity_with_join_topn_sort_and_profile_tree() {
         "SELECT k, qty + 1 AS q1, price * disc AS pd FROM fact WHERE dt >= DATE '1990-01-01'",
     ];
 
-    for batch_size in [63usize, 64, 256] {
-        for sql in queries {
-            let (rows_on, _) = run_sql_with_profile(
+    for sql in queries {
+        let (rows_ref, _) = run_sql_with_profile(
+            sql,
+            vec![
+                ("fact", fact_schema.clone(), vec![fact_batch.clone()]),
+                ("dim", dim_schema.clone(), vec![dim_batch.clone()]),
+            ],
+            1,
+            n,
+        )
+        .unwrap();
+        for batch_size in [63usize, 64, 256] {
+            let (rows_par, _) = run_sql_with_profile(
                 sql,
                 vec![
                     ("fact", fact_schema.clone(), vec![fact_batch.clone()]),
@@ -612,21 +608,9 @@ fn fused_filter_project_parity_with_join_topn_sort_and_profile_tree() {
                 ],
                 4,
                 batch_size,
-                true,
             )
             .unwrap();
-            let (rows_off, _) = run_sql_with_profile(
-                sql,
-                vec![
-                    ("fact", fact_schema.clone(), vec![fact_batch.clone()]),
-                    ("dim", dim_schema.clone(), vec![dim_batch.clone()]),
-                ],
-                4,
-                batch_size,
-                false,
-            )
-            .unwrap();
-            assert_eq!(rows_on, rows_off, "mismatch for bs={batch_size} sql={sql}");
+            assert_eq!(rows_par, rows_ref, "mismatch for bs={batch_size} sql={sql}");
         }
     }
 
@@ -668,14 +652,15 @@ fn fused_filter_project_parity_with_join_topn_sort_and_profile_tree() {
             HashAggMode::Single,
         );
         for root in [&plan, &aggregate] {
-            let run = |enabled| {
-                let (batches, profile) = run_physical(Arc::clone(&source), root, 2, 128, enabled);
+            let run = |drivers, batch_size| {
+                let (batches, profile) =
+                    run_physical(Arc::clone(&source), root, drivers, batch_size);
                 let mut nodes = Vec::new();
                 find_profile_kinds(&profile, &mut nodes);
                 (collect_sorted_rows(&batches), nodes)
             };
-            let (rows, nodes) = run(true);
-            let (expected, reference) = run(false);
+            let (rows, nodes) = run(2, 128);
+            let (expected, reference) = run(1, n);
             assert_eq!(rows, expected);
             assert_eq!(nodes, reference);
             let filters: Vec<_> = nodes
@@ -753,18 +738,21 @@ fn fused_filter_project_dictionary_passthrough_and_single_col_fast_path() {
             Field::new("x3", DataType::Int64, false),
         ]),
     };
-    let (out_on, _) = run_physical(Arc::clone(&source), &plan, 1, 256, true);
-    let (out_off, _) = run_physical(Arc::clone(&source), &plan, 1, 256, false);
-    assert_eq!(collect_sorted_rows(&out_on), collect_sorted_rows(&out_off));
-    assert!(!out_on.is_empty());
-    for b in &out_on {
+    let (out_small, _) = run_physical(Arc::clone(&source), &plan, 1, 256);
+    let (out_full, _) = run_physical(Arc::clone(&source), &plan, 1, n);
+    assert_eq!(
+        collect_sorted_rows(&out_small),
+        collect_sorted_rows(&out_full)
+    );
+    assert!(!out_small.is_empty());
+    for b in &out_small {
         let Vector::Dictionary(d) = &b.columns[0] else {
             panic!("expected DictionaryVector preserved on pass-through");
         };
         assert!(Arc::ptr_eq(&d.values, &dict_vals));
     }
 
-    // Single-column dictionary filter (takes CompiledFilter O(dict_size) fast path via replay).
+    // Single-column dictionary filter (takes LaneFilterEval O(dict_size) fast path).
     let dict_filter_plan = PhysicalPlan::Project {
         input: Box::new(PhysicalPlan::Filter {
             input: Box::new(PhysicalPlan::Scan {
@@ -778,9 +766,11 @@ fn fused_filter_project_dictionary_passthrough_and_single_col_fast_path() {
             Field::new("id1", DataType::Int64, false),
         ]),
     };
-    let (d_on, _) = run_physical(Arc::clone(&source), &dict_filter_plan, 1, 256, true);
-    let (d_off, _) = run_physical(Arc::clone(&source), &dict_filter_plan, 1, 256, false);
-    assert_eq!(collect_sorted_rows(&d_on), collect_sorted_rows(&d_off));
+    let (d_small, _) = run_physical(Arc::clone(&source), &dict_filter_plan, 1, 256);
+    let (d_full, _) = run_physical(Arc::clone(&source), &dict_filter_plan, 1, n);
+    let d_rows = collect_sorted_rows(&d_small);
+    assert_eq!(d_rows, collect_sorted_rows(&d_full));
+    assert_eq!(d_rows.len(), (0..n).filter(|i| i % 3 == 1).count());
 }
 
 struct RejectingTracker;
@@ -841,9 +831,9 @@ fn fused_filter_project_error_semantics_and_oom_propagation() {
         }],
         schema: Schema::new(vec![Field::new("q", DataType::Int64, false)]),
     };
-    let (ok_on, _) = run_physical(Arc::clone(&source), &dead_lane_plan, 1, 64, true);
-    let (ok_off, _) = run_physical(Arc::clone(&source), &dead_lane_plan, 1, 64, false);
-    assert_eq!(collect_sorted_rows(&ok_on), collect_sorted_rows(&ok_off));
+    let (ok_out, _) = run_physical(Arc::clone(&source), &dead_lane_plan, 1, 64);
+    let ok_rows = collect_sorted_rows(&ok_out);
+    assert_eq!(ok_rows.len(), 2);
 
     // 2. Live-lane division by zero returns the canonical error.
     let div0_plan = PhysicalPlan::Project {
@@ -862,10 +852,6 @@ fn fused_filter_project_error_semantics_and_oom_propagation() {
         schema: Schema::new(vec![Field::new("q", DataType::Int64, false)]),
     };
     let run_err = |plan: &PhysicalPlan| -> ErrorCode {
-        let global = GlobalContext::isolated()
-            .env("GOOSE_EXEC_PRIMITIVES", "1")
-            .build();
-        let _guard = global.enter();
         let cfg = ExecutionConfig::default()
             .with_num_drivers(1)
             .with_batch_size(64);
@@ -899,10 +885,6 @@ fn fused_filter_project_error_semantics_and_oom_propagation() {
         exprs: vec![col("a").sub(col("b"))],
         schema: Schema::new(vec![Field::new("d", DataType::Int64, false)]),
     };
-    let global = GlobalContext::isolated()
-        .env("GOOSE_EXEC_PRIMITIVES", "1")
-        .build();
-    let _guard = global.enter();
     let _scope = EvalMemoryScope::enter(Arc::new(RejectingTracker));
     let cfg = ExecutionConfig::default()
         .with_num_drivers(1)
@@ -915,10 +897,6 @@ fn fused_filter_project_error_semantics_and_oom_propagation() {
 
 #[test]
 fn deferred_cast_errors_survive_a_tight_projection_budget() {
-    let _guard = GlobalContext::isolated()
-        .env("GOOSE_EXEC_PRIMITIVES", "1")
-        .build()
-        .enter();
     let n = 4096;
     let schema = Schema::from_fields([
         Field::new("id", DataType::Int64, false),
@@ -1003,10 +981,6 @@ fn passthrough_admits_the_live_buffers_once() {
         Fallback,
     }
 
-    let _guard = GlobalContext::isolated()
-        .env("GOOSE_EXEC_PRIMITIVES", "1")
-        .build()
-        .enter();
     let n = 100;
     let kept = n * size_of::<u32>();
     let slab = MutableBuffer::<i64>::allocation_bytes_for_capacity(1);
@@ -1160,7 +1134,7 @@ fn compacted_projection_stays_within_its_output_reservation() {
         };
         let pool = goose_exec::MemoryPool::new(limit);
         let scope = EvalMemoryScope::enter(pool.clone());
-        let (out, _) = run_physical(Arc::clone(&source), &plan, 1, n, true);
+        let (out, _) = run_physical(Arc::clone(&source), &plan, 1, n);
         drop(scope);
         assert_eq!(pool.reserved_bytes(), 0);
         let mut retained = 0;
@@ -1244,10 +1218,17 @@ fn fused_filter_project_handles_upstream_sparse_and_dense_selection() {
             Field::new("sum_iv", DataType::Int64, false),
         ]),
     };
-    let (on, _) = run_physical(Arc::clone(&source), &plan, 1, 256, true);
-    let (off, _) = run_physical(Arc::clone(&source), &plan, 1, 256, false);
-    assert_eq!(collect_sorted_rows(&on), collect_sorted_rows(&off));
-    assert!(!collect_sorted_rows(&on).is_empty());
+    let (out_256, _) = run_physical(Arc::clone(&source), &plan, 1, 256);
+    let (out_full, _) = run_physical(Arc::clone(&source), &plan, 2, n);
+    let mut expected: SortedRows = (0..n as i64)
+        .filter(|i| i % 8 == 0 && *i > 20 && i * 3 < 1_200)
+        .chain((0..n as i64).filter(|i| i % 4 != 0 && *i > 20 && i * 3 < 1_200))
+        .map(|i| vec![(V::Int64(i), false), (V::Int64(i * 4), false)])
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(collect_sorted_rows(&out_256), expected);
+    assert_eq!(collect_sorted_rows(&out_full), expected);
+    assert!(!expected.is_empty());
 }
 
 #[test]
@@ -1350,16 +1331,9 @@ fn fused_filter_project_after_not_in_mark_step_parity_and_profile() {
         vec![right_batch.clone()],
     ));
 
-    let run = |primitives_on: bool| -> (SortedRows, ExecutionProfileNode) {
-        let global = GlobalContext::isolated()
-            .env(
-                "GOOSE_EXEC_PRIMITIVES",
-                if primitives_on { "1" } else { "0" },
-            )
-            .build();
-        let _guard = global.enter();
+    let run = |drivers: usize| -> (SortedRows, ExecutionProfileNode) {
         let cfg = ExecutionConfig::default()
-            .with_num_drivers(2)
+            .with_num_drivers(drivers)
             .with_batch_size(128)
             .with_morsel_size(128);
         let catalog = HashMap::from([
@@ -1374,25 +1348,25 @@ fn fused_filter_project_after_not_in_mark_step_parity_and_profile() {
         )
     };
 
-    let (rows_on, prof_on) = run(true);
-    let (rows_off, _) = run(false);
-    assert_eq!(rows_on, rows_off);
-    assert!(!rows_on.is_empty());
+    let (rows_par, prof_par) = run(2);
+    let (rows_ser, _) = run(1);
+    assert_eq!(rows_par, rows_ser);
+    assert!(!rows_par.is_empty());
     // Every surviving row must have `__mark == false` (not in right_t, non-null key).
-    for row in &rows_on {
+    for row in &rows_par {
         assert_eq!(row[2].0, V::Boolean(false));
     }
 
     let mut nodes = Vec::new();
-    find_profile_kinds(&prof_on, &mut nodes);
+    find_profile_kinds(&prof_par, &mut nodes);
     assert_eq!(nodes[0].0, ProfileOperatorKind::Project);
-    assert_eq!(nodes[0].2, rows_on.len() as u64);
+    assert_eq!(nodes[0].2, rows_par.len() as u64);
     assert_eq!(nodes[1].0, ProfileOperatorKind::Filter);
-    assert_eq!(nodes[1].2, rows_on.len() as u64);
+    assert_eq!(nodes[1].2, rows_par.len() as u64);
 
     // Also verify end-to-end SQL NOT IN -> Filter -> Project parity.
     let sql = "SELECT k, v * 2 + 1 AS v2p1 FROM left_t WHERE k NOT IN (SELECT rk FROM right_t) AND v > 50 AND v < 450";
-    let (sql_on, _) = run_sql_with_profile(
+    let (sql_par, _) = run_sql_with_profile(
         sql,
         vec![
             ("left_t", left_schema.clone(), vec![left_batch.clone()]),
@@ -1400,23 +1374,21 @@ fn fused_filter_project_after_not_in_mark_step_parity_and_profile() {
         ],
         2,
         128,
-        true,
     )
     .unwrap();
-    let (sql_off, _) = run_sql_with_profile(
+    let (sql_ser, _) = run_sql_with_profile(
         sql,
         vec![
             ("left_t", left_schema.clone(), vec![left_batch]),
             ("right_t", right_schema, vec![right_batch]),
         ],
-        2,
+        1,
         128,
-        false,
     )
     .unwrap();
     let left_schema_for_const = left_schema;
-    assert_eq!(sql_on, sql_off);
-    assert_eq!(sql_on.len(), rows_on.len());
+    assert_eq!(sql_par, sql_ser);
+    assert_eq!(sql_par.len(), rows_par.len());
 
     // Regression check: constant-only filter predicate (`filter_used_cols.is_empty()`) must not
     // panic during `FusedFilterProjectOp::try_compile`.
@@ -1433,17 +1405,13 @@ fn fused_filter_project_after_not_in_mark_step_parity_and_profile() {
             Field::new("v1", DataType::Int64, false),
         ]),
     };
-    let (const_on, _) = {
-        let global = GlobalContext::isolated()
-            .env("GOOSE_EXEC_PRIMITIVES", "1")
-            .build();
-        let _guard = global.enter();
+    let (const_out, _) = {
         let cfg = ExecutionConfig::default().with_num_drivers(1);
         let catalog = HashMap::from([("left_t".to_string(), Arc::clone(&left_src))]);
         let ctx = ExecutionContext::local(&cfg, &catalog);
         execute_physical_plan(&const_pred_plan, &ctx).unwrap()
     };
-    assert!(collect_sorted_rows(&const_on).is_empty());
+    assert!(collect_sorted_rows(&const_out).is_empty());
 }
 
 #[test]
@@ -1507,31 +1475,19 @@ fn bench_track1b_release() {
     };
 
     let bench_plan = |label: &str, plan: &PhysicalPlan| {
-        let mut off_ms = Vec::new();
-        let mut on_ms = Vec::new();
+        let mut samples_ms = Vec::new();
         // Warmup
-        let _ = run_physical(Arc::clone(&source), plan, 4, 4096, false);
-        let _ = run_physical(Arc::clone(&source), plan, 4, 4096, true);
-        // A/B/B/A x 3
-        for order in [false, true, true, false, false, true] {
+        let _ = run_physical(Arc::clone(&source), plan, 4, 4096);
+        for _ in 0..5 {
             let t0 = Instant::now();
-            let (out, _) = run_physical(Arc::clone(&source), plan, 4, 4096, order);
+            let (out, _) = run_physical(Arc::clone(&source), plan, 4, 4096);
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             assert!(!out.is_empty());
-            if order {
-                on_ms.push(ms);
-            } else {
-                off_ms.push(ms);
-            }
+            samples_ms.push(ms);
         }
-        off_ms.sort_by(f64::total_cmp);
-        on_ms.sort_by(f64::total_cmp);
-        let med_off = off_ms[off_ms.len() / 2];
-        let med_on = on_ms[on_ms.len() / 2];
-        eprintln!(
-            "[Track1B] {label}: OFF={med_off:.2}ms ON={med_on:.2}ms speedup={:.2}x",
-            med_off / med_on
-        );
+        samples_ms.sort_by(f64::total_cmp);
+        let med = samples_ms[samples_ms.len() / 2];
+        eprintln!("[Track1B] {label}: {med:.2}ms");
     };
 
     bench_plan("partial_final_global_1M_10pct", &partial_final_global);
@@ -1539,7 +1495,7 @@ fn bench_track1b_release() {
     bench_plan("fused_filter_project_1M_10pct", &projected);
     bench_plan("fused_filter_project_1M_40pct", &high_sel_projected);
 
-    // TPC-H SF=0.2 (1.2M lineitem rows) A/B/B/A across Q01/Q03/Q05/Q06/Q07/Q08/Q09/Q14/Q19.
+    // TPC-H SF=0.2 (1.2M lineitem rows) across Q01/Q03/Q05/Q06/Q07/Q08/Q09/Q14/Q19.
     let mut spec = goose_sample::SampleMountSpec::for_dataset(goose_sample::SampleDataset::Tpch);
     spec.scale_factor = 0.2;
     let tables: Vec<(&'static str, Arc<dyn TableSource>)> =
@@ -1554,18 +1510,10 @@ fn bench_track1b_release() {
             })
             .collect();
 
-    let mut total_off = 0.0f64;
-    let mut total_on = 0.0f64;
+    let mut total_ms = 0.0f64;
     for q in [1, 3, 5, 6, 7, 8, 9, 14, 19] {
         let sql = goose_sample::lookup_sample_query("tpch", q).unwrap();
-        let run_q = |primitives_on: bool| -> (f64, SortedRows) {
-            let global = GlobalContext::isolated()
-                .env(
-                    "GOOSE_EXEC_PRIMITIVES",
-                    if primitives_on { "1" } else { "0" },
-                )
-                .build();
-            let _guard = global.enter();
+        let run_q = || -> (f64, SortedRows) {
             let cfg = ExecutionConfig::default()
                 .with_num_drivers(8)
                 .with_batch_size(4096)
@@ -1581,32 +1529,17 @@ fn bench_track1b_release() {
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             (ms, collect_sorted_rows(&out))
         };
-        let (_, warm_off) = run_q(false);
-        let (_, warm_on) = run_q(true);
-        assert_eq!(warm_on, warm_off, "TPC-H Q{q:02} parity mismatch");
-        let mut off_ms = Vec::new();
-        let mut on_ms = Vec::new();
-        for order in [false, true, true, false, false, true] {
-            let (ms, _) = run_q(order);
-            if order {
-                on_ms.push(ms);
-            } else {
-                off_ms.push(ms);
-            }
+        let (_, warm) = run_q();
+        let mut samples_ms = Vec::new();
+        for _ in 0..5 {
+            let (ms, rows) = run_q();
+            assert_eq!(rows, warm, "TPC-H Q{q:02} determinism mismatch");
+            samples_ms.push(ms);
         }
-        off_ms.sort_by(f64::total_cmp);
-        on_ms.sort_by(f64::total_cmp);
-        let med_off = off_ms[off_ms.len() / 2];
-        let med_on = on_ms[on_ms.len() / 2];
-        total_off += med_off;
-        total_on += med_on;
-        eprintln!(
-            "[Track1B TPCH SF0.2] Q{q:02}: OFF={med_off:.2}ms ON={med_on:.2}ms speedup={:.2}x",
-            med_off / med_on
-        );
+        samples_ms.sort_by(f64::total_cmp);
+        let med = samples_ms[samples_ms.len() / 2];
+        total_ms += med;
+        eprintln!("[Track1B TPCH SF0.2] Q{q:02}: {med:.2}ms");
     }
-    eprintln!(
-        "[Track1B TPCH SF0.2] TOTAL(9Q): OFF={total_off:.2}ms ON={total_on:.2}ms speedup={:.2}x",
-        total_off / total_on
-    );
+    eprintln!("[Track1B TPCH SF0.2] TOTAL(9Q): {total_ms:.2}ms");
 }

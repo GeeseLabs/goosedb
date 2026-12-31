@@ -336,7 +336,7 @@ impl LaneLowerer {
                 };
                 reg
             } else {
-                let cond_val = if simple && (!self.allow_host_calls || cond_infallible) {
+                let cond_val = if simple {
                     self.lower_filter_truth(&mut LaneRegion::new(cond_expr), cond_id, None)
                 } else {
                     self.lower_single(cond_expr)
@@ -475,6 +475,7 @@ impl LaneLowerer {
         let sub_coerced = child.coerce_val_or_host(&sub_val, out_dt)?;
         let result_reg = sub_coerced.reg;
         let result_lane_ty = sub_coerced.lane_ty;
+        child.mark_live_out(result_reg);
         let sub_program = child.finish();
 
         if self.extra_used_cols.len() < sub_program.used_cols.len() {
@@ -647,14 +648,83 @@ impl LaneLowerer {
                     simple,
                 },
                 [],
-            ) => self.lower_case_general(
-                operand.as_ref(),
-                branches,
-                otherwise.as_ref(),
-                simple.is_some(),
-                dt,
-            ),
+            ) => {
+                self.lower_case_general(operand.as_ref(), branches, otherwise.as_ref(), *simple, dt)
+            }
             _ => None,
         }
+    }
+
+    /// Computes the last instruction index reading each vector register slot (`u32::MAX` for
+    /// live-out results and slots aliased by vector `Select`) so dead intermediate buffers can
+    /// be retired immediately after their last consuming host call.
+    pub(in crate::primitives::lane_ir::lower) fn compute_vec_slot_last_use(&self) -> Vec<u32> {
+        let num_slots = self.vec_slot_types.len();
+        if num_slots == 0 {
+            return Vec::new();
+        }
+        let mut last_use = vec![0u32; num_slots];
+        for &reg in &self.live_out_regs {
+            if let Some(&slot) = self.reg_vec_slot.get(reg.0 as usize)
+                && slot != u16::MAX
+            {
+                last_use[usize::from(slot)] = u32::MAX;
+            }
+        }
+        for (pc, inst) in self.insts.iter().enumerate() {
+            let pc_u32 = pc as u32;
+            match *inst {
+                LaneInst::CallVectorFn { call_idx, .. } => {
+                    let spec = &self.host_calls[usize::from(call_idx)];
+                    for arg in &spec.args {
+                        if arg.lane_ty == LaneType::Vector {
+                            let slot = usize::from(self.reg_vec_slot[arg.reg.0 as usize]);
+                            last_use[slot] = last_use[slot].max(pc_u32);
+                        }
+                    }
+                    if let HostCallOp::TrySubprogram { captured, .. } = &spec.op {
+                        for &(reg, ty, _) in captured {
+                            if ty == LaneType::Vector {
+                                let slot = usize::from(self.reg_vec_slot[reg.0 as usize]);
+                                last_use[slot] = last_use[slot].max(pc_u32);
+                            }
+                        }
+                    }
+                }
+                LaneInst::Select {
+                    then_val,
+                    else_val,
+                    ty: LaneType::Vector,
+                    ..
+                } => {
+                    let t_slot = usize::from(self.reg_vec_slot[then_val.0 as usize]);
+                    last_use[t_slot] = last_use[t_slot].max(pc_u32);
+                    if let Some(e) = else_val {
+                        let e_slot = usize::from(self.reg_vec_slot[e.0 as usize]);
+                        last_use[e_slot] = last_use[e_slot].max(pc_u32);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for inst in self.insts.iter().rev() {
+            if let LaneInst::Select {
+                dst,
+                then_val,
+                else_val,
+                ty: LaneType::Vector,
+                ..
+            } = *inst
+            {
+                let dst_end = last_use[usize::from(self.reg_vec_slot[dst.0 as usize])];
+                let t_slot = usize::from(self.reg_vec_slot[then_val.0 as usize]);
+                last_use[t_slot] = last_use[t_slot].max(dst_end);
+                if let Some(e) = else_val {
+                    let e_slot = usize::from(self.reg_vec_slot[e.0 as usize]);
+                    last_use[e_slot] = last_use[e_slot].max(dst_end);
+                }
+            }
+        }
+        last_use
     }
 }

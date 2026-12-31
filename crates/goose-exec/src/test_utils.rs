@@ -103,12 +103,6 @@ pub mod expr_compile {
     pub mod dag {
         pub use crate::expr_compile::dag::*;
     }
-    pub mod eval {
-        pub use crate::expr_compile::eval::*;
-    }
-    pub mod filter {
-        pub use crate::expr_compile::filter::*;
-    }
     pub mod matchers {
         pub use crate::expr_compile::matchers::*;
     }
@@ -142,7 +136,6 @@ pub mod expr_compile {
         fn bound_slots_ref(&self) -> &[crate::expr_compile::prepare::BoundSlot];
         fn decimal_bound_slots_ref(&self) -> &[(usize, u8)];
         fn block_ref(&self) -> &Arc<crate::expr_compile::dag::DagBlock>;
-        fn filter_ref(&self) -> Option<&crate::expr_compile::filter::CompiledFilter>;
     }
 
     impl CompiledProgramTestExt for CompiledProgram {
@@ -168,10 +161,6 @@ pub mod expr_compile {
 
         fn block_ref(&self) -> &Arc<crate::expr_compile::dag::DagBlock> {
             self.block_ref()
-        }
-
-        fn filter_ref(&self) -> Option<&crate::expr_compile::filter::CompiledFilter> {
-            self.filter_ref()
         }
     }
 }
@@ -637,16 +626,7 @@ pub mod operators {
     pub mod project {
         pub use crate::operators::project::*;
 
-        /// Report the installed projection's first choice before any memory retry.
-        pub fn prefers_whole_columns(
-            project: &ProjectOp,
-            batch: &goose_vector::RowVector,
-        ) -> Option<bool> {
-            let lane = project.lane_project.get()?.as_ref()?;
-            Some(lane.prefers_whole_columns(batch))
-        }
-
-        /// Exercise the installed projection without retrying the whole compiled program.
+        /// Exercise the installed lane projection directly.
         pub fn eval_lane_outputs(
             project: &ProjectOp,
             batch: &goose_vector::RowVector,
@@ -913,8 +893,8 @@ pub mod primitives {
                 crate::primitives::lane_ir::materializer::LaneMaterializer::try_with_capacity(
                     &out_dt, n,
                 )?;
-            if view.sel_slice().is_some() {
-                mat.pad_sparse_init(n);
+            if let Some(sel_indices) = view.sel_slice() {
+                mat.pad_sparse_init(n, sel_indices.len() < n);
             }
             let mut regs = TileRegisterFile::for_program(&program);
             let mut vecs = TileVecFile::for_program(&program);

@@ -88,15 +88,6 @@ use crate::primitives::span::HostBatchView;
 use crate::spill_arbiter::CheckCancelled;
 use crate::spill_arbiter::SpillWork;
 
-/// Returns whether the fused primitives fast path is enabled on `host` (default `true`;
-/// disable via `GOOSE_EXEC_PRIMITIVES=0` for diagnostic A/B comparisons).
-pub(crate) fn primitives_enabled_for_host(host: &goose_ir::GlobalContext) -> bool {
-    !matches!(
-        host.env_var("GOOSE_EXEC_PRIMITIVES").as_deref(),
-        Some("0" | "false" | "FALSE" | "off" | "OFF")
-    )
-}
-
 /// Maximum number of groups emitted per partial-state chunk during fallback or spill migration
 /// so a tight `MemoryPool` never needs to materialize an entire hash table in one `RowVector`.
 const PARTIAL_CHUNK_GROUPS: usize = 512;
@@ -176,7 +167,7 @@ impl FusedAggPlan {
             }
             _ => false,
         };
-        if !primitives_enabled_for_host(&host) || agg_exec.positional_groups || !schema_matches {
+        if agg_exec.positional_groups || !schema_matches {
             return None;
         }
 

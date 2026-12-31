@@ -54,7 +54,6 @@ use crate::primitives::lane_ir::operators::TileRegView;
 use crate::primitives::lane_ir::operators::with_lane_regs;
 use crate::primitives::lane_ir::tile_mask_for_len;
 use crate::primitives::pipeline::pipeline_source_schema;
-use crate::primitives::pipeline::primitives_enabled_for_host;
 use crate::primitives::span::HostBatchView;
 
 /// Individual operator retained inside a fused `(Filter | Project)+` chain for exact profiling,
@@ -91,7 +90,7 @@ impl FusedStep {
 /// Fused single-pass `(Filter | Project)+` chain operator.
 pub struct FusedFilterProjectOp {
     projection: LaneProjection,
-    /// Preserves `CompiledFilter`'s `O(dict_size)` fast path when the chain begins with a simple
+    /// Preserves `LaneFilterEval`'s `O(dict_size)` fast path when the chain begins with a simple
     /// single-column filter predicate over a dictionary-encoded base column.
     simple_single_dict_filter_col: Option<usize>,
     has_filters: bool,
@@ -111,7 +110,7 @@ impl FusedFilterProjectOp {
         steps: Vec<FusedStep>,
         host: Arc<goose_ir::GlobalContext>,
     ) -> Result<Box<Self>, Vec<FusedStep>> {
-        if !primitives_enabled_for_host(&host) || steps.len() < 2 {
+        if steps.len() < 2 {
             return Err(steps);
         }
 
@@ -317,20 +316,15 @@ impl FusedFilterProjectOp {
         let LaneProjection {
             program,
             lane_outputs,
-            fallback_program,
             ..
         } = &self.projection;
 
         // Pure pass-through / constant `Project+` chains with no filters and no intermediate
         // register instructions assemble zero-copy without entering the tile loop.
-        if !self.has_filters
-            && lane_outputs.is_empty()
-            && fallback_program.is_none()
-            && program.insts.is_empty()
-        {
+        if !self.has_filters && lane_outputs.is_empty() && program.insts.is_empty() {
             let cols = self
                 .projection
-                .assemble(num_rows, &batch, None, Vec::new(), Vec::new())?;
+                .assemble(num_rows, &batch, None, Vec::new())?;
             let mut out = RowVector::new_with_rows(Arc::clone(&self.output_schema), cols, num_rows)
                 .map_err(ExecError::from_vector)?;
             if let Some(sel) = batch.selection {
@@ -426,7 +420,7 @@ impl FusedFilterProjectOp {
                     0
                 });
                 if out.error_mask != 0 {
-                    let err = out.sql_error_with_host(program, regs, vecs.as_mut());
+                    let err = out.into_exec_error_with_host(program, regs, vecs.as_mut());
                     if let Some(v) = vecs.as_mut() {
                         v.clear_tile();
                     }
@@ -464,7 +458,7 @@ impl FusedFilterProjectOp {
                     let bufs = match mats.as_mut() {
                         Some(b) => b,
                         None => {
-                            let init_cap = if cnt == tile_len {
+                            let init_cap = if cnt.saturating_mul(4) >= tile_len {
                                 max_possible
                             } else {
                                 cnt.next_power_of_two().min(max_possible)
@@ -487,7 +481,7 @@ impl FusedFilterProjectOp {
                                             if let Some(v) = vecs.as_mut() {
                                                 v.clear_tile();
                                             }
-                                            return Err(Some(e));
+                                            return Err(e);
                                         }
                                     }
                                 }
@@ -495,7 +489,7 @@ impl FusedFilterProjectOp {
                                     if let Some(v) = vecs.as_mut() {
                                         v.clear_tile();
                                     }
-                                    return Err(Some(err));
+                                    return Err(err);
                                 }
                             };
                             mats.insert(built)
@@ -518,7 +512,7 @@ impl FusedFilterProjectOp {
                             if let Some(v) = vecs.as_mut() {
                                 v.clear_tile();
                             }
-                            return Err(Some(err));
+                            return Err(err);
                         }
                         if let Err(err) =
                             mat.append_tile(kept_rows, mask, lanes, tile_view, spec.reg)
@@ -526,7 +520,7 @@ impl FusedFilterProjectOp {
                             if let Some(v) = vecs.as_mut() {
                                 v.clear_tile();
                             }
-                            return Err(Some(err));
+                            return Err(err);
                         }
                     }
                 }
@@ -560,15 +554,7 @@ impl FusedFilterProjectOp {
         });
 
         drop(view);
-        if let Err(error) = result {
-            if let Some(error) = error {
-                return Err(error);
-            }
-            drop(mats);
-            drop(kept_buf);
-            drop(scratch);
-            return self.replay_original(batch);
-        }
+        result?;
 
         if kept_rows == 0 {
             let wall_ns = global.monotonic_ns().saturating_sub(t0_ns);
@@ -582,7 +568,6 @@ impl FusedFilterProjectOp {
         // For pass-through / constant-only projections with high selectivity, keep zero-copy
         // columns with a lazy SelectivityVector instead of copying wide pass-through buffers.
         if lane_outputs.is_empty()
-            && fallback_program.is_none()
             && !all_dense_survived
             && kept_rows.saturating_mul(4) >= num_rows
             && ((kept_rows as f64) / (num_rows as f64)) >= self.compaction_threshold
@@ -594,7 +579,7 @@ impl FusedFilterProjectOp {
                 .map_err(ExecError::from_vector)?;
             let cols = self
                 .projection
-                .assemble(num_rows, &batch, None, Vec::new(), Vec::new())?;
+                .assemble(num_rows, &batch, None, Vec::new())?;
             let out = RowVector::new_with_rows(Arc::clone(&self.output_schema), cols, num_rows)
                 .map_err(ExecError::from_vector)?
                 .with_selection(sel);
@@ -604,34 +589,10 @@ impl FusedFilterProjectOp {
             return Ok(Some(out));
         }
 
-        // The fallback can return an input by reference. Keep its gathered buffers
-        // charged through assembly and reuse those same columns for pass-through.
-        let compact = if fallback_program.is_some() && !all_dense_survived {
-            let bytes = batch.columns.iter().fold(0usize, |total, col| {
-                total.saturating_add(col.gather_buffer_bytes(kept_rows))
-            });
-            scratch
-                .try_reserve_additional(bytes)
-                .map_err(ExecError::from_vector)?;
-            Some(batch.take_shared(kept_slice))
-        } else {
-            None
-        };
-        let source = compact.as_ref().unwrap_or(&batch);
-        let fb_cols = if let Some(fb) = fallback_program {
-            fb.eval(source, None, false)?
-        } else {
-            Vec::new()
-        };
-
-        let gather = (!all_dense_survived && compact.is_none() && track_kept).then_some(kept_slice);
-        let cols = self.projection.assemble(
-            kept_rows,
-            source,
-            gather,
-            mats.unwrap_or_default(),
-            fb_cols,
-        )?;
+        let gather = (!all_dense_survived && track_kept).then_some(kept_slice);
+        let cols = self
+            .projection
+            .assemble(kept_rows, &batch, gather, mats.unwrap_or_default())?;
 
         let out = RowVector::new_with_rows(Arc::clone(&self.output_schema), cols, kept_rows)
             .map_err(ExecError::from_vector)?;
@@ -670,7 +631,7 @@ pub(crate) fn fuse_filter_project_steps(
     steps: &mut Vec<StreamStep>,
     host: &Arc<goose_ir::GlobalContext>,
 ) {
-    if !primitives_enabled_for_host(host) || steps.len() < 2 {
+    if steps.len() < 2 {
         return;
     }
     let Some(base_schema) = pipeline_source_schema(source) else {

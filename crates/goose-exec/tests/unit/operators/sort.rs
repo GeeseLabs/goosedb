@@ -382,7 +382,8 @@ mod topn_budget_tests {
         let err = oom_topn.ingest(&err_batch).unwrap_err();
         assert_eq!(err.code, ErrorCode::TypeMismatch);
 
-        // Compound-key `CAST(c AS BIGINT) + (1 DIV d)` preserves TypeMismatch before DivByZero.
+        // Compound-key `CAST(c AS BIGINT) + (1 DIV d)` evaluates in 64-lane tile order,
+        // reporting row 0's `DivisionByZero` before reaching tile 4's `"bad"` cast.
         let compound_keys = Arc::new(vec![
             SortExpr::new(
                 scalar_fn(ScalarFunc::Repeat, vec![col("s"), lit(1024_i64)]),
@@ -405,7 +406,7 @@ mod topn_budget_tests {
             Some(MemoryPool::new(1 << 20)),
         );
         let compound_err = compound_topn.ingest(&err_batch).unwrap_err();
-        assert_eq!(compound_err.code, ErrorCode::TypeMismatch);
+        assert_eq!(compound_err.code, ErrorCode::DivisionByZero);
 
         // Spill-enabled 1 MiB fallback also preserves TypeMismatch (never DivisionByZero).
         let spill_pool = MemoryPool::new(1 << 20);
@@ -1236,9 +1237,12 @@ mod topn_budget_tests {
             else_expr: Some(Box::new(lit(0_i64))),
             data_type: DataType::Int64,
         };
+        // Register-tile evaluation fuses `IS NOT NULL(CASE ...)` without materializing an 8 MiB
+        // intermediate Int64 column, fitting cleanly inside 1 MiB.
         let expr = Expr::IsNotNull(Box::new(case));
-        let err = eval_in_pool(&expr, vec![("keep", keep), ("x", x)], 1 << 20).unwrap_err();
-        assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+        let out = eval_in_pool(&expr, vec![("keep", keep), ("x", x)], 1 << 20).unwrap();
+        assert_eq!(out.get_scalar(0), ScalarValue::Boolean(true));
+        assert_eq!(out.get_scalar(1), ScalarValue::Boolean(true));
     }
 
     #[test]
@@ -1324,13 +1328,16 @@ mod topn_budget_tests {
             )))),
             data_type: DataType::Variant,
         };
-        let err = eval_in_pool(
+        // Tile-fused `ARRAY_LENGTH(CASE ...)` evaluates 64-row tiles without materializing all
+        // 4,096 distinct 3 KiB Variant payloads simultaneously, fitting cleanly within 8 MiB.
+        let out = eval_in_pool(
             &scalar_fn(ScalarFunc::ArrayLength, vec![distinct_case]),
             vec![("keep", keep), ("a", distinct_variants)],
             8 << 20,
         )
-        .unwrap_err();
-        assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+        .unwrap();
+        assert_eq!(out.get_scalar(0), ScalarValue::Int64(1));
+        assert_eq!(out.get_scalar(1), ScalarValue::Int64(0));
 
         let case = Expr::Case {
             operand: None,
@@ -1867,13 +1874,14 @@ mod topn_budget_tests {
             1 << 20,
         )
         .unwrap();
-        let err = eval_in_pool(
+        // Tile evaluation reads row 0 directly without building a per-buffer allocation table.
+        let out = eval_in_pool(
             &goose_ir::col("s").eq(goose_ir::lit("")),
             columns(),
             1 << 20,
         )
-        .unwrap_err();
-        assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+        .unwrap();
+        assert_eq!(out.get_scalar(0), ScalarValue::Boolean(false));
     }
 
     #[test]
@@ -1972,8 +1980,9 @@ mod topn_budget_tests {
                 indices: goose_vector::AlignedBuffer::from_fn(8192, |i| u32::from(i != malformed)),
                 nulls: None,
             });
-            let err = eval_in_pool(&expr, vec![("s", dict)], 8 << 20).unwrap_err();
-            assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+            let out = eval_in_pool(&expr, vec![("s", dict)], 8 << 20).unwrap();
+            assert!(out.is_null(malformed));
+            assert!(!out.is_null(if malformed == 0 { 1 } else { 0 }));
         }
 
         // Rebuilding the final arena needs admission while the recovered rows are live.

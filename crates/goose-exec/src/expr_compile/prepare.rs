@@ -31,7 +31,25 @@ use goose_vector::Vector;
 use crate::ExecError;
 use crate::expr_compile::CompileHints;
 use crate::expr_compile::CompiledProgram;
-use crate::expr_compile::eval;
+
+/// Byte size of a bit-packed validity or selection bitmap of length `len`.
+#[inline]
+pub fn bitmap_bytes(len: usize) -> usize {
+    len.div_ceil(64) * size_of::<u64>()
+}
+
+/// Allocates a constant vector of length `len`, reserving inline variable-width payload bytes
+/// against the active evaluation memory scope.
+pub(crate) fn literal_vector(value: &ScalarValue, len: usize) -> exn::Result<Vector, ExecError> {
+    let bytes = match value {
+        ScalarValue::Utf8(s) => s.len(),
+        ScalarValue::Binary(b) => b.len(),
+        ScalarValue::Variant(v) => v.as_bytes().len(),
+        _ => 0,
+    };
+    goose_vector::eval_memory::try_reserve_eval_bytes(bytes).map_err(ExecError::from_vector)?;
+    Ok(Vector::new_constant(value.clone(), len))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BoundSlot {
@@ -750,7 +768,10 @@ pub(crate) fn resolve_active<'a>(
         (Some(bs), Some(mask)) => {
             let mut scratch = goose_vector::eval_memory::EvalScratchGuard::default();
             scratch
-                .try_reserve_total(eval::bitmap_bytes(batch.num_rows))
+                .try_reserve_total(goose_vector::FlatVector::values_buffer_bytes(
+                    &DataType::Boolean,
+                    batch.num_rows,
+                ))
                 .map_err(ExecError::from_vector)?;
             let intersection = bs.intersect(mask);
             scratch.transfer_to_scope();

@@ -140,6 +140,7 @@ pub struct LaneLowerer {
     const_vec_cache: HashMap<ExactScalarKey, Reg>,
     extra_used_cols: Vec<bool>,
     extra_checked_slots: Vec<usize>,
+    live_out_regs: Vec<Reg>,
 }
 
 impl LaneLowerer {
@@ -181,7 +182,12 @@ impl LaneLowerer {
             const_vec_cache: HashMap::new(),
             extra_used_cols: Vec::new(),
             extra_checked_slots: Vec::new(),
+            live_out_regs: Vec::new(),
         }
+    }
+
+    pub(in crate::primitives) fn mark_live_out(&mut self, reg: Reg) {
+        self.live_out_regs.push(reg);
     }
 
     fn alloc_reg(&mut self, ty: LaneType) -> Option<Reg> {
@@ -523,11 +529,13 @@ impl LaneLowerer {
         let extra_used_cols = self.extra_used_cols.clone();
         if let Some(value) = self.lower_output(region, id) {
             if value.data_type == *output {
+                self.live_out_regs.push(value.reg);
                 return Some(value.reg);
             }
             if self.allow_host_calls
                 && let Some(coerced) = self.coerce_val_or_host(&value, output)
             {
+                self.live_out_regs.push(coerced.reg);
                 return Some(coerced.reg);
             }
         }
@@ -580,7 +588,9 @@ impl LaneLowerer {
         if let Some(predicate) = filter {
             self.lower_bound_filter(predicate, schema)?;
         }
-        self.lower_root(|this| this.lower_single(output.block_for_schema(schema)?))
+        let val = self.lower_root(|this| this.lower_single(output.block_for_schema(schema)?))?;
+        self.live_out_regs.push(val.reg);
+        Some(val)
     }
 
     fn lower_single(&mut self, block: &DagBlock) -> Option<LoweredVal> {
@@ -698,7 +708,7 @@ impl LaneLowerer {
         }
     }
 
-    /// CompiledFilter only needs true rows through AND and OR. Scalar
+    /// Filter predicates only need true rows through AND and OR. Scalar
     /// operands (including NOT) still need three-valued logic. Aggregate
     /// predicate_mask supplies the original expression for its leftmost path.
     #[stacksafe::stacksafe]
@@ -995,13 +1005,7 @@ impl LaneLowerer {
                 },
                 [],
             ) if self.allow_host_calls || (operand.is_none() && !when_then.is_empty()) => self
-                .lower_case_general(
-                    operand.as_ref(),
-                    when_then,
-                    else_expr.as_ref(),
-                    simple.is_some(),
-                    dt,
-                )?,
+                .lower_case_general(operand.as_ref(), when_then, else_expr.as_ref(), *simple, dt)?,
             _ => self.lower_node_host_fallback(region, id)?,
         };
 
@@ -1358,6 +1362,15 @@ impl LaneLowerer {
             }
         }
         let mut loaded_vec_cols: Vec<usize> = self.loaded_vec_columns().collect();
+        for spec in &self.host_calls {
+            if let crate::primitives::lane_ir::host_call::HostCallOp::TrySubprogram {
+                program,
+                ..
+            } = &spec.op
+            {
+                loaded_vec_cols.extend_from_slice(&program.loaded_vec_cols);
+            }
+        }
         loaded_vec_cols.sort_unstable();
         loaded_vec_cols.dedup();
 
@@ -1382,6 +1395,7 @@ impl LaneLowerer {
             || !self.host_calls.is_empty()
             || !self.const_vecs.is_empty()
             || !loaded_vec_cols.is_empty();
+        let vec_slot_last_use = self.compute_vec_slot_last_use();
         let mut reg_vec_slot = self.reg_vec_slot;
         if !self.vec_slot_types.is_empty() {
             reg_vec_slot.resize(self.reg_types.len(), u16::MAX);
@@ -1401,6 +1415,7 @@ impl LaneLowerer {
             vec_slot_types: self.vec_slot_types,
             const_vecs: self.const_vecs,
             host_calls: self.host_calls,
+            vec_slot_last_use,
             loaded_vec_cols,
             has_host_ops,
         }

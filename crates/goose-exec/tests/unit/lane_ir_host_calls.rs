@@ -843,10 +843,6 @@ fn dictionary_and_constant_vector_encodings_and_eval_memory_stay_bounded() {
 
 #[test]
 fn fallible_case_when_keeps_direct_fault_diagnostics_without_fallback() {
-    let _guard = goose_ir::GlobalContext::isolated()
-        .env("GOOSE_EXEC_PRIMITIVES", "1")
-        .build()
-        .enter();
     let schema = Arc::new(Schema::new(vec![
         Field::new("flag", DataType::Boolean, true),
         Field::new("x", DataType::Int64, false),
@@ -1100,10 +1096,6 @@ fn nullable_vector_zero_copy_and_select_narrowed_nulls() {
             data_type: DataType::Utf8,
         }],
     );
-    let _guard = goose_ir::GlobalContext::isolated()
-        .env("GOOSE_EXEC_PRIMITIVES", "1")
-        .build()
-        .enter();
     // Put `UPPER(s)` first so `s` is CSE-loaded at top level (`active = 0b1111`, `Dense`).
     let op = ProjectOp::new_compiled(
         vec![

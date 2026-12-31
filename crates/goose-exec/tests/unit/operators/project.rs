@@ -81,24 +81,18 @@ fn name_bound_projections_keep_their_input_slot() {
                 output.clone(),
                 OperatorMetrics::new_arc(),
             );
-            for enabled in ["0", "1"] {
-                let _guard = goose_ir::GlobalContext::isolated()
-                    .env("GOOSE_EXEC_PRIMITIVES", enabled)
-                    .build()
-                    .enter();
-                assert_eq!(
-                    eval_lane_outputs(&op, &batch)
-                        .transpose()
-                        .unwrap()
-                        .is_some(),
-                    reusable && enabled == "1" && expected == 41
-                );
-                let out = op.process(batch.clone()).unwrap();
-                assert_eq!(
-                    out.get_row(0),
-                    [ScalarValue::Int64(expected), ScalarValue::Int64(42)]
-                );
-            }
+            assert_eq!(
+                eval_lane_outputs(&op, &batch)
+                    .transpose()
+                    .unwrap()
+                    .is_some(),
+                reusable
+            );
+            let out = op.process(batch.clone()).unwrap();
+            assert_eq!(
+                out.get_row(0),
+                [ScalarValue::Int64(expected), ScalarValue::Int64(42)]
+            );
         }
     }
 }
@@ -236,10 +230,6 @@ fn arithmetic_admits_the_data_slab_before_dense_or_dictionary_evaluation() {
 
 #[test]
 fn dense_arithmetic_preserves_output_types_and_fits_the_lane_budget() {
-    let _guard = goose_ir::GlobalContext::isolated()
-        .env("GOOSE_EXEC_PRIMITIVES", "1")
-        .build()
-        .enter();
     let schema = Arc::new(Schema::from_fields([Field::new(
         "x",
         DataType::Int64,
@@ -304,10 +294,6 @@ fn dense_arithmetic_preserves_output_types_and_fits_the_lane_budget() {
 
 #[test]
 fn dense_integer_projection_keeps_shared_temporaries_in_registers() {
-    let _guard = goose_ir::GlobalContext::isolated()
-        .env("GOOSE_EXEC_PRIMITIVES", "1")
-        .build()
-        .enter();
     let schema = Arc::new(Schema::from_fields([Field::new(
         "x",
         DataType::Int64,
@@ -322,47 +308,30 @@ fn dense_integer_projection_keeps_shared_temporaries_in_registers() {
         vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
     )
     .unwrap();
-    let selected = input
-        .clone()
-        .with_selection(SelectivityVector::from_sorted_u32_indices(n, &[0, 64]));
     let s = col("x") + lit(1i64);
     let twice = s.clone() * lit(2i64);
     // An alias of the first output must reuse its buffer.
-    for (exprs, prefer_columns, alias, expected) in [
-        (vec![twice.clone()], true, None, vec![130]),
-        (
-            vec![twice.clone(), twice.clone()],
-            true,
-            Some(1),
-            vec![130, 130],
-        ),
+    for (exprs, alias, expected) in [
+        (vec![twice.clone()], None, vec![130]),
+        (vec![twice.clone(), twice.clone()], Some(1), vec![130, 130]),
         (
             vec![s.clone(), twice.clone(), s.clone()],
-            true,
             Some(2),
             vec![65, 130, 65],
         ),
         (
             vec![twice.clone(), twice, s.clone() + lit(3i64)],
-            false,
             Some(1),
             vec![130, 130, 68],
         ),
-        (vec![s.clone() * s], false, None, vec![4225]),
+        (vec![s.clone() * s], None, vec![4225]),
     ] {
         let output = Schema::from_fields(
             (0..exprs.len()).map(|i| Field::new(format!("out{i}"), DataType::Int64, false)),
         );
         let op =
             ProjectOp::new_compiled(exprs, &schema, Arc::new(output), OperatorMetrics::new_arc());
-        assert_eq!(prefers_whole_columns(&op, &input), Some(prefer_columns));
-        assert_eq!(prefers_whole_columns(&op, &selected), Some(false));
-        assert_eq!(
-            prefers_whole_columns(&op, &input.slice(0, n - 1)),
-            Some(false)
-        );
-        // One materialization per distinct output must suffice even if the
-        // whole-column evaluator cannot also reserve its intermediate.
+        // One materialization per distinct output must suffice.
         let buffers = expected.len() - usize::from(alias.is_some());
         let bytes = MutableBuffer::<i64>::allocation_bytes_for_capacity(n)
             + MutableBuffer::<u64>::allocation_bytes_for_capacity(n.div_ceil(64));
@@ -392,10 +361,6 @@ fn dense_bigint_comparisons_preserve_nulls_and_fit_the_bitmap_budget() {
     use ScalarValue::Int64;
     use ScalarValue::Null;
 
-    let _guard = goose_ir::GlobalContext::isolated()
-        .env("GOOSE_EXEC_PRIMITIVES", "1")
-        .build()
-        .enter();
     let schema = Schema::from_fields(["x", "y"].map(|name| Field::nullable(name, DataType::Int64)));
     let n = 4096;
     let column =
@@ -425,27 +390,21 @@ fn dense_bigint_comparisons_preserve_nulls_and_fit_the_bitmap_budget() {
     )]));
     let less = [Some(true), Some(false), None, None];
     let greater_or_equal = [Some(false), Some(true), None, None];
-    for (expr, prefer_columns, expected) in [
-        (col("x").neq(col("y")), true, less),
-        (col("x").lt(col("y")), true, less),
-        (
-            col("x").lte(col("y")),
-            true,
-            [Some(true), Some(true), None, None],
-        ),
+    for (expr, expected) in [
+        (col("x").neq(col("y")), less),
+        (col("x").lt(col("y")), less),
+        (col("x").lte(col("y")), [Some(true), Some(true), None, None]),
         (
             col("x").gt(col("y")),
-            true,
             [Some(false), Some(false), None, None],
         ),
-        (col("x").gte(col("y")), true, greater_or_equal),
+        (col("x").gte(col("y")), greater_or_equal),
         (
             col("x").eq(lit(10i64)),
-            true,
             [Some(false), Some(true), None, Some(false)],
         ),
-        ((col("x") + lit(1i64)).lt(col("y")), false, less),
-        (col("x").eq(lit(null)), false, [None; 4]),
+        ((col("x") + lit(1i64)).lt(col("y")), less),
+        (col("x").eq(lit(null)), [None; 4]),
     ] {
         let op = ProjectOp::new_compiled(
             vec![expr],
@@ -453,8 +412,6 @@ fn dense_bigint_comparisons_preserve_nulls_and_fit_the_bitmap_budget() {
             output.clone(),
             OperatorMetrics::new_arc(),
         );
-        assert_eq!(prefers_whole_columns(&op, &input), Some(prefer_columns));
-        assert_eq!(prefers_whole_columns(&op, &selected), Some(false));
         let check = |batch: &RowVector| {
             let out = op.process(batch.clone()).unwrap();
             assert_eq!(out.selection, batch.selection);
@@ -467,8 +424,7 @@ fn dense_bigint_comparisons_preserve_nulls_and_fit_the_bitmap_budget() {
         };
         check(&input);
         check(&selected);
-        // Just the values and validity bitmaps fit. The column evaluator's
-        // allocation tracking can require a retry with the lane projection.
+        // Just the values and validity bitmaps fit.
         let bytes = 2 * goose_vector::FlatVector::values_buffer_bytes(&DataType::Boolean, n);
         let pool = goose_exec::MemoryPool::new(bytes);
         let scope = goose_vector::eval_memory::EvalMemoryScope::enter(pool.clone());
@@ -485,15 +441,15 @@ fn dense_bigint_comparisons_preserve_nulls_and_fit_the_bitmap_budget() {
         )),
         OperatorMetrics::new_arc(),
     );
-    assert_eq!(prefers_whole_columns(&aliases, &input), Some(false));
+    let aliased = aliases.process(input).unwrap();
+    assert_eq!(
+        aliased.column(0).storage_identity(),
+        aliased.column(1).storage_identity()
+    );
 }
 
 #[test]
 fn true_division_rounds_wide_integers_only_once() {
-    let _guard = goose_ir::GlobalContext::isolated()
-        .env("GOOSE_EXEC_PRIMITIVES", "1")
-        .build()
-        .enter();
     let schema = Arc::new(Schema::from_fields([
         Field::new("x", DataType::Int64, false),
         Field::new("y", DataType::UInt64, false),
@@ -547,7 +503,7 @@ fn true_division_rounds_wide_integers_only_once() {
     let cols = eval_lane_outputs(&project, &selected)
         .expect("lane ratio")
         .unwrap();
-    assert_eq!(cols[0].get_scalar(0), ScalarValue::Float64(0.0));
+    assert!(cols[0].is_null(0));
     assert_eq!(
         cols[0].get_scalar(1),
         ScalarValue::Float64(i64::MIN as f64 / 3.0)
@@ -562,10 +518,6 @@ fn true_division_rounds_wide_integers_only_once() {
 fn mixed_projection_preserves_same_row_error_order() {
     use goose_ir::ErrorCode;
 
-    let _guard = goose_ir::GlobalContext::isolated()
-        .env("GOOSE_EXEC_PRIMITIVES", "1")
-        .build()
-        .enter();
     let schema = Schema::from_fields([
         Field::new("s", DataType::Utf8, false),
         Field::new("d", DataType::Int64, false),
@@ -642,34 +594,28 @@ fn projected_casts_do_not_hide_distinct_intermediate_overflow() {
     let output = Arc::new(Schema::from_fields(
         ["a", "b"].map(|name| Field::new(name, DataType::Float64, false)),
     ));
-    for enabled in ["0", "1"] {
-        let _guard = goose_ir::GlobalContext::isolated()
-            .env("GOOSE_EXEC_PRIMITIVES", enabled)
-            .build()
-            .enter();
-        for types in [
-            [DataType::Int64, DataType::Int32],
-            [DataType::Int32, DataType::Int64],
-        ] {
-            let op = ProjectOp::new_compiled(
-                types.map(cast_sum).to_vec(),
-                &schema,
-                output.clone(),
-                OperatorMetrics::new_arc(),
-            );
-            let selected = batch
-                .clone()
-                .with_selection(SelectivityVector::from_sorted_u32_indices(2, &[0]));
-            let out = op.process(selected).unwrap();
-            assert_eq!(
-                out.get_row(0),
-                [ScalarValue::Float64(1.0), ScalarValue::Float64(1.0)]
-            );
-            assert_eq!(
-                op.process(batch.clone()).unwrap_err().code,
-                goose_ir::ErrorCode::Overflow
-            );
-        }
+    for types in [
+        [DataType::Int64, DataType::Int32],
+        [DataType::Int32, DataType::Int64],
+    ] {
+        let op = ProjectOp::new_compiled(
+            types.map(cast_sum).to_vec(),
+            &schema,
+            output.clone(),
+            OperatorMetrics::new_arc(),
+        );
+        let selected = batch
+            .clone()
+            .with_selection(SelectivityVector::from_sorted_u32_indices(2, &[0]));
+        let out = op.process(selected).unwrap();
+        assert_eq!(
+            out.get_row(0),
+            [ScalarValue::Float64(1.0), ScalarValue::Float64(1.0)]
+        );
+        assert_eq!(
+            op.process(batch.clone()).unwrap_err().code,
+            goose_ir::ErrorCode::Overflow
+        );
     }
 }
 
@@ -711,35 +657,25 @@ fn decimal_alignment_keeps_explicit_cast_values_and_errors() {
         )
         .unwrap()
     };
-    for enabled in ["0", "1"] {
-        let _guard = goose_ir::GlobalContext::isolated()
-            .env("GOOSE_EXEC_PRIMITIVES", enabled)
-            .build()
-            .enter();
-        let valid = batch(ScalarValue::Decimal128(100, 8, 2), 20);
-        let out = op.process(valid.clone()).unwrap();
-        assert_eq!(
-            out.get_row(0),
-            [300, 200, 200, 100].map(|value| ScalarValue::Decimal128(value, 38, 2))
-        );
-        if enabled == "1" {
-            eval_lane_outputs(&op, &valid)
-                .expect("lane projection")
-                .unwrap();
-        }
-        // An explicit cast must still overflow when the other addend is NULL.
-        let overflow = batch(ScalarValue::Null(DataType::Decimal(8, 2)), 10i128.pow(37));
-        if enabled == "1" {
-            let direct = eval_lane_outputs(&op, &overflow)
-                .expect("explicit decimal cast")
-                .unwrap_err();
-            assert_eq!(direct.code, goose_ir::ErrorCode::Overflow);
-        }
-        assert_eq!(
-            op.process(overflow).unwrap_err().code,
-            goose_ir::ErrorCode::Overflow
-        );
-    }
+    let valid = batch(ScalarValue::Decimal128(100, 8, 2), 20);
+    let out = op.process(valid.clone()).unwrap();
+    assert_eq!(
+        out.get_row(0),
+        [300, 200, 200, 100].map(|value| ScalarValue::Decimal128(value, 38, 2))
+    );
+    eval_lane_outputs(&op, &valid)
+        .expect("lane projection")
+        .unwrap();
+    // An explicit cast must still overflow when the other addend is NULL.
+    let overflow = batch(ScalarValue::Null(DataType::Decimal(8, 2)), 10i128.pow(37));
+    let direct = eval_lane_outputs(&op, &overflow)
+        .expect("explicit decimal cast")
+        .unwrap_err();
+    assert_eq!(direct.code, goose_ir::ErrorCode::Overflow);
+    assert_eq!(
+        op.process(overflow).unwrap_err().code,
+        goose_ir::ErrorCode::Overflow
+    );
 }
 
 #[test]
@@ -749,10 +685,6 @@ fn case_without_else_keeps_only_the_matching_payloads() {
     use ScalarValue::Int64;
     use ScalarValue::Null;
 
-    let _guard = goose_ir::GlobalContext::isolated()
-        .env("GOOSE_EXEC_PRIMITIVES", "1")
-        .build()
-        .enter();
     let schema = Schema::from_fields([
         Field::nullable("p", DataType::Boolean),
         Field::nullable("n", DataType::Int64),

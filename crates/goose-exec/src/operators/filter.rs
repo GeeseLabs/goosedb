@@ -26,14 +26,12 @@ use crate::expr_compile::CompiledProgram;
 use crate::expr_compile::ExprCompiler;
 use crate::expr_eval::eval_filter_with_active;
 use crate::metrics::OperatorMetrics;
-use crate::primitives::lane_ir::LaneFilterEval;
 
 pub struct FilterOp {
     pub predicate: Expr,
     pub compaction_threshold: f64,
     pub metrics: Arc<OperatorMetrics>,
     pub compiled: OnceLock<Option<CompiledProgram>>,
-    pub(crate) lane_filter: OnceLock<Option<LaneFilterEval>>,
 }
 
 impl FilterOp {
@@ -43,7 +41,6 @@ impl FilterOp {
             compaction_threshold,
             metrics,
             compiled: OnceLock::new(),
-            lane_filter: OnceLock::new(),
         }
     }
 
@@ -60,13 +57,7 @@ impl FilterOp {
 
     pub(crate) fn recompile(&mut self, input_schema: &Schema) {
         let schema_arc = Arc::new(input_schema.clone());
-        let program =
-            ExprCompiler::compile_filter_arc(&self.predicate, Arc::clone(&schema_arc), None).ok();
-        self.lane_filter = OnceLock::from(
-            program
-                .as_ref()
-                .and_then(|bound| LaneFilterEval::try_compile(bound, schema_arc)),
-        );
+        let program = ExprCompiler::compile_filter_arc(&self.predicate, schema_arc, None).ok();
         self.compiled = OnceLock::from(program);
     }
 
@@ -118,19 +109,11 @@ impl FilterOp {
 
         let selection = batch.selection.as_ref();
         let compiled = self.compiled_program(&batch.schema);
-        let lane = self
-            .lane_filter
-            .get_or_init(|| LaneFilterEval::try_compile(compiled?, Arc::clone(&batch.schema)));
-        let combined = if let Some(result) =
-            lane.as_ref().and_then(|lf| lf.try_eval(&batch, selection))
-        {
-            result?
-        } else {
+        let combined =
             match compiled.and_then(|program| program.try_eval_filter_trusted(&batch, selection)) {
                 Some(result) => result?,
                 None => eval_filter_with_active(&self.predicate, &batch, selection)?,
-            }
-        };
+            };
         let active = combined.active_count();
         if active == 0 {
             self.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
