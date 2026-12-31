@@ -729,6 +729,12 @@ fn decimal_alignment_keeps_explicit_cast_values_and_errors() {
         }
         // An explicit cast must still overflow when the other addend is NULL.
         let overflow = batch(ScalarValue::Null(DataType::Decimal(8, 2)), 10i128.pow(37));
+        if enabled == "1" {
+            let direct = eval_lane_outputs(&op, &overflow)
+                .expect("explicit decimal cast")
+                .unwrap_err();
+            assert_eq!(direct.code, goose_ir::ErrorCode::Overflow);
+        }
         assert_eq!(
             op.process(overflow).unwrap_err().code,
             goose_ir::ErrorCode::Overflow
