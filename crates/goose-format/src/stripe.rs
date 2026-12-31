@@ -195,8 +195,8 @@ impl ArchivedBlockSpan {
 
 pub const READ_BATCH_ROWS: usize = 65_536;
 pub const MAX_STRIPE_ROWS: usize = 1_048_576;
-const STRIPE_ALIGNMENT: usize = 4096;
-const HARD_MAX_STRIPE_BYTES: usize = 64 << 20;
+pub const STRIPE_ALIGNMENT: usize = 4096;
+pub const HARD_MAX_STRIPE_BYTES: usize = 64 << 20;
 
 impl Default for StripeSizing {
     fn default() -> Self {
@@ -558,6 +558,47 @@ fn encode_column_chunk(
         res.bloom_filter,
         Bytes::from(res.page_index_bytes),
     ))
+}
+
+/// Number of rows sized together before switching to per-row flush checks.
+pub const SIZING_CHUNK_ROWS: usize = STRIPE_ALIGNMENT;
+
+/// Accumulated per-column variable payload and null presence within an open stripe buffer.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct ColumnSize {
+    pub payload: usize,
+    pub has_nulls: bool,
+}
+
+/// Evaluates updated `(total_bytes, largest_column_bytes)` after adding a row slice to an open
+/// stripe buffer.
+pub fn measure_stripe_addition(
+    schema: &GooseSchema,
+    current: &[ColumnSize],
+    next: &mut [ColumnSize],
+    total_rows: usize,
+    added: impl IntoIterator<Item = (usize, bool)>,
+) -> (usize, usize) {
+    let mut total = 0usize;
+    let mut largest_column = 0usize;
+    for (((cur, dst), field), (payload_add, nulls_add)) in current
+        .iter()
+        .zip(next.iter_mut())
+        .zip(&schema.fields)
+        .zip(added)
+    {
+        let payload = cur.payload.saturating_add(payload_add);
+        let has_nulls = cur.has_nulls || nulls_add;
+        *dst = ColumnSize { payload, has_nulls };
+        let validity = if has_nulls { total_rows.div_ceil(8) } else { 0 };
+        let column = field
+            .fixed_bytes(total_rows)
+            .saturating_add(payload)
+            .saturating_add(validity);
+        total = total.saturating_add(column);
+        largest_column = largest_column.max(column);
+    }
+    (total, largest_column)
 }
 
 fn relocate(col: &mut ColumnChunkMeta, base: u64) {

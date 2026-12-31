@@ -24,6 +24,7 @@ use crate::fsst::decode_utf8_fsst_selected_into;
 use crate::paged::BitSlice;
 use crate::paged::ByteViewSink;
 use crate::paged::ConstantRaw;
+use crate::paged::DecodedPageOffsets;
 use crate::paged::DecodedShreddedVariantPage;
 use crate::paged::IntKind;
 use crate::paged::PageDecodeScratch;
@@ -50,6 +51,7 @@ use crate::paged::decode_plain_bytes_selected_into;
 use crate::paged::decode_plain_fixed_into;
 use crate::paged::decode_shredded_variant_page;
 use crate::paged::gather_byte_stream_split_into;
+use crate::paged::parse_plain_bytes_header;
 use crate::schema::GooseField;
 use crate::schema::GooseLogicalType;
 use crate::schema::PhysicalType;
@@ -79,6 +81,13 @@ trait Int64Filler {
 }
 
 impl IntSliceOut<'_> {
+    /// Populates the slice from signed `i64` values (converting timestamps from nanoseconds to
+    /// microseconds and widening narrow decimals to `i128`).
+    pub fn fill_from_i64(&mut self, vals: &[i64]) {
+        self.apply(&SliceI64Filler(vals))
+            .expect("infallible slice fill");
+    }
+
     fn apply(&mut self, filler: &impl Int64Filler) -> Result<(), FormatError> {
         match self {
             Self::I8(out) => filler.fill(out, |v| v as i8),
@@ -220,8 +229,6 @@ pub trait PageDecodeOutput {
         &mut self,
         value: ConstantRaw<'_>,
         rows: usize,
-        field: &GooseField,
-        int_kind: Option<IntKind>,
         nulls: Option<Vec<u64>>,
     ) -> Result<Self::Output, FormatError>;
 
@@ -324,6 +331,54 @@ pub trait PageDecodeOutput {
         num_rows: usize,
         active_rows: Option<&[u32]>,
     ) -> Result<Self::Output, FormatError>;
+}
+
+/// Decodes a `PforFastLanes1024` integer body (full or `active_rows`) into `out`.
+pub fn decode_pfor_with_output<O: PageDecodeOutput>(
+    body: &[u8],
+    num_rows: usize,
+    active_rows: Option<&[u32]>,
+    kind: IntKind,
+    nulls: Option<Vec<u64>>,
+    out: &mut O,
+) -> Result<O::Output, FormatError> {
+    let out_rows = active_rows.map_or(num_rows, <[u32]>::len);
+    let filler = PforFiller {
+        body,
+        num_rows,
+        active_rows,
+    };
+    out.int_kind_fill(kind, out_rows, nulls, |dst| dst.apply(&filler))
+}
+
+/// Decodes an `Fsst` UTF-8 body (full or `active_rows`) into `out`.
+pub fn decode_utf8_fsst_with_output<O: PageDecodeOutput>(
+    body: &[u8],
+    num_rows: usize,
+    active_rows: Option<&[u32]>,
+    nulls: Option<Vec<u64>>,
+    fsst: &FsstTable,
+    tmp_u64: &mut Vec<u64>,
+    out: &mut O,
+) -> Result<O::Output, FormatError> {
+    let out_rows = active_rows.map_or(num_rows, <[u32]>::len);
+    let null_words = nulls.clone();
+    let null_slice = null_words
+        .as_deref()
+        .map(|w| BitSlice::from_raw_parts(w, 0, out_rows));
+    out.utf8_with_sink(out_rows, nulls, |sink| {
+        let mut slab = Vec::new();
+        let out_pos = match active_rows {
+            None => {
+                decode_utf8_fsst_into(body, num_rows, null_slice, fsst, tmp_u64, &mut slab, sink)?
+            }
+            Some(rows) => decode_utf8_fsst_selected_into(
+                body, num_rows, null_slice, rows, fsst, tmp_u64, &mut slab, sink,
+            )?,
+        };
+        slab.truncate(out_pos);
+        Ok(((!slab.is_empty()).then_some(slab), false))
+    })
 }
 
 /// Decodes a `ByteStreamSplit` page body (full or `active_rows`) into `out`.
@@ -589,7 +644,74 @@ pub fn decode_plain_page_with_output<O: PageDecodeOutput>(
     }
 }
 
-/// Decodes a standard (non-`SubBlocks`, non-split-offsets) `.goose` page into `out`.
+/// Zero-copy decoder for an owned decompressed `PageEncoding::Plain` Utf8/Binary/Variant page.
+pub fn decode_plain_bytes_owned_with_output<O: PageDecodeOutput>(
+    raw: Vec<u8>,
+    num_rows: usize,
+    field: &GooseField,
+    scratch: &mut PageDecodeScratch,
+    out: &mut O,
+) -> Result<O::Output, FormatError> {
+    let is_utf8 = match (field.physical_type, &field.logical_type) {
+        (PhysicalType::Binary, GooseLogicalType::Utf8) => true,
+        (PhysicalType::Binary, GooseLogicalType::None) => false,
+        (PhysicalType::Binary, GooseLogicalType::Variant) => {
+            let (nulls, body_start, all_null) = decode_null_header_words(&raw, num_rows)?;
+            if all_null {
+                return Ok(out.all_null(num_rows, field, false));
+            }
+            return out.variant_plain(
+                &raw[body_start..],
+                num_rows,
+                nulls,
+                None,
+                &mut scratch.tmp_u64,
+            );
+        }
+        _ => exn::bail!(FormatError::data_corruption(
+            "Plain owned byte decoder called on non-bytes column"
+        )),
+    };
+    let (nulls, body_start, all_null) = decode_null_header_words(&raw, num_rows)?;
+    if all_null {
+        return Ok(out.all_null(num_rows, field, false));
+    }
+    let (_, _, data_start) = parse_plain_bytes_header(&raw[body_start..], num_rows)?;
+    let slab_base = body_start + data_start;
+    let null_words = nulls.clone();
+    let null_slice = null_words
+        .as_deref()
+        .map(|w| BitSlice::from_raw_parts(w, 0, num_rows));
+    if is_utf8 {
+        out.utf8_with_sink(num_rows, nulls, |sink| {
+            let (_, used_slab, is_ascii) = decode_plain_bytes_into(
+                &raw[body_start..],
+                slab_base,
+                num_rows,
+                null_slice,
+                true,
+                &mut scratch.tmp_u64,
+                sink,
+            )?;
+            Ok((used_slab.then_some(raw), is_ascii))
+        })
+    } else {
+        out.binary_with_sink(num_rows, nulls, |sink| {
+            let (_, used_slab, _) = decode_plain_bytes_into(
+                &raw[body_start..],
+                slab_base,
+                num_rows,
+                null_slice,
+                false,
+                &mut scratch.tmp_u64,
+                sink,
+            )?;
+            Ok(used_slab.then_some(raw))
+        })
+    }
+}
+
+/// Decodes a `.goose` page (including split-stream `GOF1` offsets pages) into `out`.
 #[expect(
     clippy::too_many_arguments,
     reason = "Avoids heap wrapper structs on the core page decode hot path"
@@ -602,6 +724,7 @@ pub fn decode_page_with_output<O: PageDecodeOutput>(
     emit_narrow_i64: bool,
     dict_len: Option<usize>,
     fsst: Option<&FsstTable>,
+    page_offsets: Option<&DecodedPageOffsets>,
     active_rows: Option<&[u32]>,
     scratch: &mut PageDecodeScratch,
     out: &mut O,
@@ -619,6 +742,98 @@ pub fn decode_page_with_output<O: PageDecodeOutput>(
         let decoded =
             decode_shredded_variant_page(raw, num_rows, active_rows, &mut scratch.tmp_u64)?;
         return out.variant_shredded(decoded, num_rows, active_rows);
+    }
+
+    if let Some(po) = page_offsets {
+        match encoding {
+            PageEncoding::Plain
+                if physical_type == PhysicalType::Binary
+                    && matches!(
+                        field.logical_type,
+                        GooseLogicalType::Utf8 | GooseLogicalType::None
+                    ) =>
+            {
+                if po.all_null {
+                    return Ok(out.all_null(out_rows, field, false));
+                }
+                let nulls = po.gather_null_words(active_rows);
+                let null_words = nulls.clone();
+                let null_slice = null_words
+                    .as_deref()
+                    .map(|w| BitSlice::from_raw_parts(w, 0, out_rows));
+                if po.is_utf8 {
+                    return out.utf8_with_sink(out_rows, nulls, |sink| match active_rows {
+                        None => {
+                            let (used_slab, is_ascii) = po.decode_plain_payload_into(raw, sink)?;
+                            Ok((used_slab.then(|| raw.to_vec()), is_ascii))
+                        }
+                        Some(rows) => {
+                            let mut slab = Vec::new();
+                            let is_ascii = po.decode_plain_payload_selected_into(
+                                raw, rows, null_slice, &mut slab, sink,
+                            )?;
+                            Ok(((!slab.is_empty()).then_some(slab), is_ascii))
+                        }
+                    });
+                }
+                return out.binary_with_sink(out_rows, nulls, |sink| match active_rows {
+                    None => {
+                        let (used_slab, _) = po.decode_plain_payload_into(raw, sink)?;
+                        Ok(used_slab.then(|| raw.to_vec()))
+                    }
+                    Some(rows) => {
+                        let mut slab = Vec::new();
+                        let _ = po.decode_plain_payload_selected_into(
+                            raw, rows, null_slice, &mut slab, sink,
+                        )?;
+                        Ok((!slab.is_empty()).then_some(slab))
+                    }
+                });
+            }
+            PageEncoding::Fsst => {
+                if field.logical_type != GooseLogicalType::Utf8 {
+                    exn::bail!(FormatError::data_corruption("FSST page on non-Utf8 column"));
+                }
+                if po.all_null {
+                    return Ok(out.all_null(out_rows, field, false));
+                }
+                let tbl = fsst.ok_or_else(|| {
+                    FormatError::data_corruption("Missing FSST table for FSST page")
+                })?;
+                let nulls = po.gather_null_words(active_rows);
+                let null_words = nulls.clone();
+                let null_slice = null_words
+                    .as_deref()
+                    .map(|w| BitSlice::from_raw_parts(w, 0, out_rows));
+                return out.utf8_with_sink(out_rows, nulls, |sink| {
+                    let mut slab = Vec::new();
+                    let out_pos = match active_rows {
+                        None => decode_utf8_fsst_into(
+                            raw,
+                            num_rows,
+                            null_slice,
+                            tbl,
+                            &mut scratch.tmp_u64,
+                            &mut slab,
+                            sink,
+                        )?,
+                        Some(rows) => decode_utf8_fsst_selected_into(
+                            raw,
+                            num_rows,
+                            null_slice,
+                            rows,
+                            tbl,
+                            &mut scratch.tmp_u64,
+                            &mut slab,
+                            sink,
+                        )?,
+                    };
+                    slab.truncate(out_pos);
+                    Ok(((!slab.is_empty()).then_some(slab), false))
+                });
+            }
+            _ => {}
+        }
     }
 
     let (nulls, body_start, all_null) = match active_rows {
@@ -640,8 +855,8 @@ pub fn decode_page_with_output<O: PageDecodeOutput>(
 
     match encoding {
         PageEncoding::Constant => {
-            let val = decode_constant_raw(body, physical_type, &field.logical_type)?;
-            out.constant(val, out_rows, &effective_field, int_kind, nulls)
+            let val = decode_constant_raw(body, physical_type, &field.logical_type, int_kind)?;
+            out.constant(val, out_rows, nulls)
         }
         PageEncoding::DictBitPack => {
             let dlen = dict_len.ok_or_else(|| {
@@ -671,12 +886,7 @@ pub fn decode_page_with_output<O: PageDecodeOutput>(
         PageEncoding::PforFastLanes1024 => {
             let kind = int_kind
                 .ok_or_else(|| FormatError::data_corruption("PFOR page on non-integer type"))?;
-            let filler = PforFiller {
-                body,
-                num_rows,
-                active_rows,
-            };
-            out.int_kind_fill(kind, out_rows, nulls, |dst| dst.apply(&filler))
+            decode_pfor_with_output(body, num_rows, active_rows, kind, nulls, out)
         }
         PageEncoding::AlpFloat => match &field.logical_type {
             GooseLogicalType::Float { bit_width: 32 } => {
@@ -716,36 +926,15 @@ pub fn decode_page_with_output<O: PageDecodeOutput>(
             }
             let tbl = fsst
                 .ok_or_else(|| FormatError::data_corruption("Missing FSST table for FSST page"))?;
-            let null_words = nulls.clone();
-            let null_slice = null_words
-                .as_deref()
-                .map(|w| BitSlice::from_raw_parts(w, 0, out_rows));
-            out.utf8_with_sink(out_rows, nulls, |sink| {
-                let mut slab = Vec::new();
-                let out_pos = match active_rows {
-                    None => decode_utf8_fsst_into(
-                        body,
-                        num_rows,
-                        null_slice,
-                        tbl,
-                        &mut scratch.tmp_u64,
-                        &mut slab,
-                        sink,
-                    )?,
-                    Some(rows) => decode_utf8_fsst_selected_into(
-                        body,
-                        num_rows,
-                        null_slice,
-                        rows,
-                        tbl,
-                        &mut scratch.tmp_u64,
-                        &mut slab,
-                        sink,
-                    )?,
-                };
-                slab.truncate(out_pos);
-                Ok(((!slab.is_empty()).then_some(slab), false))
-            })
+            decode_utf8_fsst_with_output(
+                body,
+                num_rows,
+                active_rows,
+                nulls,
+                tbl,
+                &mut scratch.tmp_u64,
+                out,
+            )
         }
         PageEncoding::Plain => decode_plain_page_with_output(
             body,

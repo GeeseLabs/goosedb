@@ -52,7 +52,7 @@ use crate::goose_db::GooseFileView;
 use crate::goose_db::catalog;
 use crate::goose_db::catalog::ColumnViewStatsExt as _;
 use crate::goose_db::catalog::MergedColumnSummary;
-use crate::goose_db::codec::error::FormatResultExt as _;
+use crate::goose_db::codec::schema::FormatResultExt as _;
 use crate::goose_db::fsst::FsstTable;
 use crate::goose_db::paged::OffsetsBlock;
 use crate::goose_db::paged::PageDecodeScratch;

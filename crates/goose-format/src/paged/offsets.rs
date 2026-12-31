@@ -25,7 +25,11 @@ use bytes::Bytes;
 use exn::Result;
 
 use crate::FormatError;
+use crate::paged::BitSlice;
+use crate::paged::ByteViewSink;
+use crate::paged::INLINE_VIEW_MAX;
 use crate::paged::PageCodec;
+use crate::paged::SelectionWords;
 use crate::paged::bitpack::PageDecompressor;
 use crate::paged::bitpack::StripeDecomp;
 use crate::paged::bitpack::ValidityMask;
@@ -35,6 +39,10 @@ use crate::paged::bitpack::decode_null_header_mask;
 use crate::paged::bitpack::encode_null_header_with;
 use crate::paged::bitpack::pack_u64_lanes;
 use crate::paged::bitpack::unpack_u64_lanes;
+use crate::paged::words_from_le_bytes;
+use crate::pruning::FormatCmpOp;
+use crate::pruning::FormatPredicate;
+use crate::pruning::FormatScalarRef;
 
 pub(crate) const OFFSETS_MAGIC: &[u8; 4] = b"GOF1";
 pub(crate) const OFFSETS_VERSION: u16 = 1;
@@ -596,4 +604,602 @@ pub struct DecodedPageOffsets {
     pub all_null: bool,
     pub nulls: Option<ValidityMask>,
     pub kind: OffsetsPageKind,
+}
+
+/// Output of `DecodedPageOffsets::eval_length` without depending on `goose-vector`.
+pub enum OffsetsLengthOut {
+    AllNull {
+        rows: usize,
+    },
+    Constant {
+        value: i32,
+        rows: usize,
+        nulls: Option<Vec<u64>>,
+    },
+    Flat {
+        values: Vec<i32>,
+        nulls: Option<Vec<u64>>,
+    },
+}
+
+/// Output of `DecodedPageOffsets::eval_is_empty` / `eval_is_null`.
+pub enum OffsetsBoolOut {
+    AllNull {
+        rows: usize,
+    },
+    Constant {
+        value: bool,
+        rows: usize,
+        nulls: Option<Vec<u64>>,
+    },
+    Flat {
+        words: Vec<u64>,
+        rows: usize,
+        nulls: Option<Vec<u64>>,
+    },
+}
+
+fn build_split_plain_into(
+    payload: &[u8],
+    byte_lens: &[u32],
+    has_nulls: bool,
+    is_valid: impl Fn(usize) -> bool,
+    is_utf8: bool,
+    claimed_ascii: bool,
+    sink: &mut impl ByteViewSink,
+) -> Result<(bool, bool), FormatError> {
+    let total: usize = byte_lens
+        .iter()
+        .try_fold(0usize, |acc, &l| acc.checked_add(l as usize))
+        .ok_or_else(|| {
+            FormatError::data_corruption("Goose split-stream payload length overflow")
+        })?;
+    if total != payload.len() {
+        exn::bail!(FormatError::data_corruption(
+            "Goose split-stream Plain payload length mismatch"
+        ));
+    }
+    let payload_is_ascii = payload.is_ascii();
+    if is_utf8 && claimed_ascii && !payload_is_ascii {
+        exn::bail!(FormatError::data_corruption(
+            "Goose offsets claimed ASCII page but payload contains non-ASCII bytes"
+        ));
+    }
+    let utf8_mode: u8 = if !is_utf8 || payload_is_ascii {
+        0
+    } else if !has_nulls {
+        std::str::from_utf8(payload)
+            .map_err(|_| FormatError::data_corruption("Invalid UTF-8 in Goose page"))?;
+        1
+    } else {
+        2
+    };
+    let mut used_slab = false;
+    let mut pos = 0usize;
+    if !has_nulls && utf8_mode == 0 {
+        for &l in byte_lens {
+            let end = pos + l as usize;
+            let slice = &payload[pos..end];
+            if slice.len() <= INLINE_VIEW_MAX {
+                sink.push_inline(slice);
+            } else {
+                used_slab = true;
+                let off = u32::try_from(pos)
+                    .map_err(|_| FormatError::overflow("Plain string buffer offset exceeds u32"))?;
+                sink.push_out_of_line(slice, off)?;
+            }
+            pos = end;
+        }
+    } else {
+        for (i, &l) in byte_lens.iter().enumerate() {
+            let end = pos + l as usize;
+            if has_nulls && !is_valid(i) {
+                sink.push_null();
+                pos = end;
+                continue;
+            }
+            if utf8_mode == 1 {
+                if end < payload.len() && (payload[end] & 0xC0) == 0x80 {
+                    exn::bail!(FormatError::data_corruption("Invalid UTF-8 in Goose page"));
+                }
+            } else if utf8_mode == 2 && std::str::from_utf8(&payload[pos..end]).is_err() {
+                exn::bail!(FormatError::data_corruption("Invalid UTF-8 in Goose page"));
+            }
+            let slice = &payload[pos..end];
+            if slice.len() <= INLINE_VIEW_MAX {
+                sink.push_inline(slice);
+            } else {
+                used_slab = true;
+                let off = u32::try_from(pos)
+                    .map_err(|_| FormatError::overflow("Plain string buffer offset exceeds u32"))?;
+                sink.push_out_of_line(slice, off)?;
+            }
+            pos = end;
+        }
+    }
+    Ok((used_slab, is_utf8 && utf8_mode == 0))
+}
+
+impl DecodedPageOffsets {
+    /// Gathers validity words for all rows or sorted `active_rows`, returning `None` if all valid.
+    pub fn gather_null_words(&self, active_rows: Option<&[u32]>) -> Option<Vec<u64>> {
+        let bm = self.nulls.as_ref()?;
+        match active_rows {
+            None => Some(words_from_le_bytes(bm.as_bytes(), bm.len())),
+            Some(rows) => {
+                let mut words = vec![0u64; rows.len().div_ceil(64)];
+                let mut any_null = false;
+                for (slot, &r) in rows.iter().enumerate() {
+                    if bm.is_set(r as usize) {
+                        words[slot >> 6] |= 1u64 << (slot & 63);
+                    } else {
+                        any_null = true;
+                    }
+                }
+                any_null.then_some(words)
+            }
+        }
+    }
+
+    /// Gathers validity words for sub-block slice `row_start..row_start + row_count`.
+    pub fn sub_block_null_words(&self, row_start: usize, row_count: usize) -> Option<Vec<u64>> {
+        let bm = self.nulls.as_ref()?;
+        let mut words = vec![0u64; row_count.div_ceil(64)];
+        let mut any_null = false;
+        for slot in 0..row_count {
+            if bm.is_set(row_start + slot) {
+                words[slot >> 6] |= 1u64 << (slot & 63);
+            } else {
+                any_null = true;
+            }
+        }
+        any_null.then_some(words)
+    }
+
+    /// Evaluates `LENGTH` / `OCTET_LENGTH` directly from offsets without touching payload pages.
+    pub fn eval_length(
+        &self,
+        char_length: bool,
+        active_rows: Option<&[u32]>,
+    ) -> Result<OffsetsLengthOut, FormatError> {
+        let out_rows = active_rows.map_or(self.num_rows, <[u32]>::len);
+        let to_i32 = |n: u32| -> Result<i32, FormatError> {
+            i32::try_from(n).map_err(|_| FormatError::overflow("String length exceeds INT").into())
+        };
+        if self.all_null {
+            return Ok(OffsetsLengthOut::AllNull { rows: out_rows });
+        }
+        match &self.kind {
+            OffsetsPageKind::AllNull => Ok(OffsetsLengthOut::AllNull { rows: out_rows }),
+            OffsetsPageKind::Constant {
+                byte_len,
+                utf8_delta,
+            } => {
+                let value = if char_length && self.is_utf8 {
+                    to_i32(*byte_len - *utf8_delta)?
+                } else {
+                    to_i32(*byte_len)?
+                };
+                Ok(OffsetsLengthOut::Constant {
+                    value,
+                    rows: out_rows,
+                    nulls: self.gather_null_words(active_rows),
+                })
+            }
+            OffsetsPageKind::Variable {
+                byte_lens,
+                utf8_deltas,
+            } => {
+                let nulls = self.gather_null_words(active_rows);
+                let mut values = Vec::with_capacity(out_rows);
+                let use_delta = char_length && self.is_utf8 && !self.is_ascii;
+                match (
+                    active_rows,
+                    use_delta.then_some(utf8_deltas.as_deref()).flatten(),
+                ) {
+                    (None, None) => {
+                        for &bl in byte_lens {
+                            values.push(to_i32(bl)?);
+                        }
+                    }
+                    (None, Some(deltas)) => {
+                        for (&bl, &dl) in byte_lens.iter().zip(deltas) {
+                            values.push(to_i32(bl - dl)?);
+                        }
+                    }
+                    (Some(rows), None) => {
+                        for &r in rows {
+                            values.push(to_i32(byte_lens[r as usize])?);
+                        }
+                    }
+                    (Some(rows), Some(deltas)) => {
+                        for &r in rows {
+                            let i = r as usize;
+                            values.push(to_i32(byte_lens[i] - deltas[i])?);
+                        }
+                    }
+                }
+                Ok(OffsetsLengthOut::Flat { values, nulls })
+            }
+        }
+    }
+
+    /// Evaluates `col = ''` (`negated = false`) or `col <> ''` (`negated = true`).
+    pub fn eval_is_empty(&self, negated: bool, active_rows: Option<&[u32]>) -> OffsetsBoolOut {
+        let out_rows = active_rows.map_or(self.num_rows, <[u32]>::len);
+        if self.all_null {
+            return OffsetsBoolOut::AllNull { rows: out_rows };
+        }
+        match &self.kind {
+            OffsetsPageKind::AllNull => OffsetsBoolOut::AllNull { rows: out_rows },
+            OffsetsPageKind::Constant { byte_len, .. } => OffsetsBoolOut::Constant {
+                value: (*byte_len == 0) ^ negated,
+                rows: out_rows,
+                nulls: self.gather_null_words(active_rows),
+            },
+            OffsetsPageKind::Variable { byte_lens, .. } => {
+                let nulls = self.gather_null_words(active_rows);
+                let mut words = vec![0u64; out_rows.div_ceil(64)];
+                match active_rows {
+                    None => {
+                        for (i, &bl) in byte_lens.iter().enumerate() {
+                            if (bl == 0) ^ negated {
+                                words[i >> 6] |= 1u64 << (i & 63);
+                            }
+                        }
+                    }
+                    Some(rows) => {
+                        for (slot, &r) in rows.iter().enumerate() {
+                            if (byte_lens[r as usize] == 0) ^ negated {
+                                words[slot >> 6] |= 1u64 << (slot & 63);
+                            }
+                        }
+                    }
+                }
+                OffsetsBoolOut::Flat {
+                    words,
+                    rows: out_rows,
+                    nulls,
+                }
+            }
+        }
+    }
+
+    /// Evaluates `col IS NULL` (`negated = false`) or `col IS NOT NULL` (`negated = true`).
+    pub fn eval_is_null(&self, negated: bool, active_rows: Option<&[u32]>) -> OffsetsBoolOut {
+        let out_rows = active_rows.map_or(self.num_rows, <[u32]>::len);
+        if self.all_null {
+            return OffsetsBoolOut::Constant {
+                value: !negated,
+                rows: out_rows,
+                nulls: None,
+            };
+        }
+        let Some(bm) = &self.nulls else {
+            return OffsetsBoolOut::Constant {
+                value: negated,
+                rows: out_rows,
+                nulls: None,
+            };
+        };
+        let mut words = vec![0u64; out_rows.div_ceil(64)];
+        match active_rows {
+            None => {
+                for i in 0..self.num_rows {
+                    if bm.is_set(i) == negated {
+                        words[i >> 6] |= 1u64 << (i & 63);
+                    }
+                }
+            }
+            Some(rows) => {
+                for (slot, &r) in rows.iter().enumerate() {
+                    if bm.is_set(r as usize) == negated {
+                        words[slot >> 6] |= 1u64 << (slot & 63);
+                    }
+                }
+            }
+        }
+        OffsetsBoolOut::Flat {
+            words,
+            rows: out_rows,
+            nulls: None,
+        }
+    }
+
+    /// Evaluates offsets-only empty/null predicates directly into [`SelectionWords`].
+    pub fn eval_empty_predicates(
+        &self,
+        preds: &[FormatPredicate<'_>],
+        initial_active: Option<BitSlice<'_>>,
+    ) -> Option<SelectionWords> {
+        let is_empty_lit = |lit: FormatScalarRef<'_>| match (self.is_utf8, lit) {
+            (true, FormatScalarRef::Utf8(s)) => s.is_empty(),
+            (false, FormatScalarRef::Binary(b)) => b.is_empty(),
+            _ => false,
+        };
+        let supported = !preds.is_empty()
+            && preds.iter().all(|p| match p {
+                FormatPredicate::IsNull | FormatPredicate::IsNotNull => true,
+                FormatPredicate::Cmp { lit, .. } => is_empty_lit(*lit),
+                FormatPredicate::InSet(vals) => {
+                    !vals.is_empty() && vals.iter().all(|v| v.is_null() || is_empty_lit(*v))
+                }
+                _ => false,
+            });
+        if !supported {
+            return None;
+        }
+        let n = self.num_rows;
+        let mut words = vec![0u64; n.div_ceil(64)];
+        for r in 0..n {
+            if initial_active.is_some_and(|a| !a.is_set(r)) {
+                continue;
+            }
+            let is_valid = !self.all_null && self.nulls.as_ref().is_none_or(|bm| bm.is_set(r));
+            let bl = if is_valid {
+                match &self.kind {
+                    OffsetsPageKind::AllNull => 0,
+                    OffsetsPageKind::Constant { byte_len, .. } => *byte_len,
+                    OffsetsPageKind::Variable { byte_lens, .. } => byte_lens[r],
+                }
+            } else {
+                0
+            };
+            let mut keep = true;
+            for pred in preds {
+                let pass = match pred {
+                    FormatPredicate::IsNull => !is_valid,
+                    FormatPredicate::IsNotNull => is_valid,
+                    FormatPredicate::Cmp { op, .. } => {
+                        if !is_valid {
+                            false
+                        } else {
+                            match op {
+                                FormatCmpOp::Eq | FormatCmpOp::LtEq => bl == 0,
+                                FormatCmpOp::NotEq | FormatCmpOp::Gt => bl != 0,
+                                FormatCmpOp::Lt => false,
+                                FormatCmpOp::GtEq => true,
+                            }
+                        }
+                    }
+                    FormatPredicate::InSet(vals) => {
+                        is_valid && vals.iter().any(|v| is_empty_lit(*v)) && bl == 0
+                    }
+                    _ => false,
+                };
+                if !pass {
+                    keep = false;
+                    break;
+                }
+            }
+            if keep {
+                words[r >> 6] |= 1u64 << (r & 63);
+            }
+        }
+        Some(SelectionWords::from_words(words, n))
+    }
+
+    /// Evaluates fast `Int32` length comparisons/BETWEEN/NULL predicates directly on offsets,
+    /// returning `Ok(None)` when any predicate requires materialized evaluation.
+    pub fn eval_length_predicates_fast(
+        &self,
+        char_length: bool,
+        preds: &[FormatPredicate<'_>],
+        initial_active: Option<BitSlice<'_>>,
+    ) -> Result<Option<SelectionWords>, FormatError> {
+        let fast_only = preds.iter().all(|p| match p {
+            FormatPredicate::IsNull | FormatPredicate::IsNotNull => true,
+            FormatPredicate::Cmp { lit, .. } => matches!(lit, FormatScalarRef::Int32(_)),
+            FormatPredicate::Between { low, high } => {
+                matches!(
+                    (low, high),
+                    (FormatScalarRef::Int32(_), FormatScalarRef::Int32(_))
+                )
+            }
+            _ => false,
+        });
+        if !fast_only {
+            return Ok(None);
+        }
+        let n = self.num_rows;
+        let use_delta = char_length && self.is_utf8 && !self.is_ascii;
+        let mut words = vec![0u64; n.div_ceil(64)];
+        for r in 0..n {
+            if initial_active.is_some_and(|a| !a.is_set(r)) {
+                continue;
+            }
+            let is_valid = !self.all_null && self.nulls.as_ref().is_none_or(|bm| bm.is_set(r));
+            let val_opt = if is_valid {
+                let raw_len = match &self.kind {
+                    OffsetsPageKind::AllNull => 0,
+                    OffsetsPageKind::Constant {
+                        byte_len,
+                        utf8_delta,
+                    } => {
+                        if use_delta {
+                            *byte_len - *utf8_delta
+                        } else {
+                            *byte_len
+                        }
+                    }
+                    OffsetsPageKind::Variable {
+                        byte_lens,
+                        utf8_deltas,
+                    } => match use_delta.then_some(utf8_deltas.as_deref()).flatten() {
+                        Some(deltas) => byte_lens[r] - deltas[r],
+                        None => byte_lens[r],
+                    },
+                };
+                Some(
+                    i32::try_from(raw_len)
+                        .map_err(|_| FormatError::overflow("String length exceeds INT"))?,
+                )
+            } else {
+                None
+            };
+            let mut keep = true;
+            for pred in preds {
+                let pass = match pred {
+                    FormatPredicate::IsNull => val_opt.is_none(),
+                    FormatPredicate::IsNotNull => val_opt.is_some(),
+                    FormatPredicate::Cmp {
+                        op,
+                        lit: FormatScalarRef::Int32(rhs),
+                    } => val_opt.is_some_and(|lhs| match op {
+                        FormatCmpOp::Eq => lhs == *rhs,
+                        FormatCmpOp::NotEq => lhs != *rhs,
+                        FormatCmpOp::Lt => lhs < *rhs,
+                        FormatCmpOp::LtEq => lhs <= *rhs,
+                        FormatCmpOp::Gt => lhs > *rhs,
+                        FormatCmpOp::GtEq => lhs >= *rhs,
+                    }),
+                    FormatPredicate::Between {
+                        low: FormatScalarRef::Int32(lo),
+                        high: FormatScalarRef::Int32(hi),
+                    } => val_opt.is_some_and(|lhs| lhs >= *lo && lhs <= *hi),
+                    _ => false,
+                };
+                if !pass {
+                    keep = false;
+                    break;
+                }
+            }
+            if keep {
+                words[r >> 6] |= 1u64 << (r & 63);
+            }
+        }
+        Ok(Some(SelectionWords::from_words(words, n)))
+    }
+
+    /// Decodes a full split-stream `Plain` payload into `sink`, returning `(used_slab, is_ascii)`.
+    pub fn decode_plain_payload_into(
+        &self,
+        payload: &[u8],
+        sink: &mut impl ByteViewSink,
+    ) -> Result<(bool, bool), FormatError> {
+        let OffsetsPageKind::Variable { byte_lens, .. } = &self.kind else {
+            exn::bail!(FormatError::data_corruption(
+                "Expected Variable offsets record for split-stream Plain page"
+            ));
+        };
+        build_split_plain_into(
+            payload,
+            byte_lens,
+            self.nulls.is_some(),
+            |i| self.nulls.as_ref().is_none_or(|bm| bm.is_set(i)),
+            self.is_utf8,
+            self.is_ascii,
+            sink,
+        )
+    }
+
+    /// Selectively decodes sorted `active_rows` from a split-stream `Plain` payload into `slab`
+    /// + `sink`, returning `is_ascii`.
+    pub fn decode_plain_payload_selected_into(
+        &self,
+        payload: &[u8],
+        active_rows: &[u32],
+        selected_nulls: Option<BitSlice<'_>>,
+        slab: &mut Vec<u8>,
+        sink: &mut impl ByteViewSink,
+    ) -> Result<bool, FormatError> {
+        let OffsetsPageKind::Variable { byte_lens, .. } = &self.kind else {
+            exn::bail!(FormatError::data_corruption(
+                "Expected Variable offsets record for split-stream Plain page"
+            ));
+        };
+        let total: usize = byte_lens
+            .iter()
+            .try_fold(0usize, |acc, &l| acc.checked_add(l as usize))
+            .ok_or_else(|| {
+                FormatError::data_corruption("Goose split-stream payload length overflow")
+            })?;
+        if total != payload.len() {
+            exn::bail!(FormatError::data_corruption(
+                "Goose split-stream Plain payload length mismatch"
+            ));
+        }
+        let max_row = active_rows
+            .iter()
+            .copied()
+            .max()
+            .map_or(0, |r| r as usize + 1);
+        if max_row > byte_lens.len() {
+            exn::bail!(FormatError::data_corruption(
+                "Goose selective row index out of bounds"
+            ));
+        }
+        let mut starts = Vec::with_capacity(max_row);
+        let mut acc = 0usize;
+        for &l in &byte_lens[..max_row] {
+            starts.push(acc);
+            acc += l as usize;
+        }
+        let payload_is_ascii = !self.is_utf8 || payload.is_ascii();
+        if self.is_utf8 && self.is_ascii && !payload_is_ascii {
+            exn::bail!(FormatError::data_corruption(
+                "Goose offsets claimed ASCII page but payload contains non-ASCII bytes"
+            ));
+        }
+        let mut out_ascii = self.is_utf8;
+        for (out_idx, &r) in active_rows.iter().enumerate() {
+            if selected_nulls.is_some_and(|n| !n.is_set(out_idx)) {
+                sink.push_null();
+                continue;
+            }
+            let row = r as usize;
+            let start = starts[row];
+            let slice = &payload[start..start + byte_lens[row] as usize];
+            if !payload_is_ascii {
+                if std::str::from_utf8(slice).is_err() {
+                    exn::bail!(FormatError::data_corruption("Invalid UTF-8 in Goose page"));
+                }
+                if out_ascii && !slice.is_ascii() {
+                    out_ascii = false;
+                }
+            }
+            if slice.len() <= INLINE_VIEW_MAX {
+                sink.push_inline(slice);
+            } else {
+                let off = u32::try_from(slab.len()).map_err(|_| {
+                    FormatError::overflow("Selective string buffer offset exceeds u32")
+                })?;
+                slab.extend_from_slice(slice);
+                sink.push_out_of_line(slice, off)?;
+            }
+        }
+        Ok(out_ascii)
+    }
+
+    /// Decodes a split-stream `SubBlocks` slice `row_start..row_start + row_count` into `sink`,
+    /// returning `(used_slab, is_ascii)`.
+    pub fn decode_sub_block_payload_into(
+        &self,
+        payload: &[u8],
+        row_start: usize,
+        row_count: usize,
+        sub_nulls: Option<BitSlice<'_>>,
+        sink: &mut impl ByteViewSink,
+    ) -> Result<(bool, bool), FormatError> {
+        let row_end = row_start
+            .checked_add(row_count)
+            .filter(|&e| e <= self.num_rows)
+            .ok_or_else(|| {
+                FormatError::data_corruption("Goose sub-block row range out of bounds")
+            })?;
+        let OffsetsPageKind::Variable { byte_lens, .. } = &self.kind else {
+            exn::bail!(FormatError::data_corruption(
+                "Expected Variable offsets record for split-stream SubBlocks page"
+            ));
+        };
+        build_split_plain_into(
+            payload,
+            &byte_lens[row_start..row_end],
+            sub_nulls.is_some(),
+            |i| sub_nulls.is_none_or(|bm| bm.is_set(i)),
+            self.is_utf8,
+            self.is_ascii,
+            sink,
+        )
+    }
 }

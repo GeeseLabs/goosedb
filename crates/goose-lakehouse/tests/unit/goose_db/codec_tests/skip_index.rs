@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod tests {
+    use goose_format::skip_index::build_page_dict_masks_with;
     use goose_format::skip_index::pages_with_selected_codes;
     use goose_format::test_utils::MAX_BLOOM_KEYS;
     use goose_format::test_utils::MAX_PAGE_DICT_MASK_CODES;
@@ -24,11 +25,24 @@ mod tests {
     use goose_lakehouse::test_utils::goose_db::codec::bloom_can_prune;
     use goose_lakehouse::test_utils::goose_db::codec::bloom_excludes;
     use goose_lakehouse::test_utils::goose_db::codec::build_flat_bloom;
-    use goose_lakehouse::test_utils::goose_db::codec::build_page_dict_masks;
     use goose_lakehouse::test_utils::goose_db::codec::predicates_reject_nulls;
     use goose_vector::Bitmap;
     use goose_vector::FlatVector;
     use goose_vector::Vector;
+
+    fn build_page_dict_masks(
+        codes: &[u32],
+        nulls: Option<&Bitmap>,
+        page_rows: usize,
+        dict_len: usize,
+    ) -> Option<bytes::Bytes> {
+        build_page_dict_masks_with(
+            codes,
+            |row| nulls.is_none_or(|b| b.is_set(row)),
+            page_rows,
+            dict_len,
+        )
+    }
 
     fn flat_of(data_type: &DataType, values: &[ScalarValue]) -> FlatVector {
         Vector::from_scalars(data_type, values).unwrap().to_flat()

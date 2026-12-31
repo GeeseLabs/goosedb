@@ -16,6 +16,7 @@ mod tests {
     use std::io::Cursor;
 
     use goose_format::EncoderProfile;
+    use goose_format::paged::BitSlice;
     use goose_format::paged::PAGE_ROWS;
     use goose_format::paged::PageCodec;
     use goose_format::paged::PageDecompressor;
@@ -27,6 +28,9 @@ mod tests {
     use goose_format::paged::PagedColumnMeta;
     use goose_format::paged::StripeDecomp;
     use goose_format::paged::SubBlockEntry;
+    use goose_format::paged::WriteColOpts;
+    use goose_format::paged::encode_null_header_with;
+    use goose_format::paged::write_u64_column_with_pgi;
     use goose_format::schema::FormatScalar;
     use goose_format::schema::PhysicalType;
     use goose_format::test_utils::CodecChoice;
@@ -46,18 +50,15 @@ mod tests {
     use goose_lakehouse::test_utils::goose_db::codec::PageDecodeScratch;
     use goose_lakehouse::test_utils::goose_db::codec::PagePredicates;
     use goose_lakehouse::test_utils::goose_db::codec::SharedDict;
-    use goose_lakehouse::test_utils::goose_db::codec::WriteColOpts;
     use goose_lakehouse::test_utils::goose_db::codec::decode_byte_stream_split;
     use goose_lakehouse::test_utils::goose_db::codec::decode_page;
     use goose_lakehouse::test_utils::goose_db::codec::decode_page_selected;
     use goose_lakehouse::test_utils::goose_db::codec::decode_sub_blocks;
-    use goose_lakehouse::test_utils::goose_db::codec::encode_null_header;
     use goose_lakehouse::test_utils::goose_db::codec::eval_page_predicates;
     use goose_lakehouse::test_utils::goose_db::codec::int_kind_from_data_type;
     use goose_lakehouse::test_utils::goose_db::codec::page_pruned_by_predicates;
     use goose_lakehouse::test_utils::goose_db::codec::precompute_dict_pred_mask;
     use goose_lakehouse::test_utils::goose_db::codec::write_paged_column;
-    use goose_lakehouse::test_utils::goose_db::codec::write_u64_column;
     use goose_vector::Bitmap;
     use goose_vector::SelectivityVector;
     use goose_vector::Vector;
@@ -190,10 +191,11 @@ mod tests {
         ] {
             let mut out = std::io::Cursor::new(vec![0u8; 16]);
             out.set_position(16);
-            let written = write_u64_column(
+            let (nw, nb, nl) = nulls.raw_parts();
+            let written = write_u64_column_with_pgi(
                 &mut out,
                 &vals,
-                Some(&nulls),
+                Some(BitSlice::from_raw_parts(nw, nb, nl)),
                 WriteColOpts {
                     logical_bytes: 48,
                     encoding_choice: choice,
@@ -403,7 +405,12 @@ mod tests {
     /// Writes a `DictBitPack` page of `codes` packed at exactly `bw` bits.
     fn dict_bitpack_page(codes: &[u64], bw: u8, nulls: Option<&Bitmap>) -> (PageEntry, Vec<u8>) {
         let mut raw = Vec::new();
-        let null_count = encode_null_header(codes.len(), nulls, 0, &mut raw);
+        let null_count = encode_null_header_with(
+            codes.len(),
+            nulls.is_some(),
+            |i| nulls.is_none_or(|b| b.is_set(i)),
+            &mut raw,
+        );
         raw.push(bw);
         pack_u64_lanes(codes, bw, &mut raw);
         let entry = PageEntry {
@@ -658,7 +665,7 @@ mod tests {
         let mut sub_blocks = Vec::new();
         for (start, len) in [(0usize, 3usize), (3, 2)] {
             let mut raw = Vec::new();
-            let _ = encode_null_header(len, Some(&nulls), start, &mut raw);
+            let _ = encode_null_header_with(len, true, |i| nulls.is_set(start + i), &mut raw);
             encode_utf8_plain_body(
                 len,
                 |i| rows[start + i].as_deref().map(str::as_bytes),

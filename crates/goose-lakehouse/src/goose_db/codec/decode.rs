@@ -12,52 +12,66 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Thin zero-copy `goose_vector::Vector` implementation of [`PageDecodeOutput`] plus page
-//! predicate evaluation over `goose-format`.
+//! Thin zero-copy `goose_vector::Vector` page, dictionary, sub-column, `GOF1` offsets, and
+//! `VariantShredded` decoding bridge over `goose-format`.
 
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use exn::Result;
 use goose_format::FormatError;
 use goose_format::fsst::FsstTable;
-use goose_format::fsst::decode_utf8_fsst_into;
-use goose_format::fsst::decode_utf8_fsst_selected_into;
+use goose_format::paged::ByteViewSink;
 use goose_format::paged::ConstantRaw;
 use goose_format::paged::DecodedPageOffsets;
 use goose_format::paged::DecodedShreddedVariantPage;
 pub use goose_format::paged::IntKind;
 use goose_format::paged::IntSliceOut;
-pub use goose_format::paged::PageDecodeOutput;
+use goose_format::paged::OffsetsBoolOut;
+use goose_format::paged::OffsetsLengthOut;
+use goose_format::paged::PageDecodeOutput;
 pub use goose_format::paged::PageDecodeScratch;
 use goose_format::paged::PageDecompressor;
 use goose_format::paged::PageEncoding;
 use goose_format::paged::PageEntry;
 use goose_format::paged::SelectionWords;
+use goose_format::paged::ShredScalar;
 use goose_format::paged::StripeDecomp;
 use goose_format::paged::SubBlockEntry;
 use goose_format::paged::ValidityMask;
 #[cfg(feature = "test-utils")]
 use goose_format::paged::decode_byte_stream_split_with_output;
+use goose_format::paged::decode_dict_codes_into;
+use goose_format::paged::decode_dict_codes_selected_into;
+use goose_format::paged::decode_dict_header;
+use goose_format::paged::decode_dict_i64s;
+use goose_format::paged::decode_null_header_is_valid_out;
 use goose_format::paged::decode_null_header_selected_words;
 use goose_format::paged::decode_null_header_words;
 use goose_format::paged::decode_page_with_output;
-use goose_format::paged::decode_pfor_into;
-#[cfg(feature = "test-utils")]
-use goose_format::paged::decode_pfor_selected_into;
+use goose_format::paged::decode_pfor_with_output;
+use goose_format::paged::decode_plain_bytes_owned_with_output;
+use goose_format::paged::decode_utf8_fsst_with_output;
 use goose_format::paged::decompress_sub_block;
+use goose_format::paged::select_dict_codes_words;
+use goose_format::paged::visit_dict_bytes;
+use goose_format::paged::visit_plain_bytes;
 use goose_format::paged::words_from_le_bytes;
 use goose_format::schema::GooseField;
 use goose_format::schema::PhysicalType;
-use goose_format::schema::nanos_to_micros;
+use goose_function::predicate::EarlyPredicate;
+use goose_function::predicate::eval_early_predicates;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
+use goose_ir::VariantBuilder;
 use goose_ir::VariantRef;
 use goose_vector::AlignedBuffer;
 use goose_vector::BinaryView;
 use goose_vector::BinaryViewBuilder;
 use goose_vector::Bitmap;
 use goose_vector::ConstantVector;
+use goose_vector::DictionaryVector;
 use goose_vector::FlatVector;
 use goose_vector::MutableBuffer;
 use goose_vector::SelectivityVector;
@@ -68,15 +82,9 @@ use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
 use crate::IoError;
-use crate::goose_db::codec::decode_bytes::OwnedViewSink;
-use crate::goose_db::codec::decode_bytes::SharedDict;
-use crate::goose_db::codec::decode_bytes::ViewSink;
-use crate::goose_db::codec::decode_bytes::decode_plain_bytes_owned;
-use crate::goose_db::codec::decode_bytes::decode_plain_variant_to_vector;
-use crate::goose_db::codec::decode_bytes::materialize_dict_vector;
 use crate::goose_db::codec::encode::bit_slice;
-use crate::goose_db::codec::error::FormatResultExt as _;
-use crate::goose_db::codec::offsets::DecodedPageOffsetsExt as _;
+use crate::goose_db::codec::predicates::to_format_predicates;
+use crate::goose_db::codec::schema::FormatResultExt as _;
 use crate::goose_db::codec::schema::format_scalar_to_ir;
 use crate::goose_db::codec::schema::goose_field_from_ir;
 
@@ -88,6 +96,12 @@ pub(crate) fn bitmap_from_words(words: Vec<u64>, len: usize) -> Bitmap {
 #[inline]
 pub(crate) fn bitmap_from_validity_mask(mask: &ValidityMask) -> Bitmap {
     bitmap_from_words(words_from_le_bytes(mask.as_bytes(), mask.len()), mask.len())
+}
+
+#[inline]
+fn bitmap_to_words(bm: &Bitmap, len: usize) -> Vec<u64> {
+    let bs = bit_slice(bm);
+    (0..len.div_ceil(64)).map(|w| bs.get_word(w)).collect()
 }
 
 #[inline]
@@ -123,7 +137,6 @@ pub(crate) fn decode_null_header_selected(
     ))
 }
 
-/// Maps an IR `DataType` to its signed-64-bit [`IntKind`].
 pub fn int_kind_from_data_type(dt: &DataType) -> Option<IntKind> {
     Some(match *dt {
         DataType::Int8 => IntKind::Int8,
@@ -158,79 +171,26 @@ fn fill_int_kind_vector(
     nulls: Option<Bitmap>,
     fill: impl FnOnce(&mut IntSliceOut<'_>) -> Result<(), FormatError>,
 ) -> Result<Vector, FormatError> {
+    macro_rules! fill_prim {
+        ($ty:ty, $slice_var:ident, $flat_var:ident) => {{
+            let mut b = MutableBuffer::<$ty>::zeroed(len);
+            fill(&mut IntSliceOut::$slice_var(b.as_mut_slice()))?;
+            FlatVector::$flat_var {
+                values: b.freeze(),
+                nulls,
+            }
+        }};
+    }
     let flat = match kind {
-        IntKind::Int8 => {
-            let mut b = MutableBuffer::<i8>::zeroed(len);
-            fill(&mut IntSliceOut::I8(b.as_mut_slice()))?;
-            FlatVector::Int8 {
-                values: b.freeze(),
-                nulls,
-            }
-        }
-        IntKind::Int16 => {
-            let mut b = MutableBuffer::<i16>::zeroed(len);
-            fill(&mut IntSliceOut::I16(b.as_mut_slice()))?;
-            FlatVector::Int16 {
-                values: b.freeze(),
-                nulls,
-            }
-        }
-        IntKind::Int32 => {
-            let mut b = MutableBuffer::<i32>::zeroed(len);
-            fill(&mut IntSliceOut::I32(b.as_mut_slice()))?;
-            FlatVector::Int32 {
-                values: b.freeze(),
-                nulls,
-            }
-        }
-        IntKind::Int64 => {
-            let mut b = MutableBuffer::<i64>::zeroed(len);
-            fill(&mut IntSliceOut::I64(b.as_mut_slice()))?;
-            FlatVector::Int64 {
-                values: b.freeze(),
-                nulls,
-            }
-        }
-        IntKind::UInt8 => {
-            let mut b = MutableBuffer::<u8>::zeroed(len);
-            fill(&mut IntSliceOut::U8(b.as_mut_slice()))?;
-            FlatVector::UInt8 {
-                values: b.freeze(),
-                nulls,
-            }
-        }
-        IntKind::UInt16 => {
-            let mut b = MutableBuffer::<u16>::zeroed(len);
-            fill(&mut IntSliceOut::U16(b.as_mut_slice()))?;
-            FlatVector::UInt16 {
-                values: b.freeze(),
-                nulls,
-            }
-        }
-        IntKind::UInt32 => {
-            let mut b = MutableBuffer::<u32>::zeroed(len);
-            fill(&mut IntSliceOut::U32(b.as_mut_slice()))?;
-            FlatVector::UInt32 {
-                values: b.freeze(),
-                nulls,
-            }
-        }
-        IntKind::Date32 => {
-            let mut b = MutableBuffer::<i32>::zeroed(len);
-            fill(&mut IntSliceOut::I32(b.as_mut_slice()))?;
-            FlatVector::Date32 {
-                values: b.freeze(),
-                nulls,
-            }
-        }
-        IntKind::TimestampMicros => {
-            let mut b = MutableBuffer::<i64>::zeroed(len);
-            fill(&mut IntSliceOut::TimestampMicros(b.as_mut_slice()))?;
-            FlatVector::TimestampMicros {
-                values: b.freeze(),
-                nulls,
-            }
-        }
+        IntKind::Int8 => fill_prim!(i8, I8, Int8),
+        IntKind::Int16 => fill_prim!(i16, I16, Int16),
+        IntKind::Int32 => fill_prim!(i32, I32, Int32),
+        IntKind::Int64 => fill_prim!(i64, I64, Int64),
+        IntKind::UInt8 => fill_prim!(u8, U8, UInt8),
+        IntKind::UInt16 => fill_prim!(u16, U16, UInt16),
+        IntKind::UInt32 => fill_prim!(u32, U32, UInt32),
+        IntKind::Date32 => fill_prim!(i32, I32, Date32),
+        IntKind::TimestampMicros => fill_prim!(i64, TimestampMicros, TimestampMicros),
         IntKind::NarrowDecimal { precision, scale } => {
             let mut b = MutableBuffer::<i128>::zeroed(len);
             fill(&mut IntSliceOut::Decimal128(b.as_mut_slice()))?;
@@ -253,71 +213,435 @@ pub fn vector_from_int_kind_i64(kind: IntKind, vals: &[i64], nulls: Option<Bitma
         });
     }
     fill_int_kind_vector(kind, vals.len(), nulls, |dst| {
-        match dst {
-            IntSliceOut::I8(out) => {
-                for (d, &v) in out.iter_mut().zip(vals) {
-                    *d = v as i8;
-                }
-            }
-            IntSliceOut::I16(out) => {
-                for (d, &v) in out.iter_mut().zip(vals) {
-                    *d = v as i16;
-                }
-            }
-            IntSliceOut::I32(out) => {
-                for (d, &v) in out.iter_mut().zip(vals) {
-                    *d = v as i32;
-                }
-            }
-            IntSliceOut::I64(out) => out.copy_from_slice(vals),
-            IntSliceOut::U8(out) => {
-                for (d, &v) in out.iter_mut().zip(vals) {
-                    *d = v as u8;
-                }
-            }
-            IntSliceOut::U16(out) => {
-                for (d, &v) in out.iter_mut().zip(vals) {
-                    *d = v as u16;
-                }
-            }
-            IntSliceOut::U32(out) => {
-                for (d, &v) in out.iter_mut().zip(vals) {
-                    *d = v as u32;
-                }
-            }
-            IntSliceOut::TimestampMicros(out) => {
-                for (d, &v) in out.iter_mut().zip(vals) {
-                    *d = nanos_to_micros(v);
-                }
-            }
-            IntSliceOut::Decimal128(out) => {
-                for (d, &v) in out.iter_mut().zip(vals) {
-                    *d = i128::from(v);
-                }
-            }
-        }
+        dst.fill_from_i64(vals);
         Ok(())
     })
     .expect("infallible slice fill")
 }
 
-fn const_or_flat<T: Copy + Default + Send + Sync + 'static>(
-    val: T,
-    out_rows: usize,
-    nulls: Option<Bitmap>,
-    scalar: impl FnOnce(T) -> ScalarValue,
-    flat: impl FnOnce(AlignedBuffer<T>, Option<Bitmap>) -> FlatVector,
-) -> Vector {
-    if nulls.is_none() {
-        Vector::Constant(ConstantVector::new(scalar(val), out_rows))
-    } else {
-        let mut b = MutableBuffer::<T>::with_capacity(out_rows);
-        b.resize(out_rows, val);
-        Vector::Flat(flat(b.freeze(), nulls))
+// =============================================================================
+// Zero-copy ByteViewSink, SharedDict, and VariantShredded assembly
+// =============================================================================
+
+struct OwnedViewSink<V: Copy + Default + From<StringView> + Send + Sync + 'static>(
+    MutableBuffer<V>,
+);
+
+impl<V: Copy + Default + From<StringView> + Send + Sync + 'static> ByteViewSink
+    for OwnedViewSink<V>
+{
+    #[inline]
+    fn push_null(&mut self) {
+        self.0.push(V::default());
+    }
+
+    #[inline]
+    fn push_inline(&mut self, bytes: &[u8]) {
+        self.0.push(V::from(StringView::new_inline(bytes)));
+    }
+
+    #[inline]
+    fn push_out_of_line(&mut self, bytes: &[u8], slab_offset: u32) -> Result<(), FormatError> {
+        let sv = StringView::try_new_out_of_line(bytes, 0, slab_offset)
+            .map_err(|e| FormatError::internal(e.to_string()))?;
+        self.0.push(V::from(sv));
+        Ok(())
     }
 }
 
-/// Zero-copy [`PageDecodeOutput`] writing directly into 64-byte-aligned `goose_vector::Vector`s.
+#[inline]
+fn slab_buffers(slab: Option<Vec<u8>>) -> Arc<Vec<StringBuffer>> {
+    match slab {
+        Some(s) if !s.is_empty() => Arc::new(vec![StringBuffer::Owned(Arc::new(s))]),
+        _ => Arc::new(Vec::new()),
+    }
+}
+
+macro_rules! decode_bytes_vec {
+    ($is_utf8:expr, $rows:expr, $nulls:expr, |$null_slice:ident, $sink:ident| $body:block) => {{
+        let $null_slice = $nulls.as_ref().map(bit_slice);
+        if $is_utf8 {
+            let mut $sink = OwnedViewSink(MutableBuffer::<StringView>::with_capacity($rows));
+            let (slab, is_ascii): (Option<Vec<u8>>, bool) = $body?;
+            Ok(Vector::Flat(FlatVector::Utf8 {
+                views: $sink.0.freeze(),
+                buffers: slab_buffers(slab),
+                nulls: $nulls,
+                is_ascii,
+            }))
+        } else {
+            let mut $sink = OwnedViewSink(MutableBuffer::<BinaryView>::with_capacity($rows));
+            let (slab, _): (Option<Vec<u8>>, bool) = $body?;
+            Ok(Vector::Flat(FlatVector::Binary {
+                views: $sink.0.freeze(),
+                buffers: slab_buffers(slab),
+                nulls: $nulls,
+            }))
+        }
+    }};
+}
+
+#[derive(Clone, Debug)]
+pub struct SharedDict {
+    vector: Vector,
+    utf8_values: Option<Arc<FlatVector>>,
+    alloc_bytes: usize,
+    byte_len_values: OnceLock<Option<Arc<FlatVector>>>,
+    char_len_values: OnceLock<Option<Arc<FlatVector>>>,
+}
+
+impl SharedDict {
+    pub fn from_vector(vector: Vector) -> Self {
+        let (utf8_values, alloc_bytes) = match &vector {
+            Vector::Flat(flat @ FlatVector::Utf8 { .. }) => {
+                let mut bytes = 0usize;
+                vector.visit_allocations(&mut |_, size| bytes = bytes.saturating_add(size));
+                (Some(Arc::new(flat.clone())), bytes)
+            }
+            _ => (None, 0),
+        };
+        Self {
+            vector,
+            utf8_values,
+            alloc_bytes,
+            byte_len_values: OnceLock::new(),
+            char_len_values: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    pub fn vector(&self) -> &Vector {
+        &self.vector
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.vector.len()
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.vector.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn data_type(&self) -> DataType {
+        self.vector.data_type()
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[inline]
+    pub fn utf8_values(&self) -> Option<&Arc<FlatVector>> {
+        self.utf8_values.as_ref()
+    }
+
+    pub fn length_values(&self, char_length: bool) -> Result<Option<Arc<FlatVector>>, IoError> {
+        let slot = if char_length {
+            &self.char_len_values
+        } else {
+            &self.byte_len_values
+        };
+        if let Some(cached) = slot.get() {
+            return Ok(cached.clone());
+        }
+        let to_i32 = |n: usize| -> Result<i32, IoError> {
+            i32::try_from(n).map_err(|_| IoError::overflow("String length exceeds INT").into())
+        };
+        let computed = match &self.vector {
+            Vector::Flat(FlatVector::Utf8 {
+                views,
+                buffers,
+                is_ascii,
+                ..
+            }) => {
+                let mut out = MutableBuffer::<i32>::with_capacity(views.len());
+                if !char_length || *is_ascii {
+                    for v in views.as_slice() {
+                        out.push(to_i32(v.len as usize)?);
+                    }
+                } else {
+                    for v in views.as_slice() {
+                        let s = v.as_str(buffers);
+                        let c = if s.is_ascii() {
+                            s.len()
+                        } else {
+                            s.chars().count()
+                        };
+                        out.push(to_i32(c)?);
+                    }
+                }
+                Some(Arc::new(FlatVector::Int32 {
+                    values: out.freeze(),
+                    nulls: None,
+                }))
+            }
+            Vector::Flat(FlatVector::Binary { views, .. }) => {
+                let mut out = MutableBuffer::<i32>::with_capacity(views.len());
+                for v in views.as_slice() {
+                    out.push(to_i32(v.0.len as usize)?);
+                }
+                Some(Arc::new(FlatVector::Int32 {
+                    values: out.freeze(),
+                    nulls: None,
+                }))
+            }
+            _ => None,
+        };
+        let _ = slot.set(computed.clone());
+        Ok(computed)
+    }
+}
+
+pub fn decode_dict_vector(
+    bytes: &[u8],
+    data_type: &DataType,
+    narrow_decimal_i64: bool,
+) -> Result<Vector, IoError> {
+    let (count, body) = decode_dict_header(bytes).into_io()?;
+    match data_type {
+        DataType::Utf8 => {
+            let mut b = StringViewBuilder::with_capacity(count);
+            visit_dict_bytes(&body, count, "Utf8", |entry| {
+                let s = std::str::from_utf8(entry)
+                    .map_err(|_| FormatError::data_corruption("Invalid UTF-8 in Goose dict"))?;
+                b.try_append_str(s)
+                    .map_err(|e| FormatError::internal(e.to_string()))?;
+                Ok(())
+            })
+            .into_io()?;
+            Ok(Vector::Flat(b.finish()))
+        }
+        DataType::Binary => {
+            let mut b = BinaryViewBuilder::with_capacity(count);
+            visit_dict_bytes(&body, count, "Binary", |entry| {
+                b.try_append(entry)
+                    .map_err(|e| FormatError::internal(e.to_string()))?;
+                Ok(())
+            })
+            .into_io()?;
+            Ok(Vector::Flat(b.finish()))
+        }
+        dt => {
+            let (kind, err_msg) = match dt {
+                DataType::Decimal(precision, scale) if narrow_decimal_i64 => (
+                    IntKind::NarrowDecimal {
+                        precision: *precision,
+                        scale: *scale,
+                    },
+                    "Invalid Decimal dict length",
+                ),
+                _ => (
+                    int_kind_from_data_type(dt).ok_or_else(|| {
+                        IoError::data_corruption("Unsupported data type for Goose dict")
+                    })?,
+                    "Invalid integer dict length",
+                ),
+            };
+            let vals = decode_dict_i64s(&body, count, err_msg).into_io()?;
+            Ok(vector_from_int_kind_i64(kind, &vals, None))
+        }
+    }
+}
+
+pub fn decode_dict_codes(
+    body: &[u8],
+    num_rows: usize,
+    dict_len: usize,
+) -> Result<AlignedBuffer<u32>, IoError> {
+    let mut buf = MutableBuffer::<u32>::zeroed(num_rows);
+    decode_dict_codes_into(body, num_rows, dict_len, buf.as_mut_slice()).into_io()?;
+    Ok(buf.freeze())
+}
+
+pub fn decode_dict_codes_selected(
+    body: &[u8],
+    num_rows: usize,
+    dict_len: usize,
+    active_rows: &[u32],
+) -> Result<AlignedBuffer<u32>, IoError> {
+    let mut buf = MutableBuffer::<u32>::zeroed(active_rows.len());
+    decode_dict_codes_selected_into(body, num_rows, dict_len, active_rows, buf.as_mut_slice())
+        .into_io()?;
+    Ok(buf.freeze())
+}
+
+pub(crate) fn select_dict_codes(
+    body: &[u8],
+    num_rows: usize,
+    dict_len: usize,
+    mask: &[bool],
+    nulls: Option<&Bitmap>,
+    initial_active: Option<&SelectivityVector>,
+    tmp: &mut Vec<u64>,
+) -> Result<SelectivityVector, IoError> {
+    let sparse_rows = initial_active
+        .filter(|s| s.active_count().saturating_mul(4) < num_rows)
+        .map(SelectivityVector::to_indices);
+    let active_bm = initial_active.and_then(SelectivityVector::bitmap);
+    let words = select_dict_codes_words(
+        body,
+        num_rows,
+        dict_len,
+        mask,
+        nulls.map(bit_slice),
+        active_bm.map(bit_slice),
+        sparse_rows.as_deref(),
+        tmp,
+    )
+    .into_io()?;
+    Ok(selection_from_words(words))
+}
+
+pub(crate) fn materialize_dict_vector(
+    dict: &SharedDict,
+    indices: AlignedBuffer<u32>,
+    nulls: Option<Bitmap>,
+    narrow: bool,
+) -> Vector {
+    let nulls = nulls.filter(|bits| !bits.all_set());
+    if let Some(shared_utf8) = &dict.utf8_values
+        && dict.len() < indices.len()
+        && indices
+            .len()
+            .saturating_mul(std::mem::size_of::<u32>())
+            .saturating_add(dict.alloc_bytes)
+            <= indices
+                .len()
+                .saturating_mul(std::mem::size_of::<StringView>())
+    {
+        return Vector::Dictionary(DictionaryVector {
+            indices,
+            values: Arc::clone(shared_utf8),
+            nulls,
+        });
+    }
+    let dict_vec = dict.vector();
+    fn gather_flat<T: Copy + Default + Send + Sync + 'static>(
+        d: &[T],
+        codes: &[u32],
+    ) -> AlignedBuffer<T> {
+        AlignedBuffer::from_fn(codes.len(), |i| d[codes[i] as usize])
+    }
+    let codes = indices.as_slice();
+    match dict_vec {
+        Vector::Flat(FlatVector::Int32 { values, .. }) => Vector::Flat(FlatVector::Int32 {
+            values: gather_flat(values.as_slice(), codes),
+            nulls,
+        }),
+        Vector::Flat(FlatVector::Int64 { values, .. }) => Vector::Flat(FlatVector::Int64 {
+            values: gather_flat(values.as_slice(), codes),
+            nulls,
+        }),
+        Vector::Flat(FlatVector::Date32 { values, .. }) => Vector::Flat(FlatVector::Date32 {
+            values: gather_flat(values.as_slice(), codes),
+            nulls,
+        }),
+        Vector::Flat(FlatVector::Decimal128 { values, .. }) if narrow => {
+            Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_fn(codes.len(), |i| values[codes[i] as usize] as i64),
+                nulls,
+            })
+        }
+        Vector::Flat(FlatVector::Decimal128 {
+            values,
+            precision,
+            scale,
+            ..
+        }) => Vector::Flat(FlatVector::Decimal128 {
+            values: gather_flat(values.as_slice(), codes),
+            precision: *precision,
+            scale: *scale,
+            nulls,
+        }),
+        _ => Vector::Flat(
+            Vector::from_dictionary(indices, dict_vec.clone(), nulls)
+                .expect("valid paged dictionary")
+                .to_flat(),
+        ),
+    }
+}
+
+fn assemble_shredded_variant(
+    decoded: DecodedShreddedVariantPage<'_>,
+    num_rows: usize,
+    active: Option<&[u32]>,
+) -> Result<Vector, FormatError> {
+    let invalid = || FormatError::data_corruption("Invalid Goose shredded Variant page");
+    let len = active.map_or(num_rows, <[u32]>::len);
+    let mut result = VariantVectorBuilder::with_capacity_and_bytes(len, 0);
+    let mut builder = VariantBuilder::new();
+    for i in 0..len {
+        let row = active.map_or(i, |rows| rows[i] as usize);
+        let mut keys = 0;
+        if let Some(offset) = decoded.residual_offsets[row] {
+            let parsed = decoded.residual_rows[offset as usize]
+                .map(|b| VariantRef::from_bytes(b).map_err(|_| invalid()))
+                .transpose()?;
+            let Some(VariantRef::Object(object)) = parsed else {
+                if decoded.columns.iter().any(|c| !c.is_null(i)) {
+                    exn::bail!(invalid());
+                }
+                match parsed {
+                    Some(v) => result
+                        .try_append_variant(v)
+                        .map_err(|e| FormatError::internal(e.to_string()))?,
+                    None => result.append_null(),
+                }
+                continue;
+            };
+            builder.begin_object();
+            for (key, v) in object.iter() {
+                builder
+                    .add_string(key)
+                    .map_err(|e| FormatError::internal(e.to_string()))?;
+                builder
+                    .add_value(v)
+                    .map_err(|e| FormatError::internal(e.to_string()))?;
+                keys += 1;
+            }
+        } else {
+            builder.begin_object();
+        }
+        for column in &decoded.columns {
+            if !column.is_null(i) {
+                builder
+                    .add_string(column.key)
+                    .map_err(|e| FormatError::internal(e.to_string()))?;
+                match column.value_at(i)? {
+                    ShredScalar::Int(v) => builder.add_i64(v),
+                    ShredScalar::UInt(v) => builder.add_u64(v),
+                    ShredScalar::Float(v) => builder.add_f64(v),
+                    ShredScalar::Bool(v) => builder.add_bool(v),
+                    ShredScalar::String(s) => builder
+                        .add_string(s)
+                        .map_err(|e| FormatError::internal(e.to_string()))?,
+                    ShredScalar::Decimal(value, scale) => {
+                        goose_ir::decimal::check_unbounded(value, scale).map_err(|_| invalid())?;
+                        builder.add_decimal128(value, scale);
+                    }
+                }
+                keys += 1;
+            }
+        }
+        if builder
+            .end_object_with_key_count()
+            .map_err(|e| FormatError::internal(e.to_string()))?
+            != keys
+        {
+            exn::bail!(invalid());
+        }
+        result
+            .try_append_builder(&mut builder)
+            .map_err(|e| FormatError::internal(e.to_string()))?;
+    }
+    Ok(Vector::Flat(result.finish()))
+}
+
+// =============================================================================
+// Zero-copy PageDecodeOutput implementation
+// =============================================================================
+
 struct VectorPageOutput<'a> {
     data_type: &'a DataType,
     dict: Option<&'a SharedDict>,
@@ -327,6 +651,45 @@ impl<'a> VectorPageOutput<'a> {
     fn new(data_type: &'a DataType, dict: Option<&'a SharedDict>) -> Self {
         Self { data_type, dict }
     }
+}
+
+fn vec_from_bool_out(out: OffsetsBoolOut) -> Vector {
+    match out {
+        OffsetsBoolOut::AllNull { rows } => Vector::new_null(DataType::Boolean, rows),
+        OffsetsBoolOut::Constant { value, rows, nulls } => match nulls {
+            None => Vector::Constant(ConstantVector::new(ScalarValue::Boolean(value), rows)),
+            Some(w) => Vector::Flat(FlatVector::Boolean {
+                values: if value {
+                    Bitmap::new_all_set(rows)
+                } else {
+                    Bitmap::new_all_unset(rows)
+                },
+                nulls: Some(bitmap_from_words(w, rows)),
+            }),
+        },
+        OffsetsBoolOut::Flat { words, rows, nulls } => Vector::Flat(FlatVector::Boolean {
+            values: bitmap_from_words(words, rows),
+            nulls: nulls.map(|w| bitmap_from_words(w, rows)),
+        }),
+    }
+}
+
+macro_rules! prim_fill_method {
+    ($fn_name:ident, $ty:ty, $flat_var:ident) => {
+        fn $fn_name(
+            &mut self,
+            rows: usize,
+            nulls: Option<Vec<u64>>,
+            fill: impl FnOnce(&mut [$ty]) -> Result<(), FormatError>,
+        ) -> Result<Vector, FormatError> {
+            let mut b = MutableBuffer::<$ty>::zeroed(rows);
+            fill(b.as_mut_slice())?;
+            Ok(Vector::Flat(FlatVector::$flat_var {
+                values: b.freeze(),
+                nulls: nulls.map(|w| bitmap_from_words(w, rows)),
+            }))
+        }
+    };
 }
 
 impl PageDecodeOutput for VectorPageOutput<'_> {
@@ -347,143 +710,32 @@ impl PageDecodeOutput for VectorPageOutput<'_> {
         &mut self,
         value: ConstantRaw<'_>,
         rows: usize,
-        _field: &GooseField,
-        int_kind: Option<IntKind>,
         nulls: Option<Vec<u64>>,
     ) -> Result<Vector, FormatError> {
-        let nulls = nulls.map(|w| bitmap_from_words(w, rows));
-        if let Some(kind) = int_kind {
-            let ConstantRaw::Int64(v) = value else {
-                exn::bail!(FormatError::data_corruption("Truncated Constant int page"));
-            };
-            if nulls.is_none() {
-                return Ok(Vector::Constant(ConstantVector::new(
-                    format_scalar_to_ir(kind.to_format_scalar(v)),
-                    rows,
-                )));
-            }
-            return Ok(vector_from_int_kind_i64(kind, &vec![v; rows], nulls));
-        }
-        match (value, self.data_type) {
-            (ConstantRaw::Int128(v), DataType::Decimal(p, s)) => Ok(const_or_flat(
-                v,
-                rows,
-                nulls,
-                |v| ScalarValue::Decimal128(v, *p, *s),
-                |values, nulls| FlatVector::Decimal128 {
-                    values,
-                    precision: *p,
-                    scale: *s,
-                    nulls,
-                },
-            )),
-            (ConstantRaw::UInt64(v), DataType::UInt64) => Ok(const_or_flat(
-                v,
-                rows,
-                nulls,
-                ScalarValue::UInt64,
-                |values, nulls| FlatVector::UInt64 { values, nulls },
-            )),
-            (ConstantRaw::TimestampMicros(v), DataType::TimestampMicros) => Ok(const_or_flat(
-                v,
-                rows,
-                nulls,
-                ScalarValue::TimestampMicros,
-                |values, nulls| FlatVector::TimestampMicros { values, nulls },
-            )),
-            (ConstantRaw::Float32(v), DataType::Float32) => Ok(const_or_flat(
-                v,
-                rows,
-                nulls,
-                ScalarValue::Float32,
-                |values, nulls| FlatVector::Float32 { values, nulls },
-            )),
-            (ConstantRaw::Float64(v), DataType::Float64) => Ok(const_or_flat(
-                v,
-                rows,
-                nulls,
-                ScalarValue::Float64,
-                |values, nulls| FlatVector::Float64 { values, nulls },
-            )),
-            (ConstantRaw::Boolean(v), DataType::Boolean) => {
-                if nulls.is_none() {
-                    Ok(Vector::Constant(ConstantVector::new(
-                        ScalarValue::Boolean(v),
-                        rows,
-                    )))
+        let scalar = match value {
+            ConstantRaw::Scalar(s) => format_scalar_to_ir(s),
+            ConstantRaw::Variant(b) => ScalarValue::Variant(
+                VariantRef::from_bytes(b)
+                    .map_err(|_| FormatError::data_corruption("Invalid Variant in Constant page"))?
+                    .to_owned(),
+            ),
+        };
+        let Some(words) = nulls else {
+            return Ok(Vector::Constant(ConstantVector::new(scalar, rows)));
+        };
+        let bm = bitmap_from_words(words, rows);
+        let null_val = ScalarValue::Null(scalar.data_type());
+        let vals: Vec<ScalarValue> = (0..rows)
+            .map(|i| {
+                if bm.is_set(i) {
+                    scalar.clone()
                 } else {
-                    let values = if v {
-                        Bitmap::new_all_set(rows)
-                    } else {
-                        Bitmap::new_all_unset(rows)
-                    };
-                    Ok(Vector::Flat(FlatVector::Boolean { values, nulls }))
+                    null_val.clone()
                 }
-            }
-            (ConstantRaw::Utf8(s), DataType::Utf8) => {
-                if let Some(bm) = &nulls {
-                    let mut b = StringViewBuilder::with_capacity(rows);
-                    for i in 0..rows {
-                        if bm.is_set(i) {
-                            b.try_append_str(s)
-                                .map_err(|e| FormatError::internal(e.to_string()))?;
-                        } else {
-                            b.append_null();
-                        }
-                    }
-                    Ok(Vector::Flat(b.finish()))
-                } else {
-                    Ok(Vector::Constant(ConstantVector::new(
-                        ScalarValue::Utf8(s.to_owned()),
-                        rows,
-                    )))
-                }
-            }
-            (ConstantRaw::Binary(bytes), DataType::Binary) => {
-                if let Some(bm) = &nulls {
-                    let mut b = BinaryViewBuilder::with_capacity(rows);
-                    for i in 0..rows {
-                        if bm.is_set(i) {
-                            b.try_append(bytes)
-                                .map_err(|e| FormatError::internal(e.to_string()))?;
-                        } else {
-                            b.append_null();
-                        }
-                    }
-                    Ok(Vector::Flat(b.finish()))
-                } else {
-                    Ok(Vector::Constant(ConstantVector::new(
-                        ScalarValue::Binary(bytes.to_vec()),
-                        rows,
-                    )))
-                }
-            }
-            (ConstantRaw::Variant(bytes), DataType::Variant) => {
-                let v = VariantRef::from_bytes(bytes).map_err(|_| {
-                    FormatError::data_corruption("Invalid Variant in Constant page")
-                })?;
-                if let Some(bm) = &nulls {
-                    let mut b = VariantVectorBuilder::with_capacity_and_bytes(rows, 0);
-                    for i in 0..rows {
-                        if bm.is_set(i) {
-                            b.try_append_variant(v)
-                                .map_err(|e| FormatError::internal(e.to_string()))?;
-                        } else {
-                            b.append_null();
-                        }
-                    }
-                    Ok(Vector::Flat(b.finish()))
-                } else {
-                    Ok(Vector::Constant(ConstantVector::new(
-                        ScalarValue::Variant(v.to_owned()),
-                        rows,
-                    )))
-                }
-            }
-            _ => exn::bail!(FormatError::data_corruption(
-                "Unsupported Constant page type"
-            )),
-        }
+            })
+            .collect();
+        Vector::from_scalars(&scalar.data_type(), &vals)
+            .map_err(|e| FormatError::internal(e.to_string()).into())
     }
 
     fn bool_words(&mut self, words: Vec<u64>, rows: usize, nulls: Option<Vec<u64>>) -> Vector {
@@ -503,47 +755,10 @@ impl PageDecodeOutput for VectorPageOutput<'_> {
         fill_int_kind_vector(kind, rows, nulls.map(|w| bitmap_from_words(w, rows)), fill)
     }
 
-    fn u64_fill(
-        &mut self,
-        rows: usize,
-        nulls: Option<Vec<u64>>,
-        fill: impl FnOnce(&mut [u64]) -> Result<(), FormatError>,
-    ) -> Result<Vector, FormatError> {
-        let mut b = MutableBuffer::<u64>::zeroed(rows);
-        fill(b.as_mut_slice())?;
-        Ok(Vector::Flat(FlatVector::UInt64 {
-            values: b.freeze(),
-            nulls: nulls.map(|w| bitmap_from_words(w, rows)),
-        }))
-    }
-
-    fn f32_fill(
-        &mut self,
-        rows: usize,
-        nulls: Option<Vec<u64>>,
-        fill: impl FnOnce(&mut [f32]) -> Result<(), FormatError>,
-    ) -> Result<Vector, FormatError> {
-        let mut b = MutableBuffer::<f32>::zeroed(rows);
-        fill(b.as_mut_slice())?;
-        Ok(Vector::Flat(FlatVector::Float32 {
-            values: b.freeze(),
-            nulls: nulls.map(|w| bitmap_from_words(w, rows)),
-        }))
-    }
-
-    fn f64_fill(
-        &mut self,
-        rows: usize,
-        nulls: Option<Vec<u64>>,
-        fill: impl FnOnce(&mut [f64]) -> Result<(), FormatError>,
-    ) -> Result<Vector, FormatError> {
-        let mut b = MutableBuffer::<f64>::zeroed(rows);
-        fill(b.as_mut_slice())?;
-        Ok(Vector::Flat(FlatVector::Float64 {
-            values: b.freeze(),
-            nulls: nulls.map(|w| bitmap_from_words(w, rows)),
-        }))
-    }
+    prim_fill_method!(u64_fill, u64, UInt64);
+    prim_fill_method!(f32_fill, f32, Float32);
+    prim_fill_method!(f64_fill, f64, Float64);
+    prim_fill_method!(timestamp_micros_fill, i64, TimestampMicros);
 
     fn f32_le_bytes(&mut self, le_bytes: &[u8], rows: usize, nulls: Option<Vec<u64>>) -> Vector {
         let mut b = MutableBuffer::<f32>::with_capacity(rows);
@@ -581,20 +796,6 @@ impl PageDecodeOutput for VectorPageOutput<'_> {
         }))
     }
 
-    fn timestamp_micros_fill(
-        &mut self,
-        rows: usize,
-        nulls: Option<Vec<u64>>,
-        fill: impl FnOnce(&mut [i64]) -> Result<(), FormatError>,
-    ) -> Result<Vector, FormatError> {
-        let mut b = MutableBuffer::<i64>::zeroed(rows);
-        fill(b.as_mut_slice())?;
-        Ok(Vector::Flat(FlatVector::TimestampMicros {
-            values: b.freeze(),
-            nulls: nulls.map(|w| bitmap_from_words(w, rows)),
-        }))
-    }
-
     fn dict_codes(
         &mut self,
         rows: usize,
@@ -623,13 +824,9 @@ impl PageDecodeOutput for VectorPageOutput<'_> {
     ) -> Result<Vector, FormatError> {
         let mut sink = OwnedViewSink(MutableBuffer::<StringView>::with_capacity(rows));
         let (slab, is_ascii) = fill(&mut sink)?;
-        let buffers = match slab {
-            Some(s) => Arc::new(vec![StringBuffer::Owned(Arc::new(s))]),
-            None => Arc::new(Vec::new()),
-        };
         Ok(Vector::Flat(FlatVector::Utf8 {
             views: sink.0.freeze(),
-            buffers,
+            buffers: slab_buffers(slab),
             nulls: nulls.map(|w| bitmap_from_words(w, rows)),
             is_ascii,
         }))
@@ -643,13 +840,9 @@ impl PageDecodeOutput for VectorPageOutput<'_> {
     ) -> Result<Vector, FormatError> {
         let mut sink = OwnedViewSink(MutableBuffer::<BinaryView>::with_capacity(rows));
         let slab = fill(&mut sink)?;
-        let buffers = match slab {
-            Some(s) => Arc::new(vec![StringBuffer::Owned(Arc::new(s))]),
-            None => Arc::new(Vec::new()),
-        };
         Ok(Vector::Flat(FlatVector::Binary {
             views: sink.0.freeze(),
-            buffers,
+            buffers: slab_buffers(slab),
             nulls: nulls.map(|w| bitmap_from_words(w, rows)),
         }))
     }
@@ -663,14 +856,31 @@ impl PageDecodeOutput for VectorPageOutput<'_> {
         tmp: &mut Vec<u64>,
     ) -> Result<Vector, FormatError> {
         let out_rows = active_rows.map_or(num_rows, <[u32]>::len);
-        decode_plain_variant_to_vector(
+        let null_bm = nulls.map(|w| bitmap_from_words(w, out_rows));
+        let init_bytes = if active_rows.is_none() { body.len() } else { 0 };
+        let mut builder = VariantVectorBuilder::with_capacity_and_bytes(out_rows, init_bytes);
+        visit_plain_bytes(
             body,
             num_rows,
-            nulls.map(|w| bitmap_from_words(w, out_rows)),
+            null_bm.as_ref().map(bit_slice),
             active_rows,
             tmp,
-        )
-        .map_err(|e| exn::Exn::new(FormatError::data_corruption(e.message.clone())))
+            |row| {
+                match row {
+                    None => builder.append_null(),
+                    Some(bytes) => {
+                        let v = VariantRef::from_bytes(bytes).map_err(|_| {
+                            FormatError::data_corruption("Invalid Variant payload in Goose page")
+                        })?;
+                        builder
+                            .try_append_variant(v)
+                            .map_err(|e| FormatError::internal(e.to_string()))?;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        Ok(Vector::Flat(builder.finish()))
     }
 
     fn variant_shredded(
@@ -679,142 +889,12 @@ impl PageDecodeOutput for VectorPageOutput<'_> {
         num_rows: usize,
         active_rows: Option<&[u32]>,
     ) -> Result<Vector, FormatError> {
-        crate::goose_db::codec::variant::assemble_shredded(decoded, num_rows, active_rows)
+        assemble_shredded_variant(decoded, num_rows, active_rows)
     }
 }
 
 // =============================================================================
-// FSST & PFOR vector decoders
-// =============================================================================
-
-pub fn decode_utf8_fsst_to_vector(
-    body: &[u8],
-    num_rows: usize,
-    nulls: Option<Bitmap>,
-    fsst: &FsstTable,
-    tmp_u64: &mut Vec<u64>,
-) -> Result<Vector, IoError> {
-    let mut views = MutableBuffer::<StringView>::with_capacity(num_rows);
-    let mut slab = Vec::new();
-    let out_pos = decode_utf8_fsst_into(
-        body,
-        num_rows,
-        nulls.as_ref().map(bit_slice),
-        fsst,
-        tmp_u64,
-        &mut slab,
-        &mut ViewSink(&mut views),
-    )
-    .into_io()?;
-    slab.truncate(out_pos);
-    let buffers = if out_pos > 0 {
-        Arc::new(vec![StringBuffer::Owned(Arc::new(slab))])
-    } else {
-        Arc::new(Vec::new())
-    };
-    Ok(Vector::Flat(FlatVector::Utf8 {
-        views: views.freeze(),
-        buffers,
-        nulls,
-        is_ascii: false,
-    }))
-}
-
-pub fn decode_utf8_fsst_selected_to_vector(
-    body: &[u8],
-    num_rows: usize,
-    selected_nulls: Option<Bitmap>,
-    active_rows: &[u32],
-    fsst: &FsstTable,
-    tmp_u64: &mut Vec<u64>,
-) -> Result<Vector, IoError> {
-    let mut views = MutableBuffer::<StringView>::with_capacity(active_rows.len());
-    let mut slab = Vec::new();
-    let out_pos = decode_utf8_fsst_selected_into(
-        body,
-        num_rows,
-        selected_nulls.as_ref().map(bit_slice),
-        active_rows,
-        fsst,
-        tmp_u64,
-        &mut slab,
-        &mut ViewSink(&mut views),
-    )
-    .into_io()?;
-    slab.truncate(out_pos);
-    let buffers = if out_pos > 0 {
-        Arc::new(vec![StringBuffer::Owned(Arc::new(slab))])
-    } else {
-        Arc::new(Vec::new())
-    };
-    Ok(Vector::Flat(FlatVector::Utf8 {
-        views: views.freeze(),
-        buffers,
-        nulls: selected_nulls,
-        is_ascii: false,
-    }))
-}
-
-pub fn decode_pfor_to_vector(
-    body: &[u8],
-    num_rows: usize,
-    kind: IntKind,
-    nulls: Option<Bitmap>,
-) -> Result<Vector, IoError> {
-    fill_int_kind_vector(kind, num_rows, nulls, |dst| match dst {
-        IntSliceOut::I8(out) => decode_pfor_into(body, num_rows, out, |v| v as i8),
-        IntSliceOut::I16(out) => decode_pfor_into(body, num_rows, out, |v| v as i16),
-        IntSliceOut::I32(out) => decode_pfor_into(body, num_rows, out, |v| v as i32),
-        IntSliceOut::I64(out) => decode_pfor_into(body, num_rows, out, |v| v),
-        IntSliceOut::U8(out) => decode_pfor_into(body, num_rows, out, |v| v as u8),
-        IntSliceOut::U16(out) => decode_pfor_into(body, num_rows, out, |v| v as u16),
-        IntSliceOut::U32(out) => decode_pfor_into(body, num_rows, out, |v| v as u32),
-        IntSliceOut::TimestampMicros(out) => decode_pfor_into(body, num_rows, out, nanos_to_micros),
-        IntSliceOut::Decimal128(out) => decode_pfor_into(body, num_rows, out, i128::from),
-    })
-    .into_io()
-}
-
-#[cfg(feature = "test-utils")]
-pub fn decode_pfor_selected(
-    body: &[u8],
-    num_rows: usize,
-    active_rows: &[u32],
-    kind: IntKind,
-    nulls: Option<Bitmap>,
-) -> Result<Vector, IoError> {
-    fill_int_kind_vector(kind, active_rows.len(), nulls, |dst| match dst {
-        IntSliceOut::I8(out) => {
-            decode_pfor_selected_into(body, num_rows, active_rows, out, |v| v as i8)
-        }
-        IntSliceOut::I16(out) => {
-            decode_pfor_selected_into(body, num_rows, active_rows, out, |v| v as i16)
-        }
-        IntSliceOut::I32(out) => {
-            decode_pfor_selected_into(body, num_rows, active_rows, out, |v| v as i32)
-        }
-        IntSliceOut::I64(out) => decode_pfor_selected_into(body, num_rows, active_rows, out, |v| v),
-        IntSliceOut::U8(out) => {
-            decode_pfor_selected_into(body, num_rows, active_rows, out, |v| v as u8)
-        }
-        IntSliceOut::U16(out) => {
-            decode_pfor_selected_into(body, num_rows, active_rows, out, |v| v as u16)
-        }
-        IntSliceOut::U32(out) => {
-            decode_pfor_selected_into(body, num_rows, active_rows, out, |v| v as u32)
-        }
-        IntSliceOut::TimestampMicros(out) => {
-            decode_pfor_selected_into(body, num_rows, active_rows, out, nanos_to_micros)
-        }
-        IntSliceOut::Decimal128(out) => {
-            decode_pfor_selected_into(body, num_rows, active_rows, out, i128::from)
-        }
-    })
-    .into_io()
-}
-
-// =============================================================================
-// Core page & sub-block decoding (delegated to goose_format::paged)
+// Public page, sub-block, sub-column, and GOF1 offsets vector decoders
 // =============================================================================
 
 #[derive(Clone, Copy)]
@@ -835,7 +915,18 @@ impl ColumnDecodeContext<'_> {
     }
 }
 
-pub fn decode_sub_block_raw(
+pub fn decode_plain_bytes_owned(
+    raw: Vec<u8>,
+    num_rows: usize,
+    data_type: &DataType,
+    scratch: &mut PageDecodeScratch,
+) -> Result<Vector, IoError> {
+    let field = goose_field_from_ir(1, &Field::new("x", data_type.clone(), true));
+    let mut out = VectorPageOutput::new(data_type, None);
+    decode_plain_bytes_owned_with_output(raw, num_rows, &field, scratch, &mut out).into_io()
+}
+
+pub(crate) fn decode_sub_block_raw(
     compressed: &[u8],
     sb: &SubBlockEntry,
     field: &Field,
@@ -897,83 +988,12 @@ pub fn decode_sub_blocks(
     }
 }
 
-#[cfg(feature = "test-utils")]
-pub fn decode_byte_stream_split(
-    body: &[u8],
-    num_rows: usize,
-    active_rows: Option<&[u32]>,
-    data_type: &DataType,
-    int_kind: Option<IntKind>,
-    nulls: Option<Bitmap>,
-) -> Result<Vector, IoError> {
-    let field = goose_field_from_ir(1, &Field::new("x", data_type.clone(), true));
-    let out_rows = active_rows.map_or(num_rows, <[u32]>::len);
-    let null_words = nulls.map(|bm| {
-        let bs = bit_slice(&bm);
-        (0..out_rows.div_ceil(64)).map(|w| bs.get_word(w)).collect()
-    });
-    let mut out = VectorPageOutput::new(data_type, None);
-    decode_byte_stream_split_with_output(
-        body,
-        num_rows,
-        active_rows,
-        &field,
-        int_kind,
-        null_words,
-        &mut out,
-    )
-    .into_io()
-}
-
-#[inline]
-fn decode_page_inner(
+pub fn decode_page(
     raw: &[u8],
     entry: &PageEntry,
     ctx: ColumnDecodeContext<'_>,
-    active_rows: Option<&[u32]>,
     scratch: &mut PageDecodeScratch,
 ) -> Result<Vector, IoError> {
-    let encoding = entry.encoding();
-    let num_rows = entry.num_rows as usize;
-    let out_rows = active_rows.map_or(num_rows, <[u32]>::len);
-    if let Some(page_offsets) = ctx.page_offsets {
-        match encoding {
-            PageEncoding::Plain
-                if matches!(ctx.field.data_type, DataType::Utf8 | DataType::Binary) =>
-            {
-                return page_offsets.decode_plain_payload(raw, active_rows);
-            }
-            PageEncoding::Fsst => {
-                if ctx.field.data_type != DataType::Utf8 {
-                    exn::bail!(IoError::data_corruption("FSST page on non-Utf8 column"));
-                }
-                if page_offsets.all_null {
-                    return Ok(Vector::new_null(DataType::Utf8, out_rows));
-                }
-                let tbl = ctx
-                    .fsst
-                    .ok_or_else(|| IoError::data_corruption("Missing FSST table for FSST page"))?;
-                let nulls = match active_rows {
-                    None => page_offsets.nulls.as_ref().map(bitmap_from_validity_mask),
-                    Some(rows) => page_offsets.selected_nulls(rows),
-                };
-                return match active_rows {
-                    None => {
-                        decode_utf8_fsst_to_vector(raw, num_rows, nulls, tbl, &mut scratch.tmp_u64)
-                    }
-                    Some(rows) => decode_utf8_fsst_selected_to_vector(
-                        raw,
-                        num_rows,
-                        nulls,
-                        rows,
-                        tbl,
-                        &mut scratch.tmp_u64,
-                    ),
-                };
-            }
-            _ => {}
-        }
-    }
     let fmt_field = goose_field_from_ir(1, ctx.field);
     let mut out = VectorPageOutput::new(&ctx.field.data_type, ctx.dict);
     decode_page_with_output(
@@ -984,25 +1004,12 @@ fn decode_page_inner(
         ctx.emit_narrow_i64,
         ctx.dict.map(SharedDict::len),
         ctx.fsst,
-        active_rows,
+        ctx.page_offsets,
+        None,
         scratch,
         &mut out,
     )
     .into_io()
-}
-
-pub fn decode_page(
-    raw: &[u8],
-    entry: &PageEntry,
-    ctx: ColumnDecodeContext<'_>,
-    scratch: &mut PageDecodeScratch,
-) -> Result<Vector, IoError> {
-    if entry.encoding() == PageEncoding::SubBlocks {
-        exn::bail!(IoError::internal(
-            "SubBlocks pages decode through decode_sub_blocks with the column decompressor"
-        ));
-    }
-    decode_page_inner(raw, entry, ctx, None, scratch)
 }
 
 pub fn decode_page_selected(
@@ -1016,8 +1023,340 @@ pub fn decode_page_selected(
         entry.encoding(),
         PageEncoding::DeltaBitPack | PageEncoding::Rle | PageEncoding::SubBlocks
     ) {
-        let full = decode_page(raw, entry, ctx, scratch)?;
-        return Ok(full.take(active_rows));
+        return Ok(decode_page(raw, entry, ctx, scratch)?.take(active_rows));
     }
-    decode_page_inner(raw, entry, ctx, Some(active_rows), scratch)
+    let fmt_field = goose_field_from_ir(1, ctx.field);
+    let mut out = VectorPageOutput::new(&ctx.field.data_type, ctx.dict);
+    decode_page_with_output(
+        raw,
+        entry,
+        &fmt_field,
+        ctx.physical_type,
+        ctx.emit_narrow_i64,
+        ctx.dict.map(SharedDict::len),
+        ctx.fsst,
+        ctx.page_offsets,
+        Some(active_rows),
+        scratch,
+        &mut out,
+    )
+    .into_io()
+}
+
+pub fn decode_utf8_fsst_to_vector(
+    body: &[u8],
+    num_rows: usize,
+    nulls: Option<Bitmap>,
+    fsst: &FsstTable,
+    tmp_u64: &mut Vec<u64>,
+) -> Result<Vector, IoError> {
+    let null_words = nulls.as_ref().map(|bm| bitmap_to_words(bm, num_rows));
+    let mut out = VectorPageOutput::new(&DataType::Utf8, None);
+    decode_utf8_fsst_with_output(body, num_rows, None, null_words, fsst, tmp_u64, &mut out)
+        .into_io()
+}
+
+pub fn decode_pfor_to_vector(
+    body: &[u8],
+    num_rows: usize,
+    kind: IntKind,
+    nulls: Option<Bitmap>,
+) -> Result<Vector, IoError> {
+    let null_words = nulls.as_ref().map(|bm| bitmap_to_words(bm, num_rows));
+    let mut out = VectorPageOutput::new(&DataType::Int64, None);
+    decode_pfor_with_output(body, num_rows, None, kind, null_words, &mut out).into_io()
+}
+
+pub(crate) fn decode_dict_sub_column_page(
+    raw: &[u8],
+    entry: &PageEntry,
+    dict: &SharedDict,
+    char_length: bool,
+    active_rows: Option<&[u32]>,
+) -> Result<Vector, IoError> {
+    let num_rows = entry.num_rows as usize;
+    let out_rows = active_rows.map_or(num_rows, <[u32]>::len);
+    let len_flat = dict
+        .length_values(char_length)?
+        .ok_or_else(|| IoError::type_mismatch("Sub-column length requires Utf8 or Binary dict"))?;
+    let (nulls, body_start, all_null) = match active_rows {
+        None => decode_null_header(raw, num_rows)?,
+        Some(rows) => decode_null_header_selected(raw, num_rows, rows)?,
+    };
+    if all_null {
+        return Ok(Vector::new_null(DataType::Int32, out_rows));
+    }
+    let body = &raw[body_start..];
+    let codes = match active_rows {
+        None => decode_dict_codes(body, num_rows, dict.len())?,
+        Some(rows) => decode_dict_codes_selected(body, num_rows, dict.len(), rows)?,
+    };
+    Ok(Vector::Dictionary(DictionaryVector {
+        indices: codes,
+        values: len_flat,
+        nulls: nulls.filter(|bits| !bits.all_set()),
+    }))
+}
+
+pub(crate) fn decode_null_header_is_valid(
+    raw: &[u8],
+    num_rows: usize,
+    active_rows: Option<&[u32]>,
+) -> Result<Vector, IoError> {
+    Ok(vec_from_bool_out(
+        decode_null_header_is_valid_out(raw, num_rows, active_rows).into_io()?,
+    ))
+}
+
+pub trait DecodedPageOffsetsExt {
+    fn eval_length_vector(
+        &self,
+        char_length: bool,
+        active_rows: Option<&[u32]>,
+    ) -> Result<Vector, IoError>;
+    #[cfg(feature = "test-utils")]
+    fn eval_is_empty_vector(&self, negated: bool, active_rows: Option<&[u32]>) -> Vector;
+    fn eval_is_null_vector(&self, negated: bool, active_rows: Option<&[u32]>) -> Vector;
+    fn eval_predicates(
+        &self,
+        preds: &[EarlyPredicate],
+        data_type: &DataType,
+        initial_active: Option<&SelectivityVector>,
+    ) -> Option<SelectivityVector>;
+    fn eval_length_predicates(
+        &self,
+        char_length: bool,
+        preds: &[EarlyPredicate],
+        initial_active: Option<&SelectivityVector>,
+        need_output_vector: bool,
+    ) -> Result<(SelectivityVector, Option<Vector>), IoError>;
+    fn eval_is_valid_predicates(
+        &self,
+        preds: &[EarlyPredicate],
+        initial_active: Option<&SelectivityVector>,
+        need_output_vector: bool,
+    ) -> Result<(SelectivityVector, Option<Vector>), IoError>;
+    fn decode_plain_payload_owned(&self, payload: Vec<u8>) -> Result<Vector, IoError>;
+    fn decode_sub_block_payload_owned(
+        &self,
+        payload: Vec<u8>,
+        row_start: usize,
+        row_count: usize,
+    ) -> Result<Vector, IoError>;
+}
+
+impl DecodedPageOffsetsExt for DecodedPageOffsets {
+    fn eval_length_vector(
+        &self,
+        char_length: bool,
+        active_rows: Option<&[u32]>,
+    ) -> Result<Vector, IoError> {
+        Ok(
+            match self.eval_length(char_length, active_rows).into_io()? {
+                OffsetsLengthOut::AllNull { rows } => Vector::new_null(DataType::Int32, rows),
+                OffsetsLengthOut::Constant { value, rows, nulls } => match nulls {
+                    None => Vector::Constant(ConstantVector::new(ScalarValue::Int32(value), rows)),
+                    Some(w) => {
+                        let mut values = MutableBuffer::<i32>::with_capacity(rows);
+                        values.resize(rows, value);
+                        Vector::Flat(FlatVector::Int32 {
+                            values: values.freeze(),
+                            nulls: Some(bitmap_from_words(w, rows)),
+                        })
+                    }
+                },
+                OffsetsLengthOut::Flat { values, nulls } => {
+                    let len = values.len();
+                    Vector::Flat(FlatVector::Int32 {
+                        values: AlignedBuffer::from_slice(&values),
+                        nulls: nulls.map(|w| bitmap_from_words(w, len)),
+                    })
+                }
+            },
+        )
+    }
+
+    #[cfg(feature = "test-utils")]
+    fn eval_is_empty_vector(&self, negated: bool, active_rows: Option<&[u32]>) -> Vector {
+        vec_from_bool_out(self.eval_is_empty(negated, active_rows))
+    }
+
+    fn eval_is_null_vector(&self, negated: bool, active_rows: Option<&[u32]>) -> Vector {
+        vec_from_bool_out(self.eval_is_null(negated, active_rows))
+    }
+
+    fn eval_predicates(
+        &self,
+        preds: &[EarlyPredicate],
+        data_type: &DataType,
+        initial_active: Option<&SelectivityVector>,
+    ) -> Option<SelectivityVector> {
+        let fmt_preds = to_format_predicates(preds, data_type);
+        let active_bm = initial_active.and_then(SelectivityVector::bitmap);
+        self.eval_empty_predicates(&fmt_preds, active_bm.map(bit_slice))
+            .map(selection_from_words)
+    }
+
+    fn eval_length_predicates(
+        &self,
+        char_length: bool,
+        preds: &[EarlyPredicate],
+        initial_active: Option<&SelectivityVector>,
+        need_output_vector: bool,
+    ) -> Result<(SelectivityVector, Option<Vector>), IoError> {
+        if !need_output_vector {
+            let fmt_preds = to_format_predicates(preds, &DataType::Int32);
+            let active_bm = initial_active.and_then(SelectivityVector::bitmap);
+            if let Some(words) = self
+                .eval_length_predicates_fast(char_length, &fmt_preds, active_bm.map(bit_slice))
+                .into_io()?
+            {
+                return Ok((selection_from_words(words), None));
+            }
+        }
+        let vec = self.eval_length_vector(char_length, None)?;
+        let sel = eval_early_predicates(preds, &vec, initial_active)?;
+        let keep = need_output_vector && sel.active_count() > 0;
+        Ok((sel, keep.then_some(vec)))
+    }
+
+    fn eval_is_valid_predicates(
+        &self,
+        preds: &[EarlyPredicate],
+        initial_active: Option<&SelectivityVector>,
+        need_output_vector: bool,
+    ) -> Result<(SelectivityVector, Option<Vector>), IoError> {
+        let vec = self.eval_is_null_vector(true, None);
+        let sel = eval_early_predicates(preds, &vec, initial_active)?;
+        let keep = need_output_vector && sel.active_count() > 0;
+        Ok((sel, keep.then_some(vec)))
+    }
+
+    fn decode_plain_payload_owned(&self, payload: Vec<u8>) -> Result<Vector, IoError> {
+        let dt = if self.is_utf8 {
+            DataType::Utf8
+        } else {
+            DataType::Binary
+        };
+        if self.all_null {
+            return Ok(Vector::Constant(ConstantVector::new(
+                ScalarValue::Null(dt),
+                self.num_rows,
+            )));
+        }
+        let nulls = self.nulls.as_ref().map(bitmap_from_validity_mask);
+        decode_bytes_vec!(self.is_utf8, self.num_rows, nulls, |_null_slice, sink| {
+            let (used_slab, is_ascii) = self
+                .decode_plain_payload_into(&payload, &mut sink)
+                .into_io()?;
+            Ok::<_, exn::Exn<IoError>>((used_slab.then_some(payload), is_ascii))
+        })
+    }
+
+    fn decode_sub_block_payload_owned(
+        &self,
+        payload: Vec<u8>,
+        row_start: usize,
+        row_count: usize,
+    ) -> Result<Vector, IoError> {
+        let dt = if self.is_utf8 {
+            DataType::Utf8
+        } else {
+            DataType::Binary
+        };
+        if self.all_null {
+            return Ok(Vector::Constant(ConstantVector::new(
+                ScalarValue::Null(dt),
+                row_count,
+            )));
+        }
+        let sub_nulls = self
+            .sub_block_null_words(row_start, row_count)
+            .map(|w| bitmap_from_words(w, row_count));
+        decode_bytes_vec!(self.is_utf8, row_count, sub_nulls, |null_slice, sink| {
+            let (used_slab, is_ascii) = self
+                .decode_sub_block_payload_into(
+                    &payload, row_start, row_count, null_slice, &mut sink,
+                )
+                .into_io()?;
+            Ok::<_, exn::Exn<IoError>>((used_slab.then_some(payload), is_ascii))
+        })
+    }
+}
+
+// =============================================================================
+// Test-only decode shims
+// =============================================================================
+
+#[cfg(feature = "test-utils")]
+pub fn decode_utf8_fsst_selected_to_vector(
+    body: &[u8],
+    num_rows: usize,
+    selected_nulls: Option<Bitmap>,
+    active_rows: &[u32],
+    fsst: &FsstTable,
+    tmp_u64: &mut Vec<u64>,
+) -> Result<Vector, IoError> {
+    let null_words = selected_nulls
+        .as_ref()
+        .map(|bm| bitmap_to_words(bm, active_rows.len()));
+    let mut out = VectorPageOutput::new(&DataType::Utf8, None);
+    decode_utf8_fsst_with_output(
+        body,
+        num_rows,
+        Some(active_rows),
+        null_words,
+        fsst,
+        tmp_u64,
+        &mut out,
+    )
+    .into_io()
+}
+
+#[cfg(feature = "test-utils")]
+pub fn decode_pfor_selected(
+    body: &[u8],
+    num_rows: usize,
+    active_rows: &[u32],
+    kind: IntKind,
+    nulls: Option<Bitmap>,
+) -> Result<Vector, IoError> {
+    let null_words = nulls
+        .as_ref()
+        .map(|bm| bitmap_to_words(bm, active_rows.len()));
+    let mut out = VectorPageOutput::new(&DataType::Int64, None);
+    decode_pfor_with_output(
+        body,
+        num_rows,
+        Some(active_rows),
+        kind,
+        null_words,
+        &mut out,
+    )
+    .into_io()
+}
+
+#[cfg(feature = "test-utils")]
+pub fn decode_byte_stream_split(
+    body: &[u8],
+    num_rows: usize,
+    active_rows: Option<&[u32]>,
+    data_type: &DataType,
+    int_kind: Option<IntKind>,
+    nulls: Option<Bitmap>,
+) -> Result<Vector, IoError> {
+    let field = goose_field_from_ir(1, &Field::new("x", data_type.clone(), true));
+    let out_rows = active_rows.map_or(num_rows, <[u32]>::len);
+    let null_words = nulls.as_ref().map(|bm| bitmap_to_words(bm, out_rows));
+    let mut out = VectorPageOutput::new(data_type, None);
+    decode_byte_stream_split_with_output(
+        body,
+        num_rows,
+        active_rows,
+        &field,
+        int_kind,
+        null_words,
+        &mut out,
+    )
+    .into_io()
 }

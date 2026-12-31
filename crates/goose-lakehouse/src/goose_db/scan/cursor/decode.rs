@@ -28,7 +28,7 @@ use goose_vector::Vector;
 use goose_vector::eval_sub_column;
 
 use crate::IoError;
-use crate::goose_db::codec::error::FormatResultExt as _;
+use crate::goose_db::codec::schema::FormatResultExt as _;
 use crate::goose_db::paged::ColumnDecodeContext;
 use crate::goose_db::paged::DecodedPageOffsets;
 use crate::goose_db::paged::DecodedPageOffsetsExt as _;
@@ -695,9 +695,9 @@ impl GooseMorselCursor {
                 .as_ref()
                 .expect("cached page offsets");
             return match proj {
-                ColumnProjection::ByteLen => po.eval_length(false, sparse_indices),
-                ColumnProjection::CharLen => po.eval_length(true, sparse_indices),
-                ColumnProjection::IsValid => Ok(po.eval_is_null(true, sparse_indices)),
+                ColumnProjection::ByteLen => po.eval_length_vector(false, sparse_indices),
+                ColumnProjection::CharLen => po.eval_length_vector(true, sparse_indices),
+                ColumnProjection::IsValid => Ok(po.eval_is_null_vector(true, sparse_indices)),
                 ColumnProjection::Full => unreachable!("handled by caller"),
             };
         }

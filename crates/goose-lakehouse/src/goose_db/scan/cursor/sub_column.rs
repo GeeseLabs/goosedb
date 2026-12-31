@@ -30,7 +30,7 @@ use goose_vector::Vector;
 use goose_vector::eval_sub_column;
 
 use crate::IoError;
-use crate::goose_db::codec::error::FormatResultExt as _;
+use crate::goose_db::codec::schema::FormatResultExt as _;
 use crate::goose_db::paged::ColumnDecodeContext;
 use crate::goose_db::paged::DecodedPageOffsets;
 use crate::goose_db::paged::DecodedPageOffsetsExt as _;
