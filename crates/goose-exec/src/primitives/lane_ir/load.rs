@@ -82,6 +82,7 @@ pub(crate) unsafe fn load_col_tile(
             LaneType::I64 | LaneType::U64 => {
                 dst_lo[..tile_len].fill(slot[0]);
             }
+            LaneType::Vector => {}
         }
         return;
     }
@@ -565,5 +566,6 @@ pub(crate) unsafe fn store_col_tile(
                 }
             }
         }
+        LaneType::Vector => {}
     }
 }

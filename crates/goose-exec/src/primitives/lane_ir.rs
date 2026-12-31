@@ -21,14 +21,18 @@
 //! errors are recorded into a 64-byte-aligned `err_bits` bitmap for host inspection.
 
 pub(crate) mod eval;
+pub(crate) mod host_call;
 pub(crate) mod load;
 pub(crate) mod lower;
+pub(crate) mod materializer;
 pub(crate) mod operators;
+pub(crate) mod vec_materializer;
 
 use std::sync::Arc;
 
 pub use eval::eval_tile;
 pub(crate) use eval::eval_tile_masked;
+pub(crate) use eval::eval_tile_masked_with_host;
 #[cfg(feature = "test-utils")]
 pub use eval::run_program_batch;
 use goose_function::FuncRegistry;
@@ -41,6 +45,8 @@ use goose_ir::Schema;
 use goose_ir::UnaryOp;
 use goose_vector::RowVector;
 use goose_vector::Vector;
+pub use host_call::TileHostEnv;
+pub use host_call::TileVecFile;
 pub use lower::LaneLowerer;
 pub(crate) use operators::LaneFilterEval;
 pub(crate) use operators::LaneProjectEval;
@@ -50,6 +56,7 @@ use crate::expr_compile::prepare::BoundSlot;
 use crate::expr_compile::prepare::decimal_column_within_precision;
 use crate::expr_compile::prepare::matches_input_bindings;
 use crate::expr_compile::prepare::physical_type_compatible;
+use crate::primitives::lane_ir::host_call::HostCallSpec;
 use crate::primitives::span::Wide128;
 
 /// Number of lanes processed per word-aligned CPU tile (1 bit per lane in `u64`).
@@ -66,6 +73,7 @@ pub enum KernelErrorKind {
     InvalidCast = 3,
     InlineStringTooLong = 4,
     DecimalOverflow = 5,
+    HostError = 6,
 }
 
 #[cfg(feature = "test-utils")]
@@ -80,6 +88,7 @@ impl KernelErrorKind {
             Self::InlineStringTooLong => {
                 ExecError::internal("String key exceeded inline packing width")
             }
+            Self::HostError => ExecError::internal("Host vector callout error"),
         }
     }
 }
@@ -97,6 +106,9 @@ pub enum LaneType {
     U64 = 2,
     F64 = 3,
     Wide128 = 4,
+    /// Non-fixed-width (`Utf8`, `Binary`, `Variant`, `Null`) value stored in [`TileVecFile`],
+    /// with its 64-lane validity bitmask mirrored in `TileRegisterFile::valid`.
+    Vector = 5,
 }
 
 /// Scalar comparison operator for `Cmp64` and `Cmp128`.
@@ -139,6 +151,8 @@ pub enum MaskPushMode {
     /// Keep lanes where `src` is NOT definitively `false` (i.e. `true` or `NULL`;
     /// used for `AND` RHS short-circuit).
     NotFalse = 2,
+    /// Keep lanes where `src` is NULL (`valid[src] == 0`; used for `COALESCE` short-circuit).
+    IsNull = 3,
 }
 
 /// Maximum nesting depth of [`LaneInst::PushMask`] / [`LaneInst::PopMask`] scopes.
@@ -369,12 +383,28 @@ pub enum LaneInst {
     /// Subsequent instructions only check errors on surviving active lanes.
     EmitMask { src: Reg },
 
-    /// Save the current `active_mask` on the fixed-depth mask stack and narrow it using
-    /// boolean register `src` under `mode`, preventing dead branches (`CASE`/`AND`/`OR`)
-    /// from recording spurious errors into `err_bits`.
+    /// Save the current `active_mask` on the mask stack and narrow it using
+    /// register `src` under `mode`, preventing dead branches (`CASE`/`AND`/`OR`/`COALESCE`)
+    /// from recording spurious errors into `err_bits` or invoking host kernels on inactive lanes.
     PushMask { src: Reg, mode: MaskPushMode },
+    /// Save the current `active_mask` on the mask stack without modifying it (paired with
+    /// [`LaneInst::NarrowMask`] and [`LaneInst::PopMask`] for constant-depth `CASE`/`COALESCE`).
+    SaveMask,
+    /// Narrow the current `active_mask` in-place using register `src` under `mode`.
+    NarrowMask { src: Reg, mode: MaskPushMode },
     /// Restore the saved `active_mask` from the top of the mask stack.
     PopMask,
+
+    /// Load a non-fixed-width (`Utf8`, `Binary`, `Variant`, `Null`) column from
+    /// `TileHostEnv::batch` into vector register `dst`, honoring `active_mask`.
+    LoadVecCol { dst: Reg, col_idx: u16 },
+    /// Broadcast a non-fixed-width literal from `LaneProgram::const_vecs[const_idx]` into vector
+    /// register `dst`.
+    ConstVec { dst: Reg, const_idx: u16 },
+    /// Invoke `LaneProgram::host_calls[call_idx]` strictly over the lanes set in `active_mask`,
+    /// writing fixed-width results into `TileRegisterFile` or variable-width results into
+    /// `TileVecFile`.
+    CallVectorFn { dst: Reg, call_idx: u16 },
 }
 
 /// Typed SSA instructions and their input contract for CPU tile execution.
@@ -389,6 +419,19 @@ pub struct LaneProgram {
     intermediate_filters: Vec<Box<[Reg]>>,
     /// Registers defined before this point can report a live SQL fault directly.
     direct_fault_regs: usize,
+    /// Maps `Reg(r)` to its dense slot in [`TileVecFile::slots`] (`u16::MAX` for fixed regs).
+    /// Empty when `vec_slot_types` is empty.
+    reg_vec_slot: Vec<u16>,
+    /// Logical data type of each [`LaneType::Vector`] slot.
+    pub(crate) vec_slot_types: Vec<DataType>,
+    /// Non-fixed literal table referenced by [`LaneInst::ConstVec`].
+    pub(crate) const_vecs: Vec<ScalarValue>,
+    /// Host vector callout table referenced by [`LaneInst::CallVectorFn`].
+    pub(crate) host_calls: Vec<HostCallSpec>,
+    /// Base input column indices read via [`LaneInst::LoadVecCol`].
+    loaded_vec_cols: Vec<usize>,
+    /// True iff evaluating this program requires a [`TileHostEnv`].
+    has_host_ops: bool,
 }
 
 impl LaneProgram {
@@ -418,6 +461,38 @@ impl LaneProgram {
     #[inline]
     pub fn num_regs(&self) -> usize {
         self.reg_types.len()
+    }
+
+    #[inline]
+    pub fn has_host_ops(&self) -> bool {
+        self.has_host_ops
+    }
+
+    #[inline]
+    pub fn num_vec_regs(&self) -> usize {
+        self.vec_slot_types.len()
+    }
+
+    #[inline]
+    pub(crate) fn vec_slot(&self, reg: Reg) -> usize {
+        let slot = self.reg_vec_slot[reg.0 as usize];
+        debug_assert_ne!(slot, u16::MAX, "register {reg:?} is not a vector register");
+        usize::from(slot)
+    }
+
+    pub(crate) fn all_loaded_cols(&self) -> Vec<usize> {
+        let mut cols: Vec<usize> = self
+            .used_cols
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &used)| used.then_some(i))
+            .collect();
+        if !self.loaded_vec_cols.is_empty() {
+            cols.extend_from_slice(&self.loaded_vec_cols);
+            cols.sort_unstable();
+            cols.dedup();
+        }
+        cols
     }
 
     pub(crate) fn filter_counts(&self) -> FilterCounts<'_> {
@@ -520,6 +595,21 @@ pub struct TileOutcome {
 }
 
 impl TileOutcome {
+    /// Recover the ordinary diagnostic for the first live fault, returning exact host callout
+    /// errors captured in `vecs` directly when present.
+    #[cold]
+    pub(crate) fn sql_error_with_host(
+        &self,
+        program: &LaneProgram,
+        regs: &TileRegisterFile,
+        vecs: Option<&mut TileVecFile>,
+    ) -> Option<exn::Exn<ExecError>> {
+        if self.error_kind == KernelErrorKind::HostError {
+            return vecs.and_then(TileVecFile::take_host_error);
+        }
+        self.sql_error(program, regs)
+    }
+
     /// Recover the ordinary diagnostic for the first live arithmetic or cast fault.
     /// Call before reusing the registers, with the same checked program.
     #[cold]

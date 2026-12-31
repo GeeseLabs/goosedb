@@ -193,7 +193,7 @@ pub(crate) fn eval_cmp64(
             }
             bits = pack_bool64(&flags);
         }
-        LaneType::Wide128 => {}
+        LaneType::Wide128 | LaneType::Vector => {}
     }
     ctx.regs.lo[d][0] = bits & vmask;
 }

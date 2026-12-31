@@ -1019,7 +1019,8 @@ fn passthrough_admits_the_live_buffers_once() {
         ),
         (1, Case::Decimal, kept + 3 * slab),
         (1, Case::Dictionary, kept + 3 * slab),
-        (1, Case::Fallback, kept + 2 * slab),
+        // `TRY(y)` lowers natively as zero-copy pass-through, avoiding dead-column compaction.
+        (1, Case::Fallback, kept + slab),
     ] {
         let fallback = matches!(case, Case::Fallback);
         let ty = match case {
