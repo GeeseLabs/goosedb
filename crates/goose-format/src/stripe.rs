@@ -64,14 +64,50 @@ pub(crate) mod internal_types {
         pub data: Vec<u8>,
     }
 
-    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    /// Stream is required to decode the column chunk; unrecognized or corrupt required streams
+    /// fail closed.
+    pub const STREAM_FLAG_REQUIRED: u16 = 1 << 0;
+    /// Stream is advisory (such as a skip index); corruption or disorder fails open.
+    pub const STREAM_FLAG_ADVISORY: u16 = 1 << 1;
+
+    /// Identifies the role of an auxiliary physical stream attached to a column chunk.
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+        Hash,
+        rkyv::Archive,
+        rkyv::Serialize,
+        rkyv::Deserialize,
+    )]
+    #[rkyv(derive(Debug, PartialEq, Eq, PartialOrd, Ord))]
+    #[repr(u8)]
+    pub enum StreamKind {
+        Dictionary = 1,
+        FsstTable = 2,
+        ZstdDict = 3,
+        BloomFilter = 4,
+        PageDictMask = 5,
+        VarlenOffsets = 6,
+    }
+
+    /// Unified directory entry for a column-chunk auxiliary stream (sorted by `(chunk_idx, kind)`).
+    #[derive(
+        Clone, Copy, Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+    )]
     #[rkyv(derive(Debug))]
-    pub struct IndexedBlockSpan {
+    pub struct StreamSpan {
         pub chunk_idx: u32,
+        pub kind: StreamKind,
+        pub flags: u16,
         pub span: BlockSpan,
     }
 
-    /// Chunk vectors are column-major. Sparse spans are sorted by chunk index.
+    /// Chunk vectors are column-major. Auxiliary streams are sorted by `(chunk_idx, kind)`.
     #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
     #[rkyv(derive(Debug))]
     pub struct StripeBatch {
@@ -90,11 +126,7 @@ pub(crate) mod internal_types {
         pub paged_physical_type: Vec<PhysicalType>,
         pub min_scalars: ScalarPool,
         pub max_scalars: ScalarPool,
-        pub dict_spans: Vec<IndexedBlockSpan>,
-        pub fsst_spans: Vec<IndexedBlockSpan>,
-        pub zstd_dict_spans: Vec<IndexedBlockSpan>,
-        pub bloom_spans: Vec<IndexedBlockSpan>,
-        pub page_dict_mask_spans: Vec<IndexedBlockSpan>,
+        pub streams: Vec<StreamSpan>,
         pub chunk_metadata: Vec<(u32, String, String)>,
         pub extensions: Extensions,
     }
@@ -132,16 +164,34 @@ pub(crate) mod internal_types {
 }
 
 pub(crate) use internal_types::ArchivedDistinctKind;
-pub(crate) use internal_types::ArchivedIndexedBlockSpan;
 pub(crate) use internal_types::ArchivedScalarPool;
+pub(crate) use internal_types::ArchivedStreamKind;
+pub(crate) use internal_types::ArchivedStreamSpan;
 pub(crate) use internal_types::ArchivedStripeBatch;
 pub(crate) use internal_types::DistinctKind;
-pub(crate) use internal_types::IndexedBlockSpan;
+pub use internal_types::STREAM_FLAG_ADVISORY;
+pub use internal_types::STREAM_FLAG_REQUIRED;
 pub(crate) use internal_types::ScalarPool;
+pub use internal_types::StreamKind;
+pub use internal_types::StreamSpan;
 pub(crate) use internal_types::StripeBatch;
 pub(crate) use internal_types::StripeMeta;
 pub(crate) use internal_types::StripeOptions;
 pub(crate) use internal_types::StripeSizing;
+
+impl ArchivedStreamKind {
+    #[inline]
+    pub fn to_native(&self) -> StreamKind {
+        match self {
+            Self::Dictionary => StreamKind::Dictionary,
+            Self::FsstTable => StreamKind::FsstTable,
+            Self::ZstdDict => StreamKind::ZstdDict,
+            Self::BloomFilter => StreamKind::BloomFilter,
+            Self::PageDictMask => StreamKind::PageDictMask,
+            Self::VarlenOffsets => StreamKind::VarlenOffsets,
+        }
+    }
+}
 
 impl ArchivedBlockSpan {
     pub(crate) fn to_native(&self) -> BlockSpan {
@@ -334,13 +384,19 @@ impl Drop for EncodeThreads<'_> {
     }
 }
 
+pub(crate) struct WrittenStripe {
+    pub(crate) meta: StripeMeta,
+    pub(crate) hlls: Vec<Option<TableHll>>,
+    pub(crate) page_indexes: Vec<Bytes>,
+}
+
 pub(crate) fn write_stripe(
     out: &mut (impl Seek + Write),
     schema: &Schema,
     batch: &RowVector,
     options: &StripeOptions,
     parallelism: usize,
-) -> Result<(StripeMeta, Vec<Option<TableHll>>), IoError> {
+) -> Result<WrittenStripe, IoError> {
     let budget = parallelism.max(1);
     let want = if batch.num_rows >= MIN_PARALLEL_ENCODE_ROWS && schema.len() >= 2 {
         budget.min(schema.len())
@@ -352,16 +408,18 @@ pub(crate) fn write_stripe(
 }
 
 /// Writes one stripe: its column chunks in column order, then a region holding the chunks'
-/// Bloom filters. With `threads > 1` the chunks encode concurrently into memory and each is
-/// written once it and every earlier chunk are ready, so the bytes match a sequential write and
-/// the first failing column, in column order, determines the error.
+/// Bloom filters. Encoded `PGI1` page indexes are returned so [`crate::file::GooseFileWriter`]
+/// flushes them contiguously right before the footer. With `threads > 1` the chunks encode
+/// concurrently into memory and each is written once it and every earlier chunk are ready, so
+/// the bytes match a sequential write and the first failing column, in column order, determines
+/// the error.
 pub(crate) fn write_stripe_with_threads(
     out: &mut (impl Seek + Write),
     schema: &Schema,
     batch: &RowVector,
     options: &StripeOptions,
     threads: usize,
-) -> Result<(StripeMeta, Vec<Option<TableHll>>), IoError> {
+) -> Result<WrittenStripe, IoError> {
     let num_cols = schema.len();
     if batch.columns.len() != num_cols {
         exn::bail!(IoError::type_mismatch(
@@ -371,12 +429,14 @@ pub(crate) fn write_stripe_with_threads(
     let mut columns = Vec::with_capacity(num_cols);
     let mut hlls = Vec::with_capacity(num_cols);
     let mut pending_blooms: Vec<Option<Bytes>> = Vec::with_capacity(num_cols);
+    let mut page_indexes: Vec<Bytes> = Vec::with_capacity(num_cols);
     if threads <= 1 || num_cols <= 1 {
         for (field, vector) in schema.fields.iter().zip(&batch.columns) {
-            let (column, hll, bloom) = encode_column(out, field, vector, options)?;
+            let (column, hll, bloom, pgi) = encode_column(out, field, vector, options)?;
             columns.push(column);
             hlls.push(hll);
             pending_blooms.push(bloom);
+            page_indexes.push(pgi);
         }
     } else {
         let next = AtomicUsize::new(0);
@@ -415,13 +475,14 @@ pub(crate) fn write_stripe_with_threads(
                 for (idx, res) in &rx {
                     ready[idx] = Some(res);
                     while let Some(res) = ready.get_mut(written).and_then(Option::take) {
-                        let (bytes, (mut column, hll, bloom)) = res?;
+                        let (bytes, (mut column, hll, bloom, pgi)) = res?;
                         let base = out.stream_position().map_err(io_error)?;
                         out.write_all(&bytes).map_err(io_error)?;
                         relocate(&mut column, base);
                         columns.push(column);
                         hlls.push(hll);
                         pending_blooms.push(bloom);
+                        page_indexes.push(pgi);
                         written += 1;
                     }
                 }
@@ -443,27 +504,28 @@ pub(crate) fn write_stripe_with_threads(
             col.bloom = Some(write_block_span(out, &bytes)?);
         }
     }
-    Ok((
-        StripeMeta {
+    Ok(WrittenStripe {
+        meta: StripeMeta {
             stripe_id: 0,
             num_rows: batch.num_rows as u64,
             columns,
         },
         hlls,
-    ))
+        page_indexes,
+    })
 }
 
 /// Encodes one column chunk at the current position of `out`. Any page-level dictionary bitmap
-/// is written immediately after the column's `page_index` (outside the `[data .. page_index]`
-/// unfiltered whole-column span, yet adjacent to `[dict .. page_index]` so filtered scans fetch
-/// them in one range read with zero gap bridging). The chunk's Bloom filter is returned to the
-/// caller so the stripe writes all filters together in its trailing filter region.
+/// is written immediately after the column's required sidecars (outside the unfiltered
+/// whole-column window, yet adjacent for filtered scans). The chunk's Bloom filter and encoded
+/// `PGI1` page index bytes are returned so the stripe writes Bloom filters together and the file
+/// writer flushes all `PGI1` blocks contiguously right before the footer.
 fn encode_column(
     out: &mut (impl Seek + Write),
     field: &Field,
     vector: &Vector,
     options: &StripeOptions,
-) -> Result<(ColumnChunkMeta, Option<TableHll>, Option<Bytes>), IoError> {
+) -> Result<(ColumnChunkMeta, Option<TableHll>, Option<Bytes>, Bytes), IoError> {
     if vector.data_type() != field.data_type {
         exn::bail!(IoError::type_mismatch(format!(
             "Invalid type for Goose column '{}'",
@@ -501,18 +563,24 @@ fn encode_column(
         page_dict_mask,
         metadata: BTreeMap::new(),
     };
-    Ok((column, res.hll, res.bloom_filter))
+    Ok((
+        column,
+        res.hll,
+        res.bloom_filter,
+        Bytes::from(res.page_index_bytes),
+    ))
 }
 
-/// Moves the spans of a chunk encoded at offset zero to start at `base`.
+/// Moves the in-stripe spans of a chunk encoded at offset zero to start at `base`.
+/// `page_index` is deferred to the file's trailing contiguous `PGI1` region and keeps offset 0.
 fn relocate(col: &mut ColumnChunkMeta, base: u64) {
     let meta = &mut col.paged;
     meta.data_offset += base;
-    meta.page_index.offset += base;
     for span in [
         &mut meta.dict,
         &mut meta.fsst,
         &mut meta.zstd_dict,
+        &mut meta.offsets,
         &mut col.page_dict_mask,
     ]
     .into_iter()
@@ -734,9 +802,8 @@ impl StripeWriter {
         if self.pending_rows > 0 {
             let batch = RowVector::concat(self.schema.clone(), &self.pending)
                 .map_err(IoError::from_vector)?;
-            let (stripe, hlls) =
-                write_stripe(out, &self.schema, &batch, &self.options, self.parallelism)?;
-            table.push_stripe(stripe, &hlls)?;
+            let written = write_stripe(out, &self.schema, &batch, &self.options, self.parallelism)?;
+            table.push_stripe(written.meta, &written.hlls, written.page_indexes)?;
             self.pending.clear();
             self.pending_rows = 0;
             self.pending_bytes = 0;
@@ -772,7 +839,7 @@ pub(crate) mod test_utils {
         batch: &RowVector,
         options: &StripeOptions,
     ) -> Result<(StripeMeta, Vec<Option<TableHll>>), IoError> {
-        crate::stripe::write_stripe(out, schema, batch, options, 1)
+        write_stripe_with_threads(out, schema, batch, options, 1)
     }
 
     pub fn write_stripe_with_threads(
@@ -782,7 +849,12 @@ pub(crate) mod test_utils {
         options: &StripeOptions,
         threads: usize,
     ) -> Result<(StripeMeta, Vec<Option<TableHll>>), IoError> {
-        crate::stripe::write_stripe_with_threads(out, schema, batch, options, threads)
+        let mut written =
+            crate::stripe::write_stripe_with_threads(out, schema, batch, options, threads)?;
+        for (col, pgi) in written.meta.columns.iter_mut().zip(written.page_indexes) {
+            col.paged.page_index = crate::paged::write_block_span(out, &pgi)?;
+        }
+        Ok((written.meta, written.hlls))
     }
 
     pub struct EncodeThreads<'a>(crate::stripe::EncodeThreads<'a>);

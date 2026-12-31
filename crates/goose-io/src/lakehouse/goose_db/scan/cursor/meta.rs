@@ -28,6 +28,7 @@ use crate::IoError;
 use crate::decoded_cache::Cache;
 use crate::decoded_cache::Key;
 use crate::goose_db::fsst::FsstTable;
+use crate::goose_db::paged::OffsetsBlock;
 use crate::goose_db::paged::PageDecompressor;
 use crate::goose_db::paged::PageEncoding;
 use crate::goose_db::paged::PageIndex;
@@ -35,6 +36,7 @@ use crate::goose_db::paged::SharedDict;
 use crate::goose_db::paged::decode_dict_vector;
 use crate::goose_db::paged::page_pruned_by_predicates;
 use crate::goose_db::paged::precompute_dict_pred_mask;
+use crate::goose_db::paged::predicates_supported_by_offsets;
 use crate::goose_db::root::LocationReader;
 use crate::goose_db::scan::SharedColMeta;
 use crate::goose_db::scan::coalesce::CoalescePolicy;
@@ -254,48 +256,90 @@ impl GooseMorselCursor {
         let has_shared = self.morsel.shared_meta().is_some();
 
         for i in to_fetch {
-            let p = &self.cols[i].chunk.paged;
+            let p = self.cols[i].chunk.paged.clone();
             let is_layout_only =
                 !self.cols[i].output_needed && !self.stages.iter().any(|st| st.local_col == i);
-            if !is_layout_only && let Some(pre_slice) = self.get_prefetched_slice(i).cloned() {
-                let (data, idx, dict, fsst, zdict) =
-                    slice_coalesced_paged_col(p, pre_slice.data())?;
-                self.morsel
-                    .source_ctx
-                    .scan_metrics
-                    .bytes_read
-                    .fetch_add(pre_slice.data().len() as u64, Ordering::Relaxed);
-                let prefetched = if has_shared {
-                    Some(PrefetchedColData::Shared(data))
-                } else {
-                    Some(PrefetchedColData::Local(data))
-                };
+            let field_dt = &self.morsel.schema.field(i).data_type;
+            let is_offsets_only = !self.cols[i].output_needed
+                && p.offsets.is_some()
+                && self.stages.iter().any(|st| st.local_col == i)
+                && self
+                    .stages
+                    .iter()
+                    .filter(|st| st.local_col == i)
+                    .all(|st| predicates_supported_by_offsets(&st.preds, field_dt));
+            let cached_idx = self.morsel.file.cached_page_index_bytes(&p.page_index)?;
+            let wanted_mask = wanted_page_dict_mask(&self.cols[i].chunk, i, &self.stages);
+            if !is_layout_only
+                && !is_offsets_only
+                && let Some(pre_slice) = self.get_prefetched_slice(i).cloned()
+            {
+                if let Some(idx) = cached_idx {
+                    let sliced = slice_coalesced_paged_col(&p, pre_slice.data())?;
+                    self.morsel
+                        .source_ctx
+                        .scan_metrics
+                        .bytes_read
+                        .fetch_add(pre_slice.data().len() as u64, Ordering::Relaxed);
+                    let prefetched = if has_shared {
+                        Some(PrefetchedColData::Shared(sliced.data))
+                    } else {
+                        Some(PrefetchedColData::Local(sliced.data))
+                    };
+                    self.install_decoded_col_meta(
+                        i,
+                        DecodedColMetaBytes {
+                            idx,
+                            dict: sliced.dict,
+                            fsst: sliced.fsst,
+                            zdict: sliced.zdict.map(|b| Bytes::copy_from_slice(&b)),
+                            offsets: sliced.offsets,
+                            page_dict_masks: None,
+                            prefetched,
+                        },
+                    )?;
+                    continue;
+                }
+                meta_ranges.push((p.page_index.offset, p.page_index.compressed_len as usize));
+                meta_slots.push(MetaSlotSpec {
+                    col: i,
+                    kind: MetaSlotKind::PageIndex(p.page_index),
+                });
+                continue;
+            }
+            if is_layout_only
+                && wanted_mask.is_none()
+                && let Some(idx) = cached_idx
+            {
                 self.install_decoded_col_meta(
                     i,
                     DecodedColMetaBytes {
                         idx,
-                        dict,
-                        fsst,
-                        zdict: zdict.map(|b| Bytes::copy_from_slice(&b)),
+                        dict: None,
+                        fsst: None,
+                        zdict: None,
+                        offsets: None,
                         page_dict_masks: None,
-                        prefetched,
+                        prefetched: None,
                     },
                 )?;
                 continue;
             }
+            let start_ranges = meta_ranges.len();
             let can_whole = allow_whole_coalesce
                 && self.morsel.pushed_agg.is_none()
                 && !is_layout_only
+                && !is_offsets_only
                 && (self.morsel.page_range.is_none() || has_shared)
                 && p.data_len <= (4 << 20);
-            if let Some(contiguous_len) = check_coalesce_whole_col(p).filter(|_| can_whole) {
+            if let Some(contiguous_len) = check_coalesce_whole_col(&p).filter(|_| can_whole) {
                 meta_ranges.push((p.data_offset, contiguous_len));
                 meta_slots.push(MetaSlotSpec {
                     col: i,
                     kind: MetaSlotKind::WholeCol,
                 });
             } else {
-                if !is_layout_only {
+                if !is_layout_only && !is_offsets_only {
                     if let Some(d) = p.dict {
                         meta_ranges.push((d.offset, d.compressed_len as usize));
                         meta_slots.push(MetaSlotSpec {
@@ -318,20 +362,41 @@ impl GooseMorselCursor {
                         });
                     }
                 }
-                meta_ranges.push((p.page_index.offset, p.page_index.compressed_len as usize));
-                meta_slots.push(MetaSlotSpec {
-                    col: i,
-                    kind: MetaSlotKind::PageIndex(p.page_index),
-                });
+                if !is_layout_only && let Some(o) = p.offsets {
+                    meta_ranges.push((o.offset, o.compressed_len as usize));
+                    meta_slots.push(MetaSlotSpec {
+                        col: i,
+                        kind: MetaSlotKind::Offsets(o),
+                    });
+                }
             }
-            // The bitmap immediately follows `page_index`, contiguous with `[dict .. page_index]`
-            // so a filtered scan fetches all three in one range read without bridging other
-            // columns.
-            if let Some(m) = wanted_page_dict_mask(&self.cols[i].chunk, i, &self.stages) {
+            if let Some(m) = wanted_mask {
                 meta_ranges.push((m.offset, m.compressed_len as usize));
                 meta_slots.push(MetaSlotSpec {
                     col: i,
                     kind: MetaSlotKind::PageDictMask(m),
+                });
+            }
+            if let Some(idx) = cached_idx {
+                if meta_ranges.len() == start_ranges {
+                    self.install_decoded_col_meta(
+                        i,
+                        DecodedColMetaBytes {
+                            idx,
+                            dict: None,
+                            fsst: None,
+                            zdict: None,
+                            offsets: None,
+                            page_dict_masks: None,
+                            prefetched: None,
+                        },
+                    )?;
+                }
+            } else {
+                meta_ranges.push((p.page_index.offset, p.page_index.compressed_len as usize));
+                meta_slots.push(MetaSlotSpec {
+                    col: i,
+                    kind: MetaSlotKind::PageIndex(p.page_index),
                 });
             }
         }
@@ -348,6 +413,7 @@ impl GooseMorselCursor {
             dict: dict_bytes,
             fsst: fsst_bytes,
             zdict: zdict_bytes,
+            offsets: offsets_bytes,
             page_dict_masks,
             prefetched,
         } = raw;
@@ -357,16 +423,22 @@ impl GooseMorselCursor {
             None => (None, None),
         };
         let field_dt = self.morsel.schema.field(col_i).data_type.clone();
-        let (page_count, data_len, physical_type, narrow_dec) = {
+        let (page_count, data_len, physical_type, narrow_dec, expects_offsets) = {
             let p = &self.cols[col_i].chunk.paged;
             (
                 p.page_count,
                 p.data_len,
                 p.physical_type,
                 p.is_narrow_decimal(&field_dt),
+                p.offsets.is_some(),
             )
         };
         let index = PageIndex::decode(&idx_bytes, page_count, data_len)?;
+        if index.split_offsets != expects_offsets {
+            exn::bail!(IoError::data_corruption(
+                "Goose page index split-offsets flag disagrees with offsets block span"
+            ));
+        }
         self.register_page_layout(&index)?;
         let dict = if let Some(bytes) = dict_bytes {
             let values = if bytes.len() <= MIN_CACHED_DICT_BYTES {
@@ -395,12 +467,21 @@ impl GooseMorselCursor {
             Some(bytes) => Some(Arc::new(FsstTable::deserialize(bytes)?)),
             None => None,
         };
+        let offsets = match offsets_bytes {
+            Some(bytes) => Some(Arc::new(OffsetsBlock::decode(
+                bytes,
+                page_count,
+                field_dt == goose_ir::DataType::Utf8,
+            )?)),
+            None => None,
+        };
         let decomp = PageDecompressor::new(zdict_bytes.as_deref())?;
         let shared = Arc::new(SharedColMeta {
             index,
             dict,
             fsst,
             raw_zdict: zdict_bytes,
+            offsets,
             physical_type,
             narrow_decimal_i64: narrow_dec,
             prefetched_data: shared_prefetched_data,
@@ -438,6 +519,7 @@ impl GooseMorselCursor {
         let mut raw_dict: Vec<Option<Bytes>> = vec![None; col_count];
         let mut raw_fsst: Vec<Option<Bytes>> = vec![None; col_count];
         let mut raw_zdict: Vec<Option<Bytes>> = vec![None; col_count];
+        let mut raw_offsets: Vec<Option<Bytes>> = vec![None; col_count];
         let mut raw_data: Vec<Option<Bytes>> = vec![None; col_count];
         let mut raw_masks: Vec<Option<Bytes>> = vec![None; col_count];
 
@@ -449,12 +531,12 @@ impl GooseMorselCursor {
                 }
                 MetaSlotKind::WholeCol => {
                     let p = &self.cols[col_i].chunk.paged;
-                    let (data, idx, dict, fsst, zdict) = slice_coalesced_paged_col(p, &bytes)?;
-                    raw_data[col_i] = Some(data);
-                    raw_idx[col_i] = Some(idx);
-                    raw_dict[col_i] = dict;
-                    raw_fsst[col_i] = fsst;
-                    raw_zdict[col_i] = zdict;
+                    let sliced = slice_coalesced_paged_col(p, &bytes)?;
+                    raw_data[col_i] = Some(sliced.data);
+                    raw_dict[col_i] = sliced.dict;
+                    raw_fsst[col_i] = sliced.fsst;
+                    raw_zdict[col_i] = sliced.zdict;
+                    raw_offsets[col_i] = sliced.offsets;
                 }
                 MetaSlotKind::PageIndex(span) => {
                     span.verify(&bytes)?;
@@ -472,6 +554,10 @@ impl GooseMorselCursor {
                     span.verify(&bytes)?;
                     raw_zdict[col_i] = Some(bytes);
                 }
+                MetaSlotKind::Offsets(span) => {
+                    span.verify(&bytes)?;
+                    raw_offsets[col_i] = Some(bytes);
+                }
             }
         }
         let has_shared = self.morsel.shared_meta().is_some();
@@ -479,7 +565,44 @@ impl GooseMorselCursor {
             if self.cols[i].meta.is_some() {
                 continue;
             }
-            if let Some(idx) = raw_idx[i].take() {
+            let p = self.cols[i].chunk.paged.clone();
+            let idx = match raw_idx[i].take() {
+                Some(idx) => Some(idx),
+                None => self.morsel.file.cached_page_index_bytes(&p.page_index)?,
+            };
+            if let Some(idx) = idx {
+                let is_layout_only =
+                    !self.cols[i].output_needed && !self.stages.iter().any(|st| st.local_col == i);
+                let field_dt = &self.morsel.schema.field(i).data_type;
+                let is_offsets_only = !self.cols[i].output_needed
+                    && p.offsets.is_some()
+                    && self.stages.iter().any(|st| st.local_col == i)
+                    && self
+                        .stages
+                        .iter()
+                        .filter(|st| st.local_col == i)
+                        .all(|st| predicates_supported_by_offsets(&st.preds, field_dt));
+                if !is_layout_only
+                    && !is_offsets_only
+                    && raw_data[i].is_none()
+                    && raw_dict[i].is_none()
+                    && raw_fsst[i].is_none()
+                    && raw_zdict[i].is_none()
+                    && raw_offsets[i].is_none()
+                    && let Some(pre_slice) = self.get_prefetched_slice(i).cloned()
+                {
+                    let sliced = slice_coalesced_paged_col(&p, pre_slice.data())?;
+                    self.morsel
+                        .source_ctx
+                        .scan_metrics
+                        .bytes_read
+                        .fetch_add(pre_slice.data().len() as u64, Ordering::Relaxed);
+                    raw_data[i] = Some(sliced.data);
+                    raw_dict[i] = sliced.dict;
+                    raw_fsst[i] = sliced.fsst;
+                    raw_zdict[i] = sliced.zdict.map(|b| Bytes::copy_from_slice(&b));
+                    raw_offsets[i] = sliced.offsets;
+                }
                 let prefetched = raw_data[i].take().map(|data| {
                     if has_shared {
                         PrefetchedColData::Shared(data)
@@ -494,6 +617,7 @@ impl GooseMorselCursor {
                         dict: raw_dict[i].take(),
                         fsst: raw_fsst[i].take(),
                         zdict: raw_zdict[i].take(),
+                        offsets: raw_offsets[i].take(),
                         page_dict_masks: raw_masks[i].take(),
                         prefetched,
                     },

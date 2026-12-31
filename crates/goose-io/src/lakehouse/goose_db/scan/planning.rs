@@ -31,6 +31,7 @@ use roaring::RoaringTreemap;
 
 use crate::IoError;
 use crate::goose_db::paged::PAGE_ROWS;
+use crate::goose_db::paged::predicates_supported_by_offsets;
 use crate::goose_db::root::LocationReader;
 use crate::goose_db::scan::GooseFilterStage;
 use crate::goose_db::scan::GooseMorsel;
@@ -535,6 +536,19 @@ impl GooseTableSource {
         }
         let bloom_pruned = self.probe_bloom_filters(&bloom_probes, kept.len(), &schema)?;
 
+        let mut projected_local_set = vec![false; needed.len()];
+        for &p in &projection {
+            projected_local_set[p] = true;
+        }
+        let offsets_only_local: Vec<bool> = (0..needed.len())
+            .map(|lc| {
+                !projected_local_set[lc]
+                    && predicates.iter().any(|(c, _)| *c == lc)
+                    && predicates.iter().filter(|(c, _)| *c == lc).all(|(_, ps)| {
+                        predicates_supported_by_offsets(ps, &schema.field(lc).data_type)
+                    })
+            })
+            .collect();
         let mut surviving = Vec::with_capacity(kept.len());
         for (pos, &(s_idx, file_idx, local_idx, zone_pruned)) in kept.iter().enumerate() {
             let stripe_row_offset = stripe_row_offsets[s_idx];
@@ -561,9 +575,16 @@ impl GooseTableSource {
             let mut est_bytes = 0u64;
             let mut split_pages: Option<usize> = None;
             let mut all_paged_splittable = !needed.is_empty();
-            for &col_i in &needed {
+            for (local_i, &col_i) in needed.iter().enumerate() {
                 let col_v = sv.column(col_i)?;
-                est_bytes = est_bytes.saturating_add(col_v.storage_bytes());
+                let col_bytes = if offsets_only_local[local_i]
+                    && let Some(off_span) = col_v.offsets_span()
+                {
+                    u64::from(off_span.compressed_len).saturating_add(col_v.page_index_bytes())
+                } else {
+                    col_v.storage_bytes()
+                };
+                est_bytes = est_bytes.saturating_add(col_bytes);
                 if all_paged_splittable {
                     if let Ok(p) = col_v.paged_meta() {
                         let pc = p.page_count as usize;
@@ -635,10 +656,6 @@ impl GooseTableSource {
             && !(surviving.len() == 1 && is_single_stripe_eq_lookup);
         let mut morsel_slot_ids: Vec<Option<usize>> =
             Vec::with_capacity(surviving.len().max(target_morsels));
-        let mut projected_local_set = vec![false; needed.len()];
-        for &p in &projection {
-            projected_local_set[p] = true;
-        }
         let filter_feedback = (!predicates.is_empty()).then(|| {
             filter_feedback.map_or_else(
                 || AdaptiveFilterFeedback::new(self.schema.len()),
@@ -749,6 +766,7 @@ impl GooseTableSource {
                         return;
                     }
                     if let Ok(p) = sv.column(orig_col).and_then(|c| c.paged_meta())
+                        && !(offsets_only_local[local_i] && p.offsets.is_some())
                         && let Some(contiguous_len) = check_coalesce_whole_col(&p)
                             .filter(|&len| len <= max_col_prefetch_bytes)
                     {

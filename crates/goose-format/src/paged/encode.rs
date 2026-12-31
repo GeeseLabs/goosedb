@@ -109,13 +109,15 @@ pub struct PageSink {
     total_uncompressed: u64,
     pub total_nulls: u64,
     pub zstd_level: i32,
+    pub split_offsets: bool,
 }
 
-/// Byte layout of a finished paged column chunk.
+/// Byte layout of a finished paged column chunk (with deferred `PGI1` bytes written at file tail).
 pub struct PageSinkSummary {
     data_offset: u64,
     data_len: u64,
     page_index: BlockSpan,
+    pub page_index_bytes: Vec<u8>,
     page_count: u32,
     pub uncompressed_len: u64,
     pub null_count: u64,
@@ -167,6 +169,7 @@ impl PageSink {
             total_uncompressed: 0,
             total_nulls: 0,
             zstd_level,
+            split_offsets: false,
         })
     }
 
@@ -228,13 +231,25 @@ impl PageSink {
         Ok(())
     }
 
-    pub fn finish(self, out: &mut (impl Seek + Write)) -> Result<PageSinkSummary, IoError> {
+    pub fn finish(self) -> Result<PageSinkSummary, IoError> {
         let page_count = self.pages.len() as u32;
-        let page_index = write_block_span(out, &PageIndex { pages: self.pages }.encode()?)?;
+        let page_index_bytes = PageIndex {
+            pages: self.pages,
+            split_offsets: self.split_offsets,
+        }
+        .encode()?;
+        let len = page_len(page_index_bytes.len())?;
+        let page_index = BlockSpan {
+            offset: 0,
+            compressed_len: len,
+            uncompressed_len: len,
+            crc32: crc32fast::hash(&page_index_bytes),
+        };
         Ok(PageSinkSummary {
             data_offset: self.data_offset,
             data_len: u64::from(self.rel_offset),
             page_index,
+            page_index_bytes,
             page_count,
             uncompressed_len: self.total_uncompressed.max(1),
             null_count: self.total_nulls,
@@ -255,6 +270,7 @@ impl PageSinkSummary {
             dict: None,
             fsst: None,
             zstd_dict: None,
+            offsets: None,
             page_count: self.page_count,
             physical_type,
         }
@@ -300,6 +316,7 @@ pub fn zstd_level(choice: CodecChoice) -> i32 {
 
 pub struct PagedColumnWriteResult {
     pub meta: PagedColumnMeta,
+    pub page_index_bytes: Vec<u8>,
     pub uncompressed_len: u64,
     pub logical_bytes: u64,
     pub null_count: u64,
@@ -923,12 +940,13 @@ fn write_int_like_column(
         None
     };
 
-    let summary = sink.finish(out)?;
+    let summary = sink.finish()?;
     Ok(PagedColumnWriteResult {
         meta: PagedColumnMeta {
             dict: dict_span,
             ..summary.meta(kind.physical_type())
         },
+        page_index_bytes: summary.page_index_bytes,
         uncompressed_len: summary.uncompressed_len,
         logical_bytes,
         null_count: summary.null_count,
@@ -1013,7 +1031,7 @@ fn write_wide_i128_column(
             codec,
         )?;
     }
-    let summary = sink.finish(out)?;
+    let summary = sink.finish()?;
     let non_null = vals.len() as u64 - summary.null_count;
     let hll = build_hll_for_slice(vals, nulls, non_null, |v| {
         (v as u64) ^ ((v >> 64) as u64).rotate_left(29)
@@ -1021,6 +1039,7 @@ fn write_wide_i128_column(
     let distinct_count = exact_distinct_from_bounds(non_null, stripe_min, stripe_max);
     Ok(PagedColumnWriteResult {
         meta: summary.meta(PhysicalType::Int128),
+        page_index_bytes: summary.page_index_bytes,
         uncompressed_len: summary.uncompressed_len,
         logical_bytes,
         null_count: summary.null_count,
@@ -1105,12 +1124,13 @@ pub fn write_u64_column(
             codec,
         )?;
     }
-    let summary = sink.finish(out)?;
+    let summary = sink.finish()?;
     let non_null = vals.len() as u64 - summary.null_count;
     let hll = build_hll_for_slice(vals, nulls, non_null, |v| v);
     let distinct_count = exact_distinct_from_bounds(non_null, stripe_min, stripe_max);
     Ok(PagedColumnWriteResult {
         meta: summary.meta(PhysicalType::UInt64),
+        page_index_bytes: summary.page_index_bytes,
         uncompressed_len: summary.uncompressed_len,
         logical_bytes,
         null_count: summary.null_count,
@@ -1217,9 +1237,10 @@ fn write_f32_column(
             codec,
         )?;
     }
-    let summary = sink.finish(out)?;
+    let summary = sink.finish()?;
     Ok(PagedColumnWriteResult {
         meta: summary.meta(PhysicalType::Float64),
+        page_index_bytes: summary.page_index_bytes,
         uncompressed_len: summary.uncompressed_len,
         logical_bytes,
         null_count: summary.null_count,
@@ -1332,9 +1353,10 @@ fn write_f64_column(
             codec,
         )?;
     }
-    let summary = sink.finish(out)?;
+    let summary = sink.finish()?;
     Ok(PagedColumnWriteResult {
         meta: summary.meta(PhysicalType::Float64),
+        page_index_bytes: summary.page_index_bytes,
         uncompressed_len: summary.uncompressed_len,
         logical_bytes,
         null_count: summary.null_count,
@@ -1423,9 +1445,10 @@ fn write_bool_column(
             codec,
         )?;
     }
-    let summary = sink.finish(out)?;
+    let summary = sink.finish()?;
     Ok(PagedColumnWriteResult {
         meta: summary.meta(PhysicalType::Boolean),
+        page_index_bytes: summary.page_index_bytes,
         uncompressed_len: summary.uncompressed_len,
         logical_bytes,
         null_count: summary.null_count,
@@ -1469,9 +1492,10 @@ fn write_null_column(
             PageCodec::None,
         )?;
     }
-    let summary = sink.finish(out)?;
+    let summary = sink.finish()?;
     Ok(PagedColumnWriteResult {
         meta: summary.meta(PhysicalType::Null),
+        page_index_bytes: summary.page_index_bytes,
         uncompressed_len: summary.uncompressed_len,
         logical_bytes,
         null_count: summary.null_count,
@@ -1665,9 +1689,10 @@ fn write_variant_column(
         }
         sink.push_stored(out, best, len, pnulls, PageMinMax::None)?;
     }
-    let summary = sink.finish(out)?;
+    let summary = sink.finish()?;
     Ok(PagedColumnWriteResult {
         meta: summary.meta(PhysicalType::Binary),
+        page_index_bytes: summary.page_index_bytes,
         uncompressed_len: summary.uncompressed_len,
         logical_bytes,
         null_count: summary.null_count,

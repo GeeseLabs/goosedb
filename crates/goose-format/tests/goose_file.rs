@@ -357,18 +357,42 @@ fn multi_stripe_all_types_round_trip_and_page_decode() {
                 &bytes
                     [span.offset as usize..(span.offset + u64::from(span.compressed_len)) as usize]
             });
+            let offsets = meta.offsets.map(|span| {
+                let raw = bytes::Bytes::copy_from_slice(
+                    &bytes[span.offset as usize
+                        ..(span.offset + u64::from(span.compressed_len)) as usize],
+                );
+                goose_format::paged::OffsetsBlock::decode(
+                    raw,
+                    meta.page_count,
+                    field.data_type == DataType::Utf8,
+                )
+                .unwrap()
+            });
             let mut decomp = PageDecompressor::new(zstd_dict).unwrap();
             let mut ctx = StripeDecomp::new();
-            let decode_ctx = ColumnDecodeContext {
-                field,
-                physical_type: meta.physical_type,
-                emit_narrow_i64: false,
-                dict: dict.as_ref(),
-                fsst: fsst.as_ref(),
-            };
 
             let mut decoded_rows = 0usize;
-            for entry in &page_index.pages {
+            for (page_idx, entry) in page_index.pages.iter().enumerate() {
+                let page_offsets = offsets.as_ref().map(|ob| {
+                    ob.decode_page(
+                        page_idx,
+                        entry.num_rows as usize,
+                        entry.null_count,
+                        &mut decomp,
+                        &mut ctx,
+                        &mut scratch.tmp_u64,
+                    )
+                    .unwrap()
+                });
+                let decode_ctx = ColumnDecodeContext {
+                    field,
+                    physical_type: meta.physical_type,
+                    emit_narrow_i64: false,
+                    dict: dict.as_ref(),
+                    fsst: fsst.as_ref(),
+                    page_offsets: page_offsets.as_ref(),
+                };
                 let page_start = (meta.data_offset + u64::from(entry.rel_offset)) as usize;
                 let page_end = page_start + entry.compressed_len as usize;
                 let raw = decomp
@@ -823,4 +847,407 @@ fn large_page_rows_fsst_sub_blocks_stay_compressed() {
         writer.finish().unwrap().0
     };
     assert_eq!(encode_parallel(1), encode_parallel(4));
+}
+
+#[test]
+fn footer_envelope_contiguous_trailing_pgi1_and_stream_span_flags() {
+    use goose_format::stripe::STREAM_FLAG_ADVISORY;
+    use goose_format::stripe::STREAM_FLAG_REQUIRED;
+    use goose_format::test_utils::ArchivedFooterEnvelope;
+
+    let bytes = write_sample(180, 64);
+    let view = GooseFileView::open_bytes(&bytes).unwrap();
+    view.validate_all_stripes().unwrap();
+
+    // 1. Raw footer payload decodes zero-copy as versioned `FooterEnvelope::V1`.
+    let envelope =
+        rkyv::access::<ArchivedFooterEnvelope, rkyv::rancor::Error>(view.raw_footer_bytes())
+            .expect("FooterEnvelope::V1 zero-copy access");
+    let ArchivedFooterEnvelope::V1(archived) = envelope;
+    assert_eq!(archived.total_rows.to_native(), 180);
+
+    // 2. All chunks' `PGI1` page indexes sit contiguously right before `footer_offset`, and the
+    //    single 64 KiB tail read populates `cached_page_index_bytes` with 0 extra I/O.
+    let (pgi_start, pgi_end) = view.page_index_region().expect("trailing PGI1 region");
+    assert_eq!(pgi_end, view.trailer.footer_offset);
+    let mut cursor = pgi_start;
+    for sp in archived.stripes.paged_page_index.iter() {
+        let off = sp.offset.to_native();
+        let len = u64::from(sp.compressed_len.to_native());
+        assert_eq!(off, cursor, "PGI1 blocks must be tightly packed in order");
+        let native_span = goose_format::stripe::BlockSpan {
+            offset: off,
+            compressed_len: sp.compressed_len.to_native(),
+            uncompressed_len: sp.uncompressed_len.to_native(),
+            crc32: sp.crc32.to_native(),
+        };
+        let cached = view
+            .cached_page_index_bytes(&native_span)
+            .unwrap()
+            .expect("64 KiB tail read hits trailing PGI1");
+        assert_eq!(cached.as_ref(), &bytes[off as usize..(off + len) as usize]);
+        cursor += len;
+    }
+    assert_eq!(cursor, pgi_end);
+
+    // 3. StreamSpan flags strictly enforce mutually exclusive REQUIRED / ADVISORY and reject
+    //    unknown flag bits on REQUIRED streams.
+    assert!(!archived.stripes.streams.is_empty());
+    let first_req = archived
+        .stripes
+        .streams
+        .iter()
+        .find(|s| (s.flags.to_native() & STREAM_FLAG_REQUIRED) != 0)
+        .expect("at least one required stream");
+    let base_ptr = view.raw_footer_bytes().as_ptr() as usize;
+    let flags_off = (&first_req.flags as *const _ as usize) - base_ptr;
+    for bad_flags in [
+        0u16,
+        STREAM_FLAG_REQUIRED | STREAM_FLAG_ADVISORY,
+        STREAM_FLAG_REQUIRED | (1 << 7),
+    ] {
+        let mut bad_footer = view.raw_footer_bytes().to_vec();
+        bad_footer[flags_off..flags_off + 2].copy_from_slice(&bad_flags.to_le_bytes());
+        let err =
+            GooseFileView::from_footer_bytes(&bad_footer, view.trailer.footer_offset).unwrap_err();
+        assert_eq!(err.code, ErrorCode::DataCorruption);
+    }
+}
+
+#[test]
+fn split_varlen_offsets_roundtrip_predicates_and_zero_overhead_for_dict_const_null() {
+    use goose_format::catalog::ColumnWriteOptions;
+    use goose_format::paged::OffsetsBlock;
+    use goose_format::paged::PageEncoding;
+    use goose_format::paged::decode_sub_blocks;
+    use goose_format::paged::eval_page_predicates;
+    use goose_format::paged::predicates_supported_by_offsets;
+    use goose_function::predicate::EarlyPredicate;
+    use goose_ir::BinaryOp;
+    use goose_vector::FlatVector;
+
+    let num_rows = 240usize;
+    let words = [
+        "https://example.com/search?q=",
+        "https://geeselabs.dev/docs/format/",
+        "https://cdn.example.org/assets/page/",
+    ];
+    let mut plain_zstd = Vec::with_capacity(num_rows);
+    let mut fsst_col = Vec::with_capacity(num_rows);
+    let mut sub_blocks_col = Vec::with_capacity(num_rows);
+    let mut binary_col = Vec::with_capacity(num_rows);
+    let mut dict_col = Vec::with_capacity(num_rows);
+    let mut const_col = Vec::with_capacity(num_rows);
+    let mut all_null_col = Vec::with_capacity(num_rows);
+
+    for i in 0..num_rows {
+        let p = match i % 11 {
+            0 => ScalarValue::Null(DataType::Utf8),
+            1 => ScalarValue::Utf8(String::new()),
+            2 => ScalarValue::Utf8(format!("café-東京-🚀-{i:04}")),
+            _ => ScalarValue::Utf8(format!("ascii-row-payload-{i:05}")),
+        };
+        plain_zstd.push(p);
+
+        let f = if i < 64 {
+            ScalarValue::Utf8(format!("{}item_{:06}_alpha", words[i % words.len()], i))
+        } else if i % 13 == 0 {
+            ScalarValue::Null(DataType::Utf8)
+        } else if i % 17 == 0 {
+            ScalarValue::Utf8(String::new())
+        } else if i % 19 == 0 {
+            ScalarValue::Utf8(format!("{}検索_🎉_{i}", words[i % words.len()]))
+        } else {
+            ScalarValue::Utf8(format!("{}item_{:06}_delta", words[i % words.len()], i))
+        };
+        fsst_col.push(f);
+
+        let sb = if i < 4 || i >= num_rows - 4 {
+            if i % 2 == 0 {
+                ScalarValue::Null(DataType::Utf8)
+            } else {
+                ScalarValue::Utf8(String::new())
+            }
+        } else if i % 7 == 0 {
+            ScalarValue::Utf8(format!("日本語{}", "x".repeat(48 * 1024)))
+        } else {
+            ScalarValue::Utf8(format!("blob-{i:04}-{}", "a".repeat(32 * 1024)))
+        };
+        sub_blocks_col.push(sb);
+
+        binary_col.push(match i % 7 {
+            0 => ScalarValue::Null(DataType::Binary),
+            1 => ScalarValue::Binary(Vec::new()),
+            _ => ScalarValue::Binary(vec![0xFF, 0xFE, (i & 0xFF) as u8, 0x80]),
+        });
+        dict_col.push(match i % 4 {
+            0 => ScalarValue::Null(DataType::Utf8),
+            1 => ScalarValue::Utf8(String::new()),
+            2 => ScalarValue::Utf8("café".to_owned()),
+            _ => ScalarValue::Utf8("alpha".to_owned()),
+        });
+        const_col.push(ScalarValue::Utf8("constant-value".to_owned()));
+        all_null_col.push(ScalarValue::Null(DataType::Utf8));
+    }
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("plain_zstd", DataType::Utf8, true),
+        Field::new("fsst_col", DataType::Utf8, true),
+        Field::new("sub_blocks_col", DataType::Utf8, true),
+        Field::new("binary_col", DataType::Binary, true),
+        Field::new("dict_col", DataType::Utf8, true),
+        Field::new("const_col", DataType::Utf8, true),
+        Field::new("all_null_col", DataType::Utf8, true),
+    ]));
+    let batch = RowVector::new_with_rows(
+        Arc::clone(&schema),
+        vec![
+            Vector::from_scalars(&DataType::Utf8, &plain_zstd).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &fsst_col).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &sub_blocks_col).unwrap(),
+            Vector::from_scalars(&DataType::Binary, &binary_col).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &dict_col).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &const_col).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &all_null_col).unwrap(),
+        ],
+        num_rows,
+    )
+    .unwrap();
+
+    let mut column_options = BTreeMap::new();
+    column_options.insert(
+        "plain_zstd".to_owned(),
+        ColumnWriteOptions {
+            encoding: Some("plain".to_owned()),
+            compression: Some("zstd".to_owned()),
+        },
+    );
+    column_options.insert(
+        "sub_blocks_col".to_owned(),
+        ColumnWriteOptions {
+            encoding: Some("plain".to_owned()),
+            compression: Some("lz4".to_owned()),
+        },
+    );
+    column_options.insert(
+        "binary_col".to_owned(),
+        ColumnWriteOptions {
+            encoding: Some("plain".to_owned()),
+            compression: Some("snappy".to_owned()),
+        },
+    );
+    column_options.insert(
+        "dict_col".to_owned(),
+        ColumnWriteOptions {
+            encoding: Some("dictionary".to_owned()),
+            compression: None,
+        },
+    );
+
+    let mut writer = GooseFileWriter::new(
+        Cursor::new(Vec::new()),
+        &schema,
+        WriteOptions {
+            column_options,
+            page_rows: Some(64),
+            ..WriteOptions::default()
+        },
+        Vec::new(),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    writer.write_batch(&batch).unwrap();
+    let (cursor, _) = writer.finish().unwrap();
+    let bytes = cursor.into_inner();
+
+    let view = GooseFileView::open_bytes(&bytes).unwrap();
+    view.validate_all_stripes().unwrap();
+    let sv = view.stripe(0).unwrap();
+
+    // Non-dict variable-width columns carry StreamKind::VarlenOffsets; Dict/Const/AllNull carry 0
+    // bytes.
+    for col in 0..4 {
+        assert!(sv.column(col).unwrap().has_offsets(), "col {col}");
+    }
+    assert!(sv.column(4).unwrap().has_dict());
+    assert!(!sv.column(4).unwrap().has_offsets());
+    assert!(!sv.column(5).unwrap().has_offsets());
+    assert!(!sv.column(6).unwrap().has_offsets());
+
+    let mut scratch = PageDecodeScratch::new();
+    for (col_idx, expected_col) in batch.columns.iter().enumerate() {
+        let field = schema.field(col_idx);
+        let meta = sv.column(col_idx).unwrap().paged_meta().unwrap();
+        let idx_raw = &bytes[meta.page_index.offset as usize
+            ..(meta.page_index.offset + u64::from(meta.page_index.compressed_len)) as usize];
+        let page_index = PageIndex::decode(idx_raw, meta.page_count, meta.data_len).unwrap();
+        assert_eq!(page_index.split_offsets, meta.offsets.is_some());
+
+        let dict = meta.dict.map(|s| {
+            let raw = &bytes[s.offset as usize..(s.offset + u64::from(s.compressed_len)) as usize];
+            SharedDict::from_vector(decode_dict_vector(raw, &field.data_type, false).unwrap())
+        });
+        if let Some(d) = &dict {
+            let bl = d.compute_length_values(false).unwrap().unwrap();
+            let cl = d.compute_length_values(true).unwrap().unwrap();
+            let FlatVector::Int32 { values: bl_v, .. } = bl.as_ref() else {
+                panic!("expected Int32 byte length dict");
+            };
+            let FlatVector::Int32 { values: cl_v, .. } = cl.as_ref() else {
+                panic!("expected Int32 char length dict");
+            };
+            for j in 0..d.len() {
+                let ScalarValue::Utf8(s) = d.vector().get_scalar(j) else {
+                    panic!("expected Utf8 dict entry");
+                };
+                assert_eq!(bl_v[j], s.len() as i32);
+                assert_eq!(cl_v[j], s.chars().count() as i32);
+            }
+        }
+        let fsst = meta.fsst.map(|s| {
+            let raw = &bytes[s.offset as usize..(s.offset + u64::from(s.compressed_len)) as usize];
+            FsstTable::deserialize(raw).unwrap()
+        });
+        let zstd_dict = meta
+            .zstd_dict
+            .map(|s| &bytes[s.offset as usize..(s.offset + u64::from(s.compressed_len)) as usize]);
+        let offsets = meta.offsets.map(|s| {
+            let raw = bytes::Bytes::copy_from_slice(
+                &bytes[s.offset as usize..(s.offset + u64::from(s.compressed_len)) as usize],
+            );
+            OffsetsBlock::decode(raw, meta.page_count, field.data_type == DataType::Utf8).unwrap()
+        });
+
+        let mut decomp = PageDecompressor::new(zstd_dict).unwrap();
+        let mut dctx = StripeDecomp::new();
+        let mut row_base = 0usize;
+        for (page_idx, entry) in page_index.pages.iter().enumerate() {
+            let p_rows = entry.num_rows as usize;
+            let page_offsets = offsets.as_ref().map(|ob| {
+                ob.decode_page(
+                    page_idx,
+                    p_rows,
+                    entry.null_count,
+                    &mut decomp,
+                    &mut dctx,
+                    &mut scratch.tmp_u64,
+                )
+                .unwrap()
+            });
+            let p_start = (meta.data_offset + u64::from(entry.rel_offset)) as usize;
+            let p_end = p_start + entry.compressed_len as usize;
+            let vec = if entry.encoding() == PageEncoding::SubBlocks {
+                decode_sub_blocks(
+                    &bytes[p_start..p_end],
+                    entry,
+                    field,
+                    page_offsets.as_ref(),
+                    &mut decomp,
+                    &mut dctx,
+                    &mut scratch,
+                )
+                .unwrap()
+            } else {
+                let raw = decomp
+                    .decompress(
+                        &bytes[p_start..p_end],
+                        entry.uncompressed_len as usize,
+                        entry.codec(),
+                        &mut dctx,
+                    )
+                    .unwrap();
+                let decode_ctx = ColumnDecodeContext {
+                    field,
+                    physical_type: meta.physical_type,
+                    emit_narrow_i64: false,
+                    dict: dict.as_ref(),
+                    fsst: fsst.as_ref(),
+                    page_offsets: page_offsets.as_ref(),
+                };
+                if let Some(po) = page_offsets.as_ref() {
+                    let bl = po.eval_length(false, None).unwrap();
+                    let cl = po.eval_length(true, None).unwrap();
+                    let is_empty = po.eval_is_empty(false, None);
+                    let is_null = po.eval_is_null(false, None);
+                    for r in 0..p_rows {
+                        let expected = expected_col.get_scalar(row_base + r);
+                        match expected {
+                            ScalarValue::Null(_) => {
+                                assert!(bl.is_null(r));
+                                assert!(cl.is_null(r));
+                                assert!(is_empty.is_null(r));
+                                assert_eq!(is_null.get_scalar(r), ScalarValue::Boolean(true));
+                            }
+                            ScalarValue::Utf8(ref s) => {
+                                assert_eq!(bl.get_scalar(r), ScalarValue::Int32(s.len() as i32));
+                                assert_eq!(
+                                    cl.get_scalar(r),
+                                    ScalarValue::Int32(s.chars().count() as i32)
+                                );
+                                assert_eq!(
+                                    is_empty.get_scalar(r),
+                                    ScalarValue::Boolean(s.is_empty())
+                                );
+                                assert_eq!(is_null.get_scalar(r), ScalarValue::Boolean(false));
+                            }
+                            ScalarValue::Binary(ref b) => {
+                                assert_eq!(bl.get_scalar(r), ScalarValue::Int32(b.len() as i32));
+                                assert_eq!(
+                                    is_empty.get_scalar(r),
+                                    ScalarValue::Boolean(b.is_empty())
+                                );
+                                assert_eq!(is_null.get_scalar(r), ScalarValue::Boolean(false));
+                            }
+                            other => panic!("unexpected {other:?}"),
+                        }
+                    }
+                    let empty_lit = if field.data_type == DataType::Utf8 {
+                        ScalarValue::Utf8(String::new())
+                    } else {
+                        ScalarValue::Binary(Vec::new())
+                    };
+                    let preds = [EarlyPredicate::Cmp {
+                        op: BinaryOp::Eq,
+                        lit: empty_lit,
+                    }];
+                    assert!(predicates_supported_by_offsets(&preds, &field.data_type));
+                    let (sel, _) = eval_page_predicates(
+                        raw,
+                        entry,
+                        decode_ctx,
+                        goose_format::paged::PagePredicates {
+                            preds: &preds,
+                            dict_match_mask: None,
+                            initial_active: None,
+                            need_output_vector: false,
+                        },
+                        &mut scratch,
+                    )
+                    .unwrap();
+                    for r in 0..p_rows {
+                        let expected_hit = matches!(
+                            expected_col.get_scalar(row_base + r),
+                            ScalarValue::Utf8(ref s) if s.is_empty()
+                        ) || matches!(
+                            expected_col.get_scalar(row_base + r),
+                            ScalarValue::Binary(ref b) if b.is_empty()
+                        );
+                        assert_eq!(sel.is_selected(r), expected_hit);
+                    }
+                }
+                decode_page(raw, entry, decode_ctx, &mut scratch).unwrap()
+            };
+            for r in 0..p_rows {
+                assert_eq!(
+                    vec.get_scalar(r),
+                    expected_col.get_scalar(row_base + r),
+                    "col={} row={}",
+                    field.name,
+                    row_base + r
+                );
+            }
+            row_base += p_rows;
+        }
+        assert_eq!(row_base, num_rows);
+    }
 }

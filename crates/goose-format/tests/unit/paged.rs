@@ -94,15 +94,39 @@ mod tests {
         let mut decomp = PageDecompressor::new(None).unwrap();
         let mut ctx = StripeDecomp::new();
         let mut scratch = PageDecodeScratch::new();
-        let decode_ctx = ColumnDecodeContext {
-            field,
-            physical_type: meta.physical_type,
-            emit_narrow_i64: false,
-            dict: None,
-            fsst: None,
-        };
+        let offsets = meta.offsets.map(|span| {
+            let raw = bytes::Bytes::copy_from_slice(
+                &bytes
+                    [span.offset as usize..(span.offset + u64::from(span.compressed_len)) as usize],
+            );
+            goose_format::paged::OffsetsBlock::decode(
+                raw,
+                meta.page_count,
+                field.data_type == DataType::Utf8,
+            )
+            .unwrap()
+        });
         let (mut encodings, mut full, mut selected) = (Vec::new(), Vec::new(), Vec::new());
-        for entry in &index.pages {
+        for (page_idx, entry) in index.pages.iter().enumerate() {
+            let page_offsets = offsets.as_ref().map(|ob| {
+                ob.decode_page(
+                    page_idx,
+                    entry.num_rows as usize,
+                    entry.null_count,
+                    &mut decomp,
+                    &mut ctx,
+                    &mut scratch.tmp_u64,
+                )
+                .unwrap()
+            });
+            let decode_ctx = ColumnDecodeContext {
+                field,
+                physical_type: meta.physical_type,
+                emit_narrow_i64: false,
+                dict: None,
+                fsst: None,
+                page_offsets: page_offsets.as_ref(),
+            };
             let start = (meta.data_offset + u64::from(entry.rel_offset)) as usize;
             let stored = &bytes[start..start + entry.compressed_len as usize];
             assert_eq!(crc32fast::hash(stored), entry.crc32);
@@ -424,6 +448,7 @@ mod tests {
             emit_narrow_i64: true,
             dict: Some(&dict),
             fsst: None,
+            page_offsets: None,
         };
         let preds = [EarlyPredicate::Cmp {
             op: BinaryOp::Eq,
@@ -499,6 +524,7 @@ mod tests {
                         emit_narrow_i64: false,
                         dict: Some(&dict),
                         fsst: None,
+                        page_offsets: None,
                     };
                     for nulls in [None, Some(&null_bitmap)] {
                         let (entry, raw) = dict_bitpack_page(&codes, bw, nulls);
@@ -589,6 +615,7 @@ mod tests {
             emit_narrow_i64: false,
             dict: Some(&dict),
             fsst: None,
+            page_offsets: None,
         };
         let (entry, raw) = dict_bitpack_page(&[0; 100], 0, None);
         for (mask, expected) in [(vec![true], 100), (vec![false], 0)] {
@@ -690,6 +717,7 @@ mod tests {
                 &payload,
                 &entry,
                 &field,
+                None,
                 &mut decomp,
                 &mut ctx,
                 &mut scratch,
@@ -704,6 +732,7 @@ mod tests {
             &payload,
             &entry,
             &field,
+            None,
             &mut without_dict,
             &mut ctx,
             &mut scratch,
@@ -715,6 +744,7 @@ mod tests {
             &payload[..payload.len() - 1],
             &entry,
             &field,
+            None,
             &mut decomp,
             &mut ctx,
             &mut scratch,
@@ -1001,6 +1031,7 @@ mod tests {
             emit_narrow_i64: false,
             dict: None,
             fsst: None,
+            page_offsets: None,
         };
         for (entry, raw) in &pages {
             let page = decode_page(raw, entry, decode_ctx, &mut scratch).unwrap();

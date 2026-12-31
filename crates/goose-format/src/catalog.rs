@@ -15,6 +15,7 @@
 //! Metadata, stripe/column views, and table summaries for `.goose` files (`FILE_VERSION = 1`).
 use std::collections::BTreeMap;
 
+use bytes::Bytes;
 use exn::Result;
 use goose_function::stats::ColumnStats;
 use goose_ir::DataType;
@@ -41,16 +42,19 @@ use crate::skip_index::MAX_BLOOM_FILTER_BYTES;
 use crate::skip_index::MAX_PAGE_DICT_MASK_BYTES;
 use crate::stripe;
 use crate::stripe::ArchivedDistinctKind;
-use crate::stripe::ArchivedIndexedBlockSpan;
 use crate::stripe::ArchivedScalarPool;
+use crate::stripe::ArchivedStreamSpan;
 use crate::stripe::ArchivedStripeBatch;
 use crate::stripe::BlockSpan;
 use crate::stripe::ColumnChunkMeta;
 use crate::stripe::DistinctCount;
 use crate::stripe::DistinctKind;
-use crate::stripe::IndexedBlockSpan;
 use crate::stripe::MAX_STRIPE_ROWS;
+use crate::stripe::STREAM_FLAG_ADVISORY;
+use crate::stripe::STREAM_FLAG_REQUIRED;
 use crate::stripe::ScalarPool;
+use crate::stripe::StreamKind;
+use crate::stripe::StreamSpan;
 use crate::stripe::StripeBatch;
 use crate::stripe::StripeMeta;
 use crate::stripe::StripeOptions;
@@ -596,27 +600,48 @@ impl<'a> StripeView<'a> {
     }
 }
 
-fn sorted_spans(spans: &[ArchivedIndexedBlockSpan], chunks: usize) -> bool {
-    let mut prev = None;
-    spans.iter().all(|span| {
-        let idx = span.chunk_idx.to_native();
-        (idx as usize) < chunks && prev.replace(idx).is_none_or(|p| p < idx)
-    })
-}
-
 pub(crate) fn batch_skip_indexes_sorted(batch: &ArchivedStripeBatch) -> bool {
     let chunks = batch
         .stripe_ids
         .len()
         .saturating_mul(batch.num_columns.to_native() as usize);
-    sorted_spans(&batch.bloom_spans, chunks) && sorted_spans(&batch.page_dict_mask_spans, chunks)
+    let mut prev: Option<(u32, u8)> = None;
+    batch.streams.iter().all(|s| {
+        let idx = s.chunk_idx.to_native();
+        let kind = s.kind.to_native() as u8;
+        (idx as usize) < chunks && prev.replace((idx, kind)).is_none_or(|p| p < (idx, kind))
+    })
 }
 
-fn find_indexed_span(spans: &[ArchivedIndexedBlockSpan], chunk_idx: u32) -> Option<BlockSpan> {
-    let idx = spans
-        .binary_search_by_key(&chunk_idx, |s| s.chunk_idx.to_native())
-        .ok()?;
-    Some(spans[idx].span.to_native())
+fn find_stream_entry(
+    streams: &[ArchivedStreamSpan],
+    chunk_idx: u32,
+    kind: StreamKind,
+    sorted: bool,
+) -> Option<&ArchivedStreamSpan> {
+    if sorted {
+        let key = (chunk_idx, kind as u8);
+        let idx = streams
+            .binary_search_by_key(&key, |s| {
+                (s.chunk_idx.to_native(), s.kind.to_native() as u8)
+            })
+            .ok()?;
+        Some(&streams[idx])
+    } else {
+        streams
+            .iter()
+            .find(|s| s.chunk_idx.to_native() == chunk_idx && s.kind.to_native() == kind)
+    }
+}
+
+fn find_required_span(
+    streams: &[ArchivedStreamSpan],
+    chunk_idx: u32,
+    kind: StreamKind,
+    sorted: bool,
+) -> Option<BlockSpan> {
+    let entry = find_stream_entry(streams, chunk_idx, kind, sorted)?;
+    ((entry.flags.to_native() & STREAM_FLAG_REQUIRED) != 0).then(|| entry.span.to_native())
 }
 
 fn pool_slice(pool: &ArchivedScalarPool, idx: usize) -> Result<&[u8], IoError> {
@@ -627,17 +652,22 @@ fn pool_slice(pool: &ArchivedScalarPool, idx: usize) -> Result<&[u8], IoError> {
     })
 }
 
-/// Looks up the advisory skip-index span of `chunk_idx` in `spans`. A span that is not stored
+/// Looks up the advisory skip-index span of `chunk_idx` in `streams`. A span that is not stored
 /// uncompressed, whose length is outside `1..=max_len`, or that leaves the committed data reads
 /// as absent, so a malformed index never fails a scan.
 fn advisory_span(
-    spans: &[ArchivedIndexedBlockSpan],
+    streams: &[ArchivedStreamSpan],
     chunk_idx: u32,
+    kind: StreamKind,
     max_len: usize,
     data_start: u64,
     committed_end: u64,
 ) -> Option<BlockSpan> {
-    let span = find_indexed_span(spans, chunk_idx)?;
+    let entry = find_stream_entry(streams, chunk_idx, kind, true)?;
+    if (entry.flags.to_native() & STREAM_FLAG_ADVISORY) == 0 {
+        return None;
+    }
+    let span = entry.span.to_native();
     let len = span.compressed_len;
     (span.offset >= data_start
         && len == span.uncompressed_len
@@ -705,17 +735,19 @@ impl<'a> ColumnChunkView<'a> {
 
     pub fn storage_bytes(&self) -> u64 {
         let idx = self.chunk_idx_u32();
+        let sorted = self.ordered_skip_indexes;
         let mut total = self.batch.paged_data_len[self.chunk_idx]
             .to_native()
             .saturating_add(self.page_index_bytes());
-        if let Some(s) = find_indexed_span(&self.batch.dict_spans, idx) {
-            total = total.saturating_add(u64::from(s.compressed_len));
-        }
-        if let Some(s) = find_indexed_span(&self.batch.fsst_spans, idx) {
-            total = total.saturating_add(u64::from(s.compressed_len));
-        }
-        if let Some(s) = find_indexed_span(&self.batch.zstd_dict_spans, idx) {
-            total = total.saturating_add(u64::from(s.compressed_len));
+        for kind in [
+            StreamKind::Dictionary,
+            StreamKind::FsstTable,
+            StreamKind::ZstdDict,
+            StreamKind::VarlenOffsets,
+        ] {
+            if let Some(s) = find_required_span(&self.batch.streams, idx, kind, sorted) {
+                total = total.saturating_add(u64::from(s.compressed_len));
+            }
         }
         if let Some(s) = self.bloom_span() {
             total = total.saturating_add(u64::from(s.compressed_len));
@@ -726,6 +758,32 @@ impl<'a> ColumnChunkView<'a> {
         total
     }
 
+    /// Data-area span of this chunk's optional `GOF1` split-stream `VarlenOffsets` block.
+    pub fn offsets_span(&self) -> Option<BlockSpan> {
+        find_required_span(
+            &self.batch.streams,
+            self.chunk_idx_u32(),
+            StreamKind::VarlenOffsets,
+            self.ordered_skip_indexes,
+        )
+    }
+
+    #[inline]
+    pub fn has_offsets(&self) -> bool {
+        self.offsets_span().is_some()
+    }
+
+    #[inline]
+    pub fn has_dict(&self) -> bool {
+        find_required_span(
+            &self.batch.streams,
+            self.chunk_idx_u32(),
+            StreamKind::Dictionary,
+            self.ordered_skip_indexes,
+        )
+        .is_some()
+    }
+
     /// Data-area span of this chunk's optional page-level dictionary inverted bitmap. A span with
     /// a length no bitmap can have, or one outside the committed data, reads as absent.
     pub fn page_dict_mask_span(&self) -> Option<BlockSpan> {
@@ -733,8 +791,9 @@ impl<'a> ColumnChunkView<'a> {
             return None;
         }
         advisory_span(
-            &self.batch.page_dict_mask_spans,
+            &self.batch.streams,
             self.chunk_idx_u32(),
+            StreamKind::PageDictMask,
             MAX_PAGE_DICT_MASK_BYTES,
             self.data_start,
             self.committed_end,
@@ -748,8 +807,9 @@ impl<'a> ColumnChunkView<'a> {
             return None;
         }
         advisory_span(
-            &self.batch.bloom_spans,
+            &self.batch.streams,
             self.chunk_idx_u32(),
+            StreamKind::BloomFilter,
             MAX_BLOOM_FILTER_BYTES,
             self.data_start,
             self.committed_end,
@@ -768,13 +828,15 @@ impl<'a> ColumnChunkView<'a> {
         let idx = self.chunk_idx_u32();
         let b = self.batch;
         let i = self.chunk_idx;
+        let sorted = self.ordered_skip_indexes;
         let meta = PagedColumnMeta {
             data_offset: b.paged_data_offset[i].to_native(),
             data_len: b.paged_data_len[i].to_native(),
             page_index: b.paged_page_index[i].to_native(),
-            dict: find_indexed_span(&b.dict_spans, idx),
-            fsst: find_indexed_span(&b.fsst_spans, idx),
-            zstd_dict: find_indexed_span(&b.zstd_dict_spans, idx),
+            dict: find_required_span(&b.streams, idx, StreamKind::Dictionary, sorted),
+            fsst: find_required_span(&b.streams, idx, StreamKind::FsstTable, sorted),
+            zstd_dict: find_required_span(&b.streams, idx, StreamKind::ZstdDict, sorted),
+            offsets: find_required_span(&b.streams, idx, StreamKind::VarlenOffsets, sorted),
             page_count: b.paged_page_count[i].to_native(),
             physical_type: rkyv::deserialize::<PhysicalType, Error>(&b.paged_physical_type[i])
                 .map_err(invalid_archive)?,
@@ -921,15 +983,35 @@ pub(crate) fn validate_stripe_batch(
             ));
         }
     }
-    for spans in [&b.dict_spans, &b.fsst_spans, &b.zstd_dict_spans] {
-        if !spans.is_sorted_by(|a, b| a.chunk_idx < b.chunk_idx)
-            || spans
-                .last()
-                .is_some_and(|i| i.chunk_idx.to_native() as usize >= n)
-        {
+    let mut prev_required: Option<(u32, u8)> = None;
+    for s in b.streams.iter() {
+        let idx = s.chunk_idx.to_native();
+        let kind = s.kind.to_native();
+        let flags = s.flags.to_native();
+        let is_required = (flags & STREAM_FLAG_REQUIRED) != 0;
+        let is_advisory = (flags & STREAM_FLAG_ADVISORY) != 0;
+        if is_required == is_advisory {
             exn::bail!(IoError::data_corruption(
-                "Goose sparse span indices out of order or range"
+                "Goose stream must set exactly one of REQUIRED or ADVISORY"
             ));
+        }
+        if is_required {
+            if (flags & !(STREAM_FLAG_REQUIRED | STREAM_FLAG_ADVISORY)) != 0 {
+                exn::bail!(IoError::data_corruption(
+                    "Unknown flags on required Goose stream"
+                ));
+            }
+            if (idx as usize) >= n {
+                exn::bail!(IoError::data_corruption(
+                    "Goose required stream index out of range"
+                ));
+            }
+            let key = (idx, kind as u8);
+            if prev_required.replace(key).is_some_and(|prev| prev >= key) {
+                exn::bail!(IoError::data_corruption(
+                    "Goose required stream indices out of order or duplicate"
+                ));
+            }
         }
     }
     if !b.chunk_metadata.is_sorted_by_key(|v| v.0)
@@ -968,6 +1050,8 @@ pub(crate) struct OwnedTableEntry {
     pub total_rows: u64,
     pub total_storage_bytes: u64,
     pub stripes: Vec<StripeMeta>,
+    /// Deferred encoded `PGI1` bytes per stripe/column, flushed contiguously right before footer.
+    pub pending_page_indexes: Vec<Vec<Bytes>>,
     pub column_summaries: Vec<MergedColumnSummary>,
     pub options: WriteOptions,
     pub metadata: BTreeMap<String, String>,
@@ -982,6 +1066,7 @@ impl OwnedTableEntry {
             total_rows: 0,
             total_storage_bytes: 0,
             stripes: Vec::new(),
+            pending_page_indexes: Vec::new(),
             column_summaries: vec![MergedColumnSummary::default(); schema.len()],
             options,
             metadata: BTreeMap::new(),
@@ -993,6 +1078,7 @@ impl OwnedTableEntry {
         &mut self,
         mut stripe: StripeMeta,
         hlls: &[Option<TableHll>],
+        page_indexes: Vec<Bytes>,
     ) -> Result<(), IoError> {
         stripe.stripe_id = self.next_stripe_id;
         self.next_stripe_id = self
@@ -1011,6 +1097,7 @@ impl OwnedTableEntry {
             }
         }
         self.stripes.push(stripe);
+        self.pending_page_indexes.push(page_indexes);
         Ok(())
     }
 }
@@ -1049,13 +1136,7 @@ pub(crate) fn encode_stripes(
     min_offsets.push(0u32);
     max_offsets.push(0u32);
 
-    let mut dict_spans: Vec<IndexedBlockSpan> = Vec::new();
-    let mut fsst_spans: Vec<IndexedBlockSpan> = Vec::new();
-    let mut zstd_dict_spans: Vec<IndexedBlockSpan> = Vec::new();
-    // Skip indexes live in the data area, so the catalog carries only their spans and its size
-    // scales with the schema and stripe count alone.
-    let mut bloom_spans: Vec<IndexedBlockSpan> = Vec::new();
-    let mut page_dict_mask_spans: Vec<IndexedBlockSpan> = Vec::new();
+    let mut streams: Vec<StreamSpan> = Vec::new();
     let mut chunk_metadata = Vec::new();
 
     // Column-major order: `chunk_idx = col_idx * s + stripe_idx`.
@@ -1094,25 +1175,60 @@ pub(crate) fn encode_stripes(
             max_offsets.push(max_off);
 
             let p = &col.paged;
-            if let Some(b) = col.bloom {
-                bloom_spans.push(IndexedBlockSpan { chunk_idx, span: b });
-            }
-            if let Some(m) = col.page_dict_mask {
-                page_dict_mask_spans.push(IndexedBlockSpan { chunk_idx, span: m });
-            }
             paged_data_offset.push(p.data_offset);
             paged_data_len.push(p.data_len);
             paged_page_index.push(p.page_index);
             paged_page_count.push(p.page_count);
             paged_physical_type.push(p.physical_type);
-            if let Some(d) = p.dict {
-                dict_spans.push(IndexedBlockSpan { chunk_idx, span: d });
+            // Emit streams in ascending StreamKind discriminant order so `streams` is strictly
+            // sorted by `(chunk_idx, kind)`.
+            if let Some(span) = p.dict {
+                streams.push(StreamSpan {
+                    chunk_idx,
+                    kind: StreamKind::Dictionary,
+                    flags: STREAM_FLAG_REQUIRED,
+                    span,
+                });
             }
-            if let Some(f) = p.fsst {
-                fsst_spans.push(IndexedBlockSpan { chunk_idx, span: f });
+            if let Some(span) = p.fsst {
+                streams.push(StreamSpan {
+                    chunk_idx,
+                    kind: StreamKind::FsstTable,
+                    flags: STREAM_FLAG_REQUIRED,
+                    span,
+                });
             }
-            if let Some(z) = p.zstd_dict {
-                zstd_dict_spans.push(IndexedBlockSpan { chunk_idx, span: z });
+            if let Some(span) = p.zstd_dict {
+                streams.push(StreamSpan {
+                    chunk_idx,
+                    kind: StreamKind::ZstdDict,
+                    flags: STREAM_FLAG_REQUIRED,
+                    span,
+                });
+            }
+            if let Some(span) = col.bloom {
+                streams.push(StreamSpan {
+                    chunk_idx,
+                    kind: StreamKind::BloomFilter,
+                    flags: STREAM_FLAG_ADVISORY,
+                    span,
+                });
+            }
+            if let Some(span) = col.page_dict_mask {
+                streams.push(StreamSpan {
+                    chunk_idx,
+                    kind: StreamKind::PageDictMask,
+                    flags: STREAM_FLAG_ADVISORY,
+                    span,
+                });
+            }
+            if let Some(span) = p.offsets {
+                streams.push(StreamSpan {
+                    chunk_idx,
+                    kind: StreamKind::VarlenOffsets,
+                    flags: STREAM_FLAG_REQUIRED,
+                    span,
+                });
             }
 
             for (key, value) in &col.metadata {
@@ -1142,11 +1258,7 @@ pub(crate) fn encode_stripes(
             offsets: max_offsets,
             data: max_data,
         },
-        dict_spans,
-        fsst_spans,
-        zstd_dict_spans,
-        bloom_spans,
-        page_dict_mask_spans,
+        streams,
         chunk_metadata,
         extensions: Vec::new(),
     })

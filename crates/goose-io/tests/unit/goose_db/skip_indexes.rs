@@ -609,16 +609,28 @@ fn disordered_skip_index_spans_fail_open() {
     for bloom in [true, false] {
         let archived = view.archived_footer();
         let batch = &archived.stripes;
-        let spans = if bloom {
-            batch.bloom_spans.as_slice()
-        } else {
-            batch.page_dict_mask_spans.as_slice()
-        };
-        assert_eq!(spans.len(), 2);
-        let start = spans.as_ptr() as usize - view.raw_footer_bytes().as_ptr() as usize;
-        let len = std::mem::size_of_val(spans);
+        let matching: Vec<_> = batch
+            .streams
+            .iter()
+            .filter(|s| {
+                let kind = s.kind.to_native();
+                if bloom {
+                    kind == goose_format::stripe::StreamKind::BloomFilter
+                } else {
+                    kind == goose_format::stripe::StreamKind::PageDictMask
+                }
+            })
+            .collect();
+        assert_eq!(matching.len(), 2);
+        let base_ptr = view.raw_footer_bytes().as_ptr() as usize;
+        let a_off = (matching[0] as *const _ as usize) - base_ptr;
+        let b_off = (matching[1] as *const _ as usize) - base_ptr;
+        let entry_len = std::mem::size_of_val(matching[0]);
         let mut payload = raw_valid.clone();
-        payload[start..start + len].rotate_left(len / 2);
+        let a_bytes = payload[a_off..a_off + entry_len].to_vec();
+        let b_bytes = payload[b_off..b_off + entry_len].to_vec();
+        payload[a_off..a_off + entry_len].copy_from_slice(&b_bytes);
+        payload[b_off..b_off + entry_len].copy_from_slice(&a_bytes);
         rewrite_v3_raw_footer(&path, &payload);
         let db = inspect(&path);
         let table = db.view();
@@ -804,7 +816,7 @@ fn bloom_filters_live_in_the_data_area_after_their_stripe() {
             .iter()
             .flat_map(|c| {
                 let p = &c.paged;
-                [Some(p.page_index), p.dict, p.fsst, p.zstd_dict]
+                [p.dict, p.fsst, p.zstd_dict, p.offsets, c.page_dict_mask]
                     .into_iter()
                     .flatten()
                     .map(|b| b.offset + u64::from(b.compressed_len))
@@ -978,19 +990,20 @@ fn page_dict_masks_live_in_the_data_area_after_their_stripe() {
     let span = cat.page_dict_mask.expect("bitmap span");
     assert!(v.page_dict_mask.is_none());
 
-    // The bitmap immediately follows the column's page index (contiguous with `[dict ..
-    // page_index]` for single-GET filtered metadata reads, yet outside the `[data ..
-    // page_index]` window an unfiltered whole-column read covers) and matches its checksum.
+    // The bitmap immediately follows the column's in-stripe data + dictionary (contiguous for
+    // filtered metadata reads, yet outside the unfiltered whole-column window), while `PGI1`
+    // lives in the contiguous trailing page-index region right before the footer.
+    let in_stripe_len = check_coalesce_whole_col(&cat.paged).expect("in-stripe coalesced window");
     assert_eq!(
-        span.offset,
-        cat.paged.page_index.offset + u64::from(cat.paged.page_index.compressed_len)
+        in_stripe_len as u64,
+        cat.paged.storage_bytes() - u64::from(cat.paged.page_index.compressed_len)
     );
+    assert_eq!(span.offset, cat.paged.data_offset + in_stripe_len as u64);
     assert!(span.offset + u64::from(span.compressed_len) <= v.paged.data_offset);
     assert!(span.offset + u64::from(span.compressed_len) <= tv.trailer.footer_offset);
-    assert_eq!(
-        check_coalesce_whole_col(&cat.paged),
-        usize::try_from(cat.paged.storage_bytes()).ok()
-    );
+    let (pgi_start, pgi_end) = tv.page_index_region().expect("trailing PGI1 region");
+    assert_eq!(pgi_end, tv.trailer.footer_offset);
+    assert!(cat.paged.page_index.offset >= pgi_start);
     assert_eq!(
         cat.storage_bytes(),
         cat.paged.storage_bytes() + u64::from(span.compressed_len)
@@ -1127,11 +1140,14 @@ fn dataset_commit_preserves_page_dict_masks_across_parts() {
                 .unwrap();
         let span = stripe.columns[0].page_dict_mask.expect("bitmap span");
         assert!(stripe.columns[1].page_dict_mask.is_none());
-        let page_index = stripe.columns[0].paged.page_index;
+        let in_stripe_len = check_coalesce_whole_col(&stripe.columns[0].paged).unwrap() as u64;
         assert_eq!(
             span.offset,
-            page_index.offset + u64::from(page_index.compressed_len)
+            stripe.columns[0].paged.data_offset + in_stripe_len
         );
+        let (pgi_start, pgi_end) = tv.page_index_region().expect("trailing PGI1 region");
+        assert_eq!(pgi_end, tv.trailer.footer_offset);
+        assert!(stripe.columns[0].paged.page_index.offset >= pgi_start);
         span.verify(&image[span.offset as usize..][..span.compressed_len as usize])
             .unwrap();
     }

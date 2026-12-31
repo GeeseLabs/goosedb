@@ -55,6 +55,7 @@ use crate::paged::index::PageEntry;
 use crate::paged::index::PageLayout;
 use crate::paged::index::PageMinMax;
 use crate::paged::index::SubBlockEntry;
+use crate::paged::offsets::OffsetsBlockBuilder;
 use crate::paged::zstd_dict::ZstdDictBudget;
 use crate::paged::zstd_dict::ZstdDictPageCompressor;
 use crate::paged::zstd_dict::train_zstd_dict;
@@ -247,6 +248,7 @@ impl StringCodecChoice {
 }
 
 /// Encodes rows `start..start + len` as an uncompressed `Plain` page into `buf`.
+#[cfg(feature = "test-utils")]
 pub fn encode_plain_page<'a>(
     start: usize,
     len: usize,
@@ -257,6 +259,21 @@ pub fn encode_plain_page<'a>(
     buf.clear();
     encode_null_header(len, nulls, start, buf);
     encode_utf8_plain_body(len, |i| row(start + i), buf);
+}
+
+/// Appends raw contiguous non-null byte payloads of rows `start..start + len` into `buf`.
+fn encode_plain_payload_only<'a>(
+    start: usize,
+    len: usize,
+    row: &impl Fn(usize) -> Option<&'a [u8]>,
+    buf: &mut Vec<u8>,
+) {
+    buf.clear();
+    for i in 0..len {
+        if let Some(s) = row(start + i) {
+            buf.extend_from_slice(s);
+        }
+    }
 }
 
 /// Chooses the encoding and codec of a non-dictionary string column from its sampled pages.
@@ -284,11 +301,13 @@ fn choose_string_codec<'a>(
     let mut zstd_total = 0usize;
     let mut buf = Vec::with_capacity(32 * 1024);
     for &(st, ln) in sample_ranges {
-        encode_plain_page(st, ln, nulls, &row, &mut buf);
+        encode_plain_payload_only(st, ln, &row, &mut buf);
         plain_total += buf.len();
-        zstd_total += compress_page(&buf, PageCodec::Zstd, DEFAULT_ZSTD_LEVEL, None)?.len();
+        if !buf.is_empty() {
+            zstd_total += compress_page(&buf, PageCodec::Zstd, DEFAULT_ZSTD_LEVEL, None)?.len();
+        }
     }
-    let plain_codec = if zstd_total * 100 <= plain_total * 85 {
+    let plain_codec = if plain_total > 0 && zstd_total * 100 <= plain_total * 85 {
         PageCodec::Zstd
     } else {
         PageCodec::None
@@ -316,7 +335,6 @@ fn choose_string_codec<'a>(
             let mut fsst_lz4_total = 0usize;
             for &(st, ln) in sample_ranges {
                 buf.clear();
-                encode_null_header(ln, nulls, st, &mut buf);
                 encode_utf8_fsst_rows(ln, |i| row(st + i), &tbl, &mut buf);
                 fsst_total += buf.len();
                 let lz4 = compress_page(&buf, PageCodec::Lz4, DEFAULT_ZSTD_LEVEL, None)?;
@@ -383,7 +401,10 @@ fn choose_string_codec<'a>(
             for page in held_out {
                 let st = page * page_rows;
                 let ln = (num_rows - st).min(page_rows);
-                encode_plain_page(st, ln, nulls, &row, &mut buf);
+                encode_plain_payload_only(st, ln, &row, &mut buf);
+                if buf.is_empty() {
+                    continue;
+                }
                 let zstd = compress_page(&buf, PageCodec::Zstd, DEFAULT_ZSTD_LEVEL, None)?;
                 zstd_held_out += zstd.len().min(buf.len());
                 dict_held_out += compressor.compress(&buf)?.len().min(buf.len());
@@ -531,7 +552,34 @@ pub fn write_bytes_column<'a>(
         dict_sidecar = None;
     }
 
+    let use_split_offsets = chosen_enc != PageEncoding::DictBitPack
+        && (0..num_rows).step_by(page_rows).any(|page_start| {
+            let len = (num_rows - page_start).min(page_rows);
+            let mut first: Option<&[u8]> = None;
+            for i in 0..len {
+                if nulls.is_none_or(|b| b.is_set(page_start + i)) {
+                    let s = get_row(page_start + i);
+                    match first {
+                        None => first = Some(s),
+                        Some(prev) if prev != s => return true,
+                        Some(_) => {}
+                    }
+                }
+            }
+            false
+        });
+
     let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
+    sink.split_offsets = use_split_offsets;
+    let offsets_codec = explicit_codec.unwrap_or(PageCodec::Zstd);
+    let mut offsets_builder = use_split_offsets.then(|| {
+        OffsetsBlockBuilder::new(
+            is_utf8,
+            num_rows.div_ceil(page_rows),
+            offsets_codec,
+            sink.zstd_level,
+        )
+    });
     let mut zstd_dict_pages = zstd_dict
         .as_deref()
         .map(|d| ZstdDictPageCompressor::new(sink.zstd_level, d))
@@ -596,6 +644,9 @@ pub fn write_bytes_column<'a>(
             && page_payload_bytes > MAX_PAGE_SUB_BLOCK_BYTES;
 
         if use_sub_blocks {
+            if let Some(ob) = offsets_builder.as_mut() {
+                ob.push_variable(len, nulls, page_start, &get_row)?;
+            }
             // Split large variable-width page into byte-capped sub-blocks (`<= 1 MiB` target)
             // while preserving cross-column row alignment of the enclosing page granule.
             let mut sub_blocks = Vec::new();
@@ -609,27 +660,51 @@ pub fn write_bytes_column<'a>(
                 while pos_in_page + sub_len < len {
                     let row_idx = page_start + pos_in_page + sub_len;
                     let rlen = if nulls.is_none_or(|b| b.is_set(row_idx)) {
-                        get_row(row_idx).len().saturating_add(4)
+                        if use_split_offsets {
+                            get_row(row_idx).len()
+                        } else {
+                            get_row(row_idx).len().saturating_add(4)
+                        }
+                    } else if use_split_offsets {
+                        0
                     } else {
                         4
                     };
-                    if sub_len > 0 && sub_bytes.saturating_add(rlen) > MAX_PAGE_SUB_BLOCK_BYTES {
+                    if use_split_offsets {
+                        if sub_bytes > 0
+                            && rlen > 0
+                            && sub_bytes.saturating_add(rlen) > MAX_PAGE_SUB_BLOCK_BYTES
+                        {
+                            break;
+                        }
+                    } else if sub_len > 0
+                        && sub_bytes.saturating_add(rlen) > MAX_PAGE_SUB_BLOCK_BYTES
+                    {
                         break;
                     }
                     sub_bytes = sub_bytes.saturating_add(rlen);
                     sub_len += 1;
                 }
                 raw.clear();
-                let _ = encode_null_header(sub_len, nulls, page_start + pos_in_page, &mut raw);
-                encode_utf8_plain_body(
-                    sub_len,
-                    |i| {
-                        nulls
-                            .is_none_or(|b| b.is_set(page_start + pos_in_page + i))
-                            .then(|| get_row(page_start + pos_in_page + i))
-                    },
-                    &mut raw,
-                );
+                if use_split_offsets {
+                    for i in 0..sub_len {
+                        let row_idx = page_start + pos_in_page + i;
+                        if nulls.is_none_or(|b| b.is_set(row_idx)) {
+                            raw.extend_from_slice(get_row(row_idx));
+                        }
+                    }
+                } else {
+                    let _ = encode_null_header(sub_len, nulls, page_start + pos_in_page, &mut raw);
+                    encode_utf8_plain_body(
+                        sub_len,
+                        |i| {
+                            nulls
+                                .is_none_or(|b| b.is_set(page_start + pos_in_page + i))
+                                .then(|| get_row(page_start + pos_in_page + i))
+                        },
+                        &mut raw,
+                    );
+                }
                 // Sub-blocks store plain bytes rather than FSST-coded symbols; when the stripe
                 // selected FSST without an outer codec, compress each sub-block with Zstd so
                 // large pages (`page_rows >= 64K`) never silently drop string compression.
@@ -682,15 +757,48 @@ pub fn write_bytes_column<'a>(
         }
 
         raw.clear();
-        let _ = encode_null_header(len, nulls, page_start, &mut raw);
         let (page_enc, page_codec) = if pnulls as usize == len {
+            if let Some(ob) = offsets_builder.as_mut() {
+                ob.push_all_null()?;
+            }
+            let _ = encode_null_header(len, nulls, page_start, &mut raw);
             (PageEncoding::Constant, PageCodec::None)
         } else if pmin.is_some() && pmin == pmax {
             let s = pmin.unwrap();
+            if let Some(ob) = offsets_builder.as_mut() {
+                ob.push_constant(len, nulls, page_start, s)?;
+            }
+            let _ = encode_null_header(len, nulls, page_start, &mut raw);
             raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
             raw.extend_from_slice(s);
             (PageEncoding::Constant, PageCodec::None)
+        } else if use_split_offsets {
+            offsets_builder
+                .as_mut()
+                .expect("split offsets builder")
+                .push_variable(len, nulls, page_start, &get_row)?;
+            match chosen_enc {
+                PageEncoding::Fsst => encode_utf8_fsst_rows(
+                    len,
+                    |i| {
+                        nulls
+                            .is_none_or(|b| b.is_set(page_start + i))
+                            .then(|| get_row(page_start + i))
+                    },
+                    fsst_table.as_ref().unwrap(),
+                    &mut raw,
+                ),
+                _ => {
+                    for i in 0..len {
+                        if nulls.is_none_or(|b| b.is_set(page_start + i)) {
+                            raw.extend_from_slice(get_row(page_start + i));
+                        }
+                    }
+                }
+            }
+            (chosen_enc, chosen_codec)
         } else {
+            let _ = encode_null_header(len, nulls, page_start, &mut raw);
             match chosen_enc {
                 PageEncoding::DictBitPack => encode_dict_codes_body(
                     &dict_codes.as_ref().unwrap()[page_start..page_start + len],
@@ -783,8 +891,11 @@ pub fn write_bytes_column<'a>(
         .as_deref()
         .map(|d| write_block_span(out, d))
         .transpose()?;
+    let offsets_span = offsets_builder
+        .map(|b| b.finish().and_then(|bytes| write_block_span(out, &bytes)))
+        .transpose()?;
 
-    let summary = sink.finish(out)?;
+    let summary = sink.finish()?;
     let to_scalar = |b: &[u8]| -> ScalarValue {
         if is_utf8 {
             ScalarValue::Utf8(String::from_utf8_lossy(b).into_owned())
@@ -798,8 +909,10 @@ pub fn write_bytes_column<'a>(
             dict: dict_span,
             fsst: fsst_span,
             zstd_dict: zstd_dict_span,
+            offsets: offsets_span,
             ..summary.meta(PhysicalType::Binary)
         },
+        page_index_bytes: summary.page_index_bytes,
         uncompressed_len: summary.uncompressed_len,
         logical_bytes,
         null_count: summary.null_count,
