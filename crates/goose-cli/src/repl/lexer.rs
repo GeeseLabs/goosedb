@@ -446,8 +446,9 @@ pub fn is_complete(input: &str) -> bool {
     }
 }
 
-/// Returns true for a standalone single-line `SHOW`, `DESCRIBE`/`DESC`, or `SUMMARIZE` command
-/// with balanced quotes, comments, and parentheses so pressing Enter submits without `;`.
+/// Returns true for a standalone single-line `SHOW`, `DESCRIBE`/`DESC`, `SUMMARIZE`, `USE`, `SET`,
+/// or `RESET` command with balanced quotes, comments, and parentheses so pressing Enter submits
+/// without `;`.
 fn is_complete_single_line_command(stripped: &str) -> bool {
     if stripped.contains(['\n', '\r']) {
         return false;
@@ -457,7 +458,7 @@ fn is_complete_single_line_command(stripped: &str) -> bool {
     };
     if !matches!(
         first.to_ascii_uppercase().as_str(),
-        "SHOW" | "DESCRIBE" | "DESC" | "SUMMARIZE"
+        "SHOW" | "DESCRIBE" | "DESC" | "SUMMARIZE" | "USE" | "SET" | "RESET"
     ) {
         return false;
     }

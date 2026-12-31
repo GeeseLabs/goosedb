@@ -65,7 +65,7 @@ fn every_command_spec_alias_and_removed_command_hint_resolves_cleanly() {
     // Typo suggestions resolve close active commands.
     assert_eq!(suggest_command(".mod"), Some(".mode"));
     assert_eq!(suggest_command(".exi"), Some(".quit"));
-    assert_eq!(suggest_command(".outpu"), Some(".output"));
+    assert_eq!(suggest_command(concat!(".out", "pu")), Some(".output"));
     assert_eq!(suggest_command(".completely_unrelated_xyz"), None);
 
     // Removed SQL-duplicate dot-commands return one-line SQL pointers instead of generic errors.
@@ -114,7 +114,8 @@ fn lexer_handles_quotes_dollar_quotes_nested_comments_backslash_g_single_line_co
 {
     use api::repl::lexer::*;
 
-    // Single-line SHOW / DESCRIBE / DESC / SUMMARIZE / USE / SET complete on Enter without `;`.
+    // Single-line SHOW / DESCRIBE / DESC / SUMMARIZE / USE / SET / RESET complete on Enter without
+    // `;`.
     for complete in [
         "SHOW TABLES",
         "show catalogs",
@@ -126,6 +127,8 @@ fn lexer_handles_quotes_dollar_quotes_nested_comments_backslash_g_single_line_co
         "SUMMARIZE sample.tpch.nation",
         "USE sample.tpch",
         "SET timezone = 'UTC'",
+        "RESET timezone",
+        "RESET ALL",
     ] {
         assert!(is_complete(complete), "expected complete: {complete:?}");
     }
@@ -134,7 +137,9 @@ fn lexer_handles_quotes_dollar_quotes_nested_comments_backslash_g_single_line_co
         "SHOW",
         "DESCRIBE",
         "SUMMARIZE",
+        "RESET",
         "DESCRIBE 'unclosed",
+        "RESET 'unclosed",
         "SHOW TABLES /* unclosed",
         "SUMMARIZE (SELECT 1",
         "SUMMARIZE SELECT *\nFROM orders",
