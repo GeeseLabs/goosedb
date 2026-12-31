@@ -63,7 +63,7 @@ use crate::paged::int_like::IntLikeKind;
 /// `base` + `bw` + `exc_count`.
 const PFOR_HEADER_BYTES: usize = 8 + 1 + 2;
 /// Exception rows are stored as `u16`, so pages above this many rows never patch.
-pub const MAX_PFOR_PATCHED_ROWS: usize = 1 << 16;
+const MAX_PFOR_PATCHED_ROWS: usize = 1 << 16;
 /// At most one exception per this many rows, which bounds the scatter work of a decode.
 const ROWS_PER_EXCEPTION: usize = 16;
 
@@ -111,13 +111,6 @@ fn choose_bit_width_with_cost(hist: &[usize; 65], n: usize) -> (u8, usize, usize
 fn choose_bit_width(hist: &[usize; 65], n: usize) -> (u8, usize) {
     let (bw, exc, _) = choose_bit_width_with_cost(hist, n);
     (bw, exc)
-}
-
-/// Estimates the exact encoded PFOR body size from a `min`-referenced unsigned delta bit-width
-/// histogram (`hist[w]` = count of rows with `bit_width_u64(delta) == w`).
-pub fn estimate_pfor_body_bytes(hist: &[u32; 65], n: usize) -> usize {
-    let counts = hist.map(|c| c as usize);
-    choose_bit_width_with_cost(&counts, n).2
 }
 
 /// Appends the PFOR body of `vals` (rows `start..start + vals.len()` of `nulls`).
@@ -222,12 +215,6 @@ impl<'a> PforPage<'a> {
 
     pub(crate) fn len(&self) -> usize {
         self.lanes.len()
-    }
-
-    pub(crate) fn encoded_byte_len(&self) -> usize {
-        PFOR_HEADER_BYTES
-            + self.lanes.byte_len()
-            + exception_bytes(self.exc_count, usize::from(self.exc_bw))
     }
 
     fn exc_row(&self, k: usize) -> usize {

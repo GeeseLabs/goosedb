@@ -151,10 +151,10 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "exn",
             "fastant",
             "goose-exec",
-            "goose-format",
             "goose-function",
             "goose-ir",
             "goose-vector",
+            "lz4_flex",
             "parking_lot",
             "rkyv",
             "stacksafe",
@@ -369,6 +369,7 @@ pub fn check_normal_dependencies(
 
     if package_name == "goose-distributed" {
         for forbidden in [
+            "goose-format",
             "goose-io",
             "goose-parquet",
             "goose-sample",
@@ -384,7 +385,7 @@ pub fn check_normal_dependencies(
             "parquet",
         ]
         .into_iter()
-        .chain(IO_ONLY)
+        .chain(IO_ONLY.into_iter().filter(|&dep| dep != "lz4_flex"))
         {
             if normal.contains(forbidden) {
                 return Err(format!(
@@ -506,6 +507,9 @@ pub fn check_normal_dependencies(
 
     if package_name != "goose-io" {
         for io_only in IO_ONLY {
+            if package_name == "goose-distributed" && io_only == "lz4_flex" {
+                continue;
+            }
             if package_name == "goose-format"
                 && matches!(io_only, "crc32fast" | "lz4_flex" | "zstd")
             {

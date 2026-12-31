@@ -107,6 +107,19 @@ fn exact_normal_dependency_pinning_covers_all_crates_and_rejects_drift() {
         err.contains("goose-unregistered") && err.contains("no exact normal dependency allowlist"),
         "{err}"
     );
+
+    let mut dist_with_format: BTreeSet<&str> = expected_normal_dependencies("goose-distributed")
+        .unwrap()
+        .iter()
+        .copied()
+        .collect();
+    assert!(
+        !dist_with_format.contains("goose-format"),
+        "goose-distributed allowlist must not include goose-format"
+    );
+    dist_with_format.insert("goose-format");
+    let err = check_normal_dependencies("goose-distributed", &dist_with_format).unwrap_err();
+    assert!(err.contains("goose-distributed"), "{err}");
 }
 
 #[test]

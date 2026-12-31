@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use goose_distributed::MAX_DECOMPRESSED_CHUNK_BYTES;
 use goose_distributed::decode_wire_chunk as decode_row_vector_chunk;
 use goose_distributed::encode_wire_chunk_compressed as encode_row_vector_chunk_compressed;
 use goose_distributed::finish_wire_chunk;
@@ -525,7 +526,7 @@ fn wire_column_codec_all_v1_types_and_encodings_roundtrip() {
         .try_push_with_column_codecs(
             &batch,
             &hints,
-            Some(&goose_format::FormatWireColumnCodec),
+            Some(&goose_distributed::FormatWireColumnCodec),
             Some(&mut reports),
         )
         .unwrap();
@@ -602,7 +603,7 @@ fn wire_column_codec_all_v1_types_and_encodings_roundtrip() {
                 Some(WireColumnEncoding::PforFastLanes1024),
                 Some(WireColumnEncoding::DeltaBitPack),
             ],
-            Some(&goose_format::FormatWireColumnCodec),
+            Some(&goose_distributed::FormatWireColumnCodec),
             None,
         )
         .unwrap();
@@ -614,7 +615,7 @@ fn wire_column_codec_all_v1_types_and_encodings_roundtrip() {
     assert_lossless(&decode_row_vector_chunk(&pure_wire).unwrap(), &[pure_num]);
 
     // 0-row and 1-row batches roundtrip cleanly through both direct codec and GooseFrame.
-    let codec: &dyn goose_vector::WireColumnCodec = &goose_format::FormatWireColumnCodec;
+    let codec: &dyn goose_vector::WireColumnCodec = &goose_distributed::FormatWireColumnCodec;
     for rows in [0usize, 1usize] {
         let sub = batch.slice(0, rows);
         let mut frame = Vec::new();
@@ -742,7 +743,7 @@ fn wire_column_codec_corrupt_truncated_and_forged_headers_fail_closed() {
         Some(WireColumnEncoding::DeltaBitPack),
         Some(WireColumnEncoding::ForBitPack),
     ];
-    let codec: &dyn goose_vector::WireColumnCodec = &goose_format::FormatWireColumnCodec;
+    let codec: &dyn goose_vector::WireColumnCodec = &goose_distributed::FormatWireColumnCodec;
     let mut enc = RowVectorChunkEncoder::default();
     let outcome = enc
         .try_push_with_column_codecs(&batch, &hints, Some(codec), None)
@@ -1160,5 +1161,54 @@ fn wire_column_codec_randomized_fast_equiv_slow_differential() {
     assert!(
         fast_remote_bytes < slow_remote_bytes,
         "column encoding must reduce remote bytes: fast={fast_remote_bytes} slow={slow_remote_bytes}"
+    );
+}
+
+#[test]
+fn lz4_wire_chunk_compression_roundtrip_and_corruption_bounds() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("tag", DataType::Utf8, false),
+    ]));
+    let n = 512usize;
+    let ids: Vec<ScalarValue> = (0..n).map(|i| ScalarValue::Int64(i as i64 % 8)).collect();
+    let tags: Vec<ScalarValue> = (0..n)
+        .map(|i| {
+            ScalarValue::Utf8(format!(
+                "compressible_wire_exchange_payload_segment_{:02}",
+                i % 4
+            ))
+        })
+        .collect();
+    let batch = RowVector::new(
+        schema,
+        vec![
+            Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &tags).unwrap(),
+        ],
+    )
+    .unwrap();
+
+    let raw_wire = encode_row_vector_chunk(std::slice::from_ref(&batch));
+    let comp_wire = encode_row_vector_chunk_compressed(std::slice::from_ref(&batch));
+    let header = u32::from_le_bytes(comp_wire[0..4].try_into().unwrap());
+    assert_ne!(header & COMPRESSED_CHUNK_FLAG, 0);
+    assert!(
+        comp_wire.len() * 2 < raw_wire.len(),
+        "expected LZ4 wire chunk < 50% of raw size: comp={}, raw={}",
+        comp_wire.len(),
+        raw_wire.len()
+    );
+    let decoded = decode_row_vector_chunk(&comp_wire).unwrap();
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0], batch);
+
+    // Corrupt uncompressed_len above MAX_DECOMPRESSED_CHUNK_BYTES -> DataCorruption.
+    let mut zip_bomb = comp_wire.clone();
+    let over_cap = (MAX_DECOMPRESSED_CHUNK_BYTES as u32) + 1;
+    zip_bomb[4..8].copy_from_slice(&over_cap.to_le_bytes());
+    assert_eq!(
+        decode_row_vector_chunk(&zip_bomb).unwrap_err().code,
+        ErrorCode::DataCorruption
     );
 }

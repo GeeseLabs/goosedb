@@ -18,7 +18,7 @@ GooseDB 把工作区 Crate 边界当成**可执行的工程不变量**：工作�
 
 1. **无需 Mock 套接字的确定性测试**：核心层无法引入 `tokio`、`opendal`、网络套接字或真实系统时钟，测试可直接喂入内存数据源、固定时钟与极小内存预算，在任意机器上百分百复现并发与落盘边界。
 2. **一套内核驱动全部接入面**：无论调用来自 `pygoose`、C11 `goose.h`、`goose sql` 还是 HTTP Coordinator，运行的都是同一套 `goose-parser → goose-sql → goose-optimizer → goose-exec` 内核。
-3. **编译与二进制体积隔离**：修改 HTTP 路由、分布式 TCP 帧传输、Parquet 解码或 OpenDAL 传输不会触发优化器与本地执行内核重编；`goose-cli` 绝不直接拉入 Arrow、Parquet、`goose-format` 或示例数据 Crate。同时，纯内存无 I/O 的基础包保持合理开放（如 `goose-distributed → goose-format`、`goose-control`/`goose-cli → goose-parser` 以及直连 `goose-types`/`goose-value`/`goose-variant`），避免为了绕过围墙而复制编解码器、复制词法器或注入运行期回调。
+3. **编译与二进制体积隔离**：修改 HTTP 路由、分布式 TCP 帧传输、Parquet 解码或 OpenDAL 传输不会触发优化器与本地执行内核重编；`goose-cli` 绝不直接拉入 Arrow、Parquet、`goose-format` 或示例数据 Crate。同时，纯内存无 I/O 的基础包保持合理开放（如 `goose-control`/`goose-cli → goose-parser` 以及直连 `goose-types`/`goose-value`/`goose-variant`），避免为了绕过围墙而复制词法器或注入运行期回调。
 
 ## 策略校验机制
 
@@ -33,9 +33,9 @@ GooseDB 把工作区 Crate 边界当成**可执行的工程不变量**：工作�
 
 ## 禁止依赖与各层边界
 
-- **10 个 I/O 专属依赖（仅限 `goose-io`）**：`arrow-ipc`、`cache2`、`crc32fast`、`flate2`、`lz4_flex`、`opendal`、`opendal-http-transport-reqwest`、`roaring`、`snap`、`zstd`（窄豁免：`goose-format` 可用 `crc32fast`/`lz4_flex`/`zstd`；`goose-parquet` 可用 `lz4_flex`/`snap`/`zstd`）。
+- **10 个 I/O 专属依赖（仅限 `goose-io`）**：`arrow-ipc`、`cache2`、`crc32fast`、`flate2`、`lz4_flex`、`opendal`、`opendal-http-transport-reqwest`、`roaring`、`snap`、`zstd`（窄豁免：`goose-distributed` 可用 `lz4_flex`；`goose-format` 可用 `crc32fast`/`lz4_flex`/`zstd`；`goose-parquet` 可用 `lz4_flex`/`snap`/`zstd`）。
 - **十个核心 Crate 额外禁用**：`goose-distributed`、`goose-format`、`goose-io`、`goose-parquet`、`goose-sample`、`tokio`、`serde`、`arrow-array`、`arrow-buffer`、`arrow-schema`、`parquet`。
-- **`goose-distributed` 单向承上启下**：依赖纯本地内核 `goose-exec` 与纯内存编解码 `goose-format`，禁止依赖 `goose-io`、`goose-parquet`、`goose-sample`、`goose-session`、`goose-dataframe`、`goose-control`、`goose-cli`、`tokio`、`serde`、`arrow-*`、`parquet` 及 `IO_ONLY`。
+- **`goose-distributed` 单向承上启下**：依赖纯本地内核 `goose-exec`（及用于分布式线协议压缩的 `lz4_flex`），禁止依赖 `goose-format`、`goose-io`、`goose-parquet`、`goose-sample`、`goose-session`、`goose-dataframe`、`goose-control`、`goose-cli`、`tokio`、`serde`、`arrow-*`、`parquet` 及其他 `IO_ONLY`。
 - **`goose-io` 严禁反向依赖上层**：可使用核心数据词汇与编解码 Crate（`goose-ir`、`goose-vector`、`goose-function`、`goose-format`、`goose-parquet`、`goose-sample`），但绝不可依赖 `goose-parser`、`goose-sql`、`goose-optimizer`、`goose-exec`、`goose-distributed`、`goose-session`、`goose-dataframe`、`goose-control` 或 `goose-cli`。
 - **上层单向分层**：
   - `goose-session` 不可依赖 `goose-dataframe`、`goose-control` 或 `goose-cli`；

@@ -17,16 +17,17 @@
 
 use goose_exec::FastPath;
 use goose_exec::FastPathSwitches;
-use goose_format::MAX_PFOR_PATCHED_ROWS;
-use goose_format::bit_width_u64;
-use goose_format::estimate_pfor_body_bytes;
-use goose_format::zigzag_encode;
 use goose_vector::Bitmap;
 use goose_vector::ColEncodeReport;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 use goose_vector::WireColumnEncoding;
+
+use crate::wire_codec::bitpack::bit_width_u64;
+use crate::wire_codec::bitpack::zigzag_encode;
+use crate::wire_codec::pfor::MAX_PFOR_PATCHED_ROWS;
+use crate::wire_codec::pfor::estimate_pfor_body_bytes;
 
 /// Minimum raw value bytes required before probing or updating sticky column state so tiny
 /// scatter slices do not poison encoding decisions for the rest of an exchange.

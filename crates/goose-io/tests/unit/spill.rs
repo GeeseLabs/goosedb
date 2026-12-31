@@ -41,7 +41,35 @@ fn compressed_shuffle_chunk_is_spilled_byte_for_byte() {
         )],
     )
     .unwrap();
-    let bytes = goose_format::encode_wire_chunk_compressed(&[batch]);
+    struct TestLz4Compression;
+    impl goose_vector::WireChunkCompression for TestLz4Compression {
+        fn compress(&self, raw: &[u8]) -> Option<Vec<u8>> {
+            Some(lz4_flex::block::compress(raw))
+        }
+
+        fn decompress(
+            &self,
+            src: &[u8],
+            uncompressed_len: usize,
+        ) -> exn::Result<Vec<u8>, goose_vector::VectorError> {
+            let mut out = vec![0u8; uncompressed_len];
+            self.decompress_into(src, &mut out)?;
+            Ok(out)
+        }
+
+        fn decompress_into(
+            &self,
+            src: &[u8],
+            dst: &mut [u8],
+        ) -> exn::Result<(), goose_vector::VectorError> {
+            lz4_flex::block::decompress_into(src, dst)
+                .map(|_| ())
+                .map_err(|e| goose_vector::VectorError::data_corruption(e.to_string()).into())
+        }
+    }
+    let mut encoder = goose_vector::RowVectorChunkEncoder::default();
+    encoder.try_push(&batch).unwrap();
+    let bytes = encoder.finish_with_compression(Some(&TestLz4Compression));
     assert!(bytes.len() < 1024);
     let mut writer = disk.create_disk_spill_file("inbox").unwrap();
     assert_eq!(writer.write_wire_chunk(&bytes).unwrap(), bytes.len() as u64);

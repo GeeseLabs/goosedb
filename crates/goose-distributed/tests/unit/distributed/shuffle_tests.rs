@@ -1182,7 +1182,7 @@ fn single_frame_column_encoded_chunk_flushes_without_reallocation_under_tight_po
         .try_push_with_column_codecs(
             &batch,
             &hints,
-            Some(&goose_format::FormatWireColumnCodec),
+            Some(&goose_distributed::FormatWireColumnCodec),
             None,
         )
         .unwrap();
