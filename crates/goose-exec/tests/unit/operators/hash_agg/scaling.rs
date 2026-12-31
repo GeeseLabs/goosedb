@@ -151,6 +151,7 @@ fn external_key_merge_admits_both_page_directories_before_any_insert() {
     use goose_exec::test_utils::memory_pool::SharedSlabs;
     use goose_exec::test_utils::operators::hash_agg::table::AggHashTable;
     use goose_exec::test_utils::operators::hash_agg::table::GroupKeyStore;
+    use goose_exec::test_utils::operators::hash_agg::table::StoredKeyCol;
     use goose_exec::test_utils::operators::hash_agg::table::StringArena;
     use goose_vector::StringBuffer;
 
@@ -163,7 +164,7 @@ fn external_key_merge_admits_both_page_directories_before_any_insert() {
         Full,
     }
 
-    fn tables(values: &[ScalarValue]) -> (Utf8AggTable, GenericAggTable) {
+    fn tables(values: &[ScalarValue]) -> (Utf8AggTable, GenericAggTable, GenericAggTable) {
         let names = Vector::from_scalars(&DataType::Utf8, values).unwrap();
         let FlatVector::Utf8 { views, buffers, .. } = names.to_flat() else {
             unreachable!()
@@ -178,20 +179,30 @@ fn external_key_merge_admits_both_page_directories_before_any_insert() {
         }
         let mut rows = GenericAggTable::new(vec![DataType::Utf8], Arc::default(), 64);
         let keys = ResolvedKeyVec::from_vector(&names);
-        rows.probe_batch(
-            None,
-            &[keys.as_reader()],
-            &vec![7; values.len()],
-            &[],
-            &mut vec![],
-        );
-        (strings, rows)
+        let hashes = vec![7; values.len()];
+        rows.probe_batch(None, &[keys.as_reader()], &hashes, &[], &mut vec![]);
+
+        // The first column has an external hit but no external miss.
+        let mut columns = GenericAggTable::new(vec![DataType::Utf8; 2], Arc::default(), 64);
+        let mut prefix = vec![ScalarValue::Utf8(String::new()); values.len()];
+        prefix[0] = values[0].clone();
+        let prefix = Vector::from_scalars(&DataType::Utf8, &prefix).unwrap();
+        let first = ResolvedKeyVec::from_vector(&prefix);
+        columns.probe_key_columns(&[first.as_reader(), keys.as_reader()], &hashes);
+        for col in &mut columns.keys.key_cols {
+            if let StoredKeyCol::Bytes { views, nulls, .. } = col {
+                views.reserve(3);
+                nulls.reserve(values.len() + 3);
+            }
+        }
+        (strings, rows, columns)
     }
 
     fn check<K: GroupKeyStore>(
         mut base: AggHashTable<K>,
         mut donor: AggHashTable<K>,
         arena: fn(&mut K) -> &mut StringArena,
+        scratch: usize,
         pages: Pages,
         expected: &[ScalarValue],
     ) {
@@ -227,10 +238,11 @@ fn external_key_merge_admits_both_page_directories_before_any_insert() {
             a.approx_memory_bytes_dedup(&mut slabs) + b.approx_memory_bytes_dedup(&mut slabs)
         };
         let before = bytes(&base, &donor);
-        let budget = FailAfterNBytes::new(before + entries * size_of::<StringBuffer>());
+        let growth = entries * size_of::<StringBuffer>() + scratch;
+        let budget = FailAfterNBytes::new(before + growth);
         let mut inputs = budget.reservation("inputs");
         inputs.try_grow(before).unwrap();
-        if entries != 0 {
+        if growth != 0 {
             let mut blocker = budget.reservation("competitor");
             blocker.try_grow(1).unwrap();
             let err = base.merge_from(&mut donor, &mut inputs).unwrap_err();
@@ -253,7 +265,7 @@ fn external_key_merge_admits_both_page_directories_before_any_insert() {
             base.keys.emit_keys(0, n, &backing).unwrap()
         };
         for (i, value) in expected.iter().enumerate() {
-            assert_eq!(&columns[0].get_scalar(i), value);
+            assert_eq!(&columns.last().unwrap().get_scalar(i), value);
         }
         drop(inputs);
         budget.assert_clean();
@@ -271,18 +283,35 @@ fn external_key_merge_admits_both_page_directories_before_any_insert() {
         let mut values = (0..17)
             .map(|i| ScalarValue::Utf8(format!("already present {i}")))
             .collect::<Vec<_>>();
-        let (strings, rows) = tables(&values);
+        let (strings, rows, columns) = tables(&values);
         values.push(ScalarValue::Null(DataType::Utf8));
         values.push(ScalarValue::Utf8("short".into()));
         if !matches!(pages, Pages::InlineMisses) {
             values.push(ScalarValue::Utf8("external missing value".into()));
         }
-        let (other_strings, other_rows) = tables(&values);
-        check(strings, other_strings, |k| &mut k.arena, pages, &values);
+        let (other_strings, other_rows, other_columns) = tables(&values);
+        check(strings, other_strings, |k| &mut k.arena, 0, pages, &values);
         check(
             rows,
             other_rows,
             |k| &mut k.row_store.var_arena,
+            0,
+            pages,
+            &values,
+        );
+        let scratch = if matches!(pages, Pages::InlineMisses) {
+            0
+        } else {
+            2 * size_of::<Option<u32>>()
+        };
+        check(
+            columns,
+            other_columns,
+            |k| match &mut k.key_cols[1] {
+                StoredKeyCol::Bytes { arena, .. } => arena,
+                _ => unreachable!(),
+            },
+            scratch,
             pages,
             &values,
         );

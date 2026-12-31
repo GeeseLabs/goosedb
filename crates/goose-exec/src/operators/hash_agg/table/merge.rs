@@ -150,6 +150,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         other: &mut Self,
         ctx: &mut K::MergeCtx,
         charge: &mut MemoryReservation,
+        scratch: &mut MemoryReservation,
         hits: &mut [u32],
         has_distinct: bool,
     ) -> exn::Result<usize, ExecError> {
@@ -187,7 +188,8 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             }
             if group.is_none() {
                 if observe_misses {
-                    self.keys.observe_merge_miss(&other.keys, gid, ctx);
+                    self.keys
+                        .observe_merge_miss(&other.keys, gid, ctx, scratch)?;
                 }
                 misses += 1;
             }
@@ -228,6 +230,9 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         retained: &mut MemoryReservation,
     ) -> exn::Result<(), ExecError> {
         self.check_group_capacity(other.num_groups)?;
+        // The DISTINCT remap and per-column page bases live only for this merge.
+        let mut scratch =
+            MemoryReservation::new(retained.pool().cloned(), "Aggregate merge scratch");
         let mut ctx = self
             .keys
             .prepare_merge(&other.keys, self.num_groups, other.num_groups);
@@ -236,10 +241,8 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         const INLINE_HITS: usize = 64 / size_of::<u32>();
         let has_distinct = self.accs.has_flat_distinct();
         let mut inline = [EMPTY_SLOT; INLINE_HITS];
-        let mut scratch;
         let mut full;
         let hits = if has_distinct && other.num_groups > INLINE_HITS {
-            scratch = MemoryReservation::new(retained.pool().cloned(), "DistinctGroupMap");
             scratch.try_grow(other.num_groups * size_of::<u32>())?;
             full = vec![EMPTY_SLOT; other.num_groups];
             full.as_mut_slice()
@@ -253,7 +256,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             self.reserve_for_additional(extra);
             0
         } else {
-            self.admit_merge(other, &mut ctx, retained, hits, has_distinct)?
+            self.admit_merge(other, &mut ctx, retained, &mut scratch, hits, has_distinct)?
         };
         for gid in 0..other.num_groups {
             let mut target = hits.get(gid).copied().unwrap_or(EMPTY_SLOT);

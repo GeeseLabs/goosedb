@@ -417,10 +417,17 @@ impl GroupKeyStore for Utf8KeyStore {
         self.arena.sealed_len() != 0
     }
 
-    fn observe_merge_miss(&self, source: &Self, gid: usize, base: &mut Option<u32>) {
+    fn observe_merge_miss(
+        &self,
+        source: &Self,
+        gid: usize,
+        base: &mut Option<u32>,
+        _: &mut crate::MemoryReservation,
+    ) -> exn::Result<(), ExecError> {
         if base.is_none() && !source.views[gid].is_inline() {
             *base = Some(self.arena.merge_base(&source.arena));
         }
+        Ok(())
     }
 
     fn reserve_merge_keys(
@@ -814,10 +821,21 @@ impl GroupKeyStore for RowKeyStore {
     }
 
     fn needs_merge_scan(&self) -> bool {
-        self.row_store.var_arena.sealed_len() != 0
+        if !self.row_store.is_empty() {
+            return self.row_store.var_arena.sealed_len() != 0;
+        }
+        self.row_store.layout.var_cols.iter().any(|&i| {
+            matches!(&self.key_cols[i], StoredKeyCol::Bytes { arena, .. } if arena.sealed_len() != 0)
+        })
     }
 
-    fn observe_merge_miss(&self, source: &Self, gid: usize, ctx: &mut RowMergeCtx) {
+    fn observe_merge_miss(
+        &self,
+        source: &Self,
+        gid: usize,
+        ctx: &mut RowMergeCtx,
+        scratch: &mut crate::MemoryReservation,
+    ) -> exn::Result<(), ExecError> {
         if let RowMergeCtx::Rows { base } = ctx
             && base.is_none()
             && source.row_store.layout.var_cols.iter().any(|&col| {
@@ -832,7 +850,24 @@ impl GroupKeyStore for RowKeyStore {
                     .var_arena
                     .merge_base(&source.row_store.var_arena),
             );
+        } else if let RowMergeCtx::Columns { bases, .. } = ctx {
+            for &i in &self.row_store.layout.var_cols {
+                if bases.get(i).is_some_and(Option::is_some) {
+                    continue;
+                }
+                if let Some(src) = source.key_cols[i].external_arena(gid)
+                    && let StoredKeyCol::Bytes { arena, .. } = &self.key_cols[i]
+                {
+                    if bases.is_empty() {
+                        let count = self.key_cols.len();
+                        scratch.try_grow(count * size_of::<Option<u32>>())?;
+                        *bases = vec![None; count];
+                    }
+                    bases[i] = Some(arena.merge_base(src));
+                }
+            }
         }
+        Ok(())
     }
 
     fn reserve_merge_keys(
@@ -859,9 +894,22 @@ impl GroupKeyStore for RowKeyStore {
                     );
                 }
             }
-            RowMergeCtx::Columns { packed, .. } => {
-                for (dst, src) in self.key_cols.iter_mut().zip(&source.key_cols) {
+            RowMergeCtx::Columns { packed, bases } => {
+                for (i, (dst, src)) in self
+                    .key_cols
+                    .iter_mut()
+                    .zip(&mut source.key_cols)
+                    .enumerate()
+                {
                     dst.reserve_merge(buffers, src.has_null());
+                    if let Some(&base) = bases.get(i)
+                        && let (
+                            StoredKeyCol::Bytes { arena: a, .. },
+                            StoredKeyCol::Bytes { arena: b, .. },
+                        ) = (dst, src)
+                    {
+                        a.reserve_merge(b, base, buffers);
+                    }
                 }
                 if *packed {
                     self.packed.as_mut().unwrap().reserve_merge(buffers);
@@ -949,7 +997,7 @@ impl GroupKeyStore for RowKeyStore {
 
     #[inline]
     fn push_from_stored(&mut self, other: &mut Self, o_gid: usize, ctx: &mut RowMergeCtx) {
-        if let RowMergeCtx::Mixed { bases } | RowMergeCtx::Columns { bases, .. } = ctx
+        if let RowMergeCtx::Mixed { bases } = ctx
             && bases.is_empty()
             && self.row_store.layout.has_var_cols()
         {
@@ -988,12 +1036,16 @@ impl GroupKeyStore for RowKeyStore {
                 );
             }
             RowMergeCtx::Columns { packed, bases } => {
+                let count = self.key_cols.len();
                 for (i, (dst, src)) in self
                     .key_cols
                     .iter_mut()
                     .zip(&mut other.key_cols)
                     .enumerate()
                 {
+                    if bases.is_empty() && src.external_arena(o_gid).is_some() {
+                        bases.resize(count, None);
+                    }
                     dst.push_from_stored(src, o_gid, bases.get_mut(i).unwrap_or(&mut None));
                 }
                 if *packed {
@@ -1058,6 +1110,13 @@ impl GenericAggTable {
     #[cfg(feature = "test-utils")]
     pub fn new(key_types: Vec<DataType>, specs: Arc<Vec<AggSpec>>, init_cap: usize) -> Self {
         Self::with_config(&key_types, specs, init_cap)
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn probe_key_columns(&mut self, readers: &[KeyColReader<'_>], hashes: &[u64]) {
+        for (row, &hash) in hashes.iter().enumerate() {
+            self.find_or_insert_key_cols_row(readers, row, hash);
+        }
     }
 
     #[inline]

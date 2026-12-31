@@ -308,6 +308,14 @@ impl StoredKeyCol {
         }
     }
 
+    pub(super) fn external_arena(&self, gid: usize) -> Option<&StringArena> {
+        match self {
+            // Stored NULLs always carry the default inline view.
+            Self::Bytes { views, arena, .. } if !views[gid].is_inline() => Some(arena),
+            _ => None,
+        }
+    }
+
     pub(super) fn reserve_merge(&mut self, buffers: &mut MergeBuffers, incoming_nulls: bool) {
         // If this is the first NULL in this column its group must be new.
         match self {
@@ -624,7 +632,15 @@ pub trait GroupKeyStore: Send + Sync + Sized {
     fn needs_merge_scan(&self) -> bool {
         false
     }
-    fn observe_merge_miss(&self, _source: &Self, _gid: usize, _ctx: &mut Self::MergeCtx) {}
+    fn observe_merge_miss(
+        &self,
+        _source: &Self,
+        _gid: usize,
+        _ctx: &mut Self::MergeCtx,
+        _scratch: &mut crate::MemoryReservation,
+    ) -> exn::Result<(), crate::ExecError> {
+        Ok(())
+    }
     /// Visit every key buffer that can grow when inserting from this donor.
     fn reserve_merge_keys(
         &mut self,
