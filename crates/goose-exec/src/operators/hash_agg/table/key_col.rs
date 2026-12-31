@@ -620,11 +620,16 @@ pub trait GroupKeyStore: Send + Sync + Sized {
     fn new_store(cfg: &Self::Config) -> Self;
     fn config(&self) -> Self::Config;
     fn reserve(&mut self, extra: usize);
+    /// Miss-dependent storage requires an exact probe even when all fixed buffers fit.
+    fn needs_merge_scan(&self) -> bool {
+        false
+    }
+    fn observe_merge_miss(&self, _source: &Self, _gid: usize, _ctx: &mut Self::MergeCtx) {}
     /// Visit every key buffer that can grow when inserting from this donor.
     fn reserve_merge_keys(
         &mut self,
         buffers: &mut MergeBuffers,
-        source: &Self,
+        source: &mut Self,
         ctx: &Self::MergeCtx,
     );
     fn null_group(&self) -> Option<u32> {

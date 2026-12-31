@@ -146,6 +146,150 @@ fn sealed_buffers_survive_colliding_merges_split_and_emit() {
 }
 
 #[test]
+fn external_key_merge_admits_both_page_directories_before_any_insert() {
+    use goose_exec::test_utils::fault::FailAfterNBytes;
+    use goose_exec::test_utils::memory_pool::SharedSlabs;
+    use goose_exec::test_utils::operators::hash_agg::table::AggHashTable;
+    use goose_exec::test_utils::operators::hash_agg::table::GroupKeyStore;
+    use goose_exec::test_utils::operators::hash_agg::table::StringArena;
+    use goose_vector::StringBuffer;
+
+    #[derive(Clone, Copy)]
+    enum Pages {
+        InlineMisses,
+        OpenTails,
+        SpareCapacity,
+        Shared,
+        Full,
+    }
+
+    fn tables(values: &[ScalarValue]) -> (Utf8AggTable, GenericAggTable) {
+        let names = Vector::from_scalars(&DataType::Utf8, values).unwrap();
+        let FlatVector::Utf8 { views, buffers, .. } = names.to_flat() else {
+            unreachable!()
+        };
+        let mut strings = Utf8AggTable::new(Arc::default(), 64);
+        for (i, value) in values.iter().enumerate() {
+            if value.is_null() {
+                strings.find_or_insert_null();
+            } else {
+                strings.find_or_insert_view(views.as_slice()[i], &buffers, 7);
+            }
+        }
+        let mut rows = GenericAggTable::new(vec![DataType::Utf8], Arc::default(), 64);
+        let keys = ResolvedKeyVec::from_vector(&names);
+        rows.probe_batch(
+            None,
+            &[keys.as_reader()],
+            &vec![7; values.len()],
+            &[],
+            &mut vec![],
+        );
+        (strings, rows)
+    }
+
+    fn check<K: GroupKeyStore>(
+        mut base: AggHashTable<K>,
+        mut donor: AggHashTable<K>,
+        arena: fn(&mut K) -> &mut StringArena,
+        pages: Pages,
+        expected: &[ScalarValue],
+    ) {
+        // Leave only page directory growth. A full receiver keeps its old
+        // directory live while allocating a replacement for 17 handles.
+        base.reserve_for_additional(donor.num_groups);
+        let dst = arena(&mut base.keys);
+        let src = arena(&mut donor.keys);
+        let entries = match pages {
+            Pages::InlineMisses => 0,
+            Pages::OpenTails => 3,
+            Pages::SpareCapacity => {
+                dst.buffers.reserve_exact(2);
+                src.buffers.reserve_exact(1);
+                0
+            }
+            Pages::Shared | Pages::Full => {
+                dst.seal();
+                src.seal();
+                let first = dst.buffers[0].clone();
+                dst.buffers.reserve_exact(15);
+                dst.buffers.resize(16, first);
+                if matches!(pages, Pages::Shared) {
+                    dst.buffers[15] = src.buffers[0].clone();
+                    0
+                } else {
+                    17
+                }
+            }
+        };
+        let bytes = |a: &AggHashTable<K>, b: &AggHashTable<K>| {
+            let mut slabs = SharedSlabs::default();
+            a.approx_memory_bytes_dedup(&mut slabs) + b.approx_memory_bytes_dedup(&mut slabs)
+        };
+        let before = bytes(&base, &donor);
+        let budget = FailAfterNBytes::new(before + entries * size_of::<StringBuffer>());
+        let mut inputs = budget.reservation("inputs");
+        inputs.try_grow(before).unwrap();
+        if entries != 0 {
+            let mut blocker = budget.reservation("competitor");
+            blocker.try_grow(1).unwrap();
+            let err = base.merge_from(&mut donor, &mut inputs).unwrap_err();
+            assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+            assert_eq!(base.num_groups, 17);
+            assert_eq!(donor.num_groups, expected.len());
+            assert_eq!(bytes(&base, &donor), before);
+            assert_eq!(inputs.bytes(), before);
+            assert_eq!(budget.reserved_bytes(), before + 1);
+        }
+        base.merge_from(&mut donor, &mut inputs).unwrap();
+        assert_eq!(inputs.bytes(), bytes(&base, &donor));
+        assert_eq!(base.num_groups, expected.len());
+        drop(donor);
+        let n = base.num_groups;
+        let columns = if let Some(backing) = base.keys.emit_slice_direct(n) {
+            base.keys.emit_keys_direct(0, n, &backing).unwrap()
+        } else {
+            let backing = base.keys.prepare_emit();
+            base.keys.emit_keys(0, n, &backing).unwrap()
+        };
+        for (i, value) in expected.iter().enumerate() {
+            assert_eq!(&columns[0].get_scalar(i), value);
+        }
+        drop(inputs);
+        budget.assert_clean();
+    }
+
+    // More hits than the inline remap holds, all colliding. Only the last
+    // new group, after a NULL and a short string, can require external pages.
+    for pages in [
+        Pages::InlineMisses,
+        Pages::OpenTails,
+        Pages::SpareCapacity,
+        Pages::Shared,
+        Pages::Full,
+    ] {
+        let mut values = (0..17)
+            .map(|i| ScalarValue::Utf8(format!("already present {i}")))
+            .collect::<Vec<_>>();
+        let (strings, rows) = tables(&values);
+        values.push(ScalarValue::Null(DataType::Utf8));
+        values.push(ScalarValue::Utf8("short".into()));
+        if !matches!(pages, Pages::InlineMisses) {
+            values.push(ScalarValue::Utf8("external missing value".into()));
+        }
+        let (other_strings, other_rows) = tables(&values);
+        check(strings, other_strings, |k| &mut k.arena, pages, &values);
+        check(
+            rows,
+            other_rows,
+            |k| &mut k.row_store.var_arena,
+            pages,
+            &values,
+        );
+    }
+}
+
+#[test]
 fn donor_keys_stay_in_place_until_an_insert_is_admitted() {
     use goose_exec::memory_pool::MemoryReservation;
     use goose_exec::test_utils::operators::hash_agg::table::AggHashTable;

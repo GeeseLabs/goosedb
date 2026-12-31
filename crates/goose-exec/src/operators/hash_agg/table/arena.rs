@@ -17,6 +17,7 @@
 use crate::operators::hash_agg::Arc;
 use crate::operators::hash_agg::table::MAX_ADOPTED_INPUT_GROUPS;
 use crate::operators::hash_agg::table::MAX_ADOPTED_INPUT_SLAB_BYTES;
+use crate::operators::hash_agg::table::MergeBuffers;
 use crate::operators::hash_agg::table::SharedSlabs;
 use crate::operators::hash_agg::table::StringBuffer;
 use crate::operators::hash_agg::table::StringView;
@@ -121,11 +122,48 @@ impl StringArena {
         if let Some(pos) = self.find_contiguous_slice(&source.buffers) {
             return pos;
         }
+        self.append_pages(source)
+    }
+
+    fn append_pages(&mut self, source: &Self) -> u32 {
         self.seal();
         let base = u32::try_from(self.buffers.len()).expect("too many string buffers");
         self.buffers.extend_from_slice(&source.buffers);
         self.has_external_slabs |= source.has_external_slabs;
         base
+    }
+
+    /// The open tail is private and cannot be part of a shared slice.
+    /// Look up sealed pages without building an index during admission.
+    pub(super) fn merge_base(&self, source: &Self) -> u32 {
+        if !source.has_tail()
+            && let Some(base) = self.lookup_slice(&source.buffers)
+        {
+            return base;
+        }
+        u32::try_from(self.sealed_len()).expect("too many string buffers")
+    }
+
+    /// Both inputs already own their page bytes. Sealing moves each tail
+    /// into an Arc and adoption clones handles, so only the directories grow.
+    pub(super) fn reserve_merge(
+        &mut self,
+        source: &mut Self,
+        base: Option<u32>,
+        buffers: &mut MergeBuffers,
+    ) {
+        let Some(base) = base else { return };
+        if (base as usize) < self.buffers.len() {
+            return;
+        }
+        let pages = source.sealed_len();
+        buffers.reserve_count(&mut source.buffers, pages);
+        buffers.reserve_count(&mut self.buffers, base as usize + pages);
+        if buffers.admitted() {
+            source.seal();
+            let appended = self.append_pages(source);
+            debug_assert_eq!(appended, base);
+        }
     }
 
     fn find_contiguous_slice(&mut self, slice: &[StringBuffer]) -> Option<u32> {
@@ -139,7 +177,14 @@ impl StringArena {
                     .or_insert(idx as u32);
             }
             self.indexed = self.buffers.len();
-            let first = *self.slab_index.get(&slice[0].identity_key())?;
+        }
+        self.lookup_slice(slice)
+    }
+
+    fn lookup_slice(&self, slice: &[StringBuffer]) -> Option<u32> {
+        let head = slice.first()?;
+        if self.indexed == self.buffers.len() {
+            let first = *self.slab_index.get(&head.identity_key())?;
             if self.buffers[first as usize..]
                 .iter()
                 .take(slice.len())

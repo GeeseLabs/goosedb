@@ -140,8 +140,17 @@ impl<B> TupleArena<B> {
 }
 
 impl<B: From<Vec<u8>>> TupleArena<B> {
+    /// An empty raw value also needs a page.
+    pub(crate) fn has_tail(&self) -> bool {
+        self.tail.capacity() != 0
+    }
+
+    pub(crate) fn sealed_len(&self) -> usize {
+        self.buffers.len() + usize::from(self.has_tail())
+    }
+
     pub fn seal(&mut self) {
-        if self.tail.capacity() != 0 {
+        if self.has_tail() {
             self.buffers.push(std::mem::take(&mut self.tail).into());
             self.owned_pages = self.owned_pages.saturating_add(1);
         }

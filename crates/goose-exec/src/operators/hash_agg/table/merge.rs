@@ -49,6 +49,10 @@ pub struct MergeBuffers {
 }
 
 impl MergeBuffers {
+    pub(super) fn admitted(&self) -> bool {
+        self.measure.is_none()
+    }
+
     pub(in crate::operators::hash_agg) fn reserve<T>(&mut self, values: &mut Vec<T>) {
         self.reserve_count(values, self.groups);
     }
@@ -98,7 +102,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     fn visit_merge_buffers(
         &mut self,
         buffers: &mut MergeBuffers,
-        source: &K,
+        source: &mut K,
         ctx: &K::MergeCtx,
         distinct: Option<(&ColumnarAccs, &[u32])>,
     ) {
@@ -119,7 +123,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         &mut self,
         groups: usize,
         slots: usize,
-        source: &K,
+        source: &mut K,
         ctx: &K::MergeCtx,
         distinct: Option<(&ColumnarAccs, &[u32])>,
     ) -> Growth {
@@ -143,8 +147,8 @@ impl<K: GroupKeyStore> AggHashTable<K> {
 
     fn admit_merge(
         &mut self,
-        other: &Self,
-        ctx: &K::MergeCtx,
+        other: &mut Self,
+        ctx: &mut K::MergeCtx,
         charge: &mut MemoryReservation,
         hits: &mut [u32],
         has_distinct: bool,
@@ -152,10 +156,12 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         // Small donors can retain every hit. For larger ones, skip preflight
         // if even a disjoint donor fits the existing slots and buffers.
         let upper = self.num_groups + other.num_groups;
+        let observe_misses = other.keys.needs_merge_scan();
         if other.num_groups > hits.len()
             && !self.needs_slots(other.num_groups)
+            && !observe_misses
             && self
-                .merge_growth(upper, self.slots.len(), &other.keys, ctx, None)
+                .merge_growth(upper, self.slots.len(), &mut other.keys, ctx, None)
                 .peak
                 == 0
         {
@@ -179,7 +185,12 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             if let Some(hit) = hits.get_mut(gid) {
                 *hit = group.unwrap_or(EMPTY_SLOT);
             }
-            misses += usize::from(group.is_none());
+            if group.is_none() {
+                if observe_misses {
+                    self.keys.observe_merge_miss(&other.keys, gid, ctx);
+                }
+                misses += 1;
+            }
         }
         let add_null = usize::from(null.is_some() && self.keys.null_group().is_none());
         if misses + add_null == 0 && !has_distinct {
@@ -189,8 +200,9 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         let groups = self.num_groups + misses + add_null;
         // A pair can be new even when every grouping key already exists.
         let distinct = has_distinct.then_some((&other.accs, &*hits));
-        let growth = self.merge_growth(groups, slots, &other.keys, ctx, distinct);
-        if growth.peak != 0 {
+        let growth = self.merge_growth(groups, slots, &mut other.keys, ctx, distinct);
+        // A planned page adoption can fit both existing directories.
+        if growth.peak != 0 || observe_misses {
             charge.try_grow(growth.peak)?;
             if slots > self.slots.len() {
                 self.rehash_to(slots);
@@ -201,7 +213,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
                     measure: None,
                     payload: Growth::default(),
                 },
-                &other.keys,
+                &mut other.keys,
                 ctx,
                 distinct,
             );
@@ -241,7 +253,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             self.reserve_for_additional(extra);
             0
         } else {
-            self.admit_merge(other, &ctx, retained, hits, has_distinct)?
+            self.admit_merge(other, &mut ctx, retained, hits, has_distinct)?
         };
         for gid in 0..other.num_groups {
             let mut target = hits.get(gid).copied().unwrap_or(EMPTY_SLOT);

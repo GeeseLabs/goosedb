@@ -164,7 +164,7 @@ impl GroupKeyStore for I64KeyStore {
         self.keys.reserve(extra);
     }
 
-    fn reserve_merge_keys(&mut self, buffers: &mut MergeBuffers, _: &Self, _: &Self::MergeCtx) {
+    fn reserve_merge_keys(&mut self, buffers: &mut MergeBuffers, _: &mut Self, _: &Self::MergeCtx) {
         buffers.reserve(&mut self.keys);
     }
 
@@ -413,8 +413,24 @@ impl GroupKeyStore for Utf8KeyStore {
         self.views.reserve(extra);
     }
 
-    fn reserve_merge_keys(&mut self, buffers: &mut MergeBuffers, _: &Self, _: &Self::MergeCtx) {
+    fn needs_merge_scan(&self) -> bool {
+        self.arena.sealed_len() != 0
+    }
+
+    fn observe_merge_miss(&self, source: &Self, gid: usize, base: &mut Option<u32>) {
+        if base.is_none() && !source.views[gid].is_inline() {
+            *base = Some(self.arena.merge_base(&source.arena));
+        }
+    }
+
+    fn reserve_merge_keys(
+        &mut self,
+        buffers: &mut MergeBuffers,
+        source: &mut Self,
+        base: &Option<u32>,
+    ) {
         buffers.reserve(&mut self.views);
+        self.arena.reserve_merge(&mut source.arena, *base, buffers);
     }
 
     fn null_group(&self) -> Option<u32> {
@@ -797,17 +813,52 @@ impl GroupKeyStore for RowKeyStore {
         }
     }
 
-    fn reserve_merge_keys(&mut self, buffers: &mut MergeBuffers, source: &Self, ctx: &RowMergeCtx) {
+    fn needs_merge_scan(&self) -> bool {
+        self.row_store.var_arena.sealed_len() != 0
+    }
+
+    fn observe_merge_miss(&self, source: &Self, gid: usize, ctx: &mut RowMergeCtx) {
+        if let RowMergeCtx::Rows { base } = ctx
+            && base.is_none()
+            && source.row_store.layout.var_cols.iter().any(|&col| {
+                source
+                    .row_store
+                    .view(gid, col)
+                    .is_some_and(|v| !v.is_inline())
+            })
+        {
+            *base = Some(
+                self.row_store
+                    .var_arena
+                    .merge_base(&source.row_store.var_arena),
+            );
+        }
+    }
+
+    fn reserve_merge_keys(
+        &mut self,
+        buffers: &mut MergeBuffers,
+        source: &mut Self,
+        ctx: &RowMergeCtx,
+    ) {
         match ctx {
             RowMergeCtx::Mixed { .. } if self.row_store.is_empty() => {
                 for (dst, &nulls) in self.key_cols.iter_mut().zip(&source.row_store.col_has_null) {
                     dst.reserve_merge(buffers, nulls);
                 }
             }
-            RowMergeCtx::Mixed { .. } | RowMergeCtx::Rows { .. } => self
-                .row_store
-                .rows
-                .reserve_to(buffers.groups, |old, new| buffers.replace_bytes(old, new)),
+            RowMergeCtx::Mixed { .. } | RowMergeCtx::Rows { .. } => {
+                self.row_store
+                    .rows
+                    .reserve_to(buffers.groups, |old, new| buffers.replace_bytes(old, new));
+                if let RowMergeCtx::Rows { base } = ctx {
+                    self.row_store.var_arena.reserve_merge(
+                        &mut source.row_store.var_arena,
+                        *base,
+                        buffers,
+                    );
+                }
+            }
             RowMergeCtx::Columns { packed, .. } => {
                 for (dst, src) in self.key_cols.iter_mut().zip(&source.key_cols) {
                     dst.reserve_merge(buffers, src.has_null());
