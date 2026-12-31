@@ -1200,3 +1200,236 @@ fn ndv_exact_parity_and_sorted_stripe_binary_search_pruning() {
     };
     assert_eq!(count_rows(&[ge_4500, lt_5500]), (1_000, 10));
 }
+
+#[test]
+fn persisted_length_ranges_prune_stripes_and_pages_before_offsets_dict_or_payload_io() {
+    use goose_ir::BinaryOp;
+    use goose_ir::ColumnProjection;
+    use goose_ir::Expr;
+    use goose_ir::ScanField;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("length_prune.goose");
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("s", DataType::Utf8, true),
+        Field::new("d", DataType::Utf8, true),
+    ]);
+
+    // Write 2 stripes with 2 pages each (page_rows = 64):
+    // - Stripe 0:
+    //   - page 0: short multibyte UTF-8 ("é" = 2B/1C, "中" = 3B/1C, NULL on i%8==0)
+    //   - page 1: medium ASCII ("m" * 20 = 20B/20C)
+    // - Stripe 1:
+    //   - page 0: long ASCII ("z" * 80 = 80B/80C — >64B truncates PageMinMax::Bytes)
+    //   - page 1: all NULL
+    let make_stripe = |id_base: i64, p0: Vec<ScalarValue>, p1: Vec<ScalarValue>| {
+        let mut s_vals = p0;
+        s_vals.extend(p1);
+        let ids: Vec<ScalarValue> = (0..s_vals.len())
+            .map(|i| ScalarValue::Int64(id_base + i as i64))
+            .collect();
+        // Low-cardinality dictionary column `d`: stripe 0 has 1-char "a"/"b", stripe 1 has 10-char.
+        let d_vals: Vec<ScalarValue> = (0..s_vals.len())
+            .map(|i| {
+                if id_base == 0 {
+                    ScalarValue::Utf8(if i % 2 == 0 { "a" } else { "b" }.into())
+                } else {
+                    ScalarValue::Utf8(
+                        if i % 2 == 0 {
+                            "0123456789"
+                        } else {
+                            "abcdefghij"
+                        }
+                        .into(),
+                    )
+                }
+            })
+            .collect();
+        batch(&schema, &[ids, s_vals, d_vals])
+    };
+
+    let s0_p0: Vec<ScalarValue> = (0..64)
+        .map(|i| {
+            if i % 8 == 0 {
+                ScalarValue::Null(DataType::Utf8)
+            } else if i % 2 == 0 {
+                ScalarValue::Utf8("é".into()) // 2 bytes, 1 char
+            } else {
+                ScalarValue::Utf8("中".into()) // 3 bytes, 1 char
+            }
+        })
+        .collect();
+    let s0_p1: Vec<ScalarValue> = (0..64)
+        .map(|i| ScalarValue::Utf8(format!("{:020}", i))) // 20 bytes, 20 chars
+        .collect();
+    let s1_p0: Vec<ScalarValue> = (0..64)
+        .map(|i| ScalarValue::Utf8(format!("{:080}", i))) // 80 bytes, 80 chars
+        .collect();
+    let s1_p1: Vec<ScalarValue> = vec![ScalarValue::Null(DataType::Utf8); 64];
+
+    let b0 = make_stripe(0, s0_p0, s0_p1);
+    let b1 = make_stripe(128, s1_p0, s1_p1);
+    let opts = GooseWriteOptions {
+        page_rows: Some(64),
+        ..GooseWriteOptions::default()
+    };
+    write_multi_stripe(&path, &schema, &[b0, b1], opts);
+
+    let db = inspect(&path);
+    let run_len_query =
+        |src: &GooseTableSource, col_idx: usize, proj: ColumnProjection, pred: Expr| {
+            let sf = ScanField {
+                col: col_idx,
+                projection: proj,
+                id: goose_ir::next_column_id(),
+            };
+            let derived_name = sf
+                .projection
+                .field_for(src.schema().field(col_idx), "t", sf.id)
+                .unwrap()
+                .name;
+            let filter = match &pred {
+                Expr::BinaryExpr { op, right, .. } => Expr::BinaryExpr {
+                    left: Box::new(goose_ir::col(&derived_name)),
+                    op: *op,
+                    right: right.clone(),
+                    data_type: DataType::Boolean,
+                },
+                other => other.clone(),
+            };
+            let scan_fields = [
+                ScanField {
+                    col: 0,
+                    projection: ColumnProjection::Full,
+                    id: goose_ir::next_column_id(),
+                },
+                sf,
+            ];
+            let req = goose_vector::ScanPlanRequest::new(None, std::slice::from_ref(&filter), 4096)
+                .with_scan_fields(Some(&scan_fields));
+            let (morsels, stats) = src.plan_morsels(req).unwrap();
+            let rows: usize = morsels
+                .iter()
+                .flat_map(|m| src.read_morsel(m, 4096).unwrap())
+                .map(|b| b.active_rows())
+                .sum();
+            (rows, stats, src.scan_metrics())
+        };
+
+    // 1. Disjoint stripe & page gap query: CharLen = 50 matches 0 rows across both stripes! Stripe
+    //    0 pruned via cached PGI1/stripe bounds, Stripe 1 pruned via cached PGI1 -> 0 bytes I/O!
+    let src_gap = db.open_table("t");
+    let (rows, stats, metrics) = run_len_query(
+        &src_gap,
+        1,
+        ColumnProjection::CharLen,
+        Expr::BinaryExpr {
+            left: Box::new(goose_ir::col("x")),
+            op: BinaryOp::Eq,
+            right: Box::new(Expr::Literal(ScalarValue::Int32(50))),
+            data_type: DataType::Boolean,
+        },
+    );
+    assert_eq!(rows, 0);
+    assert_eq!(stats.pruned_files, 2);
+    assert_eq!(metrics.stripes_pruned_by_length, 2);
+    assert_eq!(metrics.bytes_read, 0);
+
+    // 2. Multibyte UTF-8 ByteLen vs CharLen differential soundness: "é" (2B/1C, 24 rows) and "中"
+    //    (3B/1C, 32 rows) -> 56 rows have CharLen = 1, 0 have CharLen = 2, and 24 rows have ByteLen
+    //    = 2!
+    let src_char1 = db.open_table("t");
+    let (rows, _, metrics) = run_len_query(
+        &src_char1,
+        1,
+        ColumnProjection::CharLen,
+        Expr::BinaryExpr {
+            left: Box::new(goose_ir::col("x")),
+            op: BinaryOp::Eq,
+            right: Box::new(Expr::Literal(ScalarValue::Int32(1))),
+            data_type: DataType::Boolean,
+        },
+    );
+    assert_eq!(rows, 56);
+    assert_eq!(metrics.stripes_pruned_by_length, 1); // stripe 1 pruned at stripe level!
+    assert!(metrics.pages_pruned_by_length >= 3); // stripe 1 (2 pages) + stripe 0 page 1!
+
+    let src_char2 = db.open_table("t");
+    let (rows, _, metrics) = run_len_query(
+        &src_char2,
+        1,
+        ColumnProjection::CharLen,
+        Expr::BinaryExpr {
+            left: Box::new(goose_ir::col("x")),
+            op: BinaryOp::Eq,
+            right: Box::new(Expr::Literal(ScalarValue::Int32(2))),
+            data_type: DataType::Boolean,
+        },
+    );
+    assert_eq!(rows, 0);
+    assert_eq!(metrics.bytes_read, 0);
+
+    let src_byte2 = db.open_table("t");
+    let (rows, _, _) = run_len_query(
+        &src_byte2,
+        1,
+        ColumnProjection::ByteLen,
+        Expr::BinaryExpr {
+            left: Box::new(goose_ir::col("x")),
+            op: BinaryOp::Eq,
+            right: Box::new(Expr::Literal(ScalarValue::Int32(2))),
+            data_type: DataType::Boolean,
+        },
+    );
+    assert_eq!(rows, 24); // "é" is 2 bytes, 1 char (32 even rows minus 8 i%8==0 nulls = 24)!
+
+    // 3. Dictionary column `d`: CharLen = 10 prunes stripe 0 with zero dict/payload I/O!
+    let src_dict = db.open_table("t");
+    let (rows, _, metrics) = run_len_query(
+        &src_dict,
+        2,
+        ColumnProjection::CharLen,
+        Expr::BinaryExpr {
+            left: Box::new(goose_ir::col("x")),
+            op: BinaryOp::Eq,
+            right: Box::new(Expr::Literal(ScalarValue::Int32(10))),
+            data_type: DataType::Boolean,
+        },
+    );
+    assert_eq!(rows, 128);
+    assert_eq!(metrics.stripes_pruned_by_length, 1);
+
+    // 4. Full-column `s = ''` prunes both stripes (even stripe 1 whose >64B PageMinMax is
+    //    truncated!)
+    let src_empty = db.open_table("t");
+    let filter_empty = goose_ir::col("s").eq(Expr::Literal(ScalarValue::Utf8(String::new())));
+    let (morsels, stats) = src_empty
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            Some(&[0]),
+            &[filter_empty],
+            4096,
+        ))
+        .unwrap();
+    assert!(morsels.is_empty());
+    assert_eq!(stats.pruned_files, 2);
+    assert_eq!(src_empty.scan_metrics().bytes_read, 0);
+
+    // 5. Old-file fallback (strip `goose.length_stats.v1` from footer) returns exact same rows.
+    let old_path = dir.path().join("length_prune_old.goose");
+    std::fs::copy(&path, &old_path).unwrap();
+    rewrite_v3_footer(&old_path, |_| {});
+    let old_src = inspect(&old_path).open_table("t");
+    let (rows_old, _, _) = run_len_query(
+        &old_src,
+        1,
+        ColumnProjection::ByteLen,
+        Expr::BinaryExpr {
+            left: Box::new(goose_ir::col("x")),
+            op: BinaryOp::Eq,
+            right: Box::new(Expr::Literal(ScalarValue::Int32(2))),
+            data_type: DataType::Boolean,
+        },
+    );
+    assert_eq!(rows_old, 24);
+}

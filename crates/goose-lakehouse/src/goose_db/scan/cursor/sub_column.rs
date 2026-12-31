@@ -102,7 +102,30 @@ impl GooseMorselCursor {
         entry: &PageEntry,
         has_offsets: bool,
     ) -> bool {
-        if self.morsel.pushed_agg.is_some() || !self.morsel.has_sub_columns() {
+        if let Some(plan) = &self.morsel.pushed_agg {
+            return plan
+                .aggs
+                .iter()
+                .zip(&plan.projections)
+                .any(|(agg, &proj)| match agg.op {
+                    goose_vector::ScanAggOp::CountStar => false,
+                    goose_vector::ScanAggOp::CountCol { output_slot }
+                    | goose_vector::ScanAggOp::SumCol { output_slot }
+                    | goose_vector::ScanAggOp::MinCol { output_slot }
+                    | goose_vector::ScanAggOp::MaxCol { output_slot }
+                        if output_slot == col_idx =>
+                    {
+                        proj == ColumnProjection::Full || !has_offsets
+                    }
+                    goose_vector::ScanAggOp::SumAdjustedProduct {
+                        left_slot,
+                        right_slot,
+                        ..
+                    } if left_slot == col_idx || right_slot == col_idx => true,
+                    _ => false,
+                });
+        }
+        if !self.morsel.has_sub_columns() {
             return true;
         }
         for (slot, &lc) in self.morsel.projection.iter().enumerate() {

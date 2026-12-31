@@ -1188,11 +1188,21 @@ impl MorselBatchCursor for GooseMorselCursor {
                                     let needs_any_page =
                                         self.cols[col_idx].meta.as_ref().is_none_or(|meta| {
                                             self.active_pages.iter().any(|p| {
-                                                self.col_needs_payload_for_page(
-                                                    col_idx,
-                                                    &meta.shared.index.pages[p.page_idx],
-                                                    has_offsets,
-                                                )
+                                                let entry = &meta.shared.index.pages[p.page_idx];
+                                                let agg_skip = p.sel.is_none()
+                                                    && self.morsel.pushed_agg.as_ref().is_some_and(
+                                                        |plan| {
+                                                            !aggregate::needs_payload(
+                                                                plan, col_idx, entry,
+                                                            )
+                                                        },
+                                                    );
+                                                !agg_skip
+                                                    && self.col_needs_payload_for_page(
+                                                        col_idx,
+                                                        entry,
+                                                        has_offsets,
+                                                    )
                                             })
                                         });
                                     if needs_any_page {

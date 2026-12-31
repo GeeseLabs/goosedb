@@ -40,6 +40,7 @@ use crate::goose_db::paged::PageIndex;
 use crate::goose_db::paged::PagedColumnMetaExt as _;
 use crate::goose_db::paged::SharedDict;
 use crate::goose_db::paged::decode_dict_vector;
+use crate::goose_db::paged::page_pruned_by_length_predicates;
 use crate::goose_db::paged::page_pruned_by_predicates;
 use crate::goose_db::paged::precompute_dict_pred_mask;
 use crate::goose_db::root::LocationReader;
@@ -270,9 +271,49 @@ impl GooseMorselCursor {
             let chunk_nulls = self.cols[i].chunk.null_count;
             let is_index_only_valid =
                 is_valid_only && (chunk_nulls == 0 || chunk_nulls == self.morsel.num_rows as u64);
-            let skip_sidecars = is_layout_only || is_index_only_valid;
             let cached_idx = self.morsel.file.cached_page_index_bytes(&p.page_index)?;
-            let wanted_mask = wanted_page_dict_mask(&self.cols[i].chunk, i, &self.stages);
+            let is_index_only_from_cached_pgi = cached_idx.as_ref().is_some_and(|idx_bytes| {
+                let Ok(idx) = PageIndex::decode(idx_bytes, p.page_count, p.data_len) else {
+                    return false;
+                };
+                let (ps, pe) = match self.morsel.page_range {
+                    Some((s, e)) => (s.min(idx.pages.len()), e.min(idx.pages.len())),
+                    None => (0, idx.pages.len()),
+                };
+                let slice = &idx.pages[ps..pe];
+                if slice.is_empty() {
+                    return true;
+                }
+                let all_pruned_by_length = self.stages.iter().any(|st| {
+                    st.local_col == i
+                        && matches!(
+                            st.projection,
+                            ColumnProjection::ByteLen | ColumnProjection::CharLen
+                        )
+                        && slice.iter().all(|page| {
+                            page_pruned_by_length_predicates(
+                                page,
+                                st.projection == ColumnProjection::CharLen,
+                                &st.preds,
+                            )
+                        })
+                });
+                let all_answered_by_pushed_agg = self.stages.is_empty()
+                    && self.morsel.delete_positions.is_none()
+                    && self.morsel.pushed_agg.as_ref().is_some_and(|plan| {
+                        slice.iter().all(|page| {
+                            !crate::goose_db::scan::cursor::aggregate::needs_payload(plan, i, page)
+                        })
+                    });
+                all_pruned_by_length || all_answered_by_pushed_agg
+            });
+            let skip_sidecars =
+                is_layout_only || is_index_only_valid || is_index_only_from_cached_pgi;
+            let wanted_mask = if is_index_only_from_cached_pgi {
+                None
+            } else {
+                wanted_page_dict_mask(&self.cols[i].chunk, i, &self.stages)
+            };
             if !skip_sidecars
                 && !is_offsets_only
                 && !is_valid_only
@@ -695,6 +736,7 @@ impl GooseMorselCursor {
             0
         };
         let mut surviving = Vec::with_capacity(assigned_pages);
+        let mut length_pruned_pages = 0u64;
         for p_idx in p_start..p_end {
             if let Some(del_set) = &self.morsel.delete_positions {
                 let (row_off, p_rows) = self.page_row_starts[p_idx];
@@ -705,6 +747,7 @@ impl GooseMorselCursor {
                 }
             }
             let mut pruned = false;
+            let mut pruned_by_length = false;
             for (entry_idx, stage) in self.stages.iter().enumerate() {
                 if let Some(meta) = &self.cols[stage.local_col].meta {
                     let page = &meta.shared.index.pages[p_idx];
@@ -722,7 +765,16 @@ impl GooseMorselCursor {
                                 )
                         }
                         ColumnProjection::ByteLen | ColumnProjection::CharLen => {
-                            no_selected_code
+                            let len_pruned = page_pruned_by_length_predicates(
+                                page,
+                                stage.projection == ColumnProjection::CharLen,
+                                &stage.preds,
+                            );
+                            if len_pruned {
+                                pruned_by_length = true;
+                            }
+                            len_pruned
+                                || no_selected_code
                                 || (predicates_reject_nulls(&stage.preds)
                                     && page.null_count == page.num_rows)
                         }
@@ -745,7 +797,11 @@ impl GooseMorselCursor {
                     }
                 }
             }
-            if !pruned {
+            if pruned {
+                if pruned_by_length {
+                    length_pruned_pages += 1;
+                }
+            } else {
                 surviving.push(ActiveV2Page {
                     page_idx: p_idx,
                     sel: None,
@@ -765,6 +821,13 @@ impl GooseMorselCursor {
                 .scan_metrics
                 .pruned_pages
                 .fetch_add(zm_pruned, Ordering::Relaxed);
+        }
+        if length_pruned_pages > 0 {
+            self.morsel
+                .source_ctx
+                .scan_metrics
+                .pages_pruned_by_length
+                .fetch_add(length_pruned_pages, Ordering::Relaxed);
         }
         self.active_pages = surviving;
         Ok(())

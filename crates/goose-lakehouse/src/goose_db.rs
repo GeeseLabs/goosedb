@@ -46,8 +46,11 @@ pub(crate) mod paged {
     pub(crate) use crate::goose_db::codec::decode::decode_sub_block_raw;
     pub(crate) use crate::goose_db::codec::decode::decode_sub_blocks;
     pub(crate) use crate::goose_db::codec::predicates::PagePredicates;
+    pub(crate) use crate::goose_db::codec::predicates::empty_string_pruned_by_length_range;
     pub(crate) use crate::goose_db::codec::predicates::eval_dict_sub_column_predicates;
     pub(crate) use crate::goose_db::codec::predicates::eval_page_predicates;
+    pub(crate) use crate::goose_db::codec::predicates::length_range_pruned_by_predicates;
+    pub(crate) use crate::goose_db::codec::predicates::page_pruned_by_length_predicates;
     pub(crate) use crate::goose_db::codec::predicates::page_pruned_by_predicates;
     pub(crate) use crate::goose_db::codec::predicates::precompute_dict_pred_mask;
     pub(crate) use crate::goose_db::codec::predicates::predicates_supported_by_offsets;

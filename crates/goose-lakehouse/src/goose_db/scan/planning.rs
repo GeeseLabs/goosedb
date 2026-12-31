@@ -33,6 +33,10 @@ use crate::IoError;
 use crate::goose_db::catalog::ColumnViewStatsExt as _;
 use crate::goose_db::codec::schema::FormatResultExt as _;
 use crate::goose_db::paged::PAGE_ROWS;
+use crate::goose_db::paged::PageIndex;
+use crate::goose_db::paged::empty_string_pruned_by_length_range;
+use crate::goose_db::paged::length_range_pruned_by_predicates;
+use crate::goose_db::paged::page_pruned_by_length_predicates;
 use crate::goose_db::paged::predicates_supported_by_offsets;
 use crate::goose_db::root::LocationReader;
 use crate::goose_db::scan::GooseFilterStage;
@@ -608,8 +612,71 @@ impl GooseTableSource {
         let mut bloom_probes = Vec::new();
         for s_idx in (stripe_lo..stripe_hi).filter(|&s| is_owned(s)) {
             let (file_idx, local_idx) = stripe_locs[s_idx];
-            let sv = self.files[file_idx].file.stripe(local_idx)?;
-            let zone_pruned = self.prune(sv, &combined)?;
+            let file_view = &self.files[file_idx].file;
+            let sv = file_view.stripe(local_idx)?;
+            let mut zone_pruned = self.prune(sv, &combined)?;
+            let mut length_pruned = false;
+            if !zone_pruned && !predicates.is_empty() {
+                for (local_col, proj, preds) in &predicates {
+                    let orig_col = needed[*local_col];
+                    let col_v = sv.column(orig_col).into_io()?;
+                    let col_nulls = col_v.null_count();
+                    let s_rows = sv.num_rows();
+                    let pruned_by_stripe_len = match proj {
+                        goose_ir::ColumnProjection::ByteLen
+                        | goose_ir::ColumnProjection::CharLen => {
+                            let char_len = *proj == goose_ir::ColumnProjection::CharLen;
+                            if let Some(lr) = file_view.stripe_length_range(local_idx, orig_col) {
+                                length_range_pruned_by_predicates(
+                                    lr, col_nulls, s_rows, char_len, preds,
+                                )
+                            } else {
+                                col_nulls == s_rows
+                                    && crate::goose_db::skip_index::predicates_reject_nulls(preds)
+                            }
+                        }
+                        goose_ir::ColumnProjection::Full => file_view
+                            .stripe_length_range(local_idx, orig_col)
+                            .is_some_and(|lr| {
+                                empty_string_pruned_by_length_range(
+                                    lr,
+                                    col_nulls,
+                                    s_rows,
+                                    &schema.field(*local_col).data_type,
+                                    preds,
+                                )
+                            }),
+                        goose_ir::ColumnProjection::IsValid => false,
+                    };
+                    if pruned_by_stripe_len {
+                        zone_pruned = true;
+                        length_pruned = true;
+                        break;
+                    }
+                    // When PGI1 already arrived in the 64 KiB tail fetch, prune stripes whose
+                    // individual pages are all rejected by length bounds before Bloom/prefetch I/O.
+                    if matches!(
+                        proj,
+                        goose_ir::ColumnProjection::ByteLen | goose_ir::ColumnProjection::CharLen
+                    ) && let Ok(p) = col_v.paged_meta()
+                        && let Ok(Some(idx_bytes)) =
+                            file_view.cached_page_index_bytes(&p.page_index)
+                        && let Ok(idx) = PageIndex::decode(&idx_bytes, p.page_count, p.data_len)
+                        && !idx.pages.is_empty()
+                        && idx.pages.iter().all(|page| {
+                            page_pruned_by_length_predicates(
+                                page,
+                                *proj == goose_ir::ColumnProjection::CharLen,
+                                preds,
+                            )
+                        })
+                    {
+                        zone_pruned = true;
+                        length_pruned = true;
+                        break;
+                    }
+                }
+            }
             if !zone_pruned {
                 for &(local_col, _, preds) in &bloom_cols {
                     if let Some(span) = sv.column(needed[*local_col]).into_io()?.bloom_span() {
@@ -623,7 +690,7 @@ impl GooseTableSource {
                     }
                 }
             }
-            kept.push((s_idx, file_idx, local_idx, zone_pruned));
+            kept.push((s_idx, file_idx, local_idx, zone_pruned, length_pruned));
         }
         let bloom_pruned = self.probe_bloom_filters(&bloom_probes, kept.len(), &schema)?;
 
@@ -674,7 +741,9 @@ impl GooseTableSource {
             })
             .collect();
         let mut surviving = Vec::with_capacity(kept.len());
-        for (pos, &(s_idx, file_idx, local_idx, zone_pruned)) in kept.iter().enumerate() {
+        for (pos, &(s_idx, file_idx, local_idx, zone_pruned, length_pruned)) in
+            kept.iter().enumerate()
+        {
             let stripe_row_offset = stripe_row_offsets[s_idx];
             let sv = self.files[file_idx].file.stripe(local_idx)?;
             if zone_pruned
@@ -682,6 +751,11 @@ impl GooseTableSource {
                 || skip_stripe(s_idx, stripe_row_offset, sv.num_rows())?
             {
                 stats.pruned_files += 1;
+                if length_pruned {
+                    self.scan_metrics
+                        .stripes_pruned_by_length
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 for c_idx in 0..sv.num_columns() {
                     if let Ok(p) = sv.column(c_idx).and_then(|c| c.paged_meta()) {
                         let p_cnt = u64::from(p.page_count);
@@ -691,6 +765,11 @@ impl GooseTableSource {
                         self.scan_metrics
                             .pruned_pages
                             .fetch_add(p_cnt, Ordering::Relaxed);
+                        if length_pruned {
+                            self.scan_metrics
+                                .pages_pruned_by_length
+                                .fetch_add(p_cnt, Ordering::Relaxed);
+                        }
                         break;
                     }
                 }
