@@ -17,6 +17,8 @@
 use std::sync::Arc;
 
 use goose_exec::ExecutionConfig;
+use goose_exec::test_utils::operators::hash_agg::AggSpec;
+use goose_exec::test_utils::operators::hash_agg::HashAggMode;
 use goose_exec::test_utils::operators::hash_agg::numeric::WideDecimal;
 use goose_exec::test_utils::primitives::hash::DEFAULT_HASH_SEED;
 use goose_exec::test_utils::primitives::hash::hash_mix64;
@@ -30,10 +32,10 @@ use goose_exec::test_utils::primitives::lane_ir::eval_tile;
 use goose_exec::test_utils::primitives::lane_ir::run_program_batch;
 use goose_exec::test_utils::primitives::open_addr::OpenAddrTable64;
 use goose_exec::test_utils::primitives::open_addr::OpenAddrTable128;
-use goose_exec::test_utils::primitives::scatter_agg::PrimitiveAccSpec;
 use goose_exec::test_utils::primitives::scatter_agg::PrimitiveAccTable;
 use goose_exec::test_utils::primitives::scatter_agg::SegmentedRun64;
 use goose_exec::test_utils::primitives::scatter_agg::TileGroupInput;
+use goose_exec::test_utils::primitives::scatter_agg::global_reduce;
 use goose_exec::test_utils::primitives::scatter_agg::ingest_tile_grouped_64;
 use goose_exec::test_utils::primitives::scatter_agg::segmented_reduce_64;
 use goose_exec::test_utils::primitives::span::AlignedStringSlab;
@@ -320,8 +322,7 @@ fn relational_primitives_open_addr_and_segmented_reduce() {
     assert_eq!(g128[1], g128[3]);
     assert_ne!(g128[0], g128[1]);
 
-    // 3. segmented_reduce_64 + ingest_tile_grouped_64 on clustered orderkey runs (TPC-H Q18
-    //    pattern).
+    // The same clustered keys drive direct scatter and segmented reduction.
     let mut rkeys = [0u64; TILE_LANES];
     let mut rhashes = [0u64; TILE_LANES];
     let mut lanes = [0u8; TILE_LANES];
@@ -335,42 +336,95 @@ fn relational_primitives_open_addr_and_segmented_reduce() {
     let num_runs = segmented_reduce_64(&rkeys, &rhashes, &lanes, None, &mut runs);
     assert_eq!(num_runs, 16);
 
+    // Each run of four has a signed sum of 40. The unsigned input is
+    // entirely NULL in the first run and sums to u64::MAX in all others.
+    let unsigned = std::array::from_fn(|i| [u64::MAX - 7, 3, 4, u64::MAX][i % 4]);
     let regs = TileRegisterFile {
-        lo: vec![rkeys, rhashes, [10u64; TILE_LANES]],
-        hi: vec![[0i64; TILE_LANES]; 3],
-        valid: vec![u64::MAX; 3],
+        lo: vec![rkeys, rhashes, [10; TILE_LANES], unsigned],
+        hi: vec![[0; TILE_LANES]; 4],
+        valid: vec![u64::MAX, u64::MAX, u64::MAX, 0x7777_7777_7777_7770],
     };
-    let mut seg_tbl = OpenAddrTable64::with_slot_capacity(64);
-    let specs = vec![
-        PrimitiveAccSpec::SumI64 {
-            output_type: DataType::Int64,
-        },
-        PrimitiveAccSpec::CountStar,
+    let schema = Schema::from_fields([
+        Field::new("i", DataType::Int64, false),
+        Field::nullable("u", DataType::UInt64),
+    ]);
+    let u = col(&schema, 1);
+    let exprs = [
+        goose_ir::sum(col(&schema, 0)),
+        goose_ir::count_star(),
+        goose_ir::count(u.clone()),
+        goose_ir::sum(u.clone()),
+        goose_ir::min(u.clone()),
+        goose_ir::max(u),
     ];
-    let mut accs = PrimitiveAccTable::new(&specs, 64);
-    ingest_tile_grouped_64::<()>(
-        &mut seg_tbl,
-        &mut accs,
-        TileGroupInput {
-            arg_regs: &[Some(Reg(2)), None],
-            regs: &regs,
-            key_reg: Reg(0),
-            hash_reg: Reg(1),
-            active_mask: u64::MAX,
-            tile_len: TILE_LANES,
-            key_valid: None,
-        },
-        true,
-        |_, _| Ok(()),
-    )
-    .unwrap();
-    assert_eq!(seg_tbl.num_groups(), 16);
-    // Each of the 16 keys appeared 4 times with value 10 -> sum=40, count=4.
-    let emitted = accs.cols[0].emit_final_slice(0, 16).unwrap();
-    let Vector::Flat(FlatVector::Int64 { values, .. }) = &emitted else {
-        panic!("expected Int64 sum output");
+    let specs = Arc::new(
+        exprs
+            .iter()
+            .map(|e| AggSpec::from_expr(e, &schema).unwrap())
+            .collect(),
+    );
+    let arg = Some(Reg(3));
+    let args = [Some(Reg(2)), None, arg, arg, arg, arg];
+    let check = |out: &[Vector], row, empty| {
+        assert_eq!(out.len(), args.len());
+        assert_eq!(out[0].get_scalar(row), ScalarValue::Int64(40));
+        assert_eq!(out[1].get_scalar(row), ScalarValue::Int64(4));
+        assert_eq!(
+            out[2].get_scalar(row),
+            ScalarValue::Int64(if empty { 0 } else { 3 })
+        );
+        for (c, n) in out[3..].iter().zip([u64::MAX, 3, u64::MAX - 7]) {
+            let expected = if empty {
+                ScalarValue::Null(DataType::UInt64)
+            } else {
+                ScalarValue::UInt64(n)
+            };
+            assert_eq!(c.get_scalar(row), expected);
+        }
     };
-    assert!(values.as_slice().iter().all(|&v| v == 40));
+    for segmented in [false, true] {
+        let mut table = OpenAddrTable64::with_slot_capacity(64);
+        let mut accs = PrimitiveAccTable::new(&specs, 64);
+        ingest_tile_grouped_64::<()>(
+            &mut table,
+            &mut accs,
+            TileGroupInput {
+                arg_regs: &args,
+                regs: &regs,
+                key_reg: Reg(0),
+                hash_reg: Reg(1),
+                active_mask: u64::MAX,
+                tile_len: TILE_LANES,
+                key_valid: None,
+            },
+            segmented,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(table.num_groups(), num_runs);
+        let out = accs
+            .columns
+            .emit_columns(0, num_runs, HashAggMode::Single)
+            .unwrap();
+        for row in 0..num_runs {
+            check(&out, row, row == 0);
+        }
+    }
+
+    let mut global = PrimitiveAccTable::new(&specs, 1);
+    global.resize_groups(1);
+    global_reduce(&mut global, &args, &regs, 0xf0, TILE_LANES);
+    let out = global
+        .columns
+        .emit_columns(0, 1, HashAggMode::Single)
+        .unwrap();
+    check(&out, 0, false);
+    global_reduce(&mut global, &args, &regs, 0x20, TILE_LANES);
+    let error = global
+        .columns
+        .emit_columns(0, 1, HashAggMode::Single)
+        .unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::Overflow);
 }
 
 #[test]
@@ -390,9 +444,11 @@ fn grouped_tile_retries_colliding_keys_and_null_once_after_refusal() {
         tile_len: TILE_LANES,
         key_valid: Some(regs.valid[0]),
     };
+    let spec = AggSpec::from_expr(&goose_ir::count_star(), &Schema::empty()).unwrap();
+    let specs = Arc::new(vec![spec]);
     for deny_table in [true, false] {
         let mut table = OpenAddrTable64::with_slot_capacity(64);
-        let mut accs = PrimitiveAccTable::new(&[PrimitiveAccSpec::CountStar], 4);
+        let mut accs = PrimitiveAccTable::new(&specs, 4);
         let deny = |_, _| Err(());
         ingest_tile_grouped_64(
             &mut table,
@@ -425,10 +481,13 @@ fn grouped_tile_retries_colliding_keys_and_null_once_after_refusal() {
             (table.num_groups(), table.null_group),
             (TILE_LANES, Some(1))
         );
-        let counts = accs.cols[0].emit_final_slice(0, TILE_LANES).unwrap();
+        let output = accs
+            .columns
+            .emit_columns(0, TILE_LANES, HashAggMode::Single)
+            .unwrap();
         for i in 0..TILE_LANES {
             assert_eq!(
-                counts.get_scalar(i),
+                output[0].get_scalar(i),
                 ScalarValue::Int64(if i == 0 { 3 } else { 2 })
             );
         }

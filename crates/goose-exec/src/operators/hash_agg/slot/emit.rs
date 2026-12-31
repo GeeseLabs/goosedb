@@ -45,26 +45,23 @@ fn map_aligned_buffer<S: Copy, D: Copy + Default + Send + Sync + 'static>(
     mb.freeze()
 }
 
-pub(crate) fn emit_count_col(
-    counts: &[impl Copy + Eq + Into<u64>],
-    collapse_constant: bool,
-) -> Vector {
+pub(crate) fn emit_count_col(counts: &[u64], collapse_constant: bool) -> Vector {
     if collapse_constant
         && let Some(&first) = counts.first()
         && counts[1..].iter().all(|&c| c == first)
     {
-        return Vector::new_constant(ScalarValue::Int64(first.into() as i64), counts.len());
+        return Vector::new_constant(ScalarValue::Int64(first as i64), counts.len());
     }
     Vector::Flat(FlatVector::Int64 {
-        values: map_aligned_buffer(counts, |c| c.into() as i64),
+        values: map_aligned_buffer(counts, |c| c as i64),
         nulls: None,
     })
 }
 
-fn try_map_valid_buffer<S: Copy, D: Copy + Default + Send + Sync + 'static>(
-    sums: &[S],
+fn try_map_valid_buffer<D: Copy + Default + Send + Sync + 'static>(
+    sums: &[i128],
     flags: &[u8],
-    convert: impl Fn(S) -> Result<D, ExecError>,
+    convert: impl Fn(i128) -> Result<D, ExecError>,
 ) -> exn::Result<AlignedBuffer<D>, ExecError> {
     let mut values = MutableBuffer::with_capacity(sums.len());
     for (&sum, &flag) in sums.iter().zip(flags) {
@@ -79,12 +76,8 @@ fn try_map_valid_buffer<S: Copy, D: Copy + Default + Send + Sync + 'static>(
 
 /// Signed SUM and integer AVG store the same pair of BIGINT limbs.
 /// A constant high word is valid only when every row has a value.
-fn integer_limbs<S: Copy>(
-    sums: &[S],
-    nulls: Option<Bitmap>,
-    value: impl Fn(S) -> i128 + Copy,
-) -> [Vector; 2] {
-    let high = |s| (value(s) >> 64) as i64;
+fn integer_limbs(sums: &[i128], nulls: Option<Bitmap>) -> [Vector; 2] {
+    let high = |s: i128| (s >> 64) as i64;
     let upper = if nulls.is_none()
         && let Some((&first, rest)) = sums.split_first()
         && rest.iter().all(|&s| high(s) == high(first))
@@ -97,7 +90,7 @@ fn integer_limbs<S: Copy>(
         })
     };
     let lower = Vector::Flat(FlatVector::Int64 {
-        values: map_aligned_buffer(sums, |s| value(s) as i64),
+        values: map_aligned_buffer(sums, |s| s as i64),
         nulls,
     });
     [lower, upper]
@@ -130,11 +123,11 @@ fn emit_average<T: Copy>(
     })]
 }
 
-/// SUM sends its presence or count first. AVG sends the exact count last.
+/// SUM sends the count first. AVG sends it last.
 /// Both use the same signed decimal limbs on disk and across drivers.
 pub(crate) fn emit_decimal_partial(
     totals: &[WideDecimal],
-    counts: &[impl Copy + Eq + Into<u64>],
+    counts: &[u64],
     scale: i8,
     sum: bool,
 ) -> Vec<Vector> {
@@ -143,11 +136,7 @@ pub(crate) fn emit_decimal_partial(
     let mut lows = MutableBuffer::with_capacity(len);
     let mut highs = None;
     for (i, (&total, &count)) in totals.iter().zip(counts).enumerate() {
-        let (lo, hi) = if count.into() == 0 {
-            (0, 0)
-        } else {
-            total.parts()
-        };
+        let (lo, hi) = if count == 0 { (0, 0) } else { total.parts() };
         lows.push(lo);
         if hi != 0 && highs.is_none() {
             let mut values = MutableBuffer::with_capacity(len);
@@ -200,23 +189,16 @@ pub(crate) fn emit_decimal_avg(
     })
 }
 
-pub(crate) fn emit_int_avg<S: Copy>(
-    sums: &[S],
-    counts: &[u64],
-    mode: HashAggMode,
-    value: impl Fn(S) -> i128 + Copy,
-) -> Vec<Vector> {
+pub(crate) fn emit_int_avg(sums: &[i128], counts: &[u64], mode: HashAggMode) -> Vec<Vector> {
     if mode == HashAggMode::Partial {
-        let [lo, hi] = integer_limbs(sums, None, value);
+        let [lo, hi] = integer_limbs(sums, None);
         vec![lo, hi, emit_count_col(counts, true)]
     } else {
-        emit_average(sums, counts, |sum, count| {
-            DecimalAverage::int_value(value(sum), count)
-        })
+        emit_average(sums, counts, DecimalAverage::int_value)
     }
 }
 
-pub(crate) fn emit_float_avg(sums: &[f64], counts: &[u64], mode: HashAggMode) -> Vec<Vector> {
+fn emit_float_avg(sums: &[f64], counts: &[u64], mode: HashAggMode) -> Vec<Vector> {
     if mode == HashAggMode::Partial {
         vec![
             Vector::Flat(FlatVector::Float64 {
@@ -230,32 +212,31 @@ pub(crate) fn emit_float_avg(sums: &[f64], counts: &[u64], mode: HashAggMode) ->
     }
 }
 
-pub(crate) fn emit_integer_sum<S: Copy>(
-    sums: &[S],
+fn emit_integer_sum(
+    sums: &[i128],
     flags: &[u8],
     output_type: &DataType,
     signed_partial: bool,
-    value: impl Fn(S) -> i128 + Copy,
 ) -> exn::Result<Vec<Vector>, ExecError> {
     let nulls = build_validity_from_flags(flags);
     if signed_partial {
-        return Ok(Vec::from(integer_limbs(sums, nulls, value)));
+        return Ok(Vec::from(integer_limbs(sums, nulls)));
     }
     let flat = match output_type {
         DataType::UInt64 => FlatVector::UInt64 {
             values: try_map_valid_buffer(sums, flags, |sum| {
-                u64::try_from(value(sum)).map_err(|_| ExecError::overflow("Unsigned SUM overflow"))
+                u64::try_from(sum).map_err(|_| ExecError::overflow("Unsigned SUM overflow"))
             })?,
             nulls,
         },
         DataType::Int32 => FlatVector::Int32 {
             values: try_map_valid_buffer(sums, flags, |sum| {
-                i32::try_from(value(sum)).map_err(|_| ExecError::overflow("Integer SUM overflow"))
+                i32::try_from(sum).map_err(|_| ExecError::overflow("Integer SUM overflow"))
             })?,
             nulls,
         },
         _ => FlatVector::Int64 {
-            values: try_map_valid_buffer(sums, flags, |sum| finish_signed_sum(value(sum)))?,
+            values: try_map_valid_buffer(sums, flags, finish_signed_sum)?,
             nulls,
         },
     };
@@ -281,7 +262,6 @@ impl TypedAccCol {
                 &has_val[start..end],
                 &spec.output_type,
                 mode == HashAggMode::Partial && spec.has_signed_sum_state(),
-                |sum| sum,
             ),
             Self::SumF64 { sums, has_val } => Ok(vec![Vector::Flat(FlatVector::Float64 {
                 values: AlignedBuffer::from_slice(&sums[start..end]),

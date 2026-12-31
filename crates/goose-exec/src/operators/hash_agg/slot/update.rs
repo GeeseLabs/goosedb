@@ -66,25 +66,20 @@ fn for_each_global<S: Copy>(
     }
 }
 
-/// Sums a dense `i64` slice into `i128` using four independent accumulator
-/// lanes so the widening adds pipeline instead of serializing through a single
-/// 128-bit carry chain. Every partial sum of a batch of `i64` values fits in
-/// `i128`, so plain wrapping addition is exact and matches the per-row order
-/// only in the sense that all inputs are summed before the finalize overflow
-/// check.
-#[inline]
-fn sum_i64_slice(s: &[i64]) -> i128 {
-    let mut lanes = [0i128; 4];
-    let (chunks, remainder) = s.as_chunks::<4>();
-    for c in chunks {
-        lanes[0] += i128::from(c[0]);
-        lanes[1] += i128::from(c[1]);
-        lanes[2] += i128::from(c[2]);
-        lanes[3] += i128::from(c[3]);
-    }
-    let mut total = lanes[0] + lanes[1] + lanes[2] + lanes[3];
-    for &v in remainder {
-        total += i128::from(v);
+/// Sum signed or unsigned 64-bit inputs without a carry chain per row.
+/// Splitting at bit 32 keeps both subtotals in i64 for up to i32::MAX
+/// inputs. The high half uses the signedness of the widened value.
+#[inline(always)]
+pub(crate) fn sum_wide_slice<T: Copy>(s: &[T], widen: impl Fn(T) -> i128) -> i128 {
+    let mut total = 0;
+    for chunk in s.chunks(i32::MAX as usize) {
+        let (mut lo, mut hi) = (0i64, 0i64);
+        for &v in chunk {
+            let word = widen(v);
+            lo += i64::from(word as u32);
+            hi += (word >> 32) as i64;
+        }
+        total += (i128::from(hi) << 32) + i128::from(lo);
     }
     total
 }
@@ -265,7 +260,7 @@ impl TypedAccCol {
             {
                 let s = values.as_slice();
                 if !s.is_empty() {
-                    sums[0] = sums[0].saturating_add(sum_i64_slice(s));
+                    sums[0] = sums[0].saturating_add(sum_wide_slice(s, i128::from));
                     has_val[0] = 1;
                 }
             }

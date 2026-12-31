@@ -494,7 +494,7 @@ fn merge_grouped_partitions<K: PackedKey>(
                 MemoryReservation::new(ctx.memory_pool.clone(), "FusedPrimitivesMerge");
             merge_res.try_resize(init_bytes)?;
             let mut merged_t = OpenAddrTable::<K>::with_slot_capacity(init_slots);
-            let mut merged_a = PrimitiveAccTable::new(&plan.agg_specs, est_groups);
+            let mut merged_a = PrimitiveAccTable::new(&plan.agg_exec.agg_specs, est_groups);
             for (src_idx, (src_t, src_a, _)) in tables.iter().enumerate() {
                 merge_bucket_batched(
                     &mut merged_t,
@@ -760,21 +760,15 @@ pub(crate) fn finalize_fused_primitives(
             }
         }
         ctx.check_cancelled()?;
+        if merged_accs.is_none() && !nonowner_global {
+            let mut empty = PrimitiveAccTable::new(&plan.agg_exec.agg_specs, 1);
+            empty.resize_groups(1);
+            merged_accs = Some(empty);
+        }
         if let Some(accs) = merged_accs {
-            let mut cols = Vec::with_capacity(output_schema.len());
-            for (col, spec) in accs.cols.iter().zip(plan.agg_exec.agg_specs.iter()) {
-                cols.extend(col.emit_slice(0, 1, spec, plan.agg_exec.mode.clone())?);
-            }
-            let batch = RowVector::new_with_rows(Arc::clone(&output_schema), cols, 1)
-                .map_err(ExecError::from_vector)?;
-            out_batches.push(batch);
-        } else if !nonowner_global {
-            let mut empty_accs = PrimitiveAccTable::new(&plan.agg_specs, 1);
-            empty_accs.resize_groups(1);
-            let mut cols = Vec::with_capacity(output_schema.len());
-            for (col, spec) in empty_accs.cols.iter().zip(plan.agg_exec.agg_specs.iter()) {
-                cols.extend(col.emit_slice(0, 1, spec, plan.agg_exec.mode.clone())?);
-            }
+            let cols = accs
+                .columns
+                .emit_columns(0, 1, plan.agg_exec.mode.clone())?;
             let batch = RowVector::new_with_rows(Arc::clone(&output_schema), cols, 1)
                 .map_err(ExecError::from_vector)?;
             out_batches.push(batch);

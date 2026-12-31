@@ -48,6 +48,7 @@ use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::HashAggMode;
+use crate::operators::hash_agg::exec::agg_entry_bytes;
 use crate::operators::hash_agg::spill::AggSpillCoordinator;
 use crate::primitives::fused_filter_project::step_output_schema;
 use crate::primitives::key_pack::KeyPackLayout;
@@ -107,9 +108,8 @@ pub struct FusedAggPlan {
     pub agg_exec: Arc<HashAggExec>,
     pub program: LaneProgram,
     grouping: Option<Grouping>,
-    pub agg_specs: Vec<PrimitiveAccSpec>,
     pub agg_arg_regs: Vec<Option<Reg>>,
-    pub est_acc_bytes_per_group: usize,
+    acc_bytes_per_group: usize,
     pub(crate) host: Arc<goose_ir::GlobalContext>,
     tail_steps: Vec<StreamStep>,
 }
@@ -119,8 +119,14 @@ impl FusedAggPlan {
         self.grouping.as_ref().map(|g| &g.layout)
     }
 
+    /// Heap bytes for the typed column headers and their fixed-width group arrays.
+    pub fn accumulator_bytes(&self, capacity: usize) -> usize {
+        PrimitiveAccTable::header_bytes(self.agg_exec.agg_specs.len())
+            .saturating_add(capacity.saturating_mul(self.acc_bytes_per_group))
+    }
+
     pub(super) fn grouped_bytes(&self, table_bytes: usize, capacity: usize) -> usize {
-        table_bytes.saturating_add(capacity.saturating_mul(self.est_acc_bytes_per_group))
+        table_bytes.saturating_add(self.accumulator_bytes(capacity))
     }
 
     /// Compiles the trailing filters and projects with the aggregate. Only a successful
@@ -143,11 +149,11 @@ impl FusedAggPlan {
             return None;
         }
 
-        // Convert every aggregate spec into its POD primitive descriptor.
-        let mut prim_specs = Vec::with_capacity(agg_exec.agg_specs.len());
-        for spec in agg_exec.agg_specs.iter() {
-            prim_specs.push(PrimitiveAccSpec::from_agg_spec(spec)?);
-        }
+        let prim_specs = agg_exec
+            .agg_specs
+            .iter()
+            .map(PrimitiveAccSpec::from_agg_spec)
+            .collect::<Option<Vec<_>>>()?;
 
         // Lower Filter* / Project* chain into one SSA LaneProgram.
         let mut lowerer = LaneLowerer::new(tail_input_schema);
@@ -257,18 +263,14 @@ impl FusedAggPlan {
         }
 
         let program = lowerer.finish();
-        let est_acc_bytes_per_group: usize = prim_specs
-            .iter()
-            .map(PrimitiveAccSpec::bytes_per_group)
-            .sum();
+        let acc_bytes_per_group = agg_exec.agg_specs.iter().map(agg_entry_bytes).sum();
 
         Some(Arc::new(Self {
             agg_exec: Arc::clone(agg_exec),
             program,
             grouping,
-            agg_specs: prim_specs,
             agg_arg_regs,
-            est_acc_bytes_per_group,
+            acc_bytes_per_group,
             host,
             tail_steps: if tail_start == 0 {
                 std::mem::take(steps)
@@ -487,10 +489,7 @@ impl PrimitiveMode {
                     return Ok(());
                 }
                 check()?;
-                let mut cols = Vec::with_capacity(chunks.schema.len());
-                for (col, spec) in accs.cols.iter().zip(plan.agg_exec.agg_specs.iter()) {
-                    cols.extend(col.emit_slice(0, 1, spec, HashAggMode::Partial)?);
-                }
+                let cols = accs.columns.emit_columns(0, 1, HashAggMode::Partial)?;
                 let batch = RowVector::new_with_rows(chunks.schema.clone(), cols, 1)
                     .map_err(ExecError::from_vector)?;
                 on_chunk(batch)
@@ -553,9 +552,7 @@ pub(super) fn emit_grouped_chunks<K: PackedKey>(
         let len = (ng - start).min(chunk_size);
         let nulls = null_group_bitmap(table.null_group, start, len);
         let mut cols = K::unpack_keys(layout, &table.keys[start..start + len], nulls);
-        for (col, spec) in accs.cols.iter().zip(plan.agg_exec.agg_specs.iter()) {
-            cols.extend(col.emit_slice(start, len, spec, mode.clone())?);
-        }
+        cols.extend(accs.columns.emit_columns(start, len, mode.clone())?);
         let batch = RowVector::new_with_rows(Arc::clone(schema), cols, len)
             .map_err(ExecError::from_vector)?;
         on_chunk(batch)?;
@@ -588,7 +585,7 @@ impl PrimitiveDriverInner {
     ) -> exn::Result<Self, ExecError> {
         let pool = reservation.pool().cloned();
         let state_bytes = match plan.key_layout() {
-            None => plan.est_acc_bytes_per_group,
+            None => plan.accumulator_bytes(1),
             Some(layout) => {
                 let table_bytes = match layout.width() {
                     PackedKeyWidth::U64 => OpenAddrTable64::bytes_for_slots(MIN_TABLE_SLOTS),
@@ -617,7 +614,7 @@ impl PrimitiveDriverInner {
     fn new(plan: &FusedAggPlan, program: &LaneProgram, register_charge: MemoryReservation) -> Self {
         let mode = match plan.key_layout() {
             None => {
-                let mut accs = PrimitiveAccTable::new(&plan.agg_specs, 1);
+                let mut accs = PrimitiveAccTable::new(&plan.agg_exec.agg_specs, 1);
                 accs.resize_groups(1);
                 PrimitiveMode::Global {
                     accs,
@@ -627,11 +624,11 @@ impl PrimitiveDriverInner {
             Some(layout) => match layout.width() {
                 PackedKeyWidth::U64 => PrimitiveMode::Grouped64 {
                     table: OpenAddrTable64::with_slot_capacity(MIN_TABLE_SLOTS),
-                    accs: PrimitiveAccTable::new(&plan.agg_specs, MIN_TABLE_SLOTS),
+                    accs: PrimitiveAccTable::new(&plan.agg_exec.agg_specs, MIN_TABLE_SLOTS),
                 },
                 PackedKeyWidth::W128 => PrimitiveMode::Grouped128 {
                     table: OpenAddrTable128::with_slot_capacity(MIN_TABLE_SLOTS),
-                    accs: PrimitiveAccTable::new(&plan.agg_specs, MIN_TABLE_SLOTS),
+                    accs: PrimitiveAccTable::new(&plan.agg_exec.agg_specs, MIN_TABLE_SLOTS),
                 },
             },
         };

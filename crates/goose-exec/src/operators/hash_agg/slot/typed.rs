@@ -262,6 +262,32 @@ pub enum TypedAccCol {
     Fallback(FallbackSlots),
 }
 
+/// Every buffer of a fixed-width aggregate grows with the same group set.
+/// Packed tables resize to the exact capacity admitted by the memory pool.
+#[derive(Clone, Copy)]
+pub(in crate::operators::hash_agg) enum FixedGroups {
+    Push,
+    Reserve(usize),
+    Resize { len: usize, capacity: usize },
+}
+
+impl FixedGroups {
+    #[inline]
+    pub(in crate::operators::hash_agg) fn apply<T: Clone>(self, values: &mut Vec<T>, fill: T) {
+        match self {
+            Self::Push => values.push(fill),
+            Self::Reserve(extra) => values.reserve(extra),
+            Self::Resize { len, capacity } => {
+                if capacity > values.capacity() {
+                    values.reserve_exact(capacity - values.len());
+                }
+                values.resize(len, fill);
+                debug_assert_eq!(values.capacity(), capacity);
+            }
+        }
+    }
+}
+
 #[inline]
 fn vec_bytes<T>(v: &Vec<T>) -> usize {
     v.capacity().saturating_mul(std::mem::size_of::<T>())
@@ -291,18 +317,19 @@ fn update_extremum<T: Copy>(
 
 /// Ordinary integer extrema use signed slots, including for unsigned BIGINT.
 #[inline]
-pub(super) fn encode_u64_extremum(value: u64) -> i64 {
+pub(crate) fn encode_u64_extremum(value: u64) -> i64 {
     (value as i64) ^ i64::MIN
 }
 
 #[inline]
-pub(crate) fn update_integer_extremum<T: Copy + Ord>(
-    vals: &mut [T],
+pub(crate) fn update_integer_extremum(
+    vals: &mut [i64],
     has_val: &mut [u8],
     gid: usize,
-    v: T,
+    v: impl Into<i64>,
     is_min: bool,
 ) {
+    let v = v.into();
     update_extremum(vals, has_val, gid, v, is_min, |a, b| a < b, |a, b| a > b);
 }
 
@@ -415,83 +442,74 @@ impl TypedAccCol {
     #[inline]
     pub fn push_default(&mut self, spec: &AggSpec) {
         match self {
-            Self::Count(v) => v.push(0),
+            Self::Distinct(col) => col.push(),
+            Self::DistinctSum(col) => col.push(),
+            Self::ViewExtrema(col) => col
+                .col
+                .values
+                .push(ScalarValue::Null(spec.output_type.clone())),
+            Self::Fallback(v) => v.push(AggSlot::new(spec)),
+            _ => self.update_fixed_groups(FixedGroups::Push),
+        }
+    }
+
+    pub(crate) fn reserve(&mut self, extra: usize) {
+        match self {
+            Self::Distinct(col) => col.reserve(extra),
+            Self::DistinctSum(col) => col.reserve(extra),
+            Self::ViewExtrema(col) => col.col.values.reserve(extra),
+            Self::Fallback(v) => v.reserve(extra),
+            _ => self.update_fixed_groups(FixedGroups::Reserve(extra)),
+        }
+    }
+
+    pub(crate) fn resize_fixed(&mut self, len: usize, capacity: usize) {
+        self.update_fixed_groups(FixedGroups::Resize { len, capacity });
+    }
+
+    #[inline]
+    fn update_fixed_groups(&mut self, groups: FixedGroups) {
+        match self {
+            Self::Count(v) => groups.apply(v, 0),
             Self::SumI64 { sums, has_val } => {
-                sums.push(0);
-                has_val.push(0);
+                groups.apply(sums, 0);
+                groups.apply(has_val, 0);
             }
             Self::SumF64 { sums, has_val } => {
-                sums.push(0.0);
-                has_val.push(0);
+                groups.apply(sums, 0.0);
+                groups.apply(has_val, 0);
             }
             Self::Avg { sums, counts } => {
-                sums.push(0.0);
-                counts.push(0);
+                groups.apply(sums, 0.0);
+                groups.apply(counts, 0);
             }
+            Self::Numeric(col) => col.update_groups(groups),
             Self::ExtremumI64 {
                 vals,
                 has_val,
                 is_min,
             } => {
-                vals.push(if *is_min { i64::MAX } else { i64::MIN });
-                has_val.push(0);
+                groups.apply(vals, if *is_min { i64::MAX } else { i64::MIN });
+                groups.apply(has_val, 0);
             }
             Self::ExtremumF64 {
                 vals,
                 has_val,
                 is_min,
             } => {
-                vals.push(if *is_min {
-                    f64::INFINITY
-                } else {
-                    f64::NEG_INFINITY
-                });
-                has_val.push(0);
+                groups.apply(
+                    vals,
+                    if *is_min {
+                        f64::INFINITY
+                    } else {
+                        f64::NEG_INFINITY
+                    },
+                );
+                groups.apply(has_val, 0);
             }
-            Self::Distinct(col) => col.push(),
-            Self::DistinctSum(col) => col.push(),
-            Self::Numeric(col) => col.push(),
-            Self::ViewExtrema(col) => col
-                .col
-                .values
-                .push(ScalarValue::Null(spec.output_type.clone())),
-            Self::Fallback(v) => v.push(AggSlot::new(spec)),
-        }
-    }
-
-    pub(crate) fn reserve(&mut self, extra: usize) {
-        match self {
-            Self::Count(v) => v.reserve(extra),
-            Self::SumI64 { sums, has_val } => {
-                sums.reserve(extra);
-                has_val.reserve(extra);
+            Self::Distinct(_) | Self::DistinctSum(_) | Self::ViewExtrema(_) | Self::Fallback(_) => {
+                unreachable!("variable-width aggregate has no fixed group buffers")
             }
-            Self::ExtremumI64 {
-                vals: sums,
-                has_val,
-                ..
-            } => {
-                sums.reserve(extra);
-                has_val.reserve(extra);
-            }
-            Self::SumF64 { sums, has_val }
-            | Self::ExtremumF64 {
-                vals: sums,
-                has_val,
-                ..
-            } => {
-                sums.reserve(extra);
-                has_val.reserve(extra);
-            }
-            Self::Avg { sums, counts } => {
-                sums.reserve(extra);
-                counts.reserve(extra);
-            }
-            Self::Distinct(col) => col.reserve(extra),
-            Self::DistinctSum(col) => col.reserve(extra),
-            Self::Numeric(col) => col.reserve(extra),
-            Self::ViewExtrema(col) => col.col.values.reserve(extra),
-            Self::Fallback(v) => v.reserve(extra),
         }
     }
 

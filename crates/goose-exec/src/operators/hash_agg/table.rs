@@ -189,7 +189,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             num_groups: 0,
             rehash_count: 0,
             keys: K::new_store(cfg),
-            accs: ColumnarAccs::grouped(specs),
+            accs: ColumnarAccs::new(specs),
         }
     }
 
