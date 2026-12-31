@@ -17,8 +17,8 @@
 
 use std::fmt;
 
-use goose_io::workspace::ViewSpec;
-use goose_io::workspace::WorkspaceSpec;
+use goose_lakehouse::workspace::ViewSpec;
+use goose_lakehouse::workspace::WorkspaceSpec;
 
 use crate::error::CliError;
 use crate::repl::ident::quote_ident;

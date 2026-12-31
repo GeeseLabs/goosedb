@@ -98,17 +98,17 @@ pub(crate) fn sample_dataset(
 }
 
 /// What the files of an existing text dataset show about its layout.
-pub(crate) struct SampledTextLayout {
+pub struct SampledTextLayout {
     /// Columns the files store. A column without any value has the type `Null`.
-    pub(crate) physical: Schema,
+    pub physical: Schema,
     /// The physical columns and those only paths carry.
-    pub(crate) logical: Schema,
-    pub(crate) partitions: PartitionLayoutSpec,
+    pub logical: Schema,
+    pub partitions: PartitionLayoutSpec,
 }
 
 /// Samples the dataset in directory `location`, or returns `None` when no file states a column
 /// or partition layout.
-pub(crate) fn sample_text_layout(
+pub fn sample_text_layout(
     location: &str,
     format: TextFormat,
     options: TextScanOptions,
@@ -132,7 +132,7 @@ pub(crate) fn sample_text_layout(
 
 /// Samples an explicit list of already-discovered dataset keys relative to `location`, without
 /// re-listing the remote prefix.
-pub(crate) fn sample_text_layout_from_keys(
+pub fn sample_text_layout_from_keys(
     location: &str,
     keys: &[String],
     format: TextFormat,

@@ -761,7 +761,7 @@ fn result_cache_discards_stale_admission_hint_when_catalog_mutates_while_queued(
     let mut worker = goose_distributed::WorkerNode::start_with_storage(
         "127.0.0.1:0",
         goose_exec::ExecutionConfig::default().with_num_drivers(1),
-        goose_io::io_storage_provider(),
+        goose_lakehouse::io_storage_provider(),
     )
     .unwrap();
     control

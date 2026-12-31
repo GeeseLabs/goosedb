@@ -339,7 +339,7 @@ fn four_way_execution_and_format_differential_correctness() {
         goose_distributed::WorkerNode::start_with_storage(
             "127.0.0.1:0",
             ExecutionConfig::default().with_num_drivers(2),
-            goose_io::io_storage_provider(),
+            goose_lakehouse::io_storage_provider(),
         )
         .unwrap()
     };
@@ -1004,7 +1004,7 @@ fn skew_spill_preserves_outer_matches_and_distinct_aggregates() {
         let pool = MemoryPool::new(64 * 1024);
         let ctx = ExecutionContext::local(&config, &catalog)
             .with_memory_pool(pool.clone())
-            .with_sink_runtime(goose_io::io_sink_runtime())
+            .with_sink_runtime(goose_lakehouse::io_sink_runtime())
             .with_spill_runtime(Arc::new(goose_io::DiskSpillRuntime::new(scratch.path())));
         let dest = scratch.join(format!("{kind:?}.parquet"));
         let sink = PhysicalPlan::Sink {

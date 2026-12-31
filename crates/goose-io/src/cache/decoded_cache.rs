@@ -26,13 +26,11 @@ use goose_vector::Vector;
 use parking_lot::Mutex;
 use parquet::file::metadata::ParquetMetaData;
 
-use crate::goose_db::GooseFileView;
-
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
-pub(crate) struct Key(blake3::Hash);
+pub struct Key(blake3::Hash);
 
 impl Key {
-    pub(crate) fn new(uri: &str, len: u64, version: &[u8], context: impl std::hash::Hash) -> Self {
+    pub fn new(uri: &str, len: u64, version: &[u8], context: impl std::hash::Hash) -> Self {
         let mut hash = blake3::Hasher::new();
         hash.update(&(uri.len() as u64).to_le_bytes());
         hash.update(uri.as_bytes());
@@ -53,15 +51,14 @@ struct Entries<T> {
     bytes: usize,
 }
 
-pub(crate) struct Cache<T> {
+pub struct Cache<T> {
     entries: Mutex<Entries<T>>,
     capacity: usize,
 }
 
 #[derive(Clone)]
-pub(crate) struct DecodedCaches {
+pub struct DecodedCaches {
     metadata: Arc<Cache<Arc<ParquetMetaData>>>,
-    views: Arc<Cache<Arc<GooseFileView>>>,
     dictionaries: Arc<Cache<Vector>>,
 }
 
@@ -73,46 +70,35 @@ impl DecodedCaches {
             .map_or(64 << 20, |m| (m / 32).min(2 << 30));
         Self {
             metadata: Cache::new(budget / 4),
-            views: Cache::new(budget / 4),
             dictionaries: Cache::new(budget / 4),
         }
     }
 
-    pub(crate) fn of(io: &crate::IoGlobalContext) -> &Self {
+    pub fn of(io: &crate::IoGlobalContext) -> &Self {
         &io.decoded
     }
 
-    pub(crate) fn current() -> Self {
+    pub fn current() -> Self {
         crate::caching::ambient_io().decoded.clone()
     }
 
-    pub(crate) fn metadata(&self) -> &Arc<Cache<Arc<ParquetMetaData>>> {
+    pub fn metadata(&self) -> &Arc<Cache<Arc<ParquetMetaData>>> {
         &self.metadata
     }
 
-    pub(crate) fn views(&self) -> &Arc<Cache<Arc<GooseFileView>>> {
-        &self.views
-    }
-
-    pub(crate) fn dictionaries(&self) -> &Arc<Cache<Vector>> {
+    pub fn dictionaries(&self) -> &Arc<Cache<Vector>> {
         &self.dictionaries
     }
 }
 
-impl Cache<Arc<GooseFileView>> {
-    pub(crate) fn current() -> Arc<Self> {
-        Arc::clone(DecodedCaches::current().views())
-    }
-}
-
 impl Cache<Vector> {
-    pub(crate) fn current() -> Arc<Self> {
+    pub fn current() -> Arc<Self> {
         Arc::clone(DecodedCaches::current().dictionaries())
     }
 }
 
 impl<T: Clone> Cache<T> {
-    fn new(capacity: usize) -> Arc<Self> {
+    pub fn new(capacity: usize) -> Arc<Self> {
         Arc::new(Self {
             entries: Mutex::new(Entries {
                 map: HashMap::new(),
@@ -123,11 +109,11 @@ impl<T: Clone> Cache<T> {
         })
     }
 
-    pub(crate) fn get(&self, key: Key) -> Option<T> {
+    pub fn get(&self, key: Key) -> Option<T> {
         self.entries.lock().map.get(&key).map(|(v, _)| v.clone())
     }
 
-    pub(crate) fn insert(&self, key: Key, value: T, size: usize) {
+    pub fn insert(&self, key: Key, value: T, size: usize) {
         let charge = size.saturating_add(256 + size_of::<T>());
         if charge > self.capacity / 4 {
             return;
@@ -153,13 +139,13 @@ impl<T: Clone> Cache<T> {
     }
 }
 
-pub(crate) fn insert_dictionary(key: Key, vector: &Vector) {
+pub fn insert_dictionary(key: Key, vector: &Vector) {
     let mut bytes = 0usize;
     vector.visit_allocations(&mut |_, size| bytes = bytes.saturating_add(size));
     Cache::<Vector>::current().insert(key, vector.clone(), bytes);
 }
 
-pub(crate) fn insert_dictionary_in(io: &crate::IoGlobalContext, key: Key, vector: &Vector) {
+pub fn insert_dictionary_in(io: &crate::IoGlobalContext, key: Key, vector: &Vector) {
     let mut bytes = 0usize;
     vector.visit_allocations(&mut |_, size| bytes = bytes.saturating_add(size));
     DecodedCaches::of(io)

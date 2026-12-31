@@ -37,15 +37,15 @@ use parking_lot::Mutex;
 use crate::IoError;
 
 pub(crate) mod coalesce;
-pub(crate) mod local;
-pub(crate) mod memory;
-pub(crate) mod meta_pipeline;
+pub mod local;
+pub mod memory;
+pub mod meta_pipeline;
 pub(crate) mod metrics;
 #[cfg(feature = "test-utils")]
 pub(crate) mod sim;
 pub(crate) mod wire_reads;
 pub use coalesce::CoalesceOptions;
-pub(crate) use coalesce::JoinAllResults;
+pub use coalesce::JoinAllResults;
 pub(crate) use coalesce::plan_coalesced_spans;
 pub(crate) use coalesce::prepare_coalesced_requests;
 pub(crate) use coalesce::reassemble_span_into_outputs;
@@ -71,15 +71,15 @@ pub use wire_reads::WireReads;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-pub(crate) fn ambient_host() -> Arc<GlobalContext> {
+pub fn ambient_host() -> Arc<GlobalContext> {
     GlobalContext::current()
 }
 
-pub(crate) fn ambient_io() -> Arc<crate::IoGlobalContext> {
+pub fn ambient_io() -> Arc<crate::IoGlobalContext> {
     crate::IoGlobalContext::of(&ambient_host())
 }
 
-pub(crate) fn ambient_host_and_io() -> (Arc<GlobalContext>, Arc<crate::IoGlobalContext>) {
+pub fn ambient_host_and_io() -> (Arc<GlobalContext>, Arc<crate::IoGlobalContext>) {
     let host = ambient_host();
     let io = crate::IoGlobalContext::of(&host);
     (host, io)
@@ -228,7 +228,7 @@ impl IoRequestContext {
         }
     }
 
-    pub(crate) fn resolved_host_and_io(&self) -> (Arc<GlobalContext>, Arc<crate::IoGlobalContext>) {
+    pub fn resolved_host_and_io(&self) -> (Arc<GlobalContext>, Arc<crate::IoGlobalContext>) {
         match (&self.host, &self.io) {
             (Some(host), Some(io)) => (Arc::clone(host), Arc::clone(io)),
             (Some(host), None) => (Arc::clone(host), crate::IoGlobalContext::of(host)),
@@ -347,7 +347,7 @@ pub(crate) fn query_scan() -> ScanByteBudget {
     ScanByteBudget::current()
 }
 
-pub(crate) fn io_deadline() -> QueryDeadline {
+pub fn io_deadline() -> QueryDeadline {
     QueryDeadline::current()
 }
 
@@ -429,7 +429,7 @@ pub(crate) async fn query_read<T>(
     }
 }
 
-pub(crate) async fn before_deadline<T>(
+pub async fn before_deadline<T>(
     deadline: goose_vector::QueryDeadline,
     future: impl Future<Output = exn::Result<T, IoError>>,
 ) -> exn::Result<T, IoError> {
@@ -488,7 +488,7 @@ where
     )
 }
 
-pub(crate) fn run_cleanup_io<F>(fut: F) -> F::Output
+pub fn run_cleanup_io<F>(fut: F) -> F::Output
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
@@ -834,7 +834,7 @@ pub trait ObjectStore: Send + Sync {
 
 /// Loads Parquet file metadata via tail-read GET(s) through `ObjectStore` without
 /// touching local filesystem handles directly.
-pub(crate) async fn admitted_range_async(
+pub async fn admitted_range_async(
     store: &dyn ObjectStore,
     key: &str,
     start: u64,
@@ -851,7 +851,7 @@ pub(crate) async fn admitted_range_async(
     .await
 }
 
-pub(crate) async fn admitted_hot_bytes_async(
+pub async fn admitted_hot_bytes_async(
     store: &dyn ObjectStore,
     key: &str,
 ) -> exn::Result<Bytes, IoError> {
@@ -866,7 +866,7 @@ pub(crate) async fn admitted_hot_bytes_async(
     .await
 }
 
-pub(crate) fn admitted_range(
+pub fn admitted_range(
     store: &Arc<dyn ObjectStore>,
     key: &str,
     start: u64,
@@ -882,7 +882,7 @@ pub(crate) fn admitted_range(
 }
 
 /// Reads a metadata range under host admission and keeps the hot-metadata cache hint.
-pub(crate) fn admitted_metadata_range(
+pub fn admitted_metadata_range(
     store: &Arc<dyn ObjectStore>,
     key: &str,
     start: u64,
@@ -902,7 +902,7 @@ pub(crate) fn admitted_metadata_range(
 
 /// Reads the object length and up to `max_bytes` of its tail in one admitted request.
 /// `None` means the store has no suffix read; the caller then reads the length and a range.
-pub(crate) fn admitted_try_read_suffix(
+pub fn admitted_try_read_suffix(
     store: &Arc<dyn ObjectStore>,
     key: &str,
     max_bytes: usize,
@@ -984,10 +984,7 @@ pub(crate) fn file_stamps(
     Ok(Some(stamps.into()))
 }
 
-pub(crate) fn admitted_file_len(
-    store: &Arc<dyn ObjectStore>,
-    key: &str,
-) -> exn::Result<u64, IoError> {
+pub fn admitted_file_len(store: &Arc<dyn ObjectStore>, key: &str) -> exn::Result<u64, IoError> {
     let key = key.to_owned();
     admitted_transfer(
         store,
@@ -997,4 +994,4 @@ pub(crate) fn admitted_file_len(
     )
 }
 
-pub(crate) use goose_parquet::parquet_error_to_io;
+pub use goose_parquet::parquet_error_to_io;

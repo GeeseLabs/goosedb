@@ -161,10 +161,10 @@ impl SessionContext {
                     let credentials = self
                         .credentials_for_sink(&location, Some(&name))
                         .map_err(DataFrameError::from_io)?;
-                    let cfg = goose_io::sink::sink_spec_to_config(&spec)
+                    let cfg = goose_lakehouse::sink::sink_spec_to_config(&spec)
                         .with_credentials(credentials.clone())
                         .with_format_registry(Arc::clone(self.format_registry()));
-                    let msg = match goose_io::commit_sink(&cfg, &schema, Vec::new()) {
+                    let msg = match goose_lakehouse::commit_sink(&cfg, &schema, Vec::new()) {
                         Ok(_) => format!("Created table '{name}' at {location}"),
                         Err(err)
                             if if_not_exists && err.code == goose_ir::ErrorCode::CasConflict =>
@@ -182,7 +182,7 @@ impl SessionContext {
                                 return Err(DataFrameError::from_io(err));
                             }
                             if format == SinkFormat::Goose {
-                                let _ = goose_io::BuiltinFileFormat::Goose
+                                let _ = goose_lakehouse::BuiltinFileFormat::Goose
                                     .open(
                                         &name,
                                         &location,
@@ -327,14 +327,14 @@ impl SessionContext {
         }
         if self
             .registered_target(name)
-            .is_some_and(|target| goose_io::same_storage_location(&target.path, location))
+            .is_some_and(|target| goose_lakehouse::same_storage_location(&target.path, location))
         {
             return self.sink_origin(name).unwrap_or(SinkOrigin::Explicit);
         }
         let Some(mounted) = self.runtime_mount_for_table(name) else {
             return SinkOrigin::Explicit;
         };
-        if mounted.mount.kind != goose_io::mounts::MountKind::Directory {
+        if mounted.mount.kind != goose_lakehouse::mounts::MountKind::Directory {
             return SinkOrigin::Explicit;
         }
         SinkOrigin::Mounted(mounted.mount.alias.clone())
@@ -350,7 +350,7 @@ impl SessionContext {
         let explicit_location = explicit_location
             || self.registered_target(name).is_some_and(|target| {
                 target.options.explicit_location
-                    && goose_io::same_storage_location(&target.path, location)
+                    && goose_lakehouse::same_storage_location(&target.path, location)
             });
         let owner = self.sink_owner(name, location, explicit_location);
         self.register_iceberg_location(name, location, None, credentials)?;
@@ -379,7 +379,7 @@ impl SessionContext {
             .credentials_for_sink(location, Some(name))
             .map_err(DataFrameError::from_io)?;
         let writer_options = options.with_legacy_iceberg_format_option();
-        match goose_io::IcebergTableWriter::create_empty_table_with_options(
+        match goose_lakehouse::IcebergTableWriter::create_empty_table_with_options(
             location,
             schema,
             partition_by,
@@ -463,16 +463,18 @@ impl SessionContext {
             .catalog_mutation(name, &mounted, Some(purge))
             .map_err(DataFrameError::from_io)?
         {
-            self.unregister_sinks_at(|path| goose_io::same_storage_location(path, &location));
+            self.unregister_sinks_at(|path| {
+                goose_lakehouse::same_storage_location(path, &location)
+            });
             self.clear_adhoc_sources();
             self.storage_committed(&location);
             return Ok(Some(dropped));
         }
-        if mount.kind == goose_io::mounts::MountKind::Iceberg {
+        if mount.kind == goose_lakehouse::mounts::MountKind::Iceberg {
             let credentials = self
                 .mount_credentials(mount, &mount.source)
                 .map_err(DataFrameError::from_io)?;
-            let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+            let catalog = goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
                 &mount.source,
                 credentials,
             )
@@ -491,7 +493,7 @@ impl SessionContext {
                 return Ok(None);
             };
             let table_loc = match entry {
-                goose_io::iceberg::s3_cas_catalog::CatalogTableEntry::Iceberg(loaded) => {
+                goose_lakehouse::iceberg::s3_cas_catalog::CatalogTableEntry::Iceberg(loaded) => {
                     self.check_owner(
                         name,
                         loaded
@@ -513,13 +515,13 @@ impl SessionContext {
                         .map_err(DataFrameError::from_io)?;
                     loc
                 }
-                goose_io::iceberg::s3_cas_catalog::CatalogTableEntry::Generic(loaded) => {
+                goose_lakehouse::iceberg::s3_cas_catalog::CatalogTableEntry::Generic(loaded) => {
                     self.check_owner(
                         name,
                         loaded
                             .pointer
                             .properties
-                            .get(goose_io::governance::MANAGED_BY_PROPERTY)
+                            .get(goose_lakehouse::governance::MANAGED_BY_PROPERTY)
                             .map(String::as_str),
                     )
                     .map_err(DataFrameError::from_io)?;
@@ -535,12 +537,14 @@ impl SessionContext {
                     loc
                 }
             };
-            self.unregister_sinks_at(|path| goose_io::same_storage_location(path, &table_loc));
+            self.unregister_sinks_at(|path| {
+                goose_lakehouse::same_storage_location(path, &table_loc)
+            });
             self.clear_adhoc_sources();
             self.storage_committed(&table_loc);
             return Ok(Some(dropped));
         }
-        if mount.kind != goose_io::mounts::MountKind::Directory {
+        if mount.kind != goose_lakehouse::mounts::MountKind::Directory {
             return Ok(None);
         }
         let resolved = self
@@ -563,7 +567,9 @@ impl SessionContext {
             resolved.source.as_ref(),
             &resolved.credentials,
         )?;
-        self.unregister_sinks_at(|path| goose_io::same_storage_location(path, &resolved.location));
+        self.unregister_sinks_at(|path| {
+            goose_lakehouse::same_storage_location(path, &resolved.location)
+        });
         self.clear_adhoc_sources();
         self.storage_committed(&resolved.location);
         Ok(Some(format!("Dropped and purged table '{name}'")))
@@ -684,7 +690,7 @@ impl SessionContext {
             TableStorageOwnership::Directory { location } => {
                 self.validate_sink_path(location, true)?;
                 for mount in self.runtime.mounts().iter() {
-                    if matches!(mount.kind, goose_io::mounts::MountKind::Iceberg)
+                    if matches!(mount.kind, goose_lakehouse::mounts::MountKind::Iceberg)
                         && location_within_directory(location, &mount.source)
                     {
                         exn::bail!(DataFrameError::invalid_sql(format!(
@@ -692,16 +698,17 @@ impl SessionContext {
                         )));
                     }
                 }
-                goose_io::purge_dataset_directory(location, source, credentials)
+                goose_lakehouse::purge_dataset_directory(location, source, credentials)
                     .map_err(DataFrameError::from_io)
             }
             TableStorageOwnership::Files { paths } => {
                 for path in paths {
                     self.validate_sink_path(path, true)?;
-                    goose_io::validate_dataset_ancestors(path, credentials)
+                    goose_lakehouse::validate_dataset_ancestors(path, credentials)
                         .map_err(DataFrameError::from_io)?;
                 }
-                goose_io::delete_location_files(paths, credentials).map_err(DataFrameError::from_io)
+                goose_lakehouse::delete_location_files(paths, credentials)
+                    .map_err(DataFrameError::from_io)
             }
             TableStorageOwnership::Memory => Ok(()),
         }
@@ -711,7 +718,8 @@ impl SessionContext {
         self.sink_targets
             .iter()
             .filter(|(_, target)| {
-                target.format == format && goose_io::same_storage_location(&target.path, location)
+                target.format == format
+                    && goose_lakehouse::same_storage_location(&target.path, location)
             })
             .map(|(name, _)| name.clone())
             .collect()
@@ -782,7 +790,7 @@ impl SessionContext {
                 "Memory sink requires TEMP execution"
             )),
             SinkFormat::Goose => {
-                let source = goose_io::BuiltinFileFormat::Goose
+                let source = goose_lakehouse::BuiltinFileFormat::Goose
                     .open(name, location, credentials, None, None, Default::default())
                     .map_err(DataFrameError::from_io)?;
                 if matches!(
@@ -806,9 +814,13 @@ impl SessionContext {
                 Arc::new(source)
             }
             SinkFormat::Iceberg => {
-                let source =
-                    goose_io::IcebergTableSource::open_location(name, location, None, credentials)
-                        .map_err(DataFrameError::from_io)?;
+                let source = goose_lakehouse::IcebergTableSource::open_location(
+                    name,
+                    location,
+                    None,
+                    credentials,
+                )
+                .map_err(DataFrameError::from_io)?;
                 target.partition_by = source.partition_columns();
                 let mut options = source.write_options().map_err(DataFrameError::from_io)?;
                 options
@@ -858,7 +870,7 @@ impl SessionContext {
                 }
                 Arc::new(source)
             }
-            SinkFormat::Custom(driver) => goose_io::open_with_format(
+            SinkFormat::Custom(driver) => goose_lakehouse::open_with_format(
                 name,
                 location,
                 driver,

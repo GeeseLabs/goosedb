@@ -20,10 +20,10 @@ use std::path::PathBuf;
 use clap::Args;
 use clap::Subcommand;
 use clap::ValueEnum;
-use goose_io::workspace::TrustPosture;
-use goose_io::workspace::WorkspaceFormat;
-use goose_io::workspace::WorkspaceSpec;
-use goose_io::workspace::{self};
+use goose_lakehouse::workspace::TrustPosture;
+use goose_lakehouse::workspace::WorkspaceFormat;
+use goose_lakehouse::workspace::WorkspaceSpec;
+use goose_lakehouse::workspace::{self};
 use serde_json::json;
 
 use crate::error::CliError;
@@ -313,8 +313,8 @@ fn normalize_dot_segments(uri: &str) -> String {
 }
 
 fn tidy_resolved_uris(spec: &mut WorkspaceSpec) {
-    use goose_io::workspace::CatalogSpec;
-    use goose_io::workspace::OneOrMany;
+    use goose_lakehouse::workspace::CatalogSpec;
+    use goose_lakehouse::workspace::OneOrMany;
     for catalog in spec.catalogs.values_mut() {
         if let CatalogSpec::Iceberg { uri, .. } | CatalogSpec::Directory { uri, .. } = catalog {
             *uri = normalize_dot_segments(uri);

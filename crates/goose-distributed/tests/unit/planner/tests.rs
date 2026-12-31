@@ -1023,7 +1023,7 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
             goose_distributed::WorkerNode::start_with_storage(
                 "127.0.0.1:0",
                 cfg.clone(),
-                goose_io::io_storage_provider(),
+                goose_lakehouse::io_storage_provider(),
             )
             .unwrap()
         })

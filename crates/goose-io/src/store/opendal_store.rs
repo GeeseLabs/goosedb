@@ -21,8 +21,8 @@ mod http_range;
 mod operators;
 mod s3_ops;
 pub(crate) mod transport;
-pub(crate) mod upload;
-pub(crate) mod uri;
+pub mod upload;
+pub mod uri;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -35,7 +35,7 @@ use opendal::Operator;
 use opendal::raw::oio::ReadStream;
 use operators::InvalidateCacheLease;
 use operators::OperatorCacheKey;
-pub(crate) use operators::RemoteCommitArtifacts;
+pub use operators::RemoteCommitArtifacts;
 use operators::ResolvedTarget;
 pub use operators::expand_parquet_locations;
 #[cfg(feature = "test-utils")]
@@ -43,9 +43,9 @@ pub(crate) use operators::finish_version_hash;
 #[cfg(feature = "test-utils")]
 pub(crate) use operators::gcs_config;
 use operators::grant_prop;
-pub(crate) use operators::is_oss_endpoint;
+pub use operators::is_oss_endpoint;
 use operators::normalize_etag;
-pub(crate) use operators::open_reader_store;
+pub use operators::open_reader_store;
 pub(crate) use operators::open_reader_store_for_host;
 pub(crate) use operators::open_reader_store_in;
 pub use operators::open_store_for_location;
@@ -71,7 +71,7 @@ use uri::map_http_status_error;
 pub use uri::map_opendal_error;
 use uri::map_opendal_error_with_context;
 use uri::parse_location_for_host;
-pub(crate) use uri::percent_encode_uri_path;
+pub use uri::percent_encode_uri_path;
 pub use uri::redact_uri;
 pub use uri::redact_uri_in_text;
 use uri::transient_direct_status;
@@ -181,7 +181,7 @@ pub(crate) async fn send_admitted_for_host<
 
 /// Waits after failed attempt `attempt`, at least for `floor`. The jitter spreads clients that
 /// failed together.
-pub(crate) async fn retry_backoff(floor: Duration, attempt: usize) {
+pub async fn retry_backoff(floor: Duration, attempt: usize) {
     let host = ambient_host();
     retry_backoff_for_host(&host, floor, attempt).await;
 }
@@ -275,12 +275,12 @@ pub struct ListedEntry {
 /// Real cloud and filesystem object store backed by Apache OpenDAL.
 #[derive(Clone)]
 pub struct OpenDalObjectStore {
-    pub(crate) host: Arc<goose_ir::GlobalContext>,
+    pub host: Arc<goose_ir::GlobalContext>,
     pub(crate) io: Arc<crate::IoGlobalContext>,
     pub(crate) queue: Arc<crate::io_scheduler::WeightedIoLimiter>,
     pub(crate) slots: Arc<asyncband::semaphore::Semaphore>,
     pub(crate) root_uri: Option<String>,
-    pub(crate) credentials: StorageCredentials,
+    pub credentials: StorageCredentials,
     pub(crate) client: Client,
     pub(crate) operators: Arc<Mutex<HashMap<OperatorCacheKey, (Operator, Operator)>>>,
     pub(crate) metrics: Arc<ObjectStoreMetrics>,
@@ -358,11 +358,11 @@ impl OpenDalObjectStore {
     /// [`crate::LocationPolicy::check_maintain_path`] instead of full `check_write_path`.
     /// Reserved strictly for Iceberg table maintenance (`OPTIMIZE` / `EXPIRE SNAPSHOTS` /
     /// `REWRITE MANIFESTS` / `REMOVE ORPHANS`).
-    pub(crate) fn with_credentials_for_maintain(credentials: StorageCredentials) -> Self {
+    pub fn with_credentials_for_maintain(credentials: StorageCredentials) -> Self {
         Self::with_credentials_for_maintain_for_host(ambient_host(), credentials)
     }
 
-    pub(crate) fn with_credentials_for_maintain_for_host(
+    pub fn with_credentials_for_maintain_for_host(
         host: Arc<goose_ir::GlobalContext>,
         credentials: StorageCredentials,
     ) -> Self {
@@ -373,14 +373,14 @@ impl OpenDalObjectStore {
 
     /// Creates an OpenDAL object store validated for `root_uri` and authorized for maintenance
     /// writes via [`crate::LocationPolicy::check_maintain_path`].
-    pub(crate) fn from_uri_for_maintain(
+    pub fn from_uri_for_maintain(
         root_uri: impl Into<String>,
         credentials: StorageCredentials,
     ) -> exn::Result<Self, IoError> {
         Self::from_uri_for_maintain_for_host(ambient_host(), root_uri, credentials)
     }
 
-    pub(crate) fn from_uri_for_maintain_for_host(
+    pub fn from_uri_for_maintain_for_host(
         host: Arc<goose_ir::GlobalContext>,
         root_uri: impl Into<String>,
         credentials: StorageCredentials,
@@ -740,7 +740,7 @@ impl ObjectStore for OpenDalObjectStore {
 
     fn version_lease_ttl(&self, key: &str) -> Option<std::time::Duration> {
         let parsed = parse_location_for_host(&self.host, key).ok()?;
-        if crate::goose_db::has_native_extension(parsed.rel_key.trim_end_matches('/')) {
+        if crate::has_native_extension(parsed.rel_key.trim_end_matches('/')) {
             return None;
         }
         // A query-bearing HTTP URL can have a server-enforced signature expiry.

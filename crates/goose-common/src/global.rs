@@ -1245,6 +1245,7 @@ pub mod runtime {
     pub struct GlobalServices {
         pub(crate) limits: OnceLock<RuntimeLimits>,
         pub io: Slot,
+        pub lakehouse: Slot,
         pub exec: Slot,
         pub distributed: Slot,
     }
@@ -1253,6 +1254,7 @@ pub mod runtime {
     pub struct InstanceServices {
         pub(crate) runtime: Arc<GlobalServices>,
         pub io: Slot,
+        pub lakehouse: Slot,
         pub exec: Slot,
         pub distributed: Slot,
         pub scheduler: Slot,

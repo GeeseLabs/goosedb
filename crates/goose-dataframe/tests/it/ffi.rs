@@ -1200,11 +1200,11 @@ fn c_zero_init_db_options_permits_local_paths_and_arrow_stream_is_lazy_cancellab
     use goose_io::MemoryTableSource;
     use goose_io::ScanPlanStats;
     use goose_io::TableSource;
-    use goose_io::workspace::TrustPosture;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
+    use goose_lakehouse::workspace::TrustPosture;
     use goose_vector::RowVector;
     use goose_vector::Vector;
 

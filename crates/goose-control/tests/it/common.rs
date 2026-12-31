@@ -37,7 +37,7 @@ pub fn registered_worker(control: &ControlPlane, name: &str, token: Option<&str>
     let worker = WorkerNode::start_with_storage_and_token(
         "127.0.0.1:0",
         ExecutionConfig::default().with_num_drivers(2),
-        goose_io::io_storage_provider(),
+        goose_lakehouse::io_storage_provider(),
         token.map(goose_distributed::transport::RpcAuthToken::new),
     )
     .unwrap();
@@ -57,8 +57,8 @@ pub fn local_coordinator(threads: usize, scale_out_threshold_bytes: u64) -> Cont
     })
 }
 
-pub fn workspace(dsl: &str) -> goose_io::workspace::WorkspaceSpec {
-    goose_io::workspace::WorkspaceSpec::parse(dsl).unwrap()
+pub fn workspace(dsl: &str) -> goose_lakehouse::workspace::WorkspaceSpec {
+    goose_lakehouse::workspace::WorkspaceSpec::parse(dsl).unwrap()
 }
 
 pub fn edit_workspace(control: &ControlPlane, dsl: &str) {
@@ -73,7 +73,7 @@ pub fn edit_workspace(control: &ControlPlane, dsl: &str) {
         }
     }
     control
-        .apply_workspace(&spec, goose_io::workspace::TrustPosture::TrustedHost)
+        .apply_workspace(&spec, goose_lakehouse::workspace::TrustPosture::TrustedHost)
         .unwrap();
 }
 

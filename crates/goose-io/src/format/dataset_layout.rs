@@ -58,14 +58,16 @@ pub fn is_directory_catalog_extension(ext: &str) -> bool {
         .any(|candidate| ext.eq_ignore_ascii_case(candidate))
 }
 
+/// Catalog-managed generic table pointer property marking directory ownership.
+pub const CAS_MANAGED_LOCATION_PROPERTY: &str = "goose.catalog.managed_location";
+
 /// Returns `true` when `key` is an internal catalog-managed generic table pointer property
 /// (`goose.partition_columns` or `goose.catalog.managed_location`) that must not be exposed as
 /// user `WITH (...)` metadata or overwritten via user `ALTER TABLE` / `CREATE TABLE` properties.
 pub fn is_reserved_generic_table_property(key: &str) -> bool {
     matches!(
         key,
-        CAS_PARTITION_COLUMNS_PROPERTY
-            | crate::iceberg::s3_cas_catalog::CAS_MANAGED_LOCATION_PROPERTY
+        CAS_PARTITION_COLUMNS_PROPERTY | CAS_MANAGED_LOCATION_PROPERTY
     )
 }
 
@@ -342,7 +344,7 @@ pub fn is_goose_writer_part_stem(stem: &str) -> bool {
 }
 
 /// Separate the worker and driver fields for both ownership checks and run cleanup.
-pub(crate) fn split_writer_shard(shard: &str) -> Option<(&str, &str)> {
+pub fn split_writer_shard(shard: &str) -> Option<(&str, &str)> {
     let (worker, rest) = shard.split_once("-d")?;
     let worker = match worker.split_once("-a") {
         Some((worker, id)) if id.parse::<u64>().is_ok_and(|n| n.to_string() == id) => worker,
@@ -354,7 +356,7 @@ pub(crate) fn split_writer_shard(shard: &str) -> Option<(&str, &str)> {
 
 /// Checks the canonical representation produced by `sink::new_run_id`. Caller-supplied
 /// staging IDs can be more permissive and do not establish dataset ownership.
-pub(crate) fn is_generated_run_id(id: &str) -> bool {
+pub fn is_generated_run_id(id: &str) -> bool {
     let Some((pid, rest)) = id.split_once('-') else {
         return false;
     };
@@ -712,7 +714,7 @@ pub fn detect_partition_encoding(
 /// Whether values of `written` can be appended into a text column that sampled as `sampled`
 /// without corrupting later scans. Text does not record a type, so an integer column of any
 /// compatible width samples as `Int64` / `UInt64` / `Decimal(20, 0)`, for example.
-pub(crate) fn text_column_accepts(sampled: &DataType, written: &DataType, is_jsonl: bool) -> bool {
+pub fn text_column_accepts(sampled: &DataType, written: &DataType, is_jsonl: bool) -> bool {
     use DataType as T;
     if *sampled == T::Null {
         return true;

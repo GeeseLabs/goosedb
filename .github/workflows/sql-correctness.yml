@@ -337,7 +337,7 @@ jobs:
           GOOSE_ICEBERG_FUZZ_SEEDS: "400"
         run: |
           export GOOSE_ICEBERG_FUZZ_BASE_SEED=$(( GITHUB_RUN_NUMBER * GOOSE_ICEBERG_FUZZ_SEEDS ))
-          cargo test --locked --release -p goose-io \
+          cargo test --locked --release -p goose-lakehouse \
             --test it dst_iceberg::linearizability::iceberg_v2_v3_linearizability_fuzzer -- --nocapture
 
   extended-differential-fuzzers:
@@ -358,7 +358,7 @@ jobs:
           GOOSE_FORMAT_FUZZ_SEEDS: "500"
         run: |
           export GOOSE_FORMAT_FUZZ_BASE_SEED=$(( GITHUB_RUN_NUMBER * GOOSE_FORMAT_FUZZ_SEEDS ))
-          cargo test --locked --release -p goose-io \
+          cargo test --locked --release -p goose-lakehouse \
             --test goose_db_corrupt_adversarial -- --nocapture
       - name: Distributed multi-worker topology & runtime-filter fuzz
         env:

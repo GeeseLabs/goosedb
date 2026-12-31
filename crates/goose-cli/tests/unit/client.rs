@@ -351,13 +351,14 @@ async fn oauth2_token_bounds_response_size_and_redacts_credentials() {
         }
     });
 
-    let make_creds = |endpoint: String| goose_io::iceberg::rest_client::OAuthClientCredentials {
-        client_id: "cid".into(),
-        client_secret: "csecret".into(),
-        scope: None,
-        audience: None,
-        token_endpoint: Some(endpoint),
-    };
+    let make_creds =
+        |endpoint: String| goose_lakehouse::iceberg::rest_client::OAuthClientCredentials {
+            client_id: "cid".into(),
+            client_secret: "csecret".into(),
+            scope: None,
+            audience: None,
+            token_endpoint: Some(endpoint),
+        };
 
     let oversized = fetch_oauth2_token(&make_creds(format!("http://{addr}/token")))
         .await

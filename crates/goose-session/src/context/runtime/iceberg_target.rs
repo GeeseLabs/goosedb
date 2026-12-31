@@ -18,18 +18,19 @@
 
 use std::sync::Arc;
 
-use goose_io::IcebergTableSource;
 use goose_io::IoError;
 use goose_io::credentials::StorageCredentials;
-use goose_io::iceberg::CatalogTableTarget;
-use goose_io::iceberg::rest_table::RestTable;
-use goose_io::iceberg::s3_cas_catalog::CatalogTableEntry;
-use goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
-use goose_io::iceberg::s3_cas_catalog::S3CasTableTarget;
-use goose_io::mounts::MountKind;
 use goose_ir::SinkFormat;
 use goose_ir::plan::IcebergCatalogKind;
 use goose_ir::plan::IcebergCatalogWrite;
+use goose_lakehouse::IcebergTableSource;
+use goose_lakehouse::iceberg::CatalogTableTarget;
+use goose_lakehouse::iceberg::rest_table::RestTable;
+use goose_lakehouse::iceberg::rest_table::StorageCredentialsRestExt as _;
+use goose_lakehouse::iceberg::s3_cas_catalog::CatalogTableEntry;
+use goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
+use goose_lakehouse::iceberg::s3_cas_catalog::S3CasTableTarget;
+use goose_lakehouse::mounts::MountKind;
 use goose_vector::TableSource;
 
 use crate::DataFrameError;

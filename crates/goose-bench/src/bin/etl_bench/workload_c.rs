@@ -20,9 +20,9 @@ use fastant::Instant;
 use goose_bench::BenchError;
 use goose_io::ParquetTableSource;
 use goose_io::TableSource;
-use goose_io::discover_parquet_files;
 use goose_ir::col;
 use goose_ir::lit;
+use goose_lakehouse::discover_parquet_files;
 use goose_session::SessionContext;
 use serde::Serialize;
 

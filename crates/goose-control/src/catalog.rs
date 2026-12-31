@@ -47,7 +47,7 @@ impl CatalogState {
             record.sink_options.explicit_location |=
                 self.session.table_stamp(&record.name).is_some_and(|stamp| {
                     stamp.explicit_location
-                        && goose_io::same_storage_location(&stamp.location, &record.location)
+                        && goose_lakehouse::same_storage_location(&stamp.location, &record.location)
                 });
             self.session.import_refreshed_table(
                 &record.name,
@@ -342,7 +342,7 @@ impl ControlCatalog {
             &staged,
             |location| {
                 history.read().changed_since(cursor, |path| {
-                    goose_io::same_storage_location(path, location)
+                    goose_lakehouse::same_storage_location(path, location)
                 })
             },
             None,

@@ -48,7 +48,7 @@ use crate::pread::ColumnChunkSlice;
 use crate::stage_scan::ParquetStageScan;
 
 impl ParquetTableSource {
-    pub(crate) fn from_stage_scan(
+    pub fn from_stage_scan(
         name: &str,
         scan: ParquetStageScan,
         footer_blobs: &[bytes::Bytes],

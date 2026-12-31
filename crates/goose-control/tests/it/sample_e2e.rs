@@ -161,7 +161,7 @@ fn assert_tpch_in_all_execution_modes(source: &str, prepare: impl Fn(&mut Sessio
 fn attach(ctx: &mut SessionContext, workspace: &str) {
     ctx.apply_workspace(
         &crate::common::workspace(workspace),
-        goose_io::workspace::TrustPosture::TrustedHost,
+        goose_lakehouse::workspace::TrustPosture::TrustedHost,
     )
     .unwrap();
 }
@@ -417,7 +417,7 @@ fn original_tpch_queries_match_independent_answers() {
     let mut ctx = SessionContext::new();
     ctx.apply_workspace(
         &crate::common::workspace(MOUNT_TPCH),
-        goose_io::workspace::TrustPosture::TrustedHost,
+        goose_lakehouse::workspace::TrustPosture::TrustedHost,
     )
     .unwrap();
     for number in 1..=22 {

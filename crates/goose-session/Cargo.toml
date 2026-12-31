@@ -37,6 +37,7 @@ goose-distributed = { workspace = true }
 goose-exec = { workspace = true }
 goose-io = { workspace = true }
 goose-ir = { workspace = true }
+goose-lakehouse = { workspace = true }
 goose-optimizer = { workspace = true }
 goose-sample = { workspace = true }
 goose-sql = { workspace = true }

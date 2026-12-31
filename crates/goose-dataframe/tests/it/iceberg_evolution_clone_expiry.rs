@@ -15,10 +15,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use goose_io::IcebergTableMetadata;
-use goose_io::IcebergTableSource;
-use goose_io::iceberg::expire_snapshots;
-use goose_io::iceberg::metadata::find_latest_metadata_file_with_version;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
@@ -26,6 +22,10 @@ use goose_ir::ScalarValue::Int32;
 use goose_ir::ScalarValue::Int64;
 use goose_ir::ScalarValue::Null;
 use goose_ir::variant::json::json_leaf;
+use goose_lakehouse::IcebergTableMetadata;
+use goose_lakehouse::IcebergTableSource;
+use goose_lakehouse::iceberg::expire_snapshots;
+use goose_lakehouse::iceberg::metadata::find_latest_metadata_file_with_version;
 use goose_session::SessionContext;
 
 use crate::query_rows;

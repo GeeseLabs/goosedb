@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use goose_io::auth::Principal;
-use goose_io::workspace::WorkspaceSpec;
+use goose_lakehouse::workspace::WorkspaceSpec;
 use goose_session::RuntimeContext;
 use goose_session::context::location_within_directory as within;
 

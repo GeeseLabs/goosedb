@@ -25,8 +25,8 @@ use goose_control::AuthState;
 use goose_control::BearerToken;
 use goose_control::ControlError;
 use goose_control::ControlPlane;
-use goose_io::workspace::TrustPosture as WorkspacePosture;
-use goose_io::workspace::WorkspaceSpec;
+use goose_lakehouse::workspace::TrustPosture as WorkspacePosture;
+use goose_lakehouse::workspace::WorkspaceSpec;
 
 use crate::cli::ConfigFiles;
 use crate::cli::ServeArgs;
@@ -350,7 +350,7 @@ fn extract_workspace_memory_limit(
         .host_file(path, document)
         .build();
     let _context = overlay.enter();
-    let spec = goose_io::workspace::load_from_path(
+    let spec = goose_lakehouse::workspace::load_from_path(
         path,
         selected.as_deref(),
         WorkspacePosture::TrustedHost,
@@ -403,8 +403,8 @@ pub(crate) async fn serve_workspace(
         Err(error) => error,
     };
     if !matches!(
-        goose_io::workspace::WorkspaceFormat::from_path(path),
-        Ok(goose_io::workspace::WorkspaceFormat::Toml)
+        goose_lakehouse::workspace::WorkspaceFormat::from_path(path),
+        Ok(goose_lakehouse::workspace::WorkspaceFormat::Toml)
     ) {
         return Err(error);
     }

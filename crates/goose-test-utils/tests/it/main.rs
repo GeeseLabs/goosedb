@@ -100,7 +100,7 @@ fn run_on_tcp_workers(name: &str) {
         .with_batch_size(16)
         .with_morsel_size(32);
     let workers =
-        TestWorkerCluster::with_storage(2, &worker_config, &goose_io::io_storage_provider());
+        TestWorkerCluster::with_storage(2, &worker_config, &goose_lakehouse::io_storage_provider());
     run_standard_suite(
         worker_config.with_execution_mode(ExecutionMode::DistributedTcp {
             worker_addrs: workers.addresses(),

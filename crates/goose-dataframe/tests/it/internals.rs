@@ -20,8 +20,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use goose_exec::ExecutionProfile;
-use goose_io::workspace::TableFormatSpec;
 use goose_ir::ScalarValue;
+use goose_lakehouse::workspace::TableFormatSpec;
 
 use crate::prelude::*;
 
@@ -60,7 +60,7 @@ fn explicit_parquet_readers_preserve_worker_configuration_with_and_without_hive(
             hive_partitioning
         );
         let payload = local.encode_stage_source(&[]).unwrap().unwrap();
-        let worker = goose_io::test_utils::stage_scan::decode_stage_source(
+        let worker = goose_lakehouse::test_utils::stage_scan::decode_stage_source(
             "events",
             local.schema(),
             &payload,

@@ -18,7 +18,6 @@ use std::sync::Arc;
 
 use goose_io::MemoryTableSource;
 use goose_io::TableSource;
-use goose_io::mounts::MountKind;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -27,6 +26,7 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
+use goose_lakehouse::mounts::MountKind;
 use goose_sample::SampleDataset;
 
 use crate::DataFrameError;
@@ -596,10 +596,11 @@ impl SessionContext {
                 mount.check_caller(self.caller.as_ref())?;
                 Ok(match mount.kind {
                     MountKind::Iceberg => {
-                        let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
-                            &mount.source,
-                            self.mount_credentials(mount, &mount.source)?,
-                        )?;
+                        let catalog =
+                            goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                                &mount.source,
+                                self.mount_credentials(mount, &mount.source)?,
+                            )?;
                         catalog
                             .list_all_namespaces()?
                             .into_iter()

@@ -388,13 +388,13 @@ impl ResultCache {
         crate::platform::create_private_dir(&dir, false).map_err(CliError::from_output)?;
         let dest = dir.join(format!("{job_id}.goose"));
         let staged = dir.join(format!(".{job_id}.{}.tmp", goose_io::new_run_id()));
-        let written = goose_io::write_goose_file(
+        let written = goose_lakehouse::write_goose_file(
             &staged,
             schema,
             batches,
             Default::default(),
             &[],
-            goose_io::SinkWriteMode::Overwrite,
+            goose_lakehouse::SinkWriteMode::Overwrite,
         )
         .map_err(CliError::from_io)
         .and_then(|_| {

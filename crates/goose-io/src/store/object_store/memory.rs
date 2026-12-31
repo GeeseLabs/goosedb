@@ -17,10 +17,10 @@
 use crate::IoError;
 use crate::object_store::ObjectStore;
 
-pub(crate) struct MemoryBytesStore {
-    pub(crate) key: String,
-    pub(crate) data: bytes::Bytes,
-    pub(crate) local_replay: bool,
+pub struct MemoryBytesStore {
+    pub key: String,
+    pub data: bytes::Bytes,
+    pub local_replay: bool,
 }
 
 impl ObjectStore for MemoryBytesStore {

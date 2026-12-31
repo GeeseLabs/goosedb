@@ -20,10 +20,10 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use goose_io::IcebergTableSource;
 use goose_io::TableSource;
 use goose_io::credentials::StorageCredentials;
 use goose_ir::ScalarValue;
+use goose_lakehouse::IcebergTableSource;
 use goose_session::SessionContext;
 use goose_session::SqlOutput;
 use goose_vector::ScanPlanRequest;

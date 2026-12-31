@@ -323,7 +323,7 @@ pub struct QueryOutput {
     pub pruned_row_groups: u64,
     pub plans: String,
     pub profile: Option<ProfileNodeDto>,
-    pub sink_summary: Option<goose_io::SinkCommitSummary>,
+    pub sink_summary: Option<goose_lakehouse::SinkCommitSummary>,
     pub explain_text: Option<String>,
 }
 

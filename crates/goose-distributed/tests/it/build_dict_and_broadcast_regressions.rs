@@ -36,9 +36,6 @@ use goose_exec::FastPathSet;
 use goose_exec::HashAggMode;
 use goose_exec::PhysicalPlan;
 use goose_exec::planner::BuildSide;
-use goose_io::GooseFile;
-use goose_io::GooseWriteOptions;
-use goose_io::SinkWriteMode;
 use goose_io::credentials::StorageCredentials;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
@@ -51,6 +48,9 @@ use goose_ir::Schema;
 use goose_ir::TableScanSpec;
 use goose_ir::count_star;
 use goose_ir::lit;
+use goose_lakehouse::GooseFile;
+use goose_lakehouse::GooseWriteOptions;
+use goose_lakehouse::SinkWriteMode;
 use goose_vector::AlignedBuffer;
 use goose_vector::FlatVector;
 use goose_vector::IoError;
@@ -450,12 +450,15 @@ fn native_goose_small_dim_join_preserves_static_broadcast_and_rejects_skewed_bui
     let mut w1 = WorkerNode::start_with_storage(
         "127.0.0.1:0",
         w_cfg.clone(),
-        goose_io::io_storage_provider(),
+        goose_lakehouse::io_storage_provider(),
     )
     .unwrap();
-    let mut w2 =
-        WorkerNode::start_with_storage("127.0.0.1:0", w_cfg, goose_io::io_storage_provider())
-            .unwrap();
+    let mut w2 = WorkerNode::start_with_storage(
+        "127.0.0.1:0",
+        w_cfg,
+        goose_lakehouse::io_storage_provider(),
+    )
+    .unwrap();
     let addrs = vec![w1.addr(), w2.addr()];
     let coord = Coordinator::default();
 
@@ -888,12 +891,15 @@ fn work_lease_mode_a_stripe_listing_below_threshold_skips_mode_b() {
     let mut w1 = WorkerNode::start_with_storage(
         "127.0.0.1:0",
         w_cfg.clone(),
-        goose_io::io_storage_provider(),
+        goose_lakehouse::io_storage_provider(),
     )
     .unwrap();
-    let mut w2 =
-        WorkerNode::start_with_storage("127.0.0.1:0", w_cfg, goose_io::io_storage_provider())
-            .unwrap();
+    let mut w2 = WorkerNode::start_with_storage(
+        "127.0.0.1:0",
+        w_cfg,
+        goose_lakehouse::io_storage_provider(),
+    )
+    .unwrap();
     let addrs = vec![w1.addr(), w2.addr()];
 
     let mut cat: HashMap<String, Arc<dyn TableSource>> = HashMap::new();

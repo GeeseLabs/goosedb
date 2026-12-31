@@ -20,9 +20,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(crate) use codec::encode_table_function_uri;
-use goose_io::BuiltinFileFormat;
-use goose_io::IcebergTableSource;
 use goose_io::TableSource;
+use goose_lakehouse::BuiltinFileFormat;
+use goose_lakehouse::IcebergTableSource;
 
 use crate::context::SessionContext;
 use crate::error::DataFrameError;
@@ -50,7 +50,7 @@ impl SessionContext {
         if self
             .runtime
             .workspace_posture()
-            .is_some_and(|p| *p != goose_io::workspace::TrustPosture::TrustedHost)
+            .is_some_and(|p| *p != goose_lakehouse::workspace::TrustPosture::TrustedHost)
         {
             exn::bail!(goose_io::IoError::access_denied(
                 "Untrusted workspaces cannot use stdin"
@@ -87,7 +87,8 @@ impl SessionContext {
             if let Some(source) = self.mounted_table(name)? {
                 return Ok(Some(source));
             }
-            if !goose_io::looks_like_data_location_with_registry(name, &self.format_registry) {
+            if !goose_lakehouse::looks_like_data_location_with_registry(name, &self.format_registry)
+            {
                 return Ok(None);
             }
         }
@@ -121,7 +122,7 @@ impl SessionContext {
             ));
         }
         self.location_policy().check_read_path(location)?;
-        goose_io::open_any_location_with_registry(
+        goose_lakehouse::open_any_location_with_registry(
             name,
             location,
             self.credentials_for_location(location)?,
@@ -139,7 +140,7 @@ impl SessionContext {
         let _context = self.enter_context();
         let location = location.trim();
         self.location_policy().check_read_path(location)?;
-        goose_io::open_with_format(
+        goose_lakehouse::open_with_format(
             name,
             location,
             format,
@@ -258,7 +259,7 @@ impl SessionContext {
             Some(codec::parse_scan_uri_options("parquet", query, name)?.uri)
         } else if !name.starts_with("goose_scan://")
             && self.runtime.name_parts(name).is_none()
-            && goose_io::looks_like_data_location_with_registry(name, &self.format_registry)
+            && goose_lakehouse::looks_like_data_location_with_registry(name, &self.format_registry)
         {
             Some(name.to_owned())
         } else {
@@ -327,10 +328,12 @@ impl SessionContext {
         let matches = |location: &str| {
             cached
                 .snapshot_metadata_location()
-                .is_some_and(|old| goose_io::same_storage_location(old, location))
+                .is_some_and(|old| goose_lakehouse::same_storage_location(old, location))
         };
         let current: Option<Arc<dyn TableSource>> = match self.runtime.name_parts(name) {
-            Some(mounted) if mounted.mount.kind == goose_io::mounts::MountKind::IcebergRest => {
+            Some(mounted)
+                if mounted.mount.kind == goose_lakehouse::mounts::MountKind::IcebergRest =>
+            {
                 match self.mounted_iceberg_metadata_location(name)? {
                     Some((location, _)) if matches(&location) => Some(cached.clone()),
                     Some((location, credentials)) => Some(Arc::new(
@@ -339,9 +342,9 @@ impl SessionContext {
                     None => None,
                 }
             }
-            Some(mounted) if mounted.mount.kind == goose_io::mounts::MountKind::Iceberg => {
+            Some(mounted) if mounted.mount.kind == goose_lakehouse::mounts::MountKind::Iceberg => {
                 let mount = mounted.mount;
-                let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                let catalog = goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
                     &mount.source,
                     self.mount_credentials(mount, &mount.source)?,
                 )?;
@@ -443,18 +446,18 @@ impl SessionContext {
         if kind == "iceberg"
             && let Some(selector) = params
                 .as_of_timestamp_ms
-                .map(goose_io::IcebergSnapshotSelector::TimestampMs)
+                .map(goose_lakehouse::IcebergSnapshotSelector::TimestampMs)
                 .or_else(|| {
                     params
                         .branch
                         .clone()
-                        .map(goose_io::IcebergSnapshotSelector::Branch)
+                        .map(goose_lakehouse::IcebergSnapshotSelector::Branch)
                 })
                 .or_else(|| {
                     params
                         .tag
                         .clone()
-                        .map(goose_io::IcebergSnapshotSelector::Tag)
+                        .map(goose_lakehouse::IcebergSnapshotSelector::Tag)
                 })
         {
             return self.open_iceberg_time_travel_scan(canonical_name, &params.uri, selector);

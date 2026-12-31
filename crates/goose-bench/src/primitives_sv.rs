@@ -29,11 +29,9 @@ use goose_exec::execute_physical_plan;
 use goose_exec::expr_compile::CompiledProgram;
 use goose_exec::expr_compile::ExprCompiler;
 use goose_io::AdaptiveEncoderConfig;
-use goose_io::DriverSinkWriter;
 use goose_io::EarlyPredicate;
 use goose_io::IoError;
 use goose_io::ParquetTableSource;
-use goose_io::SinkConfig;
 use goose_io::SinkDriverWriter;
 use goose_io::test_utils::parquet_reader::CachedParquetFileTestExt;
 use goose_io::test_utils::parquet_reader::bloom;
@@ -49,6 +47,8 @@ use goose_ir::Schema;
 use goose_ir::col;
 use goose_ir::lit;
 use goose_ir::scalar_fn;
+use goose_lakehouse::DriverSinkWriter;
+use goose_lakehouse::SinkConfig;
 use goose_session::SessionContext;
 use goose_test_utils::fixtures::SplitMixRng;
 use goose_test_utils::fixtures::TestDir;
@@ -374,7 +374,7 @@ impl ParquetAdaptiveScanBench {
         let dir = TestDir::new("sample");
         let data = self.data.slice(0, BATCH);
         let path = dir.join("sample.parquet");
-        let stage = goose_io::staging_dir_for(&path, "bench");
+        let stage = goose_lakehouse::staging_dir_for(&path, "bench");
         let mut writer =
             DriverSinkWriter::new(SinkConfig::new(path), (*data.schema).clone(), &stage, 0, 0)
                 .unwrap();
@@ -397,7 +397,7 @@ impl ParquetAdaptiveScanBench {
         writer.write_batch(&data).unwrap();
         let outcome = writer.finish().unwrap();
         let elapsed = start.elapsed();
-        goose_io::cleanup_staging_dir(&stage);
+        goose_lakehouse::cleanup_staging_dir(&stage);
         let report = outcome.staged_files[0]
             .encode_report
             .as_ref()

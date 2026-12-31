@@ -15,23 +15,23 @@
 use std::path::Path;
 
 use goose_exec::ExecutionConfig;
-use goose_io::IcebergTableMetadata;
-use goose_io::IcebergTableSource;
 use goose_io::OpenDalObjectStore;
 use goose_io::TableSource;
 use goose_io::credentials::StorageCredentials;
-use goose_io::iceberg::manifest::read_manifest_file_from_store;
-use goose_io::iceberg::manifest::read_manifest_list_from_store;
-use goose_io::iceberg::manifest::write_manifest_file_to_bytes;
-use goose_io::iceberg::manifest::write_manifest_list_to_bytes;
-use goose_io::iceberg::metadata::find_latest_metadata_location_in_store;
-use goose_io::iceberg::metadata::resolve_iceberg_location;
-use goose_io::workspace::TrustPosture;
 use goose_ir::ScalarValue;
 use goose_ir::ScalarValue::*;
 use goose_ir::col;
 use goose_ir::lit;
 use goose_ir::plan::IcebergTemporalType;
+use goose_lakehouse::IcebergTableMetadata;
+use goose_lakehouse::IcebergTableSource;
+use goose_lakehouse::iceberg::manifest::read_manifest_file_from_store;
+use goose_lakehouse::iceberg::manifest::read_manifest_list_from_store;
+use goose_lakehouse::iceberg::manifest::write_manifest_file_to_bytes;
+use goose_lakehouse::iceberg::manifest::write_manifest_list_to_bytes;
+use goose_lakehouse::iceberg::metadata::find_latest_metadata_location_in_store;
+use goose_lakehouse::iceberg::metadata::resolve_iceberg_location;
+use goose_lakehouse::workspace::TrustPosture;
 use goose_session::SessionContext;
 use goose_session::SqlOutput;
 
@@ -654,9 +654,9 @@ fn check_read_only_specs(root: &str) {
         // Keep the data under the original spec and activate an unsupported spec.
         metadata
             .partition_specs
-            .push(goose_io::iceberg::metadata::PartitionSpec {
+            .push(goose_lakehouse::iceberg::metadata::PartitionSpec {
                 spec_id: 1,
-                fields: vec![goose_io::iceberg::metadata::PartitionField {
+                fields: vec![goose_lakehouse::iceberg::metadata::PartitionField {
                     source_id: Some(1),
                     source_ids: None,
                     field_id: 1001,
@@ -668,7 +668,7 @@ fn check_read_only_specs(root: &str) {
         metadata
             .extra
             .insert("last-partition-id".into(), 1001.into());
-        let (_, path) = goose_io::iceberg::metadata::find_latest_metadata_file_with_version(
+        let (_, path) = goose_lakehouse::iceberg::metadata::find_latest_metadata_file_with_version(
             &Path::new(&location).join("metadata"),
         )
         .unwrap();

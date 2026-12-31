@@ -18,14 +18,14 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use goose_io::test_utils::sink::lock::lock_sink_target;
-use goose_io::workspace::CatalogSpec;
-use goose_io::workspace::TrustPosture;
-use goose_io::workspace::WorkspaceSpec;
 use goose_ir::ErrorCode;
 use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
 use goose_ir::TenantTag;
+use goose_lakehouse::test_utils::sink::lock::lock_sink_target;
+use goose_lakehouse::workspace::CatalogSpec;
+use goose_lakehouse::workspace::TrustPosture;
+use goose_lakehouse::workspace::WorkspaceSpec;
 use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::SelectivityVector;
@@ -229,7 +229,7 @@ fn catalog_discovery_across_mounts_and_private_session_tables() {
     spec.catalogs.insert(
         "files".into(),
         CatalogSpec::from_location(
-            goose_io::mounts::MountKind::Directory,
+            goose_lakehouse::mounts::MountKind::Directory,
             folder.to_string_lossy().into_owned(),
         )
         .unwrap(),
@@ -1445,7 +1445,7 @@ fn untrusted_project_posture_confines_local_reads_and_blocks_writes_in_database_
 
     // Workspace omits `defaults.read_only` (`None`); `UntrustedProject` must confine reads
     // to `project` and reject both outside reads and any write/COPY.
-    let spec = goose_io::workspace::WorkspaceSpec::parse(
+    let spec = goose_lakehouse::workspace::WorkspaceSpec::parse(
         r#"
 [tables.inside]
 uri = "./inside.csv"
@@ -1456,7 +1456,7 @@ uri = "./inside.csv"
         ":memory:",
         DatabaseOptions::new()
             .with_workspace_spec(spec)
-            .with_trust_posture(goose_io::workspace::TrustPosture::UntrustedProject {
+            .with_trust_posture(goose_lakehouse::workspace::TrustPosture::UntrustedProject {
                 root: project.clone(),
             }),
     )
@@ -1496,7 +1496,7 @@ uri = "./inside.csv"
     let db_wh = Database::open(
         wh_dir.to_str().unwrap(),
         DatabaseOptions::new().with_trust_posture(
-            goose_io::workspace::TrustPosture::UntrustedProject {
+            goose_lakehouse::workspace::TrustPosture::UntrustedProject {
                 root: project.clone(),
             },
         ),
@@ -1562,7 +1562,7 @@ fn location_policy_remote_denials_survive_aliases_percent_encoding_and_workspace
     let mut ctx = goose_session::SessionContext::new()
         .with_location_policy(policy)
         .with_restricted_runtime(true);
-    let override_spec = goose_io::workspace::WorkspaceSpec::parse(
+    let override_spec = goose_lakehouse::workspace::WorkspaceSpec::parse(
         r#"
 [views.v]
 sql = "SELECT 1 AS a"
@@ -1571,7 +1571,7 @@ sql = "SELECT 1 AS a"
     .unwrap();
     ctx.apply_workspace(
         &override_spec,
-        goose_io::workspace::TrustPosture::RemoteUntrusted,
+        goose_lakehouse::workspace::TrustPosture::RemoteUntrusted,
     )
     .unwrap();
     assert!(

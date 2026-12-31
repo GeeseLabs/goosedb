@@ -31,7 +31,7 @@ use goose_ir::parse_date32;
 
 use crate::IoError;
 use crate::credentials::StorageCredentials;
-pub(crate) use crate::dataset_layout::HIVE_DEFAULT_PARTITION;
+pub use crate::dataset_layout::HIVE_DEFAULT_PARTITION;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::is_remote_uri;
 use crate::opendal_store::local_path_from_location;
@@ -219,7 +219,7 @@ pub fn is_text_data_extension(path: &str) -> bool {
     crate::text_source::TextFormat::from_location(path).is_some()
 }
 
-pub(crate) fn data_path(path: &str) -> &str {
+pub fn data_path(path: &str) -> &str {
     if is_remote_uri(path)
         || path
             .get(..7)
@@ -508,7 +508,7 @@ where
     expand_with_listed_sizes(locations, credentials, ext_filter, None)
 }
 
-pub(crate) fn expand_with_listed_sizes<F>(
+pub fn expand_with_listed_sizes<F>(
     locations: &[String],
     credentials: &StorageCredentials,
     ext_filter: Option<F>,
@@ -985,7 +985,7 @@ pub(crate) fn discover_hive_partitions_with_overrides(
     })
 }
 
-pub(crate) fn parse_hive_timestamp_micros(raw: &str) -> Option<i64> {
+pub fn parse_hive_timestamp_micros(raw: &str) -> Option<i64> {
     let (date_part, time_part) = raw.split_once(' ').or_else(|| raw.split_once('T'))?;
     let days = parse_date32(date_part).ok()?;
     let (hms, frac_opt) = match time_part.split_once('.') {
@@ -1068,7 +1068,10 @@ pub(crate) fn parse_typed_hive_value(raw: &str, dt: &DataType) -> Option<ScalarV
             .or_else(|| raw.parse::<i64>().ok())
             .map(ScalarValue::TimestampMicros)?,
         DataType::Utf8 => ScalarValue::Utf8(raw.to_owned()),
-        DataType::Binary => crate::sink::parse_partition_string_to_scalar(raw, dt).ok()?,
+        DataType::Binary => raw
+            .strip_prefix(r"\x")
+            .and_then(|hex| goose_ir::types::decode_hex(hex).ok())
+            .map(ScalarValue::Binary)?,
         DataType::Variant => goose_ir::variant::parse_json(raw)
             .or_else(|_| goose_ir::variant::parse_json(&serde_json::json!(raw).to_string()))
             .map(ScalarValue::Variant)

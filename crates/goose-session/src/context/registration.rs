@@ -18,13 +18,13 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use goose_io::IcebergTableSource;
 use goose_io::MemoryTableSource;
 use goose_io::ParquetTableSource;
 use goose_io::TableSource;
 use goose_io::credentials::StorageCredentials;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
+use goose_lakehouse::IcebergTableSource;
 use goose_sql::SinkTableTarget;
 use goose_vector::RowVector;
 use goose_vector::source::TableStorage;
@@ -165,13 +165,13 @@ impl SessionContext {
         let ownership = storage_ownership(source.storage(), directory_root);
         // A file list or glob grants no write authority over its parent.
         let target = target.filter(|target| match &ownership {
-            TableStorageOwnership::Directory { location } => goose_io::same_storage_location(location, &target.path),
-            TableStorageOwnership::Files { paths } => matches!(paths.as_slice(), [file] if goose_io::same_storage_location(file, &target.path)),
+            TableStorageOwnership::Directory { location } => goose_lakehouse::same_storage_location(location, &target.path),
+            TableStorageOwnership::Files { paths } => matches!(paths.as_slice(), [file] if goose_lakehouse::same_storage_location(file, &target.path)),
             // Explicit registration permits appending to a directory of named files.
             // It does not establish exclusive ownership for replacement or purge.
             TableStorageOwnership::PinnedOrExternal { .. } => directory_root.is_some_and(|root| {
-                goose_io::same_storage_location(root, &target.path)
-                    && goose_io::is_parquet_layout(root, source.keys()).unwrap_or(false)
+                goose_lakehouse::same_storage_location(root, &target.path)
+                    && goose_lakehouse::is_parquet_layout(root, source.keys()).unwrap_or(false)
             }),
             TableStorageOwnership::Memory => false,
         });
@@ -464,7 +464,7 @@ impl SessionContext {
 
     fn reader_covers(target: &SinkTableTarget, location: &str) -> bool {
         crate::context::location_within_directory(&target.path, location)
-            || goose_io::same_storage_location(&target.path, location)
+            || goose_lakehouse::same_storage_location(&target.path, location)
     }
 
     fn affected_mounts<'a>(&'a self, location: &'a str) -> impl Iterator<Item = String> + 'a {
@@ -637,7 +637,7 @@ impl SessionContext {
                         .get(name)
                         .zip(shared.sink_targets.get(name))
                         .is_some_and(|(prev, curr)| {
-                            goose_io::same_storage_location(&prev.path, &curr.path)
+                            goose_lakehouse::same_storage_location(&prev.path, &curr.path)
                         }))
             {
                 shared.unregister_table(name);
@@ -845,7 +845,7 @@ impl SessionContext {
         let credentials = self
             .credentials_for_location(&location)
             .map_err(DataFrameError::from_io)?;
-        let source = goose_io::open_with_format(
+        let source = goose_lakehouse::open_with_format(
             &name_s,
             &location,
             "goose",
@@ -893,7 +893,7 @@ fn storage_ownership(storage: TableStorage<'_>, root: Option<&str>) -> TableStor
         | TableStorage::Tsv(keys)
         | TableStorage::Jsonl(keys) => {
             let Some(location) =
-                root.filter(|root| goose_io::is_dedicated_dir_location(root, keys))
+                root.filter(|root| goose_lakehouse::is_dedicated_dir_location(root, keys))
             else {
                 return TableStorageOwnership::Files {
                     paths: keys.to_vec(),
@@ -902,9 +902,9 @@ fn storage_ownership(storage: TableStorage<'_>, root: Option<&str>) -> TableStor
             let owned = match storage {
                 TableStorage::Goose(_) => true,
                 TableStorage::Parquet { .. } => {
-                    goose_io::is_parquet_dataset(location, keys).unwrap_or(false)
+                    goose_lakehouse::is_parquet_dataset(location, keys).unwrap_or(false)
                 }
-                _ => goose_io::is_text_dataset(location, keys, storage.format_name())
+                _ => goose_lakehouse::is_text_dataset(location, keys, storage.format_name())
                     .unwrap_or(false),
             };
             if !owned {
@@ -945,14 +945,18 @@ pub(crate) fn directory_sink_target(
             SinkFormat::Iceberg
         }
         TableStorage::Parquet { keys, .. }
-            if goose_io::is_dedicated_dir_location(&table.location, keys) =>
+            if goose_lakehouse::is_dedicated_dir_location(&table.location, keys) =>
         {
             SinkFormat::Parquet
         }
-        TableStorage::Csv(keys) if goose_io::is_dedicated_dir_location(&table.location, keys) => {
+        TableStorage::Csv(keys)
+            if goose_lakehouse::is_dedicated_dir_location(&table.location, keys) =>
+        {
             SinkFormat::Csv
         }
-        TableStorage::Jsonl(keys) if goose_io::is_dedicated_dir_location(&table.location, keys) => {
+        TableStorage::Jsonl(keys)
+            if goose_lakehouse::is_dedicated_dir_location(&table.location, keys) =>
+        {
             SinkFormat::Jsonl
         }
         _ => return Ok(None),
@@ -982,7 +986,7 @@ fn append_target(
 }
 
 fn same_sink_target(a: &SinkTableTarget, b: &SinkTableTarget) -> bool {
-    goose_io::same_storage_location(&a.path, &b.path)
+    goose_lakehouse::same_storage_location(&a.path, &b.path)
         && a.format == b.format
         && a.partition_by == b.partition_by
         && a.options == b.options

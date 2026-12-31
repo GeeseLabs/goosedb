@@ -433,12 +433,12 @@ fn local_query_manifest_declares_float_tolerances_explicitly() {
 fn local_query_manifest_runs_goose_format_and_verifies_file_size() {
     use std::sync::Arc;
 
-    use goose_io::GooseFileWriter;
-    use goose_io::GooseSortKey;
-    use goose_io::GooseWriteOptions;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::Schema;
+    use goose_lakehouse::GooseFileWriter;
+    use goose_lakehouse::GooseSortKey;
+    use goose_lakehouse::GooseWriteOptions;
     use goose_vector::AlignedBuffer;
     use goose_vector::FlatVector;
     use goose_vector::RowVector;
@@ -469,7 +469,7 @@ fn local_query_manifest_runs_goose_format_and_verifies_file_size() {
         &schema,
         GooseWriteOptions::default(),
         &[GooseSortKey::asc("id")],
-        goose_io::sink::SinkWriteMode::Overwrite,
+        goose_lakehouse::sink::SinkWriteMode::Overwrite,
     )
     .unwrap();
     writer.write_batch(&batch).unwrap();

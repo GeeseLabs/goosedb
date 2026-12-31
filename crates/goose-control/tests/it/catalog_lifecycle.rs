@@ -269,6 +269,6 @@ read_only=false"#,
         .filter(|p| p.ends_with(".goose"))
         .collect();
     assert!(!parts.is_empty());
-    let file = goose_io::GooseFile::open_location(&parts[0], Default::default()).unwrap();
+    let file = goose_lakehouse::GooseFile::open_location(&parts[0], Default::default()).unwrap();
     assert_eq!(file.total_rows(), 1);
 }

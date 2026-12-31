@@ -85,7 +85,7 @@ fn directory_warehouse_goose_tables_repl_commands_and_scripts_share_storage() {
         .filter(|p| p.ends_with(".goose"))
         .collect();
     assert!(!parts.is_empty());
-    let file = goose_io::GooseFile::open_location(&parts[0], Default::default()).unwrap();
+    let file = goose_lakehouse::GooseFile::open_location(&parts[0], Default::default()).unwrap();
     assert_eq!(file.write_options().stripe_rows, Some(2));
     assert_eq!(
         file.write_options().column_options["id"]

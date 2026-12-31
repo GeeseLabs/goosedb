@@ -20,10 +20,20 @@ use bytes::Bytes;
 
 use crate::HttpUrlPolicy;
 use crate::IoError;
-use crate::format_spi::validate_driver_name;
 use crate::stage_scan::CUSTOM_STAGE_SCAN;
 use crate::stage_scan::STAGE_HEADER_LEN;
 use crate::stage_scan::stage_scan_header;
+
+pub fn validate_driver_name(name: &str) -> exn::Result<(), IoError> {
+    if !goose_ir::SinkFormat::from_str_or_custom(name)
+        .is_ok_and(|format| format.custom_driver() == Some(name))
+    {
+        exn::bail!(IoError::invalid_sql(
+            "Invalid or reserved format driver name"
+        ));
+    }
+    Ok(())
+}
 
 const MAX_CUSTOM_DRIVER_NAME_LEN: usize = 64;
 pub const MAX_CUSTOM_LOCATION_LEN: usize = 16 * 1024;

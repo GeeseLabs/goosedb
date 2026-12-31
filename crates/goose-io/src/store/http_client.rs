@@ -123,7 +123,7 @@ pub async fn http_request_with_timeout_in(
 }
 
 /// Catalog and credential requests can complete while data transfer slots are saturated.
-pub(crate) async fn catalog_request(
+pub async fn catalog_request(
     method: &str,
     url: &str,
     body: Option<&[u8]>,
@@ -144,7 +144,7 @@ pub(crate) async fn catalog_request(
     .await
 }
 
-pub(crate) async fn catalog_request_in(
+pub async fn catalog_request_in(
     io: &crate::IoGlobalContext,
     method: &str,
     url: &str,
@@ -346,7 +346,7 @@ pub async fn http_post_json<T: Serialize>(
     http_request("POST", url, Some(&body), &[("Accept", "application/json")]).await
 }
 
-pub(crate) fn validate_http_url(url: &str) -> exn::Result<Url, IoError> {
+pub fn validate_http_url(url: &str) -> exn::Result<Url, IoError> {
     if !url.bytes().all(|b| b.is_ascii_graphic()) || url.contains('#') {
         return Err(exn::Exn::new(IoError::invalid_sql(
             "Invalid characters in HTTP URL",

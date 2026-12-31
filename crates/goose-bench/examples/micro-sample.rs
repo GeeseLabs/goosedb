@@ -27,8 +27,8 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use goose_exec::ExecutionConfig;
-use goose_io::workspace::TrustPosture;
 use goose_ir::ScalarValue;
+use goose_lakehouse::workspace::TrustPosture;
 use goose_session::SessionContext;
 use goose_session::SqlOutput;
 use goose_test_utils::comparison::canonical_text;

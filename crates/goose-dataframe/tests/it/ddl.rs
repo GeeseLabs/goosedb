@@ -167,7 +167,7 @@ fn read_only_mount_rejects_named_ddl_and_sink_at_unrelated_locations() {
 type="directory"
 uri="/unused/catalog"
 read_only=true"#,
-            goose_io::workspace::TrustPosture::TrustedHost,
+            goose_lakehouse::workspace::TrustPosture::TrustedHost,
         )
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -210,7 +210,7 @@ fn read_only_remote_mount_rejects_every_spelling_of_its_locations() {
 type="directory"
 uri="s3://corp/ro"
 read_only=true"#,
-            goose_io::workspace::TrustPosture::TrustedHost,
+            goose_lakehouse::workspace::TrustPosture::TrustedHost,
         )
         .unwrap();
     for location in [

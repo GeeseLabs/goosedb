@@ -20,13 +20,7 @@ use std::sync::atomic::Ordering;
 use goose_exec::MemoryPool;
 use goose_exec::MemoryReservation;
 use goose_exec::pool::MorselThreadPool;
-use goose_io::IcebergTableSource;
-use goose_io::IcebergTableWriter;
 use goose_io::credentials::StorageCredentials;
-use goose_io::iceberg::CatalogTableTarget;
-use goose_io::iceberg::DmlStagingMetadata;
-use goose_io::iceberg::IcebergDmlRequest;
-use goose_io::iceberg::is_retryable_physical_replace_conflict;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
@@ -36,6 +30,12 @@ use goose_ir::plan::IcebergCatalogWrite;
 use goose_ir::transform_expr_up_infallible;
 use goose_ir::transform_plan_exprs_infallible;
 use goose_ir::transform_plan_up_infallible;
+use goose_lakehouse::IcebergTableSource;
+use goose_lakehouse::IcebergTableWriter;
+use goose_lakehouse::iceberg::CatalogTableTarget;
+use goose_lakehouse::iceberg::DmlStagingMetadata;
+use goose_lakehouse::iceberg::IcebergDmlRequest;
+use goose_lakehouse::iceberg::is_retryable_physical_replace_conflict;
 use goose_sql::ExplainOptions;
 use goose_vector::DecodedRow;
 use goose_vector::FlatVector;
@@ -505,7 +505,10 @@ impl SessionContext {
         if !is_explain
             && let Some(key) = self.commit_idempotency_key.as_deref()
             && let Some((deleted, inserted, affected)) =
-                goose_io::iceberg::IcebergDmlReport::idempotent_counts(live_src.snapshots(), key)
+                goose_lakehouse::iceberg::IcebergDmlReport::idempotent_counts(
+                    live_src.snapshots(),
+                    key,
+                )
         {
             let affected_rows = affected.unwrap_or(match kind {
                 DmlKind::Delete => deleted,
@@ -556,8 +559,10 @@ impl SessionContext {
             target_alias: &target_alias,
             subquery_alias: &subquery_alias,
         };
-        let (rewritten_plan, self_ref_matches, rebound_schemas) =
-            rebind_dml_scans(plan, &rebind_ctx, |scan_name| {
+        let (rewritten_plan, self_ref_matches, rebound_schemas) = rebind_dml_scans(
+            plan,
+            &rebind_ctx,
+            |scan_name| {
                 // Never rebind explicit table-function / time-travel / metadata scans.
                 if scan_name.starts_with("goose_scan://") {
                     return false;
@@ -570,7 +575,7 @@ impl SessionContext {
                         && matches!(
                             src.storage(),
                             goose_vector::source::TableStorage::Iceberg { location, .. }
-                                if goose_io::same_storage_location(location, &target_loc_for_match)
+                                if goose_lakehouse::same_storage_location(location, &target_loc_for_match)
                         );
                 }
                 self.runtime_mount_for_table(scan_name).is_some()
@@ -579,9 +584,13 @@ impl SessionContext {
                         .ok()
                         .flatten()
                         .is_some_and(|other| {
-                            goose_io::same_storage_location(&other.location, &target_loc_for_match)
+                            goose_lakehouse::same_storage_location(
+                                &other.location,
+                                &target_loc_for_match,
+                            )
                         })
-            })?;
+            },
+        )?;
 
         let live_schema_id = live_src.current_schema_id();
         let live_schema = goose_vector::TableSource::schema(&live_src);
@@ -894,7 +903,7 @@ impl SessionContext {
                 meta.schema(),
                 &partition_by,
                 &files,
-                goose_io::SinkWriteMode::Append,
+                goose_lakehouse::SinkWriteMode::Append,
                 &writer_opts,
                 &target.credentials,
             )

@@ -15,7 +15,7 @@
 //! Cooperative, batch-at-a-time Parquet morsel state machine ([`MorselBatchCursor`]).
 //!
 //! Unlike monolithic `read_morsel_streaming` (which decodes an entire RowGroup morsel and blocks
-//! executor OS threads on `run_io` during two-phase late materialization), [`ParquetMorselCursor`]
+//! executor OS threads on `run_io` during two-phase late materialization), `ParquetMorselCursor`
 //! advances one `RowVector` batch per [`MorselBatchCursor::poll_next_batch`] step and yields
 //! [`MorselPoll::PendingIo`] with a race-free [`goose_vector::IoWakeSignal`] whenever remote
 //! column/page bytes are still in flight on `goose-io`.
@@ -114,7 +114,7 @@ impl MorselBatchCursor for VecBatchCursor {
 
 struct NestedCursor {
     reader: goose_parquet::variant::ArrowDecoder,
-    deletes: Option<Arc<roaring::RoaringTreemap>>,
+    deletes: Option<Arc<dyn crate::table_source::RowDeleteMask>>,
     pending: Option<(RowVector, usize, EvalScratchGuard)>,
     max_window_bytes: usize,
     release: TicketReleaseOnDrop,
@@ -172,7 +172,9 @@ impl MorselBatchCursor for ZeroColumnCursor {
             if let Some(del_set) = &self.morsel.delete_positions {
                 let batch_file_start = self.morsel.rg_file_row_offset
                     + (self.morsel.start_row_in_rg + self.offset) as u64;
-                if let Some(sel) = build_delete_selectivity(chunk, batch_file_start, del_set) {
+                if let Some(sel) =
+                    build_delete_selectivity(chunk, batch_file_start, del_set.as_ref())
+                {
                     batch = batch.with_selection(sel);
                 }
             }
@@ -211,7 +213,7 @@ impl MorselBatchCursor for AlignedParquetCursor {
     }
 }
 
-pub(crate) fn open_parquet_or_hive_cursor(
+pub fn open_parquet_or_hive_cursor(
     morsel: &IoMorsel,
     local_prefetched: Option<HashMap<usize, ColumnChunkSlice>>,
     local_uring: Option<Arc<Mutex<crate::uring::PooledUring>>>,
@@ -368,7 +370,7 @@ pub(crate) fn open_planned_parquet_cursor_in(
                 &morsel,
                 &goose_parquet::variant::ArrowReadSpec {
                     metadata: &meta,
-                    cache: arrow_cache.map(|cache| &cache.inner),
+                    cache: arrow_cache,
                     proj_indices: &proj_indices,
                     proj_schema: &proj_schema,
                     batch_size: b_size,

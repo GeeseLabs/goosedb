@@ -78,6 +78,7 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "goose-exec",
             "goose-io",
             "goose-ir",
+            "goose-lakehouse",
             "goose-session",
             "goose-test-utils",
             "goose-vector",
@@ -97,6 +98,7 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "goose-exec",
             "goose-io",
             "goose-ir",
+            "goose-lakehouse",
             "goose-session",
             "goose-vector",
             "libc",
@@ -124,6 +126,7 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "goose-exec",
             "goose-io",
             "goose-ir",
+            "goose-lakehouse",
             "goose-optimizer",
             "goose-sample",
             "goose-session",
@@ -141,6 +144,7 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "goose-exec",
             "goose-io",
             "goose-ir",
+            "goose-lakehouse",
             "goose-session",
             "goose-sql",
             "goose-vector",
@@ -203,16 +207,11 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "bytes",
             "cache2",
             "crc32fast",
-            "datasketches",
             "exn",
             "fastant",
             "flate2",
             "futures-core",
-            "goose-format",
             "goose-function",
-            "goose-iceberg-catalog",
-            "goose-iceberg-spec",
-            "goose-iceberg-workspace",
             "goose-ir",
             "goose-parquet",
             "goose-sample",
@@ -232,14 +231,10 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "reqsign-aws-v4",
             "reqsign-core",
             "reqwest",
-            "roaring",
-            "schemars",
             "serde",
             "serde_json",
             "snap",
-            "tempfile",
             "tokio",
-            "toml",
             "zstd",
         ]),
         "goose-ir" => Some(&[
@@ -249,6 +244,49 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "goose-variant",
             "rkyv",
             "stacksafe",
+        ]),
+        "goose-lakehouse" => Some(&[
+            "arrow-array",
+            "arrow-buffer",
+            "arrow-schema",
+            "asyncband",
+            "aws-lc-rs",
+            "base64",
+            "blake3",
+            "bytes",
+            "crc32fast",
+            "datasketches",
+            "exn",
+            "fastant",
+            "flate2",
+            "goose-format",
+            "goose-function",
+            "goose-iceberg-catalog",
+            "goose-iceberg-spec",
+            "goose-iceberg-workspace",
+            "goose-io",
+            "goose-ir",
+            "goose-parquet",
+            "goose-sample",
+            "goose-vector",
+            "http",
+            "jiff",
+            "libc",
+            "log",
+            "lz4_flex",
+            "parking_lot",
+            "parquet",
+            "quick-xml",
+            "reqsign-aws-v4",
+            "reqsign-core",
+            "reqwest",
+            "roaring",
+            "schemars",
+            "serde",
+            "serde_json",
+            "tempfile",
+            "toml",
+            "zstd",
         ]),
         "goose-optimizer" => Some(&["goose-function", "goose-ir", "stacksafe"]),
         "goose-parquet" => Some(&[
@@ -273,6 +311,7 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "goose-exec",
             "goose-io",
             "goose-ir",
+            "goose-lakehouse",
             "goose-optimizer",
             "goose-sample",
             "goose-sql",
@@ -296,6 +335,7 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "goose-function",
             "goose-io",
             "goose-ir",
+            "goose-lakehouse",
             "goose-session",
             "goose-sql",
             "goose-test-kit",
@@ -345,6 +385,7 @@ pub fn check_normal_dependencies(
             "goose-distributed",
             "goose-format",
             "goose-io",
+            "goose-lakehouse",
             "goose-parquet",
             "goose-sample",
             "tokio",
@@ -369,6 +410,7 @@ pub fn check_normal_dependencies(
         for forbidden in [
             "goose-format",
             "goose-io",
+            "goose-lakehouse",
             "goose-parquet",
             "goose-sample",
             "goose-session",
@@ -395,6 +437,12 @@ pub fn check_normal_dependencies(
 
     if package_name == "goose-io" {
         for forbidden in [
+            "datasketches",
+            "goose-format",
+            "goose-iceberg-catalog",
+            "goose-iceberg-spec",
+            "goose-iceberg-workspace",
+            "goose-lakehouse",
             "goose-parser",
             "goose-sql",
             "goose-optimizer",
@@ -404,10 +452,40 @@ pub fn check_normal_dependencies(
             "goose-dataframe",
             "goose-control",
             "goose-cli",
+            "roaring",
+            "schemars",
+            "toml",
         ] {
             if normal.contains(forbidden) {
                 return Err(format!(
                     "goose-io must not have normal dependency on {forbidden}"
+                ));
+            }
+        }
+    }
+
+    if package_name == "goose-lakehouse" {
+        for forbidden in [
+            "arrow-ipc",
+            "cache2",
+            "goose-parser",
+            "goose-sql",
+            "goose-optimizer",
+            "goose-exec",
+            "goose-distributed",
+            "goose-session",
+            "goose-dataframe",
+            "goose-control",
+            "goose-cli",
+            "io-uring",
+            "opendal",
+            "opendal-http-transport-reqwest",
+            "snap",
+            "tokio",
+        ] {
+            if normal.contains(forbidden) {
+                return Err(format!(
+                    "goose-lakehouse must not have normal dependency on {forbidden}"
                 ));
             }
         }
@@ -444,6 +522,7 @@ pub fn check_normal_dependencies(
             "goose-vector",
             "goose-function",
             "goose-io",
+            "goose-lakehouse",
             "goose-parquet",
             "goose-sample",
             "parquet",
@@ -474,6 +553,7 @@ pub fn check_normal_dependencies(
         ],
         "goose-parquet" => &[
             "goose-io",
+            "goose-lakehouse",
             "goose-format",
             "goose-parser",
             "goose-sql",
@@ -518,6 +598,14 @@ pub fn check_normal_dependencies(
             }
             if package_name == "goose-format"
                 && matches!(io_only, "crc32fast" | "lz4_flex" | "zstd")
+            {
+                continue;
+            }
+            if package_name == "goose-lakehouse"
+                && matches!(
+                    io_only,
+                    "crc32fast" | "flate2" | "lz4_flex" | "roaring" | "zstd"
+                )
             {
                 continue;
             }

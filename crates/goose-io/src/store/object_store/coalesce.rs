@@ -319,7 +319,7 @@ pub(crate) mod test_internal {
         pub(crate) started: bool,
     }
 }
-pub(crate) use test_internal::JoinAllResults;
+pub use test_internal::JoinAllResults;
 
 impl<'a, T: Unpin> JoinAllResults<'a, T> {
     pub fn new(futures: Vec<BoxFuture<'a, exn::Result<T, IoError>>>) -> Self {

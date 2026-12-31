@@ -222,7 +222,7 @@ pub struct QueryRecord {
     pub physical_plan: Option<String>,
     pub profile: Option<ProfileNodeDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sink_summary: Option<goose_io::SinkCommitSummary>,
+    pub sink_summary: Option<goose_lakehouse::SinkCommitSummary>,
     pub error: Option<String>,
 }
 

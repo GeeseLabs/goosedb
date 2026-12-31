@@ -60,7 +60,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release -p goose-bench --bin goose-bench -p goose-io --example tpchgen
+          cargo build --release -p goose-bench --bin goose-bench -p goose-lakehouse --example tpchgen
 
       - name: Fetch latest main baseline artifact
         shell: bash

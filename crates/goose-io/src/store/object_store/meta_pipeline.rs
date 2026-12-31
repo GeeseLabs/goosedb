@@ -45,7 +45,7 @@ use crate::object_store::query_read;
 const MAX_DECODE_WORKERS: usize = 32;
 const MAX_LOCAL_METADATA_WORKERS: usize = 64;
 
-pub(crate) fn metadata_decode_threads(work_hint: usize) -> usize {
+pub fn metadata_decode_threads(work_hint: usize) -> usize {
     metadata_decode_threads_for_host(&crate::object_store::ambient_host(), work_hint)
 }
 
@@ -105,7 +105,7 @@ impl SharedError {
 /// `decode` across the calling thread and scoped worker threads.
 ///
 /// Results are returned in the exact input order of `items`.
-pub(crate) fn run_interleaved_fetch_decode<Ctx, Item, Raw, Out, FetchFn, DecodeFn>(
+pub fn run_interleaved_fetch_decode<Ctx, Item, Raw, Out, FetchFn, DecodeFn>(
     ctx: Ctx,
     items: Vec<Item>,
     io_concurrency: usize,

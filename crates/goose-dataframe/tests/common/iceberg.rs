@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_io::IcebergTableSource;
 use goose_ir::ScalarValue;
+use goose_lakehouse::IcebergTableSource;
 use goose_session::SessionContext;
 use goose_session::SqlOutput;
 

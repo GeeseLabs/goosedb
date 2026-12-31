@@ -14,8 +14,8 @@
 
 use api::workspace::*;
 use goose_cli::test_utils as api;
-use goose_io::workspace::TrustPosture as WorkspacePosture;
-use goose_io::workspace::WorkspaceSpec;
+use goose_lakehouse::workspace::TrustPosture as WorkspacePosture;
+use goose_lakehouse::workspace::WorkspaceSpec;
 
 #[test]
 fn bootstrap_credentials_are_scoped_to_a_trusted_remote_workspace() {
@@ -75,7 +75,7 @@ read_only = false
 "#;
     let loc = "/etc/goose/Goosefile.toml";
     let curated_uri = |spec: &WorkspaceSpec| match &spec.catalogs["curated"] {
-        goose_io::workspace::CatalogSpec::Iceberg { uri, .. } => uri.clone(),
+        goose_lakehouse::workspace::CatalogSpec::Iceberg { uri, .. } => uri.clone(),
         other => panic!("expected iceberg catalog, got {other:?}"),
     };
 
@@ -186,7 +186,7 @@ fn drop_view_if_exists_removes_workspace_view_and_falls_through_when_absent() {
     let mut current = WorkspaceSpec::default();
     current.views.insert(
         "existing".into(),
-        goose_io::workspace::ViewSpec {
+        goose_lakehouse::workspace::ViewSpec {
             sql: "SELECT 1".into(),
             description: None,
         },

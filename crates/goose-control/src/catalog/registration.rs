@@ -14,11 +14,11 @@
 
 use std::path::Path;
 
-use goose_io::IcebergTableSource;
 use goose_io::ParquetTableSource;
-use goose_io::discover_parquet_files;
-use goose_io::iceberg::metadata::is_iceberg_table_dir;
 use goose_ir::Schema;
+use goose_lakehouse::IcebergTableSource;
+use goose_lakehouse::discover_parquet_files;
+use goose_lakehouse::iceberg::metadata::is_iceberg_table_dir;
 use goose_sql::SinkTableTarget;
 use goose_vector::RowVector;
 
@@ -393,7 +393,7 @@ impl ControlCatalog {
         // Pin the local generation before opening. A replacement during or after open
         // must never let a pinned reader populate the replacement's cache entry.
         let revision = crate::result_cache::local_goose_revision(location);
-        let source = goose_io::BuiltinFileFormat::Goose
+        let source = goose_lakehouse::BuiltinFileFormat::Goose
             .open(
                 &name,
                 location,
@@ -542,7 +542,7 @@ impl ControlCatalog {
                 let location = target_location.trim();
                 let source = {
                     let session = self.read_session();
-                    goose_io::open_with_format(
+                    goose_lakehouse::open_with_format(
                         &canonical_name,
                         location,
                         &driver,
@@ -692,7 +692,7 @@ impl ControlCatalog {
         credentials: goose_io::credentials::StorageCredentials,
     ) -> exn::Result<TableRecord, ControlError> {
         let _context = self.read_session().global_context().enter();
-        if goose_io::goose_db::is_goose_location(location) {
+        if goose_lakehouse::goose_db::is_goose_location(location) {
             return self.register_goose_table(name.into(), location, credentials);
         }
         let credentials = self.scope_credentials(credentials);
@@ -722,9 +722,11 @@ impl ControlCatalog {
             // Check if remote prefix is an Iceberg table directory.
             let store = goose_io::OpenDalObjectStore::from_uri(location, credentials.clone())
                 .map_err(ControlError::from_io)?;
-            if goose_io::iceberg::metadata::find_latest_metadata_location_in_store(&store, location)
-                .map_err(ControlError::from_io)?
-                .is_some()
+            if goose_lakehouse::iceberg::metadata::find_latest_metadata_location_in_store(
+                &store, location,
+            )
+            .map_err(ControlError::from_io)?
+            .is_some()
             {
                 return self.register_iceberg_location(name, location, None, credentials);
             }

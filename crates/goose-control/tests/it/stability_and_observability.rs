@@ -205,7 +205,7 @@ async fn ws_tunnel_heartbeat_ack_timeout_and_coordinator_half_open_eviction() {
 
     let mut worker = WorkerNode::start_tunnel_only(
         ExecutionConfig::default().with_num_drivers(1),
-        goose_io::io_storage_provider_with_spill_dir(None),
+        goose_lakehouse::io_storage_provider_with_spill_dir(None),
         None,
         None,
     )
@@ -332,7 +332,7 @@ async fn tunnel_hello_and_heartbeat_supply_pool_memory_budget() {
     let server = crate::common::TestHttpServer::start(control.clone()).await;
     let mut worker = WorkerNode::start_tunnel_only(
         ExecutionConfig::default().with_num_drivers(1),
-        goose_io::io_storage_provider_with_spill_dir(None),
+        goose_lakehouse::io_storage_provider_with_spill_dir(None),
         None,
         None,
     )
@@ -436,7 +436,7 @@ async fn ws_tunnel_heartbeat_waiters_stay_aligned_across_send_heartbeat_and_canc
 
     let mut worker = WorkerNode::start_tunnel_only(
         ExecutionConfig::default().with_num_drivers(1),
-        goose_io::io_storage_provider_with_spill_dir(None),
+        goose_lakehouse::io_storage_provider_with_spill_dir(None),
         None,
         None,
     )
@@ -809,7 +809,7 @@ async fn worker_channel_client_close_does_not_deadlock_on_current_thread_with_sa
 
     let mut worker = WorkerNode::start_tunnel_only(
         ExecutionConfig::default().with_num_drivers(1),
-        goose_io::io_storage_provider_with_spill_dir(None),
+        goose_lakehouse::io_storage_provider_with_spill_dir(None),
         None,
         None,
     )

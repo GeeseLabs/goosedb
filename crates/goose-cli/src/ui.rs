@@ -30,8 +30,8 @@ use goose_control::ControlPlaneConfig;
 use goose_control::HttpControlServer;
 use goose_control::JobOptions;
 use goose_control::MemoryJobStore;
-use goose_io::workspace::CatalogSpec;
-use goose_io::workspace::WorkspaceSpec;
+use goose_lakehouse::workspace::CatalogSpec;
+use goose_lakehouse::workspace::WorkspaceSpec;
 
 use crate::cli::UiArgs;
 use crate::config;
@@ -188,7 +188,7 @@ fn mount_local_target(
     }
     let root_uri = mount.root.to_string_lossy().into_owned();
     if !spec.catalogs.contains_key("local") {
-        let inferred = goose_io::mounts::MountSpec::new(
+        let inferred = goose_lakehouse::mounts::MountSpec::new(
             &root_uri,
             Some("local".into()),
             [],

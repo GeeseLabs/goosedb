@@ -20,19 +20,19 @@ use std::sync::Arc;
 
 use goose_dataframe::DataFrameError;
 use goose_dataframe::Database;
-use goose_io::FormatDriver;
-use goose_io::FormatOpenContext;
 use goose_io::IoError;
 use goose_io::MemoryTableSource;
 use goose_io::TableSource;
-use goose_io::workspace::TrustPosture;
-use goose_io::workspace::WorkspaceSpec;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::WriteOriginWire;
+use goose_lakehouse::FormatDriver;
+use goose_lakehouse::FormatOpenContext;
+use goose_lakehouse::workspace::TrustPosture;
+use goose_lakehouse::workspace::WorkspaceSpec;
 use goose_session::SessionContext;
 use goose_session::context::SqlOutput;
 use goose_sql::RemoteRewriteContext;
@@ -1371,7 +1371,7 @@ read_only = false
         )
         .unwrap();
 
-    let rest_adapter = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+    let rest_adapter = goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
         rest_backing_dir.to_str().unwrap(),
         Default::default(),
     )
@@ -1723,7 +1723,7 @@ read_only = true
 
     // Nested multi-level namespace view (`["org", "finance"]` -> `schema_name = "org.finance"`)
     // resolves columns under both unscoped and `schema_name = 'org.finance'` scoped scans.
-    let cas_adapter = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+    let cas_adapter = goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
         cas_dir.to_str().unwrap(),
         Default::default(),
     )
@@ -1732,7 +1732,7 @@ read_only = true
         .ensure_namespace_path(&["org".into(), "finance".into()])
         .unwrap();
     let nested_spec_schema =
-        goose_io::iceberg::writer::ir_schema_to_iceberg_spec_schema(&Schema::new(vec![
+        goose_lakehouse::iceberg::writer::ir_schema_to_iceberg_spec_schema(&Schema::new(vec![
             Field::new("nested_id", DataType::Int64, false),
         ]))
         .unwrap();
@@ -1740,9 +1740,9 @@ read_only = true
         .create_view(
             &["org".into(), "finance".into()],
             "v_nested",
-            goose_io::iceberg::CreateViewRequest::new(
+            goose_lakehouse::iceberg::CreateViewRequest::new(
                 nested_spec_schema,
-                vec![goose_io::iceberg::ViewRepresentation::goose_sql(
+                vec![goose_lakehouse::iceberg::ViewRepresentation::goose_sql(
                     "SELECT id FROM analytics.events",
                 )],
                 vec!["org".into(), "finance".into()],
@@ -1867,18 +1867,18 @@ read_only = false
     // Inject adversarial / corrupted persisted views directly into `cas_a` (`_catalog`):
     // self-cycle, 2-cycle, 3-cycle, 70-deep chain (> 64 limit), invalid SQL, empty SQL, DML SQL,
     // type error SQL, ambiguous non-goose dialects, and truncated raw JSON bytes on disk.
-    let adapter = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+    let adapter = goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
         cas_a_dir.to_str().unwrap(),
         Default::default(),
     )
     .unwrap();
     let spec_schema =
-        goose_io::iceberg::writer::ir_schema_to_iceberg_spec_schema(&Schema::new(vec![
+        goose_lakehouse::iceberg::writer::ir_schema_to_iceberg_spec_schema(&Schema::new(vec![
             Field::new("n", DataType::Int64, true),
         ]))
         .unwrap();
-    let inject_view = |name: &str, reps: Vec<goose_io::iceberg::ViewRepresentation>| {
-        let req = goose_io::iceberg::CreateViewRequest::new(
+    let inject_view = |name: &str, reps: Vec<goose_lakehouse::iceberg::ViewRepresentation>| {
+        let req = goose_lakehouse::iceberg::CreateViewRequest::new(
             spec_schema.clone(),
             reps,
             vec!["analytics".into()],
@@ -1890,7 +1890,7 @@ read_only = false
             .unwrap();
     };
 
-    use goose_io::iceberg::ViewRepresentation;
+    use goose_lakehouse::iceberg::ViewRepresentation;
     inject_view(
         "v_self",
         vec![ViewRepresentation::goose_sql(
@@ -2181,13 +2181,13 @@ read_only = false
     deep_ctx
         .execute_etl_sql("CREATE TABLE deep.s.base (n BIGINT NOT NULL) USING ICEBERG")
         .unwrap();
-    let deep_adapter = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+    let deep_adapter = goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
         deep_dir.to_str().unwrap(),
         Default::default(),
     )
     .unwrap();
     let deep_view = |name: &str, sql: String| {
-        let req = goose_io::iceberg::CreateViewRequest::new(
+        let req = goose_lakehouse::iceberg::CreateViewRequest::new(
             spec_schema.clone(),
             vec![ViewRepresentation::goose_sql(sql)],
             vec!["s".into()],
@@ -2295,7 +2295,7 @@ fn dotted_quoted_relations_nested_cas_namespaces_and_builtin_metadata_preflight(
 
     // 4. Multi-level nested CAS namespace (`["nested1", "nested2"]`) via both 4-part SQL and 3-part
     //    quoted SQLAlchemy-style `"wh"."nested1.nested2"."nested_tbl"`.
-    let cas = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+    let cas = goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
         wh_dir.to_str().unwrap(),
         Default::default(),
     )

@@ -110,13 +110,15 @@ impl SessionContext {
         location: &str,
     ) -> exn::Result<Option<(Vec<RowVector>, Schema)>, DataFrameError> {
         let _context = self.enter_context();
-        if !goose_io::goose_db::is_goose_location(location) || self.catalog.contains_key(location) {
+        if !goose_lakehouse::goose_db::is_goose_location(location)
+            || self.catalog.contains_key(location)
+        {
             return Ok(None);
         }
         let credentials = self
             .credentials_for_location(location)
             .map_err(DataFrameError::from_io)?;
-        let file = goose_io::GooseFile::open_location(location, credentials)
+        let file = goose_lakehouse::GooseFile::open_location(location, credentials)
             .map_err(DataFrameError::from_io)?;
         describe_fields_batch(file.schema(), &[]).map(Some)
     }

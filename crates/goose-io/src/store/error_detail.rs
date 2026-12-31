@@ -74,7 +74,7 @@ pub fn is_missing_bucket_or_container(error: &exn::Exn<IoError>) -> bool {
 
 /// Whether a catalog refused a staged creation as such. A local error carries no response, and a
 /// response that names another cause is not about staging.
-pub(crate) fn is_rest_stage_create_unsupported(error: &exn::Exn<IoError>) -> bool {
+pub fn is_rest_stage_create_unsupported(error: &exn::Exn<IoError>) -> bool {
     if matches!(
         error.code,
         goose_ir::ErrorCode::AuthRequired | goose_ir::ErrorCode::AccessDenied

@@ -191,7 +191,7 @@ async fn read_only_server_mode_allows_select_and_blocks_writes_and_workspace_ove
     }
 
     // Per-job workspace overrides are rejected in read-only mode.
-    let spec = goose_io::workspace::WorkspaceSpec::parse(
+    let spec = goose_lakehouse::workspace::WorkspaceSpec::parse(
         r#"[auth.ext]
 type="s3"
 scope="s3://ext/"
@@ -989,7 +989,7 @@ async fn unattached_stream_releases_its_slot() {
 #[test]
 fn reload_pins_request_policy_and_updates_outbound_rpc_keys() {
     use goose_distributed::transport::RpcAuthToken;
-    use goose_io::workspace::WorkspaceSpec;
+    use goose_lakehouse::workspace::WorkspaceSpec;
 
     let control = ControlPlane::new(Default::default());
     let reload = |client: &str, keys: &[&str], alias: &str| {

@@ -37,7 +37,6 @@ use tokio::runtime::Runtime;
 use crate::HttpUrlPolicy;
 use crate::caching::CachingObjectStore;
 use crate::object_store::IoRequestContext;
-use crate::storage_provider::IoStorageProvider;
 
 /// One I/O worker per pair of cores on large hosts. Reserve enough room
 /// for in-flight reads and uploads on memory-constrained containers.
@@ -156,8 +155,6 @@ pub(crate) struct IoGlobalServices {
     #[cfg(target_os = "linux")]
     pub(crate) rings: Arc<crate::uring::linux::LinuxUringPool>,
     pub(crate) s3_probes: Mutex<HashMap<S3CasProbeKey, S3CasProbeOutcome>>,
-    pub(crate) cas_shards: [Mutex<()>; 256],
-    pub(crate) baselines: crate::sink::lock::Baselines,
 }
 
 impl IoGlobalServices {
@@ -185,8 +182,6 @@ impl GlobalService for IoGlobalServices {
             #[cfg(target_os = "linux")]
             rings: Arc::new(crate::uring::linux::LinuxUringPool::new(limits.cores)),
             s3_probes: Default::default(),
-            cas_shards: std::array::from_fn(|_| Mutex::new(())),
-            baselines: Default::default(),
         }
     }
 }
@@ -214,8 +209,6 @@ pub struct IoGlobalContext {
     pub(crate) requests: crate::object_store::RequestBindings,
     custom_runtime: Option<Arc<IoRuntime>>,
     pub(crate) decoded: crate::decoded_cache::DecodedCaches,
-    pub(crate) pins: crate::iceberg::compact::Pins,
-    pub(crate) layouts: crate::sink::memory::IcebergWriteLayouts,
     pub shuffle_metrics: Arc<crate::ObjectStoreMetrics>,
     pub wire_reads: Arc<crate::object_store::WireReads>,
     pub(crate) shuffle_hedge: Arc<Semaphore>,
@@ -223,15 +216,12 @@ pub struct IoGlobalContext {
     pub(crate) scheduler: Arc<goose_vector::io_scheduler::HostIoScheduler>,
     pub(crate) devices: Arc<goose_vector::io_scheduler::DeviceQueues>,
     pub(crate) io_semaphore: Arc<Semaphore>,
-    pub(crate) delegation_cache: crate::delegation::GrantCache,
     shared_http: OnceLock<Client>,
     confined_http: OnceLock<Client>,
     object_http: OnceLock<Client>,
     confined_object_http: OnceLock<Client>,
     pub(crate) parquet_snapshots: crate::parquet_reader::Snapshots,
     pub(crate) object_cache: RwLock<Option<Arc<CachingObjectStore>>>,
-    format_registry: Arc<crate::FormatRegistry>,
-    pub(crate) shared_provider: Arc<IoStorageProvider>,
     pub(crate) uncertain_publishes: Mutex<UncertainPublishes>,
     deferred_segment_aborts: Mutex<VecDeque<DeferredSegmentAbort>>,
     reconcile_aborts_in_flight: AtomicBool,
@@ -272,8 +262,6 @@ impl IoGlobalContext {
             requests: Default::default(),
             custom_runtime: None,
             decoded: crate::decoded_cache::DecodedCaches::for_host(host),
-            pins: Default::default(),
-            layouts: Default::default(),
             shuffle_metrics: Default::default(),
             wire_reads: Default::default(),
             shuffle_hedge: Arc::new(Semaphore::new(1)),
@@ -281,15 +269,12 @@ impl IoGlobalContext {
             io_semaphore: Arc::new(Semaphore::new(object_capacity)),
             scheduler,
             devices,
-            delegation_cache: Default::default(),
             shared_http: OnceLock::new(),
             confined_http: OnceLock::new(),
             object_http: OnceLock::new(),
             confined_object_http: OnceLock::new(),
             parquet_snapshots: Default::default(),
             object_cache: RwLock::new(None),
-            format_registry: Arc::default(),
-            shared_provider: Arc::new(IoStorageProvider::default()),
             uncertain_publishes: Mutex::default(),
             deferred_segment_aborts: Mutex::default(),
             reconcile_aborts_in_flight: AtomicBool::new(false),
@@ -351,11 +336,11 @@ impl IoGlobalContext {
         );
         rows
     }
-    pub fn format_registry(&self) -> &Arc<crate::FormatRegistry> {
-        &self.format_registry
+    pub fn invalidate_parquet_snapshots(&self, path: Option<&std::path::Path>) {
+        self.parquet_snapshots.invalidate(path);
     }
 
-    pub(crate) fn available_parallelism(&self) -> usize {
+    pub fn available_parallelism(&self) -> usize {
         self.services.cores
     }
 
@@ -378,7 +363,7 @@ impl IoGlobalContext {
         .await
         .map(Some)
     }
-    pub(crate) async fn read<T>(
+    pub async fn read<T>(
         &self,
         store: &dyn crate::ObjectStore,
         bytes: u64,
@@ -388,7 +373,7 @@ impl IoGlobalContext {
         let mut permit = self.admit_read(&request, store, bytes).await?;
         crate::io_scheduler::scope_read(request, permit.as_mut(), &self.weighted_io, read).await
     }
-    pub(crate) async fn read_transferred<T>(
+    pub async fn read_transferred<T>(
         &self,
         store: &dyn crate::ObjectStore,
         bytes: u64,
@@ -457,13 +442,13 @@ impl IoGlobalContext {
         }
     }
 
-    pub(crate) fn retain_uncertain_prefix(&self, prefix: &str) {
+    pub fn retain_uncertain_prefix(&self, prefix: &str) {
         let mut pending = self.uncertain_publishes.lock();
         let now = pending.refresh();
         pending.retain(prefix.trim_end_matches('/'), now);
     }
 
-    pub(crate) fn retain_uncertain_uploads<'a>(&self, keys: impl IntoIterator<Item = &'a str>) {
+    pub fn retain_uncertain_uploads<'a>(&self, keys: impl IntoIterator<Item = &'a str>) {
         let mut pending = self.uncertain_publishes.lock();
         let now = pending.refresh();
         for key in keys {
@@ -483,7 +468,7 @@ impl IoGlobalContext {
         }
     }
 
-    pub(crate) fn has_uncertain_uploads(&self, prefix: &str) -> bool {
+    pub fn has_uncertain_uploads(&self, prefix: &str) -> bool {
         let prefix = prefix.trim_end_matches('/');
         let prefix = crate::canonicalize_remote_uri(prefix).unwrap_or_else(|_| prefix.to_owned());
         let mut pending = self.uncertain_publishes.lock();
@@ -495,7 +480,7 @@ impl IoGlobalContext {
                 .any(|(candidate, _)| *candidate == prefix)
     }
 
-    pub(crate) fn take_uncertain_uploads(&self, prefix: &str) -> bool {
+    pub fn take_uncertain_uploads(&self, prefix: &str) -> bool {
         let prefix = prefix.trim_end_matches('/');
         let prefix = crate::canonicalize_remote_uri(prefix).unwrap_or_else(|_| prefix.to_owned());
         let mut pending = self.uncertain_publishes.lock();

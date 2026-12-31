@@ -476,7 +476,7 @@ impl SessionContext {
         self.execute_script(query)
     }
 
-    pub fn effective_execution_limits(&self) -> goose_io::workspace::WorkspaceLimits {
+    pub fn effective_execution_limits(&self) -> goose_lakehouse::workspace::WorkspaceLimits {
         let mut limits = self.runtime.workspace_limits();
         limits.timeout_ms = limits
             .timeout_ms
@@ -918,7 +918,7 @@ impl SessionContext {
             self.default_credentials()
         };
         let io = goose_io::IoGlobalContext::of(&self.global);
-        let mut runtime = goose_io::IoStorageProvider::for_host(
+        let mut runtime = goose_lakehouse::IoStorageProvider::for_host(
             Arc::clone(&self.global),
             Arc::clone(&io),
             credentials,

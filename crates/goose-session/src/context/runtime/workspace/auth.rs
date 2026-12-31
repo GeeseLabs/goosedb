@@ -15,9 +15,9 @@
 use std::collections::BTreeMap;
 
 use goose_io::IoError;
-use goose_io::mounts::AuthMode;
-use goose_io::workspace::AuthSpec;
-use goose_io::workspace::WorkspaceSpec;
+use goose_lakehouse::mounts::AuthMode;
+use goose_lakehouse::workspace::AuthSpec;
+use goose_lakehouse::workspace::WorkspaceSpec;
 
 /// Delegated grants belong to the resource and are resolved with the current caller.
 pub(crate) fn attach(

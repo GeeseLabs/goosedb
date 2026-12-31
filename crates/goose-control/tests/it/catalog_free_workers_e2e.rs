@@ -43,14 +43,14 @@ use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_control::RoutingMode;
 use goose_io::credentials::StorageCredentials;
-use goose_io::iceberg::writer::IcebergTableWriter;
-use goose_io::iceberg::writer::PartitionConfig;
-use goose_io::iceberg::writer::PartitionTransform;
 use goose_io::write_parquet_file;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_lakehouse::iceberg::writer::IcebergTableWriter;
+use goose_lakehouse::iceberg::writer::PartitionConfig;
+use goose_lakehouse::iceberg::writer::PartitionTransform;
 use goose_vector::TableSource;
 use serde_json::json;
 
@@ -1254,7 +1254,7 @@ fn goose_write_options_survive_local_and_distributed_appends() {
             .collect();
         parts.sort();
         assert!(!parts.is_empty());
-        let src = goose_io::GooseTableSource::open_locations(
+        let src = goose_lakehouse::GooseTableSource::open_locations(
             "measurements",
             parts.clone(),
             StorageCredentials::default(),
@@ -1262,19 +1262,19 @@ fn goose_write_options_survive_local_and_distributed_appends() {
         .unwrap();
         assert_eq!(
             *src.write_options(),
-            goose_io::GooseWriteOptions {
+            goose_lakehouse::GooseWriteOptions {
                 profile: goose_io::EncoderProfile::CompactArchive,
                 column_options: [
                     (
                         "id".into(),
-                        goose_io::GooseColumnWriteOptions {
+                        goose_lakehouse::GooseColumnWriteOptions {
                             encoding: Some("delta".into()),
                             ..Default::default()
                         }
                     ),
                     (
                         "label".into(),
-                        goose_io::GooseColumnWriteOptions {
+                        goose_lakehouse::GooseColumnWriteOptions {
                             encoding: Some("plain".into()),
                             compression: Some("lz4".into())
                         }
@@ -1399,7 +1399,7 @@ fn goose_ctas_and_copy_validate_write_options_before_publication() {
         .map(|e| e.unwrap().path().to_string_lossy().into_owned())
         .filter(|p| p.ends_with(".goose"))
         .collect();
-    let derived = goose_io::GooseTableSource::open_locations(
+    let derived = goose_lakehouse::GooseTableSource::open_locations(
         "derived",
         derived_parts,
         StorageCredentials::default(),
@@ -1416,7 +1416,7 @@ fn goose_ctas_and_copy_validate_write_options_before_publication() {
         derived.write_options().compression.as_deref(),
         Some("snappy")
     );
-    let copied = goose_io::GooseFile::open_location(
+    let copied = goose_lakehouse::GooseFile::open_location(
         &output.to_string_lossy(),
         StorageCredentials::default(),
     )
@@ -1470,7 +1470,7 @@ fn iceberg_column_options_reach_workers_and_survive_compaction_and_replace() {
         .unwrap();
     assert_eq!(inserted.routing_mode, RoutingMode::DistributedCluster);
     let verify = || {
-        let src = goose_io::IcebergTableSource::open("policies", &table, None).unwrap();
+        let src = goose_lakehouse::IcebergTableSource::open("policies", &table, None).unwrap();
         let options = src.write_options().unwrap();
         assert_eq!(
             options.column_options["Id.x"].encoding.as_deref(),
@@ -1535,7 +1535,7 @@ fn iceberg_column_options_reach_workers_and_survive_compaction_and_replace() {
             None,
         )
         .unwrap();
-    let replaced = goose_io::IcebergTableSource::open("policies", &table, None).unwrap();
+    let replaced = goose_lakehouse::IcebergTableSource::open("policies", &table, None).unwrap();
     let replaced_options = replaced.write_options().unwrap();
     // Replacement inherits table properties, including old column options; new columns have none.
     assert!(replaced_options.column_options.contains_key("Id.x"));
@@ -1578,14 +1578,14 @@ fn parquet_keeps_ctas_options_on_insert_after_catalog_refresh() {
             .rows,
         vec![vec![json!(2)]]
     );
-    let before: BTreeSet<_> = goose_io::discover_parquet_files(&path)
+    let before: BTreeSet<_> = goose_lakehouse::discover_parquet_files(&path)
         .unwrap()
         .into_iter()
         .collect();
     control
         .execute_sql("INSERT INTO settings VALUES (3)", None)
         .unwrap();
-    let after: BTreeSet<_> = goose_io::discover_parquet_files(&path)
+    let after: BTreeSet<_> = goose_lakehouse::discover_parquet_files(&path)
         .unwrap()
         .into_iter()
         .collect();

@@ -620,12 +620,12 @@ pub(crate) async fn bind_job_functions(
 /// Replaces `job:<ref>` table URIs in a local workspace with cached result files.
 pub(crate) async fn bind_job_tables(
     ctx: &std::sync::Arc<goose_ir::GlobalContext>,
-    spec: &mut goose_io::workspace::WorkspaceSpec,
+    spec: &mut goose_lakehouse::workspace::WorkspaceSpec,
     files: &crate::cli::ConfigFiles,
     cache: &ResultCache,
 ) -> exn::Result<(), CliError> {
-    use goose_io::workspace::OneOrMany;
-    use goose_io::workspace::TableFormatSpec;
+    use goose_lakehouse::workspace::OneOrMany;
+    use goose_lakehouse::workspace::TableFormatSpec;
     for table in spec.tables.values_mut() {
         let uris: Vec<&mut String> = match &mut table.uri {
             OneOrMany::One(uri) => vec![uri],

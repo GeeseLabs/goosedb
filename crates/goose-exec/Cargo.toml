@@ -48,6 +48,7 @@ divan = { workspace = true }
 goose-exec = { workspace = true, features = ["test-utils"] }
 goose-io = { workspace = true, features = ["test-utils"] }
 goose-ir = { workspace = true, features = ["test-utils"] }
+goose-lakehouse = { workspace = true, features = ["test-utils"] }
 goose-optimizer = { workspace = true }
 goose-test-kit = { workspace = true }
 goose-vector = { workspace = true, features = ["test-utils"] }

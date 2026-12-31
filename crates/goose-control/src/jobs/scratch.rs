@@ -50,7 +50,7 @@ pub(crate) fn prepare_owned_scratch_dir(
         builder.mode(0o700);
     }
     builder.create(&path).map_err(io)?;
-    let lock = goose_io::sink::open_lock_file(&path.join(".owner.lock")).map_err(io)?;
+    let lock = goose_lakehouse::sink::open_lock_file(&path.join(".owner.lock")).map_err(io)?;
     lock.try_lock().map_err(|e| {
         ControlError::internal(format!("Cannot acquire scratch {subdir} directory: {e}"))
     })?;

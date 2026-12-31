@@ -357,7 +357,7 @@ pub(crate) fn resolve_source_probe(
         } => {
             if let Some(loc) = registered_location.as_deref() {
                 if goose_io::is_remote_uri(loc) {
-                    if keys.len() != 1 || !goose_io::same_storage_location(loc, &keys[0]) {
+                    if keys.len() != 1 || !goose_lakehouse::same_storage_location(loc, &keys[0]) {
                         return None;
                     }
                 } else {
@@ -503,8 +503,8 @@ fn source_uses_delegated_auth(table_name: &str, state: &CatalogState) -> bool {
         .is_some_and(|auth| {
             matches!(
                 auth,
-                goose_io::workspace::AuthSpec::Passthrough { .. }
-                    | goose_io::workspace::AuthSpec::OidcSts { .. }
+                goose_lakehouse::workspace::AuthSpec::Passthrough { .. }
+                    | goose_lakehouse::workspace::AuthSpec::OidcSts { .. }
             )
         })
 }

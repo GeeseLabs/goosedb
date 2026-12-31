@@ -961,12 +961,12 @@ struct RowGroupPlanAcc<'a> {
     pending: &'a mut Vec<(ParquetMorsel, Option<usize>)>,
 }
 
-pub(crate) struct RgPrefetchSpec<'a> {
-    pub(crate) proj_indices: &'a [usize],
-    pub(crate) runtime_filters: &'a [RuntimeFilter],
-    pub(crate) scan_filters: &'a [Expr],
-    pub(crate) filter_feedback: Option<&'a Arc<AdaptiveFilterFeedback>>,
-    pub(crate) coalesce: crate::object_store::CoalesceOptions,
+pub struct RgPrefetchSpec<'a> {
+    pub proj_indices: &'a [usize],
+    pub runtime_filters: &'a [RuntimeFilter],
+    pub scan_filters: &'a [Expr],
+    pub filter_feedback: Option<&'a Arc<AdaptiveFilterFeedback>>,
+    pub coalesce: crate::object_store::CoalesceOptions,
 }
 
 // Charge each planned chunk once, including a column used solely inside an exact filter.
@@ -982,7 +982,7 @@ fn scan_chunk_columns(
 }
 
 impl IndexFile<'_> {
-    pub(crate) fn build_rg_prefetch_plan(
+    pub fn build_rg_prefetch_plan(
         &self,
         rg_meta: &RowGroupMetaData,
         rg_rows: usize,

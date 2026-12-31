@@ -124,7 +124,7 @@ impl ParquetListing {
             .collect()
     }
 
-    pub(crate) fn open_shared(
+    pub fn open_shared(
         self,
         name: &str,
         credentials: StorageCredentials,

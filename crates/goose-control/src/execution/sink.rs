@@ -50,13 +50,13 @@ impl std::fmt::Debug for CatalogSinkCommitter {
     }
 }
 
-impl goose_io::storage_provider::SinkCommitter for CatalogSinkCommitter {
+impl goose_lakehouse::storage_provider::SinkCommitter for CatalogSinkCommitter {
     fn commit(
         &self,
-        config: &goose_io::SinkConfig,
+        config: &goose_lakehouse::SinkConfig,
         schema: &Schema,
-        outcomes: Vec<goose_io::DriverSinkOutcome>,
-    ) -> exn::Result<goose_io::SinkCommitSummary, goose_io::IoError> {
+        outcomes: Vec<goose_lakehouse::DriverSinkOutcome>,
+    ) -> exn::Result<goose_lakehouse::SinkCommitSummary, goose_io::IoError> {
         let snapshot = &self.control.catalog_update.snapshot;
         let _publish = match goose_vector::QueryDeadline::current().remaining_ms() {
             Some(ms) => snapshot
@@ -82,7 +82,7 @@ impl goose_io::storage_provider::SinkCommitter for CatalogSinkCommitter {
                 "Query cancelled before sink publication"
             ));
         }
-        let summary = goose_io::commit_sink(config, schema, outcomes)?;
+        let summary = goose_lakehouse::commit_sink(config, schema, outcomes)?;
         self.control
             .publish_storage_changes([config.target_location()]);
         if let Some(update) = &self.update {
@@ -219,7 +219,7 @@ impl ControlPlane {
         let mut changes = if sink.format == SinkFormat::Goose {
             self.catalog.refresh_goose_readers(
                 &staged,
-                |path| goose_io::same_storage_location(path, &sink.target_location),
+                |path| goose_lakehouse::same_storage_location(path, &sink.target_location),
                 sink.table_name.as_deref(),
             )?
         } else {
@@ -286,7 +286,7 @@ impl ControlPlane {
                 .map_err(ControlError::from_io)?
         };
         let effective_creds = effective_creds.with_location_policy(guard.location_policy().clone());
-        let runtime = goose_io::IoStorageProvider::with_credentials(effective_creds.clone())
+        let runtime = goose_lakehouse::IoStorageProvider::with_credentials(effective_creds.clone())
             .with_spill_dir(self.spill_dir.clone())
             .with_remote_spill_uri(self.remote_spill_uri.clone())
             .with_format_registry(Arc::clone(guard.format_registry()));

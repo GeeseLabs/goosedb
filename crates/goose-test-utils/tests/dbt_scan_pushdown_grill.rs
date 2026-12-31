@@ -16,13 +16,13 @@ use std::sync::Arc;
 
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
-use goose_io::IcebergTableWriter;
 use goose_io::ParquetTableSource;
 use goose_io::write_parquet_file;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_lakehouse::IcebergTableWriter;
 use goose_session::SessionContext;
 use goose_test_utils::fixtures::collect_formatted;
 use goose_test_utils::fixtures::row_batch;

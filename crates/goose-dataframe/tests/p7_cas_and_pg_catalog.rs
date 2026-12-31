@@ -25,13 +25,13 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use goose_dataframe::DataFrameError;
-use goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
-use goose_io::workspace::TrustPosture;
-use goose_io::workspace::WorkspaceSpec;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
+use goose_lakehouse::workspace::TrustPosture;
+use goose_lakehouse::workspace::WorkspaceSpec;
 use goose_session::SessionContext;
 use goose_session::context::SqlOutput;
 use goose_sql::RemoteRewriteContext;
@@ -1171,11 +1171,11 @@ fn session_info_expressions_work_in_general_sql_and_views() {
     );
     // Workspace views using session-dependent functions must rebind per session user, and
     // `apply_workspace` must preserve an explicitly configured session user.
-    let ws = goose_io::workspace::WorkspaceSpec::parse(
+    let ws = goose_lakehouse::workspace::WorkspaceSpec::parse(
         "[views.ws_whoami]\nsql = \"SELECT current_user AS u, pg_catalog.current_user AS pgu\"\n",
     )
     .unwrap();
-    ctx.apply_workspace(&ws, goose_io::workspace::TrustPosture::TrustedHost)
+    ctx.apply_workspace(&ws, goose_lakehouse::workspace::TrustPosture::TrustedHost)
         .unwrap();
     assert_eq!(
         query_rows(&mut ctx, "SELECT u, pgu FROM ws_whoami"),
@@ -1187,7 +1187,7 @@ fn session_info_expressions_work_in_general_sql_and_views() {
         vec![vec![utf8("bob"), utf8("bob")]]
     );
     ctx.set_current_user(None);
-    ctx.apply_workspace(&ws, goose_io::workspace::TrustPosture::TrustedHost)
+    ctx.apply_workspace(&ws, goose_lakehouse::workspace::TrustPosture::TrustedHost)
         .unwrap();
     assert_eq!(
         query_rows(&mut ctx, "SELECT u, pgu FROM ws_whoami"),

@@ -19,13 +19,13 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use goose_io::IcebergTableSource;
 use goose_io::IoError;
 use goose_io::credentials::StorageCredentials;
-use goose_io::mounts::MountKind;
-use goose_io::mounts::MountSpec;
 use goose_ir::ErrorCode;
 use goose_ir::Schema;
+use goose_lakehouse::IcebergTableSource;
+use goose_lakehouse::mounts::MountKind;
+use goose_lakehouse::mounts::MountSpec;
 use goose_sample::SampleDataset;
 use goose_sample::SampleMountSpec;
 use goose_vector::TableSource;
@@ -112,7 +112,7 @@ impl SessionContext {
                     let credentials = self.mount_credentials(mount, &location)?;
                     let opendal =
                         goose_io::OpenDalObjectStore::from_uri(&location, credentials.clone())?;
-                    match goose_io::iceberg::metadata::find_latest_metadata_location_in_store(
+                    match goose_lakehouse::iceberg::metadata::find_latest_metadata_location_in_store(
                         &opendal, &location,
                     ) {
                         Ok(Some((_, meta_uri, _))) => {
@@ -129,7 +129,7 @@ impl SessionContext {
                     let path = goose_io::local_path_from_location(&location)?;
                     if path.is_dir()
                         && !contains_child_tables(&path)?
-                        && goose_io::iceberg::metadata::try_is_iceberg_table_dir(&path)?
+                        && goose_lakehouse::iceberg::metadata::try_is_iceberg_table_dir(&path)?
                     {
                         let credentials = self.mount_credentials(mount, &location)?;
                         Ok(Some((location, credentials)))
@@ -140,20 +140,24 @@ impl SessionContext {
             }
             MountKind::Iceberg => {
                 let credentials = self.mount_credentials(mount, &mount.source)?;
-                let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                let catalog = goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
                     &mount.source,
                     credentials.clone(),
                 )?;
                 for identifier in mounted.read_table_ids() {
                     match catalog.load_table_entry(&identifier.namespace, &identifier.name)? {
-                        Some(goose_io::iceberg::s3_cas_catalog::CatalogTableEntry::Iceberg(
-                            loaded,
-                        )) => {
+                        Some(
+                            goose_lakehouse::iceberg::s3_cas_catalog::CatalogTableEntry::Iceberg(
+                                loaded,
+                            ),
+                        ) => {
                             let location = loaded.pointer.metadata_location;
                             check(&location)?;
                             return Ok(Some((location, credentials)));
                         }
-                        Some(goose_io::iceberg::s3_cas_catalog::CatalogTableEntry::Generic(_)) => {
+                        Some(
+                            goose_lakehouse::iceberg::s3_cas_catalog::CatalogTableEntry::Generic(_),
+                        ) => {
                             return Ok(None);
                         }
                         None => {
@@ -256,45 +260,47 @@ impl SessionContext {
         };
         check(&mount.source)?;
         mount.check_caller(self.caller.as_ref())?;
-        let (source, location, credentials): (Arc<dyn TableSource>, _, _) = match mount.kind {
-            MountKind::Sample => {
-                let single_ns = namespace.and_then(|ns| match ns {
-                    [only] => Some(only.as_str()),
-                    _ => None,
-                });
-                let (sample, location) = match (mount.sample(), single_ns) {
-                    (Some(sample), None | Some("main" | "default")) => {
-                        (sample, mount.public_source())
-                    }
-                    (None, Some(dataset)) => {
-                        let Ok(dataset) = SampleDataset::parse(dataset) else {
-                            return Ok(None);
-                        };
-                        let sample = SampleMountSpec::for_dataset(dataset);
-                        (sample, sample.uri())
-                    }
-                    _ => return Ok(None),
-                };
-                let source = match sample.open(name, table) {
-                    Ok(source) => source,
-                    Err(error) if error.code == ErrorCode::TableNotFound => return Ok(None),
-                    Err(error) => return Err(error),
-                };
-                (Arc::new(source), location, StorageCredentials::default())
-            }
-            MountKind::Directory => {
-                return self.open_directory_table(mount, namespace, table, name, check);
-            }
-            MountKind::Iceberg => {
-                let credentials = self.mount_credentials(mount, &mount.source)?;
-                let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
-                    &mount.source,
-                    credentials.clone(),
-                )?;
-                let mut resolved = None;
-                for identifier in mounted.read_table_ids() {
-                    match catalog.load_table_entry(&identifier.namespace, &identifier.name)? {
-                        Some(goose_io::iceberg::s3_cas_catalog::CatalogTableEntry::Iceberg(
+        let (source, location, credentials): (Arc<dyn TableSource>, _, _) =
+            match mount.kind {
+                MountKind::Sample => {
+                    let single_ns = namespace.and_then(|ns| match ns {
+                        [only] => Some(only.as_str()),
+                        _ => None,
+                    });
+                    let (sample, location) = match (mount.sample(), single_ns) {
+                        (Some(sample), None | Some("main" | "default")) => {
+                            (sample, mount.public_source())
+                        }
+                        (None, Some(dataset)) => {
+                            let Ok(dataset) = SampleDataset::parse(dataset) else {
+                                return Ok(None);
+                            };
+                            let sample = SampleMountSpec::for_dataset(dataset);
+                            (sample, sample.uri())
+                        }
+                        _ => return Ok(None),
+                    };
+                    let source = match sample.open(name, table) {
+                        Ok(source) => source,
+                        Err(error) if error.code == ErrorCode::TableNotFound => return Ok(None),
+                        Err(error) => return Err(error),
+                    };
+                    (Arc::new(source), location, StorageCredentials::default())
+                }
+                MountKind::Directory => {
+                    return self.open_directory_table(mount, namespace, table, name, check);
+                }
+                MountKind::Iceberg => {
+                    let credentials = self.mount_credentials(mount, &mount.source)?;
+                    let catalog =
+                        goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                            &mount.source,
+                            credentials.clone(),
+                        )?;
+                    let mut resolved = None;
+                    for identifier in mounted.read_table_ids() {
+                        match catalog.load_table_entry(&identifier.namespace, &identifier.name)? {
+                        Some(goose_lakehouse::iceberg::s3_cas_catalog::CatalogTableEntry::Iceberg(
                             loaded,
                         )) => {
                             let location = loaded.pointer.metadata_location;
@@ -312,7 +318,7 @@ impl SessionContext {
                             ));
                             break;
                         }
-                        Some(goose_io::iceberg::s3_cas_catalog::CatalogTableEntry::Generic(
+                        Some(goose_lakehouse::iceberg::s3_cas_catalog::CatalogTableEntry::Generic(
                             loaded,
                         )) => {
                             let location = loaded.pointer.location.clone();
@@ -323,7 +329,7 @@ impl SessionContext {
                             } else {
                                 self.credentials_for_location(&location)?
                             };
-                            let source = goose_io::open_cas_generic_table(
+                            let source = goose_lakehouse::open_cas_generic_table(
                                 name,
                                 &loaded.pointer,
                                 &Default::default(),
@@ -353,41 +359,42 @@ impl SessionContext {
                             }
                         }
                     }
-                }
-                let Some(found) = resolved else {
-                    return Ok(None);
-                };
-                found
-            }
-            MountKind::IcebergRest => {
-                let client = mount.rest_client_for(&self.runtime.secrets, self.caller.as_ref())?;
-                let mut found_rest = None;
-                for identifier in mounted.read_table_ids() {
-                    let client = client.clone();
-                    let ns_owned = identifier.namespace.join("\x1f");
-                    let table_owned = identifier.name;
-                    match goose_io::run_io(async move {
-                        client.load_registration(&ns_owned, &table_owned).await
-                    }) {
-                        Ok(value) => {
-                            found_rest = Some(value);
-                            break;
-                        }
-                        Err(err) if err.code == ErrorCode::TableNotFound => continue,
-                        Err(err) => return Err(err),
                     }
+                    let Some(found) = resolved else {
+                        return Ok(None);
+                    };
+                    found
                 }
-                let Some((location, grants)) = found_rest else {
-                    return Ok(None);
-                };
-                check(&location)?;
-                self.location_policy().check_read_path(&location)?;
-                let grants = self.rest_credentials(mount, &location, grants)?;
-                let source =
-                    IcebergTableSource::open_location(name, &location, None, grants.clone())?;
-                (Arc::new(source), location, grants)
-            }
-        };
+                MountKind::IcebergRest => {
+                    let client =
+                        mount.rest_client_for(&self.runtime.secrets, self.caller.as_ref())?;
+                    let mut found_rest = None;
+                    for identifier in mounted.read_table_ids() {
+                        let client = client.clone();
+                        let ns_owned = identifier.namespace.join("\x1f");
+                        let table_owned = identifier.name;
+                        match goose_io::run_io(async move {
+                            client.load_registration(&ns_owned, &table_owned).await
+                        }) {
+                            Ok(value) => {
+                                found_rest = Some(value);
+                                break;
+                            }
+                            Err(err) if err.code == ErrorCode::TableNotFound => continue,
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    let Some((location, grants)) = found_rest else {
+                        return Ok(None);
+                    };
+                    check(&location)?;
+                    self.location_policy().check_read_path(&location)?;
+                    let grants = self.rest_credentials(mount, &location, grants)?;
+                    let source =
+                        IcebergTableSource::open_location(name, &location, None, grants.clone())?;
+                    (Arc::new(source), location, grants)
+                }
+            };
         Ok(Some(MountedTable {
             source,
             location,
@@ -472,7 +479,7 @@ impl SessionContext {
     /// or a registration supplied a path under a different mount alias.
     pub(crate) fn validate_table_boundary(&self, location: &str) -> exn::Result<(), IoError> {
         if self.sink_targets.values().any(|target| {
-            !goose_io::same_storage_location(location, &target.path)
+            !goose_lakehouse::same_storage_location(location, &target.path)
                 && location_within_directory(location, &target.path)
         }) {
             exn::bail!(IoError::invalid_sql(
@@ -495,7 +502,7 @@ impl SessionContext {
         }
         // Remote inspection needs the per-table credentials selected for publication.
         if !goose_io::is_remote_uri(location) {
-            goose_io::validate_dataset_ancestors(location, &self.default_credentials())?;
+            goose_lakehouse::validate_dataset_ancestors(location, &self.default_credentials())?;
         }
         Ok(())
     }
@@ -511,7 +518,7 @@ impl SessionContext {
         let open = |location: &str| -> exn::Result<MountedTable, IoError> {
             check(location)?;
             let credentials = self.mount_credentials(mount, location)?;
-            let source = goose_io::open_any_location_with_registry(
+            let source = goose_lakehouse::open_any_location_with_registry(
                 name,
                 location,
                 credentials.clone(),
@@ -539,8 +546,8 @@ impl SessionContext {
             let resolved = open(&location)?;
             if let goose_vector::source::TableStorage::Parquet { keys, .. } =
                 resolved.source.storage()
-                && goose_io::is_dedicated_dir_location(&location, keys)
-                && !goose_io::is_parquet_layout(&location, keys)?
+                && goose_lakehouse::is_dedicated_dir_location(&location, keys)
+                && !goose_lakehouse::is_parquet_layout(&location, keys)?
             {
                 return Ok(None);
             }
@@ -602,7 +609,7 @@ impl SessionContext {
         resolved: &MountedTable,
     ) -> bool {
         let matches = |target: &goose_sql::SinkTableTarget| {
-            goose_io::same_storage_location(&target.path, &resolved.location)
+            goose_lakehouse::same_storage_location(&target.path, &resolved.location)
         };
         self.sink_mount(name).as_deref() == Some(alias)
             && self.registered_target(name).as_ref().is_some_and(matches)
@@ -961,7 +968,7 @@ impl SessionContext {
                 }
             }
             MountKind::Iceberg => {
-                let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                let catalog = goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
                     &mount.source,
                     self.mount_credentials(mount, &mount.source)?,
                 )?;
@@ -1020,7 +1027,9 @@ fn contains_child_tables(path: &Path) -> exn::Result<bool, IoError> {
             continue;
         }
         let dir = entry.file_type().map_err(access_error)?.is_dir();
-        if dir && !goose_io::hive_partition(&name) && !matches!(name.as_ref(), "data" | "metadata")
+        if dir
+            && !goose_lakehouse::hive_partition(&name)
+            && !matches!(name.as_ref(), "data" | "metadata")
         {
             return Ok(true);
         }

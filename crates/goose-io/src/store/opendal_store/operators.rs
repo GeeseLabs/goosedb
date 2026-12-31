@@ -130,7 +130,7 @@ fn build_tail_cut_layer(min_samples: usize, min_deadline: Duration) -> TailCutLa
         .build()
 }
 
-pub(crate) fn is_oss_endpoint(endpoint: &str) -> bool {
+pub fn is_oss_endpoint(endpoint: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(endpoint) else {
         return false;
     };
@@ -823,7 +823,7 @@ fn store_backend_with_host_and_io(
 }
 
 /// Standalone readers retain direct local reads and share the process cache for remote objects.
-pub(crate) fn open_reader_store(
+pub fn open_reader_store(
     location: &str,
     credentials: StorageCredentials,
 ) -> exn::Result<Arc<dyn ObjectStore>, IoError> {
@@ -878,24 +878,24 @@ fn open_reader_store_with_host_and_io(
 }
 
 /// Best-effort remote object cleanup guard that deletes uncommitted uploaded objects on error.
-pub(crate) struct RemoteCommitArtifacts {
+pub struct RemoteCommitArtifacts {
     store: Arc<OpenDalObjectStore>,
-    pub(crate) keys: Vec<String>,
+    pub keys: Vec<String>,
 }
 
 impl RemoteCommitArtifacts {
-    pub(crate) fn new(store: Arc<OpenDalObjectStore>) -> Self {
+    pub fn new(store: Arc<OpenDalObjectStore>) -> Self {
         Self {
             store,
             keys: Vec::new(),
         }
     }
 
-    pub(crate) fn push(&mut self, key: String) {
+    pub fn push(&mut self, key: String) {
         self.keys.push(key);
     }
 
-    pub(crate) fn disarm(&mut self) {
+    pub fn disarm(&mut self) {
         self.keys.clear();
     }
 }

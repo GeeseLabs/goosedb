@@ -726,7 +726,7 @@ mod distributed {
         WorkerNode::start_with_storage(
             "127.0.0.1:0",
             ExecutionConfig::default().with_num_drivers(2),
-            goose_io::io_storage_provider(),
+            goose_lakehouse::io_storage_provider(),
         )
         .unwrap()
     }

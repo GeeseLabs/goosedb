@@ -15,16 +15,15 @@
 //! Object-store abstractions, OpenDAL transport, HTTP clients, local positional/`io_uring` I/O,
 //! location hygiene, and byte-weighted fair-queue device scheduling.
 
-pub(crate) mod error_detail;
+pub mod error_detail;
 pub mod http_client;
-pub(crate) mod io_channel;
-pub(crate) mod io_scheduler;
-pub(crate) mod local_io;
-pub(crate) mod location;
+pub mod io_channel;
+pub mod io_scheduler;
+pub mod local_io;
 pub mod object_store;
 pub mod opendal_store;
 pub mod percent;
-pub(crate) mod pread;
-pub(crate) mod uring;
+pub mod pread;
+pub mod uring;
 #[cfg(any(windows, feature = "test-utils"))]
-pub(crate) mod windows_file;
+pub mod windows_file;

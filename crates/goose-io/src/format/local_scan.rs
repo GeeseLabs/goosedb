@@ -110,7 +110,7 @@ impl LocalUringDriver {
     }
 
     /// The driver's ring, for a cursor that reads on demand after the split opens.
-    pub(crate) fn ring_arc(&self) -> Arc<Mutex<PooledUring>> {
+    pub fn ring_arc(&self) -> Arc<Mutex<PooledUring>> {
         Arc::clone(&self.ring)
     }
 

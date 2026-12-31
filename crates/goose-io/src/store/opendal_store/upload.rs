@@ -26,9 +26,9 @@ pub(crate) const PART_BYTES: usize = 8 << 20;
 const OUTPUT_BUFFER: usize = 64 << 10;
 pub(crate) const UPLOAD_CONCURRENCY: usize = 4;
 /// In-flight parts, a pending part, the next input slice and the encoder buffer.
-pub(crate) const UPLOAD_BYTES: usize = (UPLOAD_CONCURRENCY + 2) * PART_BYTES + OUTPUT_BUFFER;
+pub const UPLOAD_BYTES: usize = (UPLOAD_CONCURRENCY + 2) * PART_BYTES + OUTPUT_BUFFER;
 
-pub(crate) fn reserve_upload(
+pub fn reserve_upload(
     make: &goose_vector::SinkMemoryReservations,
 ) -> exn::Result<(goose_vector::SinkMemoryReservation, usize), IoError> {
     let mut charge = (make.create)();
@@ -45,7 +45,7 @@ pub(crate) fn reserve_upload(
 }
 
 /// Dropping an unfinished attempt aborts multipart uploads.
-pub(crate) struct ObjectWriter {
+pub struct ObjectWriter {
     wait: Option<goose_vector::source::SinkIoWait>,
     _reservation: Option<goose_vector::SinkMemoryReservation>,
     store: Arc<crate::OpenDalObjectStore>,
@@ -53,7 +53,7 @@ pub(crate) struct ObjectWriter {
     writer: Option<opendal::Writer>,
 }
 
-pub(crate) type Upload = BufWriter<ObjectWriter>;
+pub type Upload = BufWriter<ObjectWriter>;
 
 /// During suspension the upload belongs to the async task. If a sibling
 /// fails, the scheduler can retire this driver before it polls the result.
@@ -107,7 +107,7 @@ impl crate::OpenDalObjectStore {
 }
 
 impl ObjectWriter {
-    pub(crate) fn open(
+    pub fn open(
         store: Arc<crate::OpenDalObjectStore>,
         key: String,
         exclusive: bool,
@@ -147,7 +147,7 @@ impl ObjectWriter {
         )
     }
 
-    pub(crate) fn complete(upload: &mut Upload) -> exn::Result<String, IoError> {
+    pub fn complete(upload: &mut Upload) -> exn::Result<String, IoError> {
         upload.flush().map_err(upload_error)?;
         let inner = upload.get_mut();
         inner.send(None)?;
@@ -200,7 +200,7 @@ impl ObjectWriter {
     }
 }
 
-pub(crate) fn upload_error(error: std::io::Error) -> IoError {
+pub fn upload_error(error: std::io::Error) -> IoError {
     error
         .get_ref()
         .and_then(|e| e.downcast_ref::<IoError>())

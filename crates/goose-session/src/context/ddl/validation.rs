@@ -48,7 +48,7 @@ impl SessionContext {
             || (goose_io::AdaptiveEncoderConfig::from_sink_options(&spec.options)
                 .validate_for_schema(schema)
                 .is_err()
-                && goose_io::GooseWriteOptions::from_sink_options(&spec.options)
+                && goose_lakehouse::GooseWriteOptions::from_sink_options(&spec.options)
                     .validate_for_schema(schema)
                     .is_ok());
         if !only_goose_valid {
@@ -58,13 +58,13 @@ impl SessionContext {
             .credentials_for_sink(&spec.target_path, spec.table_name.as_deref())
             .map_err(DataFrameError::from_io)?;
         Ok(
-            goose_io::iceberg::writer::resolve_existing_iceberg_write_format(
+            goose_lakehouse::iceberg::writer::resolve_existing_iceberg_write_format(
                 &spec.target_path,
                 &creds,
                 spec.options.iceberg_catalog.as_deref(),
             )
             .map_err(DataFrameError::from_io)?
-                == Some(goose_io::iceberg::metadata::IcebergDataFormat::Goose),
+                == Some(goose_lakehouse::iceberg::metadata::IcebergDataFormat::Goose),
         )
     }
 
@@ -75,7 +75,7 @@ impl SessionContext {
         fallback_iceberg_goose: bool,
     ) -> exn::Result<(), DataFrameError> {
         match format {
-            SinkFormat::Goose => goose_io::GooseWriteOptions::from_sink_options(options)
+            SinkFormat::Goose => goose_lakehouse::GooseWriteOptions::from_sink_options(options)
                 .validate_for_schema(schema)
                 .map_err(DataFrameError::from_io),
             SinkFormat::Iceberg
@@ -85,7 +85,7 @@ impl SessionContext {
                         fmt == goose_ir::IcebergDataFormat::Goose
                     }) =>
             {
-                goose_io::GooseWriteOptions::from_sink_options(options)
+                goose_lakehouse::GooseWriteOptions::from_sink_options(options)
                     .validate_for_schema(schema)
                     .map_err(DataFrameError::from_io)
             }
@@ -166,7 +166,7 @@ impl SessionContext {
             if !mount.read_only {
                 return Ok(());
             }
-            if mount.kind == goose_io::mounts::MountKind::Sample {
+            if mount.kind == goose_lakehouse::mounts::MountKind::Sample {
                 exn::bail!(DataFrameError::invalid_sql(
                     "Cannot write to a read-only mount"
                 ));
@@ -370,7 +370,7 @@ impl SessionContext {
         if !purge {
             exn::bail!(DataFrameError::invalid_sql(DIRECTORY_DROP_REQUIRES_PURGE));
         }
-        if goose_io::same_storage_location(root, location)
+        if goose_lakehouse::same_storage_location(root, location)
             || !location_within_directory(root, location)
         {
             exn::bail!(DataFrameError::invalid_sql(

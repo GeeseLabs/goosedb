@@ -67,7 +67,7 @@ impl SessionContext {
                 {
                     return Ok(format!("Table '{name}' already exists; skipped"));
                 }
-            } else if goose_io::IcebergTableSource::open_location(
+            } else if goose_lakehouse::IcebergTableSource::open_location(
                 name,
                 location,
                 None,
@@ -81,32 +81,32 @@ impl SessionContext {
         }
         let selector = match time_travel {
             None => match resolved.pinned_snapshot_id {
-                Some(id) => goose_io::IcebergSnapshotSelector::SnapshotId(id),
-                None => goose_io::IcebergSnapshotSelector::Current,
+                Some(id) => goose_lakehouse::IcebergSnapshotSelector::SnapshotId(id),
+                None => goose_lakehouse::IcebergSnapshotSelector::Current,
             },
             Some(goose_sql::TimeTravel::SnapshotId(id)) => {
-                goose_io::IcebergSnapshotSelector::SnapshotId(*id)
+                goose_lakehouse::IcebergSnapshotSelector::SnapshotId(*id)
             }
             Some(goose_sql::TimeTravel::TimestampMs(ts)) => {
-                goose_io::IcebergSnapshotSelector::TimestampMs(*ts)
+                goose_lakehouse::IcebergSnapshotSelector::TimestampMs(*ts)
             }
             Some(goose_sql::TimeTravel::Branch(branch)) => {
-                goose_io::IcebergSnapshotSelector::Branch(branch.clone())
+                goose_lakehouse::IcebergSnapshotSelector::Branch(branch.clone())
             }
             Some(goose_sql::TimeTravel::Tag(tag)) => {
-                goose_io::IcebergSnapshotSelector::Tag(tag.clone())
+                goose_lakehouse::IcebergSnapshotSelector::Tag(tag.clone())
             }
         };
         // A zero-copy clone must publish a retention tag on the source.
         self.validate_write_mount(Some(source))?;
         self.validate_write_location(src_location)?;
-        let req = goose_io::IcebergCloneRequest {
+        let req = goose_lakehouse::IcebergCloneRequest {
             selector,
             replace: or_replace,
             target_catalog: options.iceberg_catalog.as_deref().cloned(),
             write_origin: self.write_origin.clone(),
         };
-        let report = match goose_io::clone_iceberg_table(
+        let report = match goose_lakehouse::clone_iceberg_table(
             src_location,
             resolved.catalog,
             &resolved.credentials,
@@ -140,7 +140,7 @@ impl SessionContext {
                 self.registered_source(name)
                     .and_then(|src| {
                         src.as_any()
-                            .downcast_ref::<goose_io::IcebergTableSource>()
+                            .downcast_ref::<goose_lakehouse::IcebergTableSource>()
                             .and_then(|ice| {
                                 clone_snapshot_live_rows(
                                     ice.snapshots(),
@@ -159,7 +159,7 @@ impl SessionContext {
             } else {
                 report.metadata_location.as_str()
             };
-            goose_io::IcebergTableSource::open_location(name, meta_loc, Some(sid), dst_creds)
+            goose_lakehouse::IcebergTableSource::open_location(name, meta_loc, Some(sid), dst_creds)
                 .ok()
                 .and_then(|ice| {
                     clone_snapshot_live_rows(ice.snapshots(), Some(sid), report.cloned_rows)
@@ -175,7 +175,7 @@ impl SessionContext {
 }
 
 fn clone_snapshot_live_rows(
-    snapshots: &[goose_io::IcebergSnapshot],
+    snapshots: &[goose_lakehouse::IcebergSnapshot],
     target_snapshot_id: Option<i64>,
     fallback_total: u64,
 ) -> Option<u64> {

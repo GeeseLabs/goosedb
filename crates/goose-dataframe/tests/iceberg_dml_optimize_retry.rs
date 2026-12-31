@@ -358,7 +358,7 @@ fn cancelled_optimize_preserves_snapshot() {
             .unwrap();
     }
     let snapshot = || {
-        goose_io::IcebergTableSource::open("items", &root, None)
+        goose_lakehouse::IcebergTableSource::open("items", &root, None)
             .unwrap()
             .current_snapshot_id()
             .unwrap()

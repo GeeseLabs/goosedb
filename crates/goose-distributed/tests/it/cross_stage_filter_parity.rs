@@ -174,7 +174,7 @@ struct Cluster {
 impl Cluster {
     fn start(broadcast_limit: u64) -> Self {
         let base = ExecutionConfig::default().with_num_drivers(2);
-        let storage = goose_io::io_storage_provider;
+        let storage = goose_lakehouse::io_storage_provider;
         let workers: Vec<_> = (0..2)
             .map(|_| {
                 WorkerNode::start_with_storage("127.0.0.1:0", base.clone(), storage()).unwrap()

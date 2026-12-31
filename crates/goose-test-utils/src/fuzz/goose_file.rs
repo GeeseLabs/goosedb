@@ -24,22 +24,22 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
-use goose_io::GooseFile;
-use goose_io::GooseWriteOptions;
 use goose_io::IoError;
 use goose_io::SimulatedObjectStore;
 use goose_io::SimulatedObjectStoreConfig;
 use goose_io::credentials::StorageCredentials;
-use goose_io::goose_format::file::DEFAULT_TAIL_READ_BYTES;
-use goose_io::goose_format::file::FileHeader;
-use goose_io::goose_format::file::reseal_trailer_checksums;
-use goose_io::sink::SinkWriteMode;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_lakehouse::GooseFile;
+use goose_lakehouse::GooseWriteOptions;
+use goose_lakehouse::goose_format::file::DEFAULT_TAIL_READ_BYTES;
+use goose_lakehouse::goose_format::file::FileHeader;
+use goose_lakehouse::goose_format::file::reseal_trailer_checksums;
+use goose_lakehouse::sink::SinkWriteMode;
 use goose_vector::RowVector;
 use goose_vector::ScanPlanRequest;
 use goose_vector::TableSource;
@@ -183,7 +183,7 @@ fn paired<T>(local: exn::Result<T, IoError>, remote: exn::Result<T, IoError>) ->
     }
 }
 
-fn prepare(file: &GooseFile) -> exn::Result<goose_io::GooseTableSource, IoError> {
+fn prepare(file: &GooseFile) -> exn::Result<goose_lakehouse::GooseTableSource, IoError> {
     let _ = file.sort_keys();
     let _ = file.page_index_bytes();
     let source = file.open_table("seed");

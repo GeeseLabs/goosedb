@@ -15,12 +15,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use goose_io::iceberg::CreateViewRequest;
-use goose_io::iceberg::ReplaceViewRequest;
-use goose_io::iceberg::ViewMetadata;
-use goose_io::iceberg::ViewRepresentation;
-use goose_io::iceberg::rest_client::IcebergRestClient;
-use goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
 use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
@@ -28,6 +22,12 @@ use goose_ir::Transformed;
 use goose_ir::transform_expr_up_infallible;
 use goose_ir::transform_plan_exprs_infallible;
 use goose_ir::transform_plan_up_infallible;
+use goose_lakehouse::iceberg::CreateViewRequest;
+use goose_lakehouse::iceberg::ReplaceViewRequest;
+use goose_lakehouse::iceberg::ViewMetadata;
+use goose_lakehouse::iceberg::ViewRepresentation;
+use goose_lakehouse::iceberg::rest_client::IcebergRestClient;
+use goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
 use goose_sql::SqlBinder;
 use goose_sql::SqlStatement;
 use goose_sql::StatementSource;
@@ -186,7 +186,7 @@ impl SessionContext {
             .map(|o| (MANAGED_BY.into(), o.to_owned()))
             .into_iter()
             .collect();
-        goose_io::governance::check_managed_write(name, &properties, &self.write_origin)
+        goose_lakehouse::governance::check_managed_write(name, &properties, &self.write_origin)
     }
 
     /// Checks that a catalog table is not a view and may be changed by this session. With
@@ -1106,8 +1106,9 @@ impl SessionContext {
         }
         let schema = Schema::new(fields.into_vec());
         if let Some((store, id, alias)) = target {
-            let schema = goose_io::iceberg::writer::ir_schema_to_iceberg_spec_schema(&schema)
-                .map_err(DataFrameError::from_io)?;
+            let schema =
+                goose_lakehouse::iceberg::writer::ir_schema_to_iceberg_spec_schema(&schema)
+                    .map_err(DataFrameError::from_io)?;
             let now = self
                 .global
                 .now_system_time()

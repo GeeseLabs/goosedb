@@ -18,7 +18,6 @@ use std::sync::Arc;
 
 use arrow_schema::DataType as ArrowDataType;
 use arrow_schema::Schema as ArrowSchema;
-use arrow_schema::TimeUnit;
 use fastant::Instant;
 use goose_ir::DataType;
 use goose_ir::Schema;
@@ -37,21 +36,19 @@ use parquet::schema::types::Type;
 
 use crate::IoError;
 use crate::arrow_batch::to_record_batch;
-use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
-use crate::iceberg::manifest::ROW_ID;
-use crate::iceberg::metadata::IcebergField;
-use crate::iceberg::nested_parquet::VARIANT_EXTENSION;
-use crate::iceberg::stored_type::StoredFieldExt;
-use crate::iceberg::stored_type::StoredType;
+use crate::format::nested_arrow::VARIANT_EXTENSION;
 use crate::local_io::AdmittedFile;
 use crate::parquet_writer::CrcWriter;
 use crate::parquet_writer::to_arrow_schema_with_field_ids;
+
+const ICEBERG_ROW_ID_FIELD_ID: i32 = 2_147_483_540;
+const ICEBERG_LAST_UPDATED_SEQ_FIELD_ID: i32 = 2_147_483_539;
 
 mod budget;
 pub(crate) mod parallel;
 mod plan;
 
-pub(crate) use budget::ParquetMemory;
+pub use budget::ParquetMemory;
 
 const SAMPLE_BYTES: usize = 4 << 20;
 const SAMPLE_ROWS: usize = 4096;
@@ -70,7 +67,7 @@ pub use plan::ColumnProfile;
 pub use plan::ParquetEncodePlan;
 pub use plan::ParquetEncodeReport;
 pub use plan::ParquetFileWriteSummary;
-pub(crate) use plan::encoder_profile_serde;
+pub use plan::encoder_profile_serde;
 use plan::group_rows;
 use plan::measure;
 pub use plan::parse_encoder_profile;
@@ -326,124 +323,37 @@ pub struct AdaptiveParquetWriter {
 impl AdaptiveParquetWriter {
     /// Records the partition columns of the dataset in the footer. A dataset without rows has no
     /// partition directories that could state them.
-    pub(crate) fn set_partition_columns(&mut self, columns: &[String]) {
+    pub fn set_partition_columns(&mut self, columns: &[String]) {
         self.partition_columns = crate::dataset_layout::encode_cas_partition_columns(columns);
     }
 
-    pub(crate) fn set_sort_order(&mut self, order: &[crate::sink::SortFieldWire]) {
+    pub fn set_sort_order(&mut self, order: &[goose_ir::SinkSortField]) {
         // Only a contiguous prefix of the declared ordering is valid after projection.
         self.sorting_columns = order
             .iter()
             .map_while(|key| {
                 Some(SortingColumn {
-                    column_idx: self.schema.index_of(&key.0.name)?.try_into().ok()?,
-                    descending: !key.0.asc,
-                    nulls_first: key.0.nulls_first,
+                    column_idx: self.schema.index_of(&key.name)?.try_into().ok()?,
+                    descending: !key.asc,
+                    nulls_first: key.nulls_first,
                 })
             })
             .collect();
     }
 
-    /// Apply the Iceberg logical types before opening either a serial or a parallel writer.
-    pub fn set_iceberg_types(&mut self, columns: &[IcebergField]) -> exn::Result<(), IoError> {
+    /// Rewrites the Arrow write schema before any row groups are emitted (used by lakehouse
+    /// writers to apply Iceberg logical types, `PARQUET:field_id` metadata, and nested layouts).
+    pub fn transform_arrow_schema(
+        &mut self,
+        transform: impl FnOnce(&ParquetEncodePlan, &mut ArrowSchema) -> exn::Result<(), IoError>,
+    ) -> exn::Result<(), IoError> {
         if self.total_rows != 0 || !matches!(self.state, WriterState::Buffering { .. }) {
             exn::bail!(IoError::invalid_sql(
                 "Cannot change Parquet types after writing"
             ));
         }
-        if columns.len() != self.arrow_schema.fields.len() {
-            exn::bail!(IoError::internal(
-                "Iceberg and Parquet schema widths differ"
-            ));
-        }
-        if !columns
-            .iter()
-            .zip(&self.arrow_schema.fields)
-            .any(|(c, field)| {
-                c.ty.as_primitive().is_none()
-                    || c.stored_type().is_some()
-                    || matches!(
-                        c.ty.as_primitive(),
-                        Some("time" | "timestamptz" | "variant")
-                    )
-                    || matches!(field_extension(field), Some(LogicalType::Variant(_)))
-            })
-        {
-            return Ok(());
-        }
-        for column in columns {
-            // Length-prefixed encodings do not apply to fixed-width storage.
-            if matches!(
-                column.stored_type(),
-                Some(StoredType::Uuid | StoredType::Fixed(_))
-            ) && let Some(decision) = self.plan.columns.iter().find(|c| c.column == column.name)
-                && decision.fallback_encoding == Encoding::DELTA_LENGTH_BYTE_ARRAY.to_string()
-            {
-                exn::bail!(IoError::invalid_sql(format!(
-                    "Parquet encoding '{}' is unsupported for Iceberg column '{}' ({})",
-                    decision.fallback_encoding, column.name, column.ty
-                )));
-            }
-        }
         let schema = Arc::make_mut(&mut self.arrow_schema);
-        let mut fields = schema.fields.to_vec();
-        for (field, column) in fields.iter_mut().zip(columns) {
-            if matches!(column.ty.as_primitive(), None | Some("variant")) {
-                if !matches!(
-                    field_extension(field),
-                    Some(LogicalType::Json | LogicalType::Variant(_))
-                ) {
-                    exn::bail!(IoError::internal("Incompatible nested Iceberg column type"));
-                }
-                *field =
-                    Arc::new(crate::iceberg::nested_parquet::iceberg_field_to_arrow_field(column)?);
-                continue;
-            }
-            let ty = match (column.ty.as_primitive(), field.data_type()) {
-                (Some(name), ty) if let Some(stored) = StoredType::parse(name) => {
-                    match (stored, ty) {
-                        (StoredType::Uuid, ArrowDataType::Utf8) => {
-                            Arc::make_mut(field)
-                                .metadata_mut()
-                                .insert("ARROW:extension:name", "arrow.uuid");
-                            ArrowDataType::FixedSizeBinary(16)
-                        }
-                        (StoredType::Fixed(width), ArrowDataType::Binary) => {
-                            ArrowDataType::FixedSizeBinary(width as i32)
-                        }
-                        (
-                            StoredType::TimestampNanos { utc },
-                            ArrowDataType::Timestamp(TimeUnit::Microsecond, _),
-                        ) => ArrowDataType::Timestamp(
-                            TimeUnit::Nanosecond,
-                            utc.then(|| "UTC".into()),
-                        ),
-                        _ => exn::bail!(IoError::internal("Incompatible Iceberg column type")),
-                    }
-                }
-                (Some("string"), ArrowDataType::Struct(_))
-                    if matches!(field_extension(field), Some(LogicalType::Variant(_))) =>
-                {
-                    Arc::make_mut(field)
-                        .metadata_mut()
-                        .insert("ARROW:extension:name", "arrow.json");
-                    ArrowDataType::Utf8
-                }
-                (Some("time"), ArrowDataType::Int64) => {
-                    ArrowDataType::Time64(TimeUnit::Microsecond)
-                }
-                (Some("timestamptz"), ArrowDataType::Timestamp(TimeUnit::Microsecond, _)) => {
-                    ArrowDataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
-                }
-                (Some("time" | "timestamptz"), _) => {
-                    exn::bail!(IoError::internal("Incompatible Iceberg temporal column"))
-                }
-                _ => continue,
-            };
-            *field = Arc::new(field.as_ref().clone().with_data_type(ty));
-        }
-        schema.fields = fields.into();
-        Ok(())
+        transform(&self.plan, schema)
     }
 
     pub fn new(
@@ -454,7 +364,7 @@ impl AdaptiveParquetWriter {
         Self::new_with_field_ids(path, schema, config, None)
     }
 
-    pub(crate) fn new_remote(
+    pub fn new_remote(
         upload: crate::opendal_store::upload::Upload,
         schema: &Schema,
         config: AdaptiveEncoderConfig,
@@ -463,7 +373,7 @@ impl AdaptiveParquetWriter {
         Self::with_target(AdaptiveTarget::Remote(upload), schema, config, field_ids)
     }
 
-    pub(crate) fn finish_remote(
+    pub fn finish_remote(
         mut self,
     ) -> exn::Result<
         (
@@ -581,7 +491,7 @@ impl AdaptiveParquetWriter {
     }
 
     /// Atomically reserve a new shard when the first row group is flushed.
-    pub(crate) fn require_new_file(mut self) -> Self {
+    pub fn require_new_file(mut self) -> Self {
         if let WriterState::Buffering {
             target: AdaptiveTarget::File {
                 exclusive_create, ..
@@ -834,7 +744,10 @@ impl AdaptiveParquetWriter {
                 && !emergency
                 && !sorted
                 && p.ndv_ratio >= 0.45
-                && !matches!(id, Some(ROW_ID | LAST_UPDATED_SEQUENCE))
+                && !matches!(
+                    id,
+                    Some(ICEBERG_ROW_ID_FIELD_ID | ICEBERG_LAST_UPDATED_SEQ_FIELD_ID)
+                )
                 && (ty.is_integer() || matches!(ty, DataType::Utf8 | DataType::Binary))
             {
                 blooms.push(ColumnPath::from(field.name.clone()));

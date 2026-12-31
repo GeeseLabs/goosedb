@@ -15,7 +15,7 @@
 use api::client::*;
 use api::repl;
 use goose_cli::test_utils as api;
-use goose_io::workspace::WorkspaceSpec;
+use goose_lakehouse::workspace::WorkspaceSpec;
 use reqwest::Method;
 use serde_json::Value;
 use serde_json::json;
@@ -293,7 +293,7 @@ fn catalog_qualified_views_pass_through_and_attach_rejects_regular_files() {
             sql,
             api::workspace::WorkspaceEditState {
                 current: &base,
-                posture: goose_io::workspace::TrustPosture::TrustedHost,
+                posture: goose_lakehouse::workspace::TrustPosture::TrustedHost,
             },
             &mut out,
             |_| panic!("should not rewrite workspace for '{sql}'"),
@@ -309,7 +309,7 @@ fn catalog_qualified_views_pass_through_and_attach_rejects_regular_files() {
         "CREATE VIEW v_local AS SELECT 1 AS n",
         api::workspace::WorkspaceEditState {
             current: &base,
-            posture: goose_io::workspace::TrustPosture::TrustedHost,
+            posture: goose_lakehouse::workspace::TrustPosture::TrustedHost,
         },
         &mut out,
         |spec| {
@@ -329,7 +329,7 @@ fn catalog_qualified_views_pass_through_and_attach_rejects_regular_files() {
         &attach_sql,
         api::workspace::WorkspaceEditState {
             current: &base,
-            posture: goose_io::workspace::TrustPosture::TrustedHost,
+            posture: goose_lakehouse::workspace::TrustPosture::TrustedHost,
         },
         &mut out,
         |_| panic!("must not accept single file in ATTACH"),

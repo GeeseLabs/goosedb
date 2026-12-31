@@ -1748,8 +1748,8 @@ async fn pgwire_disconnect_during_submit_cancels_submitted_job_without_orphan() 
 
 async fn lake_server(name: &str) -> (TestDir, Server) {
     let dir = TestDir::new(name);
-    let uri = goose_io::iceberg::metadata::path_to_file_uri(dir.path()).unwrap();
-    let ws = goose_io::workspace::WorkspaceSpec::parse(&format!(
+    let uri = goose_lakehouse::iceberg::metadata::path_to_file_uri(dir.path()).unwrap();
+    let ws = goose_lakehouse::workspace::WorkspaceSpec::parse(&format!(
         "[catalogs.lake]\ntype = \"iceberg\"\nuri = \"{uri}\"\nread_only = false\n"
     ))
     .unwrap();
@@ -1895,10 +1895,10 @@ async fn a_denied_default_catalog_stays_hidden_and_metadata_views_stay_open() {
         ..Default::default()
     };
     let control = plane(config, options);
-    let ws = goose_io::workspace::WorkspaceSpec::parse(&format!(
+    let ws = goose_lakehouse::workspace::WorkspaceSpec::parse(&format!(
         "[defaults]\ncatalog = \"finance.payroll\"\n\
          [catalogs.finance]\ntype = \"iceberg\"\nuri = \"{}\"\nread_only = false\n",
-        goose_io::iceberg::metadata::path_to_file_uri(dir.path()).unwrap()
+        goose_lakehouse::iceberg::metadata::path_to_file_uri(dir.path()).unwrap()
     ))
     .unwrap();
     control.reload_workspace(None, Some(&ws)).unwrap();
@@ -2039,8 +2039,8 @@ async fn pgwire_bi_schema_search_path_quoted_gucs_datestyle_and_show_all() {
     // 2. Workspace with `[defaults] catalog = "lake.analytics"` + `USE` + `SET [LOCAL]
     //    search_path`.
     let dir = TestDir::new("pgwire-bi-schema");
-    let wh_uri = goose_io::iceberg::metadata::path_to_file_uri(dir.path()).unwrap();
-    let ws = goose_io::workspace::WorkspaceSpec::parse(&format!(
+    let wh_uri = goose_lakehouse::iceberg::metadata::path_to_file_uri(dir.path()).unwrap();
+    let ws = goose_lakehouse::workspace::WorkspaceSpec::parse(&format!(
         r#"[defaults]
 catalog = "lake.analytics"
 

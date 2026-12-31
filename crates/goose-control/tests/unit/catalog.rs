@@ -21,8 +21,8 @@ use std::time::UNIX_EPOCH;
 use goose_control::ControlPlane;
 use goose_io::auth::JwtClaimsPolicy;
 use goose_io::auth::JwtVerifier;
-use goose_io::workspace::TrustPosture;
-use goose_io::workspace::WorkspaceSpec;
+use goose_lakehouse::workspace::TrustPosture;
+use goose_lakehouse::workspace::WorkspaceSpec;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncWriteExt;
 
@@ -125,16 +125,16 @@ read_only=false"#
 
 #[test]
 fn iceberg_files_resolves_relocated_custom_data_file_and_goose_format() {
-    use goose_io::IcebergTableMetadata;
-    use goose_io::iceberg::manifest::read_manifest_file;
-    use goose_io::iceberg::manifest::read_manifest_list;
-    use goose_io::iceberg::manifest::write_manifest_file;
-    use goose_io::iceberg::metadata::resolve_iceberg_path_with_location;
-    use goose_io::iceberg::writer::IcebergTableWriter;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
+    use goose_lakehouse::IcebergTableMetadata;
+    use goose_lakehouse::iceberg::manifest::read_manifest_file;
+    use goose_lakehouse::iceberg::manifest::read_manifest_list;
+    use goose_lakehouse::iceberg::manifest::write_manifest_file;
+    use goose_lakehouse::iceberg::metadata::resolve_iceberg_path_with_location;
+    use goose_lakehouse::iceberg::writer::IcebergTableWriter;
     use goose_vector::RowVector;
     use goose_vector::Vector;
     use serde_json::json;
@@ -177,7 +177,7 @@ fn iceberg_files_resolves_relocated_custom_data_file_and_goose_format() {
     .unwrap();
     let mut list = read_manifest_list(&ml_path).unwrap();
     list[0].manifest_length = std::fs::metadata(&m_path).unwrap().len() as i64;
-    goose_io::iceberg::manifest::write_manifest_list_with_meta(
+    goose_lakehouse::iceberg::manifest::write_manifest_list_with_meta(
         &ml_path,
         &list,
         meta.format_version as u8,
@@ -199,15 +199,17 @@ fn iceberg_files_resolves_relocated_custom_data_file_and_goose_format() {
         ],
     )
     .unwrap();
-    let mut cfg = goose_io::sink::SinkConfig::new(&goose_dir)
-        .with_iceberg_data_format(goose_io::iceberg::metadata::IcebergDataFormat::Goose);
-    cfg.format = goose_io::sink::SinkFormat::Iceberg;
-    cfg.write_mode = goose_io::sink::SinkWriteMode::ErrorIfExists;
-    let stage = goose_io::sink::staging_dir_for(&goose_dir, &goose_io::sink::new_run_id());
+    let mut cfg = goose_lakehouse::sink::SinkConfig::new(&goose_dir)
+        .with_iceberg_data_format(goose_lakehouse::iceberg::metadata::IcebergDataFormat::Goose);
+    cfg.format = goose_lakehouse::sink::SinkFormat::Iceberg;
+    cfg.write_mode = goose_lakehouse::sink::SinkWriteMode::ErrorIfExists;
+    let stage =
+        goose_lakehouse::sink::staging_dir_for(&goose_dir, &goose_lakehouse::sink::new_run_id());
     let mut writer =
-        goose_io::sink::DriverSinkWriter::new(cfg.clone(), schema.clone(), &stage, 0, 0).unwrap();
+        goose_lakehouse::sink::DriverSinkWriter::new(cfg.clone(), schema.clone(), &stage, 0, 0)
+            .unwrap();
     writer.write_batch(&batch2).unwrap();
-    goose_io::sink::commit_sink(&cfg, &schema, vec![writer.finish().unwrap()]).unwrap();
+    goose_lakehouse::sink::commit_sink(&cfg, &schema, vec![writer.finish().unwrap()]).unwrap();
 
     let control = ControlPlane::new(goose_control::ControlPlaneConfig {
         allow_local_paths: true,

@@ -58,8 +58,34 @@ use goose_vector::FlatVector;
 use goose_vector::RowVector;
 
 use crate::IoError;
-use crate::iceberg::stored_type::micros_to_nanos;
-use crate::iceberg::stored_type::parse_uuid;
+
+const NANOS_PER_MICRO: i64 = 1_000;
+
+/// Parses the hyphenated form of a UUID in either case.
+pub fn parse_uuid(text: &str) -> Option<[u8; 16]> {
+    let text = text.as_bytes();
+    if text.len() != 36 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    let mut digits = 0;
+    for (index, &byte) in text.iter().enumerate() {
+        if matches!(index, 8 | 13 | 18 | 23) {
+            if byte != b'-' {
+                return None;
+            }
+            continue;
+        }
+        let digit = char::from(byte).to_digit(16)? as u8;
+        out[digits / 2] = (out[digits / 2] << 4) | digit;
+        digits += 1;
+    }
+    Some(out)
+}
+
+pub fn micros_to_nanos(micros: i64) -> Option<i64> {
+    micros.checked_mul(NANOS_PER_MICRO)
+}
 
 fn arrow_type(data_type: &DataType) -> ArrowDataType {
     match *data_type {
@@ -359,7 +385,7 @@ pub fn to_record_batch(
                 ArrowDataType::Struct(_) | ArrowDataType::List(_) | ArrowDataType::Map(_, _)
             ) =>
             {
-                crate::iceberg::nested_parquet::variant_vector_to_arrow_array(
+                crate::format::nested_arrow::variant_vector_to_arrow_array(
                     field,
                     slices.as_slice(),
                     arena.as_slice(),

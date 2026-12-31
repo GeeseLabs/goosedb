@@ -25,11 +25,11 @@ pub use goose_parquet::metadata::compressed_leaf_bytes;
 pub use goose_parquet::metadata::extract_rg_col_stats_with_order;
 #[cfg(feature = "test-utils")]
 pub use goose_parquet::metadata::extract_rg_stats;
-pub(crate) use goose_parquet::metadata::rg_compressed_bytes;
+pub use goose_parquet::metadata::rg_compressed_bytes;
 pub use goose_parquet::metadata::row_group_rows;
 use goose_parquet::metadata::validate_chunk_range;
 pub(crate) use goose_parquet::schema::ScalarEncoding;
-pub(crate) use goose_parquet::schema::map_parquet_type;
+pub use goose_parquet::schema::map_parquet_type;
 pub use goose_parquet::schema::parquet_schema_from_metadata;
 pub(crate) use goose_parquet::schema::scalar_encoding;
 use goose_vector::eval_memory::ReadBudget;
@@ -204,7 +204,7 @@ pub(crate) fn load_local_files_parallel_for_host(
 /// Maps `items` in order on at most `workers` threads, the caller's among them, giving each
 /// thread its own `scratch` and the caller's host context and deadline. The first
 /// error stops items that have not started.
-pub(crate) fn try_map<T: Sync, R: Send + Sync, S>(
+pub fn try_map<T: Sync, R: Send + Sync, S>(
     items: &[T],
     workers: usize,
     scratch: impl Fn() -> S + Sync,
@@ -380,7 +380,7 @@ pub(crate) type ParsedFooter = (
     Option<Arc<goose_parquet::endpoints::FooterExactness>>,
 );
 
-pub(crate) fn read_local_with_exactness(
+pub fn read_local_with_exactness(
     pread: &PreadFile,
     path: &Path,
     scratch: &mut Vec<u8>,
@@ -533,7 +533,7 @@ pub(crate) fn load_single_parquet_file_with_in(
 
 /// Statistics exactness flags of the `FileMetaData` that ends `footer`, the bytes the
 /// metadata was decoded from.
-pub(crate) fn footer_exactness(
+pub fn footer_exactness(
     footer: &[u8],
     interrupt: crate::parquet_reader::Interrupt<'_>,
 ) -> exn::Result<Option<goose_parquet::endpoints::FooterExactness>, IoError> {
@@ -740,13 +740,13 @@ pub fn load_parquet_metadata_from_store_with_len(
     Ok((file_len, meta))
 }
 
-pub(crate) use goose_parquet::metadata::PARQUET_FOOTER_PREFETCH_BYTES;
+pub use goose_parquet::metadata::PARQUET_FOOTER_PREFETCH_BYTES;
 pub(crate) use goose_parquet::metadata::PARQUET_MIN_FILE_BYTES;
 pub(crate) use goose_parquet::metadata::PARQUET_TRAILER_BYTES;
 
 /// Loads Parquet metadata and raw tail/footer bytes when the caller already knows the object
 /// length (from an Iceberg manifest or a listing), so no size probe is needed.
-pub(crate) fn load_parquet_metadata_and_tail_with_len(
+pub fn load_parquet_metadata_and_tail_with_len(
     store: &Arc<dyn ObjectStore>,
     key: &str,
     footer_only: bool,
@@ -791,13 +791,13 @@ pub(crate) fn load_parquet_metadata_and_tail_with_len_in(
     })
 }
 
-pub(crate) struct RawParquetFooter {
+pub struct RawParquetFooter {
     reservation: ReadReservation,
-    pub(crate) file_len: u64,
-    pub(crate) file_version: Option<u64>,
-    pub(crate) footer_start: u64,
-    pub(crate) raw_footer: Bytes,
-    pub(crate) tail: Bytes,
+    pub file_len: u64,
+    pub file_version: Option<u64>,
+    pub footer_start: u64,
+    pub raw_footer: Bytes,
+    pub tail: Bytes,
 }
 
 fn wrap_listed_len_footer_error(
@@ -843,7 +843,7 @@ async fn read_parquet_footer_with_cache(
 }
 
 /// Fetches raw Parquet footer + tail bytes asynchronously without performing CPU Thrift parsing.
-pub(crate) async fn fetch_parquet_footer_bytes(
+pub async fn fetch_parquet_footer_bytes(
     memory: &ReadBudget,
     store: &Arc<dyn ObjectStore>,
     key: &str,
@@ -857,7 +857,7 @@ pub(crate) async fn fetch_parquet_footer_bytes(
 }
 
 /// Parses previously fetched Parquet footer bytes on a CPU worker thread.
-pub(crate) fn decode_parquet_footer_metadata(
+pub fn decode_parquet_footer_metadata(
     key: &str,
     listed_len: Option<u64>,
     raw: RawParquetFooter,

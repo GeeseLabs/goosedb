@@ -30,15 +30,15 @@ pub use catalog_ddl::settle_created_table;
 use goose_io::IoError;
 use goose_io::child_uri;
 use goose_io::credentials::StorageCredentials;
-use goose_io::iceberg::rest_client::TableIdentifier;
-use goose_io::iceberg::rest_table::RestTable;
-use goose_io::mounts::MountKind;
-use goose_io::mounts::MountRegistry;
-use goose_io::mounts::MountSpec;
-use goose_io::secrets::SecretRegistry;
-use goose_io::workspace::WorkspaceSpec;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_lakehouse::iceberg::rest_client::TableIdentifier;
+use goose_lakehouse::iceberg::rest_table::RestTable;
+use goose_lakehouse::mounts::MountKind;
+use goose_lakehouse::mounts::MountRegistry;
+use goose_lakehouse::mounts::MountSpec;
+use goose_lakehouse::secrets::SecretRegistry;
+use goose_lakehouse::workspace::WorkspaceSpec;
 use goose_sql::ContextStatement;
 pub(crate) use iceberg_target::IcebergTargetMode;
 pub(crate) use iceberg_target::ResolvedIcebergTarget;
@@ -292,7 +292,7 @@ pub(crate) fn parse_legacy_namespace_levels(
 /// Resolved target for `REGISTER TABLE ... USING ICEBERG LOCATION '...'`.
 pub enum CatalogRegistrationPlan {
     S3Cas(
-        goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter,
+        goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter,
         Vec<String>,
         String,
     ),
@@ -338,7 +338,7 @@ impl SessionContext {
         location: &str,
         restricted: bool,
     ) -> exn::Result<StorageCredentials, IoError> {
-        use goose_io::workspace::TrustPosture;
+        use goose_lakehouse::workspace::TrustPosture;
         match self.runtime.workspace_posture() {
             Some(TrustPosture::UntrustedProject { .. }) if goose_io::is_remote_uri(location) => {
                 exn::bail!(IoError::access_denied("Projects may only read local files"));
@@ -379,7 +379,7 @@ impl SessionContext {
                     let catalog = self
                         .mount_credentials(mount, &mount.source)
                         .and_then(|creds| {
-                            goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                            goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
                                 &mount.source,
                                 creds,
                             )
@@ -390,7 +390,7 @@ impl SessionContext {
                                 .ok()
                                 .flatten()
                                 .is_some_and(|loaded| {
-                                    goose_io::same_storage_location(
+                                    goose_lakehouse::same_storage_location(
                                         &loaded.pointer.location,
                                         location,
                                     )
@@ -407,7 +407,7 @@ impl SessionContext {
                 // The publisher accesses both the table and its pointer at the warehouse root.
                 return self.mount_credentials(mount, &mount.source);
             }
-            if goose_io::same_storage_location(location, &mount.source)
+            if goose_lakehouse::same_storage_location(location, &mount.source)
                 || (mount.kind == MountKind::Directory
                     && location_within_directory(&mount.source, location))
             {
@@ -617,7 +617,7 @@ impl SessionContext {
             .map_err(DataFrameError::from_io)?;
         self.validate_write_location(&mount.source)?;
         let id = mounted.table_id();
-        let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+        let catalog = goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
             &mount.source,
             credentials,
         )
@@ -752,7 +752,7 @@ impl SessionContext {
                                 .register_generic_table(
                                     &ns,
                                     &tbl,
-                                    goose_io::iceberg::s3_cas_catalog::GenericTableRegistration {
+                                    goose_lakehouse::iceberg::s3_cas_catalog::GenericTableRegistration {
                                         format: effective_format,
                                         location: &location,
                                         credentials: loc_creds,
@@ -791,11 +791,13 @@ impl SessionContext {
     pub fn apply_workspace_text(
         &mut self,
         text: &str,
-        posture: goose_io::workspace::TrustPosture,
+        posture: goose_lakehouse::workspace::TrustPosture,
     ) -> exn::Result<(), DataFrameError> {
-        let spec =
-            goose_io::workspace::parse_str(text, goose_io::workspace::WorkspaceFormat::sniff(text))
-                .map_err(DataFrameError::from_io)?;
+        let spec = goose_lakehouse::workspace::parse_str(
+            text,
+            goose_lakehouse::workspace::WorkspaceFormat::sniff(text),
+        )
+        .map_err(DataFrameError::from_io)?;
         self.apply_workspace(&spec, posture)
     }
 
@@ -947,7 +949,7 @@ pub(crate) fn rows_batch(
 impl SessionContext {
     pub fn mount_credentials_for_test(
         &self,
-        mount: &goose_io::mounts::MountSpec,
+        mount: &goose_lakehouse::mounts::MountSpec,
         location: &str,
     ) -> exn::Result<goose_io::credentials::StorageCredentials, goose_io::IoError> {
         self.mount_credentials(mount, location)
@@ -959,7 +961,7 @@ impl SessionContext {
 
     pub fn workspace_budget_for_test(
         &self,
-        limits: &goose_io::workspace::WorkspaceLimits,
+        limits: &goose_lakehouse::workspace::WorkspaceLimits,
     ) -> exn::Result<goose_vector::ScanByteBudget, DataFrameError> {
         self.workspace_budget(limits, None, None)
     }

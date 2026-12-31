@@ -77,9 +77,11 @@ impl ControlPlane {
         }
         let global = Arc::clone(catalog.read_session().global_context());
         let sink_runtime: Arc<dyn goose_vector::SinkRuntime> = Arc::new(
-            goose_io::IoStorageProvider::with_credentials(cfg.default_storage_credentials.clone())
-                .with_spill_dir(cfg.spill_dir.clone())
-                .with_remote_spill_uri(cfg.remote_spill_uri.clone()),
+            goose_lakehouse::IoStorageProvider::with_credentials(
+                cfg.default_storage_credentials.clone(),
+            )
+            .with_spill_dir(cfg.spill_dir.clone())
+            .with_remote_spill_uri(cfg.remote_spill_uri.clone()),
         );
         let cluster = Arc::new(ClusterState::with_global_context(
             cfg.scale_out_threshold_bytes,
@@ -340,7 +342,7 @@ impl ControlPlane {
 
     pub(crate) fn query_read_limits(
         &self,
-        _overlay: Option<&goose_io::workspace::WorkspaceSpec>,
+        _overlay: Option<&goose_lakehouse::workspace::WorkspaceSpec>,
         submission: Option<std::num::NonZeroU32>,
     ) -> exn::Result<goose_vector::ReadLimits, ControlError> {
         let host = self.operator_runtime();
@@ -420,8 +422,8 @@ impl ControlPlane {
     /// Registers a format for this coordinator and the sessions created from it.
     pub fn register_format_driver(
         &self,
-        driver: Arc<dyn goose_io::FormatDriver>,
-    ) -> exn::Result<Option<Arc<dyn goose_io::FormatDriver>>, ControlError> {
+        driver: Arc<dyn goose_lakehouse::FormatDriver>,
+    ) -> exn::Result<Option<Arc<dyn goose_lakehouse::FormatDriver>>, ControlError> {
         let _update = self.catalog_update.write();
         self.catalog
             .write_state()
@@ -430,7 +432,10 @@ impl ControlPlane {
             .map_err(ControlError::from_dataframe)
     }
 
-    pub fn unregister_format_driver(&self, name: &str) -> Option<Arc<dyn goose_io::FormatDriver>> {
+    pub fn unregister_format_driver(
+        &self,
+        name: &str,
+    ) -> Option<Arc<dyn goose_lakehouse::FormatDriver>> {
         let _update = self.catalog_update.write();
         self.catalog
             .write_state()
@@ -438,7 +443,7 @@ impl ControlPlane {
             .unregister_format_driver(name)
     }
 
-    pub fn format_driver(&self, name: &str) -> Option<Arc<dyn goose_io::FormatDriver>> {
+    pub fn format_driver(&self, name: &str) -> Option<Arc<dyn goose_lakehouse::FormatDriver>> {
         self.catalog.read_session().format_driver(name)
     }
 
@@ -475,9 +480,9 @@ impl ControlPlane {
 
     pub(crate) fn apply_remote_workspace(
         &self,
-        spec: &goose_io::workspace::WorkspaceSpec,
+        spec: &goose_lakehouse::workspace::WorkspaceSpec,
     ) -> exn::Result<(), ControlError> {
-        if spec == &goose_io::workspace::WorkspaceSpec::default() {
+        if spec == &goose_lakehouse::workspace::WorkspaceSpec::default() {
             return Ok(());
         }
         self.authorize_workspace(spec)?;
@@ -496,14 +501,17 @@ impl ControlPlane {
         }
         state
             .session
-            .apply_workspace(spec, goose_io::workspace::TrustPosture::RemoteUntrusted)
+            .apply_workspace(
+                spec,
+                goose_lakehouse::workspace::TrustPosture::RemoteUntrusted,
+            )
             .map_err(ControlError::from_dataframe)
     }
 
     pub fn apply_workspace(
         &self,
-        spec: &goose_io::workspace::WorkspaceSpec,
-        posture: goose_io::workspace::TrustPosture,
+        spec: &goose_lakehouse::workspace::WorkspaceSpec,
+        posture: goose_lakehouse::workspace::TrustPosture,
     ) -> exn::Result<(), ControlError> {
         self.catalog
             .write_state()

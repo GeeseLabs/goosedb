@@ -13,8 +13,8 @@
 // limitations under the License.
 
 mod common {
-    pub fn workspace(dsl: &str) -> goose_io::workspace::WorkspaceSpec {
-        goose_io::workspace::WorkspaceSpec::parse(dsl).unwrap()
+    pub fn workspace(dsl: &str) -> goose_lakehouse::workspace::WorkspaceSpec {
+        goose_lakehouse::workspace::WorkspaceSpec::parse(dsl).unwrap()
     }
 }
 

@@ -23,17 +23,17 @@ use goose_control::http_request;
 use goose_distributed::WorkerNode;
 use goose_distributed::transport::RpcAuthToken;
 use goose_exec::ExecutionConfig;
-use goose_io::DriverSinkWriter;
-use goose_io::IcebergTableSource;
-use goose_io::SinkConfig;
-use goose_io::SinkFormat;
-use goose_io::SinkWriteMode;
-use goose_io::commit_sink;
-use goose_io::staging_dir_for;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_lakehouse::DriverSinkWriter;
+use goose_lakehouse::IcebergTableSource;
+use goose_lakehouse::SinkConfig;
+use goose_lakehouse::SinkFormat;
+use goose_lakehouse::SinkWriteMode;
+use goose_lakehouse::commit_sink;
+use goose_lakehouse::staging_dir_for;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 use serde_json::json;
@@ -152,7 +152,7 @@ async fn distributed_iceberg_data_manifest_expire_and_orphan_compaction_e2e() {
         WorkerNode::start_with_storage_and_token(
             "127.0.0.1:0",
             config.clone(),
-            goose_io::io_storage_provider(),
+            goose_lakehouse::io_storage_provider(),
             Some(RpcAuthToken::new(token)),
         )
         .unwrap()
@@ -270,11 +270,11 @@ async fn local_iceberg_workspace_allows_queries_and_table_inspection() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("my lake%20x");
         let uri = if file_uri {
-            goose_io::iceberg::metadata::path_to_file_uri(&root).unwrap()
+            goose_lakehouse::iceberg::metadata::path_to_file_uri(&root).unwrap()
         } else {
             root.to_string_lossy().into_owned()
         };
-        let spec = goose_io::workspace::WorkspaceSpec::parse(&format!(
+        let spec = goose_lakehouse::workspace::WorkspaceSpec::parse(&format!(
             "[catalogs.lake]\ntype='iceberg'\nuri={}\nread_only=false",
             json!(uri)
         ))
@@ -338,8 +338,8 @@ fn local_iceberg_catalog_tables_optimize_data_files() {
     });
     control
         .apply_workspace(
-            &goose_io::workspace::WorkspaceSpec::parse(&workspace).unwrap(),
-            goose_io::workspace::TrustPosture::TrustedHost,
+            &goose_lakehouse::workspace::WorkspaceSpec::parse(&workspace).unwrap(),
+            goose_lakehouse::workspace::TrustPosture::TrustedHost,
         )
         .unwrap();
     control
@@ -378,7 +378,10 @@ fn local_iceberg_catalog_tables_optimize_data_files() {
     // An embedded session compacts the same catalog.
     let mut session = goose_session::SessionContext::new();
     session
-        .apply_workspace_text(&workspace, goose_io::workspace::TrustPosture::TrustedHost)
+        .apply_workspace_text(
+            &workspace,
+            goose_lakehouse::workspace::TrustPosture::TrustedHost,
+        )
         .unwrap();
     session
         .execute_etl_sql("INSERT INTO orders VALUES (4)")
@@ -501,8 +504,11 @@ read_only = false
 "#
     );
     let mut ctx = goose_session::SessionContext::new();
-    ctx.apply_workspace_text(&workspace, goose_io::workspace::TrustPosture::TrustedHost)
-        .unwrap();
+    ctx.apply_workspace_text(
+        &workspace,
+        goose_lakehouse::workspace::TrustPosture::TrustedHost,
+    )
+    .unwrap();
     let db = goose_dataframe::Database::from_context(ctx);
     let run_sql = |sql: &str| {
         let session = db.session(Default::default()).unwrap();
@@ -604,8 +610,8 @@ read_only = false
     .unwrap();
     control
         .apply_workspace(
-            &goose_io::workspace::WorkspaceSpec::parse(&workspace).unwrap(),
-            goose_io::workspace::TrustPosture::TrustedHost,
+            &goose_lakehouse::workspace::WorkspaceSpec::parse(&workspace).unwrap(),
+            goose_lakehouse::workspace::TrustPosture::TrustedHost,
         )
         .unwrap();
 

@@ -16,11 +16,11 @@
 //! `CommitGovernance` (`expected_version`, `commit.*`, `WriteOrigin`, `goose.managed_by`) and
 //! format-general built-in CAS catalogs (`type = "cas"` / `_catalog/`).
 
-use goose_io::governance::MANAGED_BY_PROPERTY;
-use goose_io::governance::WriteOriginWire;
-use goose_io::workspace::TrustPosture;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
+use goose_lakehouse::governance::MANAGED_BY_PROPERTY;
+use goose_lakehouse::governance::WriteOriginWire;
+use goose_lakehouse::workspace::TrustPosture;
 use goose_session::SessionContext;
 
 use crate::query_rows;
@@ -96,22 +96,24 @@ type = "cas"
             warehouse.to_string_lossy().replace('\\', "/"),
             ice_dir.to_string_lossy().replace('\\', "/"),
         );
-        let base_spec =
-            goose_io::workspace::parse_str(&mixed_toml, goose_io::workspace::WorkspaceFormat::Toml)
-                .unwrap();
+        let base_spec = goose_lakehouse::workspace::parse_str(
+            &mixed_toml,
+            goose_lakehouse::workspace::WorkspaceFormat::Toml,
+        )
+        .unwrap();
         let default_spec = base_spec.clone().resolve_profile(None).unwrap();
-        let json_rendered = goose_io::workspace::to_string(
+        let json_rendered = goose_lakehouse::workspace::to_string(
             &default_spec,
-            goose_io::workspace::WorkspaceFormat::Json,
+            goose_lakehouse::workspace::WorkspaceFormat::Json,
         )
         .unwrap();
         assert!(
             json_rendered.contains("\"type\": \"cas\""),
             "{json_rendered}"
         );
-        let wire_roundtrip = goose_io::workspace::parse_str(
+        let wire_roundtrip = goose_lakehouse::workspace::parse_str(
             &json_rendered,
-            goose_io::workspace::WorkspaceFormat::Json,
+            goose_lakehouse::workspace::WorkspaceFormat::Json,
         )
         .unwrap();
         let mut mixed_ctx = SessionContext::new();
@@ -195,7 +197,7 @@ type = "cas"
 
     let meta_text = std::fs::read_to_string(warehouse.join("_catalog/catalog_meta.json"))
         .expect("_catalog/catalog_meta.json must exist");
-    let loaded_meta = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+    let loaded_meta = goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
         warehouse.to_str().unwrap(),
         goose_io::credentials::StorageCredentials::default(),
     )
@@ -452,7 +454,7 @@ type = "cas"
     );
 
     // Internal warehouse generic table PURGE removes both pointer and dataset files.
-    let pq_loaded = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+    let pq_loaded = goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
         warehouse.to_str().unwrap(),
         goose_io::credentials::StorageCredentials::default(),
     )

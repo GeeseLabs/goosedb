@@ -164,7 +164,7 @@ pub(crate) async fn run(
     } else {
         None
     };
-    let storage_provider = goose_io::io_storage_provider_with_policy(
+    let storage_provider = goose_lakehouse::io_storage_provider_with_policy(
         worker_spill,
         resolved.remote_spill_uri.clone(),
         worker_location_policy(&resolved),

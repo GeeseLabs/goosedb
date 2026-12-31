@@ -151,7 +151,7 @@ impl OpenDalObjectStore {
     }
 
     /// Publish a staged object without materializing it on the coordinator.
-    pub(crate) async fn publish_staged(
+    pub async fn publish_staged(
         &self,
         source: &str,
         target: &str,
@@ -843,7 +843,7 @@ impl OpenDalObjectStore {
 
         let probe_key = format!(
             "{normalized_root}/_catalog/.goose_cas_probe_{}",
-            crate::iceberg::writer::new_table_uuid()
+            crate::new_table_uuid()
         );
         self.check_mutation_path(&probe_key)?;
         let (op, _, _) = self

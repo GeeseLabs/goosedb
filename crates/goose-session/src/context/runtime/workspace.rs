@@ -24,11 +24,11 @@ use std::sync::Arc;
 use goose_io::IoError;
 use goose_io::LocationPolicy;
 use goose_io::TableSource;
-use goose_io::mounts::MountSpec;
-use goose_io::workspace::CatalogSpec;
-use goose_io::workspace::TrustPosture;
-use goose_io::workspace::WorkspaceLimits;
-use goose_io::workspace::WorkspaceSpec;
+use goose_lakehouse::mounts::MountSpec;
+use goose_lakehouse::workspace::CatalogSpec;
+use goose_lakehouse::workspace::TrustPosture;
+use goose_lakehouse::workspace::WorkspaceLimits;
+use goose_lakehouse::workspace::WorkspaceSpec;
 use goose_sample::SampleMountSpec;
 use goose_vector::QueryDeadline;
 use goose_vector::ReadLimits;
@@ -477,7 +477,7 @@ impl SessionContext {
             if !spec.is_auth_active(name, auth) {
                 continue;
             }
-            if let Some(secret) = goose_io::workspace::compile_auth(name, auth, &posture)
+            if let Some(secret) = goose_lakehouse::workspace::compile_auth(name, auth, &posture)
                 .map_err(DataFrameError::from_io)?
                 && runtime.secrets.insert(secret).is_some()
             {

@@ -18,8 +18,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use goose_io::TableSource;
-use goose_io::mounts::MountKind;
-use goose_io::mounts::MountSpec;
+use goose_lakehouse::mounts::MountKind;
+use goose_lakehouse::mounts::MountSpec;
 use goose_session::SessionContext;
 use serde::Serialize;
 

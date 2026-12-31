@@ -47,7 +47,7 @@ async fn connect_tunnel_seeds_uses_explicit_seed_and_ignores_private_bootstrap_u
 
     let mut worker = WorkerNode::start_tunnel_only(
         ExecutionConfig::default(),
-        goose_io::io_storage_provider_with_spill_dir(None),
+        goose_lakehouse::io_storage_provider_with_spill_dir(None),
         None,
         None,
     )
@@ -338,7 +338,7 @@ fn standalone_worker_defaults_to_confined_empty_local_roots() {
         .unwrap()
         .unwrap();
 
-    let provider = goose_io::io_storage_provider_with_policy(
+    let provider = goose_lakehouse::io_storage_provider_with_policy(
         None,
         None,
         goose_io::LocationPolicy::confined(Vec::new()),

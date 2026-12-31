@@ -15,10 +15,10 @@
 use std::collections::BTreeMap;
 
 use goose_io::credentials::StorageCredentials;
-use goose_io::iceberg::IcebergTableMetadata;
-use goose_io::iceberg::IcebergTableSource;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
+use goose_lakehouse::iceberg::IcebergTableMetadata;
+use goose_lakehouse::iceberg::IcebergTableSource;
 use goose_session::SessionContext;
 use goose_session::SqlOutput;
 use goose_vector::TableSource;

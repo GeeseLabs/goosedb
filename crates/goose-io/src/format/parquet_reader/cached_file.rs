@@ -86,13 +86,13 @@ pub(crate) fn initial_revision(
 /// Polled during long metadata work; its error ends the work and is returned.
 pub(crate) type Interrupt<'a> = &'a (dyn Fn() -> exn::Result<(), IoError> + Sync);
 
-/// The [`Interrupt`] of work that nothing cancels.
-pub(crate) fn uninterrupted() -> exn::Result<(), IoError> {
+/// The `Interrupt` of work that nothing cancels.
+pub fn uninterrupted() -> exn::Result<(), IoError> {
     Ok(())
 }
 
 /// Advance before pruning so every delete mask uses physical file positions.
-pub(crate) fn row_group_span(
+pub fn row_group_span(
     group: &RowGroupMetaData,
     offset: &mut u64,
 ) -> exn::Result<(u64, usize), IoError> {
@@ -384,14 +384,14 @@ pub(crate) fn is_parquet_ext(location: &str) -> bool {
     crate::glob_hive::is_parquet_extension(location)
 }
 
-pub(crate) struct ParquetListing {
-    pub(crate) files: Vec<ExpandedFile>,
-    pub(crate) sizes: HashMap<String, u64>,
-    pub(crate) has_glob_or_dir: bool,
+pub struct ParquetListing {
+    pub files: Vec<ExpandedFile>,
+    pub sizes: HashMap<String, u64>,
+    pub has_glob_or_dir: bool,
 }
 
 impl ParquetListing {
-    pub(crate) fn expand(
+    pub fn expand(
         locations: &[String],
         credentials: &crate::credentials::StorageCredentials,
     ) -> exn::Result<Self, IoError> {
