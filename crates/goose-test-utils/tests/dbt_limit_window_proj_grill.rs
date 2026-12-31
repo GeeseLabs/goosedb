@@ -353,11 +353,22 @@ fn total_casts_membership_and_variant_paths_can_be_discarded() {
         if s.projection.as_deref() == Some(&[0])))
     );
 
-    // A malformed path can fail even on a pre-parsed Variant.
+    // Under one-way refinement, an unreferenced non-volatile malformed JSON_EXTRACT path prunes,
+    // while referencing it still fails.
     let invalid = sql.replace("'$'", "'$.'");
     let bound = ctx.query_logical_plan(&invalid).unwrap();
     assert!(eval_oracle(&bound, &ctx).is_err());
-    assert!(ctx.execute_logical_plan(bound).is_err());
+    let plan = ctx.optimize_logical(&bound).unwrap();
+    assert!(
+        nodes(&plan)
+            .iter()
+            .any(|p| matches!(p, LogicalPlan::TableScan(s)
+        if s.projection.as_deref() == Some(&[0])))
+    );
+    let live_invalid = invalid.replace("SELECT id FROM (", "SELECT id, scalar_value FROM (");
+    let live_bound = ctx.query_logical_plan(&live_invalid).unwrap();
+    assert!(eval_oracle(&live_bound, &ctx).is_err());
+    assert!(ctx.execute_logical_plan(live_bound).is_err());
 }
 
 #[test]
@@ -451,13 +462,22 @@ fn truncated_windows_preserve_runtime_errors() {
             if error.is_some() {
                 assert!(prefix(&plan).is_empty());
             } else if predicate.starts_with("NOT") {
-                assert_eq!(prefix(&plan), vec![0]);
+                assert!(plan.is_empty_values(), "{sql}\n{plan}");
             }
         }
     }
+    // Unreferenced non-volatile narrowing casts prune under one-way refinement; referencing the
+    // column still raises Overflow.
+    let dead_cast = ctx
+        .query_logical_plan(
+            "SELECT id FROM (SELECT id, CAST(v AS INT) AS narrowed FROM t) s LIMIT 1",
+        )
+        .unwrap();
+    assert!(eval_oracle(&dead_cast, &ctx).is_err());
+    assert!(ctx.execute_logical_plan(dead_cast).is_ok());
     compare_execution(
         &ctx,
-        "SELECT id FROM (SELECT id, CAST(v AS INT) AS narrowed FROM t) s LIMIT 1",
+        "SELECT id, narrowed FROM (SELECT id, CAST(v AS INT) AS narrowed FROM t) s LIMIT 1",
         Some(ErrorCode::Overflow),
     );
 }

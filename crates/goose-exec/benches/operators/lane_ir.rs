@@ -262,13 +262,15 @@ enum Projection {
     Single,
     Aliases,
     AllOutputs,
+    SingleUseChain,
     InternalSum,
 }
 
-const PROJECTIONS: [Projection; 4] = [
+const PROJECTIONS: [Projection; 5] = [
     Projection::Single,
     Projection::Aliases,
     Projection::AllOutputs,
+    Projection::SingleUseChain,
     Projection::InternalSum,
 ];
 
@@ -306,6 +308,7 @@ fn project<const LANES: bool>(bencher: Bencher, shape: Projection, rows: Option<
     let exprs = match shape {
         Projection::Single => vec![sum],
         Projection::Aliases => vec![sum; 8],
+        Projection::SingleUseChain => vec![sum * lit(2i64)],
         Projection::AllOutputs | Projection::InternalSum => {
             let mut outputs = vec![sum.clone() * lit(2i64), sum.clone() + lit(3i64)];
             if matches!(shape, Projection::AllOutputs) {

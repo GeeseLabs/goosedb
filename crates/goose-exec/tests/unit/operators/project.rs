@@ -303,6 +303,91 @@ fn dense_arithmetic_preserves_output_types_and_fits_the_lane_budget() {
 }
 
 #[test]
+fn dense_integer_projection_keeps_shared_temporaries_in_registers() {
+    let _guard = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_EXEC_PRIMITIVES", "1")
+        .build()
+        .enter();
+    let schema = Arc::new(Schema::from_fields([Field::new(
+        "x",
+        DataType::Int64,
+        false,
+    )]));
+    let n = 4096usize;
+    let values = (0..n)
+        .map(|row| ScalarValue::Int64(row as i64))
+        .collect::<Vec<_>>();
+    let input = RowVector::new(
+        schema.clone(),
+        vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
+    )
+    .unwrap();
+    let selected = input
+        .clone()
+        .with_selection(SelectivityVector::from_sorted_u32_indices(n, &[0, 64]));
+    let s = col("x") + lit(1i64);
+    let twice = s.clone() * lit(2i64);
+    // An alias of the first output must reuse its buffer.
+    for (exprs, prefer_columns, alias, expected) in [
+        (vec![twice.clone()], true, None, vec![130]),
+        (
+            vec![twice.clone(), twice.clone()],
+            true,
+            Some(1),
+            vec![130, 130],
+        ),
+        (
+            vec![s.clone(), twice.clone(), s.clone()],
+            true,
+            Some(2),
+            vec![65, 130, 65],
+        ),
+        (
+            vec![twice.clone(), twice, s.clone() + lit(3i64)],
+            false,
+            Some(1),
+            vec![130, 130, 68],
+        ),
+        (vec![s.clone() * s], false, None, vec![4225]),
+    ] {
+        let output = Schema::from_fields(
+            (0..exprs.len()).map(|i| Field::new(format!("out{i}"), DataType::Int64, false)),
+        );
+        let op =
+            ProjectOp::new_compiled(exprs, &schema, Arc::new(output), OperatorMetrics::new_arc());
+        assert_eq!(prefers_whole_columns(&op, &input), Some(prefer_columns));
+        assert_eq!(prefers_whole_columns(&op, &selected), Some(false));
+        assert_eq!(
+            prefers_whole_columns(&op, &input.slice(0, n - 1)),
+            Some(false)
+        );
+        // One materialization per distinct output must suffice even if the
+        // whole-column evaluator cannot also reserve its intermediate.
+        let buffers = expected.len() - usize::from(alias.is_some());
+        let bytes = MutableBuffer::<i64>::allocation_bytes_for_capacity(n)
+            + MutableBuffer::<u64>::allocation_bytes_for_capacity(n.div_ceil(64));
+        let pool = goose_exec::MemoryPool::new(buffers * bytes);
+        let scope = goose_vector::eval_memory::EvalMemoryScope::enter(pool.clone());
+        let out = op.process(input.clone()).unwrap();
+        assert_eq!(
+            out.get_row(64),
+            expected
+                .into_iter()
+                .map(ScalarValue::Int64)
+                .collect::<Vec<_>>()
+        );
+        if let Some(alias) = alias {
+            assert_eq!(
+                out.column(0).storage_identity().unwrap(),
+                out.column(alias).storage_identity().unwrap()
+            );
+        }
+        drop((out, scope));
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+}
+
+#[test]
 fn true_division_rounds_wide_integers_only_once() {
     let _guard = goose_ir::GlobalContext::isolated()
         .env("GOOSE_EXEC_PRIMITIVES", "1")
@@ -370,6 +455,52 @@ fn true_division_rounds_wide_integers_only_once() {
         cols[1].get_scalar(1),
         ScalarValue::Float64(1.0 / u64::MAX as f64)
     );
+}
+
+#[test]
+fn mixed_projection_preserves_same_row_error_order() {
+    use goose_ir::ErrorCode;
+
+    let _guard = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_EXEC_PRIMITIVES", "1")
+        .build()
+        .enter();
+    let schema = Schema::from_fields([
+        Field::new("s", DataType::Utf8, false),
+        Field::new("d", DataType::Int64, false),
+    ])
+    .with_global_ids();
+    let batch = |s: &str, d| {
+        goose_test_kit::fixtures::row_batch(
+            &schema,
+            &[
+                vec![ScalarValue::Utf8(s.into())],
+                vec![ScalarValue::Int64(d)],
+            ],
+        )
+    };
+    let output = Arc::new(Schema::from_fields(
+        ["a", "b"].map(|name| Field::new(name, DataType::Int64, false)),
+    ));
+    // The tile runs the division before the fallback string cast in either order.
+    let cast = goose_ir::cast(goose_ir::col_ref(schema.field(0)), DataType::Int64);
+    let div = binary(
+        lit(1_i64),
+        BinaryOp::IntDiv,
+        goose_ir::col_ref(schema.field(1)),
+    );
+    for (exprs, first) in [
+        (vec![cast.clone(), div.clone()], ErrorCode::TypeMismatch),
+        (vec![div, cast], ErrorCode::DivisionByZero),
+    ] {
+        let op =
+            ProjectOp::new_compiled(exprs, &schema, output.clone(), OperatorMetrics::new_arc());
+        let cols = eval_lane_outputs(&op, &batch("7", 1))
+            .expect("mixed lane projection")
+            .unwrap();
+        assert_eq!(cols.len(), 2);
+        assert_eq!(op.process(batch("bad", 0)).unwrap_err().code, first);
+    }
 }
 
 #[test]

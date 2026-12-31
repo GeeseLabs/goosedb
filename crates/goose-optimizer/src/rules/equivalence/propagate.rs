@@ -29,6 +29,7 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::Transformed;
+use goose_ir::Volatility;
 use goose_ir::combine_conjunction;
 use goose_ir::domain::DomainCut;
 use goose_ir::domain::ProvenDomain;
@@ -40,23 +41,16 @@ use goose_ir::memo::ScopeId;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::SchemaSlotIndex;
 
-use crate::algebra::CteBlockAnalysis;
 use crate::algebra::Scope;
 use crate::algebra::derive_node_props_with_output_schema;
-use crate::algebra::node_is_infallible_with_schemas;
-use crate::algebra::plan_is_infallible_memo;
 use crate::algebra::restore_scope;
-use crate::rules::equivalence::DirectConsts;
 use crate::rules::equivalence::classes::Facts;
 use crate::rules::equivalence::classes::literal_comparison;
 use crate::rules::equivalence::classes::predicate_may_have_col_edge;
 use crate::rules::equivalence::classes::transfer_indexed;
 use crate::rules::equivalence::compact;
 use crate::rules::equivalence::constants::ChildOutputs;
-use crate::rules::equivalence::constants::KeyBoundFlags;
 use crate::rules::equivalence::constants::apply_constant_rewrites;
-use crate::rules::equivalence::constants::derive_direct_if_needed;
-use crate::rules::equivalence::constants::derive_post_rewrite_direct;
 use crate::rules::equivalence::constants::drop_redundant_const_join_keys;
 use crate::rules::equivalence::constants::propagate_key_bounds;
 use crate::rules::equivalence::tighten_known;
@@ -66,7 +60,6 @@ use crate::support::bindings::ExprKey;
 pub(crate) struct PropagateFlags {
     /// The parent belongs to the same or an adjacent inner-join region.
     pub(crate) in_region: bool,
-    pub(crate) allow_ineq: bool,
     pub(crate) need_props: bool,
 }
 
@@ -100,19 +93,9 @@ pub(crate) fn in_region(p: &LogicalPlan) -> bool {
 
 pub(crate) struct PropagateOut {
     pub(crate) plan: Transformed<LogicalPlan>,
-    safe: bool,
     props: Arc<LogicalProperties>,
     schema: Arc<Schema>,
     region: Region,
-    direct_consts: DirectConsts,
-}
-
-struct RegionCtx<'a> {
-    safe: bool,
-    first_input_safe: bool,
-    allow_ineq: bool,
-    props: &'a LogicalProperties,
-    region: &'a Region,
 }
 
 fn derive_rewritten_props(
@@ -136,7 +119,6 @@ fn derive_rewritten_props(
 
 pub(crate) struct PropagateCtx<'a> {
     pub(crate) scope: &'a mut Scope,
-    pub(crate) analysis: &'a CteBlockAnalysis,
     pub(crate) memo: &'a mut PlanMemo,
 }
 
@@ -206,10 +188,8 @@ impl PropagateCtx<'_> {
         derived
     }
 
-    fn mark_equiv_fixed(&mut self, orig_id: Option<PlanId>, scope_id: ScopeId, safe: bool) {
+    fn mark_equiv_fixed(&mut self, orig_id: Option<PlanId>, scope_id: ScopeId) {
         if let Some(id) = orig_id {
-            self.memo
-                .set_bool_fact(id, scope_id, crate::MemoFactTag::EquivSafeInv as u8, safe);
             self.memo
                 .mark_subtree_fixed(id, scope_id, crate::SubtreePassTag::EquivInv as u8);
         }
@@ -225,21 +205,14 @@ impl PropagateCtx<'_> {
         env: &CteEnv<'_>,
     ) -> Result<PropagateOut, goose_ir::IrError> {
         // A region node must still hand the facts of its inputs to the region's root.
-        if flags.allow_ineq
-            && !(flags.in_region && in_region(&plan))
+        if !(flags.in_region && in_region(&plan))
             && let Some(id) = orig_id
             && self
                 .memo
                 .is_subtree_fixed(id, scope_id, crate::SubtreePassTag::EquivInv as u8)
-            && let Some(safe) =
-                self.memo
-                    .get_bool_fact(id, scope_id, crate::MemoFactTag::EquivSafeInv as u8)
         {
             let (props, schema) = if flags.need_props {
-                let mut props = self.memo.properties_with_env(&plan, id, scope_id, env);
-                if matches!(&plan, LogicalPlan::WithCtes { .. }) && props.infallible && !safe {
-                    Arc::make_mut(&mut props).infallible = false;
-                }
+                let props = self.memo.properties_with_env(&plan, id, scope_id, env);
                 let schema = props
                     .schema
                     .clone()
@@ -254,15 +227,11 @@ impl PropagateCtx<'_> {
             return Ok(PropagateOut {
                 region: Region::input(&plan, flags, &props),
                 plan: Transformed::no(plan),
-                safe,
                 props,
                 schema,
-                direct_consts: DirectConsts::new(),
             });
         }
-        if let LogicalPlan::TableScan(spec) = &plan {
-            let safe =
-                spec.filters.is_empty() || node_is_infallible_with_schemas(&plan, self.scope, &[]);
+        if matches!(&plan, LogicalPlan::TableScan(_)) {
             let (props, schema) = if flags.need_props {
                 let props = self.derive_or_cache_props(
                     &plan,
@@ -278,26 +247,20 @@ impl PropagateCtx<'_> {
                     .unwrap_or_else(|| Arc::new(plan.schema()));
                 (Arc::new(LogicalProperties::default()), schema)
             };
-            if flags.allow_ineq {
-                self.mark_equiv_fixed(orig_id, scope_id, safe);
-            }
+            self.mark_equiv_fixed(orig_id, scope_id);
             return Ok(PropagateOut {
                 plan: Transformed::no(plan),
-                safe,
                 props,
                 schema,
                 region: Region::Input(None),
-                direct_consts: DirectConsts::new(),
             });
         }
         if let LogicalPlan::WithCtes { ctes, body } = &mut plan {
             let orig_child_ids =
                 orig_id.map(|id| crate::support::bindings::cte_children(self.memo, id, ctes, body));
-            let with_ptr = ctes.as_ptr() as usize;
             let mut undo = Vec::with_capacity(ctes.len());
             let outcome = (|| -> Result<_, goose_ir::IrError> {
                 let mut changed = false;
-                let mut safe = true;
                 let mut cur_scope_id = scope_id;
                 let mut env_defs: Vec<(u64, PlanId, ScopeId, &LogicalPlan)> =
                     Vec::with_capacity(ctes.len());
@@ -308,7 +271,6 @@ impl PropagateCtx<'_> {
                     let def_orig_id = orig_child_ids.as_ref().map(|(ids, _)| ids[idx]);
                     let def_flags = PropagateFlags {
                         in_region: false,
-                        allow_ineq: flags.allow_ineq && !self.analysis.is_blocked(with_ptr, def.id),
                         need_props: true,
                     };
                     let def_env =
@@ -321,7 +283,6 @@ impl PropagateCtx<'_> {
                         def_env.as_ref().unwrap_or(env),
                     )?;
                     drop(def_env);
-                    safe &= out.safe;
                     def.plan = out.plan.data;
                     changed |= out.plan.transformed;
                     let def_new_id = if !out.plan.transformed
@@ -335,8 +296,7 @@ impl PropagateCtx<'_> {
                         self.memo
                             .extend_scope(cur_scope_id, def.id, def_new_id, def_scope_id);
                     env_defs.push((def.id, def_new_id, def_scope_id, &def.plan));
-                    let mut def_props = Arc::unwrap_or_clone(out.props);
-                    def_props.infallible |= out.safe;
+                    let def_props = Arc::unwrap_or_clone(out.props);
                     self.scope.insert(def.id, def_props);
                 }
                 let body_orig_id = orig_child_ids.as_ref().map(|(_, body)| *body);
@@ -353,142 +313,45 @@ impl PropagateCtx<'_> {
                 )?;
                 **body = out.plan.data.take();
                 out.plan.transformed |= changed;
-                if out.props.infallible && !safe {
-                    Arc::make_mut(&mut out.props).infallible = false;
-                }
-                out.safe &= safe;
                 Ok(out)
             })();
             restore_scope(self.scope, undo);
             let mut out = outcome?;
-            if !out.plan.transformed && flags.allow_ineq {
-                self.mark_equiv_fixed(orig_id, scope_id, out.safe);
+            if !out.plan.transformed {
+                self.mark_equiv_fixed(orig_id, scope_id);
             }
             out.region = Region::input(&plan, flags, &out.props);
             out.plan.data = plan;
             return Ok(out);
         }
-        // Evaluate the non-preserved side of outer/semi/anti/ASOF joins first so its bottom-up
-        // infallibility and LogicalProperties feed `propagate_key_bounds` in O(N) total time.
-        enum NonInnerJoinOrder {
-            RightFirst,
-            LeftFirst,
-            FullPreCheck,
-        }
-        let non_inner_order = match &plan {
+        let is_non_inner_join = matches!(
+            &plan,
             LogicalPlan::Join {
-                kind:
-                    goose_ir::JoinKind::Regular(
-                        JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti,
-                    )
-                    | goose_ir::JoinKind::Asof(_),
+                kind: goose_ir::JoinKind::Regular(
+                    JoinType::Left
+                        | JoinType::LeftSemi
+                        | JoinType::LeftAnti
+                        | JoinType::Right
+                        | JoinType::Full
+                ) | goose_ir::JoinKind::Asof(_),
                 ..
-            } => Some(NonInnerJoinOrder::RightFirst),
-            LogicalPlan::Join {
-                kind: goose_ir::JoinKind::Regular(JoinType::Right),
-                ..
-            } => Some(NonInnerJoinOrder::LeftFirst),
-            LogicalPlan::Join {
-                kind: goose_ir::JoinKind::Regular(JoinType::Full),
-                ..
-            } => Some(NonInnerJoinOrder::FullPreCheck),
-            _ => None,
-        };
-        if let Some(order) = non_inner_order
-            && let LogicalPlan::Join { left, right, .. } = &mut plan
-        {
+            }
+        );
+        if is_non_inner_join && let LogicalPlan::Join { left, right, .. } = &mut plan {
             let orig_child_ids = orig_id.map(|id| self.memo.child_ids_of(id).to_vec());
             let left_orig = orig_child_ids.as_ref().map(|ids| ids[0]);
             let right_orig = orig_child_ids.as_ref().map(|ids| ids[1]);
-            let child_flags = |allow_ineq| PropagateFlags {
+            let child_flags = PropagateFlags {
                 in_region: false,
-                allow_ineq,
                 need_props: true,
             };
-            let (l_out, r_out, run_rewrite) = match order {
-                NonInnerJoinOrder::RightFirst => {
-                    let r_out = self.propagate(
-                        right.take(),
-                        child_flags(flags.allow_ineq),
-                        right_orig,
-                        scope_id,
-                        env,
-                    )?;
-                    let l_out = self.propagate(
-                        left.take(),
-                        child_flags(flags.allow_ineq && r_out.safe),
-                        left_orig,
-                        scope_id,
-                        env,
-                    )?;
-                    (l_out, r_out, true)
-                }
-                NonInnerJoinOrder::LeftFirst => {
-                    let l_out = self.propagate(
-                        left.take(),
-                        child_flags(flags.allow_ineq),
-                        left_orig,
-                        scope_id,
-                        env,
-                    )?;
-                    let r_out = self.propagate(
-                        right.take(),
-                        child_flags(flags.allow_ineq && l_out.safe),
-                        right_orig,
-                        scope_id,
-                        env,
-                    )?;
-                    (l_out, r_out, true)
-                }
-                NonInnerJoinOrder::FullPreCheck => {
-                    let l_safe_pre = if !flags.allow_ineq {
-                        false
-                    } else {
-                        let lid = left_orig.unwrap_or_else(|| self.memo.intern(left));
-                        plan_is_infallible_memo(left, lid, scope_id, env, self.memo)
-                    };
-                    let r_safe_pre = if !flags.allow_ineq {
-                        false
-                    } else {
-                        let rid = right_orig.unwrap_or_else(|| self.memo.intern(right));
-                        plan_is_infallible_memo(right, rid, scope_id, env, self.memo)
-                    };
-                    let l_out = self.propagate(
-                        left.take(),
-                        child_flags(flags.allow_ineq && r_safe_pre),
-                        left_orig,
-                        scope_id,
-                        env,
-                    )?;
-                    let r_out = self.propagate(
-                        right.take(),
-                        child_flags(flags.allow_ineq && l_safe_pre),
-                        right_orig,
-                        scope_id,
-                        env,
-                    )?;
-                    (l_out, r_out, false)
-                }
-            };
+            let l_out = self.propagate(left.take(), child_flags, left_orig, scope_id, env)?;
+            let r_out = self.propagate(right.take(), child_flags, right_orig, scope_id, env)?;
             **left = l_out.plan.data;
             **right = r_out.plan.data;
-            let safe = l_out.safe
-                && r_out.safe
-                && node_is_infallible_with_schemas(
-                    &plan,
-                    self.scope,
-                    &[Arc::clone(&l_out.schema), Arc::clone(&r_out.schema)],
-                );
             let mut child_props = vec![l_out.props, r_out.props];
             let mut result = Transformed::no(plan);
-            if run_rewrite {
-                result.transformed = propagate_outer_keys(
-                    &mut result.data,
-                    &mut child_props,
-                    flags.allow_ineq,
-                    [l_out.safe, r_out.safe],
-                )?;
-            }
+            result.transformed = propagate_outer_keys(&mut result.data, &mut child_props)?;
             if drop_redundant_const_join_keys(
                 &mut result.data,
                 &l_out.schema,
@@ -518,28 +381,20 @@ impl PropagateCtx<'_> {
                 let schema = props.schema.clone().expect("derived schema");
                 (props, schema)
             };
-            let direct_consts = derive_direct_if_needed(
-                &result.data,
-                vec![l_out.direct_consts, r_out.direct_consts],
-                flags.allow_ineq,
-            );
-            if !result.transformed && flags.allow_ineq {
-                self.mark_equiv_fixed(orig_id, scope_id, safe);
+            if !result.transformed {
+                self.mark_equiv_fixed(orig_id, scope_id);
             }
             return Ok(PropagateOut {
                 region: Region::input(&result.data, flags, &props),
                 plan: result,
-                safe,
                 props,
                 schema,
-                direct_consts,
             });
         }
         // Collect facts once per connected region, not once for every join prefix.
         let region = in_region(&plan);
         let child_flags = PropagateFlags {
             in_region: region,
-            allow_ineq: flags.allow_ineq,
             need_props: region
                 || flags.need_props
                 || matches!(
@@ -555,42 +410,24 @@ impl PropagateCtx<'_> {
         let mut children = goose_ir::map_plan_children(plan, |p| {
             let cid = orig_child_ids
                 .as_ref()
-                .and_then(|ids| ids.get(child_out.safes.len()).copied());
+                .and_then(|ids| ids.get(child_out.props.len()).copied());
             let out = self.propagate(p, child_flags, cid, scope_id, env)?;
-            child_out.safes.push(out.safe);
             child_out.props.push(out.props);
             child_out.schemas.push(out.schema);
-            child_out.directs.push(out.direct_consts);
             regions.push(out.region);
             Ok(out.plan)
         })?;
-        let safe = child_out.safes.iter().all(|&s| s)
-            && (node_is_infallible_with_schemas(&children.data, self.scope, &child_out.schemas)
-                || (flags.allow_ineq
-                    && matches!(
-                        &children.data,
-                        LogicalPlan::Project { exprs, .. }
-                            if child_out.props.first().is_some_and(|p| {
-                                crate::rules::predicate_pushdown::project_siblings_infallible(
-                                    exprs,
-                                    &child_out.schemas[0],
-                                    p,
-                                )
-                            })
-                    )));
         if region {
-            return self
-                .propagate_region(children, child_out, regions, flags, safe, orig_id, scope_id);
+            return self.propagate_region(children, child_out, regions, flags, orig_id, scope_id);
         }
-        let (const_changed, custom) =
-            apply_constant_rewrites(&mut children.data, flags.allow_ineq, safe, &mut child_out)?;
+        let (const_changed, custom) = apply_constant_rewrites(&mut children.data, &mut child_out)?;
         children.transformed |= const_changed;
-        let (plan, safe, props, schema, direct_consts) = if let Some(c) = custom {
+        let (plan, props, schema) = if let Some(c) = custom {
             let plan = Transformed {
                 data: c.plan,
                 transformed: children.transformed,
             };
-            (plan, c.safe, c.props, c.schema, c.direct_consts)
+            (plan, c.props, c.schema)
         } else {
             let (props, schema) = if flags.need_props {
                 let props = self.derive_or_cache_props(
@@ -611,11 +448,9 @@ impl PropagateCtx<'_> {
                 };
                 (Arc::new(LogicalProperties::default()), schema)
             };
-            let direct_consts =
-                derive_direct_if_needed(&children.data, child_out.directs, flags.allow_ineq);
-            (children, safe, props, schema, direct_consts)
+            (children, props, schema)
         };
-        if !plan.transformed && flags.allow_ineq {
+        if !plan.transformed {
             if flags.need_props
                 && let Some(id) = orig_id
                 && !self
@@ -625,73 +460,27 @@ impl PropagateCtx<'_> {
             {
                 self.memo.cache_properties_if_absent(id, scope_id, &props);
             }
-            self.mark_equiv_fixed(orig_id, scope_id, safe);
+            self.mark_equiv_fixed(orig_id, scope_id);
         }
         Ok(PropagateOut {
             region: Region::input(&plan.data, flags, &props),
             plan,
-            safe,
             props,
             schema,
-            direct_consts,
         })
     }
 
-    /// Finish a filter or inner join. Only the root of an infallible region infers filters.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "carries one node's child results"
-    )]
+    /// Finish a filter or inner join. Only the root of a connected region infers filters.
     fn propagate_region(
         &mut self,
         mut node: Transformed<LogicalPlan>,
-        mut children: ChildOutputs,
+        children: ChildOutputs,
         regions: Vec<Region>,
         flags: PropagateFlags,
-        safe: bool,
         orig_id: Option<PlanId>,
         scope_id: ScopeId,
     ) -> Result<PropagateOut, goose_ir::IrError> {
         let is_join = matches!(node.data, LogicalPlan::Join { .. });
-        if !safe {
-            // Finish safe child regions before considering a fallible filter.
-            let mut next = 0usize;
-            let rewritten = goose_ir::map_plan_children(node.data, |p| {
-                let i = next;
-                next += 1;
-                if !children.safes[i] || !in_region(&p) {
-                    return Ok(Transformed::no(p));
-                }
-                let out = rewrite_region(
-                    p,
-                    RegionCtx {
-                        safe: true,
-                        first_input_safe: true,
-                        allow_ineq: flags.allow_ineq,
-                        props: &children.props[i],
-                        region: &regions[i],
-                    },
-                )?;
-                if out.transformed {
-                    children.props[i] = derive_rewritten_props(
-                        &out.data,
-                        &children.props[i],
-                        &children.schemas[i],
-                        self.scope,
-                    );
-                    children.directs[i] = derive_direct_if_needed(
-                        &out.data,
-                        vec![std::mem::take(&mut children.directs[i])],
-                        flags.allow_ineq,
-                    );
-                }
-                Ok(out)
-            })?;
-            node = Transformed {
-                data: rewritten.data,
-                transformed: node.transformed || rewritten.transformed,
-            };
-        }
         if is_join
             && drop_redundant_const_join_keys(
                 &mut node.data,
@@ -708,7 +497,6 @@ impl PropagateCtx<'_> {
             (Some(l), Some(r)) => Region::Join(Rc::new((l, r))),
             (first, _) => first.unwrap_or(Region::Input(None)),
         };
-        let first_input_safe = children.safes.first() == Some(&true);
         let mut props = self.derive_or_cache_props(
             &node.data,
             &children.props,
@@ -716,19 +504,9 @@ impl PropagateCtx<'_> {
             PropCacheTarget::new(orig_id, scope_id, node.transformed),
         );
         let schema = props.schema.clone().expect("derived schema");
-        let mut rewritten = false;
-        if if safe { !flags.in_region } else { !is_join } {
-            let out = rewrite_region(
-                node.data,
-                RegionCtx {
-                    safe,
-                    first_input_safe,
-                    allow_ineq: flags.allow_ineq,
-                    props: &props,
-                    region: &region,
-                },
-            )?;
-            rewritten = out.transformed;
+        if !flags.in_region {
+            let out = rewrite_region(node.data, &props, &region)?;
+            let rewritten = out.transformed;
             node = Transformed {
                 data: out.data,
                 transformed: node.transformed || rewritten,
@@ -737,18 +515,14 @@ impl PropagateCtx<'_> {
                 props = derive_rewritten_props(&node.data, &props, &schema, self.scope);
             }
         }
-        let direct_consts =
-            derive_post_rewrite_direct(&node.data, rewritten, children.directs, flags.allow_ineq);
-        if !node.transformed && flags.allow_ineq && !flags.in_region {
-            self.mark_equiv_fixed(orig_id, scope_id, safe);
+        if !node.transformed && !flags.in_region {
+            self.mark_equiv_fixed(orig_id, scope_id);
         }
         Ok(PropagateOut {
             plan: node,
-            safe,
             props,
             schema,
             region,
-            direct_consts,
         })
     }
 }
@@ -757,8 +531,6 @@ impl PropagateCtx<'_> {
 fn propagate_outer_keys(
     plan: &mut LogicalPlan,
     props: &mut [Arc<LogicalProperties>],
-    allow_ineq: bool,
-    [left_safe, right_safe]: [bool; 2],
 ) -> Result<bool, goose_ir::IrError> {
     let [left_props, right_props] = props else {
         unreachable!("join requires two child property entries");
@@ -774,18 +546,13 @@ fn propagate_outer_keys(
         return Ok(false);
     };
     let condition = condition.as_ref();
-    let flags = |reverse, target_infallible| KeyBoundFlags {
-        reverse,
-        allow_ineq,
-        target_infallible,
-    };
     match kind {
         goose_ir::JoinKind::Regular(JoinType::Right) => propagate_key_bounds(
             (right, right_props),
             (left, left_props),
             condition,
             None,
-            flags(true, left_safe),
+            true,
         ),
         goose_ir::JoinKind::Regular(JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti) => {
             propagate_key_bounds(
@@ -793,7 +560,7 @@ fn propagate_outer_keys(
                 (right, right_props),
                 condition,
                 None,
-                flags(false, right_safe),
+                false,
             )
         }
         goose_ir::JoinKind::Asof(asof)
@@ -811,7 +578,7 @@ fn propagate_outer_keys(
                 (right, right_props),
                 condition,
                 Some((&asof.left_time, &asof.right_time, op)),
-                flags(false, right_safe),
+                false,
             )
         }
         _ => Ok(false),
@@ -882,19 +649,42 @@ fn is_selective(e: &Expr) -> bool {
     )
 }
 
+fn has_malformed_aggregate(plan: &LogicalPlan) -> bool {
+    let mut malformed = false;
+    let _ = plan.try_visit(&mut |node| -> Result<(), ()> {
+        if let LogicalPlan::Aggregate {
+            input,
+            group_exprs,
+            grouping_sets,
+            default_groups,
+            schema,
+            ..
+        } = node
+            && (!default_groups.is_empty() || !grouping_sets.is_empty())
+            && goose_ir::plan::validate_default_groups_with_sets(
+                default_groups,
+                group_exprs,
+                grouping_sets,
+                &input.schema_ref(),
+                schema,
+            )
+            .is_err()
+        {
+            malformed = true;
+            return Err(());
+        }
+        Ok(())
+    });
+    malformed
+}
+
 /// Copy selective restrictions between the equal columns of a region, or empty the region
 /// when its restrictions contradict each other.
 fn rewrite_region(
     p: LogicalPlan,
-    ctx: RegionCtx<'_>,
+    props: &LogicalProperties,
+    region: &Region,
 ) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
-    let RegionCtx {
-        safe,
-        first_input_safe,
-        allow_ineq,
-        props,
-        region,
-    } = ctx;
     if let LogicalPlan::Filter { input, predicate } = &p
         && matches!(input.as_ref(), LogicalPlan::TableScan(_))
         && !props.is_contradictory()
@@ -908,22 +698,18 @@ fn rewrite_region(
         .map(Cow::Borrowed)
         .unwrap_or_else(|| Cow::Owned(p.schema()));
     let root_index = SchemaSlotIndex::new(&schema);
-    let mut facts = Facts::new(allow_ineq);
-    facts.collect(&p, &root_index, safe || first_input_safe, region);
-    // A fallible contradiction must still run. Stop the entire region so
-    // no tighter bound can circulate through the cycle next round.
+    let mut facts = Facts::new();
+    facts.collect(&p, &root_index, region);
     if props.is_contradictory() || facts.strict_cycle() {
-        return Ok(if allow_ineq && (props.infallible || safe) {
-            Transformed::yes(LogicalPlan::empty(schema.into_owned()))
-        } else {
-            Transformed::no(p)
-        });
+        return Ok(
+            if p.volatility() != Volatility::Volatile && !has_malformed_aggregate(&p) {
+                Transformed::yes(LogicalPlan::empty(schema.into_owned()))
+            } else {
+                Transformed::no(p)
+            },
+        );
     }
-    let input_safe = match &p {
-        LogicalPlan::Filter { .. } => safe || first_input_safe,
-        _ => safe || props.infallible,
-    };
-    if !input_safe || facts.predicates.is_empty() || !facts.has_equality() {
+    if facts.predicates.is_empty() || !facts.has_equality() {
         return Ok(Transformed::no(p));
     }
 

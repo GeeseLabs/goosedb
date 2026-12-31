@@ -25,13 +25,10 @@ use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
-use goose_ir::UnaryOp;
 use goose_ir::binary;
 use goose_ir::col_ref;
-use goose_ir::is_null;
 use goose_ir::lit;
 use goose_ir::next_column_id;
-use goose_ir::unary;
 use goose_optimizer::Optimizer;
 use goose_optimizer::test_utils::subquery::*;
 
@@ -173,6 +170,58 @@ fn has_left_semi(plan: &LogicalPlan) -> bool {
     ) || plan.children().into_iter().any(has_left_semi)
 }
 
+fn has_domain_gate_single(plan: &LogicalPlan) -> bool {
+    let is_gate = |p: &LogicalPlan| {
+        matches!(
+            p,
+            LogicalPlan::Limit {
+                skip: 0,
+                fetch: Some(1),
+                ..
+            } if p.schema_ref().is_empty()
+        )
+    };
+    matches!(
+        plan,
+        LogicalPlan::Join {
+            left,
+            kind: JoinKind::Regular(JoinType::Single),
+            condition: None,
+            ..
+        } if is_gate(left)
+    ) || plan.children().into_iter().any(has_domain_gate_single)
+}
+
+fn has_cross_join(plan: &LogicalPlan) -> bool {
+    matches!(
+        plan,
+        LogicalPlan::Join {
+            kind: JoinKind::Regular(JoinType::Cross),
+            ..
+        }
+    ) || plan.children().into_iter().any(has_cross_join)
+}
+
+fn cross_join(left: LogicalPlan, right: LogicalPlan) -> LogicalPlan {
+    let mut fields = left.schema().fields.into_vec();
+    fields.extend(right.schema().fields.iter().cloned());
+    LogicalPlan::Join {
+        left: Box::new(left),
+        right: Box::new(right),
+        kind: JoinKind::Regular(JoinType::Cross),
+        condition: None,
+        schema: Schema::new(fields),
+    }
+}
+
+fn non_null_scan(name: &str, cols: &[(&str, DataType)]) -> LogicalPlan {
+    let fields = cols
+        .iter()
+        .map(|(c, dt)| Field::new(*c, dt.clone(), false).with_id(next_column_id()))
+        .collect();
+    LogicalPlan::TableScan(TableScanSpec::new(name, Schema::new(fields)))
+}
+
 #[test]
 fn case_shared_infallible_scalar_aggregates_fuse_into_one_scan() {
     let s1 = sales_scan();
@@ -221,7 +270,10 @@ fn case_shared_infallible_scalar_aggregates_fuse_into_one_scan() {
         ]),
     };
 
-    let optimized = Optimizer::new().optimize(root).unwrap();
+    let optimized = Optimizer::new()
+        .with_verify_each(true)
+        .optimize(root)
+        .unwrap();
     assert_eq!(
         count_table_scans(&optimized, "sales"),
         1,
@@ -229,8 +281,8 @@ fn case_shared_infallible_scalar_aggregates_fuse_into_one_scan() {
         optimized.display_tree()
     );
     assert!(
-        !has_left_semi(&optimized),
-        "shared infallible CASE scalar aggs should not retain LeftSemi guards:\n{}",
+        !has_left_semi(&optimized) && !has_domain_gate_single(&optimized),
+        "infallible CASE scalar aggs should not synthesize domain gates:\n{}",
         optimized.display_tree()
     );
 }
@@ -272,7 +324,10 @@ fn coalesce_shared_infallible_scalar_aggregates_fuse_into_one_scan() {
         ]),
     };
 
-    let optimized = Optimizer::new().optimize(root).unwrap();
+    let optimized = Optimizer::new()
+        .with_verify_each(true)
+        .optimize(root)
+        .unwrap();
     assert_eq!(
         count_table_scans(&optimized, "sales"),
         1,
@@ -282,7 +337,7 @@ fn coalesce_shared_infallible_scalar_aggregates_fuse_into_one_scan() {
 }
 
 #[test]
-fn case_fallible_scalar_aggregate_keeps_left_semi_guard() {
+fn case_fallible_and_overflow_prone_scalar_aggregates_use_domain_gate() {
     let s1 = sales_scan();
     let cnt = scalar_agg_subquery(s1, None, AggFunc::Count, None, DataType::Int64);
 
@@ -296,64 +351,62 @@ fn case_fallible_scalar_aggregate_keeps_left_semi_guard() {
     let net = col_ref(s3.schema().field(2));
     let safe_avg = scalar_agg_subquery(s3, None, AggFunc::Avg, Some(net), DataType::Float64);
 
-    let case_expr = Expr::Case {
+    let div_case = Expr::Case {
         operand: None,
         when_then: vec![(cnt.lt(lit(0i64)), fallible_avg)],
         else_expr: Some(Box::new(safe_avg)),
         data_type: DataType::Float64,
     };
-    let root = LogicalPlan::Project {
+    let div_root = LogicalPlan::Project {
         input: Box::new(outer_scan()),
-        exprs: vec![case_expr],
+        exprs: vec![div_case],
         schema: Schema::new(vec![
             Field::new("bucket", DataType::Float64, true).with_id(next_column_id()),
         ]),
     };
-
-    let optimized = Optimizer::new().optimize(root).unwrap();
+    let div_opt = Optimizer::new()
+        .with_verify_each(true)
+        .optimize(div_root)
+        .unwrap();
     assert!(
-        has_left_semi(&optimized),
-        "CASE containing a fallible scalar aggregate must retain its LeftSemi guard:\n{}",
-        optimized.display_tree()
+        has_domain_gate_single(&div_opt),
+        "CASE containing a fallible scalar aggregate must use a 1-row domain gate:\n{}",
+        div_opt.display_tree()
     );
-}
 
-#[test]
-fn case_overflow_prone_int_sum_keeps_left_semi_guard() {
-    let s1 = sales_scan();
-    let cnt = scalar_agg_subquery(s1, None, AggFunc::Count, None, DataType::Int64);
-
-    let s2 = sales_scan();
-    let q2 = col_ref(s2.schema().field(0));
-    let int_sum = scalar_agg_subquery(s2, None, AggFunc::Sum, Some(q2), DataType::Int64);
-
-    let s3 = sales_scan();
-    let cnt2 = scalar_agg_subquery(s3, None, AggFunc::Count, None, DataType::Int64);
-
-    let case_expr = Expr::Case {
+    let s4 = sales_scan();
+    let cnt4 = scalar_agg_subquery(s4, None, AggFunc::Count, None, DataType::Int64);
+    let s5 = sales_scan();
+    let q5 = col_ref(s5.schema().field(0));
+    let int_sum = scalar_agg_subquery(s5, None, AggFunc::Sum, Some(q5), DataType::Int64);
+    let s6 = sales_scan();
+    let cnt6 = scalar_agg_subquery(s6, None, AggFunc::Count, None, DataType::Int64);
+    let sum_case = Expr::Case {
         operand: None,
-        when_then: vec![(cnt.lt(lit(0i64)), int_sum)],
-        else_expr: Some(Box::new(cnt2)),
+        when_then: vec![(cnt4.lt(lit(0i64)), int_sum)],
+        else_expr: Some(Box::new(cnt6)),
         data_type: DataType::Int64,
     };
-    let root = LogicalPlan::Project {
+    let sum_root = LogicalPlan::Project {
         input: Box::new(outer_scan()),
-        exprs: vec![case_expr],
+        exprs: vec![sum_case],
         schema: Schema::new(vec![
             Field::new("bucket", DataType::Int64, true).with_id(next_column_id()),
         ]),
     };
-
-    let optimized = Optimizer::new().optimize(root).unwrap();
+    let sum_opt = Optimizer::new()
+        .with_verify_each(true)
+        .optimize(sum_root)
+        .unwrap();
     assert!(
-        has_left_semi(&optimized),
-        "CASE containing an overflow-prone integer SUM must retain its LeftSemi guard:\n{}",
-        optimized.display_tree()
+        has_domain_gate_single(&sum_opt),
+        "CASE containing an overflow-prone integer SUM must use a 1-row domain gate:\n{}",
+        sum_opt.display_tree()
     );
 }
 
 #[test]
-fn case_unshared_single_table_branch_keeps_left_semi_guard() {
+fn case_infallible_unshared_scalar_aggregate_skips_domain_gate() {
     let outer = outer_scan();
     let flag = col_ref(outer.schema().field(0));
 
@@ -375,48 +428,21 @@ fn case_unshared_single_table_branch_keeps_left_semi_guard() {
         ]),
     };
 
-    let optimized = Optimizer::new().optimize(root).unwrap();
+    let optimized = Optimizer::new()
+        .with_verify_each(true)
+        .optimize(root)
+        .unwrap();
     assert!(
-        has_left_semi(&optimized),
-        "unshared single-table CASE arm should keep LeftSemi short-circuit guard:\n{}",
+        !has_domain_gate_single(&optimized) && !has_left_semi(&optimized),
+        "infallible guaranteed-single-row CASE arm should lift directly without a domain gate:\n{}",
         optimized.display_tree()
     );
-}
-
-fn has_cross_join(plan: &LogicalPlan) -> bool {
-    matches!(
-        plan,
-        LogicalPlan::Join {
-            kind: JoinKind::Regular(JoinType::Cross),
-            ..
-        }
-    ) || plan.children().into_iter().any(has_cross_join)
-}
-
-fn cross_join(left: LogicalPlan, right: LogicalPlan) -> LogicalPlan {
-    let mut fields = left.schema().fields.into_vec();
-    fields.extend(right.schema().fields.iter().cloned());
-    LogicalPlan::Join {
-        left: Box::new(left),
-        right: Box::new(right),
-        kind: goose_ir::JoinKind::Regular(goose_ir::JoinType::Cross),
-        condition: None,
-        schema: Schema::new(fields),
-    }
-}
-
-fn non_null_scan(name: &str, cols: &[(&str, DataType)]) -> LogicalPlan {
-    let fields = cols
-        .iter()
-        .map(|(c, dt)| Field::new(*c, dt.clone(), false).with_id(next_column_id()))
-        .collect();
-    LogicalPlan::TableScan(TableScanSpec::new(name, Schema::new(fields)))
 }
 
 #[test]
 fn non_nullable_and_empty_leading_predicates_lift_fallible_in_subquery_without_cross_join() {
     for case in [
-        "ds58_non_nullable_lead",
+        "non_nullable_lead",
         "empty_lead",
         "single_table_lead",
         "two_key_non_nullable_lead",
@@ -456,8 +482,7 @@ fn non_nullable_and_empty_leading_predicates_lift_fallible_in_subquery_without_c
         let d_date_sk = col_ref(date.schema().field(0));
         let d_date = col_ref(date.schema().field(1));
 
-        // Uncorrelated fallible IN subquery: `d_date IN (SELECT d_date FROM date_dim WHERE
-        // d_week_seq = (SELECT d_week_seq FROM date_dim WHERE d_date = '2000-01-03'))`
+        // Uncorrelated fallible IN subquery with nested scalar subquery.
         let inner_d = non_null_scan(
             "date_dim",
             &[("d_date", DataType::Utf8), ("d_week_seq", DataType::Int64)],
@@ -491,7 +516,7 @@ fn non_nullable_and_empty_leading_predicates_lift_fallible_in_subquery_without_c
         };
 
         let predicate = match case {
-            "ds58_non_nullable_lead" => ss_item_sk
+            "non_nullable_lead" => ss_item_sk
                 .eq(i_item_sk)
                 .and(in_pred)
                 .and(ss_sold_date_sk.eq(d_date_sk)),
@@ -551,10 +576,9 @@ fn fallible_exists_lifts_without_cross_join_and_guards_empty_outer() {
         negated,
     };
 
-    // 1. Comma join with fallible EXISTS before non-nullable equi-join joins `t0` and `t1` via
-    //    `Join (Inner)` and builds a `limit=1` `LeftSemi` permission CTE without any `t0 x t1`
-    //    cross join.
-    for negated in [false, true] {
+    // 1. Comma join with fallible [NOT] EXISTS before an infallible equi-join joins `t0` and `t1`
+    //    via `Join (Inner)` below `Join (LeftSemi/LeftAnti)` with zero Cartesian cross join.
+    for (negated, join_label) in [(false, "Join (LeftSemi)"), (true, "Join (LeftAnti)")] {
         let root = LogicalPlan::Filter {
             input: Box::new(cross_join(a.clone(), b.clone())),
             predicate: fallible_exists(negated).and(a_k.clone().eq(b_k.clone())),
@@ -565,17 +589,15 @@ fn fallible_exists_lifts_without_cross_join_and_guards_empty_outer() {
             .unwrap();
         let tree = optimized.display_tree();
         assert!(
-            tree.contains("Join (Inner): on=[nn_k = nn_k]")
-                && tree.contains("WithCtes")
-                && tree.contains("TableScan: t0 projection=[], limit=1")
-                && tree.contains("TableScan: t1 projection=[], limit=1"),
-            "fallible EXISTS (negated={negated}) must join via Inner and guard with limit=1 permission CTE:\n{tree}"
+            !has_cross_join(&optimized)
+                && tree.contains("Join (Inner): on=[nn_k = nn_k]")
+                && tree.contains(join_label),
+            "fallible EXISTS (negated={negated}) must join via Inner without CrossJoin:\n{tree}"
         );
     }
 
     // 2. Single unfiltered TableScan with fallible EXISTS as the sole WHERE conjunct lifts cleanly
-    //    to a direct `Join (LeftSemi)` without injecting a redundant permission `WithCtes`; empty
-    //    outer short-circuiting is enforced by the physical join executor.
+    //    to a direct `Join (LeftSemi)` without injecting a redundant `WithCtes`.
     let single_root = LogicalPlan::Filter {
         input: Box::new(a),
         predicate: fallible_exists(false),
@@ -589,202 +611,6 @@ fn fallible_exists_lifts_without_cross_join_and_guards_empty_outer() {
         !tree.contains("WithCtes") && tree.contains("Join (LeftSemi)"),
         "fallible EXISTS on unfiltered TableScan should lift directly to LeftSemi without redundant WithCtes:\n{tree}"
     );
-}
-
-fn exists(subquery: LogicalPlan) -> Expr {
-    Expr::Exists {
-        subquery: Box::new(subquery),
-        negated: false,
-    }
-}
-
-fn in_subquery(probe: Expr, subquery: LogicalPlan, comparison: BinaryOp, negated: bool) -> Expr {
-    Expr::InSubquery {
-        expr: Box::new(probe),
-        subquery: Box::new(subquery),
-        negated,
-        comparison,
-    }
-}
-
-fn max_qty(filter: Option<Expr>) -> Expr {
-    let scan = sales_scan();
-    let qty = col_ref(scan.schema().field(0));
-    scalar_agg_subquery(scan, filter, AggFunc::Max, Some(qty), DataType::Int64)
-}
-
-#[test]
-fn uncorrelated_conjunct_kinds() {
-    #[derive(Debug, PartialEq)]
-    enum Want {
-        Scalar,
-        In,
-        Exists(bool),
-        Neither,
-    }
-    let outer = outer_scan();
-    let schema = outer.schema();
-    let field = schema.field(0);
-    let flag = || col_ref(field);
-    let outer_ref = || Expr::OuterColumn {
-        id: field.id,
-        qualifier: None,
-        name: field.name.clone(),
-        data_type: field.data_type.clone(),
-        nullable: field.nullable,
-        depth: 1,
-    };
-    let ids = |filter: Option<Expr>| {
-        let scan = sales_scan();
-        let qty = col_ref(scan.schema().field(0));
-        let output = scan.schema().project(&[0]).unwrap();
-        let input = match filter {
-            Some(predicate) => LogicalPlan::Filter {
-                input: Box::new(scan),
-                predicate,
-            },
-            None => scan,
-        };
-        LogicalPlan::Project {
-            input: Box::new(input),
-            exprs: vec![qty],
-            schema: output,
-        }
-    };
-    let correlated = || Some(lit(1i64).eq(outer_ref()));
-    let fallible = || binary(lit(1i64), BinaryOp::Div, flag());
-    let max = || max_qty(None);
-    let cases = [
-        ("comparison", flag().gt(max()), Want::Scalar),
-        ("two scalars", max().eq(max()), Want::Scalar),
-        ("no subquery", flag().gt(lit(1i64)), Want::Neither),
-        (
-            "correlated scalar",
-            flag().gt(max_qty(correlated())),
-            Want::Neither,
-        ),
-        (
-            "fallible around scalar",
-            binary(flag(), BinaryOp::Div, max()).gt(lit(1i64)),
-            Want::Neither,
-        ),
-        ("under AND", flag().gt(max()).and(lit(true)), Want::Neither),
-        ("under OR", flag().gt(max()).or(lit(true)), Want::Neither),
-        (
-            "under CASE",
-            Expr::Case {
-                operand: None,
-                when_then: vec![(flag().gt(max()), lit(true))],
-                else_expr: None,
-                data_type: DataType::Boolean,
-            },
-            Want::Neither,
-        ),
-        ("beside outer column", outer_ref().gt(max()), Want::Neither),
-        ("EXISTS", exists(ids(None)), Want::Exists(false)),
-        (
-            "EXISTS negated",
-            Expr::Exists {
-                subquery: Box::new(ids(None)),
-                negated: true,
-            },
-            Want::Exists(true),
-        ),
-        (
-            "correlated EXISTS",
-            exists(ids(correlated())),
-            Want::Neither,
-        ),
-        (
-            "NOT EXISTS",
-            unary(UnaryOp::Not, exists(ids(None))),
-            Want::Neither,
-        ),
-        (
-            "beside EXISTS",
-            is_null(max()).eq(exists(ids(None))),
-            Want::Neither,
-        ),
-        (
-            "IN",
-            in_subquery(flag(), ids(None), BinaryOp::Eq, false),
-            Want::In,
-        ),
-        (
-            "NOT IN",
-            in_subquery(flag(), ids(None), BinaryOp::Eq, true),
-            Want::Neither,
-        ),
-        (
-            "quantified",
-            in_subquery(flag(), ids(None), BinaryOp::Lt, false),
-            Want::Neither,
-        ),
-        (
-            "fallible probe",
-            in_subquery(fallible(), ids(None), BinaryOp::Eq, false),
-            Want::Neither,
-        ),
-        (
-            "subquery probe",
-            in_subquery(max(), ids(None), BinaryOp::Eq, false),
-            Want::Neither,
-        ),
-        (
-            "correlated IN",
-            in_subquery(flag(), ids(correlated()), BinaryOp::Eq, false),
-            Want::Neither,
-        ),
-    ];
-    for (name, expr, want) in cases {
-        let got = match UncorrelatedConjunctKind::classify(&expr, &schema) {
-            Some(UncorrelatedConjunctKind::Scalar) => Want::Scalar,
-            Some(UncorrelatedConjunctKind::In { .. }) => Want::In,
-            Some(UncorrelatedConjunctKind::Exists { negated, .. }) => Want::Exists(negated),
-            None => Want::Neither,
-        };
-        assert_eq!(got, want, "{name}");
-    }
-}
-
-#[test]
-fn subquery_guard_policies() {
-    use SubqueryGuardPolicy::Free;
-    use SubqueryGuardPolicy::Fusible;
-    use SubqueryGuardPolicy::Required;
-
-    let (a, b) = (max_qty(None), max_qty(None));
-    let siblings = [a.clone(), b];
-    let exists = exists(sales_scan());
-    let cases = [
-        ("no subquery", lit(1i64).gt(lit(0i64)), &siblings[..], Free),
-        ("shared aggregate", a.clone(), &siblings[..], Fusible),
-        ("unshared aggregate", a.clone(), &siblings[..1], Required),
-        ("EXISTS", exists.clone(), &siblings[..], Required),
-        (
-            "IN",
-            in_subquery(lit(1i64), sales_scan(), BinaryOp::Eq, false),
-            &siblings[..],
-            Required,
-        ),
-        (
-            "shared aggregate, then EXISTS",
-            is_null(a.clone()).or(exists),
-            &siblings[..],
-            Required,
-        ),
-    ];
-    for (name, expr, siblings, want) in cases {
-        assert_eq!(guard_policy(&expr, siblings), want, "{name}");
-    }
-    for (policy, unmasked, masked) in [
-        (Free, false, false),
-        (Fusible, false, true),
-        (Required, true, true),
-    ] {
-        assert_eq!(policy.needs_mask(false), unmasked, "{policy:?}");
-        assert_eq!(policy.needs_mask(true), masked, "{policy:?}");
-    }
 }
 
 #[test]
@@ -828,31 +654,7 @@ fn values_subquery_keys_keep_literal_representation() {
 }
 
 #[test]
-fn infallible_scalar_subquery_guard_keeps_permission_ctes_scoped_and_roots_largest_leaf() {
-    use goose_ir::StatisticsProvider;
-    use goose_ir::TableStatistics;
-    use goose_ir::stats::Estimate;
-    use goose_ir::stats::Provenance;
-
-    struct FactStats;
-    impl StatisticsProvider for FactStats {
-        fn table_stats(&self, table: &str) -> Option<TableStatistics> {
-            let rows = match table {
-                "dim_a" => 100,
-                "fact_sales" => 10_000_000,
-                "dim_d" => 500,
-                _ => return None,
-            };
-            Some(TableStatistics {
-                num_rows: Some(Estimate::Exact {
-                    value: rows,
-                    source: Provenance::Catalog,
-                }),
-                total_byte_size: Some(rows * 32),
-            })
-        }
-    }
-
+fn multi_table_fallible_scalar_subqueries_use_domain_gate_without_cross_join() {
     let a_k = Field::new("a_k", DataType::Int32, true).with_id(next_column_id());
     let f_ak = Field::new("f_ak", DataType::Int32, true).with_id(next_column_id());
     let f_dk = Field::new("f_dk", DataType::Int32, true).with_id(next_column_id());
@@ -868,297 +670,83 @@ fn infallible_scalar_subquery_guard_keeps_permission_ctes_scoped_and_roots_large
         "dim_d",
         Schema::new(vec![d_k.clone(), d_seq.clone()]),
     ));
+    let cross_all = cross_join(cross_join(dim_a, fact), dim_d);
 
-    let cross_ab = LogicalPlan::Join {
-        left: Box::new(dim_a),
-        right: Box::new(fact),
-        kind: JoinKind::Regular(JoinType::Cross),
-        condition: None,
-        schema: Schema::new(vec![a_k.clone(), f_ak.clone(), f_dk.clone()]),
-    };
-    let cross_all = LogicalPlan::Join {
-        left: Box::new(cross_ab),
-        right: Box::new(dim_d),
-        kind: JoinKind::Regular(JoinType::Cross),
-        condition: None,
-        schema: Schema::new(vec![
-            a_k.clone(),
-            f_ak.clone(),
-            f_dk.clone(),
-            d_k.clone(),
-            d_seq.clone(),
-        ]),
-    };
-
-    // Case 1: Internally infallible `SELECT DISTINCT d_seq FROM dim_d` scalar subquery (`DS06`
-    // shape).
+    // Case 1: Potentially multi-row `SELECT DISTINCT d_seq FROM dim_d`.
     let sub_d_seq = Field::new("d_seq", DataType::Int32, true).with_id(next_column_id());
-    let sub_scan = LogicalPlan::TableScan(TableScanSpec::new(
-        "dim_d",
-        Schema::new(vec![sub_d_seq.clone()]),
-    ));
     let distinct_sub = LogicalPlan::Aggregate {
-        input: Box::new(sub_scan),
+        input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+            "dim_d",
+            Schema::new(vec![sub_d_seq.clone()]),
+        ))),
         group_exprs: vec![col_ref(&sub_d_seq)],
         aggr_exprs: vec![],
         grouping_sets: vec![],
         default_groups: vec![],
-        schema: Schema::new(vec![sub_d_seq.clone()]),
+        schema: Schema::new(vec![sub_d_seq]),
     };
-    let ds06_pred = col_ref(&a_k)
-        .eq(col_ref(&f_ak))
-        .and(col_ref(&f_dk).eq(col_ref(&d_k)))
-        .and(col_ref(&d_seq).eq(Expr::ScalarSubquery(Box::new(distinct_sub))));
-    let ds06_plan = LogicalPlan::Filter {
-        input: Box::new(cross_all.clone()),
-        predicate: ds06_pred,
-    };
-    let opt = Optimizer::new();
-    let ds06_out = opt
-        .optimize_with_stats(ds06_plan, Some(&FactStats))
-        .unwrap();
-    // Top-level CTEs must NOT include `fact_sales` (the outer permission CTEs stay scoped
-    // inside the `LeftSemi(permission, sub_multi)` branch and are skipped when `COUNT(*) <= 1`).
-    if let LogicalPlan::WithCtes { ctes, .. } = &ds06_out {
-        for cte in ctes {
-            assert_eq!(
-                count_table_scans(&cte.plan, "fact_sales"),
-                0,
-                "top-level CTE {} must not materialize fact_sales: {ds06_out:#?}",
-                cte.id
-            );
-        }
-    }
 
-    // Case 2: Internally fallible `SELECT DISTINCT d_seq + 1 FROM dim_d` (`DS54` shape).
-    // Even though permission must be hoisted, largest-leaf rooting puts `fact_sales` on the
-    // `LIMIT 1` probe spine rather than materializing `fact_sales` as a child LeftMark CTE.
+    // Case 2: Internally fallible `SELECT DISTINCT d_seq + 1 FROM dim_d`.
     let sub_d_seq2 = Field::new("d_seq", DataType::Int32, true).with_id(next_column_id());
     let sub_plus_field = Field::new("plus_one", DataType::Int32, true).with_id(next_column_id());
-    let sub_scan2 = LogicalPlan::TableScan(TableScanSpec::new(
-        "dim_d",
-        Schema::new(vec![sub_d_seq2.clone()]),
-    ));
-    let sub_proj = LogicalPlan::Project {
-        input: Box::new(sub_scan2),
-        exprs: vec![binary(col_ref(&sub_d_seq2), BinaryOp::Add, lit(1i32))],
-        schema: Schema::new(vec![sub_plus_field.clone()]),
-    };
     let fallible_distinct_sub = LogicalPlan::Aggregate {
-        input: Box::new(sub_proj),
+        input: Box::new(LogicalPlan::Project {
+            input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+                "dim_d",
+                Schema::new(vec![sub_d_seq2.clone()]),
+            ))),
+            exprs: vec![binary(col_ref(&sub_d_seq2), BinaryOp::Add, lit(1i32))],
+            schema: Schema::new(vec![sub_plus_field.clone()]),
+        }),
         group_exprs: vec![col_ref(&sub_plus_field)],
         aggr_exprs: vec![],
         grouping_sets: vec![],
         default_groups: vec![],
         schema: Schema::new(vec![sub_plus_field]),
     };
-    let ds54_pred = col_ref(&a_k)
-        .eq(col_ref(&f_ak))
-        .and(col_ref(&f_dk).eq(col_ref(&d_k)))
-        .and(col_ref(&d_seq).eq(Expr::ScalarSubquery(Box::new(fallible_distinct_sub))));
-    let ds54_plan = LogicalPlan::Filter {
-        input: Box::new(cross_all),
-        predicate: ds54_pred,
-    };
-    let ds54_out = opt
-        .optimize_with_stats(ds54_plan, Some(&FactStats))
-        .unwrap();
-    let mut fact_in_left_mark_build = false;
-    fn check_left_mark_build(plan: &LogicalPlan, hit: &mut bool) {
-        if let LogicalPlan::Join {
-            right,
-            kind: JoinKind::Regular(JoinType::LeftMark),
-            ..
-        } = plan
-            && count_table_scans(right, "fact_sales") > 0
-        {
-            *hit = true;
-        }
-        for child in plan.children() {
-            check_left_mark_build(child, hit);
-        }
-    }
-    check_left_mark_build(&ds54_out, &mut fact_in_left_mark_build);
-    assert!(
-        !fact_in_left_mark_build,
-        "largest-leaf root selection must never place fact_sales on a LeftMark build side: {ds54_out:#?}"
-    );
-    // Case 2 (`DS54` shape) now also scopes `permission`'s helper CTEs inside `LeftSemi(...,
-    // sub_fail)` so no un-gated top-level CTE scans `fact_sales`!
-    fn has_ungated_fact_scan(plan: &LogicalPlan) -> bool {
-        match plan {
-            LogicalPlan::TableScan(scan) => scan.table_name == "fact_sales",
-            LogicalPlan::Join {
-                kind: JoinKind::Regular(JoinType::LeftSemi),
-                condition: None,
-                ..
-            } => false,
-            _ => plan.children().into_iter().any(has_ungated_fact_scan),
-        }
-    }
-    if let LogicalPlan::WithCtes { ctes, .. } = &ds54_out {
-        for cte in ctes {
+
+    for (label, sub, expect_optimistic_union) in [
+        ("distinct_scalar", distinct_sub, true),
+        ("fallible_distinct_scalar", fallible_distinct_sub, false),
+    ] {
+        let pred = col_ref(&a_k)
+            .eq(col_ref(&f_ak))
+            .and(col_ref(&f_dk).eq(col_ref(&d_k)))
+            .and(col_ref(&d_seq).eq(Expr::ScalarSubquery(Box::new(sub))));
+        let plan = LogicalPlan::Filter {
+            input: Box::new(cross_all.clone()),
+            predicate: pred,
+        };
+        let out = Optimizer::new()
+            .with_verify_each(true)
+            .optimize(plan)
+            .unwrap();
+        assert!(
+            !has_cross_join(&out),
+            "{label} must not introduce a CrossJoin:\n{}",
+            out.display_tree()
+        );
+        if expect_optimistic_union {
+            let tree = out.display_tree();
             assert!(
-                !has_ungated_fact_scan(&cte.plan),
-                "DS54 top-level CTE {} must not scan fact_sales outside a LeftSemi gate: {ds54_out:#?}",
-                cte.id
+                tree.contains("Join (Single)")
+                    && tree.contains("UnionAll")
+                    && tree.contains("Limit: skip=0, fetch=Some(1)"),
+                "{label} must use optimistic 1-row cardinality gate without materializing outer join:\n{tree}"
+            );
+        } else {
+            assert!(
+                has_domain_gate_single(&out),
+                "{label} must guard scalar subquery with a 0-column 1-row Domain Gate:\n{}",
+                out.display_tree()
+            );
+        }
+        if let LogicalPlan::WithCtes { ctes, .. } = &out {
+            assert!(
+                ctes.iter().all(|c| !goose_ir::is_permission_cte_id(c.id)),
+                "{label} must not synthesize permission-tagged CTEs:\n{}",
+                out.display_tree()
             );
         }
     }
-}
-
-#[test]
-fn checked_expr_error_predicate_is_exact_across_all_i8_and_u8_pairs() {
-    use goose_ir::ScalarValue;
-    use goose_ir::UnaryOp;
-    use goose_optimizer::test_utils::subquery::checked_expr_error_predicate;
-
-    fn eval_bool_i8(expr: &Expr, x: i8) -> bool {
-        match expr {
-            Expr::Literal(ScalarValue::Boolean(b)) => *b,
-            Expr::BinaryExpr {
-                left,
-                op: BinaryOp::Or,
-                right,
-                ..
-            } => eval_bool_i8(left, x) || eval_bool_i8(right, x),
-            Expr::BinaryExpr {
-                left, op, right, ..
-            } => {
-                let Expr::Column { .. } = left.as_ref() else {
-                    panic!("unexpected lhs: {left:?}");
-                };
-                let Expr::Literal(ScalarValue::Int8(rhs)) = right.as_ref() else {
-                    panic!("unexpected rhs: {right:?}");
-                };
-                match op {
-                    BinaryOp::Eq => x == *rhs,
-                    BinaryOp::Lt => x < *rhs,
-                    BinaryOp::Gt => x > *rhs,
-                    _ => panic!("unexpected op: {op:?}"),
-                }
-            }
-            _ => panic!("unexpected expr: {expr:?}"),
-        }
-    }
-
-    fn eval_bool_u8(expr: &Expr, x: u8) -> bool {
-        match expr {
-            Expr::Literal(ScalarValue::Boolean(b)) => *b,
-            Expr::BinaryExpr {
-                left,
-                op: BinaryOp::Or,
-                right,
-                ..
-            } => eval_bool_u8(left, x) || eval_bool_u8(right, x),
-            Expr::BinaryExpr {
-                left, op, right, ..
-            } => {
-                let Expr::Column { .. } = left.as_ref() else {
-                    panic!("unexpected lhs: {left:?}");
-                };
-                let Expr::Literal(ScalarValue::UInt8(rhs)) = right.as_ref() else {
-                    panic!("unexpected rhs: {right:?}");
-                };
-                match op {
-                    BinaryOp::Eq => x == *rhs,
-                    BinaryOp::Lt => x < *rhs,
-                    BinaryOp::Gt => x > *rhs,
-                    _ => panic!("unexpected op: {op:?}"),
-                }
-            }
-            _ => panic!("unexpected expr: {expr:?}"),
-        }
-    }
-
-    let f_i8 = Field::new("x", DataType::Int8, true).with_id(next_column_id());
-    let s_i8 = Schema::new(vec![f_i8.clone()]);
-    let neg_expr = Expr::UnaryExpr {
-        op: UnaryOp::Neg,
-        expr: Box::new(col_ref(&f_i8)),
-        data_type: DataType::Int8,
-    };
-    let neg_pred = checked_expr_error_predicate(&neg_expr, &s_i8).unwrap();
-    for x in i8::MIN..=i8::MAX {
-        assert_eq!(eval_bool_i8(&neg_pred, x), x.checked_neg().is_none());
-    }
-
-    type I8Case = (Expr, fn(i8, i8) -> Option<i8>);
-    for c in i8::MIN..=i8::MAX {
-        let cases: [I8Case; 5] = [
-            (
-                binary(col_ref(&f_i8), BinaryOp::Add, lit(c)),
-                i8::checked_add,
-            ),
-            (binary(lit(c), BinaryOp::Add, col_ref(&f_i8)), |x, k| {
-                k.checked_add(x)
-            }),
-            (
-                binary(col_ref(&f_i8), BinaryOp::Sub, lit(c)),
-                i8::checked_sub,
-            ),
-            (binary(lit(c), BinaryOp::Sub, col_ref(&f_i8)), |x, k| {
-                k.checked_sub(x)
-            }),
-            (
-                binary(col_ref(&f_i8), BinaryOp::Mul, lit(c)),
-                i8::checked_mul,
-            ),
-        ];
-        for (expr, oracle) in cases {
-            let pred = checked_expr_error_predicate(&expr, &s_i8).unwrap();
-            for x in i8::MIN..=i8::MAX {
-                assert_eq!(
-                    eval_bool_i8(&pred, x),
-                    oracle(x, c).is_none(),
-                    "i8 mismatch for x={x}, c={c}, expr={expr:?}, pred={pred:?}"
-                );
-            }
-        }
-    }
-
-    let f_u8 = Field::new("x", DataType::UInt8, true).with_id(next_column_id());
-    let s_u8 = Schema::new(vec![f_u8.clone()]);
-    type U8Case = (Expr, fn(u8, u8) -> Option<u8>);
-    for c in u8::MIN..=u8::MAX {
-        let cases: [U8Case; 4] = [
-            (
-                binary(col_ref(&f_u8), BinaryOp::Add, lit(c)),
-                u8::checked_add,
-            ),
-            (
-                binary(col_ref(&f_u8), BinaryOp::Sub, lit(c)),
-                u8::checked_sub,
-            ),
-            (binary(lit(c), BinaryOp::Sub, col_ref(&f_u8)), |x, k| {
-                k.checked_sub(x)
-            }),
-            (
-                binary(col_ref(&f_u8), BinaryOp::Mul, lit(c)),
-                u8::checked_mul,
-            ),
-        ];
-        for (expr, oracle) in cases {
-            let pred = checked_expr_error_predicate(&expr, &s_u8).unwrap();
-            for x in u8::MIN..=u8::MAX {
-                assert_eq!(
-                    eval_bool_u8(&pred, x),
-                    oracle(x, c).is_none(),
-                    "u8 mismatch for x={x}, c={c}, expr={expr:?}, pred={pred:?}"
-                );
-            }
-        }
-    }
-
-    // Negative guardrail: division or variable-by-variable checked arithmetic returns `None`.
-    let f_y = Field::new("y", DataType::Int8, true).with_id(next_column_id());
-    let s_xy = Schema::new(vec![f_i8.clone(), f_y.clone()]);
-    assert!(
-        checked_expr_error_predicate(&binary(col_ref(&f_i8), BinaryOp::Div, lit(0i8)), &s_xy)
-            .is_none()
-    );
-    assert!(
-        checked_expr_error_predicate(&binary(col_ref(&f_i8), BinaryOp::Add, col_ref(&f_y)), &s_xy)
-            .is_none()
-    );
 }

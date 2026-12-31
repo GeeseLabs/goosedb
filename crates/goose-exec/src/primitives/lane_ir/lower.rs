@@ -259,7 +259,7 @@ impl LaneLowerer {
                 None => self.lower_conjuncts(region, right),
             };
         }
-        let src = self.lower_bool(region, id)?;
+        let src = self.lower_filter_mask(region, id, None)?;
         self.emit(LaneInst::EmitMask { src });
         Some(())
     }
@@ -456,8 +456,7 @@ impl LaneLowerer {
         predicate: usize,
         filter: &Expr,
     ) -> Option<Reg> {
-        let cond = self.lower_filter_truth(region, predicate, Some(filter))?;
-        let cond = (cond.lane_ty == LaneType::Bool).then_some(cond.reg)?;
+        let cond = self.lower_filter_mask(region, predicate, Some(filter))?;
         let (reg, ty) = if let Some(id) = arg {
             let node = region.block.nodes.get(id)?;
             if node.output_type != DataType::Int64 {
@@ -479,9 +478,19 @@ impl LaneLowerer {
         self.emit_select(cond, reg, None, ty)
     }
 
-    /// Match predicate_mask: only the leftmost conjunct sees the original
-    /// selection. On a narrowed mask, FILTER propagates through both AND and
-    /// OR, but scalar operands (including NOT) still need three-valued logic.
+    fn lower_filter_mask(
+        &mut self,
+        region: &mut LaneRegion<'_>,
+        id: usize,
+        original: Option<&Expr>,
+    ) -> Option<Reg> {
+        let val = self.lower_filter_truth(region, id, original)?;
+        (val.lane_ty == LaneType::Bool).then_some(val.reg)
+    }
+
+    /// CompiledFilter only needs true rows through AND and OR. Scalar
+    /// operands (including NOT) still need three-valued logic. Aggregate
+    /// predicate_mask supplies the original expression for its leftmost path.
     #[stacksafe::stacksafe]
     fn lower_filter_truth(
         &mut self,
@@ -520,11 +529,6 @@ impl LaneLowerer {
             self.lower_node(region, right)?
         };
         self.lower_binary(lhs, op, rhs, &DataType::Boolean)
-    }
-
-    fn lower_bool(&mut self, region: &mut LaneRegion<'_>, id: usize) -> Option<Reg> {
-        let val = self.lower_node(region, id)?;
-        (val.lane_ty == LaneType::Bool).then_some(val.reg)
     }
 
     fn emit_null(&mut self, ty: LaneType) -> Option<Reg> {
@@ -696,7 +700,7 @@ impl LaneLowerer {
                     operand: None,
                     branches: when_then,
                     otherwise: else_expr,
-                    ..
+                    simple,
                 },
                 [],
             ) if !when_then.is_empty() => {
@@ -708,7 +712,15 @@ impl LaneLowerer {
                 let mut branches: Vec<(Reg, Reg)> = Vec::with_capacity(when_then.len());
                 let mut pushed_not_true = 0usize;
                 for (cond_expr, then_expr) in when_then {
-                    let cond = self.lower_single(cond_expr)?;
+                    // Only the specialized CASE evaluates WHEN as a CompiledFilter.
+                    let cond = if simple.is_some() {
+                        let [id] = cond_expr.outputs[..] else {
+                            return None;
+                        };
+                        self.lower_filter_truth(&mut LaneRegion::new(cond_expr), id, None)?
+                    } else {
+                        self.lower_single(cond_expr)?
+                    };
                     if cond.lane_ty != LaneType::Bool {
                         return None;
                     }

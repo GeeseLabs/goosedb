@@ -1548,7 +1548,7 @@ ORDER BY d.id NULLS LAST, d.region NULLS LAST",
                 expect_fired: true,
             },
             RuleCase {
-                name: "retain_left_join_with_fallible_sum",
+                name: "positive_eliminate_unneeded_left_join_with_unused_sum",
                 sql: "SELECT d.id, d.region
 FROM dim d
 LEFT JOIN (SELECT k, SUM(qty) AS total FROM fact GROUP BY k) g ON d.id = g.k
@@ -1626,9 +1626,16 @@ ORDER BY id",
                 expect_fired: false,
             },
             RuleCase {
-                name: "negative_unused_fallible_projection_retained",
+                name: "positive_prune_unused_fallible_non_volatile_projection",
                 sql: "SELECT t.id
 FROM (SELECT id, 100 % val AS rem FROM null_only) t
+ORDER BY t.id",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_unused_volatile_projection_retained",
+                sql: "SELECT t.id, t.val
+FROM (SELECT id, val, RANDOM() AS r FROM null_only LIMIT 10) t
 ORDER BY t.id",
                 expect_fired: false,
             },
@@ -1988,7 +1995,7 @@ ORDER BY k NULLS LAST, cnt NULLS LAST",
                 expect_fired: false,
             },
             RuleCase {
-                name: "negative_fallible_materialized_producer_acts_as_error_fence",
+                name: "positive_push_common_filter_into_sum_materialized_cte",
                 sql: "WITH s AS MATERIALIZED (
   SELECT k, SUM(qty) AS total FROM fact GROUP BY k
 )

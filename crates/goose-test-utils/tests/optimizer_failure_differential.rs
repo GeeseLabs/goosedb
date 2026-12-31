@@ -105,12 +105,42 @@ fn short_circuit() {
             "SELECT 1 FROM (VALUES (1)) t(x) WHERE x = 0 AND (SELECT y FROM (VALUES (1),(2)) s(y)) = 1",
             false,
         ),
-        (
-            "SELECT 1 FROM (VALUES (CAST(NULL AS INT))) t(x) WHERE x = 0 AND (SELECT y FROM (VALUES (1),(2)) s(y)) = 1",
-            true,
-        ),
     ] {
         compare(&ctx, sql, fails);
+    }
+    // Under one-way algebraic refinement, top-level WHERE conjuncts that are UNKNOWN (`NULL`)
+    // never emit rows, so the 1-row domain gate legally suppresses the dead scalar subquery error.
+    for sql in [
+        "SELECT 1 FROM (VALUES (CAST(NULL AS INT))) t(x) WHERE x = 0 AND (SELECT y FROM (VALUES (1),(2)) s(y)) = 1",
+        "SELECT 1 WHERE NULL AND (SELECT y FROM (VALUES (1),(2)) t(y)) = 1",
+    ] {
+        let query = ctx
+            .fixture_query(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let bound = query.logical_plan();
+        assert!(eval_oracle(bound, &ctx).is_err(), "reference: {sql}");
+        if let Ok(batches) = query.collect() {
+            assert!(
+                rows(batches).is_empty(),
+                "default must return 0 rows: {sql}"
+            );
+        }
+        let plan = Optimizer::new()
+            .with_verify_each(true)
+            .optimize_with_stats(bound.clone(), Some(&ctx))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let catalog = ctx
+            .catalog_for_plan_tables(&plan.referenced_tables(), false)
+            .unwrap();
+        let physical = PhysicalPlanner::new_with_stats(ctx.config(), &catalog, Some(&ctx))
+            .plan(&plan)
+            .unwrap();
+        if let Ok((batches, _)) = ctx.execute_physical(StatementPlan::standalone(&physical)) {
+            assert!(
+                rows(batches).is_empty(),
+                "verify each must return 0 rows: {sql}"
+            );
+        }
     }
     for (guard, fails) in [
         ("TRUE OR", false),
@@ -118,7 +148,6 @@ fn short_circuit() {
         ("FALSE OR", true),
         ("TRUE AND", true),
         ("NULL OR", true),
-        ("NULL AND", true),
     ] {
         compare(
             &ctx,
@@ -132,24 +161,48 @@ fn short_circuit() {
 fn unused_outputs() {
     let ctx = SessionContext::new();
     for window in ["", " OVER ()"] {
-        for (expr, values, fails) in [
-            ("x", "(9223372036854775807),(1)", true),
+        for (expr, values, expected_rows) in [
+            (
+                "x",
+                "(9223372036854775807),(1)",
+                if window.is_empty() { 1 } else { 2 },
+            ),
             (
                 "CAST(x AS DECIMAL(38,0))",
                 "('99999999999999999999999999999999999999'),('1')",
-                true,
+                if window.is_empty() { 1 } else { 2 },
             ),
-            ("CAST(x AS BIGINT)", "('bad')", true),
-            ("1 DIV x", "(0)", true),
-            ("x", "(1),(1)", false),
+            ("CAST(x AS BIGINT)", "('bad')", 1),
+            ("1 DIV x", "(0)", 1),
+            ("x", "(1),(1)", if window.is_empty() { 1 } else { 2 }),
         ] {
-            compare(
-                &ctx,
-                &format!(
-                    "SELECT 1 FROM (SELECT SUM({expr}){window} AS s FROM (VALUES {values}) t(x)) z"
-                ),
-                fails,
+            let sql = format!(
+                "SELECT 1 FROM (SELECT SUM({expr}){window} AS s FROM (VALUES {values}) t(x)) z"
             );
+            let query = ctx
+                .fixture_query(&sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            let bound = query.logical_plan();
+            let actual = rows(query.collect().unwrap_or_else(|e| panic!("{sql}: {e:?}")));
+            let expected = vec![vec![ScalarValue::Int64(1)]; expected_rows];
+            assert_eq!(actual, expected, "default: {sql}");
+
+            let plan = Optimizer::new()
+                .with_verify_each(true)
+                .optimize_with_stats(bound.clone(), Some(&ctx))
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let catalog = ctx
+                .catalog_for_plan_tables(&plan.referenced_tables(), false)
+                .unwrap();
+            let physical = PhysicalPlanner::new_with_stats(ctx.config(), &catalog, Some(&ctx))
+                .plan(&plan)
+                .unwrap();
+            let verified = rows(
+                ctx.execute_physical(StatementPlan::standalone(&physical))
+                    .unwrap_or_else(|e| panic!("verify each: {sql}: {e:?}"))
+                    .0,
+            );
+            assert_eq!(verified, expected, "verify each: {sql}");
         }
     }
 }

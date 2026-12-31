@@ -18,7 +18,6 @@ use std::collections::HashSet;
 
 use goose_function::expr_is_infallible;
 use goose_ir::BinaryOp;
-use goose_ir::ColumnId;
 use goose_ir::Expr;
 use goose_ir::IrError;
 use goose_ir::JoinType;
@@ -26,6 +25,7 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::Transformed;
+use goose_ir::Volatility;
 use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
 use goose_ir::plan::validate_default_groups_with_sets;
@@ -35,36 +35,30 @@ use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::split_conjunction;
 use goose_ir::split_conjunction_ref;
 
+#[cfg(feature = "test-utils")]
 use crate::algebra::CteBlockAnalysis;
+#[cfg(feature = "test-utils")]
 use crate::algebra::join_exprs_safe;
-use crate::algebra::join_exprs_safe_with_output;
 use crate::rules::predicate_pushdown::FilterPushCtx;
 use crate::rules::predicate_pushdown::JoinColumns;
 use crate::rules::predicate_pushdown::JoinSide;
 use crate::rules::predicate_pushdown::PartitionKeys;
-use crate::rules::predicate_pushdown::implied::legacy_join_side;
 use crate::rules::predicate_pushdown::implied::push_implied_in;
 use crate::rules::predicate_pushdown::push_child_filter_tracked;
 use crate::rules::predicate_pushdown::safety::MAX_PROJECTED_PREDICATE_BYTES;
 use crate::rules::predicate_pushdown::safety::MappedConjunctOptions;
-use crate::rules::predicate_pushdown::safety::aggr_exprs_safe_for_pushdown;
+use crate::rules::predicate_pushdown::safety::aggr_exprs_non_volatile;
 use crate::rules::predicate_pushdown::safety::branch_column;
 use crate::rules::predicate_pushdown::safety::build_pushdown_map;
-use crate::rules::predicate_pushdown::safety::conjuncts_need_new_key_proof;
 use crate::rules::predicate_pushdown::safety::existing_filter_nodes;
-use crate::rules::predicate_pushdown::safety::expr_is_total_for_filter;
-use crate::rules::predicate_pushdown::safety::legacy_key_sets;
+use crate::rules::predicate_pushdown::safety::expr_is_non_volatile;
 use crate::rules::predicate_pushdown::safety::partition_filter;
 use crate::rules::predicate_pushdown::safety::predicate_bytes;
 use crate::rules::predicate_pushdown::safety::project_exprs_non_volatile;
-use crate::rules::predicate_pushdown::safety::project_siblings_crossable;
 use crate::rules::predicate_pushdown::safety::rejected_constants;
-use crate::rules::predicate_pushdown::safety::schema_has_unique_legacy_keys;
-use crate::rules::predicate_pushdown::safety::schema_legacy_key_collisions;
 use crate::rules::predicate_pushdown::safety::split_mapped_conjuncts;
 use crate::rules::predicate_pushdown::safety::split_ordered;
-use crate::rules::predicate_pushdown::safety::unnest_arg_is_safe_array;
-use crate::rules::predicate_pushdown::safety::window_exprs_are_infallible;
+use crate::rules::predicate_pushdown::safety::window_exprs_non_volatile;
 #[cfg(feature = "test-utils")]
 use crate::rules::predicate_pushdown::test_counters::TEST_CROSS_INSIDE_STEPS;
 #[cfg(feature = "test-utils")]
@@ -78,7 +72,6 @@ use crate::rules::predicate_pushdown::test_counters::TEST_UNION_COPY_BYTES;
 #[cfg(feature = "test-utils")]
 use crate::rules::predicate_pushdown::test_counters::TEST_UNNEST_COLUMNS;
 use crate::support::bindings::ExprKey;
-use crate::support::bindings::column_id;
 use crate::support::bindings::map_columns;
 use crate::support::bindings::slot;
 use crate::support::bindings::wrap_filter;
@@ -86,6 +79,7 @@ use crate::support::disjunction::scan_bounds;
 use crate::support::disjunction::side_predicate_by;
 use crate::support::offset;
 
+#[cfg(feature = "test-utils")]
 fn expr_slot_span(expr: &Expr, schema: &Schema) -> Option<(usize, usize)> {
     let mut span: Option<(usize, usize)> = None;
     let mut failed = false;
@@ -105,6 +99,7 @@ fn expr_slot_span(expr: &Expr, schema: &Schema) -> Option<(usize, usize)> {
     (!failed).then_some(span).flatten()
 }
 
+#[cfg(feature = "test-utils")]
 pub(crate) fn is_cross_side_in_join(
     pred: &Expr,
     target: &LogicalPlan,
@@ -294,18 +289,25 @@ pub(crate) fn push_filter_through(
             exprs,
             ..
         } => {
+            if !exprs.iter().all(expr_is_non_volatile)
+                || outer_on
+                    .as_ref()
+                    .is_some_and(|on| !expr_is_non_volatile(on))
+            {
+                return Ok((
+                    Transformed::no(LogicalPlan::Filter {
+                        input: Box::new(input),
+                        predicate,
+                    }),
+                    None,
+                ));
+            }
             let mut schema = child.schema();
             schema.fields.extend(fields.iter().cloned());
             let source = child.schema_ref();
-            let args_safe = exprs.iter().all(|e| unnest_arg_is_safe_array(e, &source));
-            let child_safe = args_safe && analysis.is_safe_plan(child, scope);
-            let outer_safe = outer_on
-                .as_ref()
-                .is_none_or(|on| expr_is_infallible(on, Some(&schema)) && child_safe);
             let conjuncts = split_conjunction_ref(&predicate);
             let (push, keep) = split_ordered(&conjuncts, &schema, |pred| {
                 let mut referenced = false;
-                let mut legacy = true;
                 let outside = pred.any_expr(&mut |e| {
                     if !matches!(e, Expr::Column { .. }) {
                         return false;
@@ -316,23 +318,9 @@ pub(crate) fn push_filter_through(
                     let Some(i) = slot(e, &source) else {
                         return true;
                     };
-                    legacy &= column_id(e).and_then(|key| source.index_of_id(key)) == Some(i);
                     slot(e, &schema) != Some(i)
                 });
-                // A new binding must not filter away a non-array input or
-                // suppress an error in the enclosing plan.
-                let allowed = if legacy {
-                    child_safe
-                        || (outer_on.is_none()
-                            && crate::algebra::expr_is_structurally_infallible(pred))
-                } else {
-                    allow_inverse && child_safe
-                };
-                (allowed
-                    && outer_safe
-                    && expr_is_infallible(pred, Some(&schema))
-                    && referenced
-                    && !outside)
+                (expr_is_infallible(pred, Some(&schema)) && referenced && !outside)
                     .then(|| pred.clone())
             });
             if !push_child_filter_tracked(child, push, analysis) {
@@ -355,21 +343,15 @@ pub(crate) fn push_filter_through(
         } => {
             // A partition limit drops rows, so only an infallible conjunct may see them.
             let child_schema = child.schema_ref();
-            let safe = window_exprs_are_infallible(window_exprs, &child_schema);
+            let safe = window_exprs_non_volatile(window_exprs);
             let partitions: Vec<_> = window_exprs
                 .iter()
                 .map(|w| PartitionKeys::new(&w.partition_by, &child_schema))
                 .collect();
-            let mut cached_child_infallible: Option<bool> = None;
             let conjuncts = split_conjunction_ref(&predicate);
             let (push, keep) = split_ordered(&conjuncts, schema, |c| {
-                (safe
-                    && partition_filter(c, schema, &child_schema, &partitions, || {
-                        allow_inverse
-                            && *cached_child_infallible
-                                .get_or_insert_with(|| analysis.is_safe_plan(child, scope))
-                    }))
-                .then(|| c.clone())
+                (safe && partition_filter(c, schema, &child_schema, &partitions, || true))
+                    .then(|| c.clone())
             });
             if !push_child_filter_tracked(child, push, analysis) {
                 return Ok((
@@ -385,37 +367,11 @@ pub(crate) fn push_filter_through(
         }
         LogicalPlan::Union { inputs, schema } => {
             let branches: Vec<_> = inputs.iter().map(LogicalPlan::schema).collect();
-            let legacy_union_only =
-                !allow_inverse || !inputs.iter().all(|b| analysis.is_safe_plan(b, scope));
-            if legacy_union_only {
-                let legacy_eligible = schema_has_unique_legacy_keys(schema)
-                    && branches.iter().all(|b| {
-                        b.len() == schema.len()
-                            && schema
-                                .fields
-                                .iter()
-                                .zip(&b.fields)
-                                .all(|(o, f)| o.data_type == f.data_type)
-                            && schema_has_unique_legacy_keys(b)
-                    });
-                if !legacy_eligible {
-                    return Ok((
-                        Transformed::no(LogicalPlan::Filter {
-                            input: Box::new(input),
-                            predicate,
-                        }),
-                        None,
-                    ));
-                }
-            }
             let conjuncts = split_conjunction_ref(&predicate);
             let (push, keep) = split_ordered(&conjuncts, schema, |c| {
                 (expr_is_infallible(c, Some(schema))
                     && map_columns(c, |e| {
                         let f = schema.field(slot(e, schema)?);
-                        if legacy_union_only && column_id(e) != Some(f.column_id()) {
-                            return None;
-                        }
                         branches
                             .iter()
                             .all(|b| branch_column(e, schema, b).is_some())
@@ -533,40 +489,9 @@ pub(crate) fn push_filter_through(
                 ));
             }
             let source = proj_input.schema_ref();
-            let mut mapping = build_pushdown_map(schema, exprs, &source);
-            // A slot can be unambiguous by qualifier even when its output key
-            // is duplicated. Substituting it can skip evaluation of a sibling.
-            let mut exact_keys_only = false;
-            let collisions = schema_legacy_key_collisions(schema);
+            let mapping = build_pushdown_map(schema, exprs, &source);
             let conjuncts = split_conjunction_ref(&predicate);
-            let needs_proof = conjuncts_need_new_key_proof(&conjuncts, schema, &collisions);
-            let child_safe_fast =
-                needs_proof && allow_inverse && analysis.is_safe_plan(proj_input, scope);
-            let mut proof = None;
-            let mut prove_siblings = || {
-                #[cfg(feature = "test-utils")]
-                TEST_PROJECT_PROPERTY_WALKS.with(|c| c.set(c.get() + 1));
-                let props = LogicalProperties::in_scope_mut(proj_input, scope);
-                let siblings = project_siblings_crossable(exprs, &source, Some(&props));
-                let inverse =
-                    siblings && (props.infallible || analysis.is_safe_plan(proj_input, scope));
-                (props, siblings, inverse)
-            };
-            if needs_proof {
-                // Fast path: check enclosing safety, memoized child safety, and local
-                // expression crossability before walking the subtree for LogicalProperties.
-                let new_key_safe = child_safe_fast
-                    && (project_siblings_crossable(exprs, &source, None)
-                        || proof.get_or_insert_with(&mut prove_siblings).2);
-                if !new_key_safe {
-                    exact_keys_only = true;
-                    for (i, entry) in mapping.iter_mut().enumerate() {
-                        if collisions.contains(&i) {
-                            *entry = None;
-                        }
-                    }
-                }
-            }
+            let mut props = None;
             let existing = known_child_nodes.unwrap_or_else(|| existing_filter_nodes(proj_input));
             let (pushable, keep) = split_mapped_conjuncts(
                 &conjuncts,
@@ -575,17 +500,18 @@ pub(crate) fn push_filter_through(
                 &mapping,
                 MappedConjunctOptions {
                     coarse: None,
-                    exact_keys_only,
                     existing_nodes: existing,
                 },
                 |c| {
                     if !allow_inverse || !offset::may_invert(c, schema, exprs) {
                         return None;
                     }
-                    let (props, _, inverse_safe) = proof.get_or_insert_with(&mut prove_siblings);
-                    (*inverse_safe)
-                        .then(|| offset::inverse(c, schema, exprs, proj_input, props))
-                        .flatten()
+                    let props = props.get_or_insert_with(|| {
+                        #[cfg(feature = "test-utils")]
+                        TEST_PROJECT_PROPERTY_WALKS.with(|c| c.set(c.get() + 1));
+                        LogicalProperties::in_scope_mut(proj_input, scope)
+                    });
+                    offset::inverse(c, schema, exprs, proj_input, props)
                 },
             );
             if !push_child_filter_tracked(proj_input, pushable, analysis) {
@@ -608,6 +534,15 @@ pub(crate) fn push_filter_through(
             aggr_exprs,
             schema,
         } => {
+            if !aggr_exprs_non_volatile(group_exprs, aggr_exprs) {
+                return Ok((
+                    Transformed::no(LogicalPlan::Filter {
+                        input: Box::new(input),
+                        predicate,
+                    }),
+                    None,
+                ));
+            }
             let source = agg_input.schema_ref();
             let key_count = goose_ir::plan::agg_key_count(group_exprs.len(), grouping_sets);
             let count = default_groups.len();
@@ -623,24 +558,7 @@ pub(crate) fn push_filter_through(
                     schema,
                 )
                 .is_ok();
-                if !valid
-                    || !group_exprs
-                        .iter()
-                        .all(|e| expr_is_infallible(e, Some(&source)))
-                    || !aggr_exprs_safe_for_pushdown(
-                        aggr_exprs, agg_input, &source, schema, key_count,
-                    )
-                {
-                    return Ok((
-                        Transformed::no(LogicalPlan::Filter {
-                            input: Box::new(input),
-                            predicate,
-                        }),
-                        None,
-                    ));
-                }
-                let child_safe = analysis.is_safe_plan(agg_input, scope);
-                if count > 0 && !child_safe {
+                if !valid {
                     return Ok((
                         Transformed::no(LogicalPlan::Filter {
                             input: Box::new(input),
@@ -671,7 +589,10 @@ pub(crate) fn push_filter_through(
                                 })
                         };
                         if grouping_sets.iter().all(dead_set) {
-                            if child_safe && allow_inverse && default_groups.is_empty() {
+                            if allow_inverse
+                                && default_groups.is_empty()
+                                && agg_input.volatility() != Volatility::Volatile
+                            {
                                 analysis.forget_subtree(agg_input);
                                 return Ok((
                                     Transformed::yes(LogicalPlan::empty(schema.clone())),
@@ -684,18 +605,6 @@ pub(crate) fn push_filter_through(
                     }
                 }
                 pruned = count != default_groups.len() || sets_count != grouping_sets.len();
-                if !child_safe && sets_count > 0 {
-                    return Ok((
-                        Transformed {
-                            data: LogicalPlan::Filter {
-                                input: Box::new(input),
-                                predicate,
-                            },
-                            transformed: pruned,
-                        },
-                        None,
-                    ));
-                }
             }
             if group_exprs.is_empty() || !default_groups.is_empty() {
                 return Ok((
@@ -719,28 +628,6 @@ pub(crate) fn push_filter_through(
                     }
                 }
             }
-            let mut exact_keys_only = false;
-            let collisions = schema_legacy_key_collisions(schema);
-            if conjuncts_need_new_key_proof(&conjuncts, schema, &collisions) {
-                let agg_safe = allow_inverse
-                    && (count > 0
-                        || sets_count > 0
-                        || (analysis.is_safe_plan(agg_input, scope)
-                            && group_exprs
-                                .iter()
-                                .all(|e| expr_is_infallible(e, Some(&source)))
-                            && aggr_exprs_safe_for_pushdown(
-                                aggr_exprs, agg_input, &source, schema, key_count,
-                            )));
-                if !agg_safe {
-                    exact_keys_only = true;
-                    for (i, entry) in group_map.iter_mut().enumerate() {
-                        if collisions.contains(&i) {
-                            *entry = None;
-                        }
-                    }
-                }
-            }
             // Grouping merges -0.0 with 0.0, so aggregates see members a filter could split.
             let coarse = schema
                 .fields
@@ -760,7 +647,6 @@ pub(crate) fn push_filter_through(
                 &group_map,
                 MappedConjunctOptions {
                     coarse: Some(&coarse),
-                    exact_keys_only,
                     existing_nodes: existing,
                 },
                 |_| None,
@@ -785,26 +671,30 @@ pub(crate) fn push_filter_through(
             left,
             right,
             kind: goose_ir::JoinKind::Asof(asof),
+            condition,
             schema,
-            ..
         } => {
+            if !expr_is_non_volatile(&asof.left_time)
+                || !expr_is_non_volatile(&asof.right_time)
+                || condition
+                    .as_ref()
+                    .is_some_and(|c| !c.is_deterministic_scalar())
+            {
+                return Ok((
+                    Transformed::no(LogicalPlan::Filter {
+                        input: Box::new(input),
+                        predicate,
+                    }),
+                    None,
+                ));
+            }
             // An unmatched left row may not reach this filter, so a pushed conjunct
-            // must not fail on it. Newly enabled qualified/duplicate-slot
-            // classifications also require both join inputs to be safe so neither
-            // the left push nor subsequent equivalence propagation can suppress errors.
+            // must not fail on it.
             let columns = JoinColumns::new(left, right, Some((schema, asof.join_type.into())));
-            let mut legacy_keys = None;
-            let both_sides_safe = allow_inverse
-                && analysis.is_safe_plan(left, scope)
-                && analysis.is_safe_plan(right, scope);
             let conjuncts = split_conjunction_ref(&predicate);
             let (push_left, keep) = split_ordered(&conjuncts, schema, |c| {
                 (columns.side(c) == JoinSide::Left
-                    && goose_function::expr_is_infallible(c, Some(schema))
-                    && (both_sides_safe || {
-                        let (lk, rk) = legacy_key_sets(&mut legacy_keys, &columns);
-                        legacy_join_side(c, lk, rk) == JoinSide::Left
-                    }))
+                    && goose_function::expr_is_infallible(c, Some(schema)))
                 .then(|| c.clone())
             });
             if !push_child_filter_tracked(left, push_left, analysis) {
@@ -826,12 +716,10 @@ pub(crate) fn push_filter_through(
             schema,
         } => {
             let mut join_type = kind.schema_join_type();
-            // A WHERE restriction may remove a pair before its ON residual runs.
-            let ls = left.schema();
-            let rs = right.schema();
-            let out_opt =
-                matches!(join_type, JoinType::Inner | JoinType::Cross).then_some(schema as &Schema);
-            if !join_exprs_safe_with_output(&ls, &rs, out_opt, condition.as_ref()) {
+            if condition
+                .as_ref()
+                .is_some_and(|c| !c.is_deterministic_scalar())
+            {
                 return Ok((
                     Transformed::no(LogicalPlan::Filter {
                         input: Box::new(input),
@@ -840,6 +728,8 @@ pub(crate) fn push_filter_through(
                     None,
                 ));
             }
+            let ls = left.schema();
+            let rs = right.schema();
             let conjuncts = split_conjunction_ref(&predicate);
             let columns = JoinColumns::from_schemas(
                 Cow::Owned(ls),
@@ -851,7 +741,6 @@ pub(crate) fn push_filter_through(
             let mut push_right = Vec::new();
             let mut keep_above = Vec::new();
             let mut pushed_any = false;
-            let mut saw_fallible_keep = false;
             let key_pair = |a: &Expr, b: &Expr| {
                 let left = ExprKey::new(a, &columns.left_schema)?;
                 let right = ExprKey::new(b, &columns.right_schema)?;
@@ -879,14 +768,12 @@ pub(crate) fn push_filter_through(
                 (cur_on, cur_res_parts, on_idx, res_idx)
             };
             let mut condition_dirty = false;
-            let mut legacy_keys: Option<(HashSet<ColumnId>, HashSet<ColumnId>)> = None;
             let mut null_safe_mirror: Option<(bool, HashMap<usize, usize>)> = None;
 
             for c_ref in conjuncts {
                 let mut c = c_ref.clone();
                 let side = columns.side(&c);
                 if side == JoinSide::Both
-                    && !saw_fallible_keep
                     && matches!(join_type, JoinType::Inner | JoinType::Cross)
                     && let Some(separated) = offset::separate_additive_equality(
                         &c,
@@ -900,33 +787,9 @@ pub(crate) fn push_filter_through(
                 {
                     c = separated;
                 }
-                if !expr_is_infallible(&c, Some(schema)) {
-                    if saw_fallible_keep || !matches!(join_type, JoinType::Inner | JoinType::Cross)
-                    {
-                        saw_fallible_keep |= !expr_is_total_for_filter(&c, schema);
-                        keep_above.push(c);
-                        continue;
-                    }
-                    let side_safe = match side {
-                        JoinSide::Both => true,
-                        JoinSide::Left | JoinSide::Right => {
-                            if analysis.is_safe_plan(left, scope)
-                                && analysis.is_safe_plan(right, scope)
-                            {
-                                true
-                            } else {
-                                let (target, target_schema): (&LogicalPlan, &Schema) =
-                                    if side == JoinSide::Left {
-                                        (left, &columns.left_schema)
-                                    } else {
-                                        (right, &columns.right_schema)
-                                    };
-                                is_cross_side_in_join(&c, target, target_schema, analysis)
-                            }
-                        }
-                        JoinSide::Neither | JoinSide::Unresolved => false,
-                    };
-                    if !side_safe
+                if !expr_is_infallible(&c, Some(schema))
+                    && (!matches!(join_type, JoinType::Inner | JoinType::Cross)
+                        || !matches!(side, JoinSide::Both | JoinSide::Left | JoinSide::Right)
                         || !offset::safe_equality(
                             &c,
                             left,
@@ -935,12 +798,10 @@ pub(crate) fn push_filter_through(
                             definitions,
                             stats,
                             &mut analysis.bounds,
-                        )
-                    {
-                        saw_fallible_keep |= !expr_is_total_for_filter(&c, schema);
-                        keep_above.push(c);
-                        continue;
-                    }
+                        ))
+                {
+                    keep_above.push(c);
+                    continue;
                 }
                 if side == JoinSide::Both
                     && matches!(
@@ -951,53 +812,26 @@ pub(crate) fn push_filter_through(
                         }
                     )
                 {
-                    if !saw_fallible_keep {
-                        let both_safe = allow_inverse
-                            && analysis.is_safe_plan(left, scope)
-                            && analysis.is_safe_plan(right, scope);
-                        if matches!(
-                            join_type,
-                            JoinType::Inner | JoinType::Cross | JoinType::Left
-                        ) && let Some(p) = side_predicate_by(&c, schema, |e| {
-                            columns.side(e) == JoinSide::Left
-                                && (both_safe || {
-                                    let (lk, rk) = legacy_key_sets(&mut legacy_keys, &columns);
-                                    legacy_join_side(e, lk, rk) == JoinSide::Left
-                                })
-                        }) && push_implied_in(left, p, Some(analysis), Some(scope))?
-                        {
-                            pushed_any = true;
-                        }
-                        if matches!(
-                            join_type,
-                            JoinType::Inner | JoinType::Cross | JoinType::Right
-                        ) && let Some(p) = side_predicate_by(&c, schema, |e| {
-                            columns.side(e) == JoinSide::Right
-                                && (both_safe || {
-                                    let (lk, rk) = legacy_key_sets(&mut legacy_keys, &columns);
-                                    legacy_join_side(e, lk, rk) == JoinSide::Right
-                                })
-                        }) && push_implied_in(right, p, Some(analysis), Some(scope))?
-                        {
-                            pushed_any = true;
-                        }
+                    if matches!(
+                        join_type,
+                        JoinType::Inner | JoinType::Cross | JoinType::Left
+                    ) && let Some(p) =
+                        side_predicate_by(&c, schema, |e| columns.side(e) == JoinSide::Left)
+                        && push_implied_in(left, p, Some(analysis), Some(scope))?
+                    {
+                        pushed_any = true;
+                    }
+                    if matches!(
+                        join_type,
+                        JoinType::Inner | JoinType::Cross | JoinType::Right
+                    ) && let Some(p) =
+                        side_predicate_by(&c, schema, |e| columns.side(e) == JoinSide::Right)
+                        && push_implied_in(right, p, Some(analysis), Some(scope))?
+                    {
+                        pushed_any = true;
                     }
                     keep_above.push(c);
                     continue;
-                }
-                // Match SQL join-pushdown semantics on `main`: standard infallible single-side
-                // filters and equijoin keys (e.g. TPC-DS Q24 `c_birth_country <> upper(ca_country)
-                // AND s_zip = ca_zip AND s_market_id = 8`) still push past an earlier fallible
-                // WHERE conjunct, while newly enabled duplicate-name/mixed-identity slot
-                // classifications require BOTH join inputs to be infallible (so neither direct
-                // pushdown nor cross-iteration equivalence propagation can reach a fallible
-                // input) and no prior fallible WHERE.
-                if saw_fallible_keep {
-                    let (lk, rk) = legacy_key_sets(&mut legacy_keys, &columns);
-                    if side != legacy_join_side(&c, lk, rk) {
-                        keep_above.push(c);
-                        continue;
-                    }
                 }
                 match (side, join_type) {
                     (
@@ -1023,16 +857,6 @@ pub(crate) fn push_filter_through(
                             keep_above.push(c);
                             continue;
                         }
-                        if !allow_inverse
-                            || !analysis.is_safe_plan(left, scope)
-                            || !analysis.is_safe_plan(right, scope)
-                        {
-                            let (lk, rk) = legacy_key_sets(&mut legacy_keys, &columns);
-                            if legacy_join_side(&c, lk, rk) != JoinSide::Left {
-                                keep_above.push(c);
-                                continue;
-                            }
-                        }
                         if matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti)
                             && condition.is_some()
                         {
@@ -1044,67 +868,32 @@ pub(crate) fn push_filter_through(
                                         &columns.right_schema,
                                     )
                                 });
-                            if *has_null_safe {
-                                if !analysis.is_safe_plan(left, scope)
-                                    || !analysis.is_safe_plan(right, scope)
+                            if *has_null_safe
+                                && c.is_deterministic_scalar()
+                                && expr_is_infallible(&c, Some(schema))
+                                && !ns_map.is_empty()
+                                && let Some(mirrored) = map_columns(&c, |e| {
+                                    let l_idx = slot(e, &columns.left_schema)?;
+                                    let &r_idx = ns_map.get(&l_idx)?;
+                                    Some(col_ref(columns.right_schema.field(r_idx)))
+                                })
+                            {
+                                let mut remaining =
+                                    MAX_PROJECTED_PREDICATE_BYTES / predicate_bytes(&mirrored);
+                                if remaining >= 1
+                                    && reserve_set_copies(right, &mut remaining).is_ok()
                                 {
-                                    keep_above.push(c);
-                                    continue;
-                                }
-                                if c.is_deterministic_scalar()
-                                    && expr_is_infallible(&c, Some(schema))
-                                    && !ns_map.is_empty()
-                                    && let Some(mirrored) = map_columns(&c, |e| {
-                                        let l_idx = slot(e, &columns.left_schema)?;
-                                        let &r_idx = ns_map.get(&l_idx)?;
-                                        Some(col_ref(columns.right_schema.field(r_idx)))
-                                    })
-                                {
-                                    let mut remaining =
-                                        MAX_PROJECTED_PREDICATE_BYTES / predicate_bytes(&mirrored);
-                                    if remaining >= 1
-                                        && reserve_set_copies(right, &mut remaining).is_ok()
-                                    {
-                                        push_right.push(mirrored);
-                                    }
+                                    push_right.push(mirrored);
                                 }
                             }
                         }
                         push_left.push(c);
                     }
                     (JoinSide::Right, JoinType::Inner | JoinType::Cross | JoinType::Right) => {
-                        if !allow_inverse
-                            || !analysis.is_safe_plan(left, scope)
-                            || !analysis.is_safe_plan(right, scope)
-                        {
-                            let (lk, rk) = legacy_key_sets(&mut legacy_keys, &columns);
-                            if legacy_join_side(&c, lk, rk) != JoinSide::Right {
-                                keep_above.push(c);
-                                continue;
-                            }
-                        }
                         push_right.push(c);
                     }
                     (JoinSide::Both, JoinType::Inner | JoinType::Cross) => {
                         if let Some(keys) = columns.equijoin(&c) {
-                            if !allow_inverse
-                                || saw_fallible_keep
-                                || !analysis.is_safe_plan(left, scope)
-                                || !analysis.is_safe_plan(right, scope)
-                            {
-                                let (lk, rk) = legacy_key_sets(&mut legacy_keys, &columns);
-                                if !matches!(
-                                    (
-                                        legacy_join_side(&keys.0, lk, rk),
-                                        legacy_join_side(&keys.1, lk, rk),
-                                    ),
-                                    (JoinSide::Left, JoinSide::Right)
-                                        | (JoinSide::Right, JoinSide::Left)
-                                ) {
-                                    keep_above.push(c);
-                                    continue;
-                                }
-                            }
                             let Some(norm_pair) = key_pair(&keys.0, &keys.1) else {
                                 keep_above.push(c);
                                 continue;
@@ -1120,20 +909,6 @@ pub(crate) fn push_filter_through(
                             }
                             join_type = JoinType::Inner;
                         } else {
-                            if saw_fallible_keep {
-                                keep_above.push(c);
-                                continue;
-                            }
-                            if !allow_inverse
-                                || !analysis.is_safe_plan(left, scope)
-                                || !analysis.is_safe_plan(right, scope)
-                            {
-                                let (lk, rk) = legacy_key_sets(&mut legacy_keys, &columns);
-                                if legacy_join_side(&c, lk, rk) != JoinSide::Both {
-                                    keep_above.push(c);
-                                    continue;
-                                }
-                            }
                             let Some(nc) = ExprKey::new(&c, schema) else {
                                 keep_above.push(c);
                                 continue;
@@ -1157,13 +932,13 @@ pub(crate) fn push_filter_through(
             if !pushed_any {
                 if allow_inverse
                     && join_type == JoinType::Left
-                    && let Some(new_ctes) = crate::rules::predicate_pushdown::outer_semi::try_derive_outer_disjunctive_semi(
-                        &mut input,
-                        &keep_above,
-                        definitions,
-                        analysis,
-                        scope,
-                    )
+                    && let Some(new_ctes) =
+                        crate::rules::predicate_pushdown::outer_semi::try_derive_outer_disjunctive_semi(
+                            &mut input,
+                            &keep_above,
+                            definitions,
+                            analysis,
+                        )
                 {
                     let filtered = wrap_filter(input, keep_above);
                     let data = if new_ctes.is_empty() {
@@ -1199,7 +974,6 @@ pub(crate) fn push_filter_through(
                         &keep_above,
                         definitions,
                         analysis,
-                        scope,
                     )
             {
                 let filtered = wrap_filter(input, keep_above);
@@ -1219,11 +993,7 @@ pub(crate) fn push_filter_through(
             input: sort_input,
             exprs,
         } => {
-            let source = sort_input.schema_ref();
-            if !exprs
-                .iter()
-                .all(|s| expr_is_infallible(&s.expr, Some(&source)))
-            {
+            if !exprs.iter().all(|s| expr_is_non_volatile(&s.expr)) {
                 return Ok((
                     Transformed::no(LogicalPlan::Filter {
                         input: Box::new(input),
@@ -1235,9 +1005,7 @@ pub(crate) fn push_filter_through(
             push_child_filter_tracked(sort_input, vec![predicate], analysis);
             Ok((Transformed::yes(input), known_child_nodes))
         }
-        LogicalPlan::WithCtes { body, .. }
-            if expr_is_infallible(&predicate, Some(&body.schema_ref())) =>
-        {
+        LogicalPlan::WithCtes { body, .. } => {
             push_child_filter_tracked(body, vec![predicate], analysis);
             Ok((Transformed::yes(input), known_child_nodes))
         }

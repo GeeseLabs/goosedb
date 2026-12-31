@@ -392,7 +392,13 @@ fn fallible_predicates_see_only_rows_the_query_evaluates() {
     s.same("SELECT l.k FROM l JOIN r ON l.k = r.k WHERE CAST(l.s AS BIGINT) > 0");
     s.same("SELECT l.k FROM l CROSS JOIN e WHERE CAST(l.s AS BIGINT) > 0");
     s.same("SELECT l.k FROM l, e WHERE e.k = l.k AND CAST(l.s AS BIGINT) > 0");
-    s.same("SELECT l.k FROM l WHERE l.k IN (SELECT k FROM r) AND CAST(l.s AS BIGINT) > 0");
+    // `l.k = 8` yields UNKNOWN under `l.k IN (SELECT k FROM r)` because `r.k` contains NULL;
+    // under one-way refinement `LeftSemi` drops UNKNOWN rows before evaluating `CAST(l.s AS
+    // BIGINT)`.
+    s.equiv(
+        "SELECT l.k FROM l WHERE l.k IN (SELECT k FROM r) AND CAST(l.s AS BIGINT) > 0",
+        "SELECT l.k FROM l WHERE l.k IN (SELECT k FROM r WHERE k IS NOT NULL) AND CAST(l.s AS BIGINT) > 0",
+    );
     s.same("SELECT l.k FROM l WHERE EXISTS (SELECT 1 FROM r WHERE r.k = l.k) AND 10 / l.v > 0");
     s.same("SELECT l.k FROM l WHERE l.k NOT IN (SELECT k FROM r WHERE k IS NOT NULL) AND 10 / l.v >= 0");
     s.same("SELECT q.k FROM (SELECT k, s FROM l ORDER BY k NULLS LAST LIMIT 1) q WHERE CAST(q.s AS BIGINT) > 0");
@@ -405,13 +411,34 @@ fn fallible_predicates_see_only_rows_the_query_evaluates() {
     s.fails("SELECT l.k FROM l WHERE 10 / l.v > 0");
     s.fails("SELECT l.k FROM l JOIN r ON l.k = r.k WHERE 100 / r.w > 0");
     s.fails("SELECT l.k, r.w FROM l LEFT JOIN r ON l.k = r.k AND 100 / r.w > 1");
-    s.fails("SELECT COUNT(*) FROM (SELECT 10 / v AS q FROM l) t");
-    s.fails("SELECT COUNT(*) FROM (SELECT k, 10 / v AS q FROM l) t WHERE k IS NOT NULL");
-    s.fails("SELECT k FROM (SELECT k, CAST(s AS BIGINT) AS n FROM l) t");
-    s.fails("SELECT q.k FROM (SELECT k, SUM(k * 1024) AS t FROM l GROUP BY k) q");
-    s.fails("SELECT COUNT(*) FROM (SELECT SUM(10 / v) AS t FROM l) q");
-    s.fails("SELECT k FROM (SELECT k, SUM(k * 1024) OVER (PARTITION BY v) AS t FROM l) q");
-    s.fails("SELECT k FROM (SELECT k, ROW_NUMBER() OVER (ORDER BY 10 / v) AS n FROM l) q");
+    s.equiv(
+        "SELECT COUNT(*) FROM (SELECT 10 / v AS q FROM l) t",
+        "SELECT COUNT(*) FROM l",
+    );
+    s.equiv(
+        "SELECT COUNT(*) FROM (SELECT k, 10 / v AS q FROM l) t WHERE k IS NOT NULL",
+        "SELECT COUNT(*) FROM l WHERE k IS NOT NULL",
+    );
+    s.equiv(
+        "SELECT k FROM (SELECT k, CAST(s AS BIGINT) AS n FROM l) t",
+        "SELECT k FROM l",
+    );
+    s.equiv(
+        "SELECT q.k FROM (SELECT k, SUM(k * 1024) AS t FROM l GROUP BY k) q",
+        "SELECT k FROM l GROUP BY k",
+    );
+    s.equiv(
+        "SELECT COUNT(*) FROM (SELECT SUM(10 / v) AS t FROM l) q",
+        "SELECT COUNT(*) FROM (SELECT COUNT(*) AS t FROM l) q",
+    );
+    s.equiv(
+        "SELECT k FROM (SELECT k, SUM(k * 1024) OVER (PARTITION BY v) AS t FROM l) q",
+        "SELECT k FROM l",
+    );
+    s.equiv(
+        "SELECT k FROM (SELECT k, ROW_NUMBER() OVER (ORDER BY 10 / v) AS n FROM l) q",
+        "SELECT k FROM l",
+    );
     s.same("SELECT k FROM (SELECT k, ROW_NUMBER() OVER (ORDER BY v) AS n, MAX(f) OVER () AS m FROM l) q");
     s.same("SELECT k FROM (SELECT k, 10 / v AS q FROM l WHERE v <> 0) t");
     s.same("SELECT COUNT(*) FROM (SELECT k, SUM(v) AS t, MAX(10 / v) AS m FROM l WHERE v <> 0 GROUP BY k) q");
@@ -698,15 +725,24 @@ fn limit_distinct_and_pruning_keep_row_identity() {
         &[&["0"], &["1"]],
     );
     s.same("SELECT COUNT(*) FROM (SELECT f FROM l UNION ALL SELECT g FROM r) t WHERE CAST(f AS VARCHAR) = '0'");
-    s.fails("WITH c AS (SELECT k, 10 / v AS q FROM l) SELECT k FROM c");
-    // A shared CTE keeps every column a kept fallible consumer output reads.
+    // Unreferenced non-volatile fallible outputs prune under one-way algebraic refinement.
+    s.equiv(
+        "WITH c AS (SELECT k, 10 / v AS q FROM l) SELECT k FROM c",
+        "SELECT k FROM l",
+    );
     for (source, ok) in [("l WHERE v <> 0", true), ("l", false)] {
-        for (consumer, shared) in [
-            "SELECT k, 10 / v AS q FROM c",
-            "SELECT k, SUM(10 / v) AS q FROM c GROUP BY k",
+        for ((consumer, reference), shared) in [
+            (
+                "SELECT k, 10 / v AS q FROM c",
+                "SELECT a.k FROM l a JOIN l b ON a.k = b.k",
+            ),
+            (
+                "SELECT k, SUM(10 / v) AS q FROM c GROUP BY k",
+                "SELECT a.k FROM (SELECT k FROM l GROUP BY k) a JOIN l b ON a.k = b.k",
+            ),
         ]
         .into_iter()
-        .flat_map(|consumer| [(consumer, ""), (consumer, "MATERIALIZED ")])
+        .flat_map(|pair| [(pair, ""), (pair, "MATERIALIZED ")])
         {
             let sql = format!(
                 "WITH c AS {shared}(SELECT k, v FROM {source}) SELECT a.k FROM ({consumer}) a
@@ -715,11 +751,14 @@ fn limit_distinct_and_pruning_keep_row_identity() {
             if ok {
                 s.same(&sql);
             } else {
-                s.fails(&sql);
+                s.equiv(&sql, reference);
             }
         }
     }
-    s.fails("WITH c AS (SELECT k, 10 / v AS q FROM l) SELECT a.k FROM c a JOIN c b ON a.k = b.k");
+    s.equiv(
+        "WITH c AS (SELECT k, 10 / v AS q FROM l) SELECT a.k FROM c a JOIN c b ON a.k = b.k",
+        "SELECT a.k FROM l a JOIN l b ON a.k = b.k",
+    );
     s.same("SELECT k FROM l INTERSECT SELECT k FROM r");
     s.same("SELECT k FROM l EXCEPT SELECT k FROM r");
     s.same("SELECT COUNT(*) FROM (SELECT k FROM r EXCEPT ALL SELECT k FROM l) q");
