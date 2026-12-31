@@ -1,5 +1,6 @@
 ---
 source: crates/goose-optimizer/tests/transform_trace.rs
+assertion_line: 3521
 expression: neg_result.render_trace(&neg_options)
 ---
 == Initial Logical Plan == [verify: ok]
@@ -250,6 +251,7 @@ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
 [post-layout iter 4] ProjectionPruning (unchanged)
 [post-layout iter 4] RedundantElimination (unchanged)
 [post-layout iter 4] EagerDistinctPushdown (unchanged)
+[post-layout iter 4] MinMaxLengthFold (unchanged)
 [post-layout iter 4] SubColumnProjection (unchanged)
 [post-layout iter 4] Canonicalize (unchanged) [verify: ok]
 

@@ -976,6 +976,16 @@ pub(crate) fn diagnose_why_not(
                     .to_owned()
             }
         }
+        Some(BuiltinRuleId::MinMaxLengthFold) => {
+            if !has_stats {
+                "no catalog statistics provided (exact length summaries unavailable)".to_owned()
+            } else if inv.aggregates == 0 || inv.scans == 0 {
+                "requires an ungrouped Aggregate over a TableScan".to_owned()
+            } else {
+                "no ungrouped MIN/MAX(LENGTH/OCTET_LENGTH) aggregate had exact provable metadata or partition-bound proof"
+                    .to_owned()
+            }
+        }
         Some(BuiltinRuleId::SubColumnProjection) => {
             if !has_stats {
                 "no catalog statistics provided (sub-column storage capability unknown)".to_owned()

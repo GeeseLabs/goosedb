@@ -771,6 +771,15 @@ pub trait TableSource: Send + Sync {
         None
     }
 
+    /// Per-partition length and filter-column statistics for optimizer partition-bound voting.
+    fn length_partitions(
+        &self,
+        _length_columns: &[&str],
+        _filter_columns: &[&str],
+    ) -> Option<Vec<goose_ir::PartitionLengthSummary>> {
+        None
+    }
+
     /// Returns `true` when this `TableSource` can be serialized into a distributed stage scan
     /// payload (`encode_stage_source`) and executed across remote workers.
     fn supports_distributed_scan(&self) -> bool {

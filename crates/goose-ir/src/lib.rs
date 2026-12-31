@@ -175,6 +175,7 @@ pub use plan::strip_permission_cte_bit;
 pub use plan::tag_permission_cte_id;
 pub use stats::ColumnLengthStats;
 pub use stats::ColumnStatistics;
+pub use stats::PartitionLengthSummary;
 pub use stats::StatisticsProvider;
 pub use stats::TableStatistics;
 pub use tree::Transformed;

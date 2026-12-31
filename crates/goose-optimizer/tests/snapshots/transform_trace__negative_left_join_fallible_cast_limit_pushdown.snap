@@ -40,6 +40,7 @@ Limit: skip=0, fetch=Some(5)
 [post-layout iter 2] ProjectionPruning (unchanged)
 [post-layout iter 2] RedundantElimination (unchanged)
 [post-layout iter 2] EagerDistinctPushdown (unchanged)
+[post-layout iter 2] MinMaxLengthFold (unchanged)
 [post-layout iter 2] SubColumnProjection (unchanged)
 [post-layout iter 2] Canonicalize (unchanged) [verify: ok]
 (0 passes modified the plan)

@@ -1,5 +1,6 @@
 ---
 source: crates/goose-optimizer/tests/transform_trace.rs
+assertion_line: 3155
 expression: positive.render_trace(&options)
 ---
 == Initial Logical Plan == [verify: ok]
@@ -63,6 +64,7 @@ Limit: skip=0, fetch=Some(5)
 [post-layout iter 3] ProjectionPruning (unchanged)
 [post-layout iter 3] RedundantElimination (unchanged)
 [post-layout iter 3] EagerDistinctPushdown (unchanged)
+[post-layout iter 3] MinMaxLengthFold (unchanged)
 [post-layout iter 3] SubColumnProjection (unchanged)
 [post-layout iter 3] Canonicalize (unchanged) [verify: ok]
 
