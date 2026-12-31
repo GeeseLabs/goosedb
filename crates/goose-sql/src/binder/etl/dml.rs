@@ -250,32 +250,22 @@ impl SqlBinder<'_> {
 
         let mut acc_plan = target.scan;
         let mut acc_scope = target.scope.clone();
-        let reject_right_or_full_join = |joins: &[ast::Join]| -> exn::Result<(), SqlError> {
-            for join in joins {
-                if matches!(
-                    join.join_operator,
-                    ast::JoinOperator::Regular {
-                        kind: ast::JoinKind::RightOuter | ast::JoinKind::FullOuter,
-                        ..
-                    }
-                ) {
-                    exn::bail!(SqlError::invalid_sql(
-                        "UPDATE FROM UNNEST/FLATTEN does not support RIGHT or FULL OUTER JOIN"
-                    ));
-                }
-            }
-            Ok(())
-        };
         for twj in from {
             if crate::binder::join::is_unnest(&twj.relation) {
-                reject_right_or_full_join(&twj.joins)?;
+                crate::binder::join::reject_right_or_full_join(
+                    &twj.joins,
+                    "UPDATE FROM UNNEST/FLATTEN",
+                )?;
                 (acc_plan, acc_scope) =
                     self.bind_table_unnest(acc_plan, acc_scope, &twj.relation)?;
                 (acc_plan, acc_scope) = self.bind_joins(acc_plan, acc_scope, &twj.joins)?;
                 continue;
             }
             if crate::binder::join::is_flatten(&twj.relation) {
-                reject_right_or_full_join(&twj.joins)?;
+                crate::binder::join::reject_right_or_full_join(
+                    &twj.joins,
+                    "UPDATE FROM UNNEST/FLATTEN",
+                )?;
                 (acc_plan, acc_scope) =
                     self.bind_table_flatten(acc_plan, acc_scope, &twj.relation)?;
                 (acc_plan, acc_scope) = self.bind_joins(acc_plan, acc_scope, &twj.joins)?;
@@ -288,7 +278,10 @@ impl SqlBinder<'_> {
                 if let PreparedSeries::Unnest { expr, uses_left } = prepared
                     && (series.lateral || uses_left || twj.joins.is_empty())
                 {
-                    reject_right_or_full_join(&twj.joins)?;
+                    crate::binder::join::reject_right_or_full_join(
+                        &twj.joins,
+                        "UPDATE FROM UNNEST/FLATTEN",
+                    )?;
                     (acc_plan, acc_scope) = self
                         .bind_series_unnest_join(acc_plan, acc_scope, &series, expr, false, None)?;
                     (acc_plan, acc_scope) = self.bind_joins(acc_plan, acc_scope, &twj.joins)?;

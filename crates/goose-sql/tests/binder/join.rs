@@ -622,6 +622,31 @@ fn lateral_table_function_negative_guards_report_structured_errors() {
             ErrorCode::InvalidSql,
             "cannot use aggregate, window or grouping functions",
         ),
+        (
+            "SELECT * FROM t, LATERAL generate_series(1, 0) g(v) RIGHT JOIN u ON TRUE",
+            ErrorCode::InvalidSql,
+            "does not support RIGHT or FULL OUTER JOIN",
+        ),
+        (
+            "SELECT * FROM t, LATERAL generate_series(1, 0) g(v) FULL JOIN u ON TRUE",
+            ErrorCode::InvalidSql,
+            "does not support RIGHT or FULL OUTER JOIN",
+        ),
+        (
+            "SELECT * FROM t, generate_series(1, t.a) g(v) RIGHT JOIN u ON TRUE",
+            ErrorCode::InvalidSql,
+            "does not support RIGHT or FULL OUTER JOIN",
+        ),
+        (
+            "SELECT * FROM t, range(0, t.a) g(v) FULL JOIN u ON TRUE",
+            ErrorCode::InvalidSql,
+            "does not support RIGHT or FULL OUTER JOIN",
+        ),
+        (
+            "SELECT * FROM t, LATERAL generate_series(1, 0) g(v) JOIN u u1 ON TRUE RIGHT JOIN u u2 ON TRUE",
+            ErrorCode::InvalidSql,
+            "does not support RIGHT or FULL OUTER JOIN",
+        ),
     ] {
         let error = bind_error(sql);
         assert_eq!(error.code, code, "{sql}: {error:?}");

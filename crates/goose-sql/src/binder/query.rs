@@ -542,6 +542,10 @@ impl SqlBinder<'_> {
                 if let PreparedSeries::Unnest { expr, uses_left } = prepared
                     && (series.lateral || uses_left || next_twj.joins.is_empty())
                 {
+                    crate::binder::join::reject_right_or_full_join(
+                        &next_twj.joins,
+                        "Comma-joined LATERAL table function",
+                    )?;
                     (acc_plan, acc_scope) = self
                         .bind_series_unnest_join(acc_plan, acc_scope, &series, expr, false, None)?;
                     (acc_plan, acc_scope) =

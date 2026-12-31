@@ -602,3 +602,23 @@ pub(crate) fn is_lateral(factor: &TableFactor) -> bool {
         _ => false,
     }
 }
+
+pub(crate) fn reject_right_or_full_join(
+    joins: &[ast::Join],
+    context: &str,
+) -> exn::Result<(), SqlError> {
+    for join in joins {
+        if matches!(
+            join.join_operator,
+            JoinOperator::Regular {
+                kind: JoinKind::RightOuter | JoinKind::FullOuter,
+                ..
+            }
+        ) {
+            exn::bail!(SqlError::invalid_sql(format!(
+                "{context} does not support RIGHT or FULL OUTER JOIN"
+            )));
+        }
+    }
+    Ok(())
+}
