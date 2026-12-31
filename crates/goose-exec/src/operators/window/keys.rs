@@ -12,11 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Partition grouping for `WindowExec`, backed by `primitives::key_pack::PackedLayout` and
+//! `primitives::open_addr`.
+
+use std::convert::Infallible;
+use std::sync::Arc;
+
+use goose_ir::DataType;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::Vector;
 
+use crate::operators::hash_agg::table::KeyColReader;
 use crate::operators::ordering::column_comparator;
+use crate::primitives::key_pack::PackedLayout;
+use crate::primitives::key_pack::PackedWord;
+use crate::primitives::key_pack::U192;
+use crate::primitives::key_pack::hash_key_columns;
+use crate::primitives::open_addr::EMPTY_SLOT;
+use crate::primitives::open_addr::LoadFactor;
+use crate::primitives::open_addr::MIN_TABLE_SLOTS;
+use crate::primitives::open_addr::OpenAddrTable;
+use crate::primitives::open_addr::ProbeInput;
+use crate::primitives::open_addr::grow_slots;
+use crate::primitives::open_addr::probe_slot;
+
+const TILE: usize = 64;
 
 fn scatter_by_ids(rows: Vec<u32>, ids: Vec<u32>, counts: Vec<u32>) -> (Vec<u32>, Vec<usize>) {
     let mut offsets = Vec::with_capacity(counts.len() + 1);
@@ -38,85 +59,118 @@ pub(crate) fn is_single_int(keys: &[FlatVector]) -> bool {
     matches!(keys, [single] if goose_vector::for_each_ord_int_flat!(single, |_, _| true, false))
 }
 
-fn groups_single_int<T: Copy>(
+fn groups_packed<K: PackedWord>(
     rows: Vec<u32>,
-    values: &[T],
-    nulls: Option<&Bitmap>,
-    to_u64: impl Fn(T) -> u64,
+    keys: &[FlatVector],
+    layout: &PackedLayout,
 ) -> (Vec<u32>, Vec<usize>) {
-    let init_cap = (rows.len() / 16).clamp(64, 4_096);
-    let mut map = goose_ir::hash::TableMap::<u64, u32>::with_capacity_and_hasher(
-        init_cap,
-        Default::default(),
-    );
-    let mut null_gid: Option<u32> = None;
-    let mut counts = Vec::<u32>::with_capacity(init_cap);
+    let readers: Vec<KeyColReader<'_>> = keys.iter().map(KeyColReader::from_flat).collect();
+    let init_slots = (rows.len() / 16).clamp(MIN_TABLE_SLOTS, 4_096);
+    let empty_specs = Arc::new(Vec::new());
+    let mut table = OpenAddrTable::<K>::with_accumulators(init_slots, &empty_specs, 0);
+    let mut counts = Vec::<u32>::with_capacity(init_slots / 2);
     let mut ids = Vec::with_capacity(rows.len());
-    match nulls {
-        Some(bm) if !bm.all_set() => {
-            for &row in &rows {
-                let r = row as usize;
-                let id = if !bm.is_set(r) {
-                    match null_gid {
-                        Some(id) => id,
-                        None => {
-                            let id = counts.len() as u32;
-                            counts.push(0);
-                            null_gid = Some(id);
-                            id
-                        }
+    let mut packed = [K::default(); TILE];
+    let mut hashes = [0u64; TILE];
+    let mut tile_gids = [0u32; TILE];
+
+    for chunk in rows.chunks(TILE) {
+        let len = chunk.len();
+        let valid_mask = if readers.len() == 1 {
+            let reader = &readers[0];
+            let mut mask = 0u64;
+            let mut any_null = false;
+            for (i, &row) in chunk.iter().enumerate() {
+                match reader.word(row as usize) {
+                    Some(bits) => {
+                        let word = K::shifted(bits, 0);
+                        packed[i] = word;
+                        hashes[i] = word.hash();
+                        mask |= 1u64 << i;
                     }
-                } else {
-                    let key = to_u64(values[r]);
-                    *map.entry(key).or_insert_with(|| {
-                        let id = counts.len() as u32;
-                        counts.push(0);
-                        id
-                    })
-                };
-                counts[id as usize] += 1;
-                ids.push(id);
+                    None => {
+                        packed[i] = K::default();
+                        hashes[i] = 0;
+                        any_null = true;
+                    }
+                }
             }
-        }
-        _ => {
-            for &row in &rows {
-                let key = to_u64(values[row as usize]);
-                let id = *map.entry(key).or_insert_with(|| {
-                    let id = counts.len() as u32;
-                    counts.push(0);
-                    id
-                });
-                counts[id as usize] += 1;
-                ids.push(id);
+            any_null.then_some(mask)
+        } else {
+            for (i, &row) in chunk.iter().enumerate() {
+                let r = row as usize;
+                let mut word = K::default();
+                for (reader, &field) in readers.iter().zip(&layout.fields) {
+                    word |= match reader.word(r) {
+                        Some(bits) => K::shifted(bits, field.offset),
+                        None => K::shifted(1, field.null_bit.expect("nullable packed field")),
+                    };
+                }
+                packed[i] = word;
+                hashes[i] = word.hash();
             }
+            None
+        };
+
+        let _ = table.probe_groups(
+            ProbeInput {
+                keys: &packed[..len],
+                hashes: &hashes[..len],
+                valid_mask,
+            },
+            &mut tile_gids[..len],
+            |_, _| Ok::<(), Infallible>(()),
+        );
+        if table.num_groups() > counts.len() {
+            counts.resize(table.num_groups(), 0);
         }
+        for &gid in &tile_gids[..len] {
+            counts[gid as usize] += 1;
+        }
+        ids.extend_from_slice(&tile_gids[..len]);
     }
-    drop(map);
+    drop(table);
     scatter_by_ids(rows, ids, counts)
 }
 
-/// Rows of each SQL partition occupy a contiguous span. Collision chains use
-/// representative input rows, independently of the final scatter positions.
-/// When `hashes` is empty on a single fixed-width integer key, groups directly
-/// by integer value without a global hash array.
+/// Rows of each SQL partition occupy a contiguous span. Fixed-width `1..=8` column keys
+/// up to 192 bits pack directly into `OpenAddrTable` (`u64` / `u128` / `U192`);
+/// variable-width keys fall back to flat linear probing over representative input rows.
 pub fn groups(rows: Vec<u32>, hashes: &[u64], keys: &[FlatVector]) -> (Vec<u32>, Vec<usize>) {
     if keys.is_empty() {
         let n = rows.len();
         return (rows, vec![0, n]);
     }
-    if let [single] = keys {
-        goose_vector::for_each_ord_int_flat!(
-            single,
-            |values, nulls| {
-                return groups_single_int(rows, values.as_slice(), nulls.as_ref(), |v| {
-                    i128::from(v) as u64
-                });
-            },
-            {}
-        );
+    let key_types: Vec<DataType> = keys.iter().map(FlatVector::data_type).collect();
+    let non_null: Vec<bool> = keys
+        .iter()
+        .map(|k| k.nulls().is_none_or(Bitmap::all_set))
+        .collect();
+    if let Some(layout) = PackedLayout::fixed(&key_types, &non_null) {
+        return if layout.bits <= 64 {
+            groups_packed::<u64>(rows, keys, &layout)
+        } else if layout.bits <= 128 {
+            groups_packed::<u128>(rows, keys, &layout)
+        } else {
+            groups_packed::<U192>(rows, keys, &layout)
+        };
     }
-    const EMPTY: u32 = u32::MAX;
+
     let key_vecs: Vec<Vector> = keys.iter().map(|key| Vector::Flat(key.clone())).collect();
+    let total_rows = keys[0].len();
+    let computed_hashes = if hashes.is_empty() && rows.len().saturating_mul(4) >= total_rows {
+        let mut h = vec![0u64; total_rows];
+        hash_key_columns(&key_vecs, &mut h);
+        h
+    } else {
+        Vec::new()
+    };
+    let hash_slice = if !hashes.is_empty() {
+        hashes
+    } else {
+        &computed_hashes
+    };
+
     let comparisons: Vec<_> = keys
         .iter()
         .map(|key| column_comparator(key, true, true))
@@ -126,34 +180,48 @@ pub fn groups(rows: Vec<u32>, hashes: &[u64], keys: &[FlatVector]) -> (Vec<u32>,
             .iter()
             .all(|compare| compare(a as usize, b as usize).is_eq())
     };
-    let mut heads = goose_ir::hash::TableMap::<u64, u32>::default();
-    let mut groups = Vec::<(u32, u32, u32)>::new();
+
+    let init_slots = LoadFactor::SevenTenths.slots_for((rows.len() / 16).clamp(16, 4_096));
+    let mut slots = vec![EMPTY_SLOT; init_slots];
+    let mut group_rows = Vec::<u32>::new();
+    let mut group_hashes = Vec::<u64>::new();
+    let mut counts = Vec::<u32>::new();
     let mut ids = Vec::with_capacity(rows.len());
     for &row in &rows {
-        let hash = if let Some(&h) = hashes.get(row as usize) {
+        let hash = if let Some(&h) = hash_slice.get(row as usize) {
             h
         } else {
             goose_function::hash_key_row(&key_vecs, row as usize)
         };
-        let head = heads.get(&hash).copied().unwrap_or(EMPTY);
-        let mut current = head;
-        let id = loop {
-            if current == EMPTY {
-                let id = groups.len() as u32;
-                groups.push((row, head, 0));
-                heads.insert(hash, id);
-                break id;
+        let mut pos = probe_slot(&slots, hash, |g| {
+            g == EMPTY_SLOT
+                || (group_hashes[g as usize] == hash && equal(group_rows[g as usize], row))
+        });
+        let id = if slots[pos] != EMPTY_SLOT {
+            slots[pos]
+        } else {
+            if group_rows.len() >= LoadFactor::SevenTenths.limit(slots.len()) {
+                grow_slots(
+                    &mut slots,
+                    MIN_TABLE_SLOTS,
+                    EMPTY_SLOT,
+                    |g| g == EMPTY_SLOT,
+                    |g| group_hashes[g as usize],
+                    None,
+                )
+                .expect("unbounded window partition slot capacity overflow");
+                pos = probe_slot(&slots, hash, |g| g == EMPTY_SLOT);
             }
-            let idx = current as usize;
-            if equal(groups[idx].0, row) {
-                break current;
-            }
-            current = groups[idx].1;
+            let id = group_rows.len() as u32;
+            slots[pos] = id;
+            group_rows.push(row);
+            group_hashes.push(hash);
+            counts.push(0);
+            id
         };
-        groups[id as usize].2 += 1;
+        counts[id as usize] += 1;
         ids.push(id);
     }
-    drop(heads);
-    let counts = groups.into_iter().map(|(_, _, count)| count).collect();
+    drop(slots);
     scatter_by_ids(rows, ids, counts)
 }
