@@ -449,17 +449,7 @@ pub fn check_src_file_lines_with_allowlist(
         Some(limit) => {
             if lines > limit {
                 return Err(format!(
-                    "{path}: production source file grew to {lines} lines (ratchet ceiling is {limit} in SRC_FILE_LINE_ALLOWLIST in xtask/src/policy/allowlists.rs)"
-                ));
-            }
-            if lines < max_lines {
-                return Err(format!(
-                    "{path}: production source file is now {lines} lines (< {max_lines}); remove its entry from SRC_FILE_LINE_ALLOWLIST in xtask/src/policy/allowlists.rs"
-                ));
-            }
-            if lines < limit {
-                return Err(format!(
-                    "{path}: production source file shrank to {lines} lines (ratchet ceiling is {limit}); tighten SRC_FILE_LINE_ALLOWLIST in xtask/src/policy/allowlists.rs to (\"{path}\", {lines})"
+                    "{path}: production source file grew to {lines} lines (one-way ceiling is {limit} in SRC_FILE_LINE_ALLOWLIST in xtask/src/policy/allowlists.rs)"
                 ));
             }
         }

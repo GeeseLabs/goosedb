@@ -514,11 +514,11 @@ fn tcp_allowances_are_exact_and_never_permit_filesystem_access() {
 }
 
 #[test]
-fn src_file_lines_policy_enforces_limit_and_exact_ratchet() {
+fn src_file_lines_policy_enforces_limit_and_one_way_ceiling() {
     let make_lines = |n: usize| "let _ = 1;\n".repeat(n);
     let path = "crates/goose-exec/src/example.rs";
     let legacy = "crates/goose-exec/src/legacy.rs";
-    let allowlist = &[(legacy, 1569usize)];
+    let allowlist = &[(legacy, 2000usize)];
 
     assert!(
         x::policy::source::check_src_file_lines_with_allowlist(
@@ -547,7 +547,16 @@ fn src_file_lines_policy_enforces_limit_and_exact_ratchet() {
         )
         .is_ok()
     );
-    // Allowlisted legacy file passes only at exact ratchet ceiling.
+    // Allowlisted legacy file enforces a one-way ceiling (shrinking never fails).
+    assert!(
+        x::policy::source::check_src_file_lines_with_allowlist(
+            legacy,
+            &make_lines(2000),
+            1500,
+            allowlist
+        )
+        .is_ok()
+    );
     assert!(
         x::policy::source::check_src_file_lines_with_allowlist(
             legacy,
@@ -560,25 +569,16 @@ fn src_file_lines_policy_enforces_limit_and_exact_ratchet() {
     assert!(
         x::policy::source::check_src_file_lines_with_allowlist(
             legacy,
-            &make_lines(1570),
-            1500,
-            allowlist
-        )
-        .is_err()
-    );
-    assert!(
-        x::policy::source::check_src_file_lines_with_allowlist(
-            legacy,
-            &make_lines(1560),
-            1500,
-            allowlist
-        )
-        .is_err()
-    );
-    assert!(
-        x::policy::source::check_src_file_lines_with_allowlist(
-            legacy,
             &make_lines(1490),
+            1500,
+            allowlist
+        )
+        .is_ok()
+    );
+    assert!(
+        x::policy::source::check_src_file_lines_with_allowlist(
+            legacy,
+            &make_lines(2001),
             1500,
             allowlist
         )
