@@ -28,13 +28,7 @@ pub const HOST_BOUNDARIES: &[&str] = &[
 /// `core::arch` intrinsics and inline assembly remain forbidden even here.
 pub const SIMD_DISPATCH_BOUNDARY: &str = "crates/goose-common/src/simd.rs";
 
-pub const NON_BLOCKING_SCAN_CURSORS: &[&str] = &[
-    "crates/goose-io/src/format/scan_cursor.rs",
-    "crates/goose-lakehouse/src/goose_db/scan/cursor.rs",
-    "crates/goose-lakehouse/src/goose_db/scan/cursor/aggregate.rs",
-    "crates/goose-lakehouse/src/goose_db/scan/cursor/decode.rs",
-    "crates/goose-lakehouse/src/goose_db/scan/cursor/meta.rs",
-];
+pub const NON_BLOCKING_SCAN_CURSORS: &[&str] = &["crates/goose-io/src/format/scan_cursor.rs"];
 
 pub const LIBRARIES: &[&str] = &[
     "goose-common",

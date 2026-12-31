@@ -18,11 +18,11 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use exn::Result;
+use goose_io::scan_cursor::ScanDriverStep;
 use goose_ir::ColumnProjection;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_vector::ConstantVector;
-use goose_vector::MorselPoll;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 use goose_vector::eval_sub_column;
@@ -43,11 +43,9 @@ use crate::goose_db::paged::decode_page_selected;
 use crate::goose_db::paged::decode_plain_bytes_owned;
 use crate::goose_db::paged::decode_sub_block_raw;
 use crate::goose_db::paged::decode_sub_blocks;
-use crate::goose_db::scan::cursor::FetchStep;
 use crate::goose_db::scan::cursor::GooseCursorPhase;
 use crate::goose_db::scan::cursor::GooseMorselCursor;
 use crate::goose_db::scan::cursor::PayloadSlotData;
-use crate::goose_db::scan::cursor::PendingAsyncRanges;
 use crate::goose_db::scan::cursor::aggregate;
 use crate::goose_db::scan::cursor::take_retained_slots;
 use crate::goose_db::stripe::READ_BATCH_ROWS;
@@ -235,147 +233,151 @@ impl GooseMorselCursor {
         &mut self,
         payload_cols: Vec<usize>,
         mut range_targets: Vec<(usize, usize, Option<usize>)>,
-        mut pending: Option<PendingAsyncRanges>,
-    ) -> Result<Option<MorselPoll>, IoError> {
-        let ranges =
-            if pending.is_none() {
-                let mut all_p_ranges: Vec<(u64, usize)> = Vec::new();
-                for &col_idx in &payload_cols {
-                    let has_offsets = self.cols[col_idx]
-                        .meta
-                        .as_ref()
-                        .is_some_and(|m| m.shared.offsets.is_some());
-                    if self.morsel.is_col_offsets_only(col_idx, has_offsets) {
-                        self.cols[col_idx].payload_raw = None;
-                        continue;
-                    }
-                    if let Some(slots) = self.cols[col_idx]
-                        .retained_pages
-                        .take()
-                        .and_then(|kept| take_retained_slots(kept, &self.active_pages))
-                    {
-                        self.cols[col_idx].payload_raw = Some(slots);
-                        continue;
-                    }
-                    if let Some(meta) = &self.cols[col_idx].meta {
-                        if let Some(pre) = &meta.prefetched_data {
-                            let slices: Vec<PayloadSlotData> = self
-                                .active_pages
-                                .iter()
-                                .map(|page| {
-                                    let e = &meta.shared.index.pages[page.page_idx];
-                                    let s = e.rel_offset as usize;
-                                    PayloadSlotData::FullPage(
-                                        pre.slice(s..s + e.compressed_len as usize),
-                                    )
-                                })
-                                .collect();
-                            self.cols[col_idx].payload_raw = Some(slices);
-                        } else {
-                            let paged_meta = &self.cols[col_idx].chunk.paged;
-                            let mut slots = Vec::with_capacity(self.active_pages.len());
-                            for (slot, page) in self.active_pages.iter().enumerate() {
-                                let p_idx = page.page_idx;
-                                let sel = &page.sel;
-                                let e = &meta.shared.index.pages[p_idx];
-                                if !self.col_needs_payload_for_page(col_idx, e, has_offsets) {
-                                    slots.push(PayloadSlotData::FullPage(Bytes::new()));
-                                    continue;
-                                }
-                                if sel.is_none()
-                                    && self.morsel.pushed_agg.as_ref().is_some_and(|plan| {
-                                        !aggregate::needs_payload(plan, col_idx, e)
-                                    })
-                                {
-                                    slots.push(PayloadSlotData::FullPage(Bytes::new()));
-                                    continue;
-                                }
-                                let use_selective_sb = e.encoding() == PageEncoding::SubBlocks
-                                    && sel
-                                        .as_ref()
-                                        .is_some_and(|s| s.active_count() < e.num_rows as usize);
-                                if use_selective_sb {
-                                    let s = sel.as_ref().expect("selective sub-blocks");
-                                    let mut sb_row_start = 0usize;
-                                    for (sb_idx, sb) in e.sub_blocks().iter().enumerate() {
-                                        let sb_rows = sb.num_rows as usize;
-                                        let any_hit = (sb_row_start..sb_row_start + sb_rows)
-                                            .any(|r| s.is_selected(r));
-                                        if any_hit {
-                                            all_p_ranges.push((
-                                                paged_meta.data_offset
-                                                    + u64::from(e.rel_offset)
-                                                    + u64::from(sb.rel_offset),
-                                                sb.compressed_len as usize,
-                                            ));
-                                            range_targets.push((col_idx, slot, Some(sb_idx)));
-                                        }
-                                        sb_row_start += sb_rows;
-                                    }
-                                    slots.push(PayloadSlotData::SubBlocks(Vec::new()));
-                                } else {
-                                    all_p_ranges.push((
-                                        paged_meta.data_offset + u64::from(e.rel_offset),
-                                        e.compressed_len as usize,
-                                    ));
-                                    range_targets.push((col_idx, slot, None));
-                                    slots.push(PayloadSlotData::FullPage(Bytes::new()));
-                                }
+    ) -> Result<ScanDriverStep, IoError> {
+        let Some(all_bytes) = self.fetched_ranges.take() else {
+            let mut all_p_ranges: Vec<(u64, usize)> = Vec::new();
+            for &col_idx in &payload_cols {
+                let has_offsets = self.cols[col_idx]
+                    .meta
+                    .as_ref()
+                    .is_some_and(|m| m.shared.offsets.is_some());
+                if self.morsel.is_col_offsets_only(col_idx, has_offsets) {
+                    self.cols[col_idx].payload_raw = None;
+                    continue;
+                }
+                if let Some(slots) = self.cols[col_idx]
+                    .retained_pages
+                    .take()
+                    .and_then(|kept| take_retained_slots(kept, &self.active_pages))
+                {
+                    self.cols[col_idx].payload_raw = Some(slots);
+                    continue;
+                }
+                if let Some(meta) = &self.cols[col_idx].meta {
+                    if let Some(pre) = &meta.prefetched_data {
+                        let slices: Vec<PayloadSlotData> = self
+                            .active_pages
+                            .iter()
+                            .map(|page| {
+                                let e = &meta.shared.index.pages[page.page_idx];
+                                let s = e.rel_offset as usize;
+                                PayloadSlotData::FullPage(
+                                    pre.slice(s..s + e.compressed_len as usize),
+                                )
+                            })
+                            .collect();
+                        self.cols[col_idx].payload_raw = Some(slices);
+                    } else {
+                        let paged_meta = &self.cols[col_idx].chunk.paged;
+                        let mut slots = Vec::with_capacity(self.active_pages.len());
+                        for (slot, page) in self.active_pages.iter().enumerate() {
+                            let p_idx = page.page_idx;
+                            let sel = &page.sel;
+                            let e = &meta.shared.index.pages[p_idx];
+                            if !self.col_needs_payload_for_page(col_idx, e, has_offsets) {
+                                slots.push(PayloadSlotData::FullPage(Bytes::new()));
+                                continue;
                             }
-                            self.cols[col_idx].payload_raw = Some(slots);
+                            if sel.is_none()
+                                && self
+                                    .morsel
+                                    .pushed_agg
+                                    .as_ref()
+                                    .is_some_and(|plan| !aggregate::needs_payload(plan, col_idx, e))
+                            {
+                                slots.push(PayloadSlotData::FullPage(Bytes::new()));
+                                continue;
+                            }
+                            let use_selective_sb = e.encoding() == PageEncoding::SubBlocks
+                                && sel
+                                    .as_ref()
+                                    .is_some_and(|s| s.active_count() < e.num_rows as usize);
+                            if use_selective_sb {
+                                let s = sel.as_ref().expect("selective sub-blocks");
+                                let mut sb_row_start = 0usize;
+                                for (sb_idx, sb) in e.sub_blocks().iter().enumerate() {
+                                    let sb_rows = sb.num_rows as usize;
+                                    let any_hit = (sb_row_start..sb_row_start + sb_rows)
+                                        .any(|r| s.is_selected(r));
+                                    if any_hit {
+                                        all_p_ranges.push((
+                                            paged_meta.data_offset
+                                                + u64::from(e.rel_offset)
+                                                + u64::from(sb.rel_offset),
+                                            sb.compressed_len as usize,
+                                        ));
+                                        range_targets.push((col_idx, slot, Some(sb_idx)));
+                                    }
+                                    sb_row_start += sb_rows;
+                                }
+                                slots.push(PayloadSlotData::SubBlocks(Vec::new()));
+                            } else {
+                                all_p_ranges.push((
+                                    paged_meta.data_offset + u64::from(e.rel_offset),
+                                    e.compressed_len as usize,
+                                ));
+                                range_targets.push((col_idx, slot, None));
+                                slots.push(PayloadSlotData::FullPage(Bytes::new()));
+                            }
                         }
+                        self.cols[col_idx].payload_raw = Some(slots);
                     }
                 }
-                all_p_ranges
-            } else {
-                Vec::new()
-            };
-
-        let split_morsel = self.morsel.page_range.is_some();
-        match self.fetch_ranges(&ranges, split_morsel, &mut pending)? {
-            FetchStep::Pending { signal, observed } => {
-                self.phase = GooseCursorPhase::LoadPayloadData {
-                    payload_cols,
-                    range_targets,
-                    pending,
-                };
-                Ok(Some(MorselPoll::PendingIo { signal, observed }))
             }
-            FetchStep::Ready(all_bytes) => {
-                for ((col_idx, slot, sb_opt), bytes) in range_targets.into_iter().zip(all_bytes) {
-                    let slots = self.cols[col_idx]
-                        .payload_raw
-                        .as_mut()
-                        .expect("payload slots");
-                    match (&mut slots[slot], sb_opt) {
-                        (PayloadSlotData::FullPage(dst), None) => *dst = bytes,
-                        (PayloadSlotData::SubBlocks(vec), Some(sb_idx)) => {
-                            vec.push((sb_idx, bytes));
-                        }
-                        _ => unreachable!("mismatched payload slot kind"),
-                    }
+            let split_morsel = self.morsel.page_range.is_some();
+            self.phase = GooseCursorPhase::LoadPayloadData {
+                payload_cols,
+                range_targets,
+            };
+            return Ok(self.fetch_ranges_step(all_p_ranges, split_morsel));
+        };
+
+        for ((col_idx, slot, sb_opt), bytes) in range_targets.into_iter().zip(all_bytes) {
+            let slots = self.cols[col_idx]
+                .payload_raw
+                .as_mut()
+                .expect("payload slots");
+            match (&mut slots[slot], sb_opt) {
+                (PayloadSlotData::FullPage(dst), None) => *dst = bytes,
+                (PayloadSlotData::SubBlocks(vec), Some(sb_idx)) => {
+                    vec.push((sb_idx, bytes));
                 }
-                self.phase = if self.morsel.pushed_agg.is_some() {
-                    GooseCursorPhase::EmitPushedAgg { payload_cols }
-                } else {
-                    GooseCursorPhase::EmitPages {
-                        payload_cols,
-                        slot_cursor: 0,
-                    }
-                };
-                Ok(None)
+                _ => unreachable!("mismatched payload slot kind"),
             }
         }
+        self.phase = if self.morsel.pushed_agg.is_some() {
+            GooseCursorPhase::EmitPushedAgg { payload_cols }
+        } else {
+            GooseCursorPhase::EmitPages {
+                payload_cols,
+                slot_cursor: 0,
+                queued_batch: None,
+            }
+        };
+        Ok(ScanDriverStep::Continue)
     }
 
     pub(crate) fn step_emit_pages(
         &mut self,
         payload_cols: Vec<usize>,
         mut slot_cursor: usize,
-    ) -> Result<MorselPoll, IoError> {
+        queued_batch: Option<RowVector>,
+    ) -> Result<ScanDriverStep, IoError> {
+        if let Some(batch) = queued_batch {
+            self.phase = GooseCursorPhase::EmitPages {
+                payload_cols,
+                slot_cursor,
+                queued_batch: None,
+            };
+            return Ok(ScanDriverStep::EmitBatch {
+                batch,
+                max_rows: self.b_size,
+                max_bytes: usize::MAX,
+                flatten_decimals: false,
+            });
+        }
         if slot_cursor >= self.active_pages.len() {
-            self.lease.release_now();
-            return Ok(MorselPoll::Done);
+            return Ok(ScanDriverStep::Done);
         }
 
         let target_batch_rows = self.b_size.clamp(1, READ_BATCH_ROWS);
@@ -583,8 +585,7 @@ impl GooseMorselCursor {
         self.morsel.source_ctx.scratch_pool.lock().push(pooled);
 
         if pending_batches.is_empty() {
-            self.lease.release_now();
-            return Ok(MorselPoll::Done);
+            return Ok(ScanDriverStep::Done);
         }
 
         let combined = if pending_batches.len() == 1 {
@@ -593,43 +594,29 @@ impl GooseMorselCursor {
             self.concat_projected_batches(&pending_batches)?
         };
 
-        if let Some(direct_batch) = direct_after_pending {
+        let (batch, queued_batch) = if let Some(direct_batch) = direct_after_pending {
             if combined.num_rows <= self.b_size {
-                self.phase = GooseCursorPhase::EmitSlice {
-                    payload_cols,
-                    next_slot_cursor: slot_cursor,
-                    batch: direct_batch,
-                    offset: 0,
-                };
-                return Ok(MorselPoll::Batch(combined));
+                (combined, Some(direct_batch))
+            } else {
+                let compacted_all =
+                    self.concat_projected_batches(&[combined.compact(), direct_batch.compact()])?;
+                (compacted_all, None)
             }
-            let compacted_all =
-                self.concat_projected_batches(&[combined.compact(), direct_batch.compact()])?;
-            let first = compacted_all.slice(0, self.b_size);
-            self.phase = GooseCursorPhase::EmitSlice {
-                payload_cols,
-                next_slot_cursor: slot_cursor,
-                batch: compacted_all,
-                offset: self.b_size,
-            };
-            return Ok(MorselPoll::Batch(first));
-        }
-
-        if combined.num_rows <= self.b_size {
-            self.phase = GooseCursorPhase::EmitPages {
-                payload_cols,
-                slot_cursor,
-            };
-            return Ok(MorselPoll::Batch(combined));
-        }
-        let first = combined.slice(0, self.b_size);
-        self.phase = GooseCursorPhase::EmitSlice {
-            payload_cols,
-            next_slot_cursor: slot_cursor,
-            batch: combined,
-            offset: self.b_size,
+        } else {
+            (combined, None)
         };
-        Ok(MorselPoll::Batch(first))
+
+        self.phase = GooseCursorPhase::EmitPages {
+            payload_cols,
+            slot_cursor,
+            queued_batch,
+        };
+        Ok(ScanDriverStep::EmitBatch {
+            batch,
+            max_rows: self.b_size,
+            max_bytes: usize::MAX,
+            flatten_decimals: false,
+        })
     }
 
     #[expect(
