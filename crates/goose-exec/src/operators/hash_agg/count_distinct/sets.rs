@@ -148,7 +148,16 @@ impl<S: FlatSlot> FlatSet<S> {
     #[inline(always)]
     pub fn insert(&mut self, gid: u32, key: S::Key) -> bool {
         debug_assert_ne!(gid, EMPTY_GID);
-        let _ = self.group_index.take();
+        let hash = S::hash(gid, key);
+        let mut idx = 0;
+        if !self.slots.is_empty() {
+            idx = probe_slot(&self.slots, hash, |slot| {
+                slot.gid() == EMPTY_GID || (slot.gid() == gid && slot.key() == key)
+            });
+            if self.slots[idx].gid() != EMPTY_GID {
+                return false;
+            }
+        }
         if self.len >= LoadFactor::SevenTenths.limit(self.slots.len()) {
             grow_slots(
                 &mut self.slots,
@@ -159,13 +168,9 @@ impl<S: FlatSlot> FlatSet<S> {
                 None,
             )
             .expect("distinct slot capacity overflow");
+            idx = probe_slot(&self.slots, hash, |slot| slot.gid() == EMPTY_GID);
         }
-        let idx = probe_slot(&self.slots, S::hash(gid, key), |slot| {
-            slot.gid() == EMPTY_GID || (slot.gid() == gid && slot.key() == key)
-        });
-        if self.slots[idx].gid() != EMPTY_GID {
-            return false;
-        }
+        let _ = self.group_index.take();
         self.slots[idx] = S::new(gid, key);
         self.len += 1;
         true
@@ -495,25 +500,15 @@ impl FlatSetBytes {
     #[inline]
     pub fn insert_with_hash(&mut self, gid: u32, bytes: &[u8], val_hash: u32) -> bool {
         debug_assert_ne!(gid, EMPTY_GID);
-        if self.group_index.get().is_some() {
+        let inserted = self.insert_hashed(gid, bytes, val_hash, self.is_variant);
+        if inserted && self.group_index.get().is_some() {
             let _ = self.group_index.take();
         }
-        self.insert_hashed(gid, bytes, val_hash, self.is_variant)
+        inserted
     }
 
     #[inline(always)]
     fn insert_hashed(&mut self, gid: u32, bytes: &[u8], val_hash: u32, is_variant: bool) -> bool {
-        if self.len >= LoadFactor::ThreeQuarters.limit(self.slots.len()) {
-            grow_slots(
-                &mut self.slots,
-                INIT_CAP,
-                SlotBytes::EMPTY,
-                |slot| slot.gid == EMPTY_GID,
-                |slot| pair_hash_u32(slot.gid, slot.val_hash),
-                None,
-            )
-            .expect("distinct slot capacity overflow");
-        }
         let is_inline = bytes.len() <= INLINE_BYTES_MAX;
         let packed_inline = if is_inline {
             pack_inline_bytes(bytes)
@@ -526,7 +521,7 @@ impl FlatSetBytes {
             0
         };
         let mut inline_buf = [0u8; 8];
-        let idx = probe_slot(&self.slots, pair_hash_u32(gid, val_hash), |slot| {
+        let matches_or_empty = |slot: SlotBytes| {
             if slot.gid == EMPTY_GID {
                 return true;
             }
@@ -544,9 +539,26 @@ impl FlatSetBytes {
             (slot.loc & LOC_INLINE_BIT) == 0
                 && ((slot.loc & LOC_LARGE_BIT) != 0 || (slot.loc & LOC_TAG_MASK) == tag31)
                 && self.slot_bytes(slot.loc, &mut inline_buf) == bytes
-        });
-        if self.slots[idx].gid != EMPTY_GID {
-            return false;
+        };
+        let hash = pair_hash_u32(gid, val_hash);
+        let mut idx = 0;
+        if !self.slots.is_empty() {
+            idx = probe_slot(&self.slots, hash, matches_or_empty);
+            if self.slots[idx].gid != EMPTY_GID {
+                return false;
+            }
+        }
+        if self.len >= LoadFactor::ThreeQuarters.limit(self.slots.len()) {
+            grow_slots(
+                &mut self.slots,
+                INIT_CAP,
+                SlotBytes::EMPTY,
+                |slot| slot.gid == EMPTY_GID,
+                |slot| pair_hash_u32(slot.gid, slot.val_hash),
+                None,
+            )
+            .expect("distinct slot capacity overflow");
+            idx = probe_slot(&self.slots, hash, |slot| slot.gid == EMPTY_GID);
         }
         let loc = self.store_bytes(bytes);
         self.slots[idx] = SlotBytes { gid, val_hash, loc };
