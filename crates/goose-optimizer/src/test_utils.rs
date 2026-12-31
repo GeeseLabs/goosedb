@@ -114,13 +114,16 @@ pub fn project(input: LogicalPlan, exprs: Vec<Expr>) -> LogicalPlan {
         .into_iter()
         .map(|e| bind_expr(e, &in_schema))
         .collect();
+    let mut seen_ids = std::collections::HashSet::with_capacity(exprs.len());
     let schema = Schema::new(
         exprs
             .iter()
             .map(|e| {
                 let mut f = e.to_field(&in_schema).unwrap();
-                if !f.id.is_bound() {
-                    f = f.with_id(next_column_id());
+                if !f.id.is_bound() || !seen_ids.insert(f.id) {
+                    let fresh = next_column_id();
+                    seen_ids.insert(fresh);
+                    f = f.with_id(fresh);
                 }
                 f
             })

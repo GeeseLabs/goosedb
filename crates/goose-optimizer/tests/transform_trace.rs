@@ -2660,22 +2660,22 @@ fn negative_guard_literal_sensitive_date_add_blocks_const_substitution() {
 }
 
 #[test]
-fn indexed_pruning_preserves_all_positions_of_a_requested_id() {
+fn indexed_pruning_on_wide_unique_id_schema_and_rejects_duplicate_ids() {
     let options = TraceOptions::default()
         .with_facts(true)
         .with_verify(true)
         .with_all_passes(true)
         .with_why_not("ProjectionPruning");
-    for (name, unused) in [
-        ("positive_prune_unused_after_repeated_id", true),
-        ("negative_guard_keep_repeated_id", false),
-    ] {
-        // A wide schema selects the sparse ID lookup. Every occurrence of a
-        // requested ID must survive, just as it does for a narrow scan.
-        let key = Field::new("k", DataType::Int64, false).with_id(ColumnId(1));
-        let mut fields = vec![key.clone(); 16];
+    for unused in [true, false] {
+        // A wide schema (>= 16 columns) selects the sparse ID index lookup.
+        let kept: Vec<Field> = (0..16)
+            .map(|i| {
+                Field::new(format!("c{i}"), DataType::Int64, false).with_id(ColumnId(i as u32 + 1))
+            })
+            .collect();
+        let mut fields = kept.clone();
         if unused {
-            fields.push(Field::new("unused", DataType::Int64, false).with_id(ColumnId(2)));
+            fields.push(Field::new("unused", DataType::Int64, false).with_id(ColumnId(17)));
         }
         let scan = LogicalPlan::TableScan(TableScanSpec::new("t", Schema::new(fields)));
         let plan = LogicalPlan::Project {
@@ -2684,20 +2684,39 @@ fn indexed_pruning_preserves_all_positions_of_a_requested_id() {
                 skip: 0,
                 fetch: Some(5),
             }),
-            exprs: vec![col_ref(&key)],
-            schema: Schema::new(vec![key]),
+            exprs: kept.iter().map(col_ref).collect(),
+            schema: Schema::new(kept),
         };
         let result = Optimizer::with_rules(vec![Box::new(ProjectionPruning)], 1)
             .optimize_with_trace_options(plan, None, &options)
             .unwrap();
-        assert!(!result.has_verify_errors());
+        assert!(
+            !result.has_verify_errors(),
+            "{}",
+            result.render_trace(&options)
+        );
         assert_eq!(result.trace.iter().any(|pass| pass.changed), unused);
         let LogicalPlan::Project { input, .. } = &result.plan else {
             panic!("expected the output projection");
         };
         assert_eq!(input.schema_ref().len(), 16);
-        insta::assert_snapshot!(name, result.render_trace(&options));
     }
+
+    // Duplicate ColumnIds in one node schema are now rejected fail-closed by the verifier.
+    let dup = Field::new("k", DataType::Int64, false).with_id(ColumnId(1));
+    let dup_scan =
+        LogicalPlan::TableScan(TableScanSpec::new("t", Schema::new(vec![dup.clone(); 16])));
+    let err =
+        goose_optimizer::verify::verify_plan(&dup_scan, goose_optimizer::verify::Phase::Bound)
+            .unwrap_err();
+    assert_eq!(
+        err.kind,
+        goose_optimizer::verify::VerifyErrorKind::DuplicateSchemaColumnId {
+            index: 1,
+            name: "k".into(),
+            id: ColumnId(1),
+        }
+    );
 }
 
 #[test]

@@ -130,6 +130,7 @@ impl Verifier<'_> {
                 if let Err(e) = spec.try_projected_schema() {
                     return self.invalid(e);
                 }
+                self.check_schema_ids(&spec.schema)?;
                 let full = qualified_scan_schema(spec);
                 for (i, filter) in spec.filters.iter().enumerate() {
                     self.predicate(filter, &full, format!("filters[{i}]"))?;
@@ -150,7 +151,8 @@ impl Verifier<'_> {
                     .iter()
                     .map(|e| Field::new(e.output_name(), e.get_type(), e.nullable(&input)))
                     .collect();
-                self.same_schema(schema, &Schema::new(derived))
+                self.same_schema(schema, &Schema::new(derived))?;
+                self.check_schema_ids(schema)
             }
             LogicalPlan::Aggregate {
                 default_groups,
@@ -214,7 +216,8 @@ impl Verifier<'_> {
                 for e in aggr_exprs {
                     derived.push(Field::new(e.output_name(), e.get_type(), nullable(e)));
                 }
-                self.same_schema(schema, &Schema::new(derived))
+                self.same_schema(schema, &Schema::new(derived))?;
+                self.check_schema_ids(schema)
             }
             LogicalPlan::Window {
                 input,
@@ -234,7 +237,10 @@ impl Verifier<'_> {
                     .map(|f| f.name.as_str())
                     .collect();
                 match WindowExpr::stage_schema(window_exprs, &out_names, *partition_limit, &input) {
-                    Ok(derived) => self.same_schema(schema, &derived),
+                    Ok(derived) => {
+                        self.same_schema(schema, &derived)?;
+                        self.check_schema_ids(schema)
+                    }
                     Err(e) => self.invalid(e),
                 }
             }
@@ -242,7 +248,8 @@ impl Verifier<'_> {
             LogicalPlan::CteRef { id, schema } => {
                 if let Some((_, defined)) = self.ctes.iter().rev().find(|(cte, _)| cte == id) {
                     let defined = defined.clone();
-                    return self.same_schema(schema, &defined);
+                    self.same_schema(schema, &defined)?;
+                    return self.check_schema_ids(schema);
                 }
                 if self.pending.contains(id) {
                     return self.fail(VerifyErrorKind::CteCycle { id: *id });
@@ -258,6 +265,7 @@ impl Verifier<'_> {
             } => {
                 let (ls, rs) = (left.schema(), right.schema());
                 let merged = ls.merge(&rs);
+                self.check_schema_ids(&merged)?;
                 if let Some(cond) = condition {
                     for part in crate::split_conjunction_ref(cond) {
                         self.predicate(part, &merged, "condition".into())?;
@@ -291,14 +299,16 @@ impl Verifier<'_> {
                             }
                             _ => {}
                         }
-                        self.same_schema(schema, &Schema::new(fields))
+                        self.same_schema(schema, &Schema::new(fields))?;
+                        self.check_schema_ids(schema)
                     }
                     crate::JoinKind::MarkIn(spec) => {
                         let pair = [(spec.left_expr.clone(), spec.right_expr.clone())];
                         self.scoped("in".into(), |v| v.keys(&pair, &ls, &rs))?;
                         let mut fields = ls.fields.into_vec();
                         fields.push(Field::new("mark", DataType::Boolean, true));
-                        self.same_schema(schema, &Schema::new(fields))
+                        self.same_schema(schema, &Schema::new(fields))?;
+                        self.check_schema_ids(schema)
                     }
                     crate::JoinKind::Asof(asof) => {
                         let (_, residual) =
@@ -315,7 +325,8 @@ impl Verifier<'_> {
                             rs.fields,
                             |f| f.nullable = true,
                         );
-                        self.same_schema(schema, &Schema::new(fields))
+                        self.same_schema(schema, &Schema::new(fields))?;
+                        self.check_schema_ids(schema)
                     }
                 }
             }
@@ -338,9 +349,13 @@ impl Verifier<'_> {
                         field.nullable |= next.nullable;
                     }
                 }
-                self.same_schema(schema, &derived)
+                self.same_schema(schema, &derived)?;
+                self.check_schema_ids(schema)
             }
-            LogicalPlan::Values { schema, rows } => self.values(schema, rows),
+            LogicalPlan::Values { schema, rows } => {
+                self.values(schema, rows)?;
+                self.check_schema_ids(schema)
+            }
             LogicalPlan::Unnest {
                 mode,
                 outer_on,
@@ -350,13 +365,13 @@ impl Verifier<'_> {
             } => {
                 let input = input.schema();
                 self.exprs(exprs, &input, "exprs")?;
+                let mut output = input.clone();
+                output.fields.extend_from_slice(fields);
                 if let Some(on) = outer_on {
-                    let mut output = input.clone();
-                    output.fields.extend_from_slice(fields);
                     self.predicate(on, &output, "outer_on".into())?;
                 }
                 match validate_unnest(&input, exprs, fields, outer_on.as_ref(), *mode) {
-                    Ok(()) => Ok(()),
+                    Ok(()) => self.check_schema_ids(&output),
                     Err(e) => self.invalid(e),
                 }
             }
@@ -419,6 +434,28 @@ impl Verifier<'_> {
                         actual: value.data_type(),
                     })?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Every field in a node schema must have a bound, node-unique [`crate::ColumnId`].
+    pub(crate) fn check_schema_ids(&self, schema: &Schema) -> Check {
+        let mut seen = HashSet::with_capacity(schema.len());
+        for (index, field) in schema.fields.iter().enumerate() {
+            let id = field.column_id();
+            if !id.is_bound() {
+                return self.fail(VerifyErrorKind::UnboundSchemaColumn {
+                    index,
+                    name: field.name.clone(),
+                });
+            }
+            if !seen.insert(id) {
+                return self.fail(VerifyErrorKind::DuplicateSchemaColumnId {
+                    index,
+                    name: field.name.clone(),
+                    id,
+                });
             }
         }
         Ok(())
