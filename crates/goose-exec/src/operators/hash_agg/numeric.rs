@@ -508,7 +508,7 @@ impl NumericAcc {
     }
 
     #[inline]
-    pub(super) fn update_groups(&mut self, groups: FixedGroups) {
+    pub(super) fn update_groups(&mut self, mut groups: FixedGroups<'_>) {
         for_each_vec_field!(self, |v| groups.apply(v, Default::default()));
     }
 

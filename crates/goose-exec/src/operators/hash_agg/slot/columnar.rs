@@ -307,19 +307,17 @@ impl ColumnarAccs {
             .any(|c| matches!(c, TypedAccCol::Distinct(_) | TypedAccCol::DistinctSum(_)))
     }
 
+    /// Consume one donor group after admission. Flat DISTINCT columns stay
+    /// intact for the bulk merge or split that uses the complete group map.
     #[inline]
-    pub(crate) fn merge_non_distinct_group_from(
-        &mut self,
-        dst_gid: usize,
-        src: &ColumnarAccs,
-        src_gid: usize,
-    ) {
-        for (dst_col, src_col) in self.cols.iter_mut().zip(src.cols.iter()) {
-            if !matches!(
-                dst_col,
-                TypedAccCol::Distinct(_) | TypedAccCol::DistinctSum(_)
-            ) {
-                dst_col.merge_entry_from(dst_gid, src_col, src_gid);
+    pub(crate) fn merge_donor_group(&mut self, dst: usize, donor: &mut Self, src: usize) {
+        for pair in self.cols.iter_mut().zip(&mut donor.cols) {
+            match pair {
+                (TypedAccCol::Distinct(_) | TypedAccCol::DistinctSum(_), _) => {}
+                (TypedAccCol::ViewExtrema(a), TypedAccCol::ViewExtrema(b)) => {
+                    a.merge_from(dst, b, src);
+                }
+                (a, b) => a.merge_entry_from(dst, b, src),
             }
         }
     }

@@ -34,6 +34,7 @@ use crate::operators::hash_agg::table::AggHashTable;
 use crate::operators::hash_agg::table::AlignedBuffer;
 use crate::operators::hash_agg::table::GroupKeyStore;
 use crate::operators::hash_agg::table::KeyColReader;
+use crate::operators::hash_agg::table::MergeBuffers;
 use crate::operators::hash_agg::table::ResolvedKeyVec;
 use crate::operators::hash_agg::table::RowTupleStore;
 use crate::operators::hash_agg::table::SharedSlabs;
@@ -44,7 +45,6 @@ use crate::operators::hash_agg::table::StringView;
 use crate::operators::hash_agg::table::Weak;
 use crate::operators::hash_agg::table::eq_stored_str_view;
 use crate::operators::hash_agg::table::next_group_id;
-use crate::operators::hash_agg::table::rebase;
 use crate::operators::hash_agg::table::store_str_view_with_base_paged;
 use crate::operators::hash_agg::table::stored_view_bytes;
 use crate::primitives::key_pack::integral_group_key;
@@ -164,6 +164,10 @@ impl GroupKeyStore for I64KeyStore {
         self.keys.reserve(extra);
     }
 
+    fn reserve_merge_keys(&mut self, buffers: &mut MergeBuffers) {
+        buffers.reserve(&mut self.keys);
+    }
+
     fn null_group(&self) -> Option<u32> {
         self.null_group
     }
@@ -184,7 +188,7 @@ impl GroupKeyStore for I64KeyStore {
         gid
     }
 
-    fn prepare_merge(&mut self, _other: &mut Self, _sg: usize, _og: usize) {}
+    fn prepare_merge(&self, _other: &Self, _sg: usize, _og: usize) {}
 
     fn prepare_split_targets(&mut self, targets: &mut [AggHashTable<Self>], _sg: usize) -> Vec<()> {
         vec![(); targets.len()]
@@ -196,11 +200,9 @@ impl GroupKeyStore for I64KeyStore {
     }
 
     #[inline]
-    fn push_from_stored(&mut self, other: &Self, o_gid: usize, _ctx: &()) {
+    fn push_from_stored(&mut self, other: &mut Self, o_gid: usize, _ctx: &mut ()) {
         self.push_key(other.keys[o_gid] as i64);
     }
-
-    fn finish_merge(&mut self, _before: usize, _after: usize, _other: &Self, _ctx: ()) {}
 
     fn prepare_emit(&mut self) {}
 
@@ -391,7 +393,7 @@ impl GroupKeyStore for Utf8KeyStore {
 
     type Config = ();
     type EmitBacking = Arc<Vec<StringBuffer>>;
-    type MergeCtx = (u32, usize);
+    type MergeCtx = Option<u32>;
 
     fn new_store(_cfg: &()) -> Self {
         Self {
@@ -409,6 +411,10 @@ impl GroupKeyStore for Utf8KeyStore {
 
     fn reserve(&mut self, extra: usize) {
         self.views.reserve(extra);
+    }
+
+    fn reserve_merge_keys(&mut self, buffers: &mut MergeBuffers) {
+        buffers.reserve(&mut self.views);
     }
 
     fn null_group(&self) -> Option<u32> {
@@ -432,28 +438,24 @@ impl GroupKeyStore for Utf8KeyStore {
         gid
     }
 
-    fn prepare_merge(&mut self, other: &mut Self, _sg: usize, _og: usize) -> (u32, usize) {
-        other.arena.seal();
-        self.arena.adopt(&other.arena)
+    fn prepare_merge(&self, _other: &Self, _sg: usize, _og: usize) -> Option<u32> {
+        None
     }
 
     fn prepare_split_targets(
         &mut self,
         targets: &mut [AggHashTable<Self>],
         _sg: usize,
-    ) -> Vec<(u32, usize)> {
+    ) -> Vec<Option<u32>> {
         self.arena.seal();
         targets
             .iter_mut()
-            .map(|p| {
-                let prev = p.keys.arena.buffers.len();
-                (p.keys.arena.adopt_for_split(&self.arena), prev)
-            })
+            .map(|p| Some(p.keys.arena.adopt_for_split(&self.arena)))
             .collect()
     }
 
     #[inline]
-    fn eq_stored(&self, gid: usize, other: &Self, o_gid: usize, _ctx: &(u32, usize)) -> bool {
+    fn eq_stored(&self, gid: usize, other: &Self, o_gid: usize, _ctx: &Option<u32>) -> bool {
         eq_arena_views(
             self.views[gid],
             &self.arena,
@@ -463,20 +465,11 @@ impl GroupKeyStore for Utf8KeyStore {
     }
 
     #[inline]
-    fn push_from_stored(&mut self, other: &Self, o_gid: usize, &(base, _): &(u32, usize)) {
-        self.views.push(rebase(other.views[o_gid], base));
-    }
-
-    fn finish_merge(
-        &mut self,
-        before: usize,
-        after: usize,
-        _other: &Self,
-        (_base, prev_len): (u32, usize),
-    ) {
-        if after == before {
-            self.arena.rollback_adoption(prev_len);
-        }
+    fn push_from_stored(&mut self, other: &mut Self, o_gid: usize, base: &mut Option<u32>) {
+        self.views.push(
+            self.arena
+                .adopt_view(&mut other.arena, other.views[o_gid], base),
+        );
     }
 
     fn prepare_emit(&mut self) -> Arc<Vec<StringBuffer>> {
@@ -667,36 +660,24 @@ impl RowKeyStore {
             .push_from_readers(readers, row, &mut self.key_cols);
     }
 
-    fn adopt_keys(&mut self, other: &mut Self) -> (Vec<u32>, Vec<usize>) {
-        let mut bases = Vec::with_capacity(self.key_cols.len());
-        let mut prev_lens = Vec::with_capacity(self.key_cols.len());
-        for (dst, src) in self.key_cols.iter_mut().zip(&mut other.key_cols) {
-            match (dst, src) {
-                (StoredKeyCol::Bytes { arena: a, .. }, StoredKeyCol::Bytes { arena: b, .. }) => {
-                    b.seal();
-                    let (base, prev_len) = a.adopt(b);
-                    bases.push(base);
-                    prev_lens.push(prev_len);
-                }
-                _ => {
-                    bases.push(0);
-                    prev_lens.push(0);
-                }
-            }
+    fn ensure_rows(&mut self, groups: usize) {
+        if self.row_store.len() < groups {
+            self.row_store
+                .backfill_from_key_cols(&mut self.key_cols, groups);
+            self.packed = None;
         }
-        (bases, prev_lens)
     }
 
-    fn adopt_keys_for_split(&mut self, other: &mut Self) -> Vec<u32> {
+    fn adopt_keys_for_split(&mut self, other: &mut Self) -> Vec<Option<u32>> {
         self.key_cols
             .iter_mut()
             .zip(&mut other.key_cols)
             .map(|(dst, src)| match (dst, src) {
                 (StoredKeyCol::Bytes { arena: a, .. }, StoredKeyCol::Bytes { arena: b, .. }) => {
                     b.seal();
-                    a.adopt_for_split(b)
+                    Some(a.adopt_for_split(b))
                 }
-                _ => 0,
+                _ => None,
             })
             .collect()
     }
@@ -718,13 +699,15 @@ impl RowKeyStore {
     }
 }
 
-pub struct RowMergeCtx {
-    bases: Vec<u32>,
-    prev_lens: Vec<usize>,
-    packed: bool,
-    row_mode: bool,
-    row_var_base: u32,
-    row_var_prev_len: usize,
+pub enum RowMergeCtx {
+    Rows {
+        backfill: Option<(usize, usize)>,
+        base: Option<u32>,
+    },
+    Columns {
+        packed: bool,
+        bases: Vec<Option<u32>>,
+    },
 }
 
 impl GroupKeyStore for RowKeyStore {
@@ -811,39 +794,13 @@ impl GroupKeyStore for RowKeyStore {
         }
     }
 
-    fn prepare_merge(
-        &mut self,
-        other: &mut Self,
-        self_groups: usize,
-        other_groups: usize,
-    ) -> RowMergeCtx {
-        let use_row_mode = (self_groups > 0 && self.row_store.len() == self_groups)
-            || (other_groups > 0 && other.row_store.len() == other_groups);
-        if use_row_mode {
-            self.packed = None;
-            if self_groups > 0 && self.row_store.len() < self_groups {
-                self.row_store
-                    .backfill_from_key_cols(&mut self.key_cols, self_groups);
-            }
-            if other_groups > 0 && other.row_store.len() < other_groups {
-                other
-                    .row_store
-                    .backfill_from_key_cols(&mut other.key_cols, other_groups);
-                other.packed = None;
-            }
-            other.row_store.var_arena.seal();
-            let (row_var_base, row_var_prev_len) =
-                self.row_store.var_arena.adopt(&other.row_store.var_arena);
-            return RowMergeCtx {
-                bases: Vec::new(),
-                prev_lens: Vec::new(),
-                packed: false,
-                row_mode: true,
-                row_var_base,
-                row_var_prev_len,
+    fn prepare_merge(&self, other: &Self, self_groups: usize, other_groups: usize) -> RowMergeCtx {
+        if !self.row_store.is_empty() || !other.row_store.is_empty() {
+            return RowMergeCtx::Rows {
+                backfill: Some((self_groups, other_groups)),
+                base: None,
             };
         }
-        let (bases, prev_lens) = self.adopt_keys(other);
         let packed = self
             .packed
             .as_ref()
@@ -851,13 +808,9 @@ impl GroupKeyStore for RowKeyStore {
             .is_some_and(|(a, b)| {
                 a.compatible(b) && a.len() == self_groups && b.len() == other_groups
             });
-        RowMergeCtx {
-            bases,
-            prev_lens,
+        RowMergeCtx::Columns {
             packed,
-            row_mode: false,
-            row_var_base: 0,
-            row_var_prev_len: 0,
+            bases: Vec::new(),
         }
     }
 
@@ -870,17 +823,14 @@ impl GroupKeyStore for RowKeyStore {
             self.row_store.var_arena.seal();
             return targets
                 .iter_mut()
-                .map(|p| RowMergeCtx {
-                    bases: Vec::new(),
-                    prev_lens: Vec::new(),
-                    packed: false,
-                    row_mode: true,
-                    row_var_base: p
-                        .keys
-                        .row_store
-                        .var_arena
-                        .adopt_for_split(&self.row_store.var_arena),
-                    row_var_prev_len: 0,
+                .map(|p| RowMergeCtx::Rows {
+                    backfill: None,
+                    base: Some(
+                        p.keys
+                            .row_store
+                            .var_arena
+                            .adopt_for_split(&self.row_store.var_arena),
+                    ),
                 })
                 .collect();
         }
@@ -891,72 +841,67 @@ impl GroupKeyStore for RowKeyStore {
         let packed = packed_ref.is_some();
         targets
             .iter_mut()
-            .map(|p| RowMergeCtx {
+            .map(|p| RowMergeCtx::Columns {
                 bases: p.keys.adopt_keys_for_split(self),
-                prev_lens: Vec::new(),
                 packed,
-                row_mode: false,
-                row_var_base: 0,
-                row_var_prev_len: 0,
             })
             .collect()
     }
 
     #[inline]
     fn eq_stored(&self, gid: usize, other: &Self, o_gid: usize, ctx: &RowMergeCtx) -> bool {
-        if ctx.row_mode {
-            return self.row_store.eq_stored(gid, &other.row_store, o_gid);
+        match ctx {
+            RowMergeCtx::Rows { .. } => {
+                if self.row_store.is_empty() {
+                    other.row_store.eq_columns(o_gid, &self.key_cols, gid)
+                } else if other.row_store.is_empty() {
+                    self.row_store.eq_columns(gid, &other.key_cols, o_gid)
+                } else {
+                    self.row_store.eq_stored(gid, &other.row_store, o_gid)
+                }
+            }
+            RowMergeCtx::Columns { packed: true, .. } => {
+                self.packed
+                    .as_ref()
+                    .unwrap()
+                    .equal(gid, other.packed.as_ref().unwrap(), o_gid)
+            }
+            RowMergeCtx::Columns { .. } => self
+                .compare_order
+                .iter()
+                .all(|&i| self.key_cols[i].eq_stored(gid, &other.key_cols[i], o_gid)),
         }
-        if ctx.packed {
-            return self
-                .packed
-                .as_ref()
-                .unwrap()
-                .equal(gid, other.packed.as_ref().unwrap(), o_gid);
-        }
-        self.compare_order
-            .iter()
-            .all(|&i| self.key_cols[i].eq_stored(gid, &other.key_cols[i], o_gid))
     }
 
     #[inline]
-    fn push_from_stored(&mut self, other: &Self, o_gid: usize, ctx: &RowMergeCtx) {
-        if ctx.row_mode {
-            self.row_store.push_from_stored(
-                &other.row_store,
-                o_gid,
-                ctx.row_var_base,
-                &mut self.key_cols,
-            );
-            return;
-        }
-        for ((dst_col, src_col), &base) in self
-            .key_cols
-            .iter_mut()
-            .zip(&other.key_cols)
-            .zip(&ctx.bases)
-        {
-            dst_col.push_from_stored(src_col, o_gid, base);
-        }
-        if ctx.packed {
-            self.packed
-                .as_mut()
-                .unwrap()
-                .push_from(other.packed.as_ref().unwrap(), o_gid);
-        }
-    }
-
-    fn finish_merge(&mut self, before: usize, after: usize, _other: &Self, ctx: RowMergeCtx) {
-        if after == before {
-            if ctx.row_mode {
-                self.row_store
-                    .var_arena
-                    .rollback_adoption(ctx.row_var_prev_len);
-            } else {
-                for (dst, prev_len) in self.key_cols.iter_mut().zip(ctx.prev_lens) {
-                    if let StoredKeyCol::Bytes { arena: dst, .. } = dst {
-                        dst.rollback_adoption(prev_len);
-                    }
+    fn push_from_stored(&mut self, other: &mut Self, o_gid: usize, ctx: &mut RowMergeCtx) {
+        match ctx {
+            RowMergeCtx::Rows { backfill, base } => {
+                if let Some((dest, source)) = backfill.take() {
+                    self.ensure_rows(dest);
+                    other.ensure_rows(source);
+                }
+                self.row_store.push_from_stored(
+                    &mut other.row_store,
+                    o_gid,
+                    base,
+                    &mut self.key_cols,
+                );
+            }
+            RowMergeCtx::Columns { packed, bases } => {
+                if bases.is_empty() {
+                    bases.resize(self.key_cols.len(), None);
+                }
+                for ((dst, src), base) in
+                    self.key_cols.iter_mut().zip(&mut other.key_cols).zip(bases)
+                {
+                    dst.push_from_stored(src, o_gid, base);
+                }
+                if *packed {
+                    self.packed
+                        .as_mut()
+                        .unwrap()
+                        .push_from(other.packed.as_ref().unwrap(), o_gid);
                 }
             }
         }
@@ -1018,12 +963,7 @@ impl GenericAggTable {
 
     #[inline]
     pub(crate) fn ensure_row_store(&mut self) {
-        if self.num_groups > 0 && self.keys.row_store.len() < self.num_groups {
-            self.keys
-                .row_store
-                .backfill_from_key_cols(&mut self.keys.key_cols, self.num_groups);
-            self.keys.packed = None;
-        }
+        self.keys.ensure_rows(self.num_groups);
     }
 
     pub(crate) fn for_set(schema: &Schema) -> Self {

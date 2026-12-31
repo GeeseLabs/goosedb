@@ -54,22 +54,22 @@ use crate::operators::hash_agg::probe;
 use crate::operators::hash_agg::table::AggHashTable;
 use crate::operators::hash_agg::table::AlignedBuffer;
 use crate::operators::hash_agg::table::BinaryView;
+use crate::operators::hash_agg::table::MergeBuffers;
 use crate::operators::hash_agg::table::SharedSlabs;
 use crate::operators::hash_agg::table::StringArena;
 use crate::operators::hash_agg::table::StringBuffer;
 use crate::operators::hash_agg::table::StringView;
-use crate::operators::hash_agg::table::VariantRef;
 use crate::operators::hash_agg::table::VariantSlice;
 use crate::operators::hash_agg::table::VariantVectorBuilder;
 use crate::operators::hash_agg::table::build_nulls_from_u8;
 use crate::operators::hash_agg::table::push_null_flag;
-use crate::operators::hash_agg::table::rebase;
 use crate::operators::hash_agg::table::store_str_bytes;
 use crate::operators::hash_agg::table::store_str_view_with_base;
 use crate::operators::hash_agg::table::stored_variant;
 use crate::operators::hash_agg::table::stored_view_bytes;
 use crate::primitives::key_pack::KeyScalar;
 use crate::primitives::key_pack::scalar_key_word;
+use crate::primitives::tuple_arena::eq_arena_views;
 
 pub enum KeyColReader<'a> {
     Integer(&'a FlatVector),
@@ -405,68 +405,61 @@ impl StoredKeyCol {
             }
         }
     }
-    #[inline]
-    fn eq_with<'a>(
-        &'a self,
+    pub(super) fn eq_view(
+        &self,
         gid: usize,
-        other: &'a Self,
-        o_gid: usize,
-        bytes_a: impl FnOnce(&'a StringView, &'a StringArena) -> &'a [u8],
-        bytes_b: impl FnOnce(&'a StringView, &'a StringArena) -> &'a [u8],
+        other: Option<StringView>,
+        other_arena: &StringArena,
     ) -> bool {
+        let Self::Bytes {
+            dt,
+            views,
+            arena,
+            nulls,
+            has_null,
+        } = self
+        else {
+            unreachable!("variable-width group key")
+        };
+        if *has_null && nulls[gid] != 0 {
+            return other.is_none();
+        }
+        let Some(view) = other else { return false };
+        if *dt == DataType::Variant {
+            stored_variant(&views[gid], arena) == stored_variant(&view, other_arena)
+        } else {
+            eq_arena_views(views[gid], arena, view, other_arena)
+        }
+    }
+
+    pub(crate) fn eq_stored(&self, gid: usize, other: &Self, o_gid: usize) -> bool {
         match (self, other) {
             (Self::Fixed { values: a, .. }, Self::Fixed { values: b, .. }) => {
                 a.word(gid) == b.word(o_gid)
             }
             (
+                _,
                 Self::Bytes {
-                    dt,
-                    views: va,
-                    arena: aa,
-                    nulls: na,
-                    has_null: ha,
-                },
-                Self::Bytes {
-                    views: vb,
-                    arena: ab,
-                    nulls: nb,
-                    has_null: hb,
+                    views,
+                    arena,
+                    nulls,
+                    has_null,
                     ..
                 },
             ) => {
-                let an = *ha && na[gid] != 0;
-                let bn = *hb && nb[o_gid] != 0;
-                if an || bn {
-                    return an == bn;
-                }
-                if *dt == DataType::Variant {
-                    return VariantRef::from_bytes(bytes_a(&va[gid], aa))
-                        .expect("stored group key contains valid Variant bytes")
-                        == VariantRef::from_bytes(bytes_b(&vb[o_gid], ab))
-                            .expect("stored group key contains valid Variant bytes");
-                }
-                let sa = va[gid];
-                let sb = vb[o_gid];
-                if sa.len != sb.len || sa.prefix_bytes() != sb.prefix_bytes() {
-                    return false;
-                }
-                if sa.is_inline() {
-                    sa.eq_inline(&sb)
-                } else {
-                    let a = bytes_a(&va[gid], aa);
-                    let b = bytes_b(&vb[o_gid], ab);
-                    a.as_ptr() == b.as_ptr() || a == b
-                }
+                let view = (!*has_null || nulls[o_gid] == 0).then(|| views[o_gid]);
+                self.eq_view(gid, view, arena)
             }
-            _ => false,
+            _ => unreachable!("mismatched group key types"),
         }
     }
 
-    pub(crate) fn eq_stored(&self, gid: usize, other: &Self, o_gid: usize) -> bool {
-        self.eq_with(gid, other, o_gid, stored_view_bytes, stored_view_bytes)
-    }
-
-    pub(crate) fn push_from_stored(&mut self, other: &Self, o_gid: usize, base: u32) {
+    pub(crate) fn push_from_stored(
+        &mut self,
+        other: &mut Self,
+        o_gid: usize,
+        base: &mut Option<u32>,
+    ) {
         match (self, other) {
             (dest @ Self::Fixed { .. }, Self::Fixed { values, .. }) => {
                 dest.push_word(values.word(o_gid))
@@ -476,17 +469,19 @@ impl StoredKeyCol {
                     views: va,
                     nulls: na,
                     has_null: ha,
+                    arena: aa,
                     ..
                 },
                 Self::Bytes {
                     views: vb,
                     nulls: nb,
                     has_null: hb,
+                    arena: ab,
                     ..
                 },
             ) => {
                 push_null_flag(na, ha, va.len(), *hb && nb[o_gid] != 0);
-                va.push(rebase(vb[o_gid], base));
+                va.push(aa.adopt_view(ab, vb[o_gid], base));
             }
             _ => unreachable!(),
         }
@@ -588,6 +583,8 @@ pub trait GroupKeyStore: Send + Sync + Sized {
     fn new_store(cfg: &Self::Config) -> Self;
     fn config(&self) -> Self::Config;
     fn reserve(&mut self, extra: usize);
+    /// Per-group descriptors that can grow without changing the key layout.
+    fn reserve_merge_keys(&mut self, _buffers: &mut MergeBuffers) {}
     fn null_group(&self) -> Option<u32> {
         None
     }
@@ -599,9 +596,10 @@ pub trait GroupKeyStore: Send + Sync + Sized {
     ) -> u32 {
         unreachable!("null_group not used for this GroupKeyStore")
     }
+    /// Resolve how to compare keys without changing either side before admission.
     fn prepare_merge(
-        &mut self,
-        other: &mut Self,
+        &self,
+        other: &Self,
         self_groups: usize,
         other_groups: usize,
     ) -> Self::MergeCtx;
@@ -611,8 +609,7 @@ pub trait GroupKeyStore: Send + Sync + Sized {
         self_groups: usize,
     ) -> Vec<Self::MergeCtx>;
     fn eq_stored(&self, gid: usize, other: &Self, o_gid: usize, ctx: &Self::MergeCtx) -> bool;
-    fn push_from_stored(&mut self, other: &Self, o_gid: usize, ctx: &Self::MergeCtx);
-    fn finish_merge(&mut self, before: usize, after: usize, other: &Self, ctx: Self::MergeCtx);
+    fn push_from_stored(&mut self, other: &mut Self, o_gid: usize, ctx: &mut Self::MergeCtx);
     fn prepare_emit(&mut self) -> Self::EmitBacking;
     fn emit_keys(
         &self,

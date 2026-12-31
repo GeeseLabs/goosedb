@@ -146,6 +146,109 @@ fn sealed_buffers_survive_colliding_merges_split_and_emit() {
 }
 
 #[test]
+fn donor_keys_stay_in_place_until_an_insert_is_admitted() {
+    use goose_exec::memory_pool::MemoryReservation;
+    use goose_exec::test_utils::operators::hash_agg::table::AggHashTable;
+    use goose_exec::test_utils::operators::hash_agg::table::GroupKeyStore;
+
+    fn merge<K: GroupKeyStore>(
+        base: &mut AggHashTable<K>,
+        donor: &mut AggHashTable<K>,
+        adds_key: bool,
+    ) {
+        // Eleven groups fill a 16-slot index. All keys share the same hash.
+        let before = (base.approx_memory_bytes(), donor.approx_memory_bytes());
+        let pool = goose_exec::MemoryPool::new(before.0 + before.1 + 4096);
+        let mut inputs = MemoryReservation::new(Some(pool.clone()), "inputs");
+        inputs.try_grow(before.0 + before.1).unwrap();
+        let mut blocker = MemoryReservation::new(Some(pool.clone()), "competitor");
+        blocker.try_grow(pool.available_bytes()).unwrap();
+        let result = base.merge_from(donor, &mut inputs);
+        assert_eq!(
+            (base.approx_memory_bytes(), donor.approx_memory_bytes()),
+            before
+        );
+        assert_eq!(base.num_groups, 11);
+        if adds_key {
+            assert_eq!(
+                result.unwrap_err().code,
+                goose_ir::ErrorCode::MemoryLimitExceeded
+            );
+            drop(blocker);
+            base.merge_from(donor, &mut inputs).unwrap();
+            assert_eq!(base.num_groups, 12);
+        } else {
+            result.unwrap();
+        }
+    }
+
+    let mut base = Utf8AggTable::new(Arc::default(), 16);
+    let mut donor = Utf8AggTable::new(Arc::default(), 16);
+    let bytes = b"same out-of-line string";
+    let buffers = [goose_vector::StringBuffer::from(bytes.to_vec())];
+    let long = StringView::new_out_of_line(bytes, 0, 0);
+    for i in 0..10 {
+        base.find_or_insert_view(StringView::new_inline(&[i]), &[], 7);
+    }
+    base.find_or_insert_view(long, &buffers, 7);
+    donor.find_or_insert_view(long, &buffers, 7);
+    merge(&mut base, &mut donor, false);
+    donor.find_or_insert_view(StringView::new_inline(b"new"), &[], 7);
+    merge(&mut base, &mut donor, true);
+    // Only an inline key was added. Both copies of the long key still have open tails.
+    assert_eq!(base.keys.arena.tail.as_slice(), bytes);
+    assert_eq!(donor.keys.arena.tail.as_slice(), bytes);
+    assert_eq!(base.find_or_insert_view(long, &buffers, 7), 10);
+
+    for (packed_base, packed_donor) in [(true, false), (false, true), (false, false)] {
+        let name = |i| match i {
+            0 => ScalarValue::Null(DataType::Utf8),
+            10 if !packed_base => ScalarValue::Utf8("original out-of-line key".into()),
+            11 if !packed_donor => ScalarValue::Utf8("additional out-of-line key".into()),
+            _ => ScalarValue::Utf8("key".into()),
+        };
+        let number = |i: i32| {
+            if i == 1 {
+                ScalarValue::Null(DataType::Int32)
+            } else {
+                ScalarValue::Int32(-i)
+            }
+        };
+        let make = |indices: &[i32], use_packed: bool| {
+            let types = vec![DataType::Utf8, DataType::Int32];
+            let mut table = GenericAggTable::new(types, Arc::default(), 16);
+            let names = Vector::from_scalars(
+                &DataType::Utf8,
+                &indices.iter().copied().map(name).collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let nums = Vector::from_scalars(
+                &DataType::Int32,
+                &indices.iter().copied().map(number).collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let keys = [&names, &nums].map(ResolvedKeyVec::from_vector);
+            let readers = keys.each_ref().map(ResolvedKeyVec::as_reader);
+            let n = indices.len();
+            let packed = use_packed.then(|| {
+                packed::Packed::batch(std::slice::from_ref(&table), &readers, n, None).unwrap()
+            });
+            table.probe_batch(packed.as_ref(), &readers, &vec![7; n], &[], &mut vec![]);
+            table
+        };
+        let mut base = make(&(0..11).collect::<Vec<_>>(), packed_base);
+        merge(&mut base, &mut make(&[0, 1, 2], packed_donor), false);
+        merge(&mut base, &mut make(&[0, 1, 2, 11], packed_donor), true);
+        let backing = base.keys.emit_slice_direct(12).unwrap();
+        let columns = base.keys.emit_keys_direct(0, 12, &backing).unwrap();
+        for i in 0..12 {
+            assert_eq!(columns[0].get_scalar(i), name(i as i32));
+            assert_eq!(columns[1].get_scalar(i), number(i as i32));
+        }
+    }
+}
+
+#[test]
 fn packed_short_strings_keep_groups_when_a_shared_slab_outlives_layout_widening() {
     let mut table = GenericAggTable::new(vec![DataType::Utf8, DataType::Int64], Arc::default(), 16);
     let mut builder = goose_vector::StringViewBuilder::with_capacity(3);
@@ -1548,6 +1651,85 @@ fn mandatory_slot_growth_reserves_replacement_before_updating_counts() {
 }
 
 #[test]
+fn merge_moves_winning_extrema_only_after_admitting_the_group_slots() {
+    use goose_exec::test_utils::fault::FailAfterNBytes;
+    use goose_exec::test_utils::operators::hash_agg::slot::TypedAccCol;
+    use goose_ir::ScalarValue::Null;
+    use goose_ir::ScalarValue::Utf8;
+
+    let schema = Schema::from_fields([Field::nullable("v", DataType::Utf8)]);
+    let v = goose_ir::col_ref(schema.field(0));
+    let specs = Arc::new(
+        [goose_ir::min(v.clone()), goose_ir::max(v)]
+            .iter()
+            .map(|expr| AggSpec::from_expr(expr, &schema).unwrap())
+            .collect(),
+    );
+    let make = |values: &[ScalarValue]| {
+        let mut table = I64AggTable::with_config(&DataType::Int64, Arc::clone(&specs), 16);
+        for (i, value) in values.iter().enumerate() {
+            let gid = table.find_or_insert(i as i64, goose_ir::hash::hash_u64(i as u64));
+            for col in &mut table.accs.cols {
+                col.add_scalar_at(gid as usize, value);
+            }
+        }
+        table
+    };
+    fn values(table: &I64AggTable, i: usize) -> &[ScalarValue] {
+        let TypedAccCol::ViewExtrema(col) = &table.accs.cols[i] else {
+            unreachable!()
+        };
+        &col.values
+    }
+    let winners = |table: &I64AggTable| {
+        [0, 1].map(|i| match &values(table, i)[i] {
+            Utf8(value) => value.as_ptr(),
+            _ => unreachable!(),
+        })
+    };
+    const N: usize = 64 << 10;
+    let mut base = make(&["m"; 4].map(|s| Utf8(s.into())));
+    let mut donor = make(&[
+        Utf8("a".repeat(N)),
+        Utf8("z".repeat(N)),
+        Null(DataType::Utf8),
+    ]);
+    donor.find_or_insert_null();
+    let owned = winners(&donor);
+    let before = base.approx_memory_bytes();
+    let incoming = donor.approx_memory_bytes();
+    // One new NULL group grows the key and both scalar arrays. The last
+    // replacement must coexist with its four old scalar slots.
+    let growth = size_of::<u64>() + 2 * size_of::<ScalarValue>();
+    let peak = growth + 4 * size_of::<ScalarValue>();
+    let budget = FailAfterNBytes::new(before + incoming + peak);
+    let mut inputs = budget.reservation("inputs");
+    inputs.try_grow(before + incoming + 1).unwrap();
+    let mut retained = budget.reservation("merge");
+    assert_eq!(
+        base.merge_from(&mut donor, &mut retained).unwrap_err().code,
+        goose_ir::ErrorCode::MemoryLimitExceeded
+    );
+    assert_eq!(winners(&donor), owned);
+    assert_eq!(base.approx_memory_bytes(), before);
+    inputs.shrink(1);
+    base.merge_from(&mut donor, &mut retained).unwrap();
+    assert_eq!(winners(&base), owned);
+    assert_eq!(retained.bytes(), growth);
+    let transferred = 2 * (N - 1);
+    assert_eq!(base.approx_memory_bytes(), before + growth + transferred);
+    assert_eq!(donor.approx_memory_bytes(), incoming - transferred);
+    for i in 0..2 {
+        let col = values(&base, i);
+        assert_eq!(col[1 - i], Utf8("m".into()));
+        assert_eq!(col[2], Utf8("m".into()));
+        assert_eq!(col[4], Null(DataType::Utf8));
+    }
+    drop((base, donor, retained, inputs));
+    budget.assert_clean();
+}
+
+#[test]
 fn merging_existing_groups_needs_no_replacement_and_a_new_key_pays_the_peak() {
     use goose_exec::memory_pool::MemoryReservation;
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
@@ -1575,6 +1757,67 @@ fn merging_existing_groups_needs_no_replacement_and_a_new_key_pays_the_peak() {
         };
         table
     };
+    // Start with two full 32-word buffers. A new NULL needs both words
+    // but no slot. Crossing 44 indexed groups also replaces the 64-slot index.
+    for (first, end, add_null) in [
+        (31, 33, false),
+        (31, 32, true),
+        (31, 44, true),
+        (31, 45, false),
+        (8, 45, true),
+    ] {
+        let mut base = make(0..32);
+        let mut donor = make(first..end);
+        if add_null {
+            // A partial group with no counted values still needs its own row.
+            donor.find_or_insert_null();
+        }
+        let rows = end as usize + usize::from(add_null);
+        let before = base.approx_memory_bytes();
+        let index_delta = if end > 44 { 256 } else { 0 };
+        let column_delta = (rows - 32) * size_of::<u64>();
+        // Keep the old COUNT allocation while its replacement is built.
+        let peak = index_delta + column_delta + rows * size_of::<u64>();
+        let pool = goose_exec::MemoryPool::new(before + donor.approx_memory_bytes() + peak);
+        let mut retained = MemoryReservation::new(Some(pool.clone()), "base");
+        retained.try_grow(before).unwrap();
+        let mut source = MemoryReservation::new(Some(pool.clone()), "donor");
+        source.try_grow(donor.approx_memory_bytes()).unwrap();
+        let mut blocker = MemoryReservation::new(Some(pool.clone()), "competitor");
+        blocker.try_grow(1).unwrap();
+        assert_eq!(
+            base.merge_from(&mut donor, &mut retained).unwrap_err().code,
+            goose_ir::ErrorCode::MemoryLimitExceeded
+        );
+        assert_eq!(
+            (
+                base.num_groups,
+                base.approx_memory_bytes(),
+                retained.bytes()
+            ),
+            (32, before, before)
+        );
+        drop(blocker);
+        base.merge_from(&mut donor, &mut retained).unwrap();
+        assert_eq!(pool.peak_bytes(), pool.limit_bytes());
+        assert_eq!(base.num_groups, rows);
+        assert_eq!(retained.bytes(), before + index_delta + 2 * column_delta);
+        assert_eq!(base.approx_memory_bytes(), retained.bytes());
+        let counts = base
+            .accs
+            .emit_columns(0, rows, HashAggMode::Single)
+            .unwrap();
+        for i in 0..rows {
+            let count = if (first as usize..32).contains(&i) {
+                2
+            } else {
+                i64::from(i < end as usize)
+            };
+            assert_eq!(counts[0].get_scalar(i), ScalarValue::Int64(count));
+        }
+        drop((base, retained, donor, source));
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
     let mut table = make(0..44);
     let pool = goose_exec::MemoryPool::new(768);
     let mut retained = MemoryReservation::new(Some(pool.clone()), "destination index");

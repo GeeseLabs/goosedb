@@ -34,6 +34,7 @@ use crate::operators::hash_agg::slot::f64_gt_sql;
 use crate::operators::hash_agg::slot::f64_lt_sql;
 use crate::operators::hash_agg::slot::scalar_as_f64;
 use crate::operators::hash_agg::slot::scalar_heap_bytes;
+use crate::operators::hash_agg::table::MergeBuffers;
 
 /// MIN and MAX over string, binary and variant values.
 pub struct ViewExtrema {
@@ -42,17 +43,20 @@ pub struct ViewExtrema {
 }
 
 impl ViewExtrema {
-    pub fn add_scalar(&mut self, group: usize, value: &ScalarValue) {
-        let prev = &mut self.values[group];
-        if !value.is_null()
+    fn improves(&self, group: usize, value: &ScalarValue) -> bool {
+        let prev = &self.values[group];
+        !value.is_null()
             && (prev.is_null()
                 || if self.is_min {
                     value < prev
                 } else {
                     value > prev
                 })
-        {
-            prev.clone_from(value);
+    }
+
+    pub fn add_scalar(&mut self, group: usize, value: &ScalarValue) {
+        if self.improves(group, value) {
+            self.values[group].clone_from(value);
         }
     }
 }
@@ -117,6 +121,18 @@ impl ViewExtremaCol {
         let before = scalar_heap_bytes(&self.col.values[group]);
         self.col.add_scalar(group, value);
         self.replaced(before, group);
+    }
+
+    // Both input reservations remain live during the merge. Exchange the
+    // owned payloads so a winning value needs no additional allocation.
+    pub(super) fn merge_from(&mut self, dst: usize, donor: &mut Self, src: usize) {
+        if self.col.improves(dst, &donor.values[src]) {
+            let old = scalar_heap_bytes(&self.values[dst]);
+            let incoming = scalar_heap_bytes(&donor.values[src]);
+            std::mem::swap(&mut self.col.values[dst], &mut donor.col.values[src]);
+            self.replaced(old, dst);
+            donor.replaced(incoming, src);
+        }
     }
 
     fn replaced(&mut self, before: usize, group: usize) {
@@ -264,19 +280,20 @@ pub enum TypedAccCol {
 
 /// Every buffer of a fixed-width aggregate grows with the same group set.
 /// Packed tables resize to the exact capacity admitted by the memory pool.
-#[derive(Clone, Copy)]
-pub(in crate::operators::hash_agg) enum FixedGroups {
+pub(in crate::operators::hash_agg) enum FixedGroups<'a> {
     Push,
     Reserve(usize),
+    Merge(&'a mut MergeBuffers),
     Resize { len: usize, capacity: usize },
 }
 
-impl FixedGroups {
+impl FixedGroups<'_> {
     #[inline]
-    pub(in crate::operators::hash_agg) fn apply<T: Clone>(self, values: &mut Vec<T>, fill: T) {
-        match self {
+    pub(in crate::operators::hash_agg) fn apply<T: Clone>(&mut self, values: &mut Vec<T>, fill: T) {
+        match *self {
             Self::Push => values.push(fill),
             Self::Reserve(extra) => values.reserve(extra),
+            Self::Merge(ref mut buffers) => buffers.reserve(values),
             Self::Resize { len, capacity } => {
                 if capacity > values.capacity() {
                     values.reserve_exact(capacity - values.len());
@@ -468,7 +485,10 @@ impl TypedAccCol {
     }
 
     #[inline]
-    fn update_fixed_groups(&mut self, groups: FixedGroups) {
+    pub(in crate::operators::hash_agg) fn update_fixed_groups(
+        &mut self,
+        mut groups: FixedGroups<'_>,
+    ) {
         match self {
             Self::Count(v) => groups.apply(v, 0),
             Self::SumI64 { sums, has_val } => {
@@ -508,7 +528,12 @@ impl TypedAccCol {
                 groups.apply(has_val, 0);
             }
             Self::Distinct(_) | Self::DistinctSum(_) | Self::ViewExtrema(_) | Self::Fallback(_) => {
-                unreachable!("variable-width aggregate has no fixed group buffers")
+                let FixedGroups::Merge(buffers) = groups else {
+                    unreachable!("variable-width aggregate has no fixed group buffers");
+                };
+                if let Self::ViewExtrema(col) = self {
+                    buffers.reserve(&mut col.col.values);
+                }
             }
         }
     }

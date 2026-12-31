@@ -14,6 +14,7 @@
 
 pub mod arena;
 pub mod key_col;
+mod merge;
 pub mod row_store;
 pub mod stores;
 
@@ -50,6 +51,7 @@ pub use self::key_col::GroupKeyStore;
 pub use self::key_col::KeyColReader;
 pub use self::key_col::ResolvedKeyVec;
 pub use self::key_col::StoredKeyCol;
+pub use self::merge::MergeBuffers;
 pub use self::row_store::RowTupleStore;
 pub use self::stores::GenericAggTable;
 pub use self::stores::I64AggTable;
@@ -235,10 +237,15 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     }
 
     pub(crate) fn contains_key(&self, hash: u64, matches: impl Fn(usize) -> bool) -> bool {
+        self.lookup_key(hash, matches).is_some()
+    }
+
+    #[inline]
+    fn lookup_key(&self, hash: u64, matches: impl Fn(usize) -> bool) -> Option<u32> {
         self.probe_key(hash, |gid| {
             (!K::CACHE_HASH || self.hashes[gid] == hash) && matches(gid)
         })
-        .is_ok()
+        .ok()
     }
 
     fn grow_slots(
@@ -318,10 +325,10 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     #[inline]
     fn find_or_insert_stored(
         &mut self,
-        other: &K,
+        other: &mut K,
         o_gid: usize,
         hash: u64,
-        ctx: &K::MergeCtx,
+        ctx: &mut K::MergeCtx,
     ) -> u32 {
         if other.null_group() == Some(o_gid as u32) {
             return self.keys.find_or_insert_null(
@@ -330,14 +337,15 @@ impl<K: GroupKeyStore> AggHashTable<K> {
                 &mut self.accs,
             );
         }
-        self.find_or_insert_by(
-            hash,
-            |gid, table| {
-                (!K::CACHE_HASH || table.hashes[gid] == hash)
-                    && table.keys.eq_stored(gid, other, o_gid, ctx)
-            },
-            |keys| keys.push_from_stored(other, o_gid, ctx),
-        )
+        match self.probe_key(hash, |gid| {
+            (!K::CACHE_HASH || self.hashes[gid] == hash)
+                && self.keys.eq_stored(gid, other, o_gid, ctx)
+        }) {
+            Ok(gid) => gid,
+            Err(slot) => {
+                self.insert_missing(slot, hash, |keys| keys.push_from_stored(other, o_gid, ctx))
+            }
+        }
     }
 
     pub fn reserve_for_additional(&mut self, extra: usize) {
@@ -359,70 +367,6 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         self.accs.reserve(extra);
     }
 
-    pub fn merge_from(
-        &mut self,
-        other: &mut Self,
-        retained: &mut crate::memory_pool::MemoryReservation,
-    ) -> exn::Result<(), crate::error::ExecError> {
-        self.check_group_capacity(other.num_groups)?;
-        let before = self.num_groups;
-        let ctx = self
-            .keys
-            .prepare_merge(&mut other.keys, self.num_groups, other.num_groups);
-        // Only an untracked merge can preallocate for hypothetical misses.
-        // Even one duplicate could otherwise double every full payload column.
-        if retained.pool().is_none() {
-            let extra = other.num_groups.min(self.num_groups.max(64) / 2);
-            self.reserve_for_additional(extra);
-        } else if self.needs_slots(other.num_groups) {
-            // A donor has one row per group. Count misses before applying any partial states.
-            let misses = (0..other.num_groups)
-                .filter(|&gid| {
-                    if other.keys.null_group() == Some(gid as u32) {
-                        return false;
-                    }
-                    let hash = other.keys.hash_at(&other.hashes, gid);
-                    !self.contains_key(hash, |group| {
-                        self.keys.eq_stored(group, &other.keys, gid, &ctx)
-                    })
-                })
-                .count();
-            if let Err(error) = self.admit_groups(misses, retained) {
-                self.keys.finish_merge(before, before, &other.keys, ctx);
-                return Err(error);
-            }
-        }
-        if self.accs.has_flat_distinct() {
-            let mut gid_map = Vec::with_capacity(other.num_groups);
-            for o_gid in 0..other.num_groups {
-                let t_gid = self.find_or_insert_stored(
-                    &other.keys,
-                    o_gid,
-                    other.keys.hash_at(&other.hashes, o_gid),
-                    &ctx,
-                );
-                gid_map.push(t_gid);
-                self.accs
-                    .merge_non_distinct_group_from(t_gid as usize, &other.accs, o_gid);
-            }
-            self.accs.merge_flat_distinct_bulk(&other.accs, &gid_map);
-        } else {
-            for o_gid in 0..other.num_groups {
-                let t_gid = self.find_or_insert_stored(
-                    &other.keys,
-                    o_gid,
-                    other.keys.hash_at(&other.hashes, o_gid),
-                    &ctx,
-                );
-                self.accs
-                    .merge_group_from(t_gid as usize, &other.accs, o_gid);
-            }
-        }
-        self.keys
-            .finish_merge(before, self.num_groups, &other.keys, ctx);
-        Ok(())
-    }
-
     #[inline]
     fn partition_hash(&self, gid: usize) -> u64 {
         // A dedicated NULL group always travels to partition zero.
@@ -436,30 +380,25 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     /// Reuse the target key stores and group mapping for all fanouts. Only flat
     /// DISTINCT columns need a retained map for their bulk transfer.
     fn split_groups(mut self, parts: &mut [Self], target: impl Fn(u64) -> usize) {
-        let ctxs = self.keys.prepare_split_targets(parts, self.num_groups);
-        let insert = |parts: &mut [Self], gid| {
+        let mut ctxs = self.keys.prepare_split_targets(parts, self.num_groups);
+        let mut part_map = self
+            .accs
+            .has_flat_distinct()
+            .then(|| Vec::with_capacity(self.num_groups));
+        for gid in 0..self.num_groups {
             let hash = self.partition_hash(gid);
             let part = target(hash);
-            let mapped = parts[part].find_or_insert_stored(&self.keys, gid, hash, &ctxs[part]);
-            (part, mapped)
-        };
-        if self.accs.has_flat_distinct() {
-            let mut part_map = Vec::with_capacity(self.num_groups);
-            for gid in 0..self.num_groups {
-                let (part, mapped) = insert(parts, gid);
-                part_map.push((part as u32, mapped));
-                parts[part]
-                    .accs
-                    .merge_non_distinct_group_from(mapped as usize, &self.accs, gid);
+            let mapped =
+                parts[part].find_or_insert_stored(&mut self.keys, gid, hash, &mut ctxs[part]);
+            if let Some(map) = &mut part_map {
+                map.push((part as u32, mapped));
             }
+            parts[part]
+                .accs
+                .merge_donor_group(mapped as usize, &mut self.accs, gid);
+        }
+        if let Some(part_map) = part_map {
             self.accs.split_flat_distinct_bulk(parts, &part_map);
-        } else {
-            for gid in 0..self.num_groups {
-                let (part, mapped) = insert(parts, gid);
-                parts[part]
-                    .accs
-                    .merge_group_from(mapped as usize, &self.accs, gid);
-            }
         }
     }
 

@@ -93,24 +93,39 @@ impl StringArena {
         bytes
     }
 
-    /// Adopts `source.buffers` and returns `(base_buf_idx, prev_len_for_rollback)`.
-    /// If `source.buffers` already appears contiguously in `self.buffers`, reuses
-    /// that existing slice without duplicating handles or sealing `self.tail`.
-    pub(crate) fn adopt(&mut self, source: &Self) -> (u32, usize) {
+    /// Keep the source tail writable until a new group needs its first external view.
+    pub(super) fn adopt_view(
+        &mut self,
+        source: &mut Self,
+        view: StringView,
+        base: &mut Option<u32>,
+    ) -> StringView {
+        if view.is_inline() {
+            return view;
+        }
+        rebase(
+            view,
+            *base.get_or_insert_with(|| {
+                source.seal();
+                self.adopt(source)
+            }),
+        )
+    }
+
+    /// Reuse a contiguous slice of pages when both tables already share the same input.
+    pub(crate) fn adopt(&mut self, source: &Self) -> u32 {
         debug_assert!(source.tail.is_empty());
-        let prev_len = self.buffers.len();
         if source.buffers.is_empty() {
-            return (0, prev_len);
+            return 0;
         }
         if let Some(pos) = self.find_contiguous_slice(&source.buffers) {
-            return (pos, prev_len);
+            return pos;
         }
         self.seal();
-        let prev_len = self.buffers.len();
-        let base = u32::try_from(prev_len).expect("too many string buffers");
+        let base = u32::try_from(self.buffers.len()).expect("too many string buffers");
         self.buffers.extend_from_slice(&source.buffers);
         self.has_external_slabs |= source.has_external_slabs;
-        (base, prev_len)
+        base
     }
 
     fn find_contiguous_slice(&mut self, slice: &[StringBuffer]) -> Option<u32> {
@@ -144,16 +159,8 @@ impl StringArena {
             .map(|pos| u32::try_from(pos).expect("too many string buffers"))
     }
 
-    pub(crate) fn rollback_adoption(&mut self, len: usize) {
-        self.buffers.truncate(len);
-        if self.indexed > len {
-            self.slab_index.retain(|_, index| (*index as usize) < len);
-            self.indexed = len;
-        }
-    }
-
     pub(crate) fn adopt_for_split(&mut self, source: &Self) -> u32 {
-        let (base, _) = self.adopt(source);
+        let base = self.adopt(source);
         for (arc, src_base) in &source.adopted_inputs {
             if self.adopted_inputs.len() < MAX_ADOPTED_INPUT_GROUPS {
                 let rebased = src_base.checked_add(base).expect("too many string buffers");
@@ -176,7 +183,7 @@ impl StringArena {
         if other.buffers.is_empty() {
             return;
         }
-        let (base, _) = self.adopt(other);
+        let base = self.adopt(other);
         for (arc, src_base) in other.adopted_inputs.drain(..) {
             if self.adopted_inputs.len() < MAX_ADOPTED_INPUT_GROUPS
                 && !self

@@ -806,6 +806,25 @@ impl RowTupleStore {
         }
     }
 
+    /// A mixed-layout donor may be denied. Compare the stored words and views
+    /// in place so neither table has to backfill rows just to probe.
+    pub(super) fn eq_columns(&self, gid: usize, cols: &[StoredKeyCol], other: usize) -> bool {
+        let row = self.row_bytes(gid);
+        cols.iter().enumerate().all(|(i, col)| {
+            let valid = !is_null_bit(row, i);
+            let off = self.layout.col_offsets[i];
+            match col {
+                StoredKeyCol::Fixed { values, .. } => {
+                    values.word(other)
+                        == valid.then(|| read_fixed_word(row, off, self.layout.kinds[i]))
+                }
+                StoredKeyCol::Bytes { .. } => {
+                    col.eq_view(other, valid.then(|| read_view(row, off)), &self.var_arena)
+                }
+            }
+        })
+    }
+
     #[inline(always)]
     pub(crate) fn eq_stored(&self, gid: usize, other: &Self, o_gid: usize) -> bool {
         let a = self.row_bytes(gid);
@@ -839,21 +858,22 @@ impl RowTupleStore {
     #[inline]
     pub(crate) fn push_from_stored(
         &mut self,
-        other: &Self,
+        other: &mut Self,
         o_gid: usize,
-        var_base: u32,
+        var_base: &mut Option<u32>,
         key_cols: &mut [StoredKeyCol],
     ) {
-        let src = other.row_bytes(o_gid);
+        let src = other.rows.row_bytes(o_gid);
         let dst = self.rows.alloc_row();
         dst.copy_from_slice(src);
-        if var_base != 0 && self.layout.has_var_cols() {
+        if *var_base != Some(0) && self.layout.has_var_cols() {
             for &col in &self.layout.var_cols {
                 if !is_null_bit(dst, col) {
                     let off = self.layout.col_offsets[col];
                     let v = read_view(dst, off);
                     if !v.is_inline() {
-                        write_view(dst, off, rebase(v, var_base));
+                        let view = self.var_arena.adopt_view(&mut other.var_arena, v, var_base);
+                        write_view(dst, off, view);
                     }
                 }
             }
@@ -882,7 +902,7 @@ impl RowTupleStore {
         for (i, col) in key_cols.iter_mut().enumerate() {
             if let StoredKeyCol::Bytes { arena, .. } = col {
                 arena.seal();
-                let (base, _) = self.var_arena.adopt(arena);
+                let base = self.var_arena.adopt(arena);
                 col_bases[i] = base;
             }
         }
