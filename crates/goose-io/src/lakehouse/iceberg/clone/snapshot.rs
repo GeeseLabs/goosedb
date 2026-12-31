@@ -30,7 +30,7 @@ use crate::iceberg::compact::TrackedManifestEntry;
 use crate::iceberg::compact::assign_compaction_manifest_row_ids;
 use crate::iceberg::compact::partition_specs_map;
 use crate::iceberg::compact::write_snapshot_manifests;
-use crate::iceberg::manifest::ManifestEntry;
+use crate::iceberg::health::is_puffin_dv_entry;
 use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::path_to_file_uri;
@@ -40,12 +40,6 @@ use crate::iceberg::metadata::snapshot_counter;
 use crate::iceberg::writer::allocate_snapshot_id;
 use crate::opendal_store::is_remote_uri;
 use crate::sink::new_run_id;
-
-fn is_puffin_dv(entry: &ManifestEntry) -> bool {
-    entry.data_file.content == 1
-        && (entry.data_file.file_format.eq_ignore_ascii_case("PUFFIN")
-            || entry.data_file.content_offset.is_some())
-}
 
 /// Live and historical file paths observed on an existing destination table before `replace: true`
 /// so shared live files preserve their original `EXISTING` allocation and dropped historical
@@ -146,7 +140,7 @@ fn prepare_cloned_snapshot_entries(
 ) -> exn::Result<Vec<TrackedManifestEntry>, IoError> {
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        if is_v3 && item.entry.data_file.content == 1 && !is_puffin_dv(&item.entry) {
+        if is_v3 && item.entry.data_file.content == 1 && !is_puffin_dv_entry(&item.entry) {
             exn::bail!(IoError::invalid_sql(
                 "Cannot zero-copy clone Iceberg v3 table with legacy Parquet position delete files; run OPTIMIZE first"
             ));

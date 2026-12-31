@@ -700,99 +700,15 @@ fn retained_snapshot_ids(
     retain_count: usize,
     older_than_ms: Option<i64>,
 ) -> exn::Result<HashSet<i64>, IoError> {
-    // Collect protected snapshot IDs: current + all refs + last `retain_count` by timestamp/order.
-    let mut keep_ids: HashSet<i64> = HashSet::new();
-    if let Some(cur) = metadata.current_snapshot_id {
-        keep_ids.insert(cur);
-    }
-    let by_id: HashMap<_, _> = metadata
-        .snapshots
-        .iter()
-        .map(|s| (s.snapshot_id, s))
-        .collect();
-    let refs = metadata
-        .extra
-        .get("refs")
-        .map(|v| {
-            v.as_object()
-                .ok_or_else(|| IoError::invalid_sql("Invalid Iceberg snapshot refs"))
-        })
-        .transpose()?;
-    // An omitted main ref inherits the table retention policy just like an explicit branch.
-    let main = metadata
-        .current_snapshot_id
-        .filter(|&id| id >= 0 && !refs.is_some_and(|r| r.contains_key("main")))
-        .map(|id| serde_json::json!({"type": "branch", "snapshot-id": id}));
-    for reference in refs
-        .into_iter()
-        .flat_map(|r| r.values())
-        .chain(main.as_ref())
-    {
-        let id = reference
-            .get("snapshot-id")
-            .and_then(|v| v.as_i64())
-            .ok_or_else(|| IoError::invalid_sql("Invalid snapshot ref ID"))?;
-        let mut head = *by_id
-            .get(&id)
-            .ok_or_else(|| IoError::internal("Snapshot ref points to missing snapshot"))?;
-        keep_ids.insert(id);
-        if reference.get("type").and_then(|v| v.as_str()) == Some("branch") {
-            let read_retention = |key: &str| -> exn::Result<Option<u64>, IoError> {
-                if let Some(value) = reference.get(key) {
-                    return value.as_u64().map(Some).ok_or_else(|| {
-                        exn::Exn::new(IoError::invalid_sql(format!(
-                            "Invalid branch retention {key}"
-                        )))
-                    });
-                }
-                metadata
-                    .properties
-                    .get(&format!("history.expire.{key}"))
-                    .map(|v| {
-                        v.parse::<u64>().map_err(|_| {
-                            exn::Exn::new(IoError::invalid_sql(format!(
-                                "Invalid table retention {key}"
-                            )))
-                        })
-                    })
-                    .transpose()
-            };
-            let min_count = read_retention("min-snapshots-to-keep")?
-                .unwrap_or(0)
-                .max(retain_count as u64);
-            let cutoff = read_retention("max-snapshot-age-ms")?.map(|age| {
-                current_timestamp_ms().saturating_sub(i64::try_from(age).unwrap_or(i64::MAX))
-            });
-            let mut visited = HashSet::from([id]);
-            while let Some(parent) = head.parent_snapshot_id.and_then(|p| by_id.get(&p)) {
-                if !visited.insert(parent.snapshot_id) {
-                    return Err(exn::Exn::new(IoError::internal(
-                        "Cycle in snapshot ancestry",
-                    )));
-                }
-                if visited.len() as u64 <= min_count
-                    || cutoff.is_some_and(|c| parent.timestamp_ms >= c)
-                {
-                    keep_ids.insert(parent.snapshot_id);
-                }
-                head = parent;
-            }
-        }
-    }
-    let mut by_recency: Vec<_> = metadata.snapshots.iter().collect();
-    by_recency.sort_by_key(|s| (s.timestamp_ms, s.sequence_number));
-    for snap in by_recency.iter().rev().take(retain_count) {
-        keep_ids.insert(snap.snapshot_id);
-    }
-    if let Some(cutoff) = older_than_ms {
-        for snap in &metadata.snapshots {
-            if snap.timestamp_ms >= cutoff {
-                keep_ids.insert(snap.snapshot_id);
-            }
-        }
-    }
-
-    Ok(keep_ids)
+    let spec_meta = metadata.to_spec_metadata()?;
+    let kept = goose_iceberg_spec::maintenance::retained_snapshot_ids(
+        &spec_meta,
+        retain_count,
+        older_than_ms,
+        current_timestamp_ms(),
+    )
+    .map_err(|e| IoError::invalid_sql(e.to_string()))?;
+    Ok(kept.into_iter().collect())
 }
 
 fn local_live_files(

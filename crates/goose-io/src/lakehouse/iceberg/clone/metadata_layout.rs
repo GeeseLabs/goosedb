@@ -62,40 +62,24 @@ fn spec_fields_equal(a: &PartitionSpec, b: &PartitionSpec) -> bool {
         })
 }
 
-fn spec_compatible_with_schema(spec: &PartitionSpec, schema: &IcebergSchema) -> bool {
-    spec.fields
-        .iter()
-        .all(|pf| pf.source(&schema.fields).is_some())
-}
-
 pub(crate) fn select_active_default_spec_id(
     src_meta: &IcebergTableMetadata,
     active_schema: &IcebergSchema,
     data_items: &[TrackedManifestEntry],
 ) -> i32 {
-    if src_meta
-        .partition_specs
-        .iter()
-        .find(|s| s.spec_id == src_meta.default_spec_id)
-        .is_some_and(|s| spec_compatible_with_schema(s, active_schema))
-    {
-        return src_meta.default_spec_id;
-    }
-    for item in data_items {
-        if src_meta
-            .partition_specs
-            .iter()
-            .find(|s| s.spec_id == item.spec_id)
-            .is_some_and(|s| spec_compatible_with_schema(s, active_schema))
-        {
-            return item.spec_id;
-        }
-    }
+    let data_spec_ids: Vec<i32> = data_items.iter().map(|d| d.spec_id).collect();
     src_meta
-        .partition_specs
-        .iter()
-        .find(|s| spec_compatible_with_schema(s, active_schema))
-        .map_or(src_meta.default_spec_id, |s| s.spec_id)
+        .to_spec_metadata()
+        .ok()
+        .and_then(|spec_meta| {
+            goose_iceberg_spec::clone::select_active_default_spec_id(
+                &spec_meta,
+                active_schema.schema_id,
+                &data_spec_ids,
+            )
+            .ok()
+        })
+        .unwrap_or(src_meta.default_spec_id)
 }
 
 pub(crate) fn required_spec_ids(
@@ -103,12 +87,13 @@ pub(crate) fn required_spec_ids(
     data_items: &[TrackedManifestEntry],
     delete_items: &[TrackedManifestEntry],
 ) -> HashSet<i32> {
-    let mut ids = HashSet::new();
-    ids.insert(active_default_spec_id);
-    for item in data_items.iter().chain(delete_items.iter()) {
-        ids.insert(item.spec_id);
-    }
-    ids
+    let entry_spec_ids = data_items
+        .iter()
+        .chain(delete_items.iter())
+        .map(|item| item.spec_id);
+    goose_iceberg_spec::clone::required_spec_ids(active_default_spec_id, entry_spec_ids)
+        .into_iter()
+        .collect()
 }
 
 fn sort_orders_compatible(

@@ -18,12 +18,14 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use goose_iceberg_spec::metadata_tables::extract_history;
+use goose_iceberg_spec::metadata_tables::extract_snapshots;
+use goose_iceberg_spec::metadata_tables::hex_encode;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
@@ -206,17 +208,6 @@ fn i32_i64_map_to_json(values: &HashMap<i32, i64>) -> serde_json::Value {
     serde_json::Value::Object(map)
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2 + 2);
-    out.push_str("0x");
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
 fn bounds_map_to_json(
     bounds: &HashMap<i32, Vec<u8>>,
     field_types: &HashMap<i32, (IcebergField, DataType)>,
@@ -393,7 +384,7 @@ fn open_metadata_table_from_loaded(
     }
     let rows = match kind {
         IcebergMetadataTable::Snapshots => build_snapshots_rows(&metadata)?,
-        IcebergMetadataTable::History => build_history_rows(&metadata),
+        IcebergMetadataTable::History => build_history_rows(&metadata)?,
         IcebergMetadataTable::Files => unreachable!("handled above"),
         IcebergMetadataTable::Manifests => {
             let manifests = LazyManifests {
@@ -446,93 +437,46 @@ fn open_metadata_table_from_loaded(
 fn build_snapshots_rows(
     metadata: &IcebergTableMetadata,
 ) -> exn::Result<Vec<Vec<ScalarValue>>, IoError> {
-    let mut snaps: Vec<_> = metadata.snapshots.iter().collect();
-    snaps.sort_by_key(|s| (s.timestamp_ms, s.sequence_number, s.snapshot_id));
+    let spec_meta = metadata.to_spec_metadata()?;
+    let snaps = extract_snapshots(&spec_meta);
     let mut rows = Vec::with_capacity(snaps.len());
     for snap in snaps {
-        let mut summary_map = serde_json::Map::new();
-        let ordered: BTreeMap<&str, &str> = snap
+        let summary_map: serde_json::Map<String, serde_json::Value> = snap
             .summary
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .into_iter()
+            .map(|(k, v)| (k, serde_json::Value::String(v)))
             .collect();
-        for (k, v) in ordered {
-            summary_map.insert(k.to_owned(), serde_json::Value::String(v.to_owned()));
-        }
         rows.push(vec![
-            ScalarValue::TimestampMicros(ms_to_micros(snap.timestamp_ms)),
+            ScalarValue::TimestampMicros(ms_to_micros(snap.committed_at_ms)),
             ScalarValue::Int64(snap.snapshot_id),
-            snap.parent_snapshot_id
+            snap.parent_id
                 .map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64),
-            snap.summary
-                .get("operation")
-                .cloned()
+            snap.operation
                 .map_or(ScalarValue::Null(DataType::Utf8), ScalarValue::Utf8),
-            ScalarValue::Utf8(snap.manifest_list.clone()),
+            ScalarValue::Utf8(snap.manifest_list),
             json_variant(&serde_json::Value::Object(summary_map))?,
         ]);
     }
     Ok(rows)
 }
 
-fn build_history_rows(metadata: &IcebergTableMetadata) -> Vec<Vec<ScalarValue>> {
-    let by_id: HashMap<i64, Option<i64>> = metadata
-        .snapshots
-        .iter()
-        .map(|s| (s.snapshot_id, s.parent_snapshot_id))
-        .collect();
-
-    let mut current_ancestors = HashSet::new();
-    let mut next = metadata.current_snapshot_id.filter(|&id| id >= 0);
-    while let Some(id) = next {
-        if !current_ancestors.insert(id) {
-            break;
-        }
-        next = by_id
-            .get(&id)
-            .copied()
-            .flatten()
-            .filter(|&parent| parent >= 0);
-    }
-
-    let entries: Vec<(i64, i64)> = if let Some(log) = metadata
-        .extra
-        .get("snapshot-log")
-        .and_then(serde_json::Value::as_array)
-        && !log.is_empty()
-    {
-        log.iter()
-            .filter_map(|entry| {
-                let ts = entry.get("timestamp-ms")?.as_i64()?;
-                let sid = entry.get("snapshot-id")?.as_i64()?;
-                Some((ts, sid))
-            })
-            .collect()
-    } else {
-        let mut snaps: Vec<_> = metadata.snapshots.iter().collect();
-        snaps.sort_by_key(|s| (s.timestamp_ms, s.sequence_number, s.snapshot_id));
-        snaps
-            .into_iter()
-            .map(|s| (s.timestamp_ms, s.snapshot_id))
-            .collect()
-    };
-
-    entries
+fn build_history_rows(
+    metadata: &IcebergTableMetadata,
+) -> exn::Result<Vec<Vec<ScalarValue>>, IoError> {
+    let spec_meta = metadata.to_spec_metadata()?;
+    Ok(extract_history(&spec_meta)
         .into_iter()
-        .map(|(ts_ms, sid)| {
-            let parent = by_id
-                .get(&sid)
-                .copied()
-                .flatten()
-                .map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64);
+        .map(|entry| {
             vec![
-                ScalarValue::TimestampMicros(ms_to_micros(ts_ms)),
-                ScalarValue::Int64(sid),
-                parent,
-                ScalarValue::Boolean(current_ancestors.contains(&sid)),
+                ScalarValue::TimestampMicros(ms_to_micros(entry.made_current_at_ms)),
+                ScalarValue::Int64(entry.snapshot_id),
+                entry
+                    .parent_id
+                    .map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64),
+                ScalarValue::Boolean(entry.is_current_ancestor),
             ]
         })
-        .collect()
+        .collect())
 }
 
 /// Streaming per-manifest [`TableSource`] for the Iceberg `$files` metadata relation.

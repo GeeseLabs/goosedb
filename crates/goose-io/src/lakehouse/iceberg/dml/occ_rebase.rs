@@ -21,6 +21,9 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use goose_iceberg_spec::occ_rebase as spec_occ;
+use goose_iceberg_spec::occ_rebase::is_pure_append;
+pub(crate) use goose_iceberg_spec::occ_rebase::is_pure_replace;
 use roaring::RoaringTreemap;
 
 use crate::IoError;
@@ -33,31 +36,6 @@ use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
 
-const APPEND_FORBIDDEN_NONZERO_KEYS: &[&str] = &[
-    "deleted-data-files",
-    "added-delete-files",
-    "removed-delete-files",
-    "added-position-delete-files",
-    "removed-position-delete-files",
-    "added-equality-delete-files",
-    "removed-equality-delete-files",
-    "added-dvs",
-    "removed-dvs",
-    "added-position-deletes",
-    "removed-position-deletes",
-    "added-equality-deletes",
-    "removed-equality-deletes",
-];
-
-const REPLACE_FORBIDDEN_ADDED_DELETE_KEYS: &[&str] = &[
-    "added-delete-files",
-    "added-position-delete-files",
-    "added-equality-delete-files",
-    "added-dvs",
-    "added-position-deletes",
-    "added-equality-deletes",
-];
-
 /// Validated intervening snapshot lineage between a DML request's `base_snapshot_id` and the
 /// current table head.
 pub(crate) struct RebaseContext {
@@ -69,31 +47,12 @@ pub(crate) struct RebaseContext {
     pub(crate) all_intervening_pure_replace: bool,
 }
 
-fn summary_zero(snap: &IcebergSnapshot, key: &str) -> bool {
-    snap.summary
-        .get(key)
-        .is_none_or(|raw| raw.parse::<u64>() == Ok(0))
-}
-
-fn is_pure_append(snap: &IcebergSnapshot) -> bool {
-    snap.summary.get("operation").map(String::as_str) == Some("append")
-        && APPEND_FORBIDDEN_NONZERO_KEYS
-            .iter()
-            .all(|key| summary_zero(snap, key))
-}
-
-pub(crate) fn is_pure_replace(snap: &IcebergSnapshot) -> bool {
-    snap.summary.get("operation").map(String::as_str) == Some("replace")
-        && REPLACE_FORBIDDEN_ADDED_DELETE_KEYS
-            .iter()
-            .all(|key| summary_zero(snap, key))
-}
-
-fn is_disjoint_dml_op(snap: &IcebergSnapshot) -> bool {
-    matches!(
-        snap.summary.get("operation").map(String::as_str),
-        Some("append" | "replace" | "delete" | "overwrite")
-    )
+fn to_spec_policy(policy: DmlConflictPolicy) -> spec_occ::ConflictPolicy {
+    match policy {
+        DmlConflictPolicy::Serializable => spec_occ::ConflictPolicy::Serializable,
+        DmlConflictPolicy::Snapshot => spec_occ::ConflictPolicy::Snapshot,
+        DmlConflictPolicy::Disjoint => spec_occ::ConflictPolicy::Disjoint,
+    }
 }
 
 /// Validates that every intervening snapshot strictly between `base_snapshot_id` and
@@ -104,80 +63,24 @@ pub(crate) fn validate_dml_rebase_chain(
     base_schema_id: Option<i32>,
     policy: DmlConflictPolicy,
 ) -> exn::Result<RebaseContext, IoError> {
-    let Some(current_id) = metadata.current_snapshot_id else {
-        exn::bail!(IoError::cas_conflict(format!(
-            "Iceberg DML conflict: expected snapshot {base_snapshot_id}, found None"
-        )));
-    };
-    let Some(base_snap) = metadata
-        .snapshots
-        .iter()
-        .find(|s| s.snapshot_id == base_snapshot_id)
-    else {
-        exn::bail!(IoError::cas_conflict(format!(
-            "Iceberg DML conflict: base snapshot {base_snapshot_id} is no longer retained (head {current_id})"
-        )));
-    };
-    let expected_schema_id = base_schema_id.or(base_snap.schema_id);
-    if expected_schema_id != Some(metadata.current_schema_id) {
-        exn::bail!(IoError::cas_conflict(format!(
-            "Iceberg DML conflict: schema evolved since base snapshot {base_snapshot_id}"
-        )));
-    }
-
-    let mut intervening = HashSet::new();
-    let mut intervening_ordered = Vec::new();
-    let mut all_intervening_pure_replace = true;
-    let mut cursor = Some(current_id);
-    while let Some(snap_id) = cursor {
-        if snap_id == base_snapshot_id {
-            intervening_ordered.reverse();
-            return Ok(RebaseContext {
-                base_snapshot_id,
-                base_seq: base_snap.sequence_number as i64,
-                intervening_snaps: intervening,
-                intervening_ordered,
-                allow_intervening_deletes: policy == DmlConflictPolicy::Disjoint,
-                all_intervening_pure_replace,
-            });
-        }
-        if !intervening.insert(snap_id) {
-            exn::bail!(IoError::cas_conflict(format!(
-                "Iceberg DML conflict: cyclic snapshot lineage at {snap_id}"
-            )));
-        }
-        intervening_ordered.push(snap_id);
-        let Some(snap) = metadata.snapshots.iter().find(|s| s.snapshot_id == snap_id) else {
-            exn::bail!(IoError::cas_conflict(format!(
-                "Iceberg DML conflict: ancestor snapshot {snap_id} missing from metadata"
-            )));
-        };
-        if snap.schema_id != expected_schema_id {
-            exn::bail!(IoError::cas_conflict(format!(
-                "Iceberg DML conflict: schema evolved in concurrent snapshot {snap_id}"
-            )));
-        }
-        all_intervening_pure_replace &= is_pure_replace(snap);
-        let allowed = match policy {
-            DmlConflictPolicy::Serializable => is_pure_replace(snap),
-            DmlConflictPolicy::Snapshot => is_pure_append(snap) || is_pure_replace(snap),
-            DmlConflictPolicy::Disjoint => is_disjoint_dml_op(snap),
-        };
-        if !allowed {
-            let op = snap
-                .summary
-                .get("operation")
-                .map_or("unknown", String::as_str);
-            exn::bail!(IoError::cas_conflict(format!(
-                "Iceberg DML conflict: concurrent {op} snapshot {snap_id} cannot rebase under {policy:?} isolation (base {base_snapshot_id}, head {current_id})"
-            )));
-        }
-        cursor = snap.parent_snapshot_id;
-    }
-
-    exn::bail!(IoError::cas_conflict(format!(
-        "Iceberg DML conflict: base snapshot {base_snapshot_id} is not an ancestor of head {current_id}"
-    )))
+    let spec_meta = metadata
+        .to_spec_metadata()
+        .map_err(|e| IoError::cas_conflict(format!("Iceberg DML conflict: {e}")))?;
+    let chain = spec_occ::validate_rebase_chain(
+        &spec_meta,
+        base_snapshot_id,
+        base_schema_id,
+        to_spec_policy(policy),
+    )
+    .map_err(|e| IoError::cas_conflict(e.to_string()))?;
+    Ok(RebaseContext {
+        base_snapshot_id: chain.base_snapshot_id,
+        base_seq: chain.base_sequence_number as i64,
+        intervening_snaps: chain.intervening_snapshots.into_iter().collect(),
+        intervening_ordered: chain.intervening_ordered,
+        allow_intervening_deletes: chain.allow_intervening_deletes,
+        all_intervening_pure_replace: chain.all_intervening_pure_replace,
+    })
 }
 
 /// Proves that every targeted data file in `requested_by_key` remains live and untouched in the
