@@ -581,27 +581,46 @@ fn mixed_projection_preserves_same_row_error_order() {
         )
     };
     let output = Arc::new(Schema::from_fields(
-        ["a", "b"].map(|name| Field::new(name, DataType::Int64, false)),
+        ["a", "b", "c"].map(|name| Field::new(name, DataType::Int64, false)),
     ));
-    // The tile runs the division before the fallback string cast in either order.
     let cast = goose_ir::cast(goose_ir::col_ref(schema.field(0)), DataType::Int64);
-    let div = binary(
-        lit(1_i64),
-        BinaryOp::IntDiv,
-        goose_ir::col_ref(schema.field(1)),
-    );
-    for (exprs, first) in [
-        (vec![cast.clone(), div.clone()], ErrorCode::TypeMismatch),
-        (vec![div, cast], ErrorCode::DivisionByZero),
+    let x = goose_ir::col_ref(schema.field(1));
+    let div = binary(lit(1_i64), BinaryOp::IntDiv, x.clone());
+    let add = x + lit(1_i64);
+    let project =
+        |exprs| ProjectOp::new_compiled(exprs, &schema, output.clone(), OperatorMetrics::new_arc());
+    // A fallible string cast sits between the two register definitions.
+    // A fault in the prefix is final. A later fault still needs the cast.
+    let op = project(vec![div.clone(), cast.clone(), add.clone()]);
+    let cols = eval_lane_outputs(&op, &batch("7", 1))
+        .expect("mixed lane projection")
+        .unwrap();
+    assert_eq!(cols.len(), 3);
+    for (d, first) in [
+        (0, ErrorCode::DivisionByZero),
+        (i64::MAX, ErrorCode::TypeMismatch),
     ] {
-        let op =
-            ProjectOp::new_compiled(exprs, &schema, output.clone(), OperatorMetrics::new_arc());
-        let cols = eval_lane_outputs(&op, &batch("7", 1))
-            .expect("mixed lane projection")
-            .unwrap();
-        assert_eq!(cols.len(), 2);
-        assert_eq!(op.process(batch("bad", 0)).unwrap_err().code, first);
+        let input = batch("bad", d);
+        let direct = eval_lane_outputs(&op, &input).map(|out| out.unwrap_err().code);
+        assert_eq!(direct, (d == 0).then_some(first));
+        assert_eq!(op.process(input).unwrap_err().code, first);
     }
+
+    // The second tile overflows in the first output. The first tile already
+    // failed in the second output, before the deferred cast.
+    let op = project(vec![add, div, cast]);
+    let mut values = vec![ScalarValue::Int64(1); 65];
+    values[0] = ScalarValue::Int64(0);
+    values[64] = ScalarValue::Int64(i64::MAX);
+    let input = goose_test_kit::fixtures::row_batch(
+        &schema,
+        &[vec![ScalarValue::Utf8("7".into()); 65], values],
+    );
+    let err = eval_lane_outputs(&op, &input)
+        .expect("the trailing cast cannot precede either fault")
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::DivisionByZero);
+    assert_eq!(op.process(input).unwrap_err().code, err.code);
 }
 
 #[test]
