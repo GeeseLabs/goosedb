@@ -605,10 +605,12 @@ impl FusedAggDriver {
                 )
             };
             if outcome.error_mask != 0 {
-                // A later tile can fail in an earlier expression. Let the batch
-                // evaluator resolve the error over the entire unconsumed suffix.
-                // Only tiles before `base` have updated aggregate state.
                 debug_assert_ne!(outcome.error_kind, KernelErrorKind::None);
+                if let Some(error) = outcome.sql_error(&self.plan.program, &inner.regs) {
+                    return Err(error);
+                }
+                // Re-evaluate only ambiguous diagnostics and key layout misses.
+                // Tiles before base have already committed their groups.
                 break;
             }
             let active = outcome.active_mask;

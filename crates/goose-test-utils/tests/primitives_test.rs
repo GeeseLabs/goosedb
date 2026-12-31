@@ -834,3 +834,87 @@ fn float32_keys_const_str_lane0_float_div_zero_and_utf8_alias_swap() {
         assert_eq!(cand, base, "Regression mismatch on: {sql}");
     }
 }
+
+#[test]
+fn first_lane_fault_keeps_its_own_operator_and_operands() {
+    use ScalarValue::Int64;
+    use ScalarValue::Utf8;
+    use goose_exec::expr_compile::ExprCompiler;
+    use goose_exec::test_utils::primitives::lane_ir;
+    use goose_ir::binary;
+    use goose_ir::lit;
+
+    let schema = Schema::from_fields([
+        Field::new("x", DataType::Int64, false),
+        Field::new("d", DataType::Int64, false),
+        Field::new("s", DataType::Utf8, false),
+    ])
+    .with_global_ids();
+    let batch = goose_test_kit::fixtures::row_batch(
+        &schema,
+        &[
+            vec![Int64(i64::MIN), Int64(i64::MAX)],
+            vec![Int64(-1), Int64(0)],
+            vec![Utf8("long".into()), Utf8("ok".into())],
+        ],
+    );
+    let x = col(&schema, 0);
+    let d = col(&schema, 1);
+    let diagnose = |mut lowerer: LaneLowerer| {
+        // A later instruction fails on both rows, even when the first fault
+        // was only on row 1. The union mask can no longer identify its lane.
+        lowerer
+            .lower_expr(&(x.clone() * lit(2_i64)), &schema)
+            .unwrap();
+        let program = lowerer.finish();
+        let view = HostBatchView::from_row_vector(&batch, Some(&program.used_cols)).unwrap();
+        let mut regs = TileRegisterFile::for_program(&program);
+        // SAFETY: the dense view covers both rows. The lowered SSA program has no stores.
+        let out = unsafe {
+            lane_ir::eval_tile(&program, view.cols_slice(), &mut [], None, 0, 2, &mut regs)
+        };
+        assert_eq!(out.error_mask, 0b11);
+        out.sql_error(&program, &regs)
+    };
+
+    for expr in [
+        x.clone() + lit(1_i64),
+        x.clone() - lit(1_i64),
+        x.clone() * lit(2_i64),
+        -x.clone(),
+        binary(x.clone(), BinaryOp::IntDiv, d.clone()),
+        Expr::Case {
+            operand: None,
+            when_then: vec![(
+                d.clone().eq(lit(0_i64)),
+                binary(x.clone(), BinaryOp::IntDiv, d.clone()),
+            )],
+            else_expr: Some(Box::new(lit(0_i64))),
+            data_type: DataType::Int64,
+        },
+        x.clone() % d.clone(),
+        x.clone() / d,
+    ] {
+        let mut lowerer = LaneLowerer::new(&schema);
+        lowerer.lower_expr(&expr, &schema).unwrap();
+        let actual = diagnose(lowerer).expect("live arithmetic fault");
+        let expected = ExprCompiler::compile_one(&expr, &schema, None)
+            .unwrap()
+            .eval_one(&batch, None)
+            .unwrap_err();
+        assert_eq!(actual.code, expected.code, "{expr:?}");
+        assert_eq!(actual.message, expected.message, "{expr:?}");
+    }
+
+    let mut lowerer = LaneLowerer::new(&schema);
+    lowerer.lower_str_key(&col(&schema, 2), &schema, 3).unwrap();
+    assert!(diagnose(lowerer).is_none(), "packing must fall back");
+    let mut lowerer = LaneLowerer::new(&schema);
+    lowerer
+        .lower_expr(&goose_ir::cast(x.clone(), DataType::UInt64), &schema)
+        .unwrap();
+    assert!(
+        diagnose(lowerer).is_none(),
+        "cast diagnostics require replay"
+    );
+}

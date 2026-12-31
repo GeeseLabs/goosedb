@@ -265,7 +265,7 @@ impl FusedFilterProjectOp {
         let mut kept_rows = 0usize;
         let num_regs = program.num_regs();
 
-        let had_error = with_lane_regs(num_regs, |regs| {
+        let result = with_lane_regs(num_regs, |regs| {
             let mut lane_buf = [0u8; TILE_LANES];
             let sel = view.sel_slice();
             let rows = view.active_len() as usize;
@@ -294,7 +294,7 @@ impl FusedFilterProjectOp {
                     )
                 };
                 if out.error_mask != 0 {
-                    return true;
+                    return Err(self.projection.sql_error(&out, regs));
                 }
                 counts.record(regs, init_mask);
                 let mask = out.active_mask;
@@ -350,11 +350,14 @@ impl FusedFilterProjectOp {
                 }
                 kept_rows += cnt;
             }
-            false
+            Ok(())
         });
 
         drop(view);
-        if had_error {
+        if let Err(error) = result {
+            if let Some(error) = error {
+                return Err(error);
+            }
             drop(mats);
             drop(kept_buf);
             drop(scratch);

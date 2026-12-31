@@ -18,7 +18,6 @@ use crate::primitives::lane_ir::KernelErrorKind;
 use crate::primitives::lane_ir::Reg;
 use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::lane_ir::eval::TileStepCtx;
-use crate::primitives::lane_ir::eval::record_err;
 use crate::primitives::span::Wide128;
 
 const POW10_U128: [u128; 39] = [
@@ -158,13 +157,8 @@ pub(crate) fn eval_add128(
                     _ => {
                         ctx.regs.lo[d][i] = 0;
                         ctx.regs.hi[d][i] = 0;
-                        record_err(
-                            ctx.err_mask,
-                            ctx.err_kind,
-                            i,
-                            vmask,
-                            KernelErrorKind::DecimalOverflow,
-                        );
+                        ctx.errors
+                            .record(i, vmask, KernelErrorKind::DecimalOverflow, None);
                     }
                 }
             }
@@ -192,13 +186,8 @@ pub(crate) fn eval_add128(
                 _ => {
                     ctx.regs.lo[d][i] = 0;
                     ctx.regs.hi[d][i] = 0;
-                    record_err(
-                        ctx.err_mask,
-                        ctx.err_kind,
-                        i,
-                        vmask,
-                        KernelErrorKind::DecimalOverflow,
-                    );
+                    ctx.errors
+                        .record(i, vmask, KernelErrorKind::DecimalOverflow, None);
                 }
             }
         }
@@ -263,13 +252,8 @@ pub(crate) fn eval_sub128(
                     _ => {
                         ctx.regs.lo[d][i] = 0;
                         ctx.regs.hi[d][i] = 0;
-                        record_err(
-                            ctx.err_mask,
-                            ctx.err_kind,
-                            i,
-                            vmask,
-                            KernelErrorKind::DecimalOverflow,
-                        );
+                        ctx.errors
+                            .record(i, vmask, KernelErrorKind::DecimalOverflow, None);
                     }
                 }
             }
@@ -297,13 +281,8 @@ pub(crate) fn eval_sub128(
                 _ => {
                     ctx.regs.lo[d][i] = 0;
                     ctx.regs.hi[d][i] = 0;
-                    record_err(
-                        ctx.err_mask,
-                        ctx.err_kind,
-                        i,
-                        vmask,
-                        KernelErrorKind::DecimalOverflow,
-                    );
+                    ctx.errors
+                        .record(i, vmask, KernelErrorKind::DecimalOverflow, None);
                 }
             }
         }
@@ -366,13 +345,8 @@ pub(crate) fn eval_mul128(
                 } else {
                     ctx.regs.lo[d][i] = 0;
                     ctx.regs.hi[d][i] = 0;
-                    record_err(
-                        ctx.err_mask,
-                        ctx.err_kind,
-                        i,
-                        vmask,
-                        KernelErrorKind::DecimalOverflow,
-                    );
+                    ctx.errors
+                        .record(i, vmask, KernelErrorKind::DecimalOverflow, None);
                 }
             }
         }
@@ -417,13 +391,8 @@ pub(crate) fn eval_mul128(
                 None => {
                     ctx.regs.lo[d][i] = 0;
                     ctx.regs.hi[d][i] = 0;
-                    record_err(
-                        ctx.err_mask,
-                        ctx.err_kind,
-                        i,
-                        vmask,
-                        KernelErrorKind::DecimalOverflow,
-                    );
+                    ctx.errors
+                        .record(i, vmask, KernelErrorKind::DecimalOverflow, None);
                 }
             }
         }
@@ -463,13 +432,8 @@ pub(crate) fn eval_scale128(
             _ => {
                 ctx.regs.lo[d][i] = 0;
                 ctx.regs.hi[d][i] = 0;
-                record_err(
-                    ctx.err_mask,
-                    ctx.err_kind,
-                    i,
-                    vmask,
-                    KernelErrorKind::DecimalOverflow,
-                );
+                ctx.errors
+                    .record(i, vmask, KernelErrorKind::DecimalOverflow, None);
             }
         }
     }
@@ -493,13 +457,8 @@ pub(crate) fn eval_neg128(ctx: &mut TileStepCtx<'_>, dst: Reg, src: Reg) {
             None => {
                 ctx.regs.lo[d][i] = 0;
                 ctx.regs.hi[d][i] = 0;
-                record_err(
-                    ctx.err_mask,
-                    ctx.err_kind,
-                    i,
-                    vmask,
-                    KernelErrorKind::DecimalOverflow,
-                );
+                ctx.errors
+                    .record(i, vmask, KernelErrorKind::DecimalOverflow, None);
             }
         }
     }
@@ -570,13 +529,8 @@ pub(crate) fn eval_scaled_add_sub(
             None => {
                 ctx.regs.lo[d][i] = 0;
                 ctx.regs.hi[d][i] = 0;
-                record_err(
-                    ctx.err_mask,
-                    ctx.err_kind,
-                    i,
-                    vmask,
-                    KernelErrorKind::DecimalOverflow,
-                );
+                ctx.errors
+                    .record(i, vmask, KernelErrorKind::DecimalOverflow, None);
             }
         }
     }

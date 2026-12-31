@@ -54,6 +54,7 @@ use crate::primitives::lane_ir::LaneProgram;
 use crate::primitives::lane_ir::LaneType;
 use crate::primitives::lane_ir::MAX_MASK_STACK;
 use crate::primitives::lane_ir::MaskPushMode;
+use crate::primitives::lane_ir::Reg;
 use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::lane_ir::TileOutcome;
 use crate::primitives::lane_ir::TileRegisterFile;
@@ -70,24 +71,42 @@ pub(crate) struct TileStepCtx<'a> {
     pub(crate) regs: &'a mut TileRegisterFile,
     pub(crate) tile_len: usize,
     pub(crate) active_mask: u64,
-    pub(crate) err_mask: &'a mut u64,
-    pub(crate) err_kind: &'a mut KernelErrorKind,
+    errors: TileErrors,
 }
 
-#[inline(always)]
-pub(crate) fn record_err(
-    err_mask: &mut u64,
-    err_kind: &mut KernelErrorKind,
-    lane: usize,
-    active_mask: u64,
+#[derive(Default)]
+pub(super) struct TileErrors {
+    mask: u64,
     kind: KernelErrorKind,
-) {
-    let bit = 1u64 << lane;
-    if (active_mask & bit) != 0 {
-        *err_mask |= bit;
-        if *err_kind == KernelErrorKind::None {
-            *err_kind = kind;
+    first_arithmetic: Option<(Reg, u8)>,
+}
+
+impl TileErrors {
+    #[inline(always)]
+    fn record(
+        &mut self,
+        lane: usize,
+        valid: u64,
+        kind: KernelErrorKind,
+        arithmetic_dst: Option<usize>,
+    ) {
+        let witness = arithmetic_dst.map(|dst| (Reg(dst as u16), lane as u8));
+        self.record_mask(valid & (1_u64 << lane), kind, witness);
+    }
+
+    #[inline(always)]
+    pub(super) fn record_mask(
+        &mut self,
+        bits: u64,
+        kind: KernelErrorKind,
+        witness: Option<(Reg, u8)>,
+    ) {
+        // The final union cannot identify the lane that set the first kind.
+        if bits != 0 && self.mask == 0 {
+            self.kind = kind;
+            self.first_arithmetic = witness;
         }
+        self.mask |= bits;
     }
 }
 
@@ -192,14 +211,13 @@ pub(crate) unsafe fn eval_tile_masked(
     let _ = outs;
     let mut mask_stack = [0u64; MAX_MASK_STACK];
     let mut mask_sp = 0usize;
-    let mut err_mask = 0u64;
-    let mut err_kind = KernelErrorKind::None;
 
     if tile_len == 0 || active_mask == 0 {
         return TileOutcome {
             active_mask: 0,
             error_mask: 0,
             error_kind: KernelErrorKind::None,
+            first_arithmetic: None,
         };
     }
 
@@ -207,8 +225,7 @@ pub(crate) unsafe fn eval_tile_masked(
         regs,
         tile_len,
         active_mask,
-        err_mask: &mut err_mask,
-        err_kind: &mut err_kind,
+        errors: TileErrors::default(),
     };
 
     for inst in &program.insts {
@@ -253,8 +270,7 @@ pub(crate) unsafe fn eval_tile_masked(
                         },
                         &mut ctx.regs.lo[d],
                         &mut ctx.regs.valid[d],
-                        ctx.err_mask,
-                        ctx.err_kind,
+                        &mut ctx.errors,
                     );
                 }
             }
@@ -462,11 +478,11 @@ pub(crate) unsafe fn eval_tile_masked(
         }
     }
 
-    let final_active = ctx.active_mask;
     TileOutcome {
-        active_mask: final_active,
-        error_mask: err_mask,
-        error_kind: err_kind,
+        active_mask: ctx.active_mask,
+        error_mask: ctx.errors.mask,
+        error_kind: ctx.errors.kind,
+        first_arithmetic: ctx.errors.first_arithmetic,
     }
 }
 

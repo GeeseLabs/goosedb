@@ -42,6 +42,7 @@ use crate::primitives::lane_ir::LaneLowerer;
 use crate::primitives::lane_ir::LaneProgram;
 use crate::primitives::lane_ir::Reg;
 use crate::primitives::lane_ir::TILE_LANES;
+use crate::primitives::lane_ir::TileOutcome;
 use crate::primitives::lane_ir::TileRegisterFile;
 use crate::primitives::lane_ir::TileSlice;
 use crate::primitives::lane_ir::eval_tile;
@@ -697,7 +698,7 @@ impl LaneFilterEval {
             }
             with_filter_out_indices(active_n, |out_indices| {
                 let mut out_pos = 0usize;
-                let had_error = with_lane_regs(num_regs, |regs| {
+                let result = with_lane_regs(num_regs, |regs| {
                     let mut base = 0usize;
                     while base < active_n {
                         let tile_len = (active_n - base).min(TILE_LANES);
@@ -715,7 +716,7 @@ impl LaneFilterEval {
                             )
                         };
                         if out.error_mask != 0 {
-                            return true;
+                            return Err(out.sql_error(&self.program, regs));
                         }
                         let mask = out.active_mask;
                         if mask == u64::MAX && tile_len == TILE_LANES {
@@ -733,10 +734,10 @@ impl LaneFilterEval {
                         }
                         base += tile_len;
                     }
-                    false
+                    Ok(())
                 });
-                if had_error {
-                    return None;
+                if let Err(error) = result {
+                    return error.map(Err);
                 }
                 Some(
                     SelectivityVector::try_from_sorted_u32_indices(
@@ -756,7 +757,7 @@ impl LaneFilterEval {
                 return Some(Err(ExecError::from_vector(err)));
             }
             let mut words = MutableBuffer::<u64>::zeroed(num_words);
-            let had_error = with_lane_regs(num_regs, |regs| {
+            let result = with_lane_regs(num_regs, |regs| {
                 let mut base = 0usize;
                 let mut word_idx = 0usize;
                 while base < n {
@@ -782,17 +783,17 @@ impl LaneFilterEval {
                             )
                         };
                         if out.error_mask != 0 {
-                            return true;
+                            return Err(out.sql_error(&self.program, regs));
                         }
                         words[word_idx] = out.active_mask;
                     }
                     base += tile_len;
                     word_idx += 1;
                 }
-                false
+                Ok(())
             });
-            if had_error {
-                return None;
+            if let Err(error) = result {
+                return error.map(Err);
             }
             let bm = Bitmap::from_raw_words(words.freeze(), n);
             Some(Ok(SelectivityVector::from_bitmap(bm)))
@@ -857,6 +858,19 @@ pub(in crate::primitives) struct LaneProjection {
 }
 
 impl LaneProjection {
+    /// A deferred projection can fail before the witnessed instruction on
+    /// the same row. Let the original expression order decide in that case.
+    pub(in crate::primitives) fn sql_error(
+        &self,
+        outcome: &TileOutcome,
+        regs: &TileRegisterFile,
+    ) -> Option<exn::Exn<ExecError>> {
+        if self.fallback_program.is_some() {
+            return None;
+        }
+        outcome.sql_error(&self.program, regs)
+    }
+
     pub(in crate::primitives) fn try_compile(
         bound: &CompiledProgram,
         input_schema: Arc<Schema>,
@@ -1092,7 +1106,7 @@ impl LaneProjectEval {
             }
         }
 
-        let had_error = with_lane_regs(num_regs, |regs| {
+        let result = with_lane_regs(num_regs, |regs| {
             if let Some(sel_indices) = view.sel_slice() {
                 let active_n = sel_indices.len();
                 let mut base = 0usize;
@@ -1112,7 +1126,7 @@ impl LaneProjectEval {
                         )
                     };
                     if out.error_mask != 0 {
-                        return true;
+                        return Err(self.0.sql_error(&out, regs));
                     }
                     for (spec, mat) in lane_outputs.iter().zip(mats.iter_mut()) {
                         mat.write_sparse_tile(
@@ -1154,7 +1168,7 @@ impl LaneProjectEval {
                             )
                         };
                         if out.error_mask != 0 {
-                            return true;
+                            return Err(self.0.sql_error(&out, regs));
                         }
                         let lanes = (tile_len < TILE_LANES).then_some(&offsets[..tile_len]);
                         for (spec, mat) in lane_outputs.iter().zip(mats.iter_mut()) {
@@ -1169,10 +1183,10 @@ impl LaneProjectEval {
                     word_idx += 1;
                 }
             }
-            false
+            Ok(())
         });
-        if had_error {
-            return None;
+        if let Err(error) = result {
+            return error.map(Err);
         }
 
         let fb_cols = if let Some(fb) = fallback_program {
