@@ -17,21 +17,13 @@ mod tests {
 
     use goose_format::catalog::EncoderProfile;
     use goose_format::fsst::FsstTable;
-    use goose_format::paged::ColumnDecodeContext;
     use goose_format::paged::PAGE_ROWS;
     use goose_format::paged::PageCodec;
-    use goose_format::paged::PageDecodeScratch;
     use goose_format::paged::PageDecompressor;
     use goose_format::paged::PageEncoding;
     use goose_format::paged::PageEntry;
     use goose_format::paged::PageIndex;
-    use goose_format::paged::PagePredicates;
-    use goose_format::paged::SharedDict;
     use goose_format::paged::StripeDecomp;
-    use goose_format::paged::decode_dict_vector;
-    use goose_format::paged::decode_page;
-    use goose_format::paged::eval_page_predicates;
-    use goose_format::paged::precompute_dict_pred_mask;
     use goose_format::skip_index::pages_with_selected_codes;
     use goose_format::stripe::DistinctCount;
     use goose_format::test_utils::CodecChoice;
@@ -48,6 +40,14 @@ mod tests {
     use goose_format::test_utils::spread_sample_too_distinct;
     use goose_format::test_utils::write_bytes_column;
     use goose_function::predicate::EarlyPredicate;
+    use goose_io::test_utils::goose_db::codec::ColumnDecodeContext;
+    use goose_io::test_utils::goose_db::codec::PageDecodeScratch;
+    use goose_io::test_utils::goose_db::codec::PagePredicates;
+    use goose_io::test_utils::goose_db::codec::SharedDict;
+    use goose_io::test_utils::goose_db::codec::decode_dict_vector;
+    use goose_io::test_utils::goose_db::codec::decode_page;
+    use goose_io::test_utils::goose_db::codec::eval_page_predicates;
+    use goose_io::test_utils::goose_db::codec::precompute_dict_pred_mask;
     use goose_ir::BinaryOp;
     use goose_ir::DataType;
     use goose_ir::Field;

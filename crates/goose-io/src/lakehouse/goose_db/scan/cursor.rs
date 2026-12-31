@@ -45,6 +45,7 @@ use goose_vector::Vector;
 
 use crate::IoError;
 use crate::goose_db::paged::ColumnDecodeContext;
+use crate::goose_db::paged::DecodedPageOffsetsExt as _;
 use crate::goose_db::paged::PageCodec;
 use crate::goose_db::paged::PageDecodeScratch;
 use crate::goose_db::paged::PageDecompressor;

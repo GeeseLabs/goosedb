@@ -32,17 +32,19 @@ use goose_format::file::GooseFileView;
 use goose_format::file::GooseFileWriter;
 use goose_format::file::MAX_FOOTER_BYTES;
 use goose_format::fsst::FsstTable;
-use goose_format::paged::ColumnDecodeContext;
-use goose_format::paged::PageDecodeScratch;
 use goose_format::paged::PageDecompressor;
 use goose_format::paged::PageIndex;
-use goose_format::paged::SharedDict;
 use goose_format::paged::StripeDecomp;
-use goose_format::paged::decode_dict_vector;
-use goose_format::paged::decode_page;
 use goose_format::test_utils::DATA_START;
 use goose_format::test_utils::FOOTER_CODEC_LZ4;
 use goose_format::test_utils::FOOTER_CODEC_NONE;
+use goose_format::test_utils::rkyv;
+use goose_io::test_utils::goose_db::codec::ColumnDecodeContext;
+use goose_io::test_utils::goose_db::codec::DecodedPageOffsetsExt as _;
+use goose_io::test_utils::goose_db::codec::PageDecodeScratch;
+use goose_io::test_utils::goose_db::codec::SharedDict;
+use goose_io::test_utils::goose_db::codec::decode_dict_vector;
+use goose_io::test_utils::goose_db::codec::decode_page;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;
@@ -966,10 +968,10 @@ fn split_varlen_offsets_roundtrip_predicates_and_zero_overhead_for_dict_const_nu
     use goose_format::catalog::ColumnWriteOptions;
     use goose_format::paged::OffsetsBlock;
     use goose_format::paged::PageEncoding;
-    use goose_format::paged::decode_sub_blocks;
-    use goose_format::paged::eval_page_predicates;
-    use goose_format::paged::predicates_supported_by_offsets;
     use goose_function::predicate::EarlyPredicate;
+    use goose_io::test_utils::goose_db::codec::decode_sub_blocks;
+    use goose_io::test_utils::goose_db::codec::eval_page_predicates;
+    use goose_io::test_utils::goose_db::codec::predicates_supported_by_offsets;
     use goose_ir::BinaryOp;
     use goose_vector::FlatVector;
 
@@ -1262,7 +1264,7 @@ fn split_varlen_offsets_roundtrip_predicates_and_zero_overhead_for_dict_const_nu
                         raw,
                         entry,
                         decode_ctx,
-                        goose_format::paged::PagePredicates {
+                        goose_io::test_utils::goose_db::codec::PagePredicates {
                             preds: &preds,
                             dict_match_mask: None,
                             initial_active: None,

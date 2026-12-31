@@ -18,8 +18,8 @@ mod tests {
     use goose_format::paged::PageEntry;
     use goose_format::paged::PageLayout;
     use goose_format::paged::PageMinMax;
-    use goose_format::paged::page_pruned_by_predicates;
     use goose_function::predicate::EarlyPredicate;
+    use goose_io::test_utils::goose_db::codec::page_pruned_by_predicates;
     use goose_ir::DataType;
     use goose_ir::ScalarValue::Float32;
     use goose_ir::ScalarValue::Float64;

@@ -13,6 +13,32 @@
 // limitations under the License.
 
 use exn::Result;
+use goose_format::fsst::FsstTable;
+use goose_format::paged::DecodedPageOffsets;
+use goose_format::paged::IntLikeFill;
+use goose_format::paged::IntLikeKind;
+use goose_format::paged::PAGE_ROWS;
+use goose_format::paged::PageDecompressor;
+use goose_format::paged::PageEncoding;
+use goose_format::paged::PageEntry;
+use goose_format::paged::StripeDecomp;
+use goose_format::paged::SubBlockEntry;
+use goose_format::paged::bitmap_from_le_bytes;
+use goose_format::paged::decode_alp_f32_selected;
+use goose_format::paged::decode_alp_f32_to_buffer;
+use goose_format::paged::decode_alp_f64_selected;
+use goose_format::paged::decode_alp_f64_to_buffer;
+use goose_format::paged::decode_null_header;
+use goose_format::paged::decode_null_header_selected;
+use goose_format::paged::low_bits_mask;
+use goose_format::paged::read_packed_bits;
+use goose_format::paged::read_varint_u32;
+use goose_format::paged::unpack_bits_with;
+use goose_format::paged::unpack_u64_lanes;
+use goose_format::paged::unpack_u64_selected;
+use goose_format::paged::zigzag_decode;
+use goose_format::schema::PhysicalType;
+use goose_format::schema::nanos_i128_to_micros;
 use goose_function::predicate::EarlyPredicate;
 use goose_function::predicate::compile_early_predicates;
 use goose_function::predicate::eval_compiled_early_predicates;
@@ -34,55 +60,30 @@ use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
 use crate::IoError;
-use crate::fsst::FsstPageRef;
-use crate::fsst::FsstTable;
-use crate::fsst::decode_utf8_fsst_selected_to_vector;
-use crate::fsst::decode_utf8_fsst_to_vector;
-use crate::fsst::eval_fsst_eq_page;
-use crate::fsst::eval_fsst_like_page;
-use crate::fsst::eval_fsst_prefix_page;
-use crate::fsst::literal_like_prefix;
-use crate::paged::PAGE_ROWS;
-use crate::paged::PageEncoding;
-use crate::paged::alp::decode_alp_f32_selected;
-use crate::paged::alp::decode_alp_f32_to_buffer;
-use crate::paged::alp::decode_alp_f64_selected;
-use crate::paged::alp::decode_alp_f64_to_buffer;
-use crate::paged::bitpack::PageDecompressor;
-use crate::paged::bitpack::StripeDecomp;
-use crate::paged::bitpack::bitmap_from_le_bytes;
-use crate::paged::bitpack::decode_null_header;
-use crate::paged::bitpack::decode_null_header_selected;
-use crate::paged::bitpack::low_bits_mask;
-use crate::paged::bitpack::read_packed_bits;
-use crate::paged::bitpack::read_varint_u32;
-use crate::paged::bitpack::unpack_bits_with;
-use crate::paged::bitpack::unpack_u64_lanes;
-use crate::paged::bitpack::unpack_u64_selected;
-use crate::paged::bitpack::zigzag_decode;
-use crate::paged::decode_bytes::SharedDict;
-use crate::paged::decode_bytes::decode_dict_codes;
-use crate::paged::decode_bytes::decode_dict_codes_selected;
-use crate::paged::decode_bytes::decode_plain_bytes_owned;
-use crate::paged::decode_bytes::decode_plain_bytes_selected_to_vector;
-use crate::paged::decode_bytes::decode_plain_bytes_to_vector;
-use crate::paged::decode_bytes::decode_plain_variant_selected_to_vector;
-use crate::paged::decode_bytes::decode_plain_variant_to_vector;
-use crate::paged::decode_bytes::materialize_dict_vector;
-use crate::paged::decode_bytes::select_dict_codes;
-use crate::paged::index::PageEntry;
-use crate::paged::index::SubBlockEntry;
-use crate::paged::int_like::IntLikeFill;
-use crate::paged::int_like::IntLikeKind;
-use crate::paged::offsets::DecodedPageOffsets;
-use crate::paged::offsets::predicates_supported_by_offsets;
-use crate::paged::pfor::decode_pfor_selected;
-use crate::paged::pfor::decode_pfor_to_vector;
-use crate::paged::pfor::eval_pfor_predicates;
-use crate::paged::pfor::pfor_supports_predicate;
-use crate::schema::PhysicalType;
-use crate::schema::nanos_i128_to_micros;
-use crate::skip_index::predicates_reject_nulls;
+use crate::goose_db::codec::decode_bytes::SharedDict;
+use crate::goose_db::codec::decode_bytes::decode_dict_codes;
+use crate::goose_db::codec::decode_bytes::decode_dict_codes_selected;
+use crate::goose_db::codec::decode_bytes::decode_plain_bytes_owned;
+use crate::goose_db::codec::decode_bytes::decode_plain_bytes_selected_to_vector;
+use crate::goose_db::codec::decode_bytes::decode_plain_bytes_to_vector;
+use crate::goose_db::codec::decode_bytes::decode_plain_variant_selected_to_vector;
+use crate::goose_db::codec::decode_bytes::decode_plain_variant_to_vector;
+use crate::goose_db::codec::decode_bytes::materialize_dict_vector;
+use crate::goose_db::codec::decode_bytes::select_dict_codes;
+use crate::goose_db::codec::fsst::FsstPageRef;
+use crate::goose_db::codec::fsst::decode_utf8_fsst_selected_to_vector;
+use crate::goose_db::codec::fsst::decode_utf8_fsst_to_vector;
+use crate::goose_db::codec::fsst::eval_fsst_eq_page;
+use crate::goose_db::codec::fsst::eval_fsst_like_page;
+use crate::goose_db::codec::fsst::eval_fsst_prefix_page;
+use crate::goose_db::codec::fsst::literal_like_prefix;
+use crate::goose_db::codec::offsets::DecodedPageOffsetsExt as _;
+use crate::goose_db::codec::offsets::predicates_supported_by_offsets;
+use crate::goose_db::codec::pfor::decode_pfor_selected;
+use crate::goose_db::codec::pfor::decode_pfor_to_vector;
+use crate::goose_db::codec::pfor::eval_pfor_predicates;
+use crate::goose_db::codec::pfor::pfor_supports_predicate;
+use crate::goose_db::codec::skip_index::predicates_reject_nulls;
 
 pub(crate) fn check_packed_bytes(
     body_len: usize,
@@ -887,7 +888,13 @@ fn decode_page_inner(
 ) -> Result<Vector, IoError> {
     let encoding = entry.encoding();
     if encoding == PageEncoding::VariantShredded {
-        return crate::paged::variant::decode(raw, entry, ctx.field, active_rows, scratch);
+        return crate::goose_db::codec::variant::decode(
+            raw,
+            entry,
+            ctx.field,
+            active_rows,
+            scratch,
+        );
     }
     let num_rows = entry.num_rows as usize;
     let out_rows = active_rows.map_or(num_rows, <[u32]>::len);

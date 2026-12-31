@@ -48,7 +48,7 @@ pub(crate) const HLL_REGISTERS: usize = 1 << HLL_P;
 pub(crate) const MAX_SCALAR_BYTES_LEN: usize = 64;
 
 #[inline]
-pub(crate) fn micros_to_nanos(micros: i64) -> Result<i64, IoError> {
+pub fn micros_to_nanos(micros: i64) -> Result<i64, IoError> {
     micros.checked_mul(NANOS_PER_MICRO).ok_or_else(|| {
         IoError::overflow(format!(
             "Timestamp {micros} us exceeds i64 Unix nanosecond range"
@@ -58,7 +58,7 @@ pub(crate) fn micros_to_nanos(micros: i64) -> Result<i64, IoError> {
 }
 
 #[inline]
-pub(crate) const fn micros_to_nanos_i128(micros: i64) -> i128 {
+pub const fn micros_to_nanos_i128(micros: i64) -> i128 {
     (micros as i128) * (NANOS_PER_MICRO as i128)
 }
 
@@ -79,7 +79,7 @@ pub fn nanos_i128_to_micros(nanos: i128) -> Result<i64, IoError> {
 
 /// Canonical minimal 64-bit physical type chosen for an IR `DataType` on `.goose` disk.
 #[inline]
-pub(crate) fn physical_type_for_ir(dt: &DataType) -> PhysicalType {
+pub fn physical_type_for_ir(dt: &DataType) -> PhysicalType {
     match dt {
         DataType::Null => PhysicalType::Null,
         DataType::Boolean => PhysicalType::Boolean,

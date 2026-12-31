@@ -65,6 +65,43 @@ pub mod glob_hive {
 pub mod goose_db {
     pub use crate::goose_db::write::GooseFragment;
 
+    pub mod codec {
+        pub use crate::goose_db::codec::catalog::ColumnViewStatsExt;
+        pub use crate::goose_db::codec::catalog::summarize_columns;
+        pub use crate::goose_db::codec::decode::ColumnDecodeContext;
+        pub use crate::goose_db::codec::decode::PageDecodeScratch;
+        pub use crate::goose_db::codec::decode::PagePredicates;
+        pub use crate::goose_db::codec::decode::decode_byte_stream_split;
+        pub use crate::goose_db::codec::decode::decode_page;
+        pub use crate::goose_db::codec::decode::decode_page_selected;
+        pub use crate::goose_db::codec::decode::decode_sub_block_raw;
+        pub use crate::goose_db::codec::decode::decode_sub_blocks;
+        pub use crate::goose_db::codec::decode::eval_page_predicates;
+        pub use crate::goose_db::codec::decode::precompute_dict_pred_mask;
+        pub use crate::goose_db::codec::decode_bytes::SharedDict;
+        pub use crate::goose_db::codec::decode_bytes::decode_dict_codes;
+        pub use crate::goose_db::codec::decode_bytes::decode_dict_codes_selected;
+        pub use crate::goose_db::codec::decode_bytes::decode_dict_vector;
+        pub use crate::goose_db::codec::decode_bytes::decode_plain_bytes_owned;
+        pub use crate::goose_db::codec::fsst::FsstPageRef;
+        pub use crate::goose_db::codec::fsst::decode_utf8_fsst_selected_to_vector;
+        pub use crate::goose_db::codec::fsst::decode_utf8_fsst_to_vector;
+        pub use crate::goose_db::codec::fsst::eval_fsst_eq_page;
+        pub use crate::goose_db::codec::fsst::eval_fsst_like_page;
+        pub use crate::goose_db::codec::fsst::eval_fsst_prefix_page;
+        pub use crate::goose_db::codec::fsst::literal_like_prefix;
+        pub use crate::goose_db::codec::offsets::DecodedPageOffsetsExt;
+        pub use crate::goose_db::codec::offsets::predicates_supported_by_offsets;
+        pub use crate::goose_db::codec::pfor::decode_pfor_selected;
+        pub use crate::goose_db::codec::pfor::decode_pfor_to_vector;
+        pub use crate::goose_db::codec::pfor::eval_pfor_predicates;
+        pub use crate::goose_db::codec::pfor::pfor_supports_predicate;
+        pub use crate::goose_db::codec::pruning::page_pruned_by_predicates;
+        pub use crate::goose_db::codec::skip_index::bloom_can_prune;
+        pub use crate::goose_db::codec::skip_index::bloom_excludes;
+        pub use crate::goose_db::codec::skip_index::predicates_reject_nulls;
+    }
+
     pub trait GooseFileTestExt {
         fn remote_tail_range(len: u64) -> (u64, usize);
     }
