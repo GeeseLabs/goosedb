@@ -745,6 +745,71 @@ fn window_partition_groups_handles_single_int_nulls_and_multi_key_without_global
     mspans.sort();
     assert_eq!(mspans, vec![vec![0, 3], vec![1, 4], vec![2, 6], vec![5]]);
 
+    // Fixed-width Float64 canonicalization (-0.0 == +0.0, NaN == NaN, distinct from NULL).
+    let f64_col = Vector::from_scalars(
+        &DataType::Float64,
+        &[
+            ScalarValue::Float64(-0.0),
+            ScalarValue::Float64(0.0),
+            ScalarValue::Float64(f64::NAN),
+            ScalarValue::Float64(f64::NAN),
+            ScalarValue::Null(DataType::Float64),
+            ScalarValue::Null(DataType::Float64),
+        ],
+    )
+    .unwrap()
+    .to_flat();
+    let (fg, foff) = keys::groups((0..6).collect(), &[], std::slice::from_ref(&f64_col));
+    let mut fspans: Vec<Vec<u32>> = foff
+        .windows(2)
+        .map(|w| {
+            let mut s = fg[w[0]..w[1]].to_vec();
+            s.sort_unstable();
+            s
+        })
+        .collect();
+    fspans.sort();
+    assert_eq!(fspans, vec![vec![0, 1], vec![2, 3], vec![4, 5]]);
+
+    // Multi-key nullable Int64 + Int64 (130 bits -> U192 packed table) with subset `rows`.
+    let i64_a = Vector::from_scalars(
+        &DataType::Int64,
+        &[
+            ScalarValue::Int64(i64::MIN),
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Int64(0),
+            ScalarValue::Int64(i64::MIN),
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Int64(0),
+        ],
+    )
+    .unwrap()
+    .to_flat();
+    let i64_b = Vector::from_scalars(
+        &DataType::Int64,
+        &[
+            ScalarValue::Int64(i64::MAX),
+            ScalarValue::Int64(0),
+            ScalarValue::Int64(0),
+            ScalarValue::Int64(i64::MAX),
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Int64(0),
+        ],
+    )
+    .unwrap()
+    .to_flat();
+    let (ug, uoff) = keys::groups(vec![0, 1, 2, 3, 4, 5], &[], &[i64_a, i64_b]);
+    let mut uspans: Vec<Vec<u32>> = uoff
+        .windows(2)
+        .map(|w| {
+            let mut s = ug[w[0]..w[1]].to_vec();
+            s.sort_unstable();
+            s
+        })
+        .collect();
+    uspans.sort();
+    assert_eq!(uspans, vec![vec![0, 3], vec![1], vec![2, 5], vec![4]]);
+
     // Single Int64 extreme values (i64::MIN, i64::MAX, -1, 0) + NULLs + tied ORDER BY
     // across ROWS frame, RANGE frame, and RANK() peer grouping via full WindowExec.
     use goose_ir::WindowFrame;
