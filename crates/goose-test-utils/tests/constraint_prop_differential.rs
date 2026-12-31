@@ -887,20 +887,23 @@ fn mark_and_scalar_filters_read_the_appended_boolean() {
             schema: Schema::new(vec![
                 Field::new("k", DataType::Int64, false),
                 Field::new("m", DataType::Boolean, false),
-            ]),
+            ])
+            .with_global_ids(),
             rows: vec![vec![ScalarValue::Int64(1), ScalarValue::Boolean(false)]],
         };
         let (right, on) = if join_type == JoinType::Single {
             (
                 LogicalPlan::Values {
-                    schema: Schema::new(vec![Field::new("v", DataType::Boolean, false)]),
+                    schema: Schema::new(vec![Field::new("v", DataType::Boolean, false)])
+                        .with_global_ids(),
                     rows: vec![vec![ScalarValue::Boolean(true)]],
                 },
                 vec![],
             )
         } else {
             let right = LogicalPlan::Values {
-                schema: Schema::new(vec![Field::new("j", DataType::Int64, false)]),
+                schema: Schema::new(vec![Field::new("j", DataType::Int64, false)])
+                    .with_global_ids(),
                 rows: vec![vec![ScalarValue::Int64(1)]],
             };
             let keys = (
@@ -910,7 +913,7 @@ fn mark_and_scalar_filters_read_the_appended_boolean() {
             (right, vec![keys])
         };
         let result = Field::new("m", DataType::Boolean, join_type != JoinType::LeftMark)
-            .with_id(ColumnId(17));
+            .with_id(goose_ir::next_column_id());
         let mut schema = left.schema();
         schema.fields.push(result.clone());
         let (kind, condition) = if join_type == JoinType::LeftMarkIn {

@@ -202,9 +202,12 @@ fn push_local_window_prefix(
         return Ok(child);
     };
     let local_schema = child.schema();
-    if !local_schema.fields.iter().enumerate().all(|(i, f)| {
-        local_schema.resolve_column(f.column_id(), f.qualifier.as_deref(), &f.name) == Some(i)
-    }) {
+    if !local_schema
+        .fields
+        .iter()
+        .enumerate()
+        .all(|(i, f)| local_schema.unique_index_of_id(f.column_id()) == Some(i))
+    {
         return Ok(child);
     }
     let local_win = goose_ir::WindowExpr {

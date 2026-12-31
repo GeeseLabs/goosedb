@@ -36,7 +36,6 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
-use goose_ir::col;
 use goose_ir::count_star;
 use goose_ir::runtime::SimClock;
 use goose_session::SessionContext;
@@ -144,7 +143,7 @@ fn radix_hash_agg_spills_early_under_tight_memory_and_matches_exact_results() {
         &format!("start=0&stop={ROWS}&step=1"),
     )
     .unwrap();
-    let schema = source.schema().clone();
+    let schema = source.schema().with_global_ids();
     let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([(
         source.name().to_owned(),
         Arc::new(source) as Arc<dyn TableSource>,
@@ -154,13 +153,13 @@ fn radix_hash_agg_spills_early_under_tight_memory_and_matches_exact_results() {
         default_groups: vec![],
         input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
             "generated",
-            schema,
+            schema.clone(),
         ))),
-        group_exprs: vec![col("range")],
+        group_exprs: vec![goose_ir::col_ref(schema.field(0))],
         aggr_exprs: vec![count_star()],
         schema: Schema::new(vec![
-            Field::new("range", DataType::Int64, false),
-            Field::new("COUNT(*)", DataType::Int64, false),
+            schema.field(0).clone(),
+            Field::new("COUNT(*)", DataType::Int64, false).with_id(goose_ir::next_column_id()),
         ]),
     };
 
@@ -430,7 +429,8 @@ fn radix_hash_agg_utf8_slabs_trigger_early_spill_and_match_exact_results() {
         .build();
     let _guard = host.enter();
 
-    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Utf8, false)]));
+    let schema =
+        Arc::new(Schema::new(vec![Field::new("k", DataType::Utf8, false)]).with_global_ids());
     let mut batches = Vec::with_capacity(BATCHES);
     for b in 0..BATCHES {
         // Each batch gets its own backing StringBuffer (~200 KiB of out-of-line strings) so
@@ -457,11 +457,11 @@ fn radix_hash_agg_utf8_slabs_trigger_early_spill_and_match_exact_results() {
             "utf8_slabs",
             (*schema).clone(),
         ))),
-        group_exprs: vec![col("k")],
+        group_exprs: vec![goose_ir::col_ref(schema.field(0))],
         aggr_exprs: vec![count_star()],
         schema: Schema::new(vec![
-            Field::new("k", DataType::Utf8, false),
-            Field::new("COUNT(*)", DataType::Int64, false),
+            schema.field(0).clone(),
+            Field::new("COUNT(*)", DataType::Int64, false).with_id(goose_ir::next_column_id()),
         ]),
     };
 
@@ -519,7 +519,7 @@ fn tiny_container_high_core_hash_agg_caps_partitions_within_spill_workspace() {
         &format!("start=0&stop={ROWS}&step=1"),
     )
     .unwrap();
-    let schema = source.schema().clone();
+    let schema = source.schema().with_global_ids();
     let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([(
         source.name().to_owned(),
         Arc::new(source) as Arc<dyn TableSource>,
@@ -529,13 +529,13 @@ fn tiny_container_high_core_hash_agg_caps_partitions_within_spill_workspace() {
         default_groups: vec![],
         input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
             "generated",
-            schema,
+            schema.clone(),
         ))),
-        group_exprs: vec![col("range")],
+        group_exprs: vec![goose_ir::col_ref(schema.field(0))],
         aggr_exprs: vec![count_star()],
         schema: Schema::new(vec![
-            Field::new("range", DataType::Int64, false),
-            Field::new("COUNT(*)", DataType::Int64, false),
+            schema.field(0).clone(),
+            Field::new("COUNT(*)", DataType::Int64, false).with_id(goose_ir::next_column_id()),
         ]),
     };
 

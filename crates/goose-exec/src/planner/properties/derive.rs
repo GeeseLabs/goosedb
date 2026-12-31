@@ -217,14 +217,7 @@ fn prop_key_in_schema(key: &PropKey, schema: &Schema) -> bool {
     match key {
         PropKey::Column(_) => key.to_slot(schema).is_some(),
         PropKey::Expr(ce) => !ce.expr().any_expr(&mut |e| match e {
-            Expr::Column {
-                id,
-                qualifier,
-                name,
-                ..
-            } => schema
-                .resolve_column(*id, qualifier.as_deref(), name)
-                .is_none(),
+            Expr::Column { id, .. } => schema.index_of_id(*id).is_none(),
             _ => false,
         }),
     }

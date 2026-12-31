@@ -241,11 +241,8 @@ fn invalid(context: &'static str) -> impl Fn(goose_ir::IrError) -> VerifyErrorKi
     }
 }
 
-/// Every column reference binds to the input the way compiled expressions bind it.
-/// When every field in `schema` carries a bound `ColumnId`, a bound column reference
-/// whose `ColumnId` is absent from `schema` is rejected without falling back to bare name.
+/// Every column reference binds to the input strictly by [`ColumnId`].
 fn resolve(context: &'static str, expr: &Expr, schema: &Schema) -> Check {
-    let all_fields_bound = !schema.is_empty() && schema.fields.iter().all(|f| f.id.is_bound());
     let mut missing = None;
     expr.any_expr(&mut |e| match e {
         Expr::Column {
@@ -253,26 +250,16 @@ fn resolve(context: &'static str, expr: &Expr, schema: &Schema) -> Check {
             qualifier,
             name,
             ..
-        } => {
-            let strict_id_missing =
-                id.is_bound() && all_fields_bound && !schema.fields.iter().any(|f| f.id == *id);
-            if strict_id_missing
-                || schema
-                    .resolve_column(*id, qualifier.as_deref(), name)
-                    .is_none()
-            {
-                let base = qualifier
-                    .as_ref()
-                    .map_or_else(|| name.clone(), |qualifier| format!("{qualifier}.{name}"));
-                missing = Some(if strict_id_missing {
-                    format!("{base}{id}")
-                } else {
-                    base
-                });
-                true
+        } if schema.index_of_id(*id).is_none() => {
+            let base = qualifier
+                .as_ref()
+                .map_or_else(|| name.clone(), |qualifier| format!("{qualifier}.{name}"));
+            missing = Some(if id.is_bound() {
+                format!("{base}{id}")
             } else {
-                false
-            }
+                base
+            });
+            true
         }
         _ => false,
     });

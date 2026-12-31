@@ -361,13 +361,8 @@ fn resize_mask(mask: &[bool], len: usize) -> Vec<bool> {
 
 fn mark_expr_columns(expr: &Expr, schema: &Schema, out: &mut [bool]) {
     expr.any_expr(&mut |node| {
-        if let Expr::Column {
-            id,
-            qualifier,
-            name,
-            ..
-        } = node
-            && let Some(slot) = schema.resolve_column(*id, qualifier.as_deref(), name)
+        if let Expr::Column { id, .. } = node
+            && let Some(slot) = schema.index_of_id(*id)
             && slot < out.len()
         {
             out[slot] = true;

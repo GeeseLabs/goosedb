@@ -57,7 +57,8 @@ fn test_adaptive_hash_agg_low_card_and_high_card_spill() {
         Field::new("k_i32", DataType::Int32, true),
         Field::new("k_str", DataType::Utf8, true),
         Field::new("v_i64", DataType::Int64, true),
-    ]);
+    ])
+    .with_global_ids();
     let num_groups = 6_000usize;
     let mut batches = Vec::new();
     for chunk_id in 0..4usize {
@@ -94,9 +95,9 @@ fn test_adaptive_hash_agg_low_card_and_high_card_spill() {
 
     // 1. Single-key I64 spill + NULL group routing consistency
     let out_i32 = Schema::new(vec![
-        Field::new("k_i32", DataType::Int32, true),
-        Field::new("SUM(v_i64)", DataType::Int64, true),
-        Field::new("COUNT(*)", DataType::Int64, false),
+        schema.field(0).clone(),
+        Field::new("SUM(v_i64)", DataType::Int64, true).with_id(goose_ir::next_column_id()),
+        Field::new("COUNT(*)", DataType::Int64, false).with_id(goose_ir::next_column_id()),
     ]);
     let plan_i32 = LogicalPlan::Aggregate {
         grouping_sets: vec![],
@@ -105,8 +106,8 @@ fn test_adaptive_hash_agg_low_card_and_high_card_spill() {
             "hi",
             schema.clone(),
         ))),
-        group_exprs: vec![col("k_i32")],
-        aggr_exprs: vec![sum(col("v_i64")), count_star()],
+        group_exprs: vec![goose_ir::col_ref(schema.field(0))],
+        aggr_exprs: vec![sum(goose_ir::col_ref(schema.field(2))), count_star()],
         schema: out_i32.clone(),
     };
     let phys_i32 = PhysicalPlanner::new(&cfg, &cat).plan(&plan_i32).unwrap();
@@ -134,8 +135,8 @@ fn test_adaptive_hash_agg_low_card_and_high_card_spill() {
 
     // 2. Single-key Utf8 spill (inline + out-of-line + NULL)
     let out_str = Schema::new(vec![
-        Field::new("k_str", DataType::Utf8, true),
-        Field::new("SUM(v_i64)", DataType::Int64, true),
+        schema.field(1).clone(),
+        Field::new("SUM(v_i64)", DataType::Int64, true).with_id(goose_ir::next_column_id()),
     ]);
     let plan_str = LogicalPlan::Aggregate {
         grouping_sets: vec![],
@@ -144,8 +145,8 @@ fn test_adaptive_hash_agg_low_card_and_high_card_spill() {
             "hi",
             schema.clone(),
         ))),
-        group_exprs: vec![col("k_str")],
-        aggr_exprs: vec![sum(col("v_i64"))],
+        group_exprs: vec![goose_ir::col_ref(schema.field(1))],
+        aggr_exprs: vec![sum(goose_ir::col_ref(schema.field(2)))],
         schema: out_str.clone(),
     };
     let phys_str = PhysicalPlanner::new(&cfg, &cat).plan(&plan_str).unwrap();
@@ -155,17 +156,23 @@ fn test_adaptive_hash_agg_low_card_and_high_card_spill() {
 
     // 3. Multi-column (i32, Utf8) spill (LocalGeneric -> PartitionedGeneric + mixed merge)
     let out_multi = Schema::new(vec![
-        Field::new("k_i32", DataType::Int32, true),
-        Field::new("k_str", DataType::Utf8, true),
-        Field::new("SUM(v_i64)", DataType::Int64, true),
-        Field::new("COUNT(*)", DataType::Int64, false),
+        schema.field(0).clone(),
+        schema.field(1).clone(),
+        Field::new("SUM(v_i64)", DataType::Int64, true).with_id(goose_ir::next_column_id()),
+        Field::new("COUNT(*)", DataType::Int64, false).with_id(goose_ir::next_column_id()),
     ]);
     let plan_multi = LogicalPlan::Aggregate {
         grouping_sets: vec![],
         default_groups: vec![],
-        input: Box::new(LogicalPlan::TableScan(TableScanSpec::new("hi", schema))),
-        group_exprs: vec![col("k_i32"), col("k_str")],
-        aggr_exprs: vec![sum(col("v_i64")), count_star()],
+        input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+            "hi",
+            schema.clone(),
+        ))),
+        group_exprs: vec![
+            goose_ir::col_ref(schema.field(0)),
+            goose_ir::col_ref(schema.field(1)),
+        ],
+        aggr_exprs: vec![sum(goose_ir::col_ref(schema.field(2))), count_star()],
         schema: out_multi.clone(),
     };
     let phys_multi = PhysicalPlanner::new(&cfg, &cat).plan(&plan_multi).unwrap();
@@ -480,7 +487,8 @@ fn hash_agg_promoted_utf8_dedup_and_count_distinct_memory_limit() {
     let schema = Schema::new(vec![
         Field::new("k", DataType::Utf8, false),
         Field::new("v", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
     let keys: Vec<ScalarValue> = (0..n_groups)
         .map(|i| ScalarValue::Utf8(format!("group_key_payload_{i:046}")))
         .collect();
@@ -507,13 +515,13 @@ fn hash_agg_promoted_utf8_dedup_and_count_distinct_memory_limit() {
                 "t_utf8",
                 schema.clone(),
             ))),
-            group_exprs: vec![col("k")],
+            group_exprs: vec![goose_ir::col_ref(schema.field(0))],
             grouping_sets: vec![],
             default_groups: vec![],
-            aggr_exprs: vec![count(col("v"))],
+            aggr_exprs: vec![count(goose_ir::col_ref(schema.field(1)))],
             schema: Schema::new(vec![
-                Field::new("k", DataType::Utf8, false),
-                Field::new("c", DataType::Int64, false),
+                schema.field(0).clone(),
+                Field::new("c", DataType::Int64, false).with_id(goose_ir::next_column_id()),
             ]),
         })
         .unwrap();
@@ -540,7 +548,8 @@ fn hash_agg_promoted_utf8_dedup_and_count_distinct_memory_limit() {
     let cd_schema = Schema::new(vec![
         Field::new("g", DataType::Int64, false),
         Field::new("s", DataType::Utf8, false),
-    ]);
+    ])
+    .with_global_ids();
     let gs: Vec<ScalarValue> = (0..n_distinct)
         .map(|i| ScalarValue::Int64((i % 4) as i64))
         .collect();
@@ -558,7 +567,7 @@ fn hash_agg_promoted_utf8_dedup_and_count_distinct_memory_limit() {
     );
     let count_distinct_expr = Expr::Aggregate {
         func: AggFunc::Count,
-        args: vec![col("s")],
+        args: vec![goose_ir::col_ref(cd_schema.field(1))],
 
         order_by: Vec::new(),
         distinct: true,
@@ -577,7 +586,9 @@ fn hash_agg_promoted_utf8_dedup_and_count_distinct_memory_limit() {
             grouping_sets: vec![],
             default_groups: vec![],
             aggr_exprs: vec![count_distinct_expr.clone()],
-            schema: Schema::new(vec![Field::new("cd", DataType::Int64, false)]),
+            schema: Schema::new(vec![
+                Field::new("cd", DataType::Int64, false).with_id(goose_ir::next_column_id()),
+            ]),
         })
         .unwrap();
     let grouped_cd_plan = PhysicalPlanner::new(&cfg, &cat)
@@ -586,13 +597,13 @@ fn hash_agg_promoted_utf8_dedup_and_count_distinct_memory_limit() {
                 "t_cd",
                 cd_schema.clone(),
             ))),
-            group_exprs: vec![col("g")],
+            group_exprs: vec![goose_ir::col_ref(cd_schema.field(0))],
             grouping_sets: vec![],
             default_groups: vec![],
             aggr_exprs: vec![count_distinct_expr],
             schema: Schema::new(vec![
-                Field::new("g", DataType::Int64, false),
-                Field::new("cd", DataType::Int64, false),
+                cd_schema.field(0).clone(),
+                Field::new("cd", DataType::Int64, false).with_id(goose_ir::next_column_id()),
             ]),
         })
         .unwrap();
@@ -620,7 +631,7 @@ fn hash_agg_promoted_utf8_dedup_and_count_distinct_memory_limit() {
 
     // Part C: Sliced batches sharing one backing allocation must not be over-counted N-fold.
     let big_n = 16_384usize;
-    let slice_schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
+    let slice_schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]).with_global_ids();
     let xs: Vec<ScalarValue> = (0..big_n)
         .rev()
         .map(|i| ScalarValue::Int64(i as i64))
@@ -639,9 +650,13 @@ fn hash_agg_promoted_utf8_dedup_and_count_distinct_memory_limit() {
         .plan(&LogicalPlan::Sort {
             input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
                 "t_sliced",
-                slice_schema,
+                slice_schema.clone(),
             ))),
-            exprs: vec![SortExpr::new(col("x"), true, false)],
+            exprs: vec![SortExpr::new(
+                goose_ir::col_ref(slice_schema.field(0)),
+                true,
+                false,
+            )],
         })
         .unwrap();
     // Single Int64 column of 16,384 rows is 128 KiB. Un-deduplicated 16 slices would charge >2 MiB
@@ -662,7 +677,8 @@ fn coordinator_memory_limit_propagates_over_wire_to_tcp_worker() {
     let schema = Schema::new(vec![
         Field::new("k", DataType::Int64, false),
         Field::new("v", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
     let ks: Vec<ScalarValue> = (0..n).map(ScalarValue::Int64).collect();
     let vs: Vec<ScalarValue> = (0..n).map(|i| ScalarValue::Int64(i * 2)).collect();
     let batch = make_batch(&schema, vec![ks, vs]);
@@ -688,13 +704,13 @@ fn coordinator_memory_limit_propagates_over_wire_to_tcp_worker() {
             "t_wire",
             schema.clone(),
         ))),
-        group_exprs: vec![col("k")],
+        group_exprs: vec![goose_ir::col_ref(schema.field(0))],
         grouping_sets: vec![],
         default_groups: vec![],
-        aggr_exprs: vec![sum(col("v"))],
+        aggr_exprs: vec![sum(goose_ir::col_ref(schema.field(1)))],
         schema: Schema::new(vec![
-            Field::new("k", DataType::Int64, false),
-            Field::new("s", DataType::Int64, true),
+            schema.field(0).clone(),
+            Field::new("s", DataType::Int64, true).with_id(goose_ir::next_column_id()),
         ]),
     };
 
@@ -960,7 +976,7 @@ fn pull_hash_aggregation_spills_multi_million_groups_under_16_mib() {
         &format!("start=0&stop={ROWS}&step=1"),
     )
     .unwrap();
-    let schema = source.schema().clone();
+    let schema = source.schema().with_global_ids();
     let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([(
         source.name().to_owned(),
         Arc::new(source) as Arc<dyn TableSource>,
@@ -970,13 +986,13 @@ fn pull_hash_aggregation_spills_multi_million_groups_under_16_mib() {
         default_groups: vec![],
         input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
             "generated",
-            schema,
+            schema.clone(),
         ))),
-        group_exprs: vec![col("range")],
+        group_exprs: vec![goose_ir::col_ref(schema.field(0))],
         aggr_exprs: vec![count_star()],
         schema: Schema::new(vec![
-            Field::new("range", DataType::Int64, false),
-            Field::new("COUNT(*)", DataType::Int64, false),
+            schema.field(0).clone(),
+            Field::new("COUNT(*)", DataType::Int64, false).with_id(goose_ir::next_column_id()),
         ]),
     };
     let cfg = ExecutionConfig::default()
@@ -1035,7 +1051,7 @@ fn unordered_window_preserves_its_sorted_input_across_batches() {
     use goose_ir::WindowFunc;
 
     const ROWS: i64 = 2_048;
-    let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+    let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]).with_global_ids();
     let batch = make_batch(
         &schema,
         vec![(0..ROWS).map(ScalarValue::Int64).collect::<Vec<_>>()],
@@ -1047,8 +1063,15 @@ fn unordered_window_preserves_its_sorted_input_across_batches() {
         .with_morsel_size(64);
     let logical = LogicalPlan::Window {
         input: Box::new(LogicalPlan::Sort {
-            input: Box::new(LogicalPlan::TableScan(TableScanSpec::new("t", schema))),
-            exprs: vec![SortExpr::new(col("k"), false, false)],
+            input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+                "t",
+                schema.clone(),
+            ))),
+            exprs: vec![SortExpr::new(
+                goose_ir::col_ref(schema.field(0)),
+                false,
+                false,
+            )],
         }),
         window_exprs: vec![WindowExpr {
             func: WindowFunc::RowNumber,
@@ -1062,8 +1085,8 @@ fn unordered_window_preserves_its_sorted_input_across_batches() {
         }],
         partition_limit: None,
         schema: Schema::new(vec![
-            Field::new("k", DataType::Int64, false),
-            Field::new("rn", DataType::Int64, false),
+            schema.field(0).clone(),
+            Field::new("rn", DataType::Int64, false).with_id(goose_ir::next_column_id()),
         ]),
     };
     let plan = PhysicalPlanner::new(&config, &catalog)
