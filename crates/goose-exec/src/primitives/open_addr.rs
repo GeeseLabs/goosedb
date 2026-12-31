@@ -216,6 +216,8 @@ impl<Keys> GroupTable<Keys> {
 
     /// Reinsert in group order so rolling back a suffix cannot break an older
     /// probe chain. A dedicated NULL group never occupies a slot.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn rebuild_index(
         &mut self,
         capacity: usize,
@@ -516,6 +518,8 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
 
     /// Forget uncommitted probes or a spilled suffix. Retain all admitted
     /// capacity, including any growth completed before a subsequent refusal.
+    #[cold]
+    #[inline(never)]
     pub(super) fn truncate_groups(&mut self, keep: usize) {
         debug_assert!(keep <= self.num_groups);
         while self.num_groups > keep {
@@ -532,6 +536,8 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
     }
 
     /// Double the table capacity without rehashing the stored keys.
+    #[cold]
+    #[inline(never)]
     pub fn grow(&mut self) {
         let next_slots = next_capacity::<u32>(self.slots.len(), MIN_TABLE_SLOTS)
             .expect("slot capacity overflow");
