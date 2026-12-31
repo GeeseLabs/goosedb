@@ -466,12 +466,7 @@ impl<'a> PhysicalPlanner<'a> {
             let mut ok = true;
             let normalized =
                 goose_ir::transform_expr_up_infallible(expr.clone(), &mut |node| match &node {
-                    Expr::Column {
-                        id,
-                        qualifier,
-                        name,
-                        data_type,
-                    } => match full_schema.resolve_column(*id, qualifier.as_deref(), name) {
+                    Expr::Column { id, data_type, .. } => match full_schema.index_of_id(*id) {
                         Some(slot) => goose_ir::Transformed::yes(Expr::Column {
                             id: ColumnId(slot as u32 + 1),
                             qualifier: None,

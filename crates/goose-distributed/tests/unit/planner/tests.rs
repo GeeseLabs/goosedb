@@ -4221,11 +4221,11 @@ fn partitioned_sink_hashes_rows_by_partition_columns() {
     // A grouping on the partition column already gives each value a single writer.
     let grouped = L::Aggregate {
         input: Box::new(scan),
-        group_exprs: vec![col("p")],
+        group_exprs: vec![col_ref(schema.field(0))],
         aggr_exprs: vec![],
         grouping_sets: vec![],
         default_groups: vec![],
-        schema: fields(&["p"]),
+        schema: Schema::new(vec![schema.field(0).clone()]),
     };
     let input = sink(&grouped, "out/", SinkFormat::Parquet, &["p"]);
     let tree = input.display_tree();
@@ -5820,14 +5820,12 @@ fn local_inner_join_skips_flip_when_duplicate_names_are_unbound() {
     };
 
     let cfg = ExecutionConfig::default().with_num_drivers(2);
-    let plan = PhysicalPlanner::new(&cfg, &catalog).plan(&logical).unwrap();
-    let PhysicalPlan::HashJoin { left, right, .. } = &plan else {
-        panic!("expected unflipped HashJoin, got:\n{}", plan.display_tree());
-    };
+    let err = PhysicalPlanner::new(&cfg, &catalog)
+        .plan(&logical)
+        .unwrap_err();
     assert!(
-        left.display_tree().contains("small_a") && right.display_tree().contains("wide_r"),
-        "unbound duplicate column names must not flip:\n{}",
-        plan.display_tree()
+        err.message.contains("Physical plan verification failed"),
+        "unbound join plan must fail physical verification, got: {err}"
     );
 }
 

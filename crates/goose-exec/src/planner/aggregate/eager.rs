@@ -210,14 +210,7 @@ pub(crate) fn total_argument(
     bounds: Option<(bool, Option<goose_ir::properties::ColBound<'_>>)>,
 ) -> bool {
     let unavailable = expr.any_expr(&mut |node| match node {
-        Expr::Column {
-            id,
-            qualifier,
-            name,
-            ..
-        } => fact_schema
-            .resolve_column(*id, qualifier.as_deref(), name)
-            .is_none(),
+        Expr::Column { id, .. } => fact_schema.index_of_id(*id).is_none(),
         Expr::OuterColumn { .. } | Expr::Aggregate { .. } => true,
         _ => false,
     });

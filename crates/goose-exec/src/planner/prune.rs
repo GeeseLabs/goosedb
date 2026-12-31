@@ -59,23 +59,6 @@ fn merge_column_project(input: &mut Box<PhysicalPlan>, exprs: &mut Vec<Expr>) {
     }
 }
 
-fn qualifier_compatible(
-    src: &goose_ir::Field,
-    dst: &goose_ir::Field,
-    output: &Schema,
-    idx: usize,
-) -> bool {
-    if dst.qualifier == src.qualifier {
-        return true;
-    }
-    let (None, Some(q)) = (&dst.qualifier, &src.qualifier) else {
-        return false;
-    };
-    !output.fields.iter().enumerate().any(|(j, other)| {
-        j != idx && other.qualifier.as_deref() == Some(q.as_str()) && other.name == dst.name
-    })
-}
-
 /// Use the child's actual layout after pruning. Only a scan can change
 /// its output order here. A residual filter still needs its input columns.
 pub fn absorb_project(input: &mut PhysicalPlan, exprs: &[Expr], output: &Schema) -> bool {
@@ -84,12 +67,14 @@ pub fn absorb_project(input: &mut PhysicalPlan, exprs: &[Expr], output: &Schema)
         return false;
     }
     let mut slots = Vec::new();
-    for (out_idx, (expr, field)) in exprs.iter().zip(&output.fields).enumerate() {
+    for (expr, field) in exprs.iter().zip(&output.fields) {
         let Some(i) = goose_ir::properties::column_slot(expr, &source) else {
             return false;
         };
         let src = source.field(i);
-        if src != field || !qualifier_compatible(src, field, output, out_idx) || slots.contains(&i)
+        if src != field
+            || (field.qualifier.is_some() && field.qualifier != src.qualifier)
+            || slots.contains(&i)
         {
             return false;
         }

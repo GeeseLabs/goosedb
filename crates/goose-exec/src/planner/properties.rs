@@ -117,24 +117,12 @@ pub enum PropKey {
 }
 
 impl PropKey {
-    /// Construct a [`PropKey`] from an IR expression resolved against `schema`.
-    pub fn from_expr(expr: &Expr, schema: &Schema) -> Self {
-        if let Expr::Column {
-            id,
-            qualifier,
-            name,
-            ..
-        } = expr
+    /// Construct a [`PropKey`] from an IR expression.
+    pub fn from_expr(expr: &Expr, _schema: &Schema) -> Self {
+        if let Expr::Column { id, .. } = expr
+            && id.is_bound()
         {
-            if id.is_bound() {
-                return Self::Column(*id);
-            }
-            if let Some(slot) = schema.resolve_column(*id, qualifier.as_deref(), name) {
-                let bound = schema.field(slot).column_id();
-                if bound.is_bound() {
-                    return Self::Column(bound);
-                }
-            }
+            return Self::Column(*id);
         }
         Self::Expr(CanonicalExpr::new(expr.clone()))
     }
@@ -634,11 +622,7 @@ pub(crate) fn expand_equiv_class(
                 continue;
             }
             if let Some(field) = schema.fields.get(eq_slot) {
-                let eq_key = if field.column_id().is_bound() {
-                    PropKey::Column(field.column_id())
-                } else {
-                    PropKey::from_expr(&col_ref(field), schema)
-                };
+                let eq_key = PropKey::from_expr(&col_ref(field), schema);
                 if !class.contains(&eq_key) {
                     class.push(eq_key);
                 }

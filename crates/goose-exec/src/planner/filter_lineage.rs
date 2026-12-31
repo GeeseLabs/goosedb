@@ -537,30 +537,10 @@ fn compatible_bound_types(probe_ty: &DataType, build_ty: &DataType) -> bool {
     )
 }
 
-/// Stable column identity for runtime-filter lineage tracking.
-///
-/// Uses [`ColumnId`] whenever the field is bound so renamed or colliding bare column names
-/// never alias, falling back to bare column name only for unbound schemas.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum LineageKey {
-    Column(ColumnId),
-    Name(String),
-}
-
-impl LineageKey {
-    pub fn from_field(field: &Field) -> Self {
-        if field.column_id().is_bound() {
-            Self::Column(field.column_id())
-        } else {
-            Self::Name(field.name.clone())
-        }
-    }
-}
-
-/// Active column-to-scan-target lineage map keyed primarily by [`ColumnId`] with positional
-/// fallback for unbound schemas.
+/// Active column-to-scan-target lineage map keyed by [`ColumnId`] with positional
+/// fallback for unbound physical slots.
 struct ColumnLineage {
-    by_key: HashMap<LineageKey, String>,
+    by_key: HashMap<ColumnId, String>,
     by_slot: Vec<Option<String>>,
 }
 
@@ -568,13 +548,10 @@ impl ColumnLineage {
     fn from_slots(schema: &Schema, slots: Vec<Option<String>>) -> Self {
         let mut by_key = HashMap::new();
         for (field, target) in schema.fields.iter().zip(&slots) {
-            if let Some(target) = target {
-                if field.column_id().is_bound() {
-                    by_key.insert(LineageKey::Column(field.column_id()), target.clone());
-                } else {
-                    let key = LineageKey::Name(field.name.clone());
-                    by_key.entry(key).or_insert_with(|| target.clone());
-                }
+            if let Some(target) = target
+                && field.column_id().is_bound()
+            {
+                by_key.insert(field.column_id(), target.clone());
             }
         }
         Self {
@@ -599,7 +576,7 @@ impl ColumnLineage {
         let field = schema.fields.get(slot)?;
         if field.column_id().is_bound() {
             self.by_key
-                .get(&LineageKey::Column(field.column_id()))
+                .get(&field.column_id())
                 .map(String::as_str)
                 .or_else(|| self.by_slot.get(slot)?.as_deref())
         } else {
@@ -668,23 +645,16 @@ fn collect_residual_bounds(
 pub struct GroupedColumns {
     /// Unambiguous output-name -> raw scan column name mapping for name-based runtime filters.
     pub names: HashMap<String, String>,
-    /// Stable [`LineageKey`] (`ColumnId`-first) -> raw scan column name mapping.
-    pub targets: HashMap<LineageKey, String>,
+    /// Stable [`ColumnId`] -> raw scan column name mapping.
+    pub targets: HashMap<ColumnId, String>,
     // Maximum absolute coefficient and scale, indexed by aggregate output slot.
     pub decimal_bounds: HashMap<usize, NumericBound>,
 }
 
 impl GroupedColumns {
-    /// Resolve the raw scan column target for an aggregate output `field` using its
-    /// [`ColumnId`] when bound, falling back to unambiguous bare name only for unbound schemas.
+    /// Resolve the raw scan column target for an aggregate output `field` by its [`ColumnId`].
     pub fn target_for_field(&self, field: &Field) -> Option<&str> {
-        if let Some(target) = self.targets.get(&LineageKey::from_field(field)) {
-            return Some(target.as_str());
-        }
-        if self.targets.is_empty() {
-            return self.names.get(&field.name).map(String::as_str);
-        }
-        None
+        self.targets.get(&field.column_id()).map(String::as_str)
     }
 }
 
@@ -825,9 +795,7 @@ fn grouped_layout(
             continue;
         };
         if out_field.column_id().is_bound() {
-            targets.insert(LineageKey::Column(out_field.column_id()), name.clone());
-        } else if LineageUse::Filter.field(schema, i).is_some() {
-            targets.insert(LineageKey::Name(out_field.name.clone()), name.clone());
+            targets.insert(out_field.column_id(), name.clone());
         }
         if LineageUse::Filter.field(schema, i).is_some() {
             columns.insert(out_field.name.clone(), name);

@@ -86,14 +86,7 @@ pub(crate) fn extract_null_join_keys(
     }
     fn column_side(expr: &Expr, schema: &Schema) -> bool {
         match expr {
-            Expr::Column {
-                id,
-                qualifier,
-                name,
-                ..
-            } => schema
-                .resolve_column(*id, qualifier.as_deref(), name)
-                .is_some(),
+            Expr::Column { id, .. } => schema.index_of_id(*id).is_some(),
             Expr::Cast { expr, data_type }
                 if matches!(
                     (expr.get_type(), data_type),
@@ -245,38 +238,21 @@ pub(crate) fn float_hash_keys(
         return None;
     }
     // Physical batches from unattributed sources carry no table qualifier, so the
-    // residual expression uses `col_ref` (`qualifier: None`) and must resolve to
-    // the exact side slot even when qualifiers are stripped.
-    let stripped = Schema::new(
-        left_schema
-            .fields
-            .iter()
-            .chain(&right_schema.fields)
-            .map(|f| {
-                let mut f = f.clone();
-                f.qualifier = None;
-                f
-            })
-            .collect(),
-    );
-    let bind_in_combined = |expr: &Expr, side: &Schema, offset: usize| -> Option<Expr> {
+    // residual expression uses `col_ref` (`qualifier: None`) and requires the
+    // bound `ColumnId` to be unique across both join inputs.
+    let bind_in_combined = |expr: &Expr, side: &Schema, other: &Schema| -> Option<Expr> {
         let mut unambiguous = true;
         let rebound = goose_ir::transform_expr_up(expr.clone(), &mut |node| {
-            let Expr::Column {
-                id,
-                ref qualifier,
-                ref name,
-                ..
-            } = node
-            else {
+            let Expr::Column { id, .. } = node else {
                 return Ok(goose_ir::Transformed::no(node));
             };
-            let Some(slot) = side.resolve_column(id, qualifier.as_deref(), name) else {
+            let Some(slot) = side.index_of_id(id) else {
                 unambiguous = false;
                 return Ok(goose_ir::Transformed::no(node));
             };
             let field = side.field(slot);
-            if stripped.resolve_column(field.column_id(), None, &field.name) != Some(offset + slot)
+            if side.unique_index_of_id(field.column_id()) != Some(slot)
+                || other.index_of_id(field.column_id()).is_some()
             {
                 unambiguous = false;
                 return Ok(goose_ir::Transformed::no(node));
@@ -296,8 +272,8 @@ pub(crate) fn float_hash_keys(
             if null_equals_null.get(i).copied().unwrap_or(false) {
                 return None;
             }
-            let l_exact = bind_in_combined(l, left_schema, 0)?;
-            let r_exact = bind_in_combined(r, right_schema, left_schema.len())?;
+            let l_exact = bind_in_combined(l, left_schema, right_schema)?;
+            let r_exact = bind_in_combined(r, right_schema, left_schema)?;
             exact.push(goose_ir::binary(l_exact, goose_ir::BinaryOp::Eq, r_exact));
             hashed.push((
                 goose_ir::cast(l.clone(), DataType::Float64),

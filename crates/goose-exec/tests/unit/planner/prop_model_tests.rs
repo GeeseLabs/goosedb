@@ -336,7 +336,6 @@ fn derive_delivered_tracks_project_window_exchange_and_cte_ref() {
     } = &mut multi
     {
         // The new output also named b must not shadow the input sort key.
-        window_exprs[0].order_by[0].expr = goose_ir::col("b");
         window_exprs.push(window_exprs[0].clone());
         *schema = schema.merge(&Schema::new(vec![bound_field("b", DataType::Int64).0]));
     }

@@ -1412,7 +1412,8 @@ impl ArgQuery {
             Field::new("region", DataType::Utf8, true),
             Field::new("cents", DataType::Int64, true),
             Field::new("eid", DataType::Int64, true),
-        ]);
+        ])
+        .with_global_ids();
         let region = |r: usize| {
             (r % 89 != 5).then(|| format!("region-{:03}-of-a-long-list", mix(r as u64) % 65))
         };
@@ -1508,8 +1509,8 @@ impl ArgQuery {
 
         let inner_schema = Schema::new(vec![
             input.field(0).clone(),
-            Field::new("region", DataType::Utf8, true),
-            Field::new("cents", DataType::Int64, true),
+            Field::new("region", DataType::Utf8, true).with_id(goose_ir::next_column_id()),
+            Field::new("cents", DataType::Int64, true).with_id(goose_ir::next_column_id()),
         ]);
         let inner = LogicalPlan::Aggregate {
             grouping_sets: vec![],
@@ -1518,22 +1519,32 @@ impl ArgQuery {
                 "events",
                 input.clone(),
             ))),
-            group_exprs: vec![col("uid")],
+            group_exprs: vec![goose_ir::col_ref(input.field(0))],
             aggr_exprs: vec![
-                arg(AggFunc::ArgMax, col("region"), col("eid"), DataType::Utf8),
-                arg(AggFunc::ArgMax, col("cents"), col("eid"), DataType::Int64),
+                arg(
+                    AggFunc::ArgMax,
+                    goose_ir::col_ref(input.field(1)),
+                    goose_ir::col_ref(input.field(3)),
+                    DataType::Utf8,
+                ),
+                arg(
+                    AggFunc::ArgMax,
+                    goose_ir::col_ref(input.field(2)),
+                    goose_ir::col_ref(input.field(3)),
+                    DataType::Int64,
+                ),
             ],
-            schema: inner_schema,
+            schema: inner_schema.clone(),
         };
         let outer = LogicalPlan::Aggregate {
             grouping_sets: vec![],
             default_groups: vec![],
             input: Box::new(inner.clone()),
-            group_exprs: vec![col("region")],
-            aggr_exprs: vec![goose_ir::sum(col("cents"))],
+            group_exprs: vec![goose_ir::col_ref(inner_schema.field(1))],
+            aggr_exprs: vec![goose_ir::sum(goose_ir::col_ref(inner_schema.field(2)))],
             schema: Schema::new(vec![
-                Field::new("region", DataType::Utf8, true),
-                Field::new("SUM(cents)", DataType::Int64, true),
+                inner_schema.field(1).clone(),
+                Field::new("SUM(cents)", DataType::Int64, true).with_id(goose_ir::next_column_id()),
             ]),
         };
         let source = goose_vector::MemoryTableSource::new("events", input, batches);

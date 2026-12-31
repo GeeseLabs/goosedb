@@ -32,7 +32,7 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
-use goose_ir::col;
+use goose_ir::col_ref;
 use goose_ir::count_star;
 use goose_ir::lit;
 use goose_vector::MemoryTableSource;
@@ -69,10 +69,13 @@ fn host_ctx_with_env(vars: &[(&str, &str)]) -> Arc<GlobalContext> {
 }
 
 fn make_table(rows: usize) -> Arc<dyn TableSource> {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("k", DataType::Int64, false),
-        Field::new("v", DataType::Int64, false),
-    ]));
+    let schema = Arc::new(
+        Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ])
+        .with_global_ids(),
+    );
     let ks: Vec<ScalarValue> = (0..rows)
         .map(|i| ScalarValue::Int64((i % 4) as i64))
         .collect();
@@ -193,11 +196,11 @@ fn local_execution_emits_valid_jsonl_matching_profile_counts() {
     let table = make_table(2048);
     let schema = table.schema().clone();
     let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([("t".to_string(), table)]);
-    let scan = LogicalPlan::TableScan(TableScanSpec::new("t", schema));
+    let scan = LogicalPlan::TableScan(TableScanSpec::new("t", schema.clone()));
     let filtered = LogicalPlan::Filter {
         input: Box::new(scan),
         predicate: Expr::BinaryExpr {
-            left: Box::new(col("v")),
+            left: Box::new(col_ref(schema.field(1))),
             op: BinaryOp::Lt,
             right: Box::new(lit(ScalarValue::Int64(1000))),
             data_type: DataType::Boolean,
@@ -205,13 +208,13 @@ fn local_execution_emits_valid_jsonl_matching_profile_counts() {
     };
     let agg = LogicalPlan::Aggregate {
         input: Box::new(filtered),
-        group_exprs: vec![col("k")],
+        group_exprs: vec![col_ref(schema.field(0))],
         aggr_exprs: vec![count_star()],
         grouping_sets: vec![],
         default_groups: Vec::new(),
         schema: Schema::new(vec![
-            Field::new("k", DataType::Int64, false),
-            Field::new("count", DataType::Int64, false),
+            schema.field(0).clone(),
+            Field::new("count", DataType::Int64, false).with_id(goose_ir::next_column_id()),
         ]),
     };
 

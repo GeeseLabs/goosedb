@@ -588,12 +588,7 @@ impl<'a> PlanSizer<'a> {
         let mut ndv = 1u64;
         for key in preferred {
             let index = match key {
-                Expr::Column {
-                    id,
-                    qualifier,
-                    name,
-                    ..
-                } => output.resolve_column(*id, qualifier.as_deref(), name),
+                Expr::Column { id, .. } => output.index_of_id(*id),
                 _ => groups.iter().position(|g| g == key),
             };
             let Some(i) = index.filter(|&i| i < groups.len()) else {
