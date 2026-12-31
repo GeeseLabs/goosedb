@@ -28,7 +28,8 @@ fn packed_and_mixed_probes_preserve_nulls_collisions_and_float_equivalence() {
     use goose_ir::DataType::*;
     let scalar = |ty: &DataType, r: usize| match ty {
         Boolean => ScalarValue::Boolean(r.is_multiple_of(2)),
-        Int32 => ScalarValue::Int32(r as i32 % 3 - 2),
+        // Force several growth steps under a single colliding hash.
+        Int32 => ScalarValue::Int32(r as i32 % 19 - 2),
         Int64 => ScalarValue::Int64(r as i64 % 3 - 2),
         Date32 => ScalarValue::Date32(r as i32 % 3 - 2),
         TimestampMicros => ScalarValue::TimestampMicros(r as i64 % 3 - 2),
@@ -113,11 +114,13 @@ fn packed_and_mixed_probes_preserve_nulls_collisions_and_float_equivalence() {
                 .filter(|r| batch_idx != 2 || r % 3 == 0)
                 .collect::<Vec<_>>();
             table.probe_batch(packed.as_ref(), &readers, &hashes, &rows, &mut gids);
+            assert_eq!(gids.len(), rows.len());
             for (gid, r) in gids.into_iter().zip(rows) {
                 let tuple = cols.iter().map(|c| c.get_scalar(r)).collect::<Vec<_>>();
                 let next = reference.len() as u32;
                 assert_eq!(gid, *reference.entry(tuple).or_insert(next));
             }
+            assert_eq!(table.num_groups, reference.len());
         }
     }
 }

@@ -96,7 +96,7 @@ fn hash_table_reservation_counts_unused_group_capacity_and_shared_slabs() {
     let groups = 512;
     table.reserve_for_additional(groups);
     assert_eq!(table.num_groups, 0);
-    let slots = table.slots.capacity() * size_of::<u32>();
+    let slots = table.slots.len() * size_of::<u32>();
     let retained = groups * (size_of::<u64>() + size_of::<i32>() + size_of::<StringView>());
     assert!(table.approx_memory_bytes() >= slots + retained);
     assert!(table.approx_memory_bytes() > before);
@@ -1396,12 +1396,10 @@ fn probe_slot_growth_stays_charged_between_ingest_and_state_measurement() {
     use goose_exec::memory_pool::MemoryReservation;
     fn slot_bytes(state: &DriverAggState) -> usize {
         match state {
-            DriverAggState::Row(AdaptiveState::Local { table, .. }) => {
-                size_of_val(table.slots.as_slice())
-            }
+            DriverAggState::Row(AdaptiveState::Local { table, .. }) => size_of_val(&*table.slots),
             DriverAggState::Row(AdaptiveState::Partitioned { partitions, .. }) => partitions
                 .iter()
-                .map(|part| size_of_val(part.slots.as_slice()))
+                .map(|part| size_of_val(&*part.slots))
                 .sum(),
             _ => unreachable!(),
         }

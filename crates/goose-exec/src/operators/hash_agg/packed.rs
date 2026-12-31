@@ -711,33 +711,12 @@ impl GenericAggTable {
         let previous = stored.len();
         let mut probe = |r: usize| {
             let h = hashes[r];
-            let slot_key = Self::slot_key(h);
             let key = keys[r];
-            let mask = self.slots.len() - 1;
-            let (ids, tag) = Self::slot_bits(mask, slot_key);
-            let mut idx = slot_key as usize & mask;
-            loop {
-                let entry = self.slots[idx];
-                if entry == u32::MAX {
-                    if (self.num_groups + 1) * 10 >= self.slots.len() * 7 {
-                        self.rehash();
-                        let mask = self.slots.len() - 1;
-                        idx = slot_key as usize & mask;
-                        while self.slots[idx] != u32::MAX {
-                            idx = (idx + 1) & mask;
-                        }
-                    }
-                    gids.push(self.insert_group_at(idx, h));
-                    stored.push(key);
-                    break;
-                }
-                let gid = entry & ids;
-                if entry & !ids == tag && stored[gid as usize] == key {
-                    gids.push(gid);
-                    break;
-                }
-                idx = (idx + 1) & mask;
-            }
+            let gid = match self.probe_key(h, |gid| stored[gid] == key) {
+                Ok(gid) => gid,
+                Err(slot) => self.insert_missing(slot, h, |_| stored.push(key)),
+            };
+            gids.push(gid);
         };
         if rows.is_empty() {
             for r in 0..hashes.len() {

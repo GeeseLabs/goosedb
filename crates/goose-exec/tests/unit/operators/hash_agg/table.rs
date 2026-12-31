@@ -340,6 +340,29 @@ mod slot_hash_tests {
     }
 
     #[test]
+    fn colliding_strings_keep_group_ids_at_slot_growth_boundaries() {
+        // Wrap the probe chain at every capacity and turn tag bits into ID bits on growth.
+        let hash = (0..4096)
+            .find(|&h| {
+                let key = Utf8AggTable::slot_key(h);
+                key & 63 == 63 && (key >> 32) & 48 == 48
+            })
+            .unwrap();
+        let mut table = Utf8AggTable::new(Arc::new(vec![]), 16);
+        assert_eq!(table.find_or_insert_null(), 0);
+        for (slots, limit) in [(16, 11), (32, 22), (64, 44)] {
+            for _ in 0..2 {
+                for gid in 1..=limit {
+                    let key = StringView::new_inline(format!("k{gid}").as_bytes());
+                    assert_eq!(table.find_or_insert_view(key, &[], hash), gid);
+                }
+                assert_eq!(table.find_or_insert_null(), 0);
+                assert_eq!(table.slots.len(), slots);
+            }
+        }
+    }
+
+    #[test]
     fn keys_sharing_exchange_bucket_bits_spread_across_home_slots() {
         // A 64-bucket exchange routes on the low six hash bits, so one worker
         // can receive only keys that agree on them.

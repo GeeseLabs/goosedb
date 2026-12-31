@@ -524,7 +524,7 @@ fn finalize_grouped_tables<K: PackedKey>(
             }
             return Err(err);
         }
-        while (dst_t.max_groups as usize) < needed_groups {
+        while dst_t.keys.len() < needed_groups {
             dst_t.grow();
         }
         let mut dst_gids = [0u32; TILE_LANES];

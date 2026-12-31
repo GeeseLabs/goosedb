@@ -81,20 +81,113 @@ pub fn next_capacity<S>(current: usize, minimum: usize) -> Option<usize> {
     Some(slots)
 }
 
-/// Stop on equality or the first empty slot. The caller must leave a vacancy.
+/// Consume the inspected slot or continue the linear probe. The caller
+/// must leave a vacancy, including during rehash.
+#[inline(always)]
+fn probe_until<S: Copy, T>(
+    slots: &[S],
+    hash: u64,
+    mut inspect: impl FnMut(usize, S) -> Option<T>,
+) -> T {
+    debug_assert!(slots.len().is_power_of_two());
+    let mask = slots.len() - 1;
+    let mut pos = hash as usize & mask;
+    loop {
+        if let Some(result) = inspect(pos, slots[pos]) {
+            return result;
+        }
+        pos = (pos + 1) & mask;
+    }
+}
+
 #[inline(always)]
 pub(crate) fn probe_slot<S: Copy>(
     slots: &[S],
     hash: u64,
     mut stop: impl FnMut(S) -> bool,
 ) -> usize {
-    debug_assert!(slots.len().is_power_of_two());
-    let mask = slots.len() - 1;
-    let mut pos = hash as usize & mask;
-    while !stop(slots[pos]) {
-        pos = (pos + 1) & mask;
+    probe_until(slots, hash, |pos, entry| stop(entry).then_some(pos))
+}
+
+/// Both tagged and plain group IDs return the hit or the first vacant slot.
+/// In particular, a hit never needs another read or a growth check.
+#[inline(always)]
+pub(crate) fn probe_group(
+    slots: &[u32],
+    hash: u64,
+    ids: u32,
+    tag: u32,
+    mut matches: impl FnMut(usize) -> bool,
+) -> Result<u32, usize> {
+    probe_until(slots, hash, |slot, entry| {
+        if entry == EMPTY_SLOT {
+            Some(Err(slot))
+        } else {
+            let gid = entry & ids;
+            (entry & !ids == tag && matches(gid as usize)).then_some(Ok(gid))
+        }
+    })
+}
+
+/// A fixed power-of-two array. Its insertion limit changes only when the
+/// entire index is replaced. Each slot holds one group ID and an optional tag.
+#[derive(Default)]
+pub struct GroupIndex {
+    entries: Box<[u32]>,
+    limit: usize,
+}
+
+impl std::ops::Deref for GroupIndex {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        &self.entries
     }
-    pos
+}
+
+impl GroupIndex {
+    pub(crate) fn new(capacity: usize) -> Self {
+        debug_assert!(capacity.is_power_of_two());
+        Self {
+            entries: vec![EMPTY_SLOT; capacity].into_boxed_slice(),
+            limit: LoadFactor::SevenTenths.limit(capacity),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        size_of_val(&*self.entries)
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, slot: usize, group: u32, tag: u32) {
+        debug_assert_eq!(tag & group, 0);
+        debug_assert_eq!(self.entries[slot], EMPTY_SLOT);
+        self.entries[slot] = group | tag;
+    }
+
+    /// Group order lets a packed table undo a suffix in reverse. The NULL
+    /// group has no slot. Key stores choose their own hash and tag.
+    pub(crate) fn rebuild(
+        capacity: usize,
+        groups: usize,
+        null_group: Option<u32>,
+        key_and_tag: impl Fn(usize) -> (u64, u32),
+    ) -> Self {
+        let mut slots = Self::new(capacity);
+        for group in 0..groups {
+            if null_group == Some(group as u32) {
+                continue;
+            }
+            let (hash, tag) = key_and_tag(group);
+            let pos = probe_slot(&slots, hash, |id| id == EMPTY_SLOT);
+            slots.insert(pos, group as u32, tag);
+        }
+        slots
+    }
 }
 
 /// Rebuild a sentinel table. Hosts accounting for the whole accumulator externally pass
@@ -170,10 +263,8 @@ pub struct ProbeInput<'a, K> {
 }
 
 #[inline]
-fn key_slot<K: Eq>(slots: &[u32], keys: &[K], hash: u64, key: &K) -> usize {
-    probe_slot(slots, hash, |id| {
-        id == EMPTY_SLOT || &keys[id as usize] == key
-    })
+fn key_slot<K: Eq>(slots: &[u32], keys: &[K], hash: u64, key: &K) -> Result<u32, usize> {
+    probe_group(slots, hash, u32::MAX, 0, |gid| &keys[gid] == key)
 }
 
 /// Side-effect-free flat linear-probing open-addressing probe for packed fixed-width keys.
@@ -212,17 +303,18 @@ pub fn open_addr_probe<K: Copy + Eq + Default>(
             }
             None
         } else {
-            let pos = key_slot(
+            match key_slot(
                 state.slots,
                 state.keys_store,
                 input.hashes[i],
                 &input.keys[i],
-            );
-            if state.slots[pos] != EMPTY_SLOT {
-                *out = state.slots[pos];
-                continue;
+            ) {
+                Ok(gid) => {
+                    *out = gid;
+                    continue;
+                }
+                Err(pos) => Some(pos),
             }
-            Some(pos)
         };
         let gid = *state.num_groups;
         if gid >= state.max_groups {
@@ -254,11 +346,10 @@ pub fn open_addr_probe<K: Copy + Eq + Default>(
 
 /// Host-managed power-of-two flat open-addressing table for packed fixed-width keys.
 pub struct OpenAddrTable<K> {
-    pub slots: Vec<u32>,
+    pub slots: GroupIndex,
     pub keys: Vec<K>,
     pub hashes: Vec<u64>,
     pub num_groups: u32,
-    pub max_groups: u32,
     pub null_group: Option<u32>,
 }
 
@@ -274,11 +365,10 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
             .expect("slot capacity overflow");
         let max_groups = max_groups_for_slots(cap);
         Self {
-            slots: vec![EMPTY_SLOT; cap],
+            slots: GroupIndex::new(cap),
             keys: vec![K::default(); max_groups as usize],
             hashes: vec![0u64; max_groups as usize],
             num_groups: 0,
-            max_groups,
             null_group: None,
         }
     }
@@ -290,7 +380,7 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
 
     #[inline]
     pub fn approx_memory_bytes(&self) -> usize {
-        self.slots.capacity() * size_of::<u32>()
+        self.slots.bytes()
             + self.keys.capacity() * size_of::<K>()
             + self.hashes.capacity() * size_of::<u64>()
     }
@@ -300,7 +390,7 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
     /// growth or rollbacks are possible once the index has been dropped.
     pub(super) fn release_index(&mut self, charge: &mut MemoryReservation) {
         let before = self.approx_memory_bytes();
-        self.slots = Vec::new();
+        self.slots = GroupIndex::default();
         self.hashes = Vec::new();
         charge.shrink(before - self.approx_memory_bytes());
         charge.flush_slack();
@@ -330,13 +420,13 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
                 if source.null_group == Some(gid as u32) {
                     self.null_group.is_none()
                 } else {
-                    let pos = key_slot(
+                    key_slot(
                         &self.slots,
                         &self.keys,
                         source.hashes[gid],
                         &source.keys[gid],
-                    );
-                    self.slots[pos] == EMPTY_SLOT
+                    )
+                    .is_err()
                 }
             })
             .count()
@@ -352,7 +442,7 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
                 self.null_group = None;
             } else {
                 let pos = probe_slot(&self.slots, self.hashes[gid as usize], |id| id == gid);
-                self.slots[pos] = EMPTY_SLOT;
+                self.slots.entries[pos] = EMPTY_SLOT;
             }
         }
     }
@@ -362,20 +452,11 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
         let next_slots = next_capacity::<u32>(self.slots.len(), MIN_TABLE_SLOTS)
             .expect("slot capacity overflow");
         let next_max = max_groups_for_slots(next_slots);
-        let mut new_slots = vec![EMPTY_SLOT; next_slots];
-        let ng = self.num_groups as usize;
-        for gid in 0..ng {
-            if self.null_group == Some(gid as u32) {
-                continue;
-            }
-            let h = self.hashes[gid];
-            let pos = probe_slot(&new_slots, h, |id| id == EMPTY_SLOT);
-            new_slots[pos] = gid as u32;
-        }
-        self.slots = new_slots;
+        self.slots = GroupIndex::rebuild(next_slots, self.num_groups(), self.null_group, |gid| {
+            (self.hashes[gid], 0)
+        });
         self.keys.resize(next_max as usize, K::default());
         self.hashes.resize(next_max as usize, 0);
-        self.max_groups = next_max;
     }
 
     #[inline]
@@ -388,11 +469,11 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
     ) -> ProbeOutcome {
         open_addr_probe(
             ProbeState {
-                slots: &mut self.slots,
+                slots: &mut self.slots.entries,
+                max_groups: self.keys.len() as u32,
                 keys_store: &mut self.keys,
                 hashes_store: &mut self.hashes,
                 num_groups: &mut self.num_groups,
-                max_groups: self.max_groups,
                 null_group: &mut self.null_group,
             },
             ProbeInput {
