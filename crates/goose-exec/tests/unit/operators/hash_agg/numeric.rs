@@ -24,6 +24,7 @@ use goose_exec::test_utils::operators::hash_agg::numeric::*;
 use goose_exec::test_utils::operators::hash_agg::slot::AggSpec;
 use goose_exec::test_utils::operators::hash_agg::slot::DecimalAverage;
 use goose_exec::test_utils::primitives::FusedDriverOutcome;
+use goose_exec::test_utils::primitives::lane_ir::LaneInst;
 use goose_exec::test_utils::primitives::lane_ir::TileRegisterFile;
 use goose_exec::test_utils::primitives::lane_ir::aggregate_plan;
 use goose_ir::AggFunc;
@@ -1016,6 +1017,13 @@ fn aggregate_filters_share_values_without_removing_groups() {
             ],
         );
         let plan = aggregate_plan(&agg, &schema).unwrap();
+        assert!(
+            !plan
+                .program
+                .insts
+                .iter()
+                .any(|op| matches!(op, LaneInst::ConstNull { .. }))
+        );
         let regs = &plan.agg_arg_regs;
         assert_eq!(regs[1], None);
         assert!(regs[2].is_some());

@@ -476,8 +476,7 @@ impl LaneLowerer {
             // COUNT(*) FILTER needs a valid value only on true rows.
             (cond, LaneType::Bool)
         };
-        let null = self.emit_null(ty)?;
-        self.emit_select(cond, reg, null, ty)
+        self.emit_select(cond, reg, None, ty)
     }
 
     /// At the root of FILTER, only true rows reach the next conjunct.
@@ -519,7 +518,7 @@ impl LaneLowerer {
         &mut self,
         cond: Reg,
         then_val: Reg,
-        else_val: Reg,
+        else_val: Option<Reg>,
         ty: LaneType,
     ) -> Option<Reg> {
         let dst = self.alloc_reg(ty)?;
@@ -703,28 +702,24 @@ impl LaneLowerer {
                     self.push_mask(cond.reg, MaskPushMode::NotTrue)?;
                     pushed_not_true += 1;
                 }
-                let mut acc = match else_expr {
+                let mut result = match else_expr {
                     Some(e) => {
                         let ev = self.lower_single(e)?;
-                        self.coerce_val(&ev, out_dt)?
+                        Some(self.coerce_val(&ev, out_dt)?.reg)
                     }
-                    None => LoweredVal {
-                        reg: self.emit_null(target_lane)?,
-                        lane_ty: target_lane,
-                        data_type: out_dt.clone(),
-                    },
+                    None => None,
                 };
                 for _ in 0..pushed_not_true {
                     self.pop_mask();
                 }
-                for (cond_reg, then_reg) in branches.into_iter().rev() {
-                    acc = LoweredVal {
-                        reg: self.emit_select(cond_reg, then_reg, acc.reg, target_lane)?,
-                        lane_ty: target_lane,
-                        data_type: out_dt.clone(),
-                    };
+                for (cond, then_val) in branches.into_iter().rev() {
+                    result = Some(self.emit_select(cond, then_val, result, target_lane)?);
                 }
-                acc
+                LoweredVal {
+                    reg: result?,
+                    lane_ty: target_lane,
+                    data_type: out_dt.clone(),
+                }
             }
             _ => return None,
         };
