@@ -27,6 +27,7 @@ mod plan;
 
 use std::fmt;
 
+use crate::ColumnId;
 use crate::DataType;
 use crate::Expr;
 use crate::IrError;
@@ -98,6 +99,17 @@ pub enum VerifyErrorKind {
     SchemaNullability {
         index: usize,
         name: String,
+    },
+    /// A node schema contains a field with `ColumnId::UNBOUND`.
+    UnboundSchemaColumn {
+        index: usize,
+        name: String,
+    },
+    /// Two fields in the same node schema share a [`ColumnId`].
+    DuplicateSchemaColumnId {
+        index: usize,
+        name: String,
+        id: ColumnId,
     },
     InputWidth {
         input: usize,
@@ -190,6 +202,12 @@ impl fmt::Display for VerifyErrorKind {
                     "field {index} ({name}) is declared NOT NULL but derives nullable"
                 )
             }
+            Self::UnboundSchemaColumn { index, name } => {
+                write!(f, "field {index} ({name}) has unbound ColumnId")
+            }
+            Self::DuplicateSchemaColumnId { index, name, id } => {
+                write!(f, "field {index} ({name}) duplicates ColumnId {id}")
+            }
             Self::InputWidth {
                 input,
                 expected,
@@ -244,8 +262,7 @@ impl fmt::Display for PlanVerifyError {
 
 impl std::error::Error for PlanVerifyError {}
 
-/// A column reference that resolved by qualifier and name because no [`crate::ColumnId`]
-/// connects it to its input field.
+/// A correlated column reference recorded during bound-phase verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NameResolution {
     pub path: String,
@@ -255,7 +272,6 @@ pub struct NameResolution {
 /// Facts collected by a successful verification.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VerifyReport {
-    pub name_resolved: Vec<NameResolution>,
     /// Bound-phase references to the left input of an enclosing join (lateral) and outer
     /// references that bind to an enclosing query before its grouping, such as an outer
     /// aggregate argument. Decorrelation removes both; the optimized phase rejects them.
@@ -276,7 +292,7 @@ impl LogicalPlan {
     }
 
     /// Checks the structural invariants and re-derives the type of every typed expression
-    /// node with `oracle`. The report lists references that still resolve by name.
+    /// node with `oracle`.
     pub fn verify_with(
         &self,
         phase: Phase,

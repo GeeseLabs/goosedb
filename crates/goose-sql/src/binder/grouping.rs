@@ -480,7 +480,13 @@ impl Grouping {
             }
         }
         if let Some(&i) = self.expr_indices.get(&expr) {
-            let gid = group_ids.get(i).copied().unwrap_or(ColumnId::UNBOUND);
+            let gid = group_ids
+                .get(i)
+                .copied()
+                .filter(|id| id.is_bound())
+                .ok_or_else(|| {
+                    SqlError::internal(format!("Grouping key {i} is missing a bound ColumnId"))
+                })?;
             return Ok(col_with_id(
                 gid,
                 None,

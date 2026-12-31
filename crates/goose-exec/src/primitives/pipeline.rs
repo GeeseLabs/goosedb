@@ -357,13 +357,14 @@ impl PartialChunks {
         groups: usize,
     ) -> exn::Result<Self, ExecError> {
         let scratch = MemoryReservation::new(source.pool().cloned(), "FusedAggPartial");
-        Self::admit(plan, scratch, groups)
+        Self::admit(plan, scratch, groups, 0)
     }
 
     fn admit(
         plan: &FusedAggPlan,
         mut scratch: MemoryReservation,
         groups: usize,
+        prepaid: usize,
     ) -> exn::Result<Self, ExecError> {
         let schema = plan.agg_exec.partial_state_schema();
         let mut rows = groups.min(PARTIAL_CHUNK_GROUPS);
@@ -386,7 +387,7 @@ impl PartialChunks {
             let bytes = batch
                 .saturating_mul(2)
                 .saturating_add(rows.saturating_mul(routing));
-            match scratch.try_resize(bytes) {
+            match scratch.try_resize(bytes.saturating_sub(prepaid)) {
                 Ok(()) => break,
                 Err(err) if rows > 1 && err.code == ErrorCode::MemoryLimitExceeded => rows /= 2,
                 Err(err) => return Err(err),
@@ -431,10 +432,15 @@ impl PrimitiveMode {
     /// roll back the emitted groups and probe the remaining ones.
     pub(super) fn release_index(&mut self, charge: &mut MemoryReservation) {
         debug_assert_eq!(charge.bytes(), self.approx_memory_bytes());
+        charge.shrink(self.discard_index());
+        charge.flush_slack();
+    }
+
+    fn discard_index(&mut self) -> usize {
         match self {
-            Self::Global { .. } => charge.flush_slack(),
-            Self::Grouped64 { table, .. } => table.release_index(charge),
-            Self::Grouped128 { table, .. } => table.release_index(charge),
+            Self::Global { .. } => 0,
+            Self::Grouped64 { table, .. } => table.discard_index(),
+            Self::Grouped128 { table, .. } => table.discard_index(),
         }
     }
 
@@ -582,8 +588,7 @@ pub(crate) struct PrimitiveDriverInner {
 }
 
 impl PrimitiveDriverInner {
-    /// Only initial construction can ask other drivers for memory. A registered
-    /// driver already holds its own lock when resuming after an eviction.
+    /// Pass a cancellation check only when admission runs outside consumer locks.
     fn admit(
         plan: &FusedAggPlan,
         reservation: &mut MemoryReservation,
@@ -678,37 +683,29 @@ pub(crate) enum DriverStateKind {
     Failed(ExecError),
 }
 
+enum AfterSpill<'a, 'check> {
+    RetryTile,
+    Evict(Option<&'a mut SpillWork<'check>>),
+}
+
 impl DriverStateKind {
-    fn active(
-        &mut self,
-        plan: &FusedAggPlan,
-        charge: &mut MemoryReservation,
-    ) -> exn::Result<&mut PrimitiveDriverInner, ExecError> {
-        if matches!(self, Self::Evicted) {
-            *self = match PrimitiveDriverInner::admit(plan, charge, None) {
-                Ok(inner) => Self::Primitive(inner),
-                Err(error) => {
-                    *self = Self::Failed((*error).clone());
-                    return Err(error);
-                }
-            };
-        }
+    fn active(&mut self) -> &mut PrimitiveDriverInner {
         let Self::Primitive(inner) = self else {
-            unreachable!()
+            unreachable!("packed input requires an admitted driver")
         };
-        Ok(inner)
+        inner
     }
 
     /// Serialize from the packed table while its charge is still live. A write
     /// can fail after publishing frames, so a failed eviction cannot be retried.
     #[cold]
-    fn evict(
+    fn spill_all(
         &mut self,
         plan: &FusedAggPlan,
         charge: &mut MemoryReservation,
         spill: &AggSpillCoordinator,
         check: CheckCancelled<'_>,
-        mut work: Option<&mut SpillWork>,
+        after: AfterSpill<'_, '_>,
     ) -> exn::Result<(), ExecError> {
         let Self::Primitive(inner) = std::mem::replace(self, Self::Evicted) else {
             unreachable!()
@@ -720,11 +717,21 @@ impl DriverStateKind {
         } = inner;
         drop(regs);
         debug_assert!(mode.has_groups());
-        mode.release_index(charge);
-        // Reuse the register charge before competing with other drivers for
-        // scratch. A cancelled or failed write may have published a prefix.
+        // A local retry still owns its working set. Lend the retired index and
+        // registers to the writer without making them available to a sibling.
+        let (scratch, prepaid, retained, mut work) = match after {
+            AfterSpill::RetryTile => {
+                let prepaid = mode.discard_index() + register_charge.bytes();
+                let scratch = MemoryReservation::new(charge.pool().cloned(), "FusedAggPartial");
+                (scratch, prepaid, Some(register_charge), None)
+            }
+            AfterSpill::Evict(work) => {
+                mode.release_index(charge);
+                (register_charge, 0, None, work)
+            }
+        };
         let result = (|| {
-            let chunks = PartialChunks::admit(plan, register_charge, mode.num_groups())?;
+            let chunks = PartialChunks::admit(plan, scratch, mode.num_groups(), prepaid)?;
             let mut hashes = Vec::new();
             let local = work.is_none();
             mode.for_each_partial_chunk(plan, &chunks, check, |chunk| {
@@ -738,11 +745,21 @@ impl DriverStateKind {
             if local { check() } else { Ok(()) }
         })();
         drop(mode);
-        charge.clear();
-        if let Err(err) = &result {
-            *self = Self::Failed((**err).clone());
+        if let Err(err) = result {
+            charge.clear();
+            *self = Self::Failed((*err).clone());
+            return Err(err);
         }
-        result
+        if let Some(register_charge) = retained {
+            // The old table was at least as large as an empty one.
+            let next = PrimitiveDriverInner::new(plan, &plan.program, register_charge);
+            charge.shrink(charge.bytes() - next.mode.approx_memory_bytes());
+            charge.flush_slack();
+            *self = Self::Primitive(next);
+        } else {
+            charge.clear();
+        }
+        Ok(())
     }
 }
 
@@ -781,33 +798,41 @@ impl FusedAggDriver {
         }
     }
 
-    pub(crate) fn ingest(
+    fn lane_input(
+        &self,
+        batch: &RowVector,
+    ) -> exn::Result<Option<(HostBatchView, u64)>, ExecError> {
+        self.check_poison()?;
+        if batch.active_rows() == 0
+            || matches!(self.state, DriverStateKind::Fallback(_))
+            || !self.plan.program.matches_input(batch)
+        {
+            return Ok(None);
+        }
+        let t0_ns = self.plan.host.monotonic_ns();
+        Ok(
+            HostBatchView::from_row_vector(batch, Some(&self.plan.program.used_cols))
+                .map(|view| (view, t0_ns)),
+        )
+    }
+
+    fn ingest(
         &mut self,
         batch: RowVector,
+        lanes: Option<(HostBatchView, u64)>,
         flow_bytes: Option<u64>,
         check: CheckCancelled<'_>,
     ) -> exn::Result<(), ExecError> {
-        self.check_poison()?;
-        if batch.num_rows == 0 || batch.active_rows() == 0 {
-            return Ok(());
-        }
-
-        if matches!(self.state, DriverStateKind::Fallback(_))
-            || !self.plan.program.matches_input(&batch)
-        {
-            return self.ingest_fallback(batch, flow_bytes, check).map(|_| ());
-        }
-
-        let flow_active = crate::flow::is_active();
-        let global = &self.plan.host;
-        let t0_ns = global.monotonic_ns();
-
-        let Some(view) = HostBatchView::from_row_vector(&batch, Some(&self.plan.program.used_cols))
-        else {
+        let Some((view, t0_ns)) = lanes else {
+            if batch.active_rows() == 0 {
+                return Ok(());
+            }
             return self.ingest_fallback(batch, flow_bytes, check).map(|_| ());
         };
 
-        let mut inner = self.state.active(&self.plan, &mut self.reservation)?;
+        let flow_active = crate::flow::is_active();
+        let global = &self.plan.host;
+        let mut inner = self.state.active();
 
         let cols = view.cols_slice();
         let sel = view.sel_slice();
@@ -918,14 +943,14 @@ impl FusedAggDriver {
                         {
                             Ok(true) => continue,
                             Ok(false) => {
-                                self.state.evict(
+                                self.state.spill_all(
                                     &self.plan,
                                     &mut self.reservation,
                                     spill,
                                     check,
-                                    None,
+                                    AfterSpill::RetryTile,
                                 )?;
-                                inner = self.state.active(&self.plan, &mut self.reservation)?;
+                                inner = self.state.active();
                             }
                             Err(err) => {
                                 // A prefix of the frame may already be on disk.
@@ -1094,12 +1119,12 @@ impl FusedAggDriver {
         check: CheckCancelled<'_>,
         work: Option<&mut SpillWork>,
     ) -> exn::Result<(), ExecError> {
-        self.state.evict(
+        self.state.spill_all(
             &self.plan,
             &mut self.reservation,
             self.spill.as_deref().expect("registered spill coordinator"),
             check,
-            work,
+            AfterSpill::Evict(work),
         )
     }
 

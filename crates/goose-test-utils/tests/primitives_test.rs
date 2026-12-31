@@ -837,35 +837,53 @@ fn float32_keys_const_str_lane0_float_div_zero_and_utf8_alias_swap() {
 
 #[test]
 fn first_lane_fault_keeps_its_own_operator_and_operands() {
+    use ScalarValue::Decimal128;
+    use ScalarValue::Float64;
     use ScalarValue::Int64;
     use ScalarValue::Utf8;
     use goose_exec::expr_compile::ExprCompiler;
     use goose_exec::test_utils::primitives::lane_ir;
     use goose_ir::binary;
+    use goose_ir::cast;
     use goose_ir::lit;
 
-    let schema = Schema::from_fields([
+    // Each source starts with NULL. Only the second row can fail its cast.
+    let casts = [
+        (ScalarValue::UInt64(u64::MAX), DataType::Int64),
+        (ScalarValue::Float32(f32::NEG_INFINITY), DataType::Int64),
+        (Float64(f64::NAN), DataType::Int64),
+        (Float64(f64::INFINITY), DataType::Int64),
+        (Float64(9_223_372_036_854_775_808.0), DataType::Int64),
+        (Decimal128(9995, 5, 2), DataType::Decimal(3, 1)),
+        (
+            Decimal128(10i128.pow(38) - 1, 38, 0),
+            DataType::Decimal(38, 1),
+        ),
+    ];
+    let mut fields = vec![
         Field::new("x", DataType::Int64, false),
         Field::new("d", DataType::Int64, false),
         Field::new("s", DataType::Utf8, false),
-    ])
-    .with_global_ids();
-    let batch = goose_test_kit::fixtures::row_batch(
-        &schema,
-        &[
-            vec![Int64(i64::MIN), Int64(i64::MAX)],
-            vec![Int64(-1), Int64(0)],
-            vec![Utf8("long".into()), Utf8("ok".into())],
-        ],
-    );
+    ];
+    let mut columns = vec![
+        vec![Int64(i64::MIN), Int64(i64::MAX)],
+        vec![Int64(-1), Int64(0)],
+        vec![Utf8("long".into()), Utf8("ok".into())],
+    ];
+    let first_cast = fields.len();
+    for (i, (value, _)) in casts.iter().enumerate() {
+        fields.push(Field::nullable(format!("v{i}"), value.data_type()));
+        columns.push(vec![ScalarValue::Null(value.data_type()), value.clone()]);
+    }
+    let schema = Schema::from_fields(fields).with_global_ids();
+    let batch = goose_test_kit::fixtures::row_batch(&schema, &columns);
     let x = col(&schema, 0);
     let d = col(&schema, 1);
-    let diagnose = |mut lowerer: LaneLowerer| {
-        // A later instruction fails on both rows, even when the first fault
-        // was only on row 1. The union mask can no longer identify its lane.
-        lowerer
-            .lower_expr(&(x.clone() * lit(2_i64)), &schema)
-            .unwrap();
+    let cast_exprs = casts
+        .into_iter()
+        .enumerate()
+        .map(|(i, (_, target))| cast(col(&schema, first_cast + i), target));
+    let evaluate = |lowerer: LaneLowerer| {
         let program = lowerer.finish();
         let view = HostBatchView::from_row_vector(&batch, Some(&program.used_cols)).unwrap();
         let mut regs = TileRegisterFile::for_program(&program);
@@ -873,8 +891,18 @@ fn first_lane_fault_keeps_its_own_operator_and_operands() {
         let out = unsafe {
             lane_ir::eval_tile(&program, view.cols_slice(), &mut [], None, 0, 2, &mut regs)
         };
+        let error = out.sql_error(&program, &regs);
+        (out, error, regs)
+    };
+    let diagnose = |mut lowerer: LaneLowerer| {
+        // A later instruction fails on both rows, even when the first fault
+        // was only on row 1. The union mask can no longer identify its lane.
+        lowerer
+            .lower_expr(&(x.clone() * lit(2_i64)), &schema)
+            .unwrap();
+        let (out, error, _) = evaluate(lowerer);
         assert_eq!(out.error_mask, 0b11);
-        out.sql_error(&program, &regs)
+        error
     };
 
     for expr in [
@@ -893,11 +921,16 @@ fn first_lane_fault_keeps_its_own_operator_and_operands() {
             data_type: DataType::Int64,
         },
         x.clone() % d.clone(),
-        x.clone() / d,
-    ] {
+        x.clone() / d.clone(),
+        cast(x.clone(), DataType::UInt64),
+        cast(d.clone(), DataType::UInt64),
+    ]
+    .into_iter()
+    .chain(cast_exprs.clone())
+    {
         let mut lowerer = LaneLowerer::new(&schema);
         lowerer.lower_expr(&expr, &schema).unwrap();
-        let actual = diagnose(lowerer).expect("live arithmetic fault");
+        let actual = diagnose(lowerer).expect("live SQL fault");
         let expected = ExprCompiler::compile_one(&expr, &schema, None)
             .unwrap()
             .eval_one(&batch, None)
@@ -909,12 +942,34 @@ fn first_lane_fault_keeps_its_own_operator_and_operands() {
     let mut lowerer = LaneLowerer::new(&schema);
     lowerer.lower_str_key(&col(&schema, 2), &schema, 3).unwrap();
     assert!(diagnose(lowerer).is_none(), "packing must fall back");
+
+    // Integer widening can overflow on multiplication or in the subsequent
+    // precision check. Neither carries the source of an explicit decimal cast.
+    for expr in [
+        cast(x.clone(), DataType::Decimal(38, 38)),
+        cast(d.clone(), DataType::Decimal(1, 1)),
+    ] {
+        let mut lowerer = LaneLowerer::new(&schema);
+        lowerer.lower_expr(&expr, &schema).unwrap();
+        assert!(diagnose(lowerer).is_none(), "{expr:?}");
+    }
+
+    // Only NULL inputs survive the predicate. All failing casts are inactive.
     let mut lowerer = LaneLowerer::new(&schema);
     lowerer
-        .lower_expr(&goose_ir::cast(x.clone(), DataType::UInt64), &schema)
+        .lower_filter(&d.clone().eq(lit(-1_i64)), &schema)
         .unwrap();
-    assert!(
-        diagnose(lowerer).is_none(),
-        "cast diagnostics require replay"
-    );
+    for expr in cast_exprs {
+        lowerer.lower_expr(&expr, &schema).unwrap();
+    }
+    let (out, _, _) = evaluate(lowerer);
+    assert_eq!((out.active_mask, out.error_mask), (0b01, 0));
+
+    let mut lowerer = LaneLowerer::new(&schema);
+    let tolerant = lowerer
+        .lower_expr(&goose_ir::try_cast(d, DataType::UInt64), &schema)
+        .unwrap();
+    let (out, _, regs) = evaluate(lowerer);
+    assert_eq!(out.error_mask, 0);
+    assert_eq!(regs.valid[usize::from(tolerant.reg.0)], 0b10);
 }

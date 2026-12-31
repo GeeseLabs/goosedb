@@ -109,7 +109,7 @@ pub(crate) fn eval_cast64(
                 vmask &= !(1u64 << i);
             } else {
                 ctx.errors
-                    .record(i, vmask, KernelErrorKind::InvalidCast, None);
+                    .record(i, vmask, KernelErrorKind::InvalidCast, Some(d));
             }
         }
     }

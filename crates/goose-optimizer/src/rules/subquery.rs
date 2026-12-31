@@ -176,12 +176,15 @@ pub(crate) fn conditional(condition: Expr, yes: Expr, no: Expr) -> Expr {
 
 pub(crate) fn project(input: LogicalPlan, exprs: Vec<Expr>) -> Result<LogicalPlan, IrError> {
     let schema = input.schema_ref();
+    let mut seen_ids = std::collections::HashSet::with_capacity(exprs.len());
     let fields = exprs
         .iter()
         .map(|e| {
             let mut f = e.to_field(&schema)?;
-            if !f.id.is_bound() {
-                f = f.with_id(goose_ir::next_column_id());
+            if !f.id.is_bound() || !seen_ids.insert(f.id) {
+                let fresh = goose_ir::next_column_id();
+                seen_ids.insert(fresh);
+                f = f.with_id(fresh);
             }
             Ok(f)
         })

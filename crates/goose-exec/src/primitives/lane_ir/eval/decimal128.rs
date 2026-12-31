@@ -433,7 +433,7 @@ pub(crate) fn eval_scale128(
                 ctx.regs.lo[d][i] = 0;
                 ctx.regs.hi[d][i] = 0;
                 ctx.errors
-                    .record(i, vmask, KernelErrorKind::DecimalOverflow, None);
+                    .record(i, vmask, KernelErrorKind::DecimalOverflow, Some(d));
             }
         }
     }

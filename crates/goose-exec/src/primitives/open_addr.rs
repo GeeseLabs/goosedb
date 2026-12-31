@@ -388,11 +388,15 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
     /// Retire the lookup index before consuming this table in group order.
     /// The keys and NULL group remain valid for emission. No more probes,
     /// growth or rollbacks are possible once the index has been dropped.
-    pub(super) fn release_index(&mut self, charge: &mut MemoryReservation) {
+    pub(super) fn discard_index(&mut self) -> usize {
         let before = self.approx_memory_bytes();
         self.slots = GroupIndex::default();
         self.hashes = Vec::new();
-        charge.shrink(before - self.approx_memory_bytes());
+        before - self.approx_memory_bytes()
+    }
+
+    pub(super) fn release_index(&mut self, charge: &mut MemoryReservation) {
+        charge.shrink(self.discard_index());
         charge.flush_slack();
     }
 

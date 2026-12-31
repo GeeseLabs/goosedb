@@ -58,7 +58,7 @@ fn binary(left: &Field, op: BinaryOp, right: &Field, data_type: DataType) -> Exp
 
 /// Project one expression, declaring the schema field with the expression's stored type.
 fn project(expr: Expr) -> LogicalPlan {
-    let field = Field::new("x", expr.get_type(), true);
+    let field = Field::new("x", expr.get_type(), true).with_id(ColumnId(10));
     LogicalPlan::Project {
         input: Box::new(scan()),
         exprs: vec![expr],
@@ -170,7 +170,9 @@ impl OptimizerRule for StaleSchema {
         let stale = LogicalPlan::Project {
             input: Box::new(plan),
             exprs: vec![col_ref(&a)],
-            schema: Schema::new(vec![Field::new("a", DataType::Utf8, false)]),
+            schema: Schema::new(vec![
+                Field::new("a", DataType::Utf8, false).with_id(a.column_id()),
+            ]),
         };
         Ok((stale, true, None))
     }
@@ -198,7 +200,9 @@ fn debug_builds_name_the_rule_that_breaks_a_plan() {
 fn rule_subsets_may_keep_binder_only_expressions() {
     let [a, ..] = fields();
     let one = LogicalPlan::Values {
-        schema: Schema::new(vec![Field::new("v", DataType::Int64, false)]),
+        schema: Schema::new(vec![
+            Field::new("v", DataType::Int64, false).with_id(ColumnId(11)),
+        ]),
         rows: vec![vec![ScalarValue::Int64(1)]],
     };
     let plan = LogicalPlan::Filter {
@@ -375,7 +379,10 @@ fn rewrites_require_bound_references() {
     assert!(verify_plan_invariants(None, &grouped(99), Phase::Bound).is_err());
     for expr in [
         col_ref(&fields()[0].clone().with_id(ColumnId(99))),
+        goose_ir::col_typed(None, "a", DataType::Int64),
+        outer(0),
         outer(1),
+        nested(0),
         nested(99),
     ] {
         assert!(matches!(

@@ -390,9 +390,11 @@ fn failed_or_cancelled_fused_migration_never_publishes_partial_groups() {
                 err
             }
             Fault::DenyResume(held) => {
-                // A tile of distinct keys cannot fit in the minimum table.
-                // One byte retained by the writer prevents re-admission.
-                let err = sink.ingest(make_batch(0, 64), None).unwrap_err();
+                // An explicit eviction returns the full driver charge. One
+                // byte retained by the writer prevents the next admission.
+                sink.ingest(make_batch(0, 1), None).unwrap();
+                sink.flush_memory(&|| Ok(())).unwrap();
+                let err = sink.ingest(make_batch(1, 1), None).unwrap_err();
                 assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
                 assert!(err.message.contains("FusedPrimitivesAgg"), "{err}");
                 assert_eq!(pool.reserved_bytes(), 1);

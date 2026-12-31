@@ -32,6 +32,7 @@ pub(crate) use eval::eval_tile_masked;
 #[cfg(feature = "test-utils")]
 pub use eval::run_program_batch;
 use goose_function::FuncRegistry;
+use goose_function::FunctionError;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
@@ -258,6 +259,8 @@ pub enum LaneInst {
     Scale128 {
         dst: Reg,
         src: Reg,
+        /// Absent for the precision check following an integer widening.
+        from_precision: Option<u8>,
         from_scale: i8,
         to_scale: i8,
         max_precision: u8,
@@ -510,12 +513,12 @@ pub struct TileOutcome {
     pub error_mask: u64,
     /// First error kind encountered in this tile (if `error_mask != 0`).
     pub error_kind: KernelErrorKind,
-    // SSA destination and lane, only if the first fault came from 64-bit arithmetic.
-    first_arithmetic: Option<(Reg, u8)>,
+    // SSA destination and lane when the first fault retained its operands.
+    fault_witness: Option<(Reg, u8)>,
 }
 
 impl TileOutcome {
-    /// Recover the ordinary diagnostic for the first live arithmetic fault.
+    /// Recover the ordinary diagnostic for the first live arithmetic or cast fault.
     /// Call before reusing the registers, with the same checked program.
     #[cold]
     pub fn sql_error(
@@ -523,32 +526,45 @@ impl TileOutcome {
         program: &LaneProgram,
         regs: &TileRegisterFile,
     ) -> Option<exn::Exn<ExecError>> {
-        let (failed, lane) = self.first_arithmetic?;
+        let (failed, lane) = self.fault_witness?;
         if usize::from(failed.0) >= program.direct_fault_regs {
             return None;
         }
         let expected = match self.error_kind {
             KernelErrorKind::DivisionByZero => ErrorCode::DivisionByZero,
-            KernelErrorKind::Overflow => ErrorCode::Overflow,
+            KernelErrorKind::Overflow
+            | KernelErrorKind::InvalidCast
+            | KernelErrorKind::DecimalOverflow => ErrorCode::Overflow,
             _ => return None,
         };
 
         // A lowered register has a single definition. Masked branches cannot
         // overwrite its operands, even if the tile exits at a later EmitMask.
-        let operand = |reg: Reg| {
+        let lane = usize::from(lane);
+        let read = |reg: Reg| {
             let i = usize::from(reg.0);
             if regs.valid.get(i)? & (1_u64 << lane) == 0 {
                 return None;
             }
-            let bits = regs.lo.get(i)?[usize::from(lane)];
+            Some((i, regs.lo.get(i)?[lane]))
+        };
+        let operand = |reg| {
+            let (i, bits) = read(reg)?;
             let value = match program.reg_types.get(i)? {
                 LaneType::I64 => ScalarValue::Int64(bits as i64),
                 LaneType::U64 => ScalarValue::UInt64(bits),
+                // The ordinary Float32 cast also widens before rounding to an integer.
+                LaneType::F64 => ScalarValue::Float64(f64::from_bits(bits)),
                 _ => return None,
             };
             Some(Vector::new_constant(value, 1))
         };
         let registry = FuncRegistry::get();
+        let diagnostic = |result: exn::Result<Vector, FunctionError>| {
+            let err = result.err()?;
+            (err.code == expected).then(|| ExecError::from_function(err))
+        };
+        let cast = |arg: Vector, target| diagnostic(registry.eval_cast(&arg, None, &target));
         for inst in &program.insts {
             let (op, lhs, rhs) = match *inst {
                 LaneInst::Add64 { dst, lhs, rhs, .. } if dst == failed => (BinaryOp::Add, lhs, rhs),
@@ -562,10 +578,46 @@ impl TileOutcome {
                     (BinaryOp::Div, lhs, rhs)
                 }
                 LaneInst::Neg64 { dst, src, .. } if dst == failed => {
-                    let err = registry
-                        .eval_unary(UnaryOp::Neg, &operand(src)?, None, &DataType::Int64)
-                        .err()?;
-                    return (err.code == expected).then(|| ExecError::from_function(err));
+                    return diagnostic(registry.eval_unary(
+                        UnaryOp::Neg,
+                        &operand(src)?,
+                        None,
+                        &DataType::Int64,
+                    ));
+                }
+                LaneInst::Cast64 {
+                    dst,
+                    src,
+                    to,
+                    try_cast: false,
+                    ..
+                } if dst == failed => {
+                    let target = match to {
+                        LaneType::I64 => DataType::Int64,
+                        LaneType::U64 => DataType::UInt64,
+                        _ => return None,
+                    };
+                    return cast(operand(src)?, target);
+                }
+                LaneInst::Scale128 {
+                    dst,
+                    src,
+                    from_precision: Some(precision),
+                    from_scale,
+                    to_scale,
+                    max_precision,
+                } if dst == failed => {
+                    let (i, lo) = read(src)?;
+                    let coeff = Wide128 {
+                        lo,
+                        hi: regs.hi.get(i)?[lane],
+                    }
+                    .to_i128();
+                    let value = ScalarValue::Decimal128(coeff, precision, from_scale);
+                    return cast(
+                        Vector::new_constant(value, 1),
+                        DataType::Decimal(max_precision, to_scale),
+                    );
                 }
                 _ => continue,
             };
@@ -575,10 +627,7 @@ impl TileOutcome {
             } else {
                 left.data_type()
             };
-            let err = registry
-                .eval_binary(op, &left, &operand(rhs)?, None, &ty)
-                .err()?;
-            return (err.code == expected).then(|| ExecError::from_function(err));
+            return diagnostic(registry.eval_binary(op, &left, &operand(rhs)?, None, &ty));
         }
         None
     }

@@ -78,7 +78,7 @@ pub(crate) struct TileStepCtx<'a> {
 pub(super) struct TileErrors {
     mask: u64,
     kind: KernelErrorKind,
-    first_arithmetic: Option<(Reg, u8)>,
+    fault_witness: Option<(Reg, u8)>,
 }
 
 impl TileErrors {
@@ -88,9 +88,9 @@ impl TileErrors {
         lane: usize,
         valid: u64,
         kind: KernelErrorKind,
-        arithmetic_dst: Option<usize>,
+        witness_dst: Option<usize>,
     ) {
-        let witness = arithmetic_dst.map(|dst| (Reg(dst as u16), lane as u8));
+        let witness = witness_dst.map(|dst| (Reg(dst as u16), lane as u8));
         self.record_mask(valid & (1_u64 << lane), kind, witness);
     }
 
@@ -104,7 +104,7 @@ impl TileErrors {
         // The final union cannot identify the lane that set the first kind.
         if bits != 0 && self.mask == 0 {
             self.kind = kind;
-            self.first_arithmetic = witness;
+            self.fault_witness = witness;
         }
         self.mask |= bits;
     }
@@ -217,7 +217,7 @@ pub(crate) unsafe fn eval_tile_masked(
             active_mask: 0,
             error_mask: 0,
             error_kind: KernelErrorKind::None,
-            first_arithmetic: None,
+            fault_witness: None,
         };
     }
 
@@ -377,6 +377,7 @@ pub(crate) unsafe fn eval_tile_masked(
                 from_scale,
                 to_scale,
                 max_precision,
+                ..
             } => eval_scale128(&mut ctx, dst, src, (from_scale, to_scale), max_precision),
             LaneInst::Neg128 { dst, src } => eval_neg128(&mut ctx, dst, src),
             LaneInst::Cmp64 {
@@ -482,7 +483,7 @@ pub(crate) unsafe fn eval_tile_masked(
         active_mask: ctx.active_mask,
         error_mask: ctx.errors.mask,
         error_kind: ctx.errors.kind,
-        first_arithmetic: ctx.errors.first_arithmetic,
+        fault_witness: ctx.errors.fault_witness,
     }
 }
 

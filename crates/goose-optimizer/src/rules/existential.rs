@@ -240,10 +240,19 @@ fn summary(join: &LogicalPlan, expressions: &[Expr], schema: &Schema) -> Option<
     let aggs = vec![lo.clone(), hi.clone()];
     let lo_id = next_column_id();
     let hi_id = next_column_id();
+    let mut seen_ids = HashSet::with_capacity(keys.len() + 2);
     let mut fields = keys
         .iter()
-        .map(|e| e.to_field(&input.schema()))
-        .collect::<Result<Vec<_>, _>>()
+        .map(|e| {
+            let mut f = e.to_field(&input.schema())?;
+            if !f.column_id().is_bound() || !seen_ids.insert(f.column_id()) {
+                let fresh = next_column_id();
+                seen_ids.insert(fresh);
+                f = f.with_id(fresh);
+            }
+            Ok(f)
+        })
+        .collect::<Result<Vec<_>, goose_ir::IrError>>()
         .ok()?;
     let lo_field = lo.to_field(&input.schema()).ok()?.with_id(lo_id);
     let hi_field = hi.to_field(&input.schema()).ok()?.with_id(hi_id);
@@ -302,10 +311,19 @@ fn direct(p: &LogicalPlan) -> Option<LogicalPlan> {
                 return None;
             };
             let keys = on.iter().map(|(_, e)| e.clone()).collect::<Vec<_>>();
+            let mut seen_ids = HashSet::with_capacity(keys.len());
             let fields = keys
                 .iter()
-                .map(|e| e.to_field(&right.schema()))
-                .collect::<Result<Vec<_>, _>>()
+                .map(|e| {
+                    let mut f = e.to_field(&right.schema())?;
+                    if !f.column_id().is_bound() || !seen_ids.insert(f.column_id()) {
+                        let fresh = next_column_id();
+                        seen_ids.insert(fresh);
+                        f = f.with_id(fresh);
+                    }
+                    Ok(f)
+                })
+                .collect::<Result<Vec<_>, goose_ir::IrError>>()
                 .ok()?;
             let out_schema = Schema::new(fields);
             let compressed = summary(right, &keys, &out_schema)?;
