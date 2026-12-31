@@ -3384,8 +3384,6 @@ fn packed_to_row_store_transition_does_not_rebase_stale_adopted_slab() {
 #[test]
 fn string_arena_tracks_slice_ptr_without_per_row_upgrade_and_adopts_at_threshold() {
     use goose_exec::test_utils::operators::hash_agg::table::StringArena;
-    use goose_exec::test_utils::operators::hash_agg::table::store_str_view_with_base_paged;
-    use goose_exec::test_utils::operators::hash_agg::table::stored_view_bytes;
 
     let mut slab = Vec::new();
     let mut views = Vec::new();
@@ -3408,19 +3406,13 @@ fn string_arena_tracks_slice_ptr_without_per_row_upgrade_and_adopts_at_threshold
     );
     let mut stored = Vec::with_capacity(views.len());
     for (v, _) in &views {
-        stored.push(store_str_view_with_base_paged(
-            *v,
-            input_bufs.as_slice(),
-            None,
-            &mut arena,
-            64 * 1024,
-        ));
+        stored.push(arena.store_view_paged(*v, input_bufs.as_slice(), None, 64 * 1024));
     }
     assert!(
         !arena.adopted_inputs.is_empty(),
         "slab ({slab_bytes} B) must be adopted once copied bytes reach density threshold"
     );
     for (sv, (_, expected)) in stored.iter().zip(&views) {
-        assert_eq!(stored_view_bytes(sv, &arena), expected.as_bytes());
+        assert_eq!(arena.view_bytes(sv), expected.as_bytes());
     }
 }

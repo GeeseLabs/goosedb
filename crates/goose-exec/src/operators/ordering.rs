@@ -25,7 +25,7 @@ use goose_vector::Vector;
 use crate::error::ExecError;
 use crate::pool::MorselThreadPool;
 
-pub fn concat_batches(
+pub(crate) fn concat_batches(
     schema: Arc<Schema>,
     batches: &[RowVector],
     drivers: usize,
@@ -52,7 +52,7 @@ pub fn concat_batches(
 
 /// Sort row indices using the supplied total order. Parallel runs and merge
 /// stripes use one scratch index per row; a single run sorts in place.
-pub fn sort_row_indices<T: Copy + Send + Sync>(
+pub(crate) fn sort_row_indices<T: Copy + Send + Sync>(
     rows: &mut [T],
     drivers: usize,
     cmp: impl Fn(&T, &T) -> Ordering + Sync,
@@ -134,7 +134,7 @@ pub fn sql_cmp_f32(a: f32, b: f32) -> Ordering {
 }
 
 #[inline]
-pub fn encode_f64_ord(v: f64) -> u64 {
+pub(crate) fn encode_f64_ord(v: f64) -> u64 {
     crate::primitives::key_pack::KeyScalar::order_key(v)
 }
 
@@ -217,7 +217,11 @@ pub(crate) fn cmp_flat_nonnull(a: &FlatVector, ra: usize, b: &FlatVector, rb: us
 }
 
 #[inline]
-pub fn compare_scalars_with_sort(a: &ScalarValue, b: &ScalarValue, s: &SortExpr) -> Ordering {
+pub(crate) fn compare_scalars_with_sort(
+    a: &ScalarValue,
+    b: &ScalarValue,
+    s: &SortExpr,
+) -> Ordering {
     match (a.is_null(), b.is_null()) {
         (true, true) => Ordering::Equal,
         (true, false) => {
@@ -387,7 +391,7 @@ pub fn compare_vector_row_to_scalar(
 
 // Resolve the physical type once per key. Use the canonical SQL float contract:
 // signed zeros are peers, and all NaNs compare equal and greater than +inf.
-pub type Compare<'a> = Box<dyn Fn(usize, usize) -> Ordering + Sync + Send + 'a>;
+pub(crate) type Compare<'a> = Box<dyn Fn(usize, usize) -> Ordering + Sync + Send + 'a>;
 
 pub(crate) fn column_comparator(v: &FlatVector, asc: bool, nulls_first: bool) -> Compare<'_> {
     macro_rules! wrap {
@@ -460,7 +464,7 @@ pub(crate) fn column_comparator(v: &FlatVector, asc: bool, nulls_first: bool) ->
     }
 }
 
-pub fn comparator<'a>(keys: &'a [FlatVector], specs: &[SortExpr]) -> Compare<'a> {
+pub(crate) fn comparator<'a>(keys: &'a [FlatVector], specs: &[SortExpr]) -> Compare<'a> {
     let mut columns = keys
         .iter()
         .zip(specs)

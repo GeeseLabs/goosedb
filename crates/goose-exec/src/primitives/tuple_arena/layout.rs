@@ -85,6 +85,30 @@ impl RowColKind {
     }
 
     #[inline]
+    pub(crate) fn data_type(self) -> DataType {
+        match self {
+            Self::Null => DataType::Null,
+            Self::Boolean => DataType::Boolean,
+            Self::Int8 => DataType::Int8,
+            Self::Int16 => DataType::Int16,
+            Self::Int32 => DataType::Int32,
+            Self::Int64 => DataType::Int64,
+            Self::UInt8 => DataType::UInt8,
+            Self::UInt16 => DataType::UInt16,
+            Self::UInt32 => DataType::UInt32,
+            Self::UInt64 => DataType::UInt64,
+            Self::Float32 => DataType::Float32,
+            Self::Float64 => DataType::Float64,
+            Self::Date32 => DataType::Date32,
+            Self::TimestampMicros => DataType::TimestampMicros,
+            Self::Decimal128 { precision, scale } => DataType::Decimal(precision, scale),
+            Self::Utf8 => DataType::Utf8,
+            Self::Binary => DataType::Binary,
+            Self::Variant => DataType::Variant,
+        }
+    }
+
+    #[inline]
     pub(crate) fn slot_width(self, variant_width: usize) -> usize {
         match self {
             Self::Null => 0,

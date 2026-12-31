@@ -13,12 +13,16 @@
 // limitations under the License.
 
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use goose_ir::DataType;
 use goose_ir::ScalarValue;
+use goose_vector::Bitmap;
 use goose_vector::BloomFilter;
+use goose_vector::FlatVector;
 use goose_vector::RuntimeFilter;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
@@ -29,10 +33,6 @@ use goose_vector::runtime_filter::probe_mask_for_hash;
 
 use crate::MemoryPool;
 use crate::MemoryReservation;
-use crate::operators::hash_join::Arc;
-use crate::operators::hash_join::Bitmap;
-use crate::operators::hash_join::DataType;
-use crate::operators::hash_join::FlatVector;
 use crate::operators::hash_join::HashJoinTable;
 use crate::operators::hash_join::JoinType;
 use crate::operators::hash_join::lookup;

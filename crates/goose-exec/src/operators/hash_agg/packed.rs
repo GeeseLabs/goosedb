@@ -33,7 +33,9 @@ use crate::primitives::key_pack::KeyScalar;
 pub use crate::primitives::key_pack::Packed;
 pub use crate::primitives::key_pack::PackedLayout as Layout;
 pub use crate::primitives::key_pack::PackedWord as Word;
+#[cfg(feature = "test-utils")]
 pub use crate::primitives::key_pack::U192;
+#[cfg(feature = "test-utils")]
 pub use crate::primitives::key_pack::Words;
 use crate::primitives::key_pack::field_width;
 use crate::primitives::key_pack::fixed_bits;
@@ -274,6 +276,7 @@ impl Packed {
         batch
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn batch(
         tables: &[GenericAggTable],
         readers: &[KeyColReader<'_>],

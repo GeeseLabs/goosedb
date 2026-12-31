@@ -45,11 +45,11 @@ use crate::planner::cost::PhysicalCost;
 /// encode/decode vs `262.7 / 8 ≈ 33 us/MiB` for 8-core local scan throughput => `~24x`),
 /// while staying finite so disk-spill penalties (`spill_state_penalty_milli`) and large
 /// compute differences can still outweigh small exchanges.
-pub const PHYSICAL_EXCHANGE_WEIGHT: u128 = 24;
+pub(crate) const PHYSICAL_EXCHANGE_WEIGHT: u128 = 24;
 /// Unified scalar cost weight for operator work bytes (baseline scan-equivalent units).
-pub const PHYSICAL_WORK_WEIGHT: u128 = 1;
+pub(crate) const PHYSICAL_WORK_WEIGHT: u128 = 1;
 /// Unified scalar cost weight for retained operator state bytes (memory pressure tie-breaker).
-pub const PHYSICAL_STATE_WEIGHT: u128 = 1;
+pub(crate) const PHYSICAL_STATE_WEIGHT: u128 = 1;
 
 /// Empirically calibrated physical cost model weights.
 ///

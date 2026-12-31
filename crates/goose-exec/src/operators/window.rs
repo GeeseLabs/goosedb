@@ -12,15 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub mod frames;
-pub mod keys;
-pub mod ordered_prefix;
+pub(crate) mod frames;
+pub(crate) mod keys;
+pub(crate) mod ordered_prefix;
 mod ordered_prefix_packed;
 mod partition_sort;
 mod prefilter;
 mod segtree;
-pub mod spill;
-pub mod unordered;
+pub(crate) mod spill;
+pub(crate) mod unordered;
 
 use std::cmp::Ordering;
 use std::sync::Arc;

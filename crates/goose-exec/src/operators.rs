@@ -15,29 +15,29 @@
 //! Operator algorithms and state. The planner chooses an implementation,
 //! the engine drives it, and the kernels in `primitives/` process vector data.
 
-pub mod distinct;
+pub(crate) mod distinct;
 pub mod exchange;
-pub mod filter;
+pub(crate) mod filter;
 pub mod hash_agg;
 pub mod hash_join;
-pub mod limit;
-pub mod project;
+pub(crate) mod limit;
+pub(crate) mod project;
 pub mod sort;
 
-pub mod asof_join;
-pub mod ie_join;
+pub(crate) mod asof_join;
+pub(crate) mod ie_join;
 pub(crate) mod join_emit;
-pub mod merge_join;
+pub(crate) mod merge_join;
 pub(crate) mod not_in;
-pub mod ordered_agg;
-pub mod semi_filter;
+pub(crate) mod ordered_agg;
+pub(crate) mod semi_filter;
 pub mod subquery_join;
-pub mod witness;
-pub mod witness_groups;
+pub(crate) mod witness;
+pub(crate) mod witness_groups;
 
-pub mod expand;
-pub mod unnest;
-pub mod window;
+pub(crate) mod expand;
+pub(crate) mod unnest;
+pub(crate) mod window;
 
 pub mod ordering;
 

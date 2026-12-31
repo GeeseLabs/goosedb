@@ -60,7 +60,7 @@ pub use join::build_side::LeftBuild;
 pub use join::build_side::WitnessSpec;
 pub use join::can_partition_uncorrelated_mark_in;
 pub use join::distribution_keys;
-pub use join::is_unfiltered_membership;
+pub(crate) use join::is_unfiltered_membership;
 pub use join::keys as join_keys;
 pub(crate) use join::sorted::MergeJoinOrder;
 pub(crate) use join::sorted::SortedJoinPlan;

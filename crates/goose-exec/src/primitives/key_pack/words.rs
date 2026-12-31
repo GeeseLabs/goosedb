@@ -381,6 +381,7 @@ impl Packed {
         for_each_words!(&self.words, |w| w.len())
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

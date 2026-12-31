@@ -30,10 +30,16 @@ use goose_vector::StringViewBuilder;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
+use crate::error::ExecError;
 use crate::primitives::tuple_arena::arena::variant_bytes;
+use crate::primitives::tuple_arena::blocks::PagedRowBlocks;
 use crate::primitives::tuple_arena::layout::RowColKind;
+use crate::primitives::tuple_arena::layout::RowSlotLayout;
 use crate::primitives::tuple_arena::layout::read_string_view_at;
 use crate::primitives::tuple_arena::layout::slot_is_valid;
+
+/// Row-gather micro-block size: 64 row slots fit in L1d so all K column sweeps hit L1.
+const GATHER_BLOCK_SIZE: usize = 64;
 
 /// Column location and nullability metadata for [`ColumnGatherer`].
 #[derive(Clone, Copy)]
@@ -638,4 +644,159 @@ impl ColumnGatherer {
             Self::Variant { builder } => Vector::Flat(builder.try_finish()?),
         })
     }
+}
+
+/// Borrowed paged row-store backing shared by [`gather_row_range`] and [`gather_row_ids`].
+#[derive(Clone, Copy)]
+pub(crate) struct RowGatherSource<'a> {
+    pub(crate) rows: &'a PagedRowBlocks,
+    pub(crate) layout: &'a RowSlotLayout,
+    pub(crate) col_has_nulls: &'a [bool],
+    pub(crate) var_buffers: &'a Arc<Vec<StringBuffer>>,
+    pub(crate) variant_backing: VariantBacking<'a>,
+}
+
+/// Gathers a contiguous range `start..start + len` across every column of `src` into
+/// columnar output vectors (used by hash aggregation `RowTupleStore::emit_slice`).
+pub(crate) fn gather_row_range<const VALID_BIT_IS_ONE: bool>(
+    src: RowGatherSource<'_>,
+    start: usize,
+    len: usize,
+) -> exn::Result<Vec<Vector>, ExecError> {
+    let end = start + len;
+    let num_cols = src.layout.kinds.len();
+    let rw = src.rows.row_width();
+    let backing_slice = src.var_buffers.as_slice();
+    let mut out = Vec::with_capacity(num_cols);
+    for col_idx in 0..num_cols {
+        let kind = src.layout.kinds[col_idx];
+        let off = src.layout.col_offsets[col_idx];
+        let may_null = src.col_has_nulls[col_idx];
+        let mut gatherer = ColumnGatherer::new(kind, len, may_null, true);
+        let col = GatherColSpec {
+            slot: col_idx,
+            off,
+            nullable: may_null,
+        };
+        src.rows
+            .for_each_page_slice(start, end, |slice| {
+                gatherer.gather_contiguous_slice::<VALID_BIT_IS_ONE>(
+                    slice,
+                    rw,
+                    col,
+                    backing_slice,
+                    src.variant_backing,
+                )
+            })
+            .map_err(ExecError::from_vector)?;
+        out.push(
+            gatherer
+                .finish(src.var_buffers)
+                .map_err(ExecError::from_vector)?,
+        );
+    }
+    Ok(out)
+}
+
+/// Gathers selected `slots` for arbitrary `row_ids` (optionally containing `null_sentinel`)
+/// using 64-row L1-resident micro-blocks (used by hash join `TupleContainer::gather_columns`).
+pub(crate) fn gather_row_ids<const VALID_BIT_IS_ONE: bool>(
+    src: RowGatherSource<'_>,
+    slots: &[usize],
+    row_ids: &[u32],
+    null_sentinel: Option<u32>,
+    share_slabs: bool,
+) -> exn::Result<Vec<Vector>, ExecError> {
+    let n = row_ids.len();
+    if slots.is_empty() {
+        return Ok(Vec::new());
+    }
+    if n == 0 {
+        return Ok(slots
+            .iter()
+            .map(|&s| Vector::new_null(src.layout.kinds[s].data_type(), 0))
+            .collect());
+    }
+    if let Some(sentinel) = null_sentinel
+        && row_ids.iter().all(|&r| r == sentinel)
+    {
+        return Ok(slots
+            .iter()
+            .map(|&s| Vector::new_null(src.layout.kinds[s].data_type(), n))
+            .collect());
+    }
+
+    let has_sentinel = null_sentinel.is_some();
+    let mut outputs: Vec<ColumnGatherer> = slots
+        .iter()
+        .map(|&slot| {
+            ColumnGatherer::new(
+                src.layout.kinds[slot],
+                n,
+                has_sentinel || src.col_has_nulls[slot],
+                share_slabs,
+            )
+        })
+        .collect();
+    let col_offsets: Vec<usize> = slots.iter().map(|&s| src.layout.col_offsets[s]).collect();
+    let slot_nulls: Vec<bool> = slots.iter().map(|&s| src.col_has_nulls[s]).collect();
+    let var_bufs = src.var_buffers.as_slice();
+
+    if let Some(sentinel) = null_sentinel {
+        let mut row_ptrs: [Option<&[u8]>; GATHER_BLOCK_SIZE] = [None; GATHER_BLOCK_SIZE];
+        let mut base = 0usize;
+        while base < n {
+            let count = (n - base).min(GATHER_BLOCK_SIZE);
+            src.rows.resolve_opt_row_ptrs(
+                &row_ids[base..base + count],
+                sentinel,
+                &mut row_ptrs[..count],
+            );
+            let block = &row_ptrs[..count];
+            for ((out, &slot), &off) in outputs.iter_mut().zip(slots).zip(&col_offsets) {
+                out.gather_nullable_block::<VALID_BIT_IS_ONE>(
+                    block,
+                    slot,
+                    off,
+                    var_bufs,
+                    src.variant_backing,
+                )
+                .map_err(ExecError::from_vector)?;
+            }
+            base += count;
+        }
+    } else {
+        let mut row_ptrs: [&[u8]; GATHER_BLOCK_SIZE] = [&[]; GATHER_BLOCK_SIZE];
+        let mut base = 0usize;
+        while base < n {
+            let count = (n - base).min(GATHER_BLOCK_SIZE);
+            src.rows
+                .resolve_row_ptrs(&row_ids[base..base + count], &mut row_ptrs[..count]);
+            let block = &row_ptrs[..count];
+            for (((out, &slot), &off), &col_nullable) in outputs
+                .iter_mut()
+                .zip(slots)
+                .zip(&col_offsets)
+                .zip(&slot_nulls)
+            {
+                out.gather_dense_block::<VALID_BIT_IS_ONE>(
+                    block,
+                    GatherColSpec {
+                        slot,
+                        off,
+                        nullable: col_nullable,
+                    },
+                    var_bufs,
+                    src.variant_backing,
+                )
+                .map_err(ExecError::from_vector)?;
+            }
+            base += count;
+        }
+    }
+
+    outputs
+        .into_iter()
+        .map(|o| o.finish(src.var_buffers).map_err(ExecError::from_vector))
+        .collect()
 }

@@ -40,9 +40,7 @@ pub use crate::operators::sort::radix_kernels::radix_sort_u64;
 pub use crate::operators::sort::radix_kernels::radix_sort_u128;
 use crate::pool::MorselThreadPool;
 pub use crate::primitives::key_pack::ColEncoding;
-#[cfg(feature = "test-utils")]
-pub use crate::primitives::key_pack::ColKeyLayout;
-pub use crate::primitives::key_pack::KeyLayout;
+pub(crate) use crate::primitives::key_pack::KeyLayout;
 pub use crate::primitives::key_pack::MAX_KEY_BYTES;
 
 /// Minimum row count to launch parallel MSD scatter.

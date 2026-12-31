@@ -15,11 +15,11 @@
 //! Disk-backed window partitions. A skewed partition is externally ordered and
 //! evaluated with independently advancing cursors instead of loading it in RAM.
 
-pub mod extrema;
-pub mod frames;
-pub mod ordered;
-pub mod ranks;
-pub mod runs;
+pub(crate) mod extrema;
+pub(crate) mod frames;
+pub(crate) mod ordered;
+pub(crate) mod ranks;
+pub(crate) mod runs;
 
 use std::sync::atomic::AtomicBool;
 

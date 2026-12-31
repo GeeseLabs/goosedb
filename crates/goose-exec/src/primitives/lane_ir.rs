@@ -506,11 +506,6 @@ impl LaneProgram {
     }
 
     #[inline]
-    pub fn num_vec_regs(&self) -> usize {
-        self.vec_slot_types.len()
-    }
-
-    #[inline]
     pub(crate) fn vec_slot(&self, reg: Reg) -> usize {
         let slot = self.reg_vec_slot[reg.0 as usize];
         debug_assert_ne!(slot, u16::MAX, "register {reg:?} is not a vector register");

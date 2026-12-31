@@ -58,18 +58,14 @@ use crate::operators::hash_agg::table::SharedSlabs;
 use crate::operators::hash_agg::table::StringArena;
 use crate::operators::hash_agg::table::StringBuffer;
 use crate::operators::hash_agg::table::StringView;
-use crate::operators::hash_agg::table::VariantRef;
 use crate::operators::hash_agg::table::VariantSlice;
 use crate::operators::hash_agg::table::VariantVectorBuilder;
 use crate::operators::hash_agg::table::build_nulls_from_u8;
 use crate::operators::hash_agg::table::push_null_flag;
-use crate::operators::hash_agg::table::rebase;
-use crate::operators::hash_agg::table::store_str_bytes;
-use crate::operators::hash_agg::table::store_str_view_with_base;
-use crate::operators::hash_agg::table::stored_variant;
-use crate::operators::hash_agg::table::stored_view_bytes;
 use crate::primitives::key_pack::KeyScalar;
 use crate::primitives::key_pack::scalar_key_word;
+use crate::primitives::tuple_arena::eq_arena_views;
+use crate::primitives::tuple_arena::rebase_string_view as rebase;
 
 pub enum KeyColReader<'a> {
     Integer(&'a FlatVector),
@@ -358,9 +354,9 @@ impl StoredKeyCol {
                     return sv.is_null();
                 }
                 match sv {
-                    ScalarValue::Utf8(s) => stored_view_bytes(&views[gid], arena) == s.as_bytes(),
-                    ScalarValue::Binary(b) => stored_view_bytes(&views[gid], arena) == b,
-                    ScalarValue::Variant(v) => stored_variant(&views[gid], arena) == v.as_ref(),
+                    ScalarValue::Utf8(s) => arena.view_bytes(&views[gid]) == s.as_bytes(),
+                    ScalarValue::Binary(b) => arena.view_bytes(&views[gid]) == b,
+                    ScalarValue::Variant(v) => arena.view_variant(&views[gid]) == v.as_ref(),
                     _ => false,
                 }
             }
@@ -384,18 +380,18 @@ impl StoredKeyCol {
                         nulls,
                     } => nulls
                         .is_none_or(|b| b.is_set(row))
-                        .then(|| store_str_view_with_base(src[row], buffers, None, arena)),
+                        .then(|| arena.store_view(src[row], buffers, None)),
                     KeyColReader::Variant {
                         slices,
                         arena: bytes,
                         nulls,
                     } => nulls
                         .is_none_or(|b| b.is_set(row))
-                        .then(|| store_str_bytes(slices[row].as_bytes(bytes), arena)),
+                        .then(|| arena.store_bytes(slices[row].as_bytes(bytes))),
                     KeyColReader::Const(v) => match v {
-                        ScalarValue::Utf8(s) => Some(store_str_bytes(s.as_bytes(), arena)),
-                        ScalarValue::Binary(b) => Some(store_str_bytes(b, arena)),
-                        ScalarValue::Variant(v) => Some(store_str_bytes(v.as_bytes(), arena)),
+                        ScalarValue::Utf8(s) => Some(arena.store_bytes(s.as_bytes())),
+                        ScalarValue::Binary(b) => Some(arena.store_bytes(b)),
+                        ScalarValue::Variant(v) => Some(arena.store_bytes(v.as_bytes())),
                         _ => None,
                     },
                     _ => unreachable!(),
@@ -405,15 +401,8 @@ impl StoredKeyCol {
             }
         }
     }
-    #[inline]
-    fn eq_with<'a>(
-        &'a self,
-        gid: usize,
-        other: &'a Self,
-        o_gid: usize,
-        bytes_a: impl FnOnce(&'a StringView, &'a StringArena) -> &'a [u8],
-        bytes_b: impl FnOnce(&'a StringView, &'a StringArena) -> &'a [u8],
-    ) -> bool {
+
+    pub(crate) fn eq_stored(&self, gid: usize, other: &Self, o_gid: usize) -> bool {
         match (self, other) {
             (Self::Fixed { values: a, .. }, Self::Fixed { values: b, .. }) => {
                 a.word(gid) == b.word(o_gid)
@@ -440,30 +429,12 @@ impl StoredKeyCol {
                     return an == bn;
                 }
                 if *dt == DataType::Variant {
-                    return VariantRef::from_bytes(bytes_a(&va[gid], aa))
-                        .expect("stored group key contains valid Variant bytes")
-                        == VariantRef::from_bytes(bytes_b(&vb[o_gid], ab))
-                            .expect("stored group key contains valid Variant bytes");
+                    return aa.view_variant(&va[gid]) == ab.view_variant(&vb[o_gid]);
                 }
-                let sa = va[gid];
-                let sb = vb[o_gid];
-                if sa.len != sb.len || sa.prefix_bytes() != sb.prefix_bytes() {
-                    return false;
-                }
-                if sa.is_inline() {
-                    sa.eq_inline(&sb)
-                } else {
-                    let a = bytes_a(&va[gid], aa);
-                    let b = bytes_b(&vb[o_gid], ab);
-                    a.as_ptr() == b.as_ptr() || a == b
-                }
+                eq_arena_views(va[gid], aa, vb[o_gid], ab)
             }
             _ => false,
         }
-    }
-
-    pub(crate) fn eq_stored(&self, gid: usize, other: &Self, o_gid: usize) -> bool {
-        self.eq_with(gid, other, o_gid, stored_view_bytes, stored_view_bytes)
     }
 
     pub(crate) fn push_from_stored(&mut self, other: &Self, o_gid: usize, base: u32) {

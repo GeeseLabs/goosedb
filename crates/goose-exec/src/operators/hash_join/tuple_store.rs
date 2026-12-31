@@ -19,9 +19,6 @@
 //! batches stream into bounded pages without a full-table columnar concat and probe hits
 //! scatter all requested build columns from L1-resident row slots.
 
-mod gather;
-mod pack;
-
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -36,38 +33,42 @@ use goose_vector::StringView;
 use goose_vector::Vector;
 use parking_lot::RwLock;
 
-use self::pack::PackColSpec;
-use self::pack::PagePackDest;
-use self::pack::SharedVarMap;
-use self::pack::SrcRows;
-use self::pack::VarHeapBuilder;
-use self::pack::VariantHeapBuilder;
-use self::pack::pack_column_into_page;
-use self::pack::rebase_local_page_heaps;
-use self::pack::register_shared_var_buffers;
 use crate::error::ExecError;
 use crate::memory_pool::SharedSlabs;
+use crate::operators::hash_join::NULL_ROW_SENTINEL;
 use crate::pool::MorselThreadPool;
+use crate::primitives::tuple_arena::LOCAL_VAR_BUF_FLAG;
+use crate::primitives::tuple_arena::PackColSpec;
+use crate::primitives::tuple_arena::PagePackDest;
 use crate::primitives::tuple_arena::PagedRowBlocks;
+use crate::primitives::tuple_arena::PagedRowGeometry;
 pub(crate) use crate::primitives::tuple_arena::RowColKind as ColKind;
+use crate::primitives::tuple_arena::RowGatherSource;
 use crate::primitives::tuple_arena::RowSlotLayout;
+use crate::primitives::tuple_arena::SharedVarMap;
+use crate::primitives::tuple_arena::SrcRows;
+use crate::primitives::tuple_arena::TupleArena;
+use crate::primitives::tuple_arena::VariantBacking;
 use crate::primitives::tuple_arena::buffer_bytes;
-use crate::primitives::tuple_arena::layout::PagedRowGeometry;
+use crate::primitives::tuple_arena::gather_row_ids;
+use crate::primitives::tuple_arena::pack_column_into_page;
 use crate::primitives::tuple_arena::paged_bytes_allocated;
 use crate::primitives::tuple_arena::read_bit as is_valid_bit;
+use crate::primitives::tuple_arena::rebase_local_page_heaps;
+use crate::primitives::tuple_arena::register_shared_var_buffers;
+use crate::primitives::tuple_arena::shareable_var_buffers;
 
-/// Sparse dictionary slabs above this size are repacked instead of retained whole.
-pub(crate) const SPARSE_DICT_SLAB_LIMIT: usize = 64 * 1024;
 /// Minimum total rows before engaging parallel page-sharded packing.
 const PARALLEL_PACK_MIN_ROWS: usize = 16_384;
 
 const _: () = assert!(std::mem::size_of::<BinaryView>() == 16);
 
-/// Physical row-slot layout for `TupleContainer`, pairing its logical [`Schema`] with a
-/// shared [`RowSlotLayout`] in schema order.
+type VarHeapBuilder = TupleArena<StringBuffer>;
+type VariantHeapBuilder = TupleArena<Vec<u8>>;
+
+/// Physical row-slot layout for `TupleContainer`, wrapping a schema-order [`RowSlotLayout`].
 #[derive(Clone, Debug)]
 pub(crate) struct TupleLayout {
-    pub(crate) schema: Arc<Schema>,
     pub(crate) slots: RowSlotLayout,
     pub(crate) geom: PagedRowGeometry,
     pub(crate) has_string_cols: bool,
@@ -84,11 +85,10 @@ impl std::ops::Deref for TupleLayout {
 }
 
 impl TupleLayout {
-    pub(crate) fn new(schema: Arc<Schema>) -> Self {
+    pub(crate) fn new(schema: &Schema) -> Self {
         let (slots, geom, has_string_cols, has_variant_cols) =
             RowSlotLayout::in_order(schema.fields.iter().map(|f| &f.data_type));
         Self {
-            schema,
             slots,
             geom,
             has_string_cols,
@@ -100,36 +100,6 @@ impl TupleLayout {
     #[inline]
     pub(crate) fn fixed_bytes(&self, num_rows: usize) -> usize {
         num_rows.saturating_mul(self.geom.row_width)
-    }
-}
-
-/// Returns the backing `StringBuffer` slice when `col` is eligible for zero-copy slab sharing
-/// rather than repacking (single source of truth for both estimation and buffer registration).
-pub(crate) fn shareable_var_buffers(
-    col: &Vector,
-    active: usize,
-    filtered_sparse: bool,
-) -> Option<&[StringBuffer]> {
-    match col {
-        Vector::Flat(FlatVector::Utf8 { buffers, .. } | FlatVector::Binary { buffers, .. }) => {
-            let slab_bytes: usize = buffers.iter().map(|b| b.len()).sum();
-            (!(filtered_sparse && slab_bytes > SPARSE_DICT_SLAB_LIMIT))
-                .then_some(buffers.as_slice())
-        }
-        Vector::Dictionary(dict) => match dict.values.as_ref() {
-            FlatVector::Utf8 { views, buffers, .. } => {
-                let slab_bytes: usize = buffers.iter().map(|b| b.len()).sum();
-                (!(slab_bytes > SPARSE_DICT_SLAB_LIMIT && active < views.len()))
-                    .then_some(buffers.as_slice())
-            }
-            FlatVector::Binary { views, buffers, .. } => {
-                let slab_bytes: usize = buffers.iter().map(|b| b.len()).sum();
-                (!(slab_bytes > SPARSE_DICT_SLAB_LIMIT && active < views.len()))
-                    .then_some(buffers.as_slice())
-            }
-            _ => None,
-        },
-        Vector::Constant(_) | Vector::Flat(_) => None,
     }
 }
 
@@ -328,7 +298,7 @@ impl TupleContainer {
         extract_keys: &[usize],
         drivers: usize,
     ) -> exn::Result<(Self, Vec<Vec<Vector>>), ExecError> {
-        let layout = TupleLayout::new(kept_schema);
+        let layout = TupleLayout::new(&kept_schema);
         let non_empty: Vec<RowVector> = batches
             .into_iter()
             .filter(|b| b.active_rows() > 0)
@@ -359,8 +329,13 @@ impl TupleContainer {
             ));
         }
 
-        let (mut shared_var_buffers, var_maps) =
-            register_shared_var_buffers(&non_empty, kept_orig, &layout)?;
+        let (mut shared_var_buffers, var_maps) = register_shared_var_buffers(
+            &non_empty,
+            kept_orig,
+            &layout.kinds,
+            layout.has_string_cols,
+            LOCAL_VAR_BUF_FLAG,
+        )?;
         let shared_var_count = shared_var_buffers.len();
 
         let num_pages = total_rows.div_ceil(layout.geom.rows_per_page);
@@ -491,7 +466,8 @@ impl TupleContainer {
                 .map_err(|_| ExecError::overflow("Too many variant build heap pages"))?;
             rebase_local_page_heaps(
                 &mut part.pages,
-                &layout,
+                &layout.slots,
+                layout.geom.row_width,
                 has_local_var,
                 var_base,
                 variant_base,
@@ -574,7 +550,14 @@ impl TupleContainer {
         if !local_var.is_empty() {
             let var_base = u32::try_from(shared_var_buffers.len())
                 .map_err(|_| ExecError::overflow("Too many variable-length build heap pages"))?;
-            rebase_local_page_heaps(&mut pages, &layout, true, var_base, 0);
+            rebase_local_page_heaps(
+                &mut pages,
+                &layout.slots,
+                layout.geom.row_width,
+                true,
+                var_base,
+                0,
+            );
             shared_var_buffers.extend(local_var);
         }
         let rows = PagedRowBlocks::from_pages(layout.geom, pages, total_rows);
@@ -589,6 +572,39 @@ impl TupleContainer {
             },
             key_cols,
         ))
+    }
+
+    pub(crate) fn gather_column(
+        &self,
+        slot: usize,
+        row_ids: &[u32],
+        has_null_sentinel: bool,
+        share_slabs: bool,
+    ) -> exn::Result<Vector, ExecError> {
+        let mut out = self.gather_columns(&[slot], row_ids, has_null_sentinel, share_slabs)?;
+        Ok(out.pop().expect("single gathered column"))
+    }
+
+    pub(crate) fn gather_columns(
+        &self,
+        slots: &[usize],
+        row_ids: &[u32],
+        has_null_sentinel: bool,
+        share_slabs: bool,
+    ) -> exn::Result<Vec<Vector>, ExecError> {
+        gather_row_ids::<true>(
+            RowGatherSource {
+                rows: &self.rows,
+                layout: &self.layout.slots,
+                col_has_nulls: &self.col_has_nulls,
+                var_buffers: &self.var_buffers,
+                variant_backing: VariantBacking::IndexedPages(self.variant_buffers.as_slice()),
+            },
+            slots,
+            row_ids,
+            has_null_sentinel.then_some(NULL_ROW_SENTINEL),
+            share_slabs,
+        )
     }
 
     pub(crate) fn approx_memory_bytes(&self) -> usize {

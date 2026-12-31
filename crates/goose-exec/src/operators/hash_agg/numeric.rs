@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub mod variance;
+pub(crate) mod variance;
 pub(crate) mod wide_decimal;
 
 use std::ops::Range;
@@ -503,6 +503,7 @@ impl NumericAcc {
         })
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn push(&mut self) {
         self.update_groups(FixedGroups::Push);
     }

@@ -14,27 +14,147 @@
 
 //! Per-driver sinks and the merge of their results into one global sink result.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use fastant::Instant;
 use goose_ir::Schema;
+use goose_ir::SinkSpec;
+use goose_ir::SortExpr;
+use goose_vector::SinkDriverWriter;
+use goose_vector::SinkRuntime;
 use parking_lot::Mutex;
 
 use crate::engine::ExecutionContext;
 use crate::engine::grouping::partial::DriverPartialAgg;
+use crate::engine::grouping::partial::PartialSink;
 use crate::engine::grouping::sink::AggregateSink;
-use crate::engine::pipeline::PipelineSinkKind;
 use crate::engine::pipeline::scheduling::run_driver_tasks;
+use crate::engine::pull::PhysicalPullSink;
 use crate::engine::steps::DriverSink;
+use crate::engine::steps::ForwardBatch;
 use crate::engine::steps::GlobalSinkResult;
 use crate::engine::steps::StreamStep;
 use crate::error::ExecError;
 use crate::metrics::OperatorMetrics;
+use crate::operators::hash_agg::HashAggExec;
+use crate::operators::hash_agg::spill::AggSpillCoordinator;
+use crate::operators::hash_join::spill::GraceBuildCollector;
+use crate::operators::hash_join::spill::GracePartitionWriters;
 use crate::operators::sort::LocalSortState;
 use crate::operators::sort::LocalTopNState;
 use crate::operators::sort::SortPrograms;
+use crate::operators::sort::TopNCutoff;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
+use crate::stage::StageShuffleSink;
+
+/// A global TopN consuming a pipeline: the rows it keeps, their order, and the primary-key
+/// cutoff its drivers share with the pipeline's scan.
+#[derive(Clone, Copy)]
+pub struct Rank<'a> {
+    pub(crate) fetch: usize,
+    pub(crate) order: &'a [SortExpr],
+    pub(crate) cutoff: Option<&'a Arc<TopNCutoff>>,
+}
+
+#[derive(Clone)]
+pub enum PipelineSinkKind<'a> {
+    Branch {
+        push: &'a ForwardBatch<'a>,
+        target: &'a PipelineSinkKind<'a>,
+        done: &'a (dyn Fn() -> bool + Sync),
+        flush: &'a (dyn Fn() -> exn::Result<(), ExecError> + Sync),
+        ordered: bool,
+    },
+    Stream(&'a dyn StageShuffleSink),
+    Pull(&'a PhysicalPullSink),
+    GracePull(&'a PhysicalPullSink),
+
+    Collect,
+    SpillBoundary,
+    WindowInput(
+        Arc<OperatorMetrics>,
+        Option<crate::operators::window::RankPrefix>,
+    ),
+
+    HashAgg {
+        exec: Arc<HashAggExec>,
+        spill: Option<Arc<AggSpillCoordinator>>,
+        lanes: Option<Arc<crate::primitives::pipeline::FusedAggPlan>>,
+    },
+    HashAggStreamingPartial(Arc<HashAggExec>, PartialSink<'a>),
+
+    TopN(
+        usize,
+        Arc<Schema>,
+        Arc<SortPrograms>,
+        Arc<OperatorMetrics>,
+        Option<Arc<TopNCutoff>>,
+    ),
+    Sort(Arc<Schema>, Arc<SortPrograms>, Arc<OperatorMetrics>),
+
+    Witness(&'a crate::engine::witness::CandidateIndex),
+    GraceBuild(Arc<GraceBuildCollector>),
+    GracePartition(Arc<GracePartitionWriters>),
+
+    TableSink {
+        runtime: Arc<dyn SinkRuntime>,
+        spec: Arc<SinkSpec>,
+        input_schema: Arc<Schema>,
+
+        staging_dir: PathBuf,
+        worker_id: usize,
+        shared_writer: Option<Arc<Mutex<Box<dyn SinkDriverWriter>>>>,
+        metrics: Arc<OperatorMetrics>,
+    },
+}
+
+impl PipelineSinkKind<'_> {
+    pub(crate) fn branch_done(&self) -> bool {
+        matches!(self, Self::Branch { done, .. } if done())
+    }
+
+    pub(crate) fn branch_ordered(&self) -> bool {
+        match self {
+            Self::Branch { ordered: true, .. } => true,
+            Self::Branch { target, .. } => target.branch_ordered(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn target(&self) -> &Self {
+        match self {
+            Self::Branch { target, .. } => target.target(),
+            _ => self,
+        }
+    }
+
+    pub(crate) fn supports_parallel_unmatched(&self) -> bool {
+        match self.target() {
+            Self::HashAgg { exec, .. } | Self::HashAggStreamingPartial(exec, _) => exec
+                .agg_specs
+                .iter()
+                .all(|spec| spec.capabilities().radix_stage_final),
+            Self::Collect
+            | Self::SpillBoundary
+            | Self::WindowInput(..)
+            | Self::Sort(..)
+            | Self::TopN(..)
+            | Self::Witness(..)
+            | Self::GraceBuild(..)
+            | Self::GracePartition(..) => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn can_flush_memory(&self) -> bool {
+        matches!(
+            self.target(),
+            Self::HashAggStreamingPartial(..) | Self::HashAgg { spill: Some(_), .. }
+        )
+    }
+}
 
 pub(crate) fn topn_state(
     fetch: usize,

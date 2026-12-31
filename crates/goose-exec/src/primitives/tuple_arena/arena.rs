@@ -204,6 +204,15 @@ impl TupleArena<StringBuffer> {
         view.as_bytes(&self.buffers)
     }
 
+    #[inline]
+    pub(crate) fn view_variant<'a>(
+        &'a self,
+        view: &'a StringView,
+    ) -> goose_ir::variant::VariantRef<'a> {
+        goose_ir::variant::VariantRef::from_bytes(self.view_bytes(view))
+            .expect("stored tuple arena view contains valid Variant bytes")
+    }
+
     pub fn allocated_bytes(&self, slabs: &mut SharedSlabs) -> usize {
         self.tail.capacity()
             + self.buffers.capacity() * size_of::<StringBuffer>()

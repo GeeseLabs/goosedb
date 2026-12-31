@@ -50,7 +50,7 @@ use crate::engine::pipeline::scan_bloom::BloomFilteredTableSource;
 use crate::engine::pipeline::scan_bloom::CompiledScanBloom;
 pub use crate::engine::pipeline::scan_bloom::runtime_filter_from_scan_key_set;
 pub use crate::engine::pipeline::scan_bloom::utf8_runtime_filter_from_scan_bloom;
-pub use crate::engine::pipeline::scan_topn::ScanTopN;
+pub(crate) use crate::engine::pipeline::scan_topn::ScanTopN;
 use crate::engine::pipeline::sorted_join_source::build_asof_source;
 use crate::engine::pipeline::union::execute_filtered_union;
 use crate::engine::steps::PipelineSource;
@@ -216,7 +216,7 @@ const MAX_WHOLE_FILE_SKEW: u128 = 2;
 /// so the owners partition the files. Declines a listing with fewer files than workers,
 /// which would leave a worker idle, or with a file larger than `MAX_WHOLE_FILE_SKEW`
 /// workers' average share.
-pub fn owned_whole_files(
+pub(crate) fn owned_whole_files(
     files: &[(&str, u64)],
     ring: &[u64],
     shard: usize,
@@ -383,7 +383,7 @@ impl MorselCursor for LeasedFileCursor {
     }
 }
 
-pub fn build_scan_source(
+pub(crate) fn build_scan_source(
     spec: &TableScanSpec,
     steps: &mut Vec<StreamStep>,
     mut runtime_filters: Vec<RuntimeFilter>,

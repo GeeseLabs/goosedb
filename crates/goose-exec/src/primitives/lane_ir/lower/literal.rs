@@ -17,9 +17,9 @@
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 
-use super::LaneLowerer;
-use super::LoweredVal;
 use crate::primitives::lane_ir::LaneType;
+use crate::primitives::lane_ir::lower::LaneLowerer;
+use crate::primitives::lane_ir::lower::LoweredVal;
 use crate::primitives::span::Wide128;
 
 impl LaneLowerer {

@@ -26,7 +26,7 @@ use crate::operators::hash_agg::table;
 use crate::operators::hash_agg::table::KeyColReader;
 use crate::operators::hash_agg::table::ResolvedKeyVec;
 use crate::operators::hash_agg::table::StoredKeyCol;
-use crate::operators::hash_agg::table::eq_stored_str_view;
+use crate::primitives::tuple_arena::eq_view_against_buffers;
 pub fn batch(
     table: &mut GenericAggTable,
     readers: &[KeyColReader<'_>],
@@ -165,7 +165,7 @@ pub fn compare<C: Candidates>(
                 nulls: valid,
             },
         ) => fixed!(has_null, nulls, valid, |g: usize, r: usize| {
-            eq_stored_str_view(views[g], arena, src[r], buffers.as_slice())
+            eq_view_against_buffers(views[g], arena, src[r], buffers.as_slice())
         }),
         (
             StoredKeyCol::Bytes {
@@ -181,8 +181,7 @@ pub fn compare<C: Candidates>(
                 nulls: valid,
             },
         ) => fixed!(has_null, nulls, valid, |g: usize, r: usize| {
-            crate::operators::hash_agg::table::stored_variant(&views[g], stored)
-                == slices[r].as_variant(arena)
+            stored.view_variant(&views[g]) == slices[r].as_variant(arena)
         }),
         (_, KeyColReader::Const(v)) => candidates.retain(|g, _| col.eq_scalar(g, v)),
 

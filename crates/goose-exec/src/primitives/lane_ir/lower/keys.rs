@@ -17,9 +17,6 @@
 
 use goose_ir::DataType;
 
-use super::LaneLowerer;
-use super::LaneRegion;
-use super::LoweredVal;
 use crate::expr_compile::dag::Op;
 use crate::primitives::hash::DEFAULT_HASH_SEED;
 use crate::primitives::key_pack::KeyPackLayout;
@@ -29,6 +26,9 @@ use crate::primitives::lane_ir::LaneInst;
 use crate::primitives::lane_ir::LaneType;
 use crate::primitives::lane_ir::Reg;
 use crate::primitives::lane_ir::TileRegisterFile;
+use crate::primitives::lane_ir::lower::LaneLowerer;
+use crate::primitives::lane_ir::lower::LaneRegion;
+use crate::primitives::lane_ir::lower::LoweredVal;
 
 /// A partial frame stores the bound key results in its leading columns.
 pub(in crate::primitives) enum KeySource<'a, 'b> {

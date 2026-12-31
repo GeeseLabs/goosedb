@@ -21,23 +21,23 @@
 //!   `update` folds input batches into it and `emit` produces its output columns.
 //! - `columnar` groups the typed columns of one operator into `ColumnarAccs`.
 
-pub mod columnar;
-pub mod emit;
+pub(crate) mod columnar;
+pub(crate) mod emit;
 pub(crate) mod partial_state;
-pub mod scalar;
-pub mod spec;
-pub mod typed;
-pub mod update;
+pub(crate) mod scalar;
+pub(crate) mod spec;
+pub(crate) mod typed;
+pub(crate) mod update;
 
-pub use columnar::ColumnarAccs;
+pub(crate) use columnar::ColumnarAccs;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_vector::Bitmap;
 use goose_vector::MutableBitmap;
-pub use scalar::AggSlot;
-pub use scalar::DecimalAverage;
+pub(crate) use scalar::AggSlot;
+pub(crate) use scalar::DecimalAverage;
 pub use spec::AggSpec;
-pub use typed::TypedAccCol;
+pub(crate) use typed::TypedAccCol;
 
 use crate::error::ExecError;
 use crate::operators::ordering::sql_cmp_f64;

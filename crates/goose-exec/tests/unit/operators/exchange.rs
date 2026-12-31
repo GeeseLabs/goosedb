@@ -375,7 +375,7 @@ fn concurrent_exchange_writers_reuse_in_list_matcher() {
             .partition_batch_compiled(batch, 4, &Default::default(), &|| Ok(()))
             .unwrap();
         assert_eq!(shards.len(), 1);
-        exchange.keys[0].compiled().unwrap()
+        exchange.keys()[0].compiled().unwrap()
     });
     assert!(programs.iter().all(|p| std::ptr::eq(*p, programs[0])));
     assert_eq!(pool.reserved_bytes(), programs[0].approx_memory_bytes());
@@ -419,7 +419,7 @@ fn concurrent_exchange_writers_reuse_in_list_matcher() {
             .len(),
         1
     );
-    assert!(plain.keys[0].compiled().is_none());
+    assert!(plain.keys()[0].compiled().is_none());
     assert_eq!(tight_pool.reserved_bytes(), 2048);
     drop(hold);
     assert_eq!(
@@ -429,7 +429,7 @@ fn concurrent_exchange_writers_reuse_in_list_matcher() {
             .len(),
         1
     );
-    let cached = plain.keys[0].compiled().unwrap().approx_memory_bytes();
+    let cached = plain.keys()[0].compiled().unwrap().approx_memory_bytes();
     assert_eq!(tight_pool.reserved_bytes(), cached);
     drop(plain);
     assert_eq!(tight_pool.reserved_bytes(), 0);
@@ -484,7 +484,7 @@ fn concurrent_exchange_writers_reuse_in_list_matcher() {
             },
         )
         .unwrap();
-    assert!(compiled_exchange.keys[0].compiled().is_some());
+    assert!(compiled_exchange.keys()[0].compiled().is_some());
     assert!(exact_pool.peak_bytes() <= 1 << 20);
     drop(compiled_exchange);
     assert_eq!(exact_pool.reserved_bytes(), 0);
@@ -681,7 +681,7 @@ fn compiled_hash_preserves_selection_errors_and_decimal_fallback() {
         .partition_batch_compiled(batch.clone(), 5, &rr, &|| Ok(()))
         .unwrap();
     assert_eq!(rows, partition_batch(batch.clone(), &by, 5, &rr).unwrap());
-    assert!(compiled.keys.iter().all(|key| {
+    assert!(compiled.keys().iter().all(|key| {
         key.compiled()
             .unwrap()
             .try_eval_one_trusted(&batch, None)

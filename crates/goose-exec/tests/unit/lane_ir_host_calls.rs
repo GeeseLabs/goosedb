@@ -16,10 +16,10 @@ use std::sync::Arc;
 
 use goose_exec::memory_pool::MemoryPool;
 use goose_exec::metrics::OperatorMetrics;
-use goose_exec::operators::filter::FilterOp;
-use goose_exec::operators::project::ProjectOp;
 use goose_exec::test_utils::expr_compile::ExprCompiler;
 use goose_exec::test_utils::ext::MemoryPoolTestExt;
+use goose_exec::test_utils::operators::filter::FilterOp;
+use goose_exec::test_utils::operators::project::ProjectOp;
 use goose_exec::test_utils::operators::project::eval_lane_outputs;
 use goose_exec::test_utils::primitives::lane_ir::eval_lane_expr_host;
 use goose_exec::test_utils::primitives::lane_ir::eval_lane_filter_host;

@@ -462,7 +462,7 @@ impl HashJoinTable {
                     }
                 }
 
-                let layout_est = TupleLayout::new(Arc::clone(&kept_schema));
+                let layout_est = TupleLayout::new(&kept_schema);
                 let tuple_new_est =
                     estimate_tuple_container_bytes(&non_empty, &kept_orig, &layout_est, n, true);
                 let tuple_full_est =
