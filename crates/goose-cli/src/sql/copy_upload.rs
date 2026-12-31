@@ -12,18 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `--input` parsing and local/remote upload staging for `goose sql` and `goose copy`.
+//! `--input` parsing and local/remote upload staging for `goose sql`.
 
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::atomic::AtomicBool;
 
-use crate::cli::CopyFormat;
 use crate::client;
 use crate::error::CliError;
-use crate::repl;
 
-/// Source target bound to a CLI `--input ALIAS=...` or staged copy/inspect/diff upload.
+/// Source target bound to a CLI `--input ALIAS=...`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InputTarget {
     /// Local file path, directory path, `-` (stdin), or unexpanded local job reference.
@@ -34,8 +31,7 @@ pub(crate) enum InputTarget {
     StagedUpload { upload_id: String, sha256: String },
 }
 
-/// Ordered alias-to-target bindings for `goose sql`, `goose copy`, `goose inspect`, and `goose
-/// diff`.
+/// Ordered alias-to-target bindings for `goose sql`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct InputBindings {
     entries: BTreeMap<String, InputTarget>,
@@ -44,28 +40,6 @@ pub(crate) struct InputBindings {
 impl InputBindings {
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
-    }
-
-    pub(crate) fn insert_local(&mut self, alias: impl Into<String>, path: impl Into<String>) {
-        self.entries
-            .insert(alias.into(), InputTarget::LocalSource(path.into()));
-    }
-
-    pub(crate) fn get_local(&self, alias: &str) -> Option<&str> {
-        match self.entries.get(alias)? {
-            InputTarget::LocalSource(path) => Some(path.as_str()),
-            InputTarget::JobId(_) | InputTarget::StagedUpload { .. } => None,
-        }
-    }
-
-    pub(crate) fn remove_local(&mut self, alias: &str) -> Option<String> {
-        if !matches!(self.entries.get(alias), Some(InputTarget::LocalSource(_))) {
-            return None;
-        }
-        match self.entries.remove(alias) {
-            Some(InputTarget::LocalSource(path)) => Some(path),
-            _ => None,
-        }
     }
 
     pub(crate) fn local_sources_mut(&mut self) -> impl Iterator<Item = &mut String> {
@@ -104,118 +78,17 @@ impl InputBindings {
     }
 }
 
-pub(crate) async fn describe_remote_column_types(
-    remote: &mut client::Remote,
-    quoted_target: &str,
-) -> exn::Result<BTreeMap<String, goose_ir::DataType>, CliError> {
-    let cancel = AtomicBool::new(false);
-    let saved_key = remote.take_idempotency_key();
-    let outcome = remote
-        .execute_structured(
-            &format!("DESCRIBE {quoted_target}"),
-            &cancel,
-            &mut |_, _, _| {},
-        )
-        .await;
-    remote.set_idempotency_key(saved_key);
-    let client::RemoteStructuredOutcome::Output(output) = outcome? else {
-        exn::bail!(CliError::invalid_arg(format!(
-            "Cannot inspect target table schema for {quoted_target} before --append"
-        )));
-    };
-    let mut column_types = BTreeMap::new();
-    for batch in &output.batches {
-        for row in 0..batch.num_rows {
-            let values = batch.get_row(row);
-            if let [
-                goose_ir::ScalarValue::Utf8(name),
-                goose_ir::ScalarValue::Utf8(ty),
-                ..,
-            ] = values.as_slice()
-                && let Ok(dt) = goose_io::TextScanOptions::parse_column_type(ty)
-            {
-                column_types.insert(name.clone(), dt);
-            }
-        }
-    }
-    Ok(column_types)
-}
-
-pub(crate) fn stage_typed_csv_as_parquet(
-    source_path: &str,
-    format: CopyFormat,
-    column_types: BTreeMap<String, goose_ir::DataType>,
-) -> exn::Result<(tempfile::NamedTempFile, Option<tempfile::NamedTempFile>), CliError> {
-    use goose_io::TableSource as _;
-
-    let text_format = format.text_format().unwrap_or(goose_io::TextFormat::Csv);
-    let mut stdin_tmp = None;
-    let csv_path = if source_path == "-" {
-        let mut file = tempfile::Builder::new()
-            .prefix(".goose-stage-")
-            .suffix(&format!(".{}", format.as_str()))
-            .tempfile()
-            .map_err(repl::output_error)?;
-        std::io::copy(&mut input_file(source_path)?, &mut file).map_err(repl::output_error)?;
-        let path = file.path().to_string_lossy().into_owned();
-        stdin_tmp = Some(file);
-        path
-    } else {
-        source_path.to_owned()
-    };
-    let options = goose_io::TextScanOptions {
-        column_types,
-        allow_unmatched_column_types: true,
-        ..Default::default()
-    };
-    let source = goose_io::TextTableSource::open_locations_with_options(
-        "__goose_upload",
-        vec![csv_path],
-        Some(text_format),
-        options,
-        Default::default(),
-    )
-    .map_err(CliError::from_io)?;
-    let parquet_tmp = tempfile::Builder::new()
-        .prefix(".goose-stage-")
-        .suffix(".parquet")
-        .tempfile()
-        .map_err(repl::output_error)?;
-    let schema = source.schema();
-    let mut writer = goose_io::StreamingParquetWriter::new(parquet_tmp.path(), schema, 65_536)
-        .map_err(CliError::from_io)?;
-    let (morsels, _) = source
-        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 65_536))
-        .map_err(CliError::from_io)?;
-    for morsel in &morsels {
-        for batch in source
-            .read_morsel(morsel, 65_536)
-            .map_err(CliError::from_io)?
-        {
-            writer.write_batch(&batch).map_err(CliError::from_io)?;
-        }
-    }
-    writer.finish().map_err(CliError::from_io)?;
-    Ok((parquet_tmp, stdin_tmp))
-}
-
-pub(crate) fn input_format(
-    path: &str,
-    explicit: Option<CopyFormat>,
-) -> exn::Result<CopyFormat, CliError> {
-    if let Some(fmt) = explicit {
-        return Ok(fmt);
-    }
+pub(crate) fn input_format(path: &str) -> exn::Result<&'static str, CliError> {
     if path == "-" {
-        return Ok(CopyFormat::Csv);
+        return Ok("csv");
     }
     if let Some(name) = crate::dataset::format_name(path)
-        && let Some(fmt) = CopyFormat::from_format_name(name)
+        && matches!(name, "csv" | "tsv" | "json" | "jsonl" | "parquet" | "goose")
     {
-        return Ok(fmt);
+        return Ok(name);
     }
     Err(CliError::invalid_arg(
-        "Unsupported input format. Specify --from-format parquet, csv, tsv, json, jsonl, or goose",
+        "Unsupported input format. Expected a .parquet, .csv, .tsv, .json, .jsonl, or .goose file",
     )
     .into())
 }
@@ -265,18 +138,17 @@ pub(crate) async fn stage(
     remote: &client::Remote,
     inputs: &mut InputBindings,
     coordinator: &mut Option<String>,
-    format: Option<CopyFormat>,
 ) -> exn::Result<(), CliError> {
     for target in inputs.entries.values_mut() {
         let InputTarget::LocalSource(path) = target else {
             continue;
         };
-        if format.is_none() && path != "-" && !std::path::Path::new(path).is_file() {
+        if path != "-" && !std::path::Path::new(path).is_file() {
             continue;
         }
-        let fmt = input_format(path, format)?;
+        let fmt = input_format(path)?;
         let (id, owner, sha256) = remote
-            .upload(input_file(path)?, fmt.as_str(), coordinator.as_deref())
+            .upload(input_file(path)?, fmt, coordinator.as_deref())
             .await?;
         *coordinator = Some(owner);
         *target = InputTarget::StagedUpload {
@@ -324,7 +196,6 @@ pub(crate) fn parse_inputs(
     ctx: &goose_ir::GlobalContext,
     raw: &[String],
     remote: bool,
-    allow_dir_inputs: bool,
 ) -> exn::Result<InputBindings, CliError> {
     let mut bindings = InputBindings::default();
     for entry in raw {
@@ -336,9 +207,7 @@ pub(crate) fn parse_inputs(
                 "Expected --input ALIAS=FILE_OR_ID with an SQL identifier"
             ));
         }
-        let local = id_str == "-"
-            || std::path::Path::new(id_str).is_file()
-            || (allow_dir_inputs && std::path::Path::new(id_str).is_dir());
+        let local = id_str == "-" || std::path::Path::new(id_str).is_file();
         let id_str = if remote && !local && crate::job_ref::JobSpec::is_reference_syntax(id_str) {
             crate::job_ref::lookup(ctx, id_str)?.job_id
         } else {

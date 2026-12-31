@@ -24,7 +24,6 @@ use crate::error::CliError;
 use crate::repl::ident::quote_ident;
 use crate::repl::ident::quote_qualified;
 use crate::repl::ident::quote_string_literal;
-use crate::repl::quote_table;
 
 #[derive(Clone)]
 pub struct RelationSource(String);
@@ -36,11 +35,6 @@ impl fmt::Display for RelationSource {
 }
 
 impl RelationSource {
-    /// Resolve CLI table syntax, including explicit file literals and existing local files.
-    pub fn table(name: &str) -> exn::Result<Self, CliError> {
-        quote_table(name).map(Self)
-    }
-
     /// Catalog lookup has already separated and decoded these names, including literal dots.
     pub(crate) fn qualified(parts: &[impl AsRef<str>]) -> exn::Result<Self, CliError> {
         quote_qualified(parts).map(Self)
@@ -67,10 +61,6 @@ impl RelationSource {
             args.push("header = false".to_owned());
         }
         Self(format!("{reader}({})", args.join(", ")))
-    }
-
-    pub(crate) fn full_join(&self, right: &Self, on: &str) -> Self {
-        Self(format!("{self} FULL OUTER JOIN {right} ON {on}"))
     }
 
     pub(crate) fn sample(&self, rows: u8, seed: Option<u64>) -> Self {
@@ -100,23 +90,15 @@ pub(crate) fn delimiter_literal(byte: u8) -> String {
 
 pub(crate) enum Item {
     Star,
-    One,
     Column(String),
-    Expr(String),
 }
 
 impl Item {
     fn into_sql(self) -> String {
         match self {
             Self::Star => "*".into(),
-            Self::One => "1".into(),
             Self::Column(name) => quote_ident(&name),
-            Self::Expr(sql) => sql,
         }
-    }
-
-    pub(crate) fn alias(self, name: &str) -> Self {
-        Self::Expr(format!("{} AS {}", self.into_sql(), quote_ident(name)))
     }
 }
 
@@ -124,8 +106,6 @@ pub struct InternalSelect<'a> {
     source: &'a str,
     projection: String,
     predicate: Option<String>,
-    group: Option<String>,
-    having: Option<String>,
     order: Option<String>,
     limit: Option<usize>,
 }
@@ -140,8 +120,6 @@ impl<'a> InternalSelect<'a> {
                 .collect::<Vec<_>>()
                 .join(", "),
             predicate: None,
-            group: None,
-            having: None,
             order: None,
             limit: None,
         }
@@ -172,22 +150,6 @@ impl<'a> InternalSelect<'a> {
         self
     }
 
-    pub fn group_by(mut self, columns: &[String]) -> Self {
-        self.group = Some(
-            columns
-                .iter()
-                .map(|c| quote_ident(c))
-                .collect::<Vec<_>>()
-                .join(", "),
-        );
-        self
-    }
-
-    pub fn having(mut self, predicate: &str) -> Self {
-        self.having = Some(predicate.into());
-        self
-    }
-
     pub fn order_by(mut self, order: impl Into<String>) -> Self {
         self.order = Some(order.into());
         self
@@ -206,12 +168,7 @@ impl<'a> InternalSelect<'a> {
 
     pub fn to_sql(&self) -> String {
         let mut sql = format!("SELECT {} FROM {}", self.projection, self.source);
-        for (keyword, clause) in [
-            (" WHERE ", &self.predicate),
-            (" GROUP BY ", &self.group),
-            (" HAVING ", &self.having),
-            (" ORDER BY ", &self.order),
-        ] {
+        for (keyword, clause) in [(" WHERE ", &self.predicate), (" ORDER BY ", &self.order)] {
             if let Some(body) = clause {
                 sql.push_str(keyword);
                 sql.push_str(body);

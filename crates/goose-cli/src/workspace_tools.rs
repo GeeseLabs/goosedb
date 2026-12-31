@@ -55,39 +55,6 @@ pub enum Tools {
         )]
         schema: bool,
     },
-    /// Compare two resolved workspaces
-    Diff {
-        old: PathBuf,
-        new: PathBuf,
-        #[arg(long)]
-        profile: Option<String>,
-    },
-    /// Trigger a live configuration reload on a running coordinator
-    Reload {
-        /// Coordinator target: http(s)://URL, flock://<name>, or [connection.<name>] (env:
-        /// GOOSE_CONNECT)
-        #[arg(short = 'C', long = "connect", value_name = "TARGET")]
-        connect: Option<String>,
-        /// Bearer token for coordinator authentication (env: GOOSE_TOKEN)
-        #[arg(
-            long,
-            value_name = "TOKEN",
-            conflicts_with = "token_file",
-            allow_hyphen_values = true
-        )]
-        token: Option<String>,
-        /// Path to file containing bearer token (env: GOOSE_TOKEN_FILE)
-        #[arg(long, value_name = "PATH", conflicts_with = "token")]
-        token_file: Option<PathBuf>,
-        /// Output format (text or json)
-        #[arg(long, value_enum, default_value = "text")]
-        format: ReloadFormat,
-        /// Emit structured JSON output for automation and coding agents
-        #[arg(long)]
-        agent: bool,
-        #[command(flatten)]
-        files: crate::cli::ConfigFiles,
-    },
 }
 
 #[derive(Debug, Args)]
@@ -123,12 +90,6 @@ pub enum CheckFormat {
     Text,
     Json,
     Toml,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum ReloadFormat {
-    Text,
-    Json,
 }
 
 fn online(
@@ -255,64 +216,90 @@ fn online(
     Ok(())
 }
 
-fn reload_remote(
-    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
-    remote_args: crate::cli::ConnectionArgs,
-    format: ReloadFormat,
-    agent: bool,
-    console: crate::execution_log::ConsoleLog,
-) -> exn::Result<String, CliError> {
-    let target =
-        crate::config::client::resolve_admin_coordinator_target(ctx, &remote_args, console)?
-            .ok_or_else(|| {
-                CliError::invalid_arg(
-                    "workspace reload requires a coordinator target. Pass --connect (-C) <TARGET> or configure [client].connect.",
-                )
-            })?;
-    let remote = crate::client::Remote::from_target(ctx, &target)?;
-
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::internal(e.to_string()))?;
-    let payload = runtime.block_on(remote.call(
-        reqwest::Method::POST,
-        "/api/v1/cluster/reload",
-        Some(&json!({})),
-    ))?;
-
-    if agent || matches!(format, ReloadFormat::Json) {
-        return Ok(payload.to_string());
+/// Returns the static local directory prefix before the first glob metacharacter, decoding
+/// `file://` URIs before checking existence.
+fn static_glob_root(uri: &str) -> exn::Result<PathBuf, CliError> {
+    let before_glob = match uri.find(['*', '?', '[']) {
+        Some(idx) => &uri[..idx],
+        None => uri,
+    };
+    let dir_prefix = match before_glob.rfind(['/', '\\']) {
+        Some(sep) => &before_glob[..=sep],
+        None => return Ok(PathBuf::from(".")),
+    };
+    let path = goose_io::local_path_from_location(dir_prefix).map_err(CliError::from_io)?;
+    if path.as_os_str().is_empty() {
+        Ok(PathBuf::from("."))
+    } else {
+        Ok(path)
     }
+}
 
-    let mounts = payload["mounts"].as_u64().unwrap_or(0);
-    let static_tokens = payload["static_tokens"].as_u64().unwrap_or(0);
-    let cluster_tokens = payload["cluster_tokens"].as_u64().unwrap_or(0);
-    let mut lines = vec![format!(
-        "Reloaded coordinator configuration (mounts: {mounts}, static_tokens: {static_tokens}, cluster_tokens: {cluster_tokens})"
-    )];
-    let restart_fields: Vec<&str> = payload["restart_required_fields"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(serde_json::Value::as_str)
-        .collect();
-    let warnings: Vec<&str> = payload["warnings"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(serde_json::Value::as_str)
-        .collect();
-    if !restart_fields.is_empty() {
-        lines.push(format!(
-            "Restart required for startup-only fields: {}",
-            restart_fields.join(", ")
-        ));
+/// Validates that every local catalog mount and local table path declared in `spec` exists on
+/// disk.
+fn validate_local_mount_paths(spec: &WorkspaceSpec) -> exn::Result<(), CliError> {
+    use goose_io::workspace::CatalogSpec;
+    for (name, catalog) in &spec.catalogs {
+        match catalog {
+            CatalogSpec::Directory { uri, .. }
+                if !goose_io::is_remote_uri(uri) && !goose_io::is_sample_uri(uri) =>
+            {
+                let path = goose_io::local_path_from_location(uri).map_err(CliError::from_io)?;
+                if !path.exists() {
+                    exn::bail!(CliError::invalid_arg(format!(
+                        "catalogs.{name}.uri: local mount path '{}' does not exist",
+                        path.display()
+                    )));
+                }
+                if !path.is_dir() {
+                    exn::bail!(CliError::invalid_arg(format!(
+                        "catalogs.{name}.uri: local directory mount '{}' is not a directory",
+                        path.display()
+                    )));
+                }
+            }
+            CatalogSpec::Iceberg { uri, .. }
+                if !goose_io::is_remote_uri(uri) && !goose_io::is_sample_uri(uri) =>
+            {
+                let path = goose_io::local_path_from_location(uri).map_err(CliError::from_io)?;
+                if !path.exists() {
+                    exn::bail!(CliError::invalid_arg(format!(
+                        "catalogs.{name}.uri: local catalog path '{}' does not exist",
+                        path.display()
+                    )));
+                }
+            }
+            _ => {}
+        }
     }
-    for warning in warnings {
-        lines.push(format!("Warning: {warning}"));
+    for (name, table) in &spec.tables {
+        for uri in table.uri.as_ref() {
+            if uri.starts_with(crate::job_ref::TABLE_URI_PREFIX)
+                || goose_io::is_remote_uri(uri)
+                || goose_io::is_sample_uri(uri)
+            {
+                continue;
+            }
+            if goose_io::contains_glob(uri) {
+                let root = static_glob_root(uri)?;
+                if !root.exists() {
+                    exn::bail!(CliError::invalid_arg(format!(
+                        "tables.{name}.uri: local mount directory '{}' does not exist",
+                        root.display()
+                    )));
+                }
+            } else {
+                let path = goose_io::local_path_from_location(uri).map_err(CliError::from_io)?;
+                if !path.exists() {
+                    exn::bail!(CliError::invalid_arg(format!(
+                        "tables.{name}.uri: local mount path '{}' does not exist",
+                        path.display()
+                    )));
+                }
+            }
+        }
     }
-    Ok(lines.join("\n"))
+    Ok(())
 }
 
 /// Collapses `/./` segments that path resolution leaves in local catalog and table URIs.
@@ -363,46 +350,11 @@ fn explain_workspace_error(message: &str) -> String {
 fn execute(
     ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     args: &Tools,
-    console: crate::execution_log::ConsoleLog,
 ) -> exn::Result<String, CliError> {
     match args {
-        Tools::Reload {
-            connect,
-            token,
-            token_file,
-            format,
-            agent,
-            files,
-        } => reload_remote(
-            ctx,
-            crate::cli::ConnectionArgs {
-                files: crate::cli::ConfigFiles {
-                    config: files.config.clone(),
-                    no_config: files.no_config,
-                },
-                connect: connect.clone(),
-                token: token.clone(),
-                token_file: token_file.clone(),
-            },
-            *format,
-            *agent,
-            console,
-        ),
         Tools::Init { file } => {
             crate::workspace::init(ctx, file)?;
             Ok(format!("Created {}", file.display()))
-        }
-        Tools::Diff { old, new, profile } => {
-            let resolved_profile = crate::workspace::profile(ctx, profile.as_deref());
-            let read = |path: &PathBuf| {
-                workspace::load_from_path(
-                    path,
-                    resolved_profile.as_deref(),
-                    TrustPosture::TrustedHost,
-                )
-                .map_err(crate::workspace::from_workspace_io)
-            };
-            Ok(workspace::diff(&read(old)?.spec, &read(new)?.spec).to_string())
         }
         Tools::Check {
             inspect: opts,
@@ -446,6 +398,7 @@ fn execute(
                 let (mut loaded, mut sources) =
                     workspace::load_with_sources(&path, profile, posture.clone())
                         .map_err(crate::workspace::from_workspace_io)?;
+                validate_local_mount_paths(&loaded.spec)?;
                 if *probe {
                     online(ctx, &mut loaded.spec, files, explicit_path, posture)?;
                 }
@@ -475,6 +428,7 @@ fn execute(
             let mut spec = workspace::load_from_path(&path, profile, posture.clone())
                 .map_err(crate::workspace::from_workspace_io)?
                 .spec;
+            validate_local_mount_paths(&spec)?;
             let requires_trust = !spec.auth.is_empty()
                 || spec
                     .catalogs
@@ -514,9 +468,8 @@ pub(crate) fn run(
     ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     args: &Tools,
     json_errors: bool,
-    console: crate::execution_log::ConsoleLog,
 ) -> i32 {
-    let (output, status) = match execute(ctx, args, console) {
+    let (output, status) = match execute(ctx, args) {
         Ok(text) => (text, 0),
         Err(e) => {
             if let Tools::Check { inspect: opts, .. } = args
@@ -525,20 +478,6 @@ pub(crate) fn run(
                 (
                     json!({"file": opts.explicit_file(), "valid": false, "diagnostics": [{"message": explain_workspace_error(&e.message)}]})
                         .to_string(),
-                    1,
-                )
-            } else if let Tools::Reload { format, agent, .. } = args
-                && (*agent || matches!(format, ReloadFormat::Json))
-            {
-                (
-                    json!({
-                        "reloaded": false,
-                        "error": {
-                            "code": e.code.as_str(),
-                            "message": e.message,
-                        }
-                    })
-                    .to_string(),
                     1,
                 )
             } else {

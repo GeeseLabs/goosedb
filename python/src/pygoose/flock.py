@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import atexit
 import hashlib
-import json
 import os
 import queue
 import re
@@ -96,6 +95,15 @@ class FlockBackend(Protocol):
     def start(self, spec: FlockSpec) -> RunningFlock: ...
 
 
+_GIB = 1 << 30
+_PROFILES = (
+    ("dev", 2, 2 * _GIB),
+    ("small", 4, 8 * _GIB),
+    ("medium", 8, 32 * _GIB),
+    ("large", 16, 64 * _GIB),
+)
+
+
 def _format_bytes(n: int | None) -> str | None:
     if n is None:
         return None
@@ -105,8 +113,136 @@ def _format_bytes(n: int | None) -> str | None:
     return f"{n}B"
 
 
+def _parse_bytes(raw: str) -> int:
+    text = raw.strip()
+    match = re.fullmatch(r"([0-9]+)\s*([KMGT]?i?B?)?", text, re.I)
+    if not match:
+        raise ValueError(f"Expected memory_limit such as '4GiB' or '512MiB', got {raw!r}")
+    amount = int(match.group(1))
+    unit = (match.group(2) or "").lower()
+    factors = {
+        "": 1,
+        "b": 1,
+        "k": 1 << 10,
+        "kb": 1000,
+        "kib": 1 << 10,
+        "m": 1 << 20,
+        "mb": 1000**2,
+        "mib": 1 << 20,
+        "g": 1 << 30,
+        "gb": 1000**3,
+        "gib": 1 << 30,
+        "t": 1 << 40,
+        "tb": 1000**4,
+        "tib": 1 << 40,
+    }
+    if unit not in factors:
+        raise ValueError(f"Unknown memory_limit unit in {raw!r}")
+    return amount * factors[unit]
+
+
+def _host_cpu_count() -> int:
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            count = len(os.sched_getaffinity(0))
+            if count > 0:
+                return count
+        except OSError:
+            pass
+    return max(os.cpu_count() or 1, 1)
+
+
+def _cgroup_memory_limit_bytes() -> int | None:
+    candidates = []
+    # cgroup v2
+    try:
+        raw = Path("/sys/fs/cgroup/memory.max").read_text(encoding="ascii").strip()
+        if raw.isdigit():
+            val = int(raw)
+            if 0 < val < (1 << 60):
+                candidates.append(val)
+    except OSError:
+        pass
+    # cgroup v1
+    try:
+        raw = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes").read_text(encoding="ascii").strip()
+        if raw.isdigit():
+            val = int(raw)
+            if 0 < val < (1 << 60):
+                candidates.append(val)
+    except OSError:
+        pass
+    return min(candidates) if candidates else None
+
+
+def _host_memory_bytes() -> int | None:
+    mem: int | None = None
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class _MemStatus(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = _MemStatus()
+            status.dwLength = ctypes.sizeof(_MemStatus)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                mem = int(status.ullTotalPhys)
+        except Exception:
+            mem = None
+    else:
+        try:
+            for line in Path("/proc/meminfo").read_text(encoding="ascii").splitlines():
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        mem = int(parts[1]) * 1024
+                    break
+        except OSError:
+            pass
+        if mem is None and hasattr(os, "sysconf"):
+            try:
+                pages = os.sysconf("SC_PHYS_PAGES")
+                page_size = os.sysconf("SC_PAGE_SIZE")
+                if isinstance(pages, int) and isinstance(page_size, int) and pages > 0 and page_size > 0:
+                    mem = pages * page_size
+            except (OSError, ValueError):
+                pass
+        cgroup = _cgroup_memory_limit_bytes()
+        if cgroup is not None:
+            mem = cgroup if mem is None else min(mem, cgroup)
+    return mem
+
+
+def _max_local_nodes(threads: int, memory_bytes: int | None, cores: int, host_mem: int | None) -> int:
+    cpu_cap = cores // threads
+    if memory_bytes is not None and host_mem is not None:
+        return min(cpu_cap, host_mem // memory_bytes)
+    return cpu_cap
+
+
+def _lookup_profile(name: str) -> tuple[str, int, int]:
+    lower = name.lower()
+    for profile_name, threads, memory_bytes in _PROFILES:
+        if profile_name == lower:
+            return profile_name, threads, memory_bytes
+    raise ValueError(
+        f"Unknown Flock profile {name!r}. Expected one of: dev, small, medium, large"
+    )
+
+
 class LocalFlockBackend:
-    """Use the matching CLI for local physical capacity checks and static process startup."""
+    """Use host CPU/memory limits for local physical capacity checks and static process startup."""
 
     def __init__(self, *, binary=None, workspace=None, max_local_scan=None):
         executable = binary or os.environ.get("GOOSE_BIN") or shutil.which("goose")
@@ -116,37 +252,47 @@ class LocalFlockBackend:
         self.workspace = Path(workspace).resolve(strict=True) if workspace is not None else None
         self.max_local_scan = max_local_scan
 
-    def _inspect(self, *args):
-        result = subprocess.run([self.binary, "flock", "profiles", "--format", "json", *args],
-                                capture_output=True, text=True, timeout=10)
-        if result.returncode:
-            raise ValueError(result.stderr.strip() or "Cannot resolve local Flock resources")
-        return json.loads(result.stdout)
-
     def profiles(self) -> dict[str, NodeLimits]:
-        rows = self._inspect()["profiles"]
+        cores = _host_cpu_count()
+        host_mem = _host_memory_bytes()
         return {
-            row["name"]: NodeLimits(row["threads"], row["memory_limit"])
-            for row in rows
-            if row.get("fits_locally", True)
+            name: NodeLimits(threads, _format_bytes(memory_bytes))
+            for name, threads, memory_bytes in _PROFILES
+            if _max_local_nodes(threads, memory_bytes, cores, host_mem) > 0
         }
 
     def resolve(self, *, profile=None, threads=None, memory_limit=None, workers=0) -> NodeLimits:
         if self.max_local_scan is not None and workers == 0:
             raise ValueError("max_local_scan requires workers > 0")
-        args = []
-        if profile is not None:
-            args.extend(["--node-size", profile])
-        if threads is not None:
-            args.extend(["--threads", str(threads)])
-        if memory_limit is not None:
-            args.extend(["--memory-limit", memory_limit])
-        if workers:
-            args.extend(["--workers", str(workers)])
-        if not args:
+        if profile is None and threads is None and memory_limit is None and not workers:
             return NodeLimits(None, None)
-        resolved = self._inspect(*args)["resolved"]
-        return NodeLimits(resolved["threads"], _format_bytes(resolved["memory_bytes"]))
+        preset = _lookup_profile(profile) if profile is not None else None
+        if threads is not None and (type(threads) is not int or threads < 1):
+            raise ValueError("thread count must be at least 1")
+        explicit_memory: int | None = None
+        if memory_limit is not None:
+            explicit_memory = _parse_bytes(memory_limit)
+            if explicit_memory == 0:
+                raise ValueError("Expected --memory-limit to be greater than 0")
+
+        cores = _host_cpu_count()
+        host_mem = _host_memory_bytes()
+        total_nodes = workers + 1
+        resolved_threads = (
+            threads
+            if threads is not None
+            else (preset[1] if preset is not None else max(cores // total_nodes, 1))
+        )
+        resolved_memory = explicit_memory if explicit_memory is not None else (preset[2] if preset is not None else None)
+        capacity = _max_local_nodes(resolved_threads, resolved_memory, cores, host_mem)
+        if total_nodes > capacity:
+            mem_desc = f" and {_format_bytes(resolved_memory)}" if resolved_memory is not None else ""
+            raise ValueError(
+                f"Requested {total_nodes} local node(s) (1 coordinator + {workers} workers) "
+                f"with {resolved_threads} thread(s){mem_desc} per node exceeds local capacity "
+                f"({capacity} node(s) fit on this host). Lower threads, memory_limit, or workers."
+            )
+        return NodeLimits(resolved_threads, _format_bytes(resolved_memory))
 
     def start(self, spec: FlockSpec) -> RunningFlock:
         return _Pool(self, spec)

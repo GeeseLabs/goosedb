@@ -103,34 +103,3 @@ fn sigterm_drains_upload() {
         std::thread::sleep(Duration::from_millis(1500));
     });
 }
-
-#[test]
-fn concurrent_flock_up_has_one_owner() {
-    let home = CliFixture::new();
-    let start = || {
-        goose(&home)
-            .args([
-                "flock",
-                "up",
-                "pair",
-                "--threads",
-                "1",
-                "--memory-limit",
-                "128MiB",
-                "--format",
-                "json",
-            ])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap()
-    };
-    let children = [start(), start()];
-    let results = children.map(|child| child.wait_with_output().unwrap());
-    let state = std::fs::read(home.0.join("flocks/pair/state.json"));
-    common::pipe(goose(&home), &["flock", "down", "pair"], "");
-    let winners: Vec<_> = results.iter().filter(|r| r.status.success()).collect();
-    assert_eq!(winners.len(), 1, "{results:?}");
-    let live: serde_json::Value = serde_json::from_slice(&state.unwrap()).unwrap();
-    let winner: serde_json::Value = serde_json::from_slice(&winners[0].stdout).unwrap();
-    assert_eq!(live["pid"], winner["pid"]);
-}

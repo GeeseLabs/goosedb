@@ -52,90 +52,6 @@ fn report(root: &Path, args: &[&str]) -> Value {
 }
 
 #[test]
-fn inspect_files_directories_and_native_tables() {
-    let home = CliFixture::new();
-    let root = &home.0;
-    let data = root.join("data");
-    fs::create_dir(&data).unwrap();
-    fs::write(data.join("sales.csv"), "id,price\n1,9\n2,11\n").unwrap();
-    fs::write(data.join("items.ndjson"), "{\"id\":1}\n{\"id\":2}\n").unwrap();
-    fs::write(data.join("team's.json"), "[{\"id\":1},{\"id\":2}]").unwrap();
-    fs::write(data.join("ignore.txt"), "ignored").unwrap();
-    run(
-        root,
-        &[
-            "sql",
-            "-c",
-            "COPY (SELECT 1 AS id UNION ALL SELECT 2 AS id) TO './data/ids.parquet' WITH (FORMAT PARQUET)",
-        ],
-    );
-    run(
-        root,
-        &[
-            "sql",
-            "-c",
-            "COPY (SELECT 42 AS id UNION ALL SELECT 7 AS id) TO './store.goose' WITH (FORMAT GOOSE)",
-        ],
-    );
-    for file in ["sales.csv", "items.ndjson", "team's.json", "ids.parquet"] {
-        let target = format!("data/{file}");
-        let data = report(root, &["inspect", &target, "--sample", "1", "--agent"]);
-        assert_eq!(data["row_count"], 2, "{data}");
-        let entry = &data["relations"][0];
-        assert_eq!(entry["rows"].as_array().unwrap().len(), 1);
-        assert_eq!(entry["truncated"], true);
-        assert_eq!(entry["schema"][0]["name"], "id");
-        assert!(entry["schema"][0]["data_type"].is_string());
-    }
-    let dir = report(
-        root,
-        &["inspect", "data", "--format", "json", "--sample", "0"],
-    );
-    assert_eq!(dir["row_count"], 8);
-    let entries = dir["relations"].as_array().unwrap();
-    assert_eq!(entries.len(), 4);
-    assert!(entries.iter().all(|r| r["rows"] == json!([])));
-    let db = report(root, &["inspect", "store.goose", "--format", "json"]);
-    assert_eq!(db["row_count"], 2);
-    assert_eq!(db["relations"].as_array().unwrap().len(), 1);
-    let text = run(root, &["inspect", "data/sales.csv"]);
-    assert!(String::from_utf8(text.stdout).unwrap().contains("price"));
-}
-
-#[test]
-fn inspect_workspace_measures_all_rows_independently_of_preview() {
-    let home = CliFixture::new();
-    let root = &home.0;
-    fs::write(root.join("Goosefile.toml"), "[views.metrics]\nsql='SELECT 4 AS k UNION ALL SELECT NULL AS k UNION ALL SELECT 9 AS k UNION ALL SELECT NULL AS k'").unwrap();
-    let doc = report(
-        root,
-        &["inspect", "metrics", "--sample", "1", "--format", "json"],
-    );
-    let field = &doc["relations"][0]["schema"][0];
-    assert_eq!(doc["row_count"], 4);
-    assert_eq!(field["min"], 4);
-    assert_eq!(field["max"], 9);
-    assert_eq!(field["null_count"], 2);
-    assert_eq!(field["null_fraction"], 0.5);
-    for target in [
-        "absent",
-        "metrics; SELECT 1",
-        "missing.parquet",
-        "*.parquet",
-        "https://example.invalid/data.csv",
-    ] {
-        assert!(
-            !goose(root)
-                .args(["inspect", target])
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-    }
-}
-
-#[test]
 fn agent_preview_is_bounded_and_rejects_removed_evidence_flag() {
     let home = CliFixture::new();
     let root = &home.0;
@@ -482,51 +398,9 @@ fn remote_agent_evidence_omits_connection_configuration() {
 }
 
 #[test]
-fn agent_bounds_long_values_scan_rows_and_escapes_special_paths() {
+fn agent_bounds_long_values_in_sql_and_keeps_jsonl_full() {
     let home = CliFixture::new();
     let root = &home.0;
-    let long_text = "x".repeat(2048);
-    let quoted_file = root.join("my 'data'.csv");
-    fs::write(&quoted_file, format!("id,payload\n1,{long_text}\n")).unwrap();
-
-    // Inspect handles spaces + single quotes in file path and bounds long cells/min/max in agent
-    // mode.
-    let inspected = report(
-        root,
-        &["inspect", "my 'data'.csv", "--agent", "--sample", "5"],
-    );
-    let rel = &inspected["relations"][0];
-    assert_eq!(rel["row_count"], 1);
-    assert_eq!(rel["stats_truncated"], false);
-    assert_eq!(rel["truncated"], true);
-    let cell = rel["rows"][0][1].as_str().unwrap();
-    assert!(cell.contains("...[truncated, 2048 chars]"), "{cell}");
-    assert!(cell.len() < 600, "{cell}");
-    let min_val = rel["schema"][1]["min"].as_str().unwrap();
-    assert!(min_val.contains("...[truncated, 2048 chars]"), "{min_val}");
-
-    // Inspect scan cap bounds large tables cleanly and marks stats_truncated.
-    fs::write(
-        root.join("Goosefile.toml"),
-        "[views.many]\nsql='SELECT i AS n FROM generate_series(1, 25) s(i)'\n",
-    )
-    .unwrap();
-    let capped = report(
-        root,
-        &[
-            "inspect",
-            "many",
-            "--agent",
-            "--max-scan-rows",
-            "10",
-            "--sample",
-            "2",
-        ],
-    );
-    let capped_rel = &capped["relations"][0];
-    assert_eq!(capped_rel["row_count"], 10);
-    assert_eq!(capped_rel["stats_truncated"], true);
-    assert_eq!(capped_rel["truncated"], true);
 
     // SQL --agent truncates long values while --format jsonl preserves full untruncated rows.
     let sql_out = run(
@@ -618,28 +492,6 @@ sf = 0.01
         vec![json!({"n": 5})],
         "expected unqualified `region` query to resolve against `srv_tpch` after `SET stage_execution_mode`, got: {stdout}"
     );
-}
-
-#[test]
-fn inspect_requires_explicit_workspace_for_host_auth() {
-    let home = CliFixture::new();
-    fs::write(home.0.join("Goosefile.toml"), "[auth.api]\ntype='bearer'\ntoken.env='GOOSE_FIXTURE_TOKEN'\n[views.metrics]\nsql='SELECT 1 AS k'").unwrap();
-    for explicit in [false, true] {
-        let mut cmd = goose(&home.0);
-        cmd.env("GOOSE_FIXTURE_TOKEN", "fixture-token")
-            .args(["inspect", "metrics"]);
-        if explicit {
-            cmd.args(["-w", "Goosefile.toml"]);
-        }
-        let out = cmd.output().unwrap();
-        assert_eq!(out.status.success(), explicit, "{out:?}");
-        if !explicit {
-            assert!(
-                String::from_utf8_lossy(&out.stderr).contains("-w"),
-                "{out:?}"
-            );
-        }
-    }
 }
 
 #[test]

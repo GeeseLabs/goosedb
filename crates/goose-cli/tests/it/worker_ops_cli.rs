@@ -215,12 +215,12 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
     );
     let worker_stderr_handle = worker_stderr.drain_in_background(started);
 
-    // 1. `goose worker list --format json`
-    let list_json = crate::common::goose_bin()
+    // 0. `goose flock status --format json` & `--format table`
+    let status_json = crate::common::goose_bin()
         .env("HOME", &fixture.0)
         .args([
-            "worker",
-            "list",
+            "flock",
+            "status",
             "--no-config",
             "--connect",
             &coord_url,
@@ -230,14 +230,64 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
             "json",
         ])
         .output()
-        .expect("run goose worker list --format json");
+        .expect("run goose flock status --format json");
+    assert!(
+        status_json.status.success(),
+        "status json failed: {}",
+        String::from_utf8_lossy(&status_json.stderr)
+    );
+    let parsed_status: Value =
+        serde_json::from_slice(&status_json.stdout).expect("valid flock status JSON");
+    assert_eq!(
+        parsed_status["engine_version"],
+        goose_control::ENGINE_VERSION
+    );
+    assert_eq!(parsed_status["metrics"]["healthy_workers"], 1);
+    assert_eq!(parsed_status["metrics"]["draining_workers"], 0);
+
+    let status_table = crate::common::goose_bin()
+        .env("HOME", &fixture.0)
+        .args([
+            "flock",
+            "status",
+            "--no-config",
+            "--connect",
+            &coord_url,
+            "--token",
+            token,
+            "--format",
+            "table",
+        ])
+        .output()
+        .expect("run goose flock status --format table");
+    assert!(status_table.status.success());
+    let status_out = String::from_utf8_lossy(&status_table.stdout);
+    assert!(status_out.contains("Coordinator   :"), "{status_out}");
+    assert!(status_out.contains("1 healthy"), "{status_out}");
+
+    // 1. `goose flock workers --format json`
+    let list_json = crate::common::goose_bin()
+        .env("HOME", &fixture.0)
+        .args([
+            "flock",
+            "workers",
+            "--no-config",
+            "--connect",
+            &coord_url,
+            "--token",
+            token,
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run goose flock workers --format json");
     assert!(
         list_json.status.success(),
         "list json failed: {}",
         String::from_utf8_lossy(&list_json.stderr)
     );
     let parsed_list: Value =
-        serde_json::from_slice(&list_json.stdout).expect("valid worker list JSON");
+        serde_json::from_slice(&list_json.stdout).expect("valid flock workers JSON");
     assert_eq!(parsed_list["engine_version"], goose_control::ENGINE_VERSION);
     assert_eq!(parsed_list["git_sha"], goose_control::GIT_SHA);
     assert_eq!(
@@ -253,12 +303,12 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
     assert_eq!(workers[0]["git_sha"], goose_control::GIT_SHA);
     assert!(workers[0]["heartbeat_age_ms"].is_u64());
 
-    // 2. `goose worker list --format table`
+    // 2. `goose flock workers --format table`
     let list_table = crate::common::goose_bin()
         .env("HOME", &fixture.0)
         .args([
-            "worker",
-            "list",
+            "flock",
+            "workers",
             "--no-config",
             "--connect",
             &coord_url,
@@ -268,7 +318,7 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
             "table",
         ])
         .output()
-        .expect("run goose worker list --format table");
+        .expect("run goose flock workers --format table");
     assert!(list_table.status.success());
     let table_out = String::from_utf8_lossy(&list_table.stdout);
     assert!(table_out.contains("WORKER_ID"), "{table_out}");
@@ -276,11 +326,11 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
     assert!(table_out.contains("ops-worker-1"), "{table_out}");
     assert!(table_out.contains(goose_control::GIT_SHA), "{table_out}");
 
-    // 3. `goose worker drain ops-worker-1 --wait --timeout 10s --format json`
+    // 3. `goose flock drain ops-worker-1 --wait --timeout 10s --format json`
     let drain = crate::common::goose_bin()
         .env("HOME", &fixture.0)
         .args([
-            "worker",
+            "flock",
             "drain",
             "ops-worker-1",
             "--no-config",
@@ -295,7 +345,7 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
             "json",
         ])
         .output()
-        .expect("run goose worker drain");
+        .expect("run goose flock drain");
     assert!(
         drain.status.success(),
         "drain failed: {}",
@@ -305,12 +355,12 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
     assert_eq!(drain_val["state"], "Draining");
     assert_eq!(drain_val["releasable"], true);
 
-    // 4. `goose worker undrain ops-worker-1 --format json` + idempotent repeat
+    // 4. `goose flock undrain ops-worker-1 --format json` + idempotent repeat
     for _ in 0..2 {
         let undrain = crate::common::goose_bin()
             .env("HOME", &fixture.0)
             .args([
-                "worker",
+                "flock",
                 "undrain",
                 "ops-worker-1",
                 "--no-config",
@@ -322,7 +372,7 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
                 "json",
             ])
             .output()
-            .expect("run goose worker undrain");
+            .expect("run goose flock undrain");
         assert!(
             undrain.status.success(),
             "undrain failed: {}",
@@ -337,7 +387,7 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
     let missing_drain = crate::common::goose_bin()
         .env("HOME", &fixture.0)
         .args([
-            "worker",
+            "flock",
             "drain",
             "no-such-worker",
             "--no-config",
@@ -353,7 +403,7 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
     let missing_undrain = crate::common::goose_bin()
         .env("HOME", &fixture.0)
         .args([
-            "worker",
+            "flock",
             "undrain",
             "no-such-worker",
             "--no-config",
@@ -370,7 +420,7 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
         let invalid_id = crate::common::goose_bin()
             .env("HOME", &fixture.0)
             .args([
-                "worker",
+                "flock",
                 "drain",
                 bad_id,
                 "--no-config",
@@ -390,7 +440,7 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
     let missing_connect = crate::common::goose_bin()
         .env("HOME", &fixture.0)
         .env_remove("GOOSE_CONNECT")
-        .args(["worker", "list", "--no-config"])
+        .args(["flock", "workers", "--no-config"])
         .output()
         .unwrap();
     assert!(!missing_connect.status.success());
@@ -400,8 +450,8 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
     let unauth = crate::common::goose_bin()
         .env("HOME", &fixture.0)
         .args([
-            "worker",
-            "list",
+            "flock",
+            "workers",
             "--no-config",
             "--connect",
             &coord_url,

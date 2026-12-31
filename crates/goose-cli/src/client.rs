@@ -258,14 +258,6 @@ impl Remote {
         self
     }
 
-    pub(crate) fn take_idempotency_key(&mut self) -> Option<String> {
-        self.job_options.idempotency_key.take()
-    }
-
-    pub(crate) fn set_idempotency_key(&mut self, key: Option<String>) {
-        self.job_options.idempotency_key = key;
-    }
-
     pub(crate) fn with_stage_execution_mode(
         mut self,
         mode: Option<crate::config::StageExecutionModeArg>,
@@ -823,90 +815,6 @@ impl Remote {
         Ok(resp)
     }
 
-    /// Executes an `ephemeral: true` read-only query via `POST /api/v1/query` and decodes the full
-    /// typed result stream as `RowVector` batches without polluting `GET /api/v1/jobs` history.
-    pub(crate) async fn query_ephemeral_batches_tracked(
-        &self,
-        sql: &str,
-        inputs: &crate::sql::InputBindings,
-        coordinator: Option<&str>,
-        confirmed_terminal: &mut bool,
-    ) -> exn::Result<(goose_ir::Schema, Vec<goose_vector::RowVector>), CliError> {
-        *confirmed_terminal = false;
-        let (effective_sql, needs_workspace_default) = self.prepare_sql_for_active_catalog(sql);
-        let mut body = json!({
-            "sql": effective_sql,
-            "ephemeral": true,
-            "max_rows": 1,
-        });
-        if needs_workspace_default && let Some(active_db) = self.active_catalog_display() {
-            let mut ws = self.workspace.clone();
-            ws.defaults.catalog = Some(active_db);
-            body["workspace"] = json!(ws);
-        } else if self.workspace != WorkspaceSpec::default() {
-            body["workspace"] = json!(self.workspace);
-        }
-        if !inputs.is_empty() {
-            body["inputs"] = inputs.to_wire_json();
-        }
-        if let Some(mode) = self.stage_execution_mode {
-            body["stage_execution_mode"] = json!(mode.as_str());
-        }
-        let resp = match self
-            .call_on(Method::POST, "/api/v1/query", Some(&body), coordinator)
-            .await
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                if Self::is_definite_pre_creation_rejection(&err)
-                    || matches!(
-                        err.code,
-                        goose_ir::ErrorCode::AuthRequired
-                            | goose_ir::ErrorCode::MemoryLimitExceeded
-                            | goose_ir::ErrorCode::Cancelled
-                            | goose_ir::ErrorCode::Timeout
-                            | goose_ir::ErrorCode::Expired
-                    )
-                {
-                    *confirmed_terminal = true;
-                }
-                return Err(err);
-            }
-        };
-        let job_id = resp["job_id"]
-            .as_str()
-            .filter(|id| goose_control::jobs::is_valid_job_id(id))
-            .ok_or_else(|| CliError::internal("Missing or invalid job ID"))?
-            .to_owned();
-        let effective_coord = coordinator.map(str::to_owned).or_else(|| {
-            resp["next"]["headers"]["X-Goose-Coordinator-Id"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        });
-        let job_ref = JobRef {
-            id: job_id,
-            coordinator: effective_coord.clone(),
-        };
-        if matches!(resp["state"].as_str(), Some("QUEUED" | "RUNNING")) {
-            let _ = self
-                .wait_with_progress_tracked(
-                    &job_ref,
-                    500,
-                    None,
-                    &mut |_, _, _| {},
-                    confirmed_terminal,
-                )
-                .await?;
-        } else {
-            *confirmed_terminal = true;
-        }
-        let stream = self
-            .fetch_results(&job_ref, None, effective_coord.as_deref())
-            .await?;
-        Self::decode_arrow_response(stream).await
-    }
-
     pub(crate) async fn query_page(
         &self,
         sql: &str,
@@ -1123,11 +1031,9 @@ impl Remote {
         Ok(RemoteStructuredOutcome::Output(Box::new(result)))
     }
 
-    /// Names the coordinator in result footers: `flock <name>` for a live local Flock,
-    /// otherwise the endpoint host.
+    /// Names the coordinator in result footers using the endpoint host.
     pub(crate) fn display_name(&self) -> String {
-        crate::flock::name_for_endpoint(&self.ctx, &self.base)
-            .map_or_else(|| self.label().to_owned(), |name| format!("flock {name}"))
+        self.label().to_owned()
     }
 
     pub(crate) fn label(&self) -> &str {

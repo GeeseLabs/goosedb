@@ -32,4 +32,3 @@ mod walkthrough_ux_cli;
 mod workbench;
 mod worker_lifecycle;
 mod worker_ops_cli;
-mod zero_sql_cli;

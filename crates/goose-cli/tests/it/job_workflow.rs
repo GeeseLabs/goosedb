@@ -257,7 +257,7 @@ async fn remote_workspace_selects_operator_mount_for_durable_ddl() {
     std::fs::create_dir(&warehouse).unwrap();
     let startup = home.0.join("Goosefile");
     std::fs::write(&startup, "[defaults]\ncatalog='main'").unwrap();
-    let (_server, endpoint) = start_server(command(&home.0), &[warehouse.to_str().unwrap()]);
+    let (_server, endpoint) = start_server(command(&home.0), &["-d", warehouse.to_str().unwrap()]);
     let output = checked_output(
         command(&home.0)
             .args([
@@ -298,7 +298,7 @@ type="sample"
 dataset="tpch""#,
     )
     .unwrap();
-    let (_server, endpoint) = start_server(command(&home.0), &[data.to_str().unwrap()]);
+    let (_server, endpoint) = start_server(command(&home.0), &["-d", data.to_str().unwrap()]);
 
     let mut cli = ServerGuard(
         command(&home.0)
@@ -683,7 +683,7 @@ async fn control_c_cancels_remote_sql_job() {
     std::fs::create_dir(&data).unwrap();
     let csv = "n\n".to_owned() + &(1..=700).map(|i| format!("{i}\n")).collect::<String>();
     std::fs::write(data.join("numbers.csv"), csv).unwrap();
-    let (_server, endpoint) = start_server(command(&home.0), &[data.to_str().unwrap()]);
+    let (_server, endpoint) = start_server(command(&home.0), &["-d", data.to_str().unwrap()]);
     let sql =
         "SELECT SUM(a.n * b.n * c.n) FROM numbers a CROSS JOIN numbers b CROSS JOIN numbers c";
     let mut cli = ServerGuard(
@@ -1103,103 +1103,76 @@ quota = { max_memory = "640MiB" }
 }
 
 #[test]
-fn flock_profiles_and_client_rejects_removed_size_flags() {
+fn client_rejects_removed_size_flags_and_local_flock_subcommands() {
     let home = CliFixture::new();
     let run = |args: &[&str]| {
         command(&home.0)
+            .env("XDG_CONFIG_HOME", home.0.join(".config"))
             .env_remove("GOOSE_CONNECT")
             .current_dir(&home.0)
             .args(args)
             .output()
             .unwrap()
     };
-    let details: Value = serde_json::from_str(&checked_output(run(&[
-        "flock",
-        "profiles",
-        "--format",
-        "json",
-        "--threads",
-        "1",
-        "--memory-limit",
-        "128MiB",
-    ])))
-    .unwrap();
-    assert_eq!(details["resolved"]["threads"], 1);
-    assert_eq!(details["resolved"]["memory_bytes"], 128 << 20);
-    assert_eq!(details["resolved"]["workers"], 0);
-    assert!(!details["profiles"].as_array().unwrap().is_empty());
 
-    // Client SQL commands must not accept sizing flags; capacity belongs to Flock management.
+    // Client SQL commands must not accept sizing flags, and removed local Flock subcommands fail.
     for options in [
         &["--size", "XS", "SELECT 1"][..],
         &["--max-nodes", "2", "SELECT 1"],
-        &["flock", "profiles", "--node-size", "unknown"],
-        &["flock", "profiles", "--profile", "small"],
-        &["flock", "profiles", "--min-workers", "1"],
-        &["flock", "profiles", "--max-workers", "1"],
+        &["flock", "up", "dev"],
+        &["flock", "down", "dev"],
+        &["flock", "profiles"],
+        &["flock", "ps", "dev"],
+        &["flock", "logs", "dev"],
     ] {
         assert!(!run(options).status.success(), "{options:?}");
     }
 }
 
 #[test]
-fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
+fn remote_flock_supports_status_detach_preview_inputs_and_affinity() {
     let home = CliFixture::new();
+    let (_server, flock_endpoint) = start_server(
+        command(&home.0),
+        &["--threads", "1", "--memory-limit", "128MiB"],
+    );
+    let cfg_dir = home.0.join(".config").join("goose");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("goose.toml"),
+        format!("[connection.analytics-pool]\nendpoint = \"{flock_endpoint}\"\n"),
+    )
+    .unwrap();
     let run = |args: &[&str]| {
         command(&home.0)
+            .env("XDG_CONFIG_HOME", home.0.join(".config"))
             .env_remove("GOOSE_CONNECT")
             .current_dir(&home.0)
             .args(args)
             .output()
             .unwrap()
     };
-    let started: Value = serde_json::from_str(&checked_output(run(&[
-        "flock",
-        "up",
-        "analytics-pool",
-        "--threads",
-        "1",
-        "--memory-limit",
-        "128MiB",
-        "--idle-exit",
-        "30s",
-        "--format",
-        "json",
-    ])))
-    .unwrap();
-    let coordinator_id = started["coordinator_id"].as_str().unwrap().to_owned();
-    assert_eq!(started["name"], "analytics-pool");
-    assert_eq!(started["state"], "Running");
-    assert_eq!(started["threads"], 1);
-    assert_eq!(started["memory_bytes"], 128 << 20);
-    assert_eq!(started["workers"], 0);
-
-    let listed: Value =
-        serde_json::from_str(&checked_output(run(&["flock", "ls", "--format", "json"]))).unwrap();
-    assert_eq!(listed.as_array().unwrap().len(), 1);
-    assert_eq!(listed[0]["name"], "analytics-pool");
 
     let status: Value = serde_json::from_str(&checked_output(run(&[
         "flock",
         "status",
+        "--connect",
         "analytics-pool",
         "--format",
         "json",
     ])))
     .unwrap();
-    assert_eq!(status["coordinator_id"], coordinator_id);
-    assert_eq!(status["workers"], 0);
-    assert_eq!(status["configured_workers"], 0);
+    let coordinator_id = status["coordinator_id"].as_str().unwrap().to_owned();
+    assert_eq!(status["workers"].as_array().unwrap().len(), 0);
 
-    // EXPLAIN PLACEMENT works cleanly when targeting a Flock directly.
+    // EXPLAIN PLACEMENT works cleanly when targeting a named connection directly.
     let explain: Value = serde_json::from_str(&checked_output(run(&[
         "--connect",
-        "flock://analytics-pool",
+        "analytics-pool",
         "EXPLAIN PLACEMENT SELECT 1",
     ])))
     .unwrap();
-    let flock_endpoint = explain["endpoint"].as_str().unwrap().to_owned();
-    assert!(flock_endpoint.starts_with("http://"), "{explain}");
+    assert_eq!(explain["endpoint"].as_str(), Some(flock_endpoint.as_str()));
 
     // Self-contained Goosefile remote catalog routes directly via endpoint without config.toml.
     let client_ws = home.0.join("client.toml");
@@ -1227,11 +1200,11 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
     ]));
     assert!(placement.contains(&flock_endpoint), "{placement}");
 
-    // Join the Flock with --connect flock://..., detach with --format json, preview a bounded page,
+    // Connect with --connect analytics-pool, detach with --format json, preview a bounded page,
     // verify compact job show, coordinator affinity rejection, and remote chaining via --input.
     let detached: Value = serde_json::from_str(&checked_output(run(&[
         "--connect",
-        "flock://analytics-pool",
+        "analytics-pool",
         "--detach",
         "--format",
         "json",
@@ -1240,11 +1213,11 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
     .unwrap();
     let job_id = detached["job_id"].as_str().unwrap().to_string();
     let job_ref = detached["ref"].as_str().unwrap().to_string();
-    assert_eq!(job_ref, format!("flock://analytics-pool:{job_id}"));
+    assert_eq!(job_ref, format!("analytics-pool:{job_id}"));
     assert_eq!(detached["coordinator_id"], coordinator_id);
 
-    // Passing the qualified flock://<name>:<job_id> ref verbatim to `goose job result` works
-    // without repeating --connect.
+    // Passing the qualified <name>:<job_id> ref verbatim to `goose job result` works without
+    // repeating --connect.
     let result_by_ref = checked_output(run(&["job", "result", &job_ref, "--format", "jsonl"]));
     let result_rows: Vec<Value> = result_by_ref
         .lines()
@@ -1258,7 +1231,7 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
     let compact_wait: Value = serde_json::from_str(&checked_output(run(&[
         "job",
         "--connect",
-        "flock://analytics-pool",
+        "analytics-pool",
         "--coordinator-id",
         &coordinator_id,
         "wait",
@@ -1272,7 +1245,7 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
     let preview_json: Value = serde_json::from_str(&checked_output(run(&[
         "job",
         "--connect",
-        "flock://analytics-pool",
+        "analytics-pool",
         "--coordinator-id",
         &coordinator_id,
         "result",
@@ -1296,7 +1269,7 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
     let bad = run(&[
         "job",
         "--connect",
-        "flock://analytics-pool",
+        "analytics-pool",
         "--coordinator-id",
         "wrong-coordinator",
         "show",
@@ -1307,7 +1280,7 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
     let input_arg = format!("prior={job_id}");
     let followup_out = checked_output(run(&[
         "--connect",
-        "flock://analytics-pool",
+        "analytics-pool",
         "--input",
         &input_arg,
         "--coordinator-id",
@@ -1318,19 +1291,6 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
     ]));
     let followup: Value = serde_json::from_str(followup_out.trim()).unwrap();
     assert_eq!(followup, json!({"n": 20, "total": 380}));
-
-    let stopped: Value = serde_json::from_str(&checked_output(run(&[
-        "flock",
-        "down",
-        "analytics-pool",
-        "--format",
-        "json",
-    ])))
-    .unwrap();
-    assert_eq!(stopped["state"], "Stopped");
-    let after: Value =
-        serde_json::from_str(&checked_output(run(&["flock", "ls", "--format", "json"]))).unwrap();
-    assert_eq!(after.as_array().unwrap().len(), 0);
 }
 
 #[cfg(unix)]

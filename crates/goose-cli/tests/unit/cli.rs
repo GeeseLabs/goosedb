@@ -109,11 +109,15 @@ fn positional_sample_warehouses_and_calls_parse() {
         assert_eq!(args.sql.as_deref(), Some(sql));
     }
 
-    let cli = parse_cli_from(["goose", "serve", warehouse]).unwrap();
+    let cli = parse_cli_from(["goose", "serve", "--catalog", warehouse]).unwrap();
     let Command::Serve(args) = cli.command else {
         panic!("Expected serve command");
     };
     assert_eq!(args.catalog.as_deref(), Some(warehouse));
+    assert!(
+        parse_cli_from(["goose", "serve", warehouse]).is_err(),
+        "positional catalog on `goose serve` should be rejected"
+    );
 }
 
 #[test]
@@ -150,6 +154,7 @@ fn positional_sql_and_warehouse_flags_parse() {
     let serve = parse_cli_from([
         "goose",
         "serve",
+        "-d",
         "s3://my-bucket/lake",
         "--auto-compact",
         "--scale-out-threshold",
@@ -360,13 +365,17 @@ fn bare_goose_enters_sql_repl_and_perf_is_decoupled_from_profile() {
         parse_cli_from(["goose", "sql", "--perf", "--export", "out.html", "SELECT 1"]).is_err()
     );
     assert!(parse_cli_from(["goose", "sql", "--evidence-out", "dir", "SELECT 1"]).is_err());
-    assert!(parse_cli_from(["goose", "flock", "ls", "--json"]).is_err());
-    assert!(parse_cli_from(["goose", "flock", "ls", "--format", "json"]).is_ok());
+    assert!(parse_cli_from(["goose", "flock", "workers", "--json"]).is_err());
+    assert!(parse_cli_from(["goose", "flock", "workers", "--format", "json"]).is_ok());
 
-    // Removed top-level subcommands `perf`, `config`, `convert` are rejected.
+    // Removed top-level subcommands `perf`, `config`, `convert`, `inspect`, `diff`, `copy` are
+    // rejected.
     assert!(parse_cli_from(["goose", "perf", "--out", "./capture", "SELECT 1"]).is_err());
     assert!(parse_cli_from(["goose", "config", "show"]).is_err());
     assert!(parse_cli_from(["goose", "convert", "a.csv", "b.parquet"]).is_err());
+    assert!(parse_cli_from(["goose", "inspect", "a.csv"]).is_err());
+    assert!(parse_cli_from(["goose", "diff", "a.csv", "b.csv"]).is_err());
+    assert!(parse_cli_from(["goose", "copy", "a.csv", "b.parquet"]).is_err());
 
     // `goose job result` absorbs preview (`--limit`/`--offset`) and fetch (`-o <path>`).
     let Command::Job(job_res) = parse_cli_from([
@@ -416,15 +425,9 @@ fn bare_goose_enters_sql_repl_and_perf_is_decoupled_from_profile() {
     // `-C`/`--connect` works uniformly while `--url` is rejected everywhere.
     for argv in [
         &["goose", "mcp", "-C", "http://127.0.0.1:8080"][..],
-        &["goose", "inspect", "-C", "http://127.0.0.1:8080", "sales"][..],
-        &["goose", "diff", "-C", "http://127.0.0.1:8080", "a", "b"][..],
-        &[
-            "goose",
-            "workspace",
-            "reload",
-            "-C",
-            "http://127.0.0.1:8080",
-        ][..],
+        &["goose", "flock", "status", "-C", "http://127.0.0.1:8080"][..],
+        &["goose", "flock", "workers", "-C", "http://127.0.0.1:8080"][..],
+        &["goose", "flock", "reload", "-C", "http://127.0.0.1:8080"][..],
         &["goose", "job", "ls", "-C", "http://127.0.0.1:8080"][..],
         &["goose", "-C", "http://127.0.0.1:8080", "SELECT 1"][..],
     ] {
@@ -432,21 +435,8 @@ fn bare_goose_enters_sql_repl_and_perf_is_decoupled_from_profile() {
     }
     for argv in [
         &["goose", "mcp", "--url", "http://127.0.0.1:8080"][..],
-        &[
-            "goose",
-            "inspect",
-            "--url",
-            "http://127.0.0.1:8080",
-            "sales",
-        ][..],
-        &["goose", "diff", "--url", "http://127.0.0.1:8080", "a", "b"][..],
-        &[
-            "goose",
-            "workspace",
-            "reload",
-            "--url",
-            "http://127.0.0.1:8080",
-        ][..],
+        &["goose", "flock", "status", "--url", "http://127.0.0.1:8080"][..],
+        &["goose", "flock", "reload", "--url", "http://127.0.0.1:8080"][..],
         &["goose", "job", "ls", "--url", "http://127.0.0.1:8080"][..],
     ] {
         assert!(parse_cli_from(argv.iter().copied()).is_err(), "{argv:?}");
@@ -483,7 +473,7 @@ fn bare_goose_enters_sql_repl_and_perf_is_decoupled_from_profile() {
 
 #[test]
 fn cli_unifies_catalog_workspace_shuffle_aliases_flock_idle_and_global_flag_rotation() {
-    // 1. `goose serve --catalog` works and conflicts with positional catalog.
+    // 1. `goose serve --catalog` / `-d` works; positional catalog is rejected.
     let Command::Serve(serve_cat) =
         parse_cli_from(["goose", "serve", "--catalog", "s3://bucket/wh"])
             .unwrap()
@@ -493,8 +483,8 @@ fn cli_unifies_catalog_workspace_shuffle_aliases_flock_idle_and_global_flag_rota
     };
     assert_eq!(serve_cat.effective_catalog(), Some("s3://bucket/wh"));
     assert!(
-        parse_cli_from(["goose", "serve", "--catalog", "./a", "./b"]).is_err(),
-        "both --catalog and positional catalog must conflict"
+        parse_cli_from(["goose", "serve", "./b"]).is_err(),
+        "positional catalog on `goose serve` must be rejected"
     );
 
     // 2. `--shuffle-mode` accepts both snake_case and kebab-case values.
@@ -555,7 +545,7 @@ fn cli_unifies_catalog_workspace_shuffle_aliases_flock_idle_and_global_flag_rota
             .command,
         Command::Workspace(_)
     ));
-    for removed_ws in ["plan", "save", "schema"] {
+    for removed_ws in ["plan", "save", "schema", "diff", "reload"] {
         assert!(
             parse_cli_from(["goose", "workspace", removed_ws]).is_err(),
             "removed workspace subcommand `{removed_ws}` should be rejected"
@@ -594,41 +584,39 @@ fn cli_unifies_catalog_workspace_shuffle_aliases_flock_idle_and_global_flag_rota
         .is_err()
     );
 
-    // 6. `goose flock up` and `goose flock profiles` use `--node-size` (disambiguated from
-    //    workspace `--profile`) and align with `serve`'s `--idle-exit` and DurationSpec.
-    let Command::Flock(api::cli::FlockCommand::Up {
-        node_size,
-        idle_exit,
-        ..
-    }) = parse_cli_from([
+    // 6. `goose flock` is the remote cluster ops client; removed local daemon subcommands fail.
+    for removed_flock in [
+        &["goose", "flock", "up", "dev"][..],
+        &["goose", "flock", "down", "dev"][..],
+        &["goose", "flock", "ps", "dev"][..],
+        &["goose", "flock", "logs", "dev"][..],
+        &["goose", "flock", "profiles"][..],
+    ] {
+        assert!(
+            parse_cli_from(removed_flock.iter().copied()).is_err(),
+            "removed local flock subcommand should fail: {removed_flock:?}"
+        );
+    }
+    let Command::Flock(flock_status) = parse_cli_from([
         "goose",
         "flock",
-        "up",
-        "dev",
-        "--node-size",
-        "small",
-        "--idle-exit",
-        "5m",
+        "status",
+        "-C",
+        "http://127.0.0.1:8080",
+        "--format",
+        "json",
     ])
     .unwrap()
     .command
     else {
-        panic!("expected Flock Up");
+        panic!("expected Flock Status");
     };
-    assert_eq!(node_size.as_deref(), Some("small"));
-    assert_eq!(idle_exit.as_secs(), 300);
-    let Command::Flock(api::cli::FlockCommand::Profiles { node_size, .. }) =
-        parse_cli_from(["goose", "flock", "profiles", "--node-size", "small"])
-            .unwrap()
-            .command
-    else {
-        panic!("expected Flock Profiles");
-    };
-    assert_eq!(node_size.as_deref(), Some("small"));
-    assert!(parse_cli_from(["goose", "flock", "up", "dev", "--profile", "small"]).is_err());
-    assert!(parse_cli_from(["goose", "flock", "profiles", "--profile", "small"]).is_err());
-    assert!(parse_cli_from(["goose", "flock", "up", "dev", "--idle-secs", "30"]).is_err());
-    assert!(parse_cli_from(["goose", "flock", "up", "dev", "--idle-exit-secs", "30"]).is_err());
+    assert!(matches!(
+        flock_status.command,
+        FlockCommand::Status {
+            format: TableJsonFormat::Json
+        }
+    ));
 
     // 7. Pre-subcommand global flag rotation preserves `-w`, `--format`, `--timing`, and two-token
     //    `job <subcommand>` invocations.
@@ -746,7 +734,7 @@ fn first_run_shorthand_handles_typos_new_warehouses_and_flock_thresholds() {
     // 1. Mistyped subcommands surface clap's spelling suggestion rather than running as SQL.
     for (argv, expected) in [
         (&["goose", "serv"][..], "'serve'"),
-        (&["goose", "flok", "up", "dev"][..], "'flock'"),
+        (&["goose", "flok", "status"][..], "'flock'"),
         (&["goose", "--log-level", "debug", "serv"][..], "'serve'"),
     ] {
         let err = parse_cli_from(argv.iter().copied())
@@ -800,32 +788,41 @@ fn first_run_shorthand_handles_typos_new_warehouses_and_flock_thresholds() {
     // Two SQL statements in a row must NOT treat the first as a warehouse directory.
     assert!(parse_cli_from(["goose", "SELECT 1", "SELECT 2"]).is_err());
 
-    // 3. `goose flock up` parses `--scale-out-threshold` and `--max-local-scan`.
-    let Command::Flock(FlockCommand::Up {
-        name,
-        scale_out_threshold,
-        max_local_scan,
-        ..
-    }) = parse_cli_from([
+    // 3. `goose flock drain` parses `--wait` and `--timeout`.
+    let Command::Flock(flock_drain) = parse_cli_from([
         "goose",
         "flock",
-        "up",
-        "dev",
-        "--workers",
-        "2",
-        "--scale-out-threshold",
-        "32MiB",
-        "--max-local-scan",
-        "128MiB",
+        "drain",
+        "worker-1",
+        "-C",
+        "http://127.0.0.1:8080",
+        "--wait",
+        "--timeout",
+        "30s",
     ])
     .unwrap()
     .command
     else {
-        panic!("expected Flock Up");
+        panic!("expected Flock Drain");
     };
-    assert_eq!(name, "dev");
-    assert_eq!(scale_out_threshold, Some(ByteSize(32 << 20)));
-    assert_eq!(max_local_scan, Some(ByteSize(128 << 20)));
+    assert_eq!(
+        flock_drain.remote.connect.as_deref(),
+        Some("http://127.0.0.1:8080")
+    );
+    match flock_drain.command {
+        FlockCommand::Drain {
+            id,
+            wait,
+            timeout,
+            format,
+        } => {
+            assert_eq!(id, "worker-1");
+            assert!(wait);
+            assert_eq!(timeout.map(|d| d.as_secs()), Some(30));
+            assert_eq!(format, TableJsonFormat::Table);
+        }
+        other => panic!("expected FlockCommand::Drain, got {other:?}"),
+    }
 
     // 4. Every value-taking flag on `goose sql` must be recognized by shorthand rewriting so its
     //    argument value (even if named like `x.goose`) is never promoted to `--catalog`.

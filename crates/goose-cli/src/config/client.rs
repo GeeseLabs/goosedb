@@ -90,8 +90,8 @@ fn is_http_target(target: &str) -> bool {
     target.starts_with("http://") || target.starts_with("https://")
 }
 
-/// Resolve a remote `--connect` / `.connect` target (`http(s)://...`, `flock://<name>`, or
-/// `[connection.<name>]`) into a `CoordinatorTarget`.
+/// Resolve a remote `--connect` / `.connect` target (`http(s)://...` or `[connection.<name>]`)
+/// into a `CoordinatorTarget`.
 pub(crate) fn resolve_remote_target(
     ctx: &goose_ir::GlobalContext,
     target: &str,
@@ -119,20 +119,6 @@ pub(crate) fn resolve_remote_target_with_console(
             endpoint: target.to_owned(),
             token: explicit_token,
         }));
-    }
-    if let Some(flock_name) = target.strip_prefix("flock://") {
-        let Some((endpoint, token_file)) = crate::flock::lookup_live(ctx, flock_name) else {
-            exn::bail!(crate::flock::not_running(ctx, flock_name));
-        };
-        let token = match explicit_token {
-            Some(t) => Some(t),
-            None => Some(crate::config::read_token_with_console(
-                ctx,
-                &token_file,
-                console,
-            )?),
-        };
-        return Ok(Some(crate::config::CoordinatorTarget { endpoint, token }));
     }
     let settings = Settings::load_in(ctx, files, false)?;
     if let Some(conn) = settings.file.connection.get(target) {
@@ -187,13 +173,12 @@ fn resolve_connection_state(
     settings: &Settings,
     remote: &crate::cli::ConnectionArgs,
     has_local_catalog: bool,
-    flock_admin: bool,
 ) -> exn::Result<ResolvedConnection, CliError> {
     let file = &settings.file;
     let configured = |section, key| settings.source(section, key).map_or("default", Layer::name);
     let env_connect = non_empty_env_in(ctx, "GOOSE_CONNECT");
-    // Choose local catalog or remote target (`http(s)://...`, `flock://<name>`, or
-    // `[connection.<name>]`) at each precedence level.
+    // Choose local catalog or remote target (`http(s)://...` or `[connection.<name>]`) at each
+    // precedence level.
     let connect_target = if let Some(target) = &remote.connect {
         Some(Value::new(target.clone(), "command line"))
     } else if has_local_catalog {
@@ -212,18 +197,6 @@ fn resolve_connection_state(
     if let Some(target) = &connect_target {
         if is_http_target(&target.value) {
             endpoint = Some(target.clone());
-        } else if let Some(flock_name) = target.value.strip_prefix("flock://") {
-            let lookup = if flock_admin {
-                crate::flock::lookup_live_admin(ctx, flock_name)
-            } else {
-                crate::flock::lookup_live(ctx, flock_name)
-            };
-            let Some((flock_endpoint, token_file)) = lookup else {
-                exn::bail!(crate::flock::not_running(ctx, flock_name));
-            };
-            named = Some(target.clone());
-            endpoint = Some(Value::new(flock_endpoint, "local flock"));
-            selected_token = Some(Value::new(Credential::File(token_file), "local flock"));
         } else if let Some(conn) = file.connection.get(&target.value) {
             let origin = configured("connection", &target.value);
             named = Some(target.clone());
@@ -232,14 +205,9 @@ fn resolve_connection_state(
                 .token_file
                 .clone()
                 .map(|p| Value::new(Credential::File(p), origin));
-        } else if crate::flock::lookup_live(ctx, &target.value).is_some() {
-            exn::bail!(CliError::invalid_arg(format!(
-                "Unknown connection '{}' (use flock://{} to connect to the running local Flock)",
-                target.value, target.value
-            )));
         } else {
             exn::bail!(CliError::invalid_arg(format!(
-                "Unknown connection '{}' (expected http(s)://URL, flock://<name>, or [connection.<name>])",
+                "Unknown connection '{}' (expected http(s)://URL or [connection.<name>])",
                 target.value
             )));
         }
@@ -257,16 +225,12 @@ fn resolve_connection_state(
             .clone()
             .map(Credential::Inline)
             .or_else(|| remote.token_file.clone().map(Credential::File));
-        let is_flock = named
-            .as_ref()
-            .is_some_and(|n| n.value.starts_with("flock://"));
         let same_env_endpoint = match env_connect.as_deref() {
             Some(url) if is_http_target(url) => endpoint
                 .as_ref()
                 .is_some_and(|v| v.value.trim_end_matches('/') == url.trim_end_matches('/')),
-            Some(env_target) if is_flock => named.as_ref().is_some_and(|n| n.value == env_target),
             Some(_) => false,
-            None => named.is_none() || is_flock,
+            None => named.is_none(),
         };
         explicit
             .map(|cred| Value::new(cred, "command line"))
@@ -313,21 +277,7 @@ pub(crate) fn resolve_coordinator_target_with_console(
     console: crate::execution_log::ConsoleLog,
 ) -> exn::Result<Option<CoordinatorTarget>, CliError> {
     let settings = Settings::load_in(ctx, &remote.files, false)?;
-    resolve_connection_state(ctx, &settings, remote, false, false)?
-        .into_target_with_console(ctx, console)
-}
-
-/// Resolves a coordinator target for cluster-admin management commands (`goose worker
-/// list|drain|undrain` and `goose workspace reload`), selecting `admin.token` on local
-/// `flock://<name>` targets unless an explicit `--token*` or `GOOSE_TOKEN*` override was passed.
-pub(crate) fn resolve_admin_coordinator_target(
-    ctx: &goose_ir::GlobalContext,
-    remote: &crate::cli::ConnectionArgs,
-    console: crate::execution_log::ConsoleLog,
-) -> exn::Result<Option<CoordinatorTarget>, CliError> {
-    let settings = Settings::load_in(ctx, &remote.files, false)?;
-    resolve_connection_state(ctx, &settings, remote, false, true)?
-        .into_target_with_console(ctx, console)
+    resolve_connection_state(ctx, &settings, remote, false)?.into_target_with_console(ctx, console)
 }
 
 /// Resolves only the workspace location and explicit-trust flag for local non-SQL commands.
@@ -382,7 +332,6 @@ impl ClientSettings {
             &settings,
             &opts.remote,
             opts.catalog.is_some() || env_catalog.is_some(),
-            false,
         )?;
 
         let (agent_mode, agent_mode_source) =

@@ -271,7 +271,7 @@ pub struct ControlError {
 
 const SCAN_BUDGET_CONTROL_HINT: &str = "Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml (or --default-max-scan on 'goose serve' / SET sandbox_max_scan_bytes), or select a larger --profile.";
 const DEFAULT_NOT_FOUND_HINT: &str = "Check the resource path or identifier.";
-const WORKER_NOT_FOUND_HINT: &str = "Run 'goose worker list' to inspect registered workers.";
+const WORKER_NOT_FOUND_HINT: &str = "Run 'goose flock workers' to inspect registered workers.";
 const JOB_NOT_FOUND_HINT: &str = "Run 'goose job list' to inspect retained jobs.";
 const UPLOAD_NOT_FOUND_HINT: &str =
     "Stage a new upload via POST /api/v1/uploads before referencing it.";

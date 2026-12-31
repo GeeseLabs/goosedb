@@ -646,7 +646,7 @@ async fn http_409_conflict_404_not_found_and_canonical_sql_types_are_consistent(
     // 2. Unknown worker (GET slots, PATCH drain/undrain, internal drain/undrain/heartbeat), unknown
     //    job routes, and disabled notebooks return 404 code="not_found" with accurate control-plane
     //    hints (never table/SQL hints).
-    let expected_worker_hint = "Run 'goose worker list' to inspect registered workers.";
+    let expected_worker_hint = "Run 'goose flock workers' to inspect registered workers.";
     let expected_job_hint = "Run 'goose job list' to inspect retained jobs.";
 
     let unknown_worker = test_request(req("GET", "/api/v1/workers/missing-w"), &control).await;

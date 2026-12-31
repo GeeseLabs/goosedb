@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::process::Command;
 use std::time::Duration;
 
 use goose_cli::test_utils::cli::OutputFormat;
@@ -25,41 +24,6 @@ use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::time::timeout;
-
-fn inspect() -> (tempfile::TempDir, Command) {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("rows.csv"), "id\n1\n2\n3\n").unwrap();
-    let mut cmd = crate::common::goose_bin();
-    cmd.current_dir(dir.path())
-        .args(["inspect", "rows.csv", "--max-scan-rows", "2"]);
-    (dir, cmd)
-}
-
-#[test]
-fn inspect_marks_scanned_prefix() {
-    let (_dir, mut cmd) = inspect();
-    let output = cmd.output().unwrap();
-    let text = String::from_utf8(output.stdout).unwrap();
-    assert!(
-        text.contains("at least 2 rows") && text.contains("statistics truncated"),
-        "{text}"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn inspect_json_accepts_closed_pipe() {
-    let (_dir, mut cmd) = inspect();
-    let (read, write) = std::io::pipe().unwrap();
-    drop(read);
-    assert!(
-        cmd.args(["--format", "json"])
-            .stdout(write)
-            .status()
-            .unwrap()
-            .success()
-    );
-}
 
 #[test]
 fn tui_interactive_errors_do_not_poison_clean_exit() {
@@ -333,7 +297,7 @@ async fn worker_drain_wait_checks_liveness_generation_and_deadline() {
         let child = tokio::task::spawn_blocking(move || {
             crate::common::goose_bin()
                 .args([
-                    "worker",
+                    "flock",
                     "drain",
                     "w",
                     "-C",
@@ -399,7 +363,7 @@ fn interrupted_download_releases_decoder() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn copy_interrupt_cancels_and_releases_upload() {
+async fn upload_interrupt_cancels_and_releases_upload() {
     let dir = tempfile::tempdir().unwrap();
     let csv = b"id\n1\n";
     std::fs::write(dir.path().join("in.csv"), csv).unwrap();
@@ -412,7 +376,15 @@ async fn copy_interrupt_cancels_and_releases_upload() {
     let endpoint = format!("http://{}", server.local_addr().unwrap());
     let mut child = crate::common::goose_bin()
         .current_dir(dir.path())
-        .args(["copy", "in.csv", "dest", "--connect", &endpoint])
+        .args([
+            "sql",
+            "--connect",
+            &endpoint,
+            "--input",
+            "raw=in.csv",
+            "-c",
+            "SELECT * FROM raw",
+        ])
         .spawn()
         .unwrap();
     let result = timeout(Duration::from_secs(10), async {
@@ -457,7 +429,7 @@ async fn copy_interrupt_cancels_and_releases_upload() {
 }
 
 #[tokio::test]
-async fn copy_two_phase_preserves_upload_on_unknown_poll_error_and_deletes_on_terminal() {
+async fn upload_two_phase_preserves_upload_on_unknown_poll_error_and_deletes_on_terminal() {
     let dir = tempfile::tempdir().unwrap();
     let csv = b"id,v\n1,42\n";
     std::fs::write(dir.path().join("in.csv"), csv).unwrap();
@@ -472,7 +444,15 @@ async fn copy_two_phase_preserves_upload_on_unknown_poll_error_and_deletes_on_te
     let endpoint_ok = format!("http://{}", server_ok.local_addr().unwrap());
     let mut child_ok = crate::common::goose_bin()
         .current_dir(dir.path())
-        .args(["copy", "in.csv", "dest", "--connect", &endpoint_ok])
+        .args([
+            "sql",
+            "--connect",
+            &endpoint_ok,
+            "--input",
+            "raw=in.csv",
+            "-c",
+            "SELECT * FROM raw",
+        ])
         .spawn()
         .unwrap();
     let ok_job = r#"{"job_id":"job_ok","state":"SUCCEEDED","sql":"COPY","params":{},"needed_workers":1,"submitted_at_ms":0,"wall_ms":1,"total_rows":0,"bytes_scanned":0,"pruned_row_groups":0,"pruned_files":0,"schema":[],"rbo_trace":[]}"#;
@@ -518,7 +498,15 @@ async fn copy_two_phase_preserves_upload_on_unknown_poll_error_and_deletes_on_te
     let endpoint_drop = format!("http://{}", server_drop.local_addr().unwrap());
     let mut child_drop = crate::common::goose_bin()
         .current_dir(dir.path())
-        .args(["copy", "in.csv", "dest", "--connect", &endpoint_drop])
+        .args([
+            "sql",
+            "--connect",
+            &endpoint_drop,
+            "--input",
+            "raw=in.csv",
+            "-c",
+            "SELECT * FROM raw",
+        ])
         .spawn()
         .unwrap();
     let deleted_upload = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

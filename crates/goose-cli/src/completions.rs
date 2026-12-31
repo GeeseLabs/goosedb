@@ -26,8 +26,7 @@ use crate::cli::Cli;
 use crate::dataset::DATA_FILE_EXTENSIONS;
 use crate::error::CliError;
 
-const FILE_COMPLETING_COMMANDS: &[&str] =
-    &["goose", "sql", "inspect", "diff", "copy", "ui", "serve"];
+const FILE_COMPLETING_COMMANDS: &[&str] = &["goose", "sql", "ui"];
 
 /// Supported shells for `goose completions <shell>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

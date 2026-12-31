@@ -64,7 +64,9 @@ fn help_copy_is_sql_first_and_reflects_console_and_maintain_grants() {
             && top_help
                 .contains("SELECT o_orderstatus, COUNT(*) AS n FROM sample.tpch.orders GROUP BY 1")
             && top_help.contains("SELECT * FROM _ WHERE latency_ms > 20")
-            && top_help.contains("Manage shared local Flocks (up, ls, status, down, profiles)")
+            && top_help.contains(
+                "Operate a remote distributed Flock (status, workers, drain, undrain, reload)"
+            )
             && !top_help.contains("(start, inspect, stop)")
             && top_help.contains("Web Console")
             && !top_help.contains("Web workbench")
@@ -76,8 +78,9 @@ fn help_copy_is_sql_first_and_reflects_console_and_maintain_grants() {
     assert!(flock.status.success());
     let flock_help = String::from_utf8(flock.stdout).unwrap();
     assert!(
-        flock_help.contains("Manage shared local Flocks (up, ls, status, down, profiles)")
-            && !flock_help.contains("(start, inspect, stop)"),
+        flock_help.contains(
+            "Operate a remote distributed Flock (status, workers, drain, undrain, reload)"
+        ) && !flock_help.contains("(start, inspect, stop)"),
         "flock --help:\n{flock_help}"
     );
 
@@ -222,15 +225,16 @@ fn physical_io_bytes_distinguished_from_decoded_bytes_without_breaking_json() {
 }
 
 #[test]
-fn workspace_init_check_read_only_hint_and_copy_query_guard() {
+fn workspace_init_check_validates_mounts_and_read_only_hint() {
     let home = CliFixture::new();
-    fs::create_dir(home.0.join("data")).unwrap();
 
-    // 1. `goose workspace init` produces valid starter with rich commented examples.
+    // 1. `goose workspace init` mounts `.` directly and passes `workspace check` immediately
+    //    without requiring a pre-existing `./data` directory.
     let init = goose(&home.0).args(["workspace", "init"]).output().unwrap();
     assert!(init.status.success());
     let goosefile = fs::read_to_string(home.0.join("Goosefile.toml")).unwrap();
     for snippet in [
+        "uri = \".\"",
         "\"cas\"",
         "\"directory\"",
         "type = \"iceberg\"",
@@ -256,6 +260,96 @@ fn workspace_init_check_read_only_hint_and_copy_query_guard() {
         String::from_utf8_lossy(&check.stderr)
     );
 
+    // 1b. `goose workspace check` fails closed when a declared local mount path does not exist.
+    let missing_mount_ws = home.0.join("missing_mount.toml");
+    fs::write(
+        &missing_mount_ws,
+        "version = 1\n[catalogs.missing]\ntype = \"directory\"\nuri = \"./does_not_exist\"\n",
+    )
+    .unwrap();
+    let missing_chk = goose(&home.0)
+        .args(["workspace", "check", missing_mount_ws.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!missing_chk.status.success());
+    let missing_err = String::from_utf8_lossy(&missing_chk.stderr);
+    assert!(
+        missing_err.contains("does not exist") && missing_err.contains("catalogs.missing.uri"),
+        "expected missing mount path diagnostic, got:\n{missing_err}"
+    );
+    let missing_tbl_ws = home.0.join("missing_table.toml");
+    fs::write(
+        &missing_tbl_ws,
+        "version = 1\n[tables.ghost]\nuri = \"./no_such_dir/*.parquet\"\n",
+    )
+    .unwrap();
+    let missing_tbl_chk = goose(&home.0)
+        .args(["workspace", "check", missing_tbl_ws.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!missing_tbl_chk.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing_tbl_chk.stderr).contains("tables.ghost.uri"),
+        "{}",
+        String::from_utf8_lossy(&missing_tbl_chk.stderr)
+    );
+
+    // `sample://` table URIs and existing `file://` glob URIs pass `workspace check`, while
+    // nonexistent `file://` glob roots fail cleanly.
+    let existing_glob_dir = home.0.join("glob_ok");
+    fs::create_dir_all(&existing_glob_dir).unwrap();
+    let existing_file_uri = format!(
+        "file://{}{}",
+        if existing_glob_dir.to_string_lossy().starts_with('/') {
+            ""
+        } else {
+            "/"
+        },
+        existing_glob_dir.to_string_lossy().replace('\\', "/")
+    );
+    let sample_and_file_glob_ws = home.0.join("sample_and_file_glob.toml");
+    fs::write(
+        &sample_and_file_glob_ws,
+        format!(
+            "version = 1\n\
+             [tables.tpch_nation]\nuri = \"sample://tpch/nation\"\n\
+             [tables.local_star]\nuri = \"{existing_file_uri}/*.parquet\"\n\
+             [tables.local_qmark]\nuri = \"{existing_file_uri}/part_?.parquet\"\n"
+        ),
+    )
+    .unwrap();
+    let valid_uri_chk = goose(&home.0)
+        .args([
+            "workspace",
+            "check",
+            sample_and_file_glob_ws.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        valid_uri_chk.status.success(),
+        "expected sample:// and existing file:// glob URIs to pass:\n{}",
+        String::from_utf8_lossy(&valid_uri_chk.stderr)
+    );
+    let missing_file_glob_ws = home.0.join("missing_file_glob.toml");
+    fs::write(
+        &missing_file_glob_ws,
+        format!(
+            "version = 1\n[tables.bad_file_glob]\nuri = \"{existing_file_uri}/nope/*.parquet\"\n"
+        ),
+    )
+    .unwrap();
+    let missing_file_glob_chk = goose(&home.0)
+        .args(["workspace", "check", missing_file_glob_ws.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!missing_file_glob_chk.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing_file_glob_chk.stderr).contains("tables.bad_file_glob.uri"),
+        "{}",
+        String::from_utf8_lossy(&missing_file_glob_chk.stderr)
+    );
+
     // 2. `goose workspace check --show -w ./Goosefile.toml` normalizes away `/./` segments.
     let show = goose(&home.0)
         .args(["workspace", "check", "--show", "-w", "./Goosefile.toml"])
@@ -269,7 +363,7 @@ fn workspace_init_check_read_only_hint_and_copy_query_guard() {
     let bad_ws = home.0.join("bad.toml");
     fs::write(
         &bad_ws,
-        "version = 1\n[catalogs.lake]\ntype = \"icebrg\"\nuri = \"./data\"\n",
+        "version = 1\n[catalogs.lake]\ntype = \"icebrg\"\nuri = \".\"\n",
     )
     .unwrap();
     let bad_txt = goose(&home.0)
@@ -322,44 +416,6 @@ fn workspace_init_check_read_only_hint_and_copy_query_guard() {
             "args={args:?} stderr:\n{err}"
         );
     }
-
-    // 5. `goose copy` fails fast with a helpful hint when `<SRC>` is a SQL query, while keeping
-    // ordinary file names starting with `select_` untouched.
-    for query_src in [
-        "SELECT * FROM events",
-        "  (WITH c AS (SELECT 1 AS x) SELECT * FROM c)",
-        "from events where id > 10",
-    ] {
-        let copy_err = goose(&home.0)
-            .args(["copy", query_src, "out.parquet"])
-            .output()
-            .unwrap();
-        assert!(!copy_err.status.success());
-        let stderr = String::from_utf8(copy_err.stderr).unwrap();
-        assert!(
-            stderr.contains("not a SQL query")
-                && stderr.contains("--where")
-                && stderr.contains("COPY (SELECT ...)")
-                && !stderr.contains("Table '"),
-            "src={query_src:?} stderr:\n{stderr}"
-        );
-    }
-    fs::write(home.0.join("select_items.csv"), "id\n1\n2\n").unwrap();
-    let copy_ok = goose(&home.0)
-        .args([
-            "copy",
-            "-w",
-            "Goosefile.toml",
-            "select_items.csv",
-            "select_items.parquet",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        copy_ok.status.success(),
-        "{}",
-        String::from_utf8_lossy(&copy_ok.stderr)
-    );
 }
 
 #[test]

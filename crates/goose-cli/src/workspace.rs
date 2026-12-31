@@ -61,10 +61,10 @@ pub(crate) fn init(ctx: &goose_ir::GlobalContext, path: &Path) -> exn::Result<()
 [defaults]
 catalog = "lake"
 
-# Local files under ./data (Parquet, CSV, JSON lines or .goose). Omitting `type` mounts a
+# Local files under `.` (Parquet, CSV, JSON lines or .goose). Omitting `type` mounts a
 # directory; other types are "cas", "iceberg", "iceberg_rest", "directory", "sample" and "remote".
 [catalogs.lake]
-uri = "./data"
+uri = "."
 read_only = true
 
 # An Iceberg warehouse on object storage:
@@ -75,7 +75,7 @@ read_only = true
 
 # One table over a set of files, queried as `events`:
 # [tables.events]
-# uri = "./data/events/*.parquet"
+# uri = "./events/*.parquet"
 
 # Guardrails for every query in this workspace:
 # [limits]
@@ -115,65 +115,6 @@ impl Fallback {
             (false, false) => Self::Configured,
             (false, true) => Self::Discovered,
         }
-    }
-}
-
-/// Shared Goosefile selection for `copy`, `inspect`, and `diff`.
-pub(crate) struct WorkspaceSelection<'a> {
-    pub files: &'a crate::cli::ConfigFiles,
-    pub workspace: Option<&'a str>,
-    pub no_workspace: bool,
-    pub profile: Option<&'a str>,
-}
-
-impl WorkspaceSelection<'_> {
-    /// Opens local database options for the selected Goosefile. `discover` allows an untrusted
-    /// Goosefile in the working directory.
-    pub async fn local_options_in(
-        &self,
-        ctx: &goose_ir::GlobalContext,
-        discover: bool,
-    ) -> exn::Result<goose_dataframe::DatabaseOptions, CliError> {
-        let (loc, explicit) = crate::config::client::resolve_workspace_only(
-            ctx,
-            self.files,
-            self.workspace.map(str::to_owned),
-            Fallback::new(self.no_workspace, discover),
-        )?;
-        let posture = crate::sql::local_workspace_posture(loc.is_some(), explicit)?;
-        let mut options =
-            goose_dataframe::DatabaseOptions::default().with_trust_posture(posture.clone());
-        let spec = load_with_profile(ctx, loc.as_deref(), self.profile, posture).await?;
-        if loc.is_some() {
-            options.workspace = Some(spec);
-        }
-        Ok(options)
-    }
-
-    /// Connects a remote client whose jobs carry the selected Goosefile. Remote commands never
-    /// auto-discover a Goosefile in the working directory.
-    pub async fn connect_in(
-        &self,
-        ctx: &Arc<goose_ir::GlobalContext>,
-        target: &crate::config::CoordinatorTarget,
-    ) -> exn::Result<crate::client::Remote, CliError> {
-        let settings = crate::config::layers::Settings::load_in(ctx, self.files, false)?.file;
-        let loc = location_in(
-            ctx,
-            self.workspace.map(str::to_owned),
-            settings.client.workspace,
-            Fallback::new(self.no_workspace, false),
-        )?;
-        let spec = load_with_profile(
-            ctx,
-            loc.as_deref(),
-            self.profile,
-            WorkspacePosture::RemoteUntrusted,
-        )
-        .await?;
-        crate::client::Remote::from_target(ctx, target)?
-            .with_stage_execution_mode(settings.execution.stage_execution_mode)
-            .with_workspace(spec)
     }
 }
 

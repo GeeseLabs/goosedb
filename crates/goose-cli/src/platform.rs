@@ -14,7 +14,6 @@
 
 use std::fs;
 use std::io;
-use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -407,23 +406,6 @@ pub(crate) fn open_private_file(
         options.mode(0o600);
     }
     options.open(path)
-}
-
-/// Creates or truncates `path` with `0o600` permissions on Unix and writes `content`.
-pub(crate) fn write_private_file(path: &Path, content: &[u8]) -> io::Result<()> {
-    let mut file = open_private_file(
-        path,
-        fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true),
-    )?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    file.write_all(content)
 }
 
 /// Coordinates non-overlapping background reconciliation of deferred spill files, aborted uploads,

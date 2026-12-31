@@ -152,12 +152,6 @@ pub struct StagedStdin {
     _file: tempfile::NamedTempFile,
 }
 
-impl StagedStdin {
-    pub fn path(&self) -> &std::path::Path {
-        self._file.path()
-    }
-}
-
 /// Result of inspecting bare `cmd | goose` stdin.
 pub enum BareStdinOutcome {
     /// Stdin holds SQL statements, dot-commands, or workspace declarations.
@@ -920,19 +914,4 @@ pub fn stage_stdin_data_with_status(
         limit,
     )
     .map(StdinStageOutcome::Staged)
-}
-
-/// Stages piped stdin as data for `inspect -` and `copy -` (errors cleanly if stdin is empty).
-pub fn stage_stdin_data(
-    explicit: Option<InputFormatArg>,
-    memory_limit: Option<usize>,
-) -> exn::Result<StagedStdin, CliError> {
-    match stage_stdin_data_with_status(explicit, memory_limit)? {
-        StdinStageOutcome::Staged(staged) => Ok(staged),
-        StdinStageOutcome::Empty { byte_len } => {
-            exn::bail!(CliError::invalid_arg(empty_stdin_message(
-                "stdin", byte_len
-            )))
-        }
-    }
 }

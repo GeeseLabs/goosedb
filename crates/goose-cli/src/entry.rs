@@ -15,11 +15,8 @@
 use crate::cli;
 use crate::cli::Command;
 use crate::completions;
-use crate::copy;
-use crate::diff;
 use crate::execution_log;
 use crate::flock;
-use crate::inspect;
 use crate::job;
 use crate::serve;
 use crate::sql;
@@ -156,29 +153,24 @@ pub fn main() {
         Err(e) => e.exit(),
     };
 
-    let is_daemon = matches!(
-        &cli.command,
-        Command::Serve(_) | Command::Flock(cli::FlockCommand::ServeInternal { .. })
-    ) || matches!(&cli.command, Command::Worker(w) if w.command.is_none());
+    let is_daemon = matches!(&cli.command, Command::Serve(_) | Command::Worker(_));
 
     let log_json = cli.log_format.or_else(|| {
         ctx.non_empty_env("GOOSE_LOG_FORMAT")
             .and_then(|raw| cli::LogFormatArg::parse_env(&raw).ok())
     }) == Some(cli::LogFormatArg::Json);
     let json_errors = cli::json_error_mode(&ctx, &cli.command, log_json);
-    let is_diff = matches!(cli.command, Command::Diff(_));
-    let default_error_exit = if is_diff { 2 } else { 1 };
 
     let console = match execution_log::install(&ctx, cli.log_level, cli.log_format, is_daemon) {
         Ok(console) => console,
         Err(err) => {
             emit_cli_error(&ctx, &err, json_errors);
-            std::process::exit(default_error_exit);
+            std::process::exit(1);
         }
     };
 
     if let Command::Workspace(args) = &cli.command {
-        std::process::exit(workspace_tools::run(&ctx, args, json_errors, console));
+        std::process::exit(workspace_tools::run(&ctx, args, json_errors));
     }
     if let Command::Completions(args) = cli.command {
         match completions::run(args) {
@@ -206,29 +198,22 @@ pub fn main() {
             Command::Workspace(_) | Command::Completions(_) => {
                 unreachable!("handled before runtime startup")
             }
-            Command::Inspect(args) => inspect::run(&ctx, args).await.map(|()| 0),
-            Command::Diff(args) => diff::run(&ctx, args).await.map(|outcome| match outcome {
-                diff::DiffOutcome::Identical => 0,
-                diff::DiffOutcome::Different => 1,
-            }),
             Command::Mcp(args) => crate::mcp::run(&ctx, args).await.map(|()| 0),
             Command::Job(args) => job::run(&ctx, args).await.map(|()| 0),
-            Command::Flock(cmd) => flock::handle_command(&ctx, cmd, console).await.map(|()| 0),
+            Command::Flock(args) => flock::run(&ctx, args, console).await.map(|()| 0),
             Command::Sql(args) => sql::run(&ctx, *args).await.map(|()| 0),
-            Command::Copy(args) => copy::run(&ctx, *args).await.map(|()| 0),
             Command::Ui(args) => ui::run(&ctx, *args, console).await.map(|()| 0),
             Command::Serve(args) => serve::run(&ctx, *args, console).await.map(|()| 0),
             Command::Worker(args) => worker::run(&ctx, *args, console).await.map(|()| 0),
         };
-        let error_code = default_error_exit;
         match res {
             Ok(code) => code,
             Err(e) if e.is_broken_pipe() => 0,
             Err(e) if e.is_interrupted() => 130,
-            Err(e) if e.reported => error_code,
+            Err(e) if e.reported => 1,
             Err(e) => {
                 emit_cli_error(&ctx, &e, json_errors);
-                error_code
+                1
             }
         }
     });

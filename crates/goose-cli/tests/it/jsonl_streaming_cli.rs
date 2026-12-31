@@ -126,7 +126,7 @@ fn cli_remote_format_jsonl_and_ndjson_stream_clean_objects() {
     server
         .env("XDG_CONFIG_HOME", &cfg_home)
         .env("HOME", &cfg_home);
-    let (srv, url) = start_server(server, &[dir.to_str().unwrap()]);
+    let (srv, url) = start_server(server, &["-d", dir.to_str().unwrap()]);
 
     let sql = format!(
         "SELECT id, payload FROM '{}' ORDER BY id",

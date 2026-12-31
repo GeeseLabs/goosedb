@@ -49,13 +49,6 @@ fn references_parse_ids_connections_and_tags() {
         }
     );
     assert_eq!(
-        JobSpec::parse("flock://dev:job_01ABC").unwrap(),
-        JobSpec::Qualified {
-            compute: "flock://dev".into(),
-            id: "job_01ABC".into()
-        }
-    );
-    assert_eq!(
         JobSpec::parse("@last").unwrap(),
         JobSpec::Tag("last".into())
     );
@@ -73,6 +66,7 @@ fn references_parse_ids_connections_and_tags() {
         "sg:job/1",
         "a b",
         "x:y:z",
+        "flock://dev:job_01ABC",
         "flock://:job_1",
         "flock://Bad:job_1",
         "flock://dev",
@@ -82,7 +76,7 @@ fn references_parse_ids_connections_and_tags() {
     }
     assert!(JobSpec::is_reference_syntax("@last"));
     assert!(JobSpec::is_reference_syntax("sg:job_1"));
-    assert!(JobSpec::is_reference_syntax("flock://dev:job_1"));
+    assert!(!JobSpec::is_reference_syntax("flock://dev:job_1"));
     assert!(!JobSpec::is_reference_syntax("job_1"));
     assert!(!JobSpec::is_reference_syntax("./data.csv"));
     assert!(tag_name("daily").is_ok());

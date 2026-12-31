@@ -14,7 +14,7 @@
 
 use api::cli::Command;
 use api::cli::JobCommand;
-use api::cli::WorkerOutputFormat;
+use api::cli::TableJsonFormat;
 use api::cli::WriteOriginArg;
 use api::cli::parse_cli_from;
 use api::config::ServerConfigFile;
@@ -132,7 +132,7 @@ fn write_origin_idempotency_and_job_list_flags_parse_across_cli_forms() {
     assert!(matches!(
         job_args.operation,
         JobCommand::Ls {
-            format: Some(WorkerOutputFormat::Table)
+            format: Some(TableJsonFormat::Table)
         }
     ));
 
@@ -148,7 +148,7 @@ fn write_origin_idempotency_and_job_list_flags_parse_across_cli_forms() {
         show_args.operation,
         JobCommand::Show {
             ref reference,
-            format: Some(WorkerOutputFormat::Table),
+            format: Some(TableJsonFormat::Table),
         } if reference == "job_01"
     ));
 

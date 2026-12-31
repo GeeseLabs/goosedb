@@ -25,7 +25,6 @@ use crate::cli::ExploreTarget;
 use crate::internal_sql::RelationSource;
 
 const KNOWN_SUBCOMMANDS: &[&str] = &[
-    "copy",
     "sql",
     "ui",
     "serve",
@@ -33,8 +32,6 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "job",
     "flock",
     "workspace",
-    "inspect",
-    "diff",
     "completions",
     "mcp",
 ];
@@ -79,7 +76,6 @@ const PRE_SUBCOMMAND_VALUE_OPTIONS: &[&str] = &[
     "--max-rows",
     "--profile",
     "--perf-out",
-    "--node-size",
     "--threads",
     "--memory-limit",
     "--scratch-dir",
@@ -156,16 +152,7 @@ where
         .and_then(|arg| arg.to_str())
     {
         let command_len = match subcommand {
-            "sql" | "serve" | "ui" | "inspect" | "diff" | "completions" | "copy" | "mcp" => 1,
-            "worker"
-                if raw
-                    .get(index + 1)
-                    .and_then(|v| v.to_str())
-                    .is_some_and(|v| matches!(v, "list" | "ls" | "drain" | "undrain")) =>
-            {
-                2
-            }
-            "worker" => 1,
+            "sql" | "serve" | "ui" | "worker" | "completions" | "mcp" => 1,
             "job"
                 if raw
                     .get(index + 1)
@@ -184,7 +171,7 @@ where
                 if raw
                     .get(index + 1)
                     .and_then(|v| v.to_str())
-                    .is_some_and(|v| matches!(v, "init" | "check" | "diff" | "reload")) =>
+                    .is_some_and(|v| matches!(v, "init" | "check")) =>
             {
                 2
             }
@@ -192,7 +179,12 @@ where
                 if raw
                     .get(index + 1)
                     .and_then(|v| v.to_str())
-                    .is_some_and(|v| matches!(v, "profiles" | "up" | "ls" | "status" | "down")) =>
+                    .is_some_and(|v| {
+                        matches!(
+                            v,
+                            "status" | "workers" | "ls" | "drain" | "undrain" | "reload"
+                        )
+                    }) =>
             {
                 2
             }
