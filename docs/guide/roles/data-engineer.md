@@ -37,7 +37,7 @@ VALUES (src.event_id, src.event_ts, src.event_date, src.service, src.amount);
 -- INSERT INTO lake.silver.events SELECT ... FROM landing.raw_events WHERE ...;
 ```
 
-Need atomic upserts, row-level corrections, or partition replacement? Writable Iceberg v2/v3 tables support `MERGE INTO`, `UPDATE`, `DELETE` (emitting Puffin Deletion Vectors and preserving `_row_id` lineage on v3 tables with automatic rebase across disjoint concurrent commits), `INSERT OVERWRITE`, and zero-copy `CREATE TABLE ... CLONE` for isolated staging branches. Verify output parity across pipeline runs with `goose diff before.parquet after.parquet --key event_id`. If you have legacy local or S3 Iceberg directories with standalone `v*.metadata.json` files, run `REGISTER TABLE` once to attach them to the catalog before writing.
+Need atomic upserts, row-level corrections, or partition replacement? Writable Iceberg v2/v3 tables support `MERGE INTO`, `UPDATE`, `DELETE` (emitting Puffin Deletion Vectors and preserving `_row_id` lineage on v3 tables with automatic rebase across disjoint concurrent commits), `INSERT OVERWRITE`, and zero-copy `CREATE TABLE ... CLONE` for isolated staging branches. Verify output parity across pipeline runs with standard Unix `diff <(goose -c "SELECT * FROM 'before.parquet' ORDER BY event_id") <(goose -c "SELECT * FROM 'after.parquet' ORDER BY event_id")` (or SQL `EXCEPT ALL`). If you have legacy local or S3 Iceberg directories with standalone `v*.metadata.json` files, run `REGISTER TABLE` once to attach them to the catalog before writing.
 
 When exporting to Parquet with `COPY ... TO`, expect one flat `BYTE_ARRAY` column with `LogicalType::Json` per `Variant` column by default. Arrays and objects remain JSON values in that column.
 
@@ -91,7 +91,7 @@ Submit scheduled ETL scripts cleanly with `--detach` and tagged references:
 export GOOSE_CONNECT=https://etl-flock.internal
 export GOOSE_TOKEN="$(cat /run/secrets/etl-token)"
 
-goose sql --detach --tag nightly_silver -f pipelines/build_silver.sql
+goose --detach --tag nightly_silver -f pipelines/build_silver.sql
 goose job wait @nightly_silver
 ```
 

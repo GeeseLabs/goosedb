@@ -93,7 +93,7 @@ With the unauthenticated loopback server above running, inspect a small job and 
 
 ```sh
 export GOOSE_CONNECT=http://127.0.0.1:8080
-job_id=$(goose sql --detach "SELECT 42")
+job_id=$(goose --detach -c "SELECT 42")
 goose job wait "$job_id"
 curl -fsS "$GOOSE_CONNECT/api/v1/cluster"
 ```

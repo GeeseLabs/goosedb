@@ -96,8 +96,8 @@ export function ClusterPage({
   const authRequired = Boolean(sb?.auth_required);
   const connectSnippets: Record<typeof qcTab, string> = {
     cli: authRequired
-      ? `goose sql --connect ${origin} --token "$GOOSE_TOKEN" -c "SELECT COUNT(*) AS lineitems FROM sample.tpch.lineitem"`
-      : `goose sql --connect ${origin} -c "SELECT COUNT(*) AS lineitems FROM sample.tpch.lineitem"`,
+      ? `goose --connect ${origin} --token "$GOOSE_TOKEN" -c "SELECT COUNT(*) AS lineitems FROM sample.tpch.lineitem"`
+      : `goose --connect ${origin} -c "SELECT COUNT(*) AS lineitems FROM sample.tpch.lineitem"`,
     python: pythonConnectSnippet(origin, authRequired),
     http: authRequired
       ? `curl -X POST ${origin}/api/v1/query -H "Authorization: Bearer $GOOSE_TOKEN" -H 'Content-Type: application/json' -d "{\\"sql\\":\\"SELECT COUNT(*) AS lineitems FROM sample.tpch.lineitem\\"}"`

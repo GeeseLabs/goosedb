@@ -662,10 +662,11 @@ class TestPublicBenchmarks(unittest.TestCase):
         self.assertEqual(uploaded_names, ["bench_upload_smoke"])
         self.assertEqual(unregistered_names, ["bench_upload_smoke"])
 
-        fake_cli = subprocess.CompletedProcess(["goose", "sql"], 0, '[{"smoke_ok":1}]\n', "")
-        with mock.patch("benchmarks.runners.distributed_flock.subprocess.run", return_value=fake_cli):
+        fake_cli = subprocess.CompletedProcess(["goose"], 0, '[{"smoke_ok":1}]\n', "")
+        with mock.patch("benchmarks.runners.distributed_flock.subprocess.run", return_value=fake_cli) as run_mock:
             cli_res = run_cli_connect_smoke("/usr/bin/goose", "http://127.0.0.1:8080", token="tok")
         self.assertTrue(cli_res["passed"])
+        self.assertNotIn("sql", run_mock.call_args[0][0])
 
         def _fake_open(origin: str, **kwargs: object) -> _FakeSession:
             tid = str(kwargs.get("tenant_id"))

@@ -34,6 +34,7 @@ import { RefreshControl } from "./components/RefreshControl";
 import { fmtBytes, statePillTone } from "./lib/format";
 import { fromJobRecord, type ParsedProfile, parseProfileText } from "./lib/profile";
 import { readInitialPage, resolvePageId, WORKSPACE_META, WORKSPACE_ORDER } from "./lib/routing";
+import { applyFocusToTabs, DEFAULT_SAMPLE_SQL } from "./lib/uiFocus";
 import { ClusterPage } from "./pages/ClusterPage";
 import { JobsPage } from "./pages/JobsPage";
 import { SqlStudioPage, type SqlDockTab, type SqlWorksheetTab } from "./pages/SqlStudioPage";
@@ -107,7 +108,7 @@ function readInitialTabs(): SqlWorksheetTab[] {
     {
       id: "tab-1",
       title: "Query 1",
-      sql: "SELECT i.sector, COUNT(*) AS trades, ROUND(SUM(t.price * t.qty), 2) AS notional\nFROM sample.market.trades AS t\nJOIN sample.market.instruments AS i ON t.symbol = i.symbol\nGROUP BY i.sector\nORDER BY notional DESC\nLIMIT 25;",
+      sql: DEFAULT_SAMPLE_SQL,
     },
   ];
 }
@@ -146,6 +147,8 @@ export function App() {
   // SQL multi-tab browser scratchpad state (persisted in localStorage)
   const [sqlTabs, setSqlTabs] = useState<SqlWorksheetTab[]>(readInitialTabs);
   const [activeTabId, setActiveTabId] = useState(sqlTabs[0].id);
+  const activeTabIdRef = useRef(activeTabId);
+  activeTabIdRef.current = activeTabId;
   const [importedJob, setImportedJob] = useState<JobRecord | null>(null);
   const [importedDockTab, setImportedDockTab] = useState<SqlDockTab | null>(null);
   const tabSeqRef = useRef(nextTabNumber(sqlTabs));
@@ -341,6 +344,18 @@ export function App() {
     setSqlTabs((prev) => [...prev, { id, title: titleOverride ?? `Query ${n}`, sql: initialSql }]);
     setActiveTabId(id);
   }
+
+  const handleApplyInitialFocus = useCallback((nextSql: string, nextTitle: string) => {
+    setSqlTabs((prev) => {
+      const nextId = `tab-${tabSeqRef.current}`;
+      const applied = applyFocusToTabs(prev, activeTabIdRef.current, nextSql, nextTitle, nextId);
+      if (applied.createdNew) {
+        tabSeqRef.current += 1;
+      }
+      setActiveTabId(applied.activeTabId);
+      return applied.tabs;
+    });
+  }, []);
 
   function handleRenameTab(id: string, nextTitle: string) {
     const clean = nextTitle.trim();
@@ -729,6 +744,9 @@ export function App() {
                     catalog={catalog}
                     jobs={jobs}
                     sandbox={cluster?.sandbox ?? null}
+                    uiFocus={cluster?.ui_focus ?? null}
+                    coordinatorId={cluster?.coordinator_id ?? null}
+                    onApplyInitialFocus={handleApplyInitialFocus}
                     authEpoch={authEpoch}
                     onToast={pushToast}
                     onNavigateJobs={(jid) => {

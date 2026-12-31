@@ -20,7 +20,7 @@ Look at the red boundary line in the diagram above. Every core crate below that 
 Why pay the boilerplate cost of defining storage traits in `goose-vector` and wiring them at the edge in `goose-session`?
 
 1. **Deterministic testing without mocks or sockets.** Because `goose-optimizer` and `goose-exec` cannot import `tokio`, `opendal`, or `std::time::Instant`, tests can feed in-memory table sources, deterministic clocks, and tight synthetic memory pools and reproduce race or spill bugs identically on every machine.
-2. **One engine, many surfaces.** Whether a query starts in `pygoose`, C11 `goose.h`, `goose sql`, or a distributed HTTP coordinator (`goose-control`), it executes the exact same `goose-parser → goose-sql → goose-optimizer → goose-exec` core.
+2. **One engine, many surfaces.** Whether a query starts in `pygoose`, C11 `goose.h`, the `goose` CLI, or a distributed HTTP coordinator (`goose-control`), it executes the exact same `goose-parser → goose-sql → goose-optimizer → goose-exec` core.
 3. **Compile-time and binary-size containment.** Changes to HTTP routing, distributed TCP framing, Parquet decoding, or OpenDAL transports do not trigger recompilation of the optimizer or local execution kernels; `goose-cli` never pulls Arrow, Parquet, format, or sample-dataset crates directly, and optional features like `goose-io/workspace-schema` keep schema-generation proc-macros out of the embedded library. Pure in-memory crates (`goose-parser`, `goose-types`, `goose-value`, `goose-variant`) remain open where natural (`goose-control`/`goose-cli -> goose-parser`) to avoid duplicated lexers or runtime callback injection.
 
 ## How Policy Enforcement Works

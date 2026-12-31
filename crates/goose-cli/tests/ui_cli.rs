@@ -125,6 +125,8 @@ fn goose_ui_starts_loopback_discovers_files_and_runs_queries() {
         assert_eq!(cluster["mode"], "ui");
         assert_eq!(cluster["workers"].as_array().unwrap().len(), 0);
         assert_eq!(cluster["sandbox"]["memory_limit_bytes"], 512 * 1024 * 1024);
+        assert_eq!(cluster["sandbox"]["scratch_enabled"], true);
+        assert_eq!(cluster["ui_focus"]["catalog"], "local");
 
         // 4. Execute SQL aggregation + verify plan & profile returned
         let job: Value = client
@@ -365,5 +367,121 @@ fn goose_ui_drains_cleanly_on_immediate_sigterm() {
     assert!(
         status.success(),
         "goose ui must exit cleanly on immediate SIGTERM after URL banner, got {status:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn goose_ui_focuses_single_file_prefills_sql_and_cleans_temp_scratch_on_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp_root = dir.path().join("tmp_spill");
+    std::fs::create_dir_all(&tmp_root).unwrap();
+    let sales_csv = dir.path().join("sales.csv");
+    std::fs::write(&sales_csv, "region,amount\neast,100\nwest,250\neast,50\n").unwrap();
+
+    let mut child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_goose"))
+            .args(["ui"])
+            .arg(&sales_csv)
+            .args(["--port", "0", "--no-open"])
+            .env("TMPDIR", &tmp_root)
+            .env_remove("GOOSE_SCRATCH_DIR")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn goose ui on single file"),
+    );
+
+    let stderr = child.0.stderr.take().expect("stderr piped");
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let reader_thread = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Some(rest) = line.trim().strip_prefix("URL        :") {
+                let _ = tx.send(rest.trim().to_owned());
+            }
+            line.clear();
+        }
+    });
+
+    let url = rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("timed out waiting for goose ui startup URL");
+    let base = url.trim_end_matches('/');
+
+    let active_scratch: Vec<String> = std::fs::read_dir(&tmp_root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("goose-ui-scratch-"))
+        .collect();
+    assert_eq!(
+        active_scratch.len(),
+        1,
+        "expected one temporary scratch dir while running: {active_scratch:?}"
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let cluster: Value = client
+            .get(format!("{base}/api/v1/cluster"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cluster["sandbox"]["scratch_enabled"], true);
+        assert_eq!(cluster["ui_focus"]["label"], "sales.csv");
+        assert_eq!(cluster["ui_focus"]["catalog"], "local");
+        assert_eq!(cluster["ui_focus"]["table"], "sales");
+        let focus_sql = cluster["ui_focus"]["sql"]
+            .as_str()
+            .expect("ui_focus.sql must be present for single file");
+        assert!(
+            focus_sql.starts_with("SELECT *\nFROM '") && focus_sql.ends_with("'\nLIMIT 100;"),
+            "{focus_sql}"
+        );
+
+        let job: Value = client
+            .post(format!("{base}/api/v1/jobs"))
+            .json(&json!({ "sql": focus_sql, "wait_ms": 5000 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(job["state"], "SUCCEEDED", "{job}");
+        assert_eq!(job["total_rows"], 3);
+    });
+
+    let pid = child.0.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let status = child.0.wait().expect("wait goose ui");
+    let _ = reader_thread.join();
+    assert!(status.success(), "clean exit expected: {status:?}");
+
+    let leftovers: Vec<String> = std::fs::read_dir(&tmp_root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("goose-ui-scratch-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temp scratch dir must be cleaned up on exit: {leftovers:?}"
     );
 }

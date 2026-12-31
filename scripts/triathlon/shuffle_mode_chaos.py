@@ -1392,7 +1392,7 @@ def generate_datasets_and_oracle(
 
     t0 = time.monotonic()
     gen_res = subprocess.run(
-        [str(goose_bin), "sql", "--no-config", "--no-workspace", "--no-agent", "-c", "\n".join(stmts)],
+        [str(goose_bin), "--no-config", "--no-workspace", "-c", "\n".join(stmts)],
         text=True,
         capture_output=True,
         timeout=300,
@@ -1410,10 +1410,8 @@ def generate_datasets_and_oracle(
         res = subprocess.run(
             [
                 str(goose_bin),
-                "sql",
                 "--no-config",
                 "--no-workspace",
-                "--no-agent",
                 "--format",
                 "jsonl",
                 "-c",

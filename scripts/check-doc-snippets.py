@@ -18,8 +18,10 @@ Zero third-party dependencies (Python 3.11+ standard library only).
 Checks:
 1. Every fenced ```toml block in README.md, python/README.md, and docs/**/*.md
    (plus the Goosefile.toml snippet in ConsoleHome.vue) parses cleanly with tomllib.
-2. Known deprecated/broken doc patterns (e.g. `timezone =`, `goose sql --perf --export`,
-   `use =` under `[defaults]`, `goose:local`, legacy `mount ... iceberg` / `auth = secret.`,
+2. Known deprecated/broken doc patterns (e.g. `timezone =`, removed CLI subcommands
+   `goose sql|inspect|copy|diff`, `goose flock up|down|ls|profiles`, `--agent`/`--no-agent`,
+   `GOOSE_AGENT_MODE`/`GOOSE_AI_CMD`/`GOOSE_FLOCK_DIR`, `use =` under `[defaults]`,
+   `goose:local`, legacy `mount ... iceberg` / `auth = secret.`,
    `play.goosedb.org/query`, `v0.1-dev` nav text) do not regress in live docs.
 3. Internal Markdown links resolve to existing files in the repository.
 4. `docs/public/_redirects` entries are syntactically valid.
@@ -51,13 +53,21 @@ MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 # Blog posts under docs/blog/ and docs/zh/blog/ are historical write-ups and exempt
 # from prose deprecation checks (though TOML blocks and links are still checked).
 FORBIDDEN_LIVE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\bgoose\s+sql\s+--perf\s+--export\b"), "nonexistent flag `goose sql --perf --export`; use `goose sql --perf --perf-out <PATH>`"),
+    (re.compile(r"\bgoose\s+sql\b"), "removed subcommand `goose sql`; pass `-c` / `-f` directly to root `goose`"),
+    (re.compile(r"\bgoose\s+(?:inspect|copy|diff)\b"), "removed zero-SQL wrapper subcommand; use SQL (`DESCRIBE`/`SUMMARIZE`/`COPY`), `-o`, or Unix `diff`"),
+    (re.compile(r"\bgoose\s+flock\s+(?:up|down|ls|profiles)\b"), "removed local `goose flock` daemon subcommand; `goose flock` operates remote Flocks (`status|workers|drain|undrain|reload`)"),
+    (re.compile(r"(?<!\w)--(?:no-)?agent\b"), "removed `--agent`/`--no-agent` flag; non-TTY stdout defaults to pure TSV or use `--format jsonl`"),
+    (re.compile(r"\b(?:GOOSE_AGENT_MODE|GOOSE_AI_CMD|GOOSE_FLOCK_DIR)\b"), "removed CLI environment variable"),
     (re.compile(r"\bgoose:local\b"), "unpublished image tag `goose:local`; use `ghcr.io/geeselabs/goosedb:<tag>`"),
     (re.compile(r"play\.goosedb\.org/query\b"), "deprecated playground URL `/query`; use `https://play.goosedb.org/api/v1/query`"),
     (re.compile(r"\bSET\s+timezone\s*=", re.IGNORECASE), "unsupported `SET timezone =` session setting"),
     (re.compile(r"\bauth\s*=\s*secret\."), "legacy `auth = secret.<name>` syntax; use `[auth.<name>]` + `auth = \"<name>\"`"),
     (re.compile(r"\bmount\s+\S+\s+(?:iceberg(?:_rest)?|directory)\b"), "legacy `mount ...` syntax; use `[catalogs.<name>]` TOML"),
 ]
+
+
+def is_exempt_removed_cli_note(rel: str, line: str) -> bool:
+    return rel == "docs/reference/cli.md" and "removed `goose sql` subcommand" in line
 
 
 def iter_markdown_files() -> list[pathlib.Path]:
@@ -259,7 +269,7 @@ def main() -> int:
 
         # 2. Check forbidden patterns in live prose & validate internal links
         for line_no, line in prose_lines:
-            if not is_blog_file(md_file):
+            if not is_blog_file(md_file) and not is_exempt_removed_cli_note(rel, line):
                 for pat, msg in FORBIDDEN_LIVE_PATTERNS:
                     if pat.search(line):
                         errors.append(f"{rel}:{line_no}: {msg}")

@@ -1,15 +1,15 @@
 ---
 title: Native .goose Format
-description: Reference for GooseDB's experimental single-file columnar .goose format — supported SQL types, COPY and read_goose options, column encodings, and multi-level pruning.
+description: Reference for GooseDB's single-file columnar .goose v1.0 format — supported SQL types, COPY and read_goose options, column encodings, and multi-level pruning.
 ---
 
 # Native `.goose` Format
 
-A `.goose` file is an immutable, single-table columnar snapshot (`FILE_VERSION = 1`, magic `GOOSEDB1`) designed for single-tail `64 KiB` metadata opening and sub-stripe page pruning. For binary wire layout details, see [Ch. 10: `.goose` Wire Specification](../../architecture/goose-format-spec.md).
+A `.goose` file is an immutable, single-table columnar snapshot (`FILE_VERSION = 1`, magic `GOOSEDB1`, `FooterEnvelope::V1`) designed for single-tail `64 KiB` metadata opening, trailing coalesced `PGI1` page indexes, separate `VarlenOffsets` streams, and sub-stripe page pruning. For binary wire layout details, see [Ch. 10: `.goose` Wire Specification](../../architecture/goose-format-spec.md).
 
-> [!WARNING]
-> **Experimental in `v1.0`**
-> The `.goose` format is excluded from GooseDB `v1.0` Tier-1 SemVer storage guarantees; its binary layout and write options may evolve in `1.x`. Use [Apache Parquet or Apache Iceberg](./open-formats.md) for durable cross-version storage. See [v1.0 Stability Policy](../stability.md).
+> [!NOTE]
+> **v1.0 Format Specification**
+> `.goose` v1.0 (`FILE_VERSION = 1`) is finalized as a standalone zero-engine-dependency crate (`goose-format`) with versioned `FooterEnvelope` evolution. See [v1.0 Stability Policy](../stability.md) and [Open Formats](./open-formats.md) when choosing between `.goose`, Apache Parquet, and Apache Iceberg.
 
 ## Supported SQL Types
 

@@ -303,7 +303,7 @@ main() {
 
     say ""
     say "Try a built-in query:"
-    say "  goose sql \"SELECT r_name FROM sample.tpch.region ORDER BY 1\""
+    say "  goose -c \"SELECT r_name FROM sample.tpch.region ORDER BY 1\""
 }
 
 main "$@"

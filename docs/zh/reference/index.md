@@ -18,7 +18,7 @@ source: /reference/index
 | 列存数据类型、`Decimal128`、`Variant`、`TRY_CAST` | [数据类型 (EN)](/reference/sql/data-types) | `SELECT TRY_CAST('42' AS BIGINT), PARSE_JSON('{"k":1}')['k']::INT;` |
 | 变参公共类型拓宽、`DIV` 与 `/`、重载决议、`NOT IN` | [类型转换规则 (EN)](/reference/sql/type-rules) | `SELECT -7 DIV 2 AS int_quot, -7 / 2 AS float_quot;` |
 | 标量、聚合、窗口、`read_<format>` 与 `iceberg_*` 表函数 | [内置函数 (EN)](/reference/sql/functions) | `SELECT * FROM iceberg_snapshots('lake.sales.orders');` |
-| `goose` 12 个子命令、零 SQL 动词、MCP、REPL 与 TUI | [CLI (`goose`) (EN)](/reference/cli) | `goose inspect ./orders.parquet` · `goose diff a.parquet b.parquet --key id` |
+| 根命令 `goose` SQL 过滤器、8 个子命令、MCP 与内联 REPL | [CLI (`goose`) (EN)](/reference/cli) | `goose -c "SUMMARIZE './orders.parquet'"` · `goose ui ./orders.parquet` |
 | 声明式 Catalog（`cas`、`iceberg_rest`、`remote`）、`[auth.*]` | [`Goosefile.toml`](./workspace-dsl.md) | `goose workspace check ./Goosefile.toml --show --format json` |
 | 5 段式 `goose.toml` 配置优先级与 `GOOSE_*` 环境变量 | [`goose.toml` 与环境变量 (EN)](/reference/configuration) | `GOOSE_MEMORY_LIMIT=4GiB goose --config ./goose.toml "SELECT 1"` |
 | `/api/v1/query`、`/api/v1/jobs`、`/api/v1/uploads`、控制台 | [HTTP API 与 Web 控制台 (EN)](/reference/api/protocols-and-console) | `curl -fsS "$URL/api/v1/query" -H 'Content-Type: application/json' -d '{"sql":"SELECT 1"}'` |
@@ -26,8 +26,8 @@ source: /reference/index
 | 零依赖 Go（`sdks/go`）与 TypeScript（`sdks/typescript`）SDK | [Go 与 TypeScript SDK (EN)](/reference/clients/sdks) | `db.Query(ctx, "SELECT r_name FROM sample.tpch.region WHERE r_regionkey = $k", ...)` |
 | 16 符号 C11 头文件（`goose.h`）与 Arrow C Stream 所有权 | [C11 ABI (`goose.h`) (EN)](/reference/clients/c-abi) | `goose_db_open` → `goose_session_query_arrow_stream` → `goose_session_last_error_json` |
 | Parquet、Apache Iceberg v1–v3、CSV、TSV、JSONL 与 Avro | [Parquet、Iceberg、CSV 与 JSONL (EN)](/reference/formats/open-formats) | `SELECT * FROM read_iceberg('s3://bucket/warehouse/orders', snapshot_id => 42);` |
-| 单文件列存容器 `.goose`（实验性） | [原生 `.goose` 格式 (EN)](/reference/formats/goose-format) | `COPY (SELECT * FROM sales) TO './sales.goose' WITH (FORMAT GOOSE, OVERWRITE TRUE);` |
-| 可流式 `.gprof.jsonl`（`goose-profile-v1`）执行剖析规范 | [Profile 格式 (`.gprof.jsonl`)](./profile-format.md) | `goose --perf-out query.gprof.jsonl "CALL sample_query('tpch', 6)"` |
+| 单文件列存容器 `.goose`（`v1.0`） | [原生 `.goose` 格式 (EN)](/reference/formats/goose-format) | `COPY (SELECT * FROM sales) TO './sales.goose' WITH (FORMAT GOOSE, OVERWRITE TRUE);` |
+| 可流式 `.gprof.jsonl`（`goose-profile-v1`）执行剖析规范 | [Profile 格式 (`.gprof.jsonl`)](./profile-format.md) | `goose --perf-out query.gprof.jsonl -c "CALL sample_query('tpch', 6)"` |
 | SemVer 分级、架构不变量与核心术语定义 | [v1.0 稳定策略](./stability.md) · [术语表 (EN)](/reference/glossary) | Tier-1 SQL、CLI、HTTP `/api/v1/*`、`Goosefile.toml`、`goose.toml`、C11 ABI、`pygoose` |
 
 ---
@@ -59,7 +59,7 @@ ORDER BY priority, revenue DESC;
 
 | 页面 | 范围 |
 | --- | --- |
-| [CLI (`goose`) (EN)](/reference/cli) | 全部 12 个子命令（`sql`、`inspect`、`copy`、`diff`、`completions`、`mcp`、`ui`、`serve`、`worker`、`job`、`flock`、`workspace`）、裸文件与 `stdin` 自动嗅探、6 种正交输出格式、`--agent` 模式、退出码及 REPL / TUI 数据浏览器快捷键。 |
+| [CLI (`goose`) (EN)](/reference/cli) | 根命令 Unix SQL 过滤器与内联 REPL、8 个子命令（`completions`、`mcp`、`ui`、`serve`、`worker`、`flock`、`job`、`workspace`）、非 TTY 纯净 TSV、`-o` 写出、退出码与 10 个客户端点命令。 |
 | [`Goosefile.toml`](./workspace-dsl.md) | 声明式 `[catalogs.<name>]`（`cas` / `iceberg`、`iceberg_rest`、`directory`、`goose`、`sample`、`remote`）、`[tables.<name>]`、`[views.<name>]`、`[auth.<name>]`、`[limits]`、`[profiles.<name>]`、`include`、`job:<ref>` 及信任姿态规则。 |
 | [`goose.toml` 与环境变量 (EN)](/reference/configuration) | 4 层配置优先级、5 段式 `goose.toml` 完整键表（`[client]`、`[connection.<name>]`、`[execution]`、`[server]`、`[auth]`）、cgroup 内存自适应规则与公开 Tier-1 `GOOSE_*` 环境变量详表。 |
 
@@ -77,7 +77,7 @@ ORDER BY priority, revenue DESC;
 | 页面 | 范围 |
 | --- | --- |
 | [Parquet、Iceberg、CSV 与 JSONL (EN)](/reference/formats/open-formats) | Parquet、零运维 `cas`（`_catalog/`）与 REST Apache Iceberg v1–v3、`goose.managed_by` 写入围栏、压缩健康水位、CSV/TSV/JSONL/Avro 读写选项与对象存储 URI 方案。 |
-| [原生 `.goose` 格式 (EN)](/reference/formats/goose-format) | 实验性单文件列存容器（`GOOSEDB1`）、SQL 类型映射、列级 `ENCODING` / `COMPRESSION` 与三级裁剪索引。 |
+| [原生 `.goose` 格式 (EN)](/reference/formats/goose-format) | `v1.0` 单文件列存容器（`GOOSEDB1`、`FooterEnvelope::V1`、`VarlenOffsets`）、SQL 类型映射、列级 `ENCODING` / `COMPRESSION` 与三级裁剪索引。 |
 | [Profile 格式 (`.gprof.jsonl`)](./profile-format.md) | `goose-profile-v1` NDJSON 记录结构（`header`、`tick`、`mem`、`lanes`、`summary`）、4 阶段体积预算压缩与脱敏导出。 |
 
 ## 附录

@@ -14,7 +14,7 @@
 
 """Run the per-operator / per-function benchmark suite and write a JSON receipt.
 
-Each case runs in a fresh `goose sql` process: one warmup run, then
+Each case runs in a fresh `goose` process: one warmup run, then
 `--runs` measured runs. Latency is the engine-reported `wall_ms` of the
 query; peak RSS and CPU time come from the operating system's accounting of
 the child process. Every run's result must equal the case's pinned answer,
@@ -167,10 +167,8 @@ def _wait(proc: subprocess.Popen, timeout: float) -> tuple[int, float, float, fl
 def run_once(goose: str, case: Case, threads: int, timeout: float) -> dict[str, float]:
     cmd = [
         goose,
-        "sql",
         "--no-config",
         "--no-workspace",
-        "--no-agent",
         "--no-timing",
         "--format",
         "json",

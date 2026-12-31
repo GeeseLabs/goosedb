@@ -5,7 +5,7 @@ description: 使用 GooseDB 显式配置云对象存储凭证，并直接查询�
 
 # 数据源、Iceberg 与云对象存储
 
-GooseDB 直接在本地文件系统与云对象存储上读写 Apache Parquet、Apache Iceberg（支持读取 v1–v3、写入 v2–v3）、CSV/TSV、JSON Lines，以及实验性的原生单表列存格式 `.goose`（`FILE_VERSION = 1`，不纳入 `v1.0` 稳定性契约；跨版本持久化请使用 Parquet 或 Iceberg）。为杜绝隐式环境凭证泄漏与越权访问，GooseDB 将纯声明式 SQL 与存储认证彻底分离，所有外部对象存储与数据目录（`Catalog`）凭证均通过 `Goosefile` 或 SDK 的工作区配置显式声明。
+GooseDB 直接在本地文件系统与云对象存储上读写 Apache Parquet、Apache Iceberg（支持读取 v1–v3、写入 v2–v3）、CSV/TSV、JSON Lines，以及原生单表列存格式 `.goose`（`FILE_VERSION = 1`，`FooterEnvelope::V1`）。为杜绝隐式环境凭证泄漏与越权访问，GooseDB 将纯声明式 SQL 与存储认证彻底分离，所有外部对象存储与数据目录（`Catalog`）凭证均通过 `Goosefile` 或 SDK 的工作区配置显式声明。
 
 ## 显式凭证安全边界（`Goosefile`）
 

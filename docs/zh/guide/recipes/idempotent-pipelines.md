@@ -12,7 +12,7 @@ GooseDB 通过组合 SHA-256 校验两阶段上传、落盘至表快照的 `idem
 
 ## 架构拓扑
 
-外部调度任务通过带哈希校验的上传句柄（或 `goose copy`）暂存批次文件，提交携带确定性幂等键与 CAS 版本断言的单 DML [作业（Job）](/reference/glossary)，并在空闲超时达到 `--idle-exit` 后让计算节点自动优雅退出。
+外部调度任务通过带哈希校验的上传句柄（经由 `--input` 或官方 SDK 上传方法）暂存批次文件，提交携带确定性幂等键与 CAS 版本断言的单 DML [作业（Job）](/reference/glossary)，并在空闲超时达到 `--idle-exit` 后让计算节点自动优雅退出。
 
 <ArchDiagram id="recipe-idempotent-pipelines" />
 
@@ -24,27 +24,28 @@ GooseDB 通过组合 SHA-256 校验两阶段上传、落盘至表快照的 `idem
 | **多条写语句执行一半中断** | 单请求单 DML 原子门禁（`400 invalid_sql`） | 单次 HTTP 请求允许任意条只读查询或至多一条 DDL/DML 变更语句。 |
 | **漏加过滤扫穿全桶或空闲集群空转** | `[limits]`（`max_scan`、`timeout`）+ `--idle-exit` 与 `--state-uri` | 超预算扫描以 `quota_exceeded` 确定性中止，`lease.json` 隔离旧实例，空闲节点缩容至 `$0`。 |
 
-## 1. 用两阶段 SHA-256 校验上传或 `goose copy` 推送批次数据
+## 1. 用两阶段 SHA-256 校验上传（`--input` 与 SDK）推送批次数据
 
-外部调度节点无需持有底层 S3 桶的直接写密钥，即可通过 `goose copy`、Go / TypeScript SDK 上传辅助方法或原生 `POST /api/v1/uploads` 安全推送本地提取文件。
+外部调度节点无需持有底层 S3 桶的直接写密钥，即可通过 CLI `--input`、Go / TypeScript SDK 上传辅助方法或原生 `POST /api/v1/uploads` 安全推送本地提取文件。
 
-### CLI：`goose copy` 与 `--input` 自动暂存
+### CLI：`--input` 自动暂存
 
-需要零 SQL 转换格式、过滤行并追加至远端 Catalog 表时，直接调用 `goose copy`，或在 `goose` 上通过 `--input` 绑定本地文件（指定 `-C` 时客户端自动走 `/api/v1/uploads` 暂存）：
+在 `goose` 上通过 `--input` 绑定本地 CSV、Parquet、JSONL 或 `.goose` 文件（指定 `-C` 时客户端自动走 `/api/v1/uploads` 附 SHA-256 校验暂存），再用单条幂等 `INSERT INTO` 写入远端表：
 
 ```sh
-# 零 SQL 将本地 CSV 过滤并追加写入远端 Iceberg 表
-goose copy ./settlements_2026_12_28.csv lake.billing.settlements \
-  -C prod \
-  --where "amount_cents > 0" \
-  --append
+# 暂存本地 CSV 并过滤追加写入远端 Iceberg 表
+goose -C prod \
+  --input batch=./settlements_2026_12_28.csv \
+  --write-origin managed:gooseflow \
+  --idempotency-key settlements-csv-2026-12-28 \
+  -c "INSERT INTO lake.billing.settlements BY NAME SELECT * FROM batch WHERE amount_cents > 0"
 
-# 或将本地 Parquet 暂存为关系别名 `batch` 并附带确定性幂等键写入
+# 或暂存本地 Parquet 批次并附带确定性幂等键写入
 goose -C prod \
   --input batch=./settlements_2026_12_28.parquet \
   --write-origin managed:gooseflow \
   --idempotency-key settlements-2026-12-28 \
-  "INSERT INTO lake.billing.settlements BY NAME SELECT * FROM batch"
+  -c "INSERT INTO lake.billing.settlements BY NAME SELECT * FROM batch"
 ```
 
 ### Go 与 TypeScript SDK：`RunWithUpload` 与 `withUpload`

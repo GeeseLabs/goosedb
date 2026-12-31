@@ -99,6 +99,7 @@ pub use config::QueryExecutionResponse;
 pub use config::ReloadSummary;
 pub use config::Reloader;
 pub use config::ServerReloader;
+pub use config::UiFocusTarget;
 pub use config::WorkspaceReloader;
 pub use error::ControlError;
 pub use error::ErrorEnvelope;
@@ -245,6 +246,7 @@ pub struct ControlInstance {
     pub remote_spill_uri: Option<String>,
     pub slow_query_threshold_ms: Option<u64>,
     pub(crate) pg_port: Option<u16>,
+    pub ui_focus: Option<UiFocusTarget>,
     pub default_storage_credentials: goose_io::credentials::StorageCredentials,
     pub(crate) shuffle_credentials: Option<goose_io::credentials::StorageCredentials>,
     pub(crate) state_credentials: Option<goose_io::credentials::StorageCredentials>,

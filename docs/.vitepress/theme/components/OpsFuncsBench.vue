@@ -186,7 +186,7 @@ function toggle(id: string) {
 }
 
 function shellCommand(sql: string) {
-  return `goose sql --timing '${sql.replace(/'/g, `'\\''`)}'`
+  return `goose --timing -c '${sql.replace(/'/g, `'\\''`)}'`
 }
 
 async function copy(text: string, key: string) {

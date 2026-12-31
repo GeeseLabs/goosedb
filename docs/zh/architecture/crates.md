@@ -17,7 +17,7 @@ GooseDB 把工作区 Crate 边界当成**可执行的工程不变量**：工作�
 图中红线以下的十个核心 Crate 全部**隔离外部存储与异步 I/O 依赖**（禁用 `tokio`、`opendal`、`serde`、`arrow-*`、`parquet` 及 `IO_ONLY`）且**零文件系统与套接字调用**（`CORE_NET_ALLOWLIST = &[]`）：纯 CPU 核心 Crate（`goose-types`、`goose-variant`、`goose-value`、`goose-ir`、`goose-vector`、`goose-function`、`goose-optimizer`、`goose-parser`、`goose-exec`）严格零宿主文件/网络 I/O；`goose-common` 集中承载显式宿主 OS 边界（`System` vs `Hermetic` 时钟、环境变量与 cgroup 探测）；`goose-distributed` 在 `goose-exec` 之上单向承载分布式 `StageDag`、AQE、三级蓄水池 Shuffle 与帧化 TCP/隧道传输，同样不引入异步运行时或外部存储客户端。
 
 1. **无需 Mock 套接字的确定性测试**：核心层无法引入 `tokio`、`opendal`、网络套接字或真实系统时钟，测试可直接喂入内存数据源、固定时钟与极小内存预算，在任意机器上百分百复现并发与落盘边界。
-2. **一套内核驱动全部接入面**：无论调用来自 `pygoose`、C11 `goose.h`、`goose sql` 还是 HTTP Coordinator，运行的都是同一套 `goose-parser → goose-sql → goose-optimizer → goose-exec` 内核。
+2. **一套内核驱动全部接入面**：无论调用来自 `pygoose`、C11 `goose.h`、`goose` CLI 还是 HTTP Coordinator，运行的都是同一套 `goose-parser → goose-sql → goose-optimizer → goose-exec` 内核。
 3. **编译与二进制体积隔离**：修改 HTTP 路由、分布式 TCP 帧传输、Parquet 解码或 OpenDAL 传输不会触发优化器与本地执行内核重编；`goose-cli` 绝不直接拉入 Arrow、Parquet、`goose-format` 或示例数据 Crate。同时，纯内存无 I/O 的基础包保持合理开放（如 `goose-control`/`goose-cli → goose-parser` 以及直连 `goose-types`/`goose-value`/`goose-variant`），避免为了绕过围墙而复制词法器或注入运行期回调。
 
 ## 策略校验机制

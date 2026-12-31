@@ -44,7 +44,7 @@ Applies to `README.md`, `ARCHITECTURE.md`, every page under `docs/`, and `CHANGE
 
 ## 7. CHANGELOG
 
-- Start every entry with the user-observable change: "`goose sql` now writes query timing to stderr." rather than "Refactor timing path in output.rs."
+- Start every entry with the user-observable change: "`goose --timing` now writes query timing to stderr." rather than "Refactor timing path in output.rs."
 - One change per entry. Pure internal refactors stay out of `CHANGELOG.md` unless they change performance or behavior, in which case report the observable impact ("SF10 Q09 is ~15% faster").
 - Do not rewrite historical entries.
 

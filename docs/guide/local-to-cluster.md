@@ -93,12 +93,12 @@ To resume, you need access to the original coordinator under an authorized ident
 
 ## 4. Submit the same query from the CLI
 
-Keep the client `Goosefile` in terminal two. Because the remote catalog carries its own `endpoint`, `goose sql` needs no separate client config file. The detached command prints the job ID; pass the same endpoint (or a named `[connection.<name>]` alias in your personal CLI config) to inspect the job and fetch the result.
+Keep the client `Goosefile` in terminal two. Because the remote catalog carries its own `endpoint`, `goose` needs no separate client config file. The detached command prints the job ID; pass the same endpoint (or a named `[connection.<name>]` alias in your personal CLI config) to inspect the job and fetch the result.
 
 ```sh
 query='SELECT r_regionkey AS k FROM prod.region ORDER BY k'
-goose sql -w Goosefile -c "EXPLAIN PLACEMENT $query"
-job_id=$(goose sql -w Goosefile --detach -c "$query")
+goose -w Goosefile -c "EXPLAIN PLACEMENT $query"
+job_id=$(goose -w Goosefile --detach -c "$query")
 goose job --connect http://127.0.0.1:8080 wait "$job_id" |
   python3 -c 'import json, sys; j = json.load(sys.stdin); print(j["progress"]["routing_reason"], j["needed_workers"])'
 goose job --connect http://127.0.0.1:8080 result "$job_id" --format jsonl

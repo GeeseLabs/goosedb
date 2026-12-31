@@ -101,30 +101,29 @@ curl -fsSL https://goosedb.org/install.sh | sh -s -- --pre
 mkdir goosedb-cli-demo && cd goosedb-cli-demo
 
 # 1. 无需任何本地文件，直接运行内置 TPC-H Q6 与查看已挂载 Catalog
-goose "CALL sample_query('tpch', 6)"
-goose "SHOW CATALOGS"
+goose -c "CALL sample_query('tpch', 6)"
+goose -c "SHOW CATALOGS"
 
-# 2. 把样例导出为 Parquet 和 JSONL 文件，分别执行聚合查询
-goose "COPY (SELECT * FROM sample.tpch.orders) TO './orders.parquet'"
-goose "COPY (SELECT * FROM sample.market.trades) TO './trades.jsonl'"
-goose "SELECT o_orderstatus, COUNT(*) AS n FROM read_parquet('./orders.parquet') GROUP BY 1 ORDER BY 1"
-goose "SELECT side, COUNT(*) AS fills, AVG(price) AS avg_px FROM read_jsonl('./trades.jsonl') GROUP BY 1"
+# 2. 用 `-o` 把样例直接导出为 Parquet 和 JSONL 文件，并执行聚合查询
+goose -c "SELECT * FROM sample.tpch.orders" -o ./orders.parquet
+goose -c "SELECT * FROM sample.market.trades" -o ./trades.jsonl
+goose -c "SELECT o_orderstatus, COUNT(*) AS n FROM read_parquet('./orders.parquet') GROUP BY 1 ORDER BY 1"
+goose -c "SELECT side, COUNT(*) AS fills, AVG(price) AS avg_px FROM read_jsonl('./trades.jsonl') GROUP BY 1"
 
-# 3. 从标准输入流式读取 CSV 并以 JSON Lines 格式输出
-printf 'id,amount\n1,125\n2,340\n' | goose sql -c "SELECT * FROM read_csv('-')" --format jsonl
+# 3. 从标准输入自动嗅探 CSV 并绑定为 `_`（非 TTY 默认输出无表头纯净 TSV，也可用 `--format jsonl`）
+printf 'id,amount\n1,125\n2,340\n' | goose -c "SELECT * FROM _ WHERE amount > 200" --format jsonl
 
 # 4. 创建并查询本地 Apache Iceberg v3 表
-goose "CREATE TABLE cli_orders USING iceberg LOCATION './cli_orders_iceberg' AS SELECT * FROM './orders.parquet'"
-goose "SELECT o_orderpriority, COUNT(*) AS orders FROM read_iceberg('./cli_orders_iceberg') GROUP BY 1 ORDER BY 1"
+goose -c "CREATE TABLE cli_orders USING iceberg LOCATION './cli_orders_iceberg' AS SELECT * FROM './orders.parquet'"
+goose -c "SELECT o_orderpriority, COUNT(*) AS orders FROM read_iceberg('./cli_orders_iceberg') GROUP BY 1 ORDER BY 1"
 ```
 
-在终端不带查询参数运行 `goose sql` 即可进入交互式 REPL（自动发现当前文件目录下的 `Goosefile`）：
+在终端直接运行 `goose` 即可进入内联交互式 REPL（自动发现当前目录下的 `Goosefile`，也可运行 `goose ui ./orders.parquet` 打开本地 Web Console 自动聚焦预览）：
 
 ```sql
-goose (local:memory/default)> SHOW TABLES FROM sample.tpch;
-goose (local:memory/default)> .timer on
-goose (local:memory/default)> CALL sample_query('tpch', 6);
-goose (local:memory/default)> .quit
+local ❯ SHOW TABLES FROM sample.tpch
+local ❯ CALL sample_query('tpch', 6);
+local ❯ .quit
 ```
 
 完整的子命令、输出模式与点命令说明请参阅 [CLI 与交互式 REPL](./cli-and-repl.md)。
@@ -151,7 +150,7 @@ with pygoose.connect("http://127.0.0.1:8080", token="goose-dev-token") as cluste
 ```
 
 ```sh
-goose sql --connect http://127.0.0.1:8080 --token goose-dev-token "CALL sample_query('tpch', 6)"
+goose -C http://127.0.0.1:8080 --token goose-dev-token -c "CALL sample_query('tpch', 6)"
 ```
 
 小查询可能完全在 Coordinator 内执行。Compose 默认启动两个静态 Worker。你可以[检查一次查询用了几个 Worker](./cluster/operations-runbook.md)，或查阅 [Coordinator 与 Worker 集群](./cluster/coordinator-and-workers.md) 了解如何调整静态 Worker 数量与路由阈值。

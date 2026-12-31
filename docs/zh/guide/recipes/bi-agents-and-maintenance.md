@@ -8,7 +8,7 @@ source: /guide/recipes/bi-agents-and-maintenance
 
 生产湖仓往往同时承载三类交互式流量：通过 PostgreSQL 协议刷新图表的 BI 看板、在 Python Notebook 中探索特征的数据科学家，以及自动探查表结构并生成诊断查询的 AI Agent。与此同时，上游持续写入的 CDC 与微批流会不断累积小 Parquet 文件与 Puffin 删除向量，若不及时在线压实便会拖慢读取延迟。
 
-GooseDB 在同一无状态运行时内同时暴露 `--pg-port` PGWire、零拷贝 `pygoose` Arrow `PyCapsule` 数据流与受限 `goose mcp` / `--agent` 接入面，并配合 `goose.*` 快照物理健康水位线与最小权限 `query:maintain` `OPTIMIZE TABLE` 作业，无需设置停机维护窗口即可保持全天候低延迟响应（[术语表 (EN)](/reference/glossary)）。
+GooseDB 在同一无状态运行时内同时暴露 `--pg-port` PGWire、零拷贝 `pygoose` Arrow `PyCapsule` 数据流与受限 `goose mcp` / `--format jsonl` 接入面，并配合 `goose.*` 快照物理健康水位线与最小权限 `query:maintain` `OPTIMIZE TABLE` 作业，无需设置停机维护窗口即可保持全天候低延迟响应（[术语表 (EN)](/reference/glossary)）。
 
 ## 架构拓扑
 
@@ -20,7 +20,7 @@ BI 工具、交互式 Notebook 与受限 AI Agent 共享同一套 Binder、RBAC 
 | --- | --- | --- |
 | **BI 看板与 SQL IDE** | `goose serve --pg-port 5432` + `pg_catalog.*` 与 `information_schema.*` | Metabase、Apache Superset、DBeaver 与 `psql` 直接读取 `pg_catalog.*`（`pg_namespace`、`pg_class`、`pg_attribute`、`pg_type`）与标准 ANSI `information_schema.*` 视图，零原始视图 SQL 泄露。 |
 | **Python 交互式 Notebook** | `pygoose.connect()` + Arrow `PyCapsule`（`__arrow_c_stream__`） | 在 Marimo 与 Jupyter 中零拷贝导出至 Polars / PyArrow，本地进程内与远端 HTTP Arrow IPC 代码一致。 |
-| **受限 AI Agent** | `goose mcp --max-scan-bytes 64MiB` + `goose --agent` | 默认只读的 8 工具 MCP 服务与带类型表头输出，严格按 `system.*` 发现元数据并硬性封顶扫描字节。 |
+| **受限 AI Agent** | `goose mcp --max-scan-bytes 64MiB` + `goose --format jsonl` | 默认只读的 8 工具 MCP 服务与结构化 CLI 输出，严格按 `system.*` 发现元数据并硬性封顶扫描字节。 |
 | **表物理健康度巡检** | `iceberg_snapshots('...')`（`goose.*` + `total-*`） | 每次提交自动维护 `goose.*` 快速水位线，并在外部引擎写入的表上平滑回退至标准 `total-*` 统计。 |
 | **7×24 在线合并与 GC 协同** | `query:maintain` + `OPTIMIZE TABLE ... WITH (DATA, MANIFESTS)` | 无需授予 `query:write` 即可在线合并小文件与 Puffin DV，并与 Postberg 在线 GC 保持清晰保留窗口。 |
 
@@ -86,7 +86,7 @@ with pygoose.connect(
 
 在本地嵌入式 Notebook 会话（`pygoose.connect(read_only=True, memory_limit_bytes=2 * 1024**3)`）中联合分析本地文件与内存特征表时，调用 `db.register("weights", polars_df)` 即可通过 Arrow C Stream 零序列化反向注册 Polars 或 PyArrow 表；执行期间按下 `Ctrl-C` 会自动取消本地或远端在途作业。
 
-## 3. 用 `goose mcp`、`--agent` 与 `system.*` 安全约束 AI Agent
+## 3. 用 `goose mcp`、`--format jsonl` 与 `system.*` 安全约束 AI Agent
 
 为大模型数据与编码 Agent 开放湖仓访问时，应赋予其完整的表结构发现能力，同时对扫描字节量、输出行数与写权限施加硬性上限。
 
@@ -117,21 +117,21 @@ with pygoose.connect(
 
 MCP 服务内置 8 个有界工具：`workspace_status`、`list_catalogs`、`list_tables`、`describe_table`、`summarize_table`、`sample_table`、`explain_query` 与 `query`。
 
-### 命令行与 HTTP Agent（`goose --agent` 与 `system.*`）
+### 命令行与 HTTP Agent（`goose --format jsonl` 与 `system.*`）
 
-直接调用 CLI 或 HTTP `/api/v1/query` 的自动化 Agent 应统一通过 `system.*` 视图探索元数据（HTTP 请求附带 `"ephemeral": true` 可避免探查语句刷屏 `GET /api/v1/jobs` 作业列表），并在 CLI 上启用 `--agent`：
+直接调用 CLI 或 HTTP `/api/v1/query` 的自动化 Agent 应统一通过 `system.*` 视图探索元数据（HTTP 请求附带 `"ephemeral": true` 可避免探查语句刷屏 `GET /api/v1/jobs` 作业列表），并在 CLI 上输出纯净 TSV 或 `--format jsonl`：
 
 ```sh
-# 输出紧凑带类型 Markdown 表头 (| col:TYPE |，默认封顶 50 行)，并在 stderr 输出耗时成本摘要与结构化 JSON 错误
-goose -C prod --agent "
+# 通过 `-c` 输出 Markdown 表格或结构化 JSON
+goose -C prod --format markdown -c "
 SELECT catalog_name, schema_name, table_name, table_type, format
 FROM system.tables
 WHERE catalog_name = 'curated'
 ORDER BY schema_name, table_name
 "
 
-# 组合 --agent --format jsonl：stdout 流式输出类型安全 JSONL，stderr 保留结构化诊断
-goose -C prod --agent --format jsonl "
+# stdout 流式输出类型安全 JSONL，stderr 保留结构化诊断
+goose -C prod --format jsonl -c "
 SELECT column_name, data_type, is_nullable
 FROM system.columns
 WHERE catalog_name = 'curated'

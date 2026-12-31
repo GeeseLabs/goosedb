@@ -48,7 +48,7 @@ For distributed queries executed on workers (`goose --connect http://127.0.0.1:8
 - **Saved at 2×** estimates how much earlier the final result would arrive if a given stage group ran twice as fast.
 - **Show all groups** highlights parallel stage branches that bound the overall speedup.
 
-Machine-readable operator trees are also printed to `stderr` with `goose sql --perf`, embedded under the `profile` key when running `goose sql --perf --format json`, and exposed via `job.profile` in `pygoose`.
+Machine-readable operator trees are also printed to `stderr` with `goose --perf`, embedded under the `profile` key when running `goose --perf --format json`, and exposed via `job.profile` in `pygoose`.
 
 ## 3. Coordinator Profiles & Console Profile Player (`Profile ⌘4`)
 

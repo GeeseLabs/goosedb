@@ -5,14 +5,14 @@ description: Configure per-query memory limits, two-tier object caching, and LZ4
 
 # Memory Budgets, Cache & Spill
 
-`goose sql` and embedded databases write nothing to local disk unless you configure `--scratch-dir` or `--cache-dir`. `goose serve` and `goose worker` can also place an object cache on [cloud instance storage](#cache-directory-selection). Every query runs inside an explicit memory budget and either spills intermediate operator state to compressed scratch files or fails cleanly with `MemoryLimitExceeded` before exhausting host RAM.
+Root `goose` and embedded databases write nothing to local disk unless you configure `--scratch-dir` or `--cache-dir`. `goose serve` and `goose worker` can also place an object cache on [cloud instance storage](#cache-directory-selection). Every query runs inside an explicit memory budget and either spills intermediate operator state to compressed scratch files or fails cleanly with `MemoryLimitExceeded` before exhausting host RAM.
 
 ## Quick Configuration Examples
 
 ### `goose` CLI
 
 ```sh
-goose sql \
+goose \
   --memory-limit 2GiB \
   --scratch-dir /var/tmp/goose \
   --cache-disk 4GiB \
@@ -59,7 +59,7 @@ When `--scratch-dir <DIR>` (`GOOSE_SCRATCH_DIR`) or `scratch_dir="..."` is set, 
 
 To prevent lock contention on shared hosts, CLI commands scope cache files under `<cache_dir>/<scope>/`:
 
-- `goose sql`: `<cache_dir>/sql/`
+- Root `goose`: `<cache_dir>/sql/`
 - `goose serve`: `<cache_dir>/coordinator/`
 - `goose worker`: `<cache_dir>/workers/<blake3>/`
 - Embedded `pygoose` / `goose-dataframe`: `<scratch_dir>/cache/` per `Database` handle
@@ -107,7 +107,7 @@ GooseDB splits cached remote objects into two sparse files so large table scans 
 
 ## Memory Budgets, Cgroups & External Spill
 
-- **80% default memory envelope (`--memory-limit` / `memory_limit_bytes`)**: When `--memory-limit` is omitted, GooseDB automatically detects usable memory capacity `M` (the Linux cgroup limit in containers, otherwise host physical RAM) and budgets **80% of `M`** for the operator memory pool (leaving 15% for the shuffle inbox envelope and headroom for the runtime and allocator). `goose sql` gets the full `80% of M` (`1` execution slot), while `goose serve` and `goose worker` share `80% of M` across concurrent slots (`20% of M` per slot at the default 4 slots).
+- **80% default memory envelope (`--memory-limit` / `memory_limit_bytes`)**: When `--memory-limit` is omitted, GooseDB automatically detects usable memory capacity `M` (the Linux cgroup limit in containers, otherwise host physical RAM) and budgets **80% of `M`** for the operator memory pool (leaving 15% for the shuffle inbox envelope and headroom for the runtime and allocator). Root `goose` gets the full `80% of M` (`1` execution slot), while `goose serve` and `goose worker` share `80% of M` across concurrent slots (`20% of M` per slot at the default 4 slots).
 - **Disk vs. `tmpfs` scratch in containers**: Mount a disk-backed volume (such as Kubernetes `emptyDir: {}`, not `medium: Memory`) on `--scratch-dir`. When scratch or explicit cache directories sit on Linux `tmpfs`/`ramfs`, GooseDB charges those bytes against the container's 80% RAM envelope so queries raise a typed `MemoryLimitExceeded` error (HTTP `507`) instead of triggering a kernel OOM kill.
 - **LZ4 external spill & crash cleanup**: When a hash join, hash aggregation, sort, window, or `DISTINCT`/set operator reaches its memory reservation, GooseDB spills `4 MiB` LZ4-compressed, CRC32-verified chunks under `<scratch_dir>/spill/.goose-spill-<run-id>/`. Each active query holds a directory `flock` so the next startup automatically reclaims orphan files left by a `SIGKILL`.
 - **Distributed OOM retry**: On `goose serve`, a read-only distributed query that hits `MemoryLimitExceeded` automatically retries once with `2×` workers (up to the healthy registered worker count).

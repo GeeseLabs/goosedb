@@ -42,6 +42,7 @@ import {
   relationPartsForSystemEntry,
   type TableSummaryTarget,
 } from "../lib/tableSummary";
+import { resolveUiFocus } from "../lib/uiFocus";
 import type {
   CatalogView,
   FieldDto,
@@ -50,6 +51,7 @@ import type {
   SandboxPosture,
   SqlLocation,
   StageExecutionMode,
+  UiFocusTarget,
 } from "../types";
 
 export type { SqlDockTab, SqlWorksheetTab };
@@ -70,6 +72,9 @@ interface SqlStudioPageProps {
   catalog: CatalogView | null;
   jobs: JobRecord[];
   sandbox: SandboxPosture | null;
+  uiFocus: UiFocusTarget | null;
+  coordinatorId: string | null;
+  onApplyInitialFocus: (sql: string, title: string) => void;
   authEpoch: number;
   onToast: (msg: string, tone?: "ok" | "warn" | "err") => void;
   onNavigateJobs: (jobId?: string) => void;
@@ -92,6 +97,9 @@ export function SqlStudioPage({
   catalog,
   jobs,
   sandbox,
+  uiFocus,
+  coordinatorId,
+  onApplyInitialFocus,
   authEpoch,
   onToast,
   onNavigateJobs,
@@ -127,6 +135,8 @@ export function SqlStudioPage({
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const pageContainerRef = useRef<HTMLElement | null>(null);
   const [inspectedTable, setInspectedTable] = useState<TableSummaryTarget | null>(null);
+  const appliedFocusSqlKeyRef = useRef<string | null>(null);
+  const appliedFocusTableKeyRef = useRef<string | null>(null);
   const [summaryPanelWidth, setSummaryPanelWidth] = useState(480);
   const [draggingSummarySplit, setDraggingSummarySplit] = useState(false);
 
@@ -442,6 +452,38 @@ export function SqlStudioPage({
     }
     return inspectedTable;
   }, [inspectedTable, catalogGroups]);
+
+  // Apply initial `goose ui [PATH]` focus once per coordinator process without overwriting user edits.
+  useEffect(() => {
+    if (!uiFocus) return;
+    const focusKey = `${coordinatorId ?? "local"}::${uiFocus.label}::${uiFocus.sql ?? ""}`;
+    const allItems = catalogGroups.flatMap((grp) => grp.items);
+    const resolved = resolveUiFocus(uiFocus, allItems, catalog !== null);
+
+    if (resolved.prefillSql && appliedFocusSqlKeyRef.current !== focusKey) {
+      appliedFocusSqlKeyRef.current = focusKey;
+      let alreadyApplied = false;
+      try {
+        alreadyApplied = window.localStorage.getItem("goose_console_applied_focus") === focusKey;
+        if (!alreadyApplied) {
+          window.localStorage.setItem("goose_console_applied_focus", focusKey);
+        }
+      } catch {
+        // Storage is optional.
+      }
+      if (!alreadyApplied) {
+        onApplyInitialFocus(resolved.prefillSql, resolved.tabTitle ?? uiFocus.label);
+      }
+    }
+
+    if (resolved.targetTable && appliedFocusTableKeyRef.current !== focusKey) {
+      appliedFocusTableKeyRef.current = focusKey;
+      const target = resolved.targetTable;
+      setCollapsedNs((prev) => (prev[target.namespace] ? { ...prev, [target.namespace]: false } : prev));
+      setInspectedTable(target);
+      ensureTableColumns(target);
+    }
+  }, [uiFocus, coordinatorId, catalog, catalogGroups, onApplyInitialFocus, ensureTableColumns]);
 
   const historyItems = useMemo(() => {
     const q = explorerFilter.trim().toLowerCase();

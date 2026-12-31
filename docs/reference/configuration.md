@@ -82,12 +82,11 @@ Controls CLI and interactive TUI/REPL defaults:
 | --- | --- | --- | --- |
 | `catalog` | `string` | `":memory:"` | Default local catalog path or URI when `--connect` is unset. |
 | `workspace` | `string` | auto-discovered | Default local `Goosefile.toml` path. |
-| `connect` | `string` | none | Default remote target (`http(s)://...`, `flock://<name>`, or `<connection_name>`). |
-| `format` | `"table" \| "markdown" \| "csv" \| "tsv" \| "json" \| "jsonl"` | `"table"` | Default query output format (`"md"` and `"ndjson"` aliases accepted). |
+| `connect` | `string` | none | Default remote target (`http(s)://...` or `<connection_name>`). |
+| `format` | `"table" \| "markdown" \| "csv" \| "tsv" \| "json" \| "jsonl"` | `"table"` (TTY) / pure `tsv` (piped) | Default query output format (`"md"` and `"ndjson"` aliases accepted). |
 | `ascii` | `bool` | `false` | Render ASCII table borders even on a UTF-8 TTY. |
 | `expanded` | `"off" \| "on" \| "auto"` | `"off"` | Vertical key-value card display mode. |
 | `timing` | `bool` | `false` | Print elapsed `Time: <ms> ms` to `stderr`. |
-| `ai_cmd` | `string` | none | External command invoked by REPL `? <question>` schema-only SQL helper. |
 | `max_rows` | `usize` | `40` (TTY) | Maximum rows rendered in human-formatted table previews (`0` = unlimited). |
 | `null_value` | `string` | `"NULL"` / `""` | Custom display string for SQL `NULL` values. |
 | `show_types` | `bool` | `true` | Show SQL data type subheaders in TTY `table` output. |
@@ -111,7 +110,7 @@ Defines named remote coordinator targets selectable via `goose -C <name>` or `GO
 
 ### 3. `[execution]`
 
-Shared engine resource settings for `goose sql`, `goose serve`, and `goose worker`:
+Shared engine resource settings for root `goose`, `goose serve`, and `goose worker`:
 
 | Key | Type / Values | Default | Description |
 | --- | --- | --- | --- |
@@ -182,18 +181,15 @@ Only the environment variables below belong to the Tier-1 `1.x` SemVer contract.
 | `GOOSE_CONFIG` | `--config` (client) | Client `goose.toml` path (`sql`, `copy`, `inspect`, `diff`, `job`, `mcp`, `workspace`). |
 | `GOOSE_SERVER_CONFIG` | `--config` (`serve`/`worker`) | Server/worker `goose.toml` path (isolated from client `GOOSE_CONFIG`). |
 | `GOOSE_NO_CONFIG` | `--no-config` | Set `1` or `true` to skip implicit `~/.config/goose/goose.toml`. |
-| `GOOSE_CONNECT` | `-C`, `--connect` | Remote coordinator URL, `flock://<name>`, or `[connection.<name>]`. |
+| `GOOSE_CONNECT` | `-C`, `--connect` | Remote coordinator URL or `[connection.<name>]`. |
 | `GOOSE_TOKEN` / `GOOSE_TOKEN_FILE` | `--token` / `--token-file` | Bearer token literal or file path (`--token` and `--token-file` are mutually exclusive). |
 | `GOOSE_CATALOG` | `--catalog` | Default catalog path or URI. |
 | `GOOSE_WORKSPACE` | `-w`, `--workspace` | `Goosefile.toml` path or remote URI. |
 | `GOOSE_WORKSPACE_AUTH_FILE` | — | Local `Goosefile.toml` supplying scoped credentials to fetch a private remote `GOOSE_WORKSPACE` URI. |
 | `GOOSE_PROFILE` | `--profile` | Active `[profiles.<name>]` overlay in `Goosefile.toml`. |
-| `GOOSE_FLOCK_DIR` | — | State directory for local `goose flock` processes and `recent_jobs.jsonl`. |
 | `GOOSE_FORMAT` | `--format` | Default output format (`table`, `markdown`, `csv`, `tsv`, `json`, `jsonl`). |
 | `GOOSE_TIMING` | `--timing` | Print query wall time on `stderr` (`1` / `true`). |
-| `GOOSE_AGENT_MODE` | `--agent` / `--no-agent` | Force-enable (`1`/`true`) or suppress (`0`/`false`) CLI agent mode. |
 | `GOOSE_HISTORY` | `[client].history_file` | Override REPL history file path. |
-| `GOOSE_AI_CMD` | `[client].ai_cmd` | External command for REPL `? <question>` SQL drafting. |
 | `GOOSE_LOG_LEVEL` / `GOOSE_LOG_FORMAT` | `--log-level` / `--log-format` | Stderr diagnostic verbosity (`error`..`trace`) and format (`text` \| `json`). |
 | `GOOSE_ERROR_TRACE` | — | Include extended cause chains in CLI diagnostics (`1` / `true`). |
 | `GOOSE_THREADS` | `--threads` | Morsel execution thread count. |

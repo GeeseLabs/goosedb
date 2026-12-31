@@ -17,7 +17,7 @@
 Dogfoods the official GooseDB product surfaces end-to-end:
   - Declarative `benchmarks/workspaces/*.Goosefile.toml` validated via `goose workspace check -w`.
   - Official `pygoose.RemoteSession` (`token`, `workspace`, `tenant_id`) instead of raw HTTP.
-  - One-shot `goose sql --connect` CLI smoke + Wave 7 `RemoteSession.register` remote upload smoke
+  - One-shot `goose --connect` CLI smoke + Wave 7 `RemoteSession.register` remote upload smoke
     (excluded from query timings).
   - P5 Flock-Concurrency with independent per-tenant `RemoteSession` clients (`tenant_id`).
   - Pre/post `GET /metrics` scraping + per-job `GET /api/v1/jobs/{id}` summary + Dogfooding Health Gate.
@@ -200,11 +200,11 @@ def run_cli_connect_smoke(
     token: str | None = None,
     timeout_s: float = 30.0,
 ) -> dict[str, Any]:
-    """Run one `goose sql --connect` smoke query to verify the CLI remote path."""
+    """Run one `goose --connect` smoke query to verify the CLI remote path."""
     binary = str(goose_bin) if goose_bin else shutil.which("goose")
     if not binary:
         return {"skipped": True, "passed": True, "reason": "goose binary not found"}
-    cmd = [binary, "sql", "--connect", origin, "--format", "json"]
+    cmd = [binary, "--connect", origin, "--format", "json"]
     if token:
         cmd.extend(["--token", token])
     cmd.extend(["-c", "SELECT 1 AS smoke_ok"])

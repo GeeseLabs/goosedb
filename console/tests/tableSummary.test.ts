@@ -10,6 +10,7 @@ import {
   buildIcebergTimeTravelSql,
   buildPreviewSql,
   buildReadParquetSql,
+  buildReadPathSql,
   buildSummarizeSql,
   buildSystemColumnsSql,
   buildTableDefinitionSql,
@@ -534,4 +535,33 @@ test("file previews escape paths and recognize every Parquet extension", () => {
   assert.equal(buildReadParquetSql("/it's/a.pq"), "SELECT * FROM read_parquet('/it''s/a.pq') LIMIT 100;");
   for (const path of ["a.parquet", "a.PARQUET", "a.parq", "s3://b/a.Pq"]) assert.ok(isParquetPath(path), path);
   for (const path of ["a.csv", "a.parquet.gz", "parquet", "apq"]) assert.ok(!isParquetPath(path), path);
+});
+
+test("buildReadPathSql generates format-specific table functions for non-Parquet paths", () => {
+  const fallback = "SELECT *\nFROM local.tbl\nLIMIT 100;";
+  assert.equal(
+    buildReadPathSql("/data/events.parquet", fallback),
+    "SELECT * FROM read_parquet('/data/events.parquet') LIMIT 100;",
+  );
+  assert.equal(
+    buildReadPathSql("/data/table.goose", fallback),
+    "SELECT * FROM read_goose('/data/table.goose') LIMIT 100;",
+  );
+  assert.equal(
+    buildReadPathSql("/data/it's/sales.csv.gz", fallback),
+    "SELECT * FROM read_csv('/data/it''s/sales.csv.gz') LIMIT 100;",
+  );
+  assert.equal(
+    buildReadPathSql("/data/metrics.tsv.zst", fallback),
+    "SELECT * FROM read_tsv('/data/metrics.tsv.zst') LIMIT 100;",
+  );
+  assert.equal(
+    buildReadPathSql("/data/logs.ndjson.gz", fallback),
+    "SELECT * FROM read_jsonl('/data/logs.ndjson.gz') LIMIT 100;",
+  );
+  assert.equal(
+    buildReadPathSql("/data/records.json", fallback),
+    "SELECT * FROM read_jsonl('/data/records.json') LIMIT 100;",
+  );
+  assert.equal(buildReadPathSql("s3://bucket/warehouse/orders", fallback), fallback);
 });

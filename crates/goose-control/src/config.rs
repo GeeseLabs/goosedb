@@ -32,6 +32,23 @@ use crate::RboTraceDto;
 use crate::ResultCacheConfig;
 use crate::RoutingMode;
 
+/// Optional initial focus target advertised by `goose ui [PATH]` so the embedded Web Console
+/// opens directly on the target file, directory, or catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiFocusTarget {
+    /// Short display label (for example `sales.parquet` or `data_dir`).
+    pub label: String,
+    /// Optional catalog name whose tables should be focused (for example `local` or `main`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<String>,
+    /// Optional table or view name to highlight in the catalog sidebar.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table: Option<String>,
+    /// Optional SQL query to prefill in SQL Studio (for example `SELECT * FROM ... LIMIT 100;`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sql: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct ControlPlaneConfig {
     pub allow_local_paths: bool,
@@ -80,6 +97,8 @@ pub struct ControlPlaneConfig {
     /// Port of the PostgreSQL protocol listener, which binds the HTTP listener's address.
     /// Port 0 selects a free port and `None` disables the listener.
     pub pg_port: Option<u16>,
+    /// Optional initial focus target advertised to the embedded Web Console (`goose ui [PATH]`).
+    pub ui_focus: Option<UiFocusTarget>,
 }
 
 impl std::fmt::Debug for ControlPlaneConfig {
@@ -144,6 +163,7 @@ impl Default for ControlPlaneConfig {
             slow_query_threshold_ms: None,
             result_cache: ResultCacheConfig::default(),
             pg_port: None,
+            ui_focus: None,
         }
     }
 }

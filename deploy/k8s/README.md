@@ -1,6 +1,6 @@
 # goose Deployment Guide
 
-goose ships as a single binary (`goose`) with 12 subcommands for local and remote SQL (`sql`, `inspect`, `copy`, `diff`, `completions`, `mcp`, `job`, `workspace`), local Web Console (`ui`), local managed Flocks (`flock`), the HTTP coordinator (`serve`), and stateless workers (`worker`).
+goose ships as a single binary (`goose`) whose root command runs local and remote SQL / inline REPL, paired with 8 subcommands: local Web Console (`ui`), HTTP coordinator (`serve`), elastic workers (`worker`), remote Flock operations (`flock`), remote jobs (`job`), local workspace validation (`workspace`), MCP stdio tools (`mcp`), and shell completions (`completions`).
 
 ## Local CLI
 
@@ -8,24 +8,24 @@ goose ships as a single binary (`goose`) with 12 subcommands for local and remot
 cargo build --locked --release -p goose-cli
 
 # Query local Parquet, Iceberg, CSV/TSV, or JSONL directly
-./target/release/goose sql "COPY (SELECT id FROM range(1000) AS t(id)) TO './nums.parquet' WITH (FORMAT PARQUET)"
-./target/release/goose sql "SELECT COUNT(*) FROM read_parquet('./nums.parquet')"
-./target/release/goose sql "CREATE TABLE nums_ice USING iceberg LOCATION './nums_ice' AS SELECT * FROM './nums.parquet'"
+./target/release/goose -c "COPY (SELECT id FROM range(1000) AS t(id)) TO './nums.parquet' WITH (FORMAT PARQUET)"
+./target/release/goose -c "SELECT COUNT(*) FROM read_parquet('./nums.parquet')"
+./target/release/goose -c "CREATE TABLE nums_ice USING iceberg LOCATION './nums_ice' AS SELECT * FROM './nums.parquet'"
 
 # Declare credentials ([auth.*]) and catalogs ([catalogs.*]) via a Goosefile (-w / --workspace)
-./target/release/goose sql -w Goosefile "SHOW CATALOGS"
-./target/release/goose sql --no-workspace ./data "SHOW TABLES"
+./target/release/goose -w Goosefile -c "SHOW CATALOGS"
+./target/release/goose --no-workspace -d ./data -c "SHOW TABLES"
 
 # Direct SQL over object storage
-./target/release/goose sql "SELECT COUNT(*) FROM 's3://bucket/events/**/*.parquet'"
-./target/release/goose sql "DESCRIBE 's3://bucket/events/*.parquet'"
+./target/release/goose -c "SELECT COUNT(*) FROM 's3://bucket/events/**/*.parquet'"
+./target/release/goose -c "DESCRIBE 's3://bucket/events/*.parquet'"
 ```
 
 ## Stateless Coordinator & Workers
 
 `goose serve` exposes the HTTP API (`/api/v1/*`), embedded web console (`/`), health probes (`/healthz`, `/readyz`), and Prometheus `/metrics`.
 
-Each flock runs a single active coordinator (`replicas: 1`, `strategy: type: Recreate`) and scales compute horizontally across stateless workers (`worker.yaml` replicas). Clients pass `X-Goose-Coordinator-Id` (or `X-Goose-State-Id` when `--state-uri` is configured) on async `/api/v1/jobs/{id}` polling, `/results` fetching, and cancellation so requests confirm coordinator ownership. Declare shared operator credentials (`[auth.*]`), lazy catalogs (`[catalogs.*]` for `.goose`, directory, Iceberg, Iceberg REST, or `sample`), and defaults with an optional `[CATALOG]` plus `-w` / `--workspace <FILE>` (`GOOSE_WORKSPACE` or `[server].workspace` in TOML). Send `SIGHUP` to reload the `Goosefile` atomically without dropping active queries.
+Each flock runs a single active coordinator (`replicas: 1`, `strategy: type: Recreate`) and scales compute horizontally across stateless workers (`worker.yaml` replicas). Clients pass `X-Goose-Coordinator-Id` (or `X-Goose-State-Id` when `--state-uri` is configured) on async `/api/v1/jobs/{id}` polling, `/results` fetching, and cancellation so requests confirm coordinator ownership. Declare shared operator credentials (`[auth.*]`), lazy catalogs (`[catalogs.*]` for `.goose`, directory, Iceberg, Iceberg REST, or `sample`), and defaults with `-d` / `--catalog <URI>` or `-w` / `--workspace <FILE>` (`GOOSE_WORKSPACE` or `[server].workspace` in TOML). Send `SIGHUP` to reload the `Goosefile` atomically without dropping active queries.
 
 By default goose performs no local filesystem writes (`readOnlyRootFilesystem: true` compatible) and keeps all coordinator job state strictly in memory. Pass `--scratch-dir <DIR>` (`GOOSE_SCRATCH_DIR`) to enable disposable `<DIR>/cache`, `<DIR>/spill`, and `<DIR>/results` (stale result spills are purged automatically on startup). Capacity flags accept `64MiB`, `1GiB`, `256KB`, or raw byte counts. Server configuration resolves strictly in `CLI > GOOSE_* > --config TOML > defaults` order and rejects unknown TOML keys.
 
@@ -120,4 +120,4 @@ Keep `svc/goose-coordinator` private. Terminate HTTPS at an Ingress or gateway i
 
 For a shared local warehouse, enable the volume, mount and `--grant rw:/warehouse` together in `worker.yaml`. Use `--grant r:/warehouse` with a read-only mount for read-only workers.
 
-For local warehouses or Parquet/Iceberg directories, mount a persistent volume at an explicit path (such as `/warehouse`) on the coordinator and any workers that scan it, and declare it via positional `<WAREHOUSE>` or `-w /etc/goose/Goosefile` (set `read_only = true` under `[catalogs.<name>]` and a read-only volume mount for read-only workloads). `goose serve` validates per-job `workspace` JSON under `WorkspacePosture::RemoteUntrusted`, confines runtime HTTP sessions to startup local roots (`--allow-local-paths` opens local paths only while preserving remote session SSRF and credential confinement), rejects `.env` / `credential_file` / `type = "aws_chain"` host credential sources (`400` `InvalidSql`), rejects `token_file`/`credential_path`, local catalog paths, operator-secret binding, and loopback/private/CGNAT/ULA/link-local/metadata URLs (`403` `AccessDenied`), and rejects cross-request `TEMP TABLE` DDL (`400` `InvalidSql`); avoid `--allow-local-paths` in production.
+For local warehouses or Parquet/Iceberg directories, mount a persistent volume at an explicit path (such as `/warehouse`) on the coordinator and any workers that scan it, and declare it via `-d /warehouse` or `-w /etc/goose/Goosefile` (set `read_only = true` under `[catalogs.<name>]` and a read-only volume mount for read-only workloads). `goose serve` validates per-job `workspace` JSON under `WorkspacePosture::RemoteUntrusted`, confines runtime HTTP sessions to startup local roots (`--allow-local-paths` opens local paths only while preserving remote session SSRF and credential confinement), rejects `.env` / `credential_file` / `type = "aws_chain"` host credential sources (`400` `InvalidSql`), rejects `token_file`/`credential_path`, local catalog paths, operator-secret binding, and loopback/private/CGNAT/ULA/link-local/metadata URLs (`403` `AccessDenied`), and rejects cross-request `TEMP TABLE` DDL (`400` `InvalidSql`); avoid `--allow-local-paths` in production.

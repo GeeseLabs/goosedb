@@ -398,7 +398,7 @@ jobs:
           tar -xzf dist/goose-*-x86_64-unknown-linux-musl.tar.gz -C dist
           docker run --rm -v "$PWD/dist:/dist:ro" alpine:3.21 sh -eu -c '
             /dist/goose --version
-            out="$(/dist/goose sql --format jsonl "SELECT 42 AS answer")"
+            out="$(/dist/goose --format jsonl -c "SELECT 42 AS answer")"
             if [ "$out" != "{\"answer\":42}" ]; then
               printf "Unexpected output: %s\n" "$out" >&2
               exit 1

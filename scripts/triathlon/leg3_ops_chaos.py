@@ -430,7 +430,7 @@ def generate_parquet_dataset(goose_bin: pathlib.Path, dataset_dir: pathlib.Path,
         )
     script = "\n".join(stmts)
     res = subprocess.run(
-        [str(goose_bin), "sql", "--no-config", "--no-workspace", "--no-agent", "-c", script],
+        [str(goose_bin), "--no-config", "--no-workspace", "-c", script],
         text=True,
         capture_output=True,
         timeout=180,
@@ -444,10 +444,8 @@ def generate_parquet_dataset(goose_bin: pathlib.Path, dataset_dir: pathlib.Path,
     base_res = subprocess.run(
         [
             str(goose_bin),
-            "sql",
             "--no-config",
             "--no-workspace",
-            "--no-agent",
             "--format",
             "jsonl",
             "-c",

@@ -17,7 +17,7 @@ This directory provides exact syntax, schemas, flags, wire formats, and stabilit
 | Columnar types, `Decimal128`, `Variant`, `TRY_CAST` | [Data Types](./sql/data-types.md) | `SELECT TRY_CAST('42' AS BIGINT), PARSE_JSON('{"k":1}')['k']::INT;` |
 | Common-type widening, `DIV` vs. `/`, overloads, `NOT IN` | [Type Coercion Rules](./sql/type-rules.md) | `SELECT -7 DIV 2 AS int_quot, -7 / 2 AS float_quot;` |
 | Scalar, aggregate, window, `read_<format>` & `iceberg_*` functions | [Functions](./sql/functions.md) | `SELECT * FROM iceberg_snapshots('lake.sales.orders');` |
-| `goose` subcommands, zero-SQL verbs, MCP, REPL & TUI | [CLI (`goose`)](./cli.md) | `goose inspect ./orders.parquet` · `goose diff a.parquet b.parquet --key id` |
+| Root `goose` SQL filter, 8 subcommands, MCP & inline REPL | [CLI (`goose`)](./cli.md) | `goose -c "SUMMARIZE './orders.parquet'"` · `goose ui ./orders.parquet` |
 | Declarative catalogs (`cas`, `iceberg_rest`, `remote`), `[auth.*]` | [`Goosefile.toml`](./workspace-dsl.md) | `goose workspace check ./Goosefile.toml --show --format json` |
 | 5-section `goose.toml` schema, precedence & `GOOSE_*` env vars | [`goose.toml` & Env Vars](./configuration.md) | `GOOSE_MEMORY_LIMIT=4GiB goose --config ./goose.toml "SELECT 1"` |
 | `/api/v1/query`, `/api/v1/jobs`, `/api/v1/uploads`, Console | [HTTP API & Web Console](./api/protocols-and-console.md) | `curl -fsS "$URL/api/v1/query" -H 'Content-Type: application/json' -d '{"sql":"SELECT 1"}'` |
@@ -58,14 +58,14 @@ ORDER BY priority, revenue DESC;
 
 | Page | Scope |
 | --- | --- |
-| [CLI (`goose`)](./cli.md) | All 12 subcommands (`sql`, `inspect`, `copy`, `diff`, `completions`, `mcp`, `ui`, `serve`, `worker`, `job`, `flock`, `workspace`), bare-file and piped-`stdin` shorthands, 6 orthogonal output formats, `--agent` mode, exit codes, and REPL / TUI Data Explorer commands. |
+| [CLI (`goose`)](./cli.md) | Root Unix SQL filter & inline REPL plus 8 subcommands (`completions`, `mcp`, `ui`, `serve`, `worker`, `flock`, `job`, `workspace`), pure piped TSV, `-o` exports, exit codes, and REPL client commands. |
 | [`Goosefile.toml`](./workspace-dsl.md) | Declarative `[catalogs.<name>]` (`cas` / `iceberg`, `iceberg_rest`, `directory`, `goose`, `sample`, `remote`), `[tables.<name>]`, `[views.<name>]`, `[auth.<name>]`, `[limits]`, `[profiles.<name>]`, `include`, `job:<ref>` tables, and trust postures. |
 | [`goose.toml` & Env Vars](./configuration.md) | 4-layer configuration precedence, complete 5-section `goose.toml` schema (`[client]`, `[connection.<name>]`, `[execution]`, `[server]`, `[auth]`), automatic cgroup/host memory scaling, and the public Tier-1 `GOOSE_*` environment variable allowlist. |
 
 ```sh
 goose workspace check ./Goosefile.toml --format json
-goose sql -w ./Goosefile.toml "SELECT region, COUNT(*) AS n FROM sales GROUP BY region" --format markdown
-goose workspace reload -C http://127.0.0.1:8080 --token-file ./admin.token
+goose -w ./Goosefile.toml -c "SELECT region, COUNT(*) AS n FROM sales GROUP BY region" --format markdown
+goose flock reload -C http://127.0.0.1:8080 --token-file ./admin.token
 ```
 
 ## APIs & SDKs

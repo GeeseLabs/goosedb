@@ -10,27 +10,25 @@ source: /guide/roles/analyst
 
 ## 1. 上手先探查：扫描前看清 Schema 与分布
 
-拿到一个陌生数据目录时，先用 `goose inspect` 或 `SUMMARIZE` 看清字段类型、空值率与值域，再写复杂查询：
+拿到一个陌生数据目录时，先用 `DESCRIBE` / `SUMMARIZE`（或 `goose ui ./exports/orders/`）看清字段类型、空值率与值域，再写复杂查询：
 
 ```sh
-# 探查目录结构、行数与列统计，无需全量加载
-goose inspect ./exports/orders/
-
-# 在命令行直接跑一行摘要统计
-goose "SUMMARIZE SELECT * FROM './exports/orders/*.parquet'"
+# 在命令行直接探查字段类型与 12 列摘要统计，无需全量加载
+goose -c "DESCRIBE './exports/orders/*.parquet'"
+goose -c "SUMMARIZE './exports/orders/*.parquet'"
 ```
 
-交互式探索直接运行 `goose` 进入内联 TUI REPL：
+交互式探索直接运行 `goose` 进入内联 TUI REPL（单行 `SHOW`、`DESCRIBE`、`SUMMARIZE`、`USE` 无需分号回车即跑）：
 
 ```sql
-.catalogs
-.use analytics
-.tables
-.describe analytics.sales.orders
-.summarize analytics.sales.orders
+SHOW CATALOGS
+USE analytics
+SHOW TABLES
+DESCRIBE analytics.sales.orders
+SUMMARIZE analytics.sales.orders
 ```
 
-在 REPL 中：按 **`Ctrl+B`** 打开内联 Catalog 与 Schema 浏览器，按 **`Ctrl+O`** 横向平移浏览宽表结果（按 `Enter` 可展开 JSON/`Variant` 单元格），按 **`Ctrl+S`** 一键导出为 CSV、TSV、JSONL、JSON 或 Markdown。
+在 REPL 中：按 **`Tab`** 补全目录表、本地文件路径及本地数据文件列名，按 **`Ctrl+X Ctrl+E`** 调 `$EDITOR` 编辑长 SQL，按 **`Ctrl+O`**（`F2`）打开只读二维结果/执行计划/算子剖析查看器（按 `Enter` 展开 JSON/`Variant` 单元格，`q`/`Esc` 秒退）。完整目录树可视化浏览请使用 `goose ui ./exports/orders/`。
 
 ## 2. 在 Web Console（`SQL ⌘1`）里可视化迭代
 
@@ -79,15 +77,16 @@ QUALIFY rk <= 3;
 
 ```sh
 # 执行 SQL 文件并直接输出 Markdown 表格
-goose sql -f daily_kpis.sql --format markdown
+goose -f daily_kpis.sql --format markdown
 
-# 将筛选后的切片物化为 ZSTD 压缩 Parquet
-goose "COPY (
+# 将筛选后的切片物化为 ZSTD 压缩 Parquet，或用 `-o` 按后缀写出 CSV
+goose -c "COPY (
   SELECT order_date, region, SUM(amount) AS revenue
   FROM analytics.sales.orders
   WHERE order_date >= DATE '2026-12-01'
   GROUP BY ALL
 ) TO './daily_kpis.parquet' WITH (FORMAT PARQUET, COMPRESSION 'ZSTD(3)')"
+goose -c "SELECT * FROM './daily_kpis.parquet' WHERE revenue > 1000" -o ./daily_kpis.csv
 ```
 
 如果团队习惯使用 `psql`、DBeaver、DataGrip 或其他支持 PostgreSQL 协议的 BI 工具，直接连启用了 `--pg-port 5432` 的 Coordinator：

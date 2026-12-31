@@ -64,7 +64,7 @@ export PATH="$PWD/target/release:$PATH"
 goose --version
 ```
 
-The single `goose` executable provides local and remote SQL plus offline profiling (`goose sql --perf` / `--perf-out`), file inspection and conversion (`goose inspect`, `goose copy`, `goose diff`), `Goosefile.toml` validation (`goose workspace`), remote job management (`goose job`), local Web Console (`goose ui`), local Flocks (`goose flock`), the HTTP coordinator (`goose serve`), and stateless workers (`goose worker`).
+The single `goose` executable provides local and remote SQL, pure piped TSV, `-o` exports, inline TUI REPL, and offline profiling (`goose --perf` / `--perf-out`), alongside `Goosefile.toml` validation (`goose workspace`), remote job management (`goose job`), remote Flock operations (`goose flock`), local Web Console (`goose ui`), MCP stdio tools (`goose mcp`), the HTTP coordinator (`goose serve`), and stateless workers (`goose worker`).
 
 ## 3. Docker Images & Local Cluster (Docker Compose)
 

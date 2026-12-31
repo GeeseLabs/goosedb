@@ -15,21 +15,21 @@ source: /guide/roles/app-and-agent
 | **Rust 服务** | `goosedb`（`goose-dataframe`） | 单进程可隔离多个 `Arc<Database>`、写时复制 `Session`、无锁 `progress()` / `cancel()`。 |
 | **C / C++ / Zig / Go (cgo) / FFI** | 16 符号 C11 ABI（`goose.h`） | `struct_size` 前向兼容、零拷贝 Arrow C Stream、`goose_session_last_error_json` 结构化错误。 |
 | **Python 服务 / Agent 工具** | `pygoose` | 零强制依赖（`ctypes` + `PyCapsule`），同一接口无缝跑本地或远端 Coordinator。 |
-| **TS / Go / Shell / AI Agent** | `goose mcp` / HTTP API（`/api/v1/jobs`） / `--agent` | 无状态请求、严格 JSON 信封、细粒度 Bearer Scope，调用方无需编译原生库。 |
+| **TS / Go / Shell / AI Agent** | `goose mcp` / HTTP API（`/api/v1/jobs`） / `--format jsonl` | 无状态请求、严格 JSON 信封、细粒度 Bearer Scope，调用方无需编译原生库。 |
 
 ## 2. 面向 AI Agent 的 CLI 与 MCP 自动化
 
-让脚本或 AI Agent 驱动 GooseDB 时，统一使用结构化 JSON 输出、显式工作区校验或原生 MCP 服务：
+让脚本或 AI Agent 驱动 GooseDB 时，统一使用结构化 JSON 输出（或默认非 TTY 纯净 TSV）、显式工作区校验或原生 MCP 服务：
 
 ```sh
 # 提交前按 RemoteUntrusted 姿态校验生成的 Goosefile
 goose workspace check ./Goosefile.toml --posture remote --format json
 
 # 返回结构化 JSON 信封（含 rows、columns、wall_ms）
-goose sql --format json "SELECT region, COUNT(*) AS n FROM sales GROUP BY 1 LIMIT 20"
+goose --format json -c "SELECT region, COUNT(*) AS n FROM sales GROUP BY 1 LIMIT 20"
 
-# 先探查 Schema 与样本再让 Agent 生成 SQL
-goose inspect ./dataset/ --format json --sample 5
+# 先探查 Schema 与分布统计再让 Agent 生成 SQL
+goose --format json -c "SUMMARIZE './dataset/*.parquet'"
 
 # 直接通过 stdio 向兼容 MCP 的 AI Agent 暴露受限只读查询工具
 # 桌面端宿主（如 Claude Desktop / Cursor）请传绝对路径 `/absolute/path/to/Goosefile.toml`；

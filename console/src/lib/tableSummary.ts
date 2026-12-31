@@ -196,6 +196,27 @@ export function buildReadParquetSql(path: string): string {
   return `SELECT * FROM read_parquet(${escapeSqlLiteral(path)}) LIMIT 100;`;
 }
 
+export function buildReadPathSql(path: string, fallbackSql: string): string {
+  const lower = path.toLowerCase();
+  const base = lower.replace(/\.(?:gz|zst)$/i, "");
+  if (isParquetPath(lower)) {
+    return buildReadParquetSql(path);
+  }
+  if (/\.goose$/i.test(lower)) {
+    return `SELECT * FROM read_goose(${escapeSqlLiteral(path)}) LIMIT 100;`;
+  }
+  if (/\.csv$/i.test(base)) {
+    return `SELECT * FROM read_csv(${escapeSqlLiteral(path)}) LIMIT 100;`;
+  }
+  if (/\.tsv$/i.test(base)) {
+    return `SELECT * FROM read_tsv(${escapeSqlLiteral(path)}) LIMIT 100;`;
+  }
+  if (/\.(?:jsonl|ndjson|json)$/i.test(base)) {
+    return `SELECT * FROM read_jsonl(${escapeSqlLiteral(path)}) LIMIT 100;`;
+  }
+  return fallbackSql;
+}
+
 export function quoteRelation(fq: string, parts?: string[]): string {
   if (parts && parts.length > 0) {
     return parts.map(quoteSingleIdent).join(".");
