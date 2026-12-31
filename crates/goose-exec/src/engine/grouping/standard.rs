@@ -44,6 +44,7 @@ use crate::operators::hash_agg::DriverAggState;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::spill::AggSpillCoordinator;
 use crate::operators::hash_agg::spill::DistinctAggregation;
+use crate::operators::hash_agg::table::integral_group_key;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
 
@@ -218,19 +219,7 @@ pub fn certified_multi_int_group_bounds(
             let slot = bare_column_index(expr, eff_input_schema)?;
             let base = scan_schema.field(columns.get(slot).copied().flatten()?);
             if base.data_type != eff_input_schema.field(slot).data_type
-                || !matches!(
-                    base.data_type,
-                    DataType::Int8
-                        | DataType::Int16
-                        | DataType::Int32
-                        | DataType::Int64
-                        | DataType::UInt8
-                        | DataType::UInt16
-                        | DataType::UInt32
-                        | DataType::UInt64
-                        | DataType::Date32
-                        | DataType::TimestampMicros
-                )
+                || !integral_group_key(&base.data_type)
             {
                 return None;
             }
@@ -269,36 +258,17 @@ pub(crate) fn execute_standard_grouping(
 ) -> exn::Result<(ExecutionProfileNode, BatchStream, Arc<HashAggExec>), ExecError> {
     let spill_coord = aggregate_spill_coordinator(&agg_exec, ctx);
 
-    // Attempt single-pipeline fused primitive execution (`Filter* -> Project* -> Aggregate`).
-    // Skip when:
-    // - `tail_steps` is empty and the group key is a single bare integer column, or
-    // - `tail_steps` is empty and baseline `HashAggExec` has a compiled grouped fused-decimal fast
-    //   path (until native CPU JIT lowers `LaneProgram`).
     let tail_start = steps
         .iter()
         .rposition(|s| !matches!(s, StreamStep::Filter { .. } | StreamStep::Project { .. }))
         .map_or(0, |i| i + 1);
-    let tail_empty = tail_start == steps.len();
-    let single_bare_int_key = agg_exec.group_exprs.len() == 1
-        && matches!(agg_exec.group_exprs[0], goose_ir::Expr::Column { .. })
-        && matches!(
-            agg_exec.key_types.first(),
-            Some(
-                goose_ir::DataType::Int8
-                    | goose_ir::DataType::Int16
-                    | goose_ir::DataType::Int32
-                    | goose_ir::DataType::Int64
-                    | goose_ir::DataType::UInt8
-                    | goose_ir::DataType::UInt16
-                    | goose_ir::DataType::UInt32
-                    | goose_ir::DataType::UInt64
-                    | goose_ir::DataType::Date32
-                    | goose_ir::DataType::TimestampMicros
-            )
-        );
-    let skip_primitives = (tail_empty && single_bare_int_key)
-        || (tail_empty && agg_exec.allows_perfect_hash())
-        || (tail_empty && agg_exec.has_grouped_fused_decimal_fast_path());
+    // With no filter or projection to fuse, prefer the existing group kernels.
+    let single_bare_int_key = matches!(agg_exec.group_exprs.as_slice(), [Expr::Column { .. }])
+        && agg_exec.key_types.first().is_some_and(integral_group_key);
+    let skip_primitives = tail_start == steps.len()
+        && (single_bare_int_key
+            || agg_exec.allows_perfect_hash()
+            || agg_exec.has_grouped_fused_decimal_fast_path());
     let fused_plan = if skip_primitives {
         None
     } else {
