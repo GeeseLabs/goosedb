@@ -1,253 +1,28 @@
-# Copyright 2026 GooseDB Developers
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-name: Micro-benchmarks
-
+name: SSA paired measurements
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
-  actions: read
-  pull-requests: write
-
-concurrency:
-  group: microbench-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  microbench:
-    name: Micro-benchmarks (${{ matrix.arch }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            arch: x86_64
-          - os: ubuntu-24.04-arm
-            arch: aarch64
+  pair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
     env:
       CARGO_INCREMENTAL: "0"
-      CARGO_TERM_COLOR: always
-      # Keep opt-level=3 while avoiding single-CGU ThinLTO stalls on 4-vCPU CI runners;
-      # both main baselines and PR runs share identical build flags for apples-to-apples comparisons.
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_RELEASE_LTO: "off"
-      CARGO_PROFILE_BENCH_CODEGEN_UNITS: "16"
-      CARGO_PROFILE_BENCH_LTO: "off"
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RUSTUP_TOOLCHAIN: "1.100.1"
+      GOOSE_EXEC_PRIMITIVES: "1"
+      BASE_REV: "053e6653898010f53c8e7845d18ccb0a5456b72a"
+      HEAD_REV: "df5c9255a2b9ccf48f70062104385a7c9076edea"
+      PROBE_GROUP: "all"
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-
-      - name: Build release benchmark binaries
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build --release -p goose-bench --bin goose-bench -p goose-io --example tpchgen
-
-      - name: Fetch latest main baseline artifact
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/baseline" "$RUNNER_TEMP/out" "$RUNNER_TEMP/data"
-          RUN_ID="$(gh run list \
-            --repo "$GITHUB_REPOSITORY" \
-            --workflow microbench.yml \
-            --branch main \
-            --status success \
-            --limit 1 \
-            --json databaseId \
-            --jq '.[0].databaseId // empty' || true)"
-          if [ -n "$RUN_ID" ]; then
-            echo "Downloading baseline artifact from main run $RUN_ID..."
-            gh run download "$RUN_ID" \
-              --repo "$GITHUB_REPOSITORY" \
-              --name "microbench-baseline-${{ matrix.arch }}" \
-              --dir "$RUNNER_TEMP/baseline" || true
-          else
-            echo "No previous main microbench baseline found; recording initial baseline."
-          fi
-
-      - name: Run core, function, and blindspot/Zipf suites
-        shell: bash
-        run: |
-          set -euo pipefail
-          BIN="./target/release/goose-bench"
-          OUT="$RUNNER_TEMP/out"
-          DATA="$RUNNER_TEMP/data"
-
-          "$BIN" --suite core --quick --threads 4 --warmup 1 --iterations 3 \
-            --data-dir "$DATA/core" --save-baseline "$OUT/core.json"
-
-          python3 scripts/bench/function_suite.py "$DATA/core" > "$OUT/functions.manifest.json"
-          "$BIN" --query-suite "$OUT/functions.manifest.json" --threads 4 --warmup 1 --iterations 3 \
-            --save-baseline "$OUT/functions.json"
-
-          "$BIN" --suite blindspot --quick --threads 4 --warmup 1 --iterations 3 \
-            --data-dir "$DATA/blindspot" --save-baseline "$OUT/blindspot.json"
-
-      - name: Run small-scale TPC-H SF1 (uniform + Zipf) suites
-        shell: bash
-        run: |
-          set -euo pipefail
-          BIN="./target/release/goose-bench"
-          GEN="./target/release/examples/tpchgen"
-          OUT="$RUNNER_TEMP/out"
-          DATA="$RUNNER_TEMP/data"
-
-          "$GEN" --sf 1 --out "$DATA/tpch-sf1"
-          python3 scripts/bench/tpch_suite.py "$DATA/tpch-sf1" --out "$OUT/tpch_sf1.manifest.json"
-          "$BIN" --query-suite "$OUT/tpch_sf1.manifest.json" --threads 4 --warmup 1 --iterations 3 \
-            --save-baseline "$OUT/tpch_sf1.json"
-
-          "$GEN" --sf 1 --zipf 1.5 --correlate --out "$DATA/tpch-sf1-zipf"
-          python3 scripts/bench/tpch_suite.py "$DATA/tpch-sf1-zipf" --out "$OUT/tpch_sf1_zipf.manifest.json"
-          "$BIN" --query-suite "$OUT/tpch_sf1_zipf.manifest.json" --threads 4 --warmup 1 --iterations 3 \
-            --save-baseline "$OUT/tpch_sf1_zipf.json"
-
-      - name: Run small-scale TPC-DS SF1 suite
-        shell: bash
-        run: |
-          set -euo pipefail
-          BIN="./target/release/goose-bench"
-          OUT="$RUNNER_TEMP/out"
-          DATA="$RUNNER_TEMP/data"
-
-          uv run --with duckdb python3 scripts/bench/tpcds_suite.py "$DATA/tpcds-sf1" --sf 1 \
-            --out "$OUT/tpcds_sf1.manifest.json"
-          "$BIN" --query-suite "$OUT/tpcds_sf1.manifest.json" --threads 4 --warmup 1 --iterations 3 \
-            --save-baseline "$OUT/tpcds_sf1.json"
-
-      - name: Run divan scalar and operator micro-benchmarks
-        shell: bash
-        run: |
-          set -euo pipefail
-          OUT="$RUNNER_TEMP/out"
-          GOOSE_BENCH_SMOKE=1 cargo bench -p goose-function --bench scalar > "$OUT/divan_scalar.txt"
-          GOOSE_BENCH_SMOKE=1 cargo bench -p goose-exec --features bench-internals --bench operators > "$OUT/divan_operators.txt"
-
-      - name: Aggregate baselines and compare against main
-        shell: bash
-        run: |
-          set -euo pipefail
-          OUT="$RUNNER_TEMP/out"
-          BASE_FLAG=()
-          if [ -f "$RUNNER_TEMP/baseline/bundle.json" ]; then
-            BASE_FLAG=(--baseline "$RUNNER_TEMP/baseline/bundle.json")
-          fi
-          python3 scripts/bench/microbench_report.py \
-            --goose-bench ./target/release/goose-bench --fail-on-checksum \
-            --git-sha "${GITHUB_SHA::8}" \
-            --arch "${{ matrix.arch }}" \
-            --suite-json "core=$OUT/core.json" \
-            --suite-json "functions=$OUT/functions.json" \
-            --suite-json "blindspot=$OUT/blindspot.json" \
-            --suite-json "tpch_sf1=$OUT/tpch_sf1.json" \
-            --suite-json "tpch_sf1_zipf=$OUT/tpch_sf1_zipf.json" \
-            --suite-json "tpcds_sf1=$OUT/tpcds_sf1.json" \
-            --divan-log "divan_scalar=$OUT/divan_scalar.txt" \
-            --divan-log "divan_operators=$OUT/divan_operators.txt" \
-            "${BASE_FLAG[@]}" \
-            --out-bundle "$OUT/bundle.json" \
-            --out-md "$OUT/summary.md" \
-            --out-pr-md "$OUT/pr-summary.md"
-          cat "$OUT/summary.md" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Archive micro-benchmark baseline and reports
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          name: microbench-baseline-${{ matrix.arch }}
-          path: |
-            ${{ runner.temp }}/out/bundle.json
-            ${{ runner.temp }}/out/summary.md
-            ${{ runner.temp }}/out/pr-summary.md
-            ${{ runner.temp }}/out/*.json
-          retention-days: 90
-          if-no-files-found: warn
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Build and compare two exact revisions on the same runner
+        run: bash .ssa-measure/pair.sh
 
-  report-pr:
-    name: Post PR micro-benchmark summary
-    needs: [microbench]
-    if: >-
-      always()
-      && github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-24.04
-    continue-on-error: true
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      PR_NUMBER: ${{ github.event.pull_request.number }}
-    steps:
-      - name: Download x86_64 summary
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: microbench-baseline-x86_64
-          path: ${{ runner.temp }}/reports/x86_64
-
-      - name: Download aarch64 summary
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: microbench-baseline-aarch64
-          path: ${{ runner.temp }}/reports/aarch64
-
-      - name: Create or update sticky PR comment
-        shell: bash
-        run: |
-          set -euo pipefail
-          MARKER="<!-- goose-microbench-report -->"
-          BODY_FILE="$RUNNER_TEMP/pr-comment.md"
-          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          FOUND=0
-          {
-            echo "$MARKER"
-            echo "### GooseDB Micro-Benchmark Regression Report (non-blocking)"
-            echo "_Full per-workload tables & 90-day JSON baselines: [workflow run #${GITHUB_RUN_NUMBER}](${RUN_URL})_"
-            echo ""
-            for arch in x86_64 aarch64; do
-              if [ -f "$RUNNER_TEMP/reports/$arch/pr-summary.md" ]; then
-                FOUND=1
-                cat "$RUNNER_TEMP/reports/$arch/pr-summary.md"
-                echo ""
-              fi
-            done
-          } > "$BODY_FILE"
-
-          if [ "$FOUND" -eq 0 ]; then
-            echo "No micro-benchmark summary artifacts found; skipping PR comment."
-            exit 0
-          fi
-
-          EXISTING_ID="$(gh api \
-            "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
-            --paginate \
-            --jq ".[] | select(.body | contains(\"${MARKER}\")) | .id" | head -n 1 || true)"
-
-          if [ -n "$EXISTING_ID" ]; then
-            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${EXISTING_ID}" \
-              -F "body=@${BODY_FILE}" >/dev/null
-            echo "Updated sticky micro-benchmark comment #${EXISTING_ID} on PR #${PR_NUMBER}."
-          else
-            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
-              -F "body=@${BODY_FILE}" >/dev/null
-            echo "Posted sticky micro-benchmark comment on PR #${PR_NUMBER}."
-          fi
