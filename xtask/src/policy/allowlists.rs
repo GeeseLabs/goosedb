@@ -74,6 +74,15 @@ pub const CORE_CRATES: &[&str] = &[
 /// Core crates perform zero network or filesystem I/O.
 pub const CORE_NET_ALLOWLIST: &[(&str, usize)] = &[];
 
+/// Maximum line count permitted for any production source file under `crates/*/src/**/*.rs`.
+pub const MAX_SRC_FILE_LINES: usize = 1500;
+
+/// Exact line-count ratchets for legacy `crates/*/src/**/*.rs` files at or above
+/// [`MAX_SRC_FILE_LINES`]. Entries may only shrink and must be deleted once the file drops
+/// strictly below [`MAX_SRC_FILE_LINES`].
+pub const SRC_FILE_LINE_ALLOWLIST: &[(&str, usize)] =
+    &[("crates/goose-exec/src/primitives/lane_ir/lower.rs", 1569)];
+
 /// Foundation crates without a `parking_lot` dependency, which keep `std::sync` locks.
 pub const STD_LOCKS: &[&str] = &["goose-common", "goose-ir", "goose-vector"];
 

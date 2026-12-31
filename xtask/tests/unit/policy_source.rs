@@ -512,3 +512,85 @@ fn tcp_allowances_are_exact_and_never_permit_filesystem_access() {
         assert!(check(&format!("{source} use std::{{fs, io}};")).is_err());
     }
 }
+
+#[test]
+fn src_file_lines_policy_enforces_limit_and_exact_ratchet() {
+    let make_lines = |n: usize| "let _ = 1;\n".repeat(n);
+    let path = "crates/goose-exec/src/example.rs";
+    let legacy = "crates/goose-exec/src/legacy.rs";
+    let allowlist = &[(legacy, 1569usize)];
+
+    assert!(
+        x::policy::source::check_src_file_lines_with_allowlist(
+            path,
+            &make_lines(1499),
+            1500,
+            allowlist
+        )
+        .is_ok()
+    );
+    assert!(
+        x::policy::source::check_src_file_lines_with_allowlist(
+            path,
+            &make_lines(1500),
+            1500,
+            allowlist
+        )
+        .is_err()
+    );
+    assert!(
+        x::policy::source::check_src_file_lines_with_allowlist(
+            "crates/goose-exec/tests/large_test.rs",
+            &make_lines(2000),
+            1500,
+            allowlist
+        )
+        .is_ok()
+    );
+    // Allowlisted legacy file passes only at exact ratchet ceiling.
+    assert!(
+        x::policy::source::check_src_file_lines_with_allowlist(
+            legacy,
+            &make_lines(1569),
+            1500,
+            allowlist
+        )
+        .is_ok()
+    );
+    assert!(
+        x::policy::source::check_src_file_lines_with_allowlist(
+            legacy,
+            &make_lines(1570),
+            1500,
+            allowlist
+        )
+        .is_err()
+    );
+    assert!(
+        x::policy::source::check_src_file_lines_with_allowlist(
+            legacy,
+            &make_lines(1560),
+            1500,
+            allowlist
+        )
+        .is_err()
+    );
+    assert!(
+        x::policy::source::check_src_file_lines_with_allowlist(
+            legacy,
+            &make_lines(1490),
+            1500,
+            allowlist
+        )
+        .is_err()
+    );
+
+    let present: std::collections::BTreeSet<&str> = [legacy].into_iter().collect();
+    assert!(x::policy::source::check_src_file_line_allowlist(allowlist, 1500, &present).is_ok());
+    let empty = std::collections::BTreeSet::new();
+    assert!(x::policy::source::check_src_file_line_allowlist(allowlist, 1500, &empty).is_err());
+    assert!(
+        x::policy::source::check_src_file_line_allowlist(&[(legacy, 1499)], 1500, &present)
+            .is_err()
+    );
+}
