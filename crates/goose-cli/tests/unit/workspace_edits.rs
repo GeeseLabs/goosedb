@@ -386,7 +386,7 @@ fn agent_diagnostic_classifies_workspace_env_and_quota_exceeded() {
         "Decompressed scan exceeds max_scan_bytes 4096",
     );
     assert_eq!(
-        quota_err.hint(),
+        quota_err.hint().as_deref(),
         Some(
             "Narrow the scan with predicates or LIMIT, raise limits.max_scan in Goosefile.toml, adjust SET sandbox_max_scan_bytes, or select a larger --profile."
         )

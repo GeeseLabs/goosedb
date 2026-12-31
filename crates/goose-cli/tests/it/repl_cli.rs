@@ -447,7 +447,9 @@ fn temporal_sql_preserves_types_and_resolves_zone_aliases() {
 #[test]
 fn inline_terminal_keeps_wide_table_cells_aligned() {
     let home = CliFixture::new();
-    let result = Command::new("python3")
+    let mut py_cmd = Command::new("python3");
+    crate::common::clear_agent_env(&mut py_cmd);
+    let result = py_cmd
         .args([
             "-B",
             "-c",
@@ -495,7 +497,9 @@ finally:
 #[test]
 fn tui_restores_terminal_modes_and_exits_cleanly_on_sigterm() {
     let home = CliFixture::new();
-    let result = Command::new("python3")
+    let mut py_cmd = Command::new("python3");
+    crate::common::clear_agent_env(&mut py_cmd);
+    let result = py_cmd
         .args([
             "-B",
             "-c",

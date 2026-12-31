@@ -29,7 +29,7 @@ use tokio::time::timeout;
 fn inspect() -> (tempfile::TempDir, Command) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("rows.csv"), "id\n1\n2\n3\n").unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_goose"));
+    let mut cmd = crate::common::goose_bin();
     cmd.current_dir(dir.path())
         .args(["inspect", "rows.csv", "--max-scan-rows", "2"]);
     (dir, cmd)
@@ -107,6 +107,7 @@ fn tui_renders_intermediate_multi_statement_outputs_and_preserves_last_grid() {
         )
         .unwrap();
         Arc::new(QueryOutput {
+            placement: goose_cli::test_utils::output::Placement::Local,
             query_id: String::new(),
             wall_ms: 0.1,
             schema: (*schema).clone(),
@@ -330,7 +331,7 @@ async fn worker_drain_wait_checks_liveness_generation_and_deadline() {
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", server.local_addr().unwrap());
         let child = tokio::task::spawn_blocking(move || {
-            Command::new(env!("CARGO_BIN_EXE_goose"))
+            crate::common::goose_bin()
                 .args([
                     "worker",
                     "drain",
@@ -409,7 +410,7 @@ async fn copy_interrupt_cancels_and_releases_upload() {
     };
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", server.local_addr().unwrap());
-    let mut child = Command::new(env!("CARGO_BIN_EXE_goose"))
+    let mut child = crate::common::goose_bin()
         .current_dir(dir.path())
         .args(["copy", "in.csv", "dest", "--connect", &endpoint])
         .spawn()
@@ -469,7 +470,7 @@ async fn copy_two_phase_preserves_upload_on_unknown_poll_error_and_deletes_on_te
     // 1. Confirmed terminal SUCCEEDED releases staged upload and sends SHA-256 + idempotency_key.
     let server_ok = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint_ok = format!("http://{}", server_ok.local_addr().unwrap());
-    let mut child_ok = Command::new(env!("CARGO_BIN_EXE_goose"))
+    let mut child_ok = crate::common::goose_bin()
         .current_dir(dir.path())
         .args(["copy", "in.csv", "dest", "--connect", &endpoint_ok])
         .spawn()
@@ -515,7 +516,7 @@ async fn copy_two_phase_preserves_upload_on_unknown_poll_error_and_deletes_on_te
     // 2. Unknown transport drop during poll must NOT call DELETE /api/v1/uploads/{id}!
     let server_drop = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint_drop = format!("http://{}", server_drop.local_addr().unwrap());
-    let mut child_drop = Command::new(env!("CARGO_BIN_EXE_goose"))
+    let mut child_drop = crate::common::goose_bin()
         .current_dir(dir.path())
         .args(["copy", "in.csv", "dest", "--connect", &endpoint_drop])
         .spawn()

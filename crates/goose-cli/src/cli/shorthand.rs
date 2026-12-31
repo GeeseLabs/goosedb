@@ -116,7 +116,8 @@ where
     T: Into<std::ffi::OsString> + Clone,
 {
     let mut raw: Vec<std::ffi::OsString> = itr.into_iter().map(Into::into).collect();
-    if raw.len() == 1 {
+    let bare_invocation = raw.len() == 1;
+    if bare_invocation {
         raw.push("sql".into());
     }
     let first = raw.get(1).and_then(|arg| arg.to_str()).unwrap_or_default();
@@ -124,6 +125,7 @@ where
         let (explore_target, shorthand_file) = promote_sql_catalog(&mut raw);
         let mut cli = Cli::try_parse_from(raw)?;
         if let Command::Sql(args) = &mut cli.command {
+            args.bare_invocation = bare_invocation;
             args.shorthand_directory = matches!(explore_target, Some(ExploreTarget::Dir(_)));
             args.shorthand_file = shorthand_file;
             args.explore_target = explore_target;
@@ -211,6 +213,9 @@ where
             }
             return Ok(cli);
         }
+        if is_bare_unknown_subcommand(subcommand) {
+            return Cli::try_parse_from(raw);
+        }
     }
     raw.insert(1, "sql".into());
     let (explore_target, shorthand_file) = promote_sql_catalog(&mut raw);
@@ -276,7 +281,10 @@ fn promote_sql_catalog(
             return (Some(ExploreTarget::File(PathBuf::from(removed))), None);
         }
     }
-    if !args[position].to_str().is_some_and(is_catalog_shorthand) {
+    let has_sql_target = !bare_single_positional;
+    if !args[position].to_str().is_some_and(|arg| {
+        is_catalog_shorthand(arg) || (has_sql_target && is_new_warehouse_path(arg))
+    }) {
         return (None, None);
     }
     let path = Path::new(&args[position]);
@@ -326,10 +334,16 @@ fn begins_with_sql_keyword(arg: &str) -> bool {
         "FROM",
         "WITH",
         "VALUES",
+        "TABLE",
         "CALL",
         "CREATE",
+        "ALTER",
         "DROP",
         "INSERT",
+        "UPDATE",
+        "DELETE",
+        "MERGE",
+        "TRUNCATE",
         "COPY",
         "DESCRIBE",
         "DESC",
@@ -342,10 +356,27 @@ fn begins_with_sql_keyword(arg: &str) -> bool {
         "DETACH",
         "USE",
         "SET",
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
         "OPTIMIZE",
+        "VACUUM",
+        "ANALYZE",
+        "REFRESH",
     ]
     .iter()
     .any(|word| first.eq_ignore_ascii_case(word))
+}
+
+fn is_new_warehouse_path(arg: &str) -> bool {
+    !arg.is_empty()
+        && !arg.starts_with('-')
+        && !arg.starts_with("/*")
+        && !arg.contains(char::is_whitespace)
+        && !arg.contains([';', '(', ')', '\'', '"', '='])
+        && !begins_with_sql_keyword(arg)
+        && !goose_io::is_remote_uri(arg)
+        && !goose_io::is_sample_uri(arg)
 }
 
 fn is_bare_unknown_subcommand(arg: &str) -> bool {
@@ -482,6 +513,7 @@ pub(crate) fn render_dir_inventory(
         vec![batch]
     };
     let output = crate::output::QueryOutput {
+        placement: crate::output::Placement::Local,
         query_id: goose_control::jobs::new_job_id(),
         wall_ms: 0.0,
         schema,

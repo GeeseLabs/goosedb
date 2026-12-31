@@ -81,6 +81,12 @@ pub enum FlockCommand {
         /// Watch the workspace file for changes and automatically reload
         #[arg(long)]
         watch: bool,
+        /// Scan size above which warm workers run a query (e.g. 64MiB; default 64MiB)
+        #[arg(long, value_name = "SIZE")]
+        scale_out_threshold: Option<ByteSize>,
+        /// Require workers above this estimated scan size (e.g. 256MiB)
+        #[arg(long, value_name = "SIZE")]
+        max_local_scan: Option<ByteSize>,
         /// Accept PostgreSQL clients on this loopback port; the password is the Flock's reader
         /// token and 0 picks a free port
         #[arg(long, value_name = "PORT")]
@@ -129,6 +135,10 @@ pub enum FlockCommand {
         workspace: Option<String>,
         #[arg(long)]
         watch: bool,
+        #[arg(long)]
+        scale_out_threshold_bytes: Option<u64>,
+        #[arg(long)]
+        max_local_scan_bytes: Option<u64>,
         #[arg(long)]
         pg_port: Option<u16>,
     },

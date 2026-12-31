@@ -216,7 +216,7 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
     let worker_stderr_handle = worker_stderr.drain_in_background(started);
 
     // 1. `goose worker list --format json`
-    let list_json = Command::new(bin)
+    let list_json = crate::common::goose_bin()
         .env("HOME", &fixture.0)
         .args([
             "worker",
@@ -254,7 +254,7 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
     assert!(workers[0]["heartbeat_age_ms"].is_u64());
 
     // 2. `goose worker list --format table`
-    let list_table = Command::new(bin)
+    let list_table = crate::common::goose_bin()
         .env("HOME", &fixture.0)
         .args([
             "worker",
@@ -277,7 +277,7 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
     assert!(table_out.contains(goose_control::GIT_SHA), "{table_out}");
 
     // 3. `goose worker drain ops-worker-1 --wait --timeout 10s --format json`
-    let drain = Command::new(bin)
+    let drain = crate::common::goose_bin()
         .env("HOME", &fixture.0)
         .args([
             "worker",
@@ -307,7 +307,7 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
 
     // 4. `goose worker undrain ops-worker-1 --format json` + idempotent repeat
     for _ in 0..2 {
-        let undrain = Command::new(bin)
+        let undrain = crate::common::goose_bin()
             .env("HOME", &fixture.0)
             .args([
                 "worker",
@@ -334,7 +334,7 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
 
     // 5. Negative error paths: unknown worker (404), invalid ID, missing --connect, wrong token
     //    (401).
-    let missing_drain = Command::new(bin)
+    let missing_drain = crate::common::goose_bin()
         .env("HOME", &fixture.0)
         .args([
             "worker",
@@ -350,7 +350,7 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
         .unwrap();
     assert!(!missing_drain.status.success());
 
-    let missing_undrain = Command::new(bin)
+    let missing_undrain = crate::common::goose_bin()
         .env("HOME", &fixture.0)
         .args([
             "worker",
@@ -367,7 +367,7 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
     assert!(!missing_undrain.status.success());
 
     for bad_id in ["bad/worker", ".", ".."] {
-        let invalid_id = Command::new(bin)
+        let invalid_id = crate::common::goose_bin()
             .env("HOME", &fixture.0)
             .args([
                 "worker",
@@ -387,7 +387,7 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
         );
     }
 
-    let missing_connect = Command::new(bin)
+    let missing_connect = crate::common::goose_bin()
         .env("HOME", &fixture.0)
         .env_remove("GOOSE_CONNECT")
         .args(["worker", "list", "--no-config"])
@@ -397,7 +397,7 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
 
     // Wrong token triggers HTTP 401 audit log (must redact secret token).
     let bad_secret = "LEAK_TEST_BAD_BEARER_SECRET_999";
-    let unauth = Command::new(bin)
+    let unauth = crate::common::goose_bin()
         .env("HOME", &fixture.0)
         .args([
             "worker",
@@ -414,7 +414,7 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
 
     // 6. Execute SQL job containing a sensitive literal and verify lifecycle logs omit SQL secrets.
     let sql_secret = "SQL_SECRET_MARKER_DO_NOT_LOG_888";
-    let sql_ok = Command::new(bin)
+    let sql_ok = crate::common::goose_bin()
         .env("HOME", &fixture.0)
         .args([
             "sql",

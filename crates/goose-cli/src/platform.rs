@@ -335,6 +335,12 @@ pub(crate) fn prepare_local_warehouse(
     }
     let dir = goose_io::local_path_from_location(location).map_err(CliError::from_io)?;
     if dir.is_file() || goose_io::goose_db::is_goose_location(location) {
+        if !dir.exists() {
+            exn::bail!(CliError::invalid_arg(format!(
+                "Warehouse '{}' must be a directory; a .goose file holds one table. Use a directory such as ./warehouse",
+                dir.display(),
+            )));
+        }
         let literal = location.replace('\'', "''");
         let example = format!("SELECT * FROM '{literal}'")
             .replace('\\', "\\\\")

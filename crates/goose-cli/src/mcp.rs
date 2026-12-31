@@ -617,7 +617,7 @@ impl Server {
             } else if message.starts_with("Read-only guardrail:") {
                 "Writes are blocked in read-only mode; start with --allow-writes to permit DDL and DML."
             } else {
-                hint.unwrap_or("Check the SQL and workspace with list_tables and describe_table.")
+                hint.as_deref().unwrap_or("Check the SQL and workspace with list_tables and describe_table.")
             };
             json!({"error":{"code":code,"message":message,"hint":hint}})
         });

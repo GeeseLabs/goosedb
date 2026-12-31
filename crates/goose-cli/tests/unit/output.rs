@@ -37,7 +37,14 @@ fn render_in(
     let mut out = Vec::new();
     let mut settings = RenderOptions::new(ctx, format);
     options(&mut settings);
-    render_human(&mut out, columns, rows, &settings, Some(1.84)).unwrap();
+    render_human(
+        &mut out,
+        columns,
+        rows,
+        &settings,
+        Some((1.84, &Placement::Local)),
+    )
+    .unwrap();
     String::from_utf8(out).unwrap()
 }
 
@@ -166,7 +173,7 @@ fn human_output_elides_middle_rows_and_proportionally_shrinks_columns() {
         opts.max_width = 70
     });
     assert!(
-        grid.contains("1000 rows (40 shown) · 5 columns · 1.84 ms"),
+        grid.contains("1000 rows (40 shown) · 5 columns · 1.84 ms · local"),
         "{grid}"
     );
     assert!(grid.contains(" 19 "), "{grid}");
@@ -358,4 +365,170 @@ fn show_types_and_max_col_width_and_expanded_cards_work() {
     });
     assert!(auto_expanded.contains("──[ Row 1 ]"), "{auto_expanded}");
     assert!(auto_expanded.contains("expanded (auto)"), "{auto_expanded}");
+}
+
+#[test]
+fn placement_renders_in_human_footers_and_agent_cost_summaries() {
+    let ctx = goose_ir::GlobalContext::isolated().build();
+    let columns = [OutputColumn::new("n", "INT64")];
+    let mut rows = HumanRows::new(0);
+    rows.push(|| vec![Some("1".to_owned())]);
+
+    let cases = [
+        (Placement::Local, " · 1.84 ms · local\n"),
+        (
+            Placement::Remote {
+                name: "flock analytics".to_owned(),
+                distributed: false,
+                workers: 0,
+            },
+            " · 1.84 ms · flock analytics (coordinator)\n",
+        ),
+        (
+            Placement::Remote {
+                name: "flock analytics".to_owned(),
+                distributed: true,
+                workers: 1,
+            },
+            " · 1.84 ms · flock analytics (1 worker)\n",
+        ),
+        (
+            Placement::Remote {
+                name: "flock analytics".to_owned(),
+                distributed: true,
+                workers: 4,
+            },
+            " · 1.84 ms · flock analytics (4 workers)\n",
+        ),
+        (
+            Placement::Remote {
+                name: "127.0.0.1:8080".to_owned(),
+                distributed: true,
+                workers: 0,
+            },
+            " · 1.84 ms · 127.0.0.1:8080 (workers)\n",
+        ),
+    ];
+
+    for (placement, expected_suffix) in &cases {
+        let mut out = Vec::new();
+        let mut opts = RenderOptions::new(&ctx, OutputFormat::Table);
+        opts.terminal = true;
+        opts.color = false;
+        opts.max_width = 80;
+        render_human(&mut out, &columns, &rows, &opts, Some((1.84, placement))).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.ends_with(expected_suffix),
+            "expected suffix {expected_suffix:?}, got:\n{text}"
+        );
+    }
+
+    // Expanded card footer also includes placement.
+    let mut exp_out = Vec::new();
+    let mut exp_opts = RenderOptions::new(&ctx, OutputFormat::Table);
+    exp_opts.expanded = api::config::ExpandedMode::On;
+    exp_opts.color = false;
+    exp_opts.max_width = 80;
+    let flock_coord = Placement::Remote {
+        name: "flock analytics".to_owned(),
+        distributed: false,
+        workers: 0,
+    };
+    render_human(
+        &mut exp_out,
+        &columns,
+        &rows,
+        &exp_opts,
+        Some((2.50, &flock_coord)),
+    )
+    .unwrap();
+    let exp_text = String::from_utf8(exp_out).unwrap();
+    assert!(
+        exp_text.contains(" · 2.50 ms · flock analytics (coordinator)"),
+        "{exp_text}"
+    );
+
+    // Agent cost summary appends `placement=...`.
+    let schema = goose_ir::Schema::new(vec![goose_ir::Field::new(
+        "n",
+        goose_ir::DataType::Int64,
+        false,
+    )]);
+    let qout = QueryOutput {
+        placement: Placement::Remote {
+            name: "flock analytics".to_owned(),
+            distributed: true,
+            workers: 2,
+        },
+        query_id: "job_p".to_owned(),
+        wall_ms: 3.2,
+        schema,
+        batches: Vec::new(),
+        routing_mode: goose_control::RoutingMode::DistributedCluster,
+        total_rows: 0,
+        bytes_scanned: 0,
+        io_bytes: None,
+        pruned_files: 0,
+        file_counts_incomplete: false,
+        pruned_row_groups: 0,
+        plans: String::new(),
+        profile: None,
+        sink_summary: None,
+        explain_text: None,
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut agent_opts = RenderOptions::new(&ctx, OutputFormat::Markdown);
+    agent_opts.agent_mode = true;
+    agent_opts.agent_table = true;
+    render_sql_output(&qout, &agent_opts, false, false, &mut stdout, &mut stderr).unwrap();
+    let summary = String::from_utf8(stderr).unwrap();
+    assert!(
+        summary.contains("placement=flock analytics (2 workers)"),
+        "{summary}"
+    );
+}
+
+#[test]
+fn sandbox_and_grant_errors_emit_one_line_copy_pasteable_fixes_without_secrets() {
+    let remote_local = api::error::CliError::new(
+        goose_ir::ErrorCode::AccessDenied,
+        "HTTP 403 Forbidden: Local path is outside the configured roots. Grant explicit access with --grant \"r:/srv/data\" or declare it in Goosefile.toml.",
+    );
+    let human = api::diagnostic::format_human_error(&remote_local);
+    assert!(
+        human.contains("goose serve --grant \"r:/srv/data\""),
+        "{human}"
+    );
+    assert!(human.contains("--input data=<local_path>"), "{human}");
+    assert!(human.contains("Goosefile.toml"), "{human}");
+    let agent: serde_json::Value =
+        serde_json::from_str(&api::diagnostic::format_agent_error(&remote_local)).unwrap();
+    let agent_hint = agent["error"]["hint"].as_str().unwrap();
+    assert!(agent_hint.contains("goose serve --grant \"r:/srv/data\""));
+
+    let remote_uri = api::error::CliError::new(
+        goose_ir::ErrorCode::AccessDenied,
+        "Remote location is outside the configured grants. Grant explicit access with --grant \"rw:s3://lake/exports/*\" or declare it in Goosefile.toml.",
+    );
+    let uri_human = api::diagnostic::format_human_error(&remote_uri);
+    assert!(
+        uri_human.contains("goose serve --grant \"rw:s3://lake/exports/*\""),
+        "{uri_human}"
+    );
+
+    // Unsafe grant tokens (e.g. containing query strings / credentials) must never be echoed.
+    let tainted = api::error::CliError::new(
+        goose_ir::ErrorCode::AccessDenied,
+        "Remote location is outside the configured grants. Grant explicit access with --grant \"r:s3://user:secret@bucket/p?sig=xyz\" or declare it in Goosefile.toml.",
+    );
+    let safe_human = api::diagnostic::format_human_error(&tainted);
+    let (_, safe_hint) = safe_human.split_once("\n  hint: ").unwrap();
+    assert!(!safe_hint.contains("sig=xyz"), "{safe_hint}");
+    assert!(!safe_hint.contains("user:secret"), "{safe_hint}");
+    assert!(
+        safe_hint.contains("goose serve --grant \"r:s3://<bucket>/<prefix>/*\""),
+        "{safe_hint}"
+    );
 }

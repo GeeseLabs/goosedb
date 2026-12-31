@@ -811,7 +811,9 @@ finally:
     )
     .unwrap();
 
-    let py_out = Command::new("python3")
+    let mut py_cmd = Command::new("python3");
+    clear_agent_env(&mut py_cmd);
+    let py_out = py_cmd
         .current_dir(root)
         .arg(&driver)
         .arg(env!("CARGO_BIN_EXE_goose"))
