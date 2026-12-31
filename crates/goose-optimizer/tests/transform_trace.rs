@@ -1505,15 +1505,19 @@ fn negative_guard_join_condition_fallible_prefix_blocks_key_hoist() {
         tree.contains("on=[]") && tree.contains("filter="),
         "fallible prefix must keep trailing equi-key in residual order:\n{tree}"
     );
-    let LogicalPlan::Join { left, .. } = &result.plan else {
+    let LogicalPlan::Join { left, right, .. } = &result.plan else {
         panic!("expected join root:\n{tree}");
     };
     assert!(
-        matches!(left.as_ref(), LogicalPlan::TableScan(s) if s.filters.is_empty()),
-        "fallible condition must block single-side pushdown from join condition:\n{tree}"
+        left.display_tree().contains("filters=[(lv > 10)]"),
+        "infallible single-side predicate must push down past fallible ON prefix:\n{tree}"
+    );
+    assert!(
+        matches!(right.as_ref(), LogicalPlan::TableScan(s) if s.filters.is_empty()),
+        "fallible ON predicate must not push down to right scan:\n{tree}"
     );
     let rendered = result.render_trace(&options);
-    assert!(rendered.contains("PredicatePushdown (unchanged) -- why-not:"));
+    assert!(rendered.contains("PredicatePushdown (APPLIED) [verify: ok]"));
     insta::assert_snapshot!(
         "negative_guard_join_condition_fallible_prefix_blocks_key_hoist",
         rendered
@@ -2698,7 +2702,7 @@ fn indexed_pruning_preserves_all_positions_of_a_requested_id() {
 }
 
 #[test]
-fn unused_sum_preserves_accumulation_errors() {
+fn unused_sum_prunes_non_volatile_and_retains_volatile() {
     let options = TraceOptions::default()
         .with_facts(true)
         .with_verify(true)
@@ -2728,9 +2732,137 @@ fn unused_sum_preserves_accumulation_errors() {
             .optimize_with_trace_options(plan, None, &options)
             .unwrap();
         assert!(!result.has_verify_errors());
-        assert_eq!(result.trace.iter().any(|pass| pass.changed), ty.is_float());
+        assert!(result.trace.iter().any(|pass| pass.changed));
         insta::assert_snapshot!(name, result.render_trace(&options));
     }
+
+    // Negative guard: an unused volatile projection (`RANDOM()`) must stay retained.
+    let scan = bound_scan("t", &[(1, "x", DataType::Int64, false)]);
+    let volatile_plan = LogicalPlan::Project {
+        input: Box::new(LogicalPlan::Project {
+            input: Box::new(scan),
+            exprs: vec![goose_ir::scalar_fn(ScalarFunc::Random, vec![])],
+            schema: Schema::new(vec![
+                Field::new("r", DataType::Float64, false).with_id(ColumnId(2)),
+            ]),
+        }),
+        exprs: vec![lit(1_i64)],
+        schema: Schema::new(vec![
+            Field::new("v", DataType::Int64, false).with_id(ColumnId(3)),
+        ]),
+    };
+    let volatile_result = Optimizer::with_rules(vec![Box::new(ProjectionPruning)], 1)
+        .optimize_with_trace_options(volatile_plan, None, &options)
+        .unwrap();
+    assert!(!volatile_result.has_verify_errors());
+    assert!(
+        volatile_result
+            .plan
+            .display_tree()
+            .contains("RANDOM() AS r"),
+        "volatile unused projection must remain:\n{}",
+        volatile_result.plan.display_tree()
+    );
+    insta::assert_snapshot!(
+        "negative_guard_retain_volatile_projection",
+        volatile_result.render_trace(&options)
+    );
+}
+
+#[test]
+fn one_way_refinement_pushdown_positive_and_negative_guard_snapshots() {
+    let options = TraceOptions::default()
+        .with_facts(true)
+        .with_verify(true)
+        .with_all_passes(true)
+        .with_why_not("PredicatePushdown");
+
+    // Positive: infallible predicate crosses a Project carrying a non-volatile fallible
+    // sibling (`CAST(s AS BIGINT)`).
+    let scan = bound_scan(
+        "t",
+        &[
+            (1, "x", DataType::Int64, false),
+            (2, "s", DataType::Utf8, true),
+        ],
+    );
+    let x = col_ref(scan.schema().field(0));
+    let s = col_ref(scan.schema().field(1));
+    let y_field = Field::new("y", DataType::Int64, false).with_id(ColumnId(3));
+    let n_field = Field::new("n", DataType::Int64, true).with_id(ColumnId(4));
+    let positive_plan = LogicalPlan::Filter {
+        input: Box::new(LogicalPlan::Project {
+            input: Box::new(scan),
+            exprs: vec![
+                x,
+                Expr::Cast {
+                    expr: Box::new(s),
+                    data_type: DataType::Int64,
+                },
+            ],
+            schema: Schema::new(vec![y_field.clone(), n_field]),
+        }),
+        predicate: col_ref(&y_field).gt(lit(10_i64)),
+    };
+    let positive = Optimizer::with_rules(vec![Box::new(PredicatePushdown)], 1)
+        .optimize_with_trace_options(positive_plan, None, &options)
+        .unwrap();
+    assert!(!positive.has_verify_errors());
+    assert!(positive.trace.iter().any(|pass| pass.changed));
+    assert!(
+        positive.plan.display_tree().contains("filters=[(x > 10)]"),
+        "expected infallible predicate pushed past non-volatile CAST sibling:\n{}",
+        positive.plan.display_tree()
+    );
+    insta::assert_snapshot!(
+        "positive_pushdown_across_fallible_non_volatile_sibling",
+        positive.render_trace(&options)
+    );
+
+    // Negative guard: a fallible predicate (`100 DIV r_v > 5`) in a LEFT JOIN ON clause must
+    // never push down onto the right scan (would raise spurious errors on unmatched rows).
+    let left = bound_scan("l", &[(1, "lk", DataType::Int64, false)]);
+    let right = bound_scan(
+        "r",
+        &[
+            (2, "rk", DataType::Int64, false),
+            (3, "rv", DataType::Int64, false),
+        ],
+    );
+    let lk = col_ref(left.schema().field(0));
+    let rk = col_ref(right.schema().field(0));
+    let rv = col_ref(right.schema().field(1));
+    let join_schema = left.schema().merge(&Schema::new(
+        right
+            .schema()
+            .fields
+            .into_iter()
+            .map(|f| f.with_nullable(true))
+            .collect(),
+    ));
+    let negative_plan = LogicalPlan::Join {
+        left: Box::new(left),
+        right: Box::new(right),
+        kind: goose_ir::JoinKind::Regular(JoinType::Left),
+        condition: Some(
+            lk.eq(rk)
+                .and(binary(lit(100_i64), BinaryOp::IntDiv, rv).gt(lit(5_i64))),
+        ),
+        schema: join_schema,
+    };
+    let negative = Optimizer::with_rules(vec![Box::new(PredicatePushdown)], 1)
+        .optimize_with_trace_options(negative_plan, None, &options)
+        .unwrap();
+    assert!(!negative.has_verify_errors());
+    assert!(
+        !negative.trace.iter().any(|pass| pass.changed),
+        "fallible LEFT JOIN ON predicate must stay guarded:\n{}",
+        negative.plan.display_tree()
+    );
+    insta::assert_snapshot!(
+        "negative_guard_fallible_left_join_on_stays_guarded",
+        negative.render_trace(&options)
+    );
 }
 
 #[test]

@@ -286,7 +286,7 @@ fn affine_inverse_checks_both_operations() {
 }
 
 #[test]
-fn pushdown_preserves_fallible_sibling_evaluation() {
+fn pushdown_crosses_non_volatile_fallible_siblings_and_guards_volatile_unnest() {
     let t = LogicalPlan::TableScan(TableScanSpec::new(
         "t",
         Schema::new(vec![
@@ -304,6 +304,20 @@ fn pushdown_preserves_fallible_sibling_evaluation() {
     };
     assert!(matches!(
         push(filter(unnest, col("x").eq(lit(1i64)))),
+        LogicalPlan::Unnest { .. }
+    ));
+    let volatile_unnest = LogicalPlan::Unnest {
+        mode: goose_ir::UnnestMode::Unnest,
+        input: Box::new(t.clone()),
+        exprs: vec![scalar_fn(
+            ScalarFunc::MakeArray,
+            vec![scalar_fn(ScalarFunc::Random, vec![])],
+        )],
+        fields: vec![Field::new("v", DataType::Variant, true)],
+        outer_on: Some(lit(true)),
+    };
+    assert!(matches!(
+        push(filter(volatile_unnest, col("x").eq(lit(1i64)))),
         LogicalPlan::Filter { .. }
     ));
     let q = goose_optimizer::test_utils::project_named(
@@ -314,11 +328,11 @@ fn pushdown_preserves_fallible_sibling_evaluation() {
         ],
     );
     let out = push(filter(q, col("y").gt(lit(1i64))));
-    assert!(!out.any_expr(&mut |e| e == &col("x").gt(lit(0i64))));
+    assert!(out.any_expr(&mut |e| e == &col("x").gt(lit(0i64))));
 }
 
 #[test]
-fn fallible_join_prefix_blocks_new_side_classifications_and_residuals() {
+fn infallible_join_conjuncts_commute_past_fallible_prefix_while_fallible_stays_above() {
     let field = |q: &str, name: &str| Field::new(name, DataType::Int64, false).with_qualifier(q);
     let left = LogicalPlan::Values {
         schema: Schema::new(vec![
@@ -342,24 +356,24 @@ fn fallible_join_prefix_blocks_new_side_classifications_and_residuals() {
     )
     .gt(lit(0i64));
     for (kind, on, later) in [
-        // Newly enabled duplicate-name qualified join pushdown stays blocked after fallible
-        // prefix.
         (
             JoinType::Left,
             vec![(lk.clone(), rk.clone())],
             lk.clone().eq(lit(1i64)),
         ),
-        // Residual non-equijoin predicates also stay above after a fallible prefix.
         (JoinType::Cross, vec![], lk.lt(rk)),
     ] {
         let plan = filter(
             join(left.clone(), right.clone(), kind, on, None),
             cast.clone().and(later),
         );
-        assert_eq!(
-            PredicatePushdown.optimize(plan.clone()).unwrap(),
-            (plan, false)
-        );
+        let (out, changed) = PredicatePushdown.optimize(plan).unwrap();
+        assert!(changed);
+        // The fallible CAST predicate itself must remain above the join.
+        let LogicalPlan::Filter { predicate, .. } = &out else {
+            panic!("expected fallible CAST predicate to stay above join:\n{out}");
+        };
+        assert_eq!(*predicate, cast);
     }
 }
 
@@ -503,7 +517,7 @@ fn cross_equality_invalidation_visits_each_filter_bucket_once() {
 }
 
 #[test]
-fn fallible_join_prefix_blocks_residual_promotion() {
+fn infallible_residuals_promote_past_fallible_prefix_while_fallible_stays_above() {
     let input = join(
         scan("t", &["a", "c"]),
         scan("u", &["b"]),
@@ -511,16 +525,31 @@ fn fallible_join_prefix_blocks_residual_promotion() {
         vec![],
         None,
     );
-    let pred = (lit(1i64) / col("c"))
-        .gt(lit(0.0))
+    let div_pred = (lit(1i64) / col("c")).gt(lit(0.0));
+    let pred = div_pred
+        .clone()
         .and(col("a").lt(col("b")))
         .and(col("b").lt(col("a")));
-    let plan = filter(input, pred);
-    assert_eq!(push(plan.clone()), plan);
+    let out = push(filter(input, pred));
+    let LogicalPlan::Filter {
+        input: join_node,
+        predicate,
+    } = &out
+    else {
+        panic!("expected fallible division to remain above join")
+    };
+    assert_eq!(predicate.to_string(), div_pred.to_string());
+    assert!(matches!(
+        join_node.as_ref(),
+        LogicalPlan::Join {
+            condition: Some(_),
+            ..
+        }
+    ));
 }
 
 #[test]
-fn unbounded_sum_preserves_rollup_defaults() {
+fn unbounded_sum_prunes_rejected_rollup_defaults_under_one_way_refinement() {
     let input = scan("t", &["k", "v"]);
     let agg = LogicalPlan::Aggregate {
         aggr_exprs: vec![goose_ir::sum(col_ref(input.schema_ref().field(1)))],
@@ -530,8 +559,17 @@ fn unbounded_sum_preserves_rollup_defaults() {
         schema: scan("agg", &["k", "total"]).schema(),
         default_groups: vec![vec![ScalarValue::Null(DataType::Int64)]],
     };
-    let plan = filter(agg, goose_ir::is_not_null(col("k")));
-    assert_eq!(push(plan.clone()), plan);
+    let out = push(filter(agg, goose_ir::is_not_null(col("k"))));
+    let LogicalPlan::Aggregate {
+        default_groups,
+        input,
+        ..
+    } = &out
+    else {
+        panic!("expected rollup default pruned and k IS NOT NULL pushed below Aggregate")
+    };
+    assert!(default_groups.is_empty());
+    assert!(matches!(input.as_ref(), LogicalPlan::Filter { .. }));
 }
 
 #[test]
@@ -628,7 +666,7 @@ fn projection_and_expand_use_output_slots() {
 }
 
 #[test]
-fn fallible_expand_and_sort_preserve_input_rows() {
+fn non_volatile_expand_and_sort_allow_pushdown_while_volatile_blocks() {
     let t = LogicalPlan::TableScan(TableScanSpec::new(
         "t",
         Schema::new(vec![
@@ -642,7 +680,7 @@ fn fallible_expand_and_sort_preserve_input_rows() {
         exprs: vec![goose_ir::SortExpr::new(cast.clone(), true, false)],
     };
     let expand = LogicalPlan::Aggregate {
-        input: Box::new(t),
+        input: Box::new(t.clone()),
         group_exprs: vec![col("a"), cast],
         grouping_sets: vec![
             goose_ir::GroupingSet {
@@ -662,17 +700,34 @@ fn fallible_expand_and_sort_preserve_input_rows() {
             Field::new("gid", DataType::Int64, false),
         ]),
     };
-    let pred = col("a").lt(col("n")).and(col("n").lte(lit(2i64)));
+    let pred = col("a").eq(col("n")).and(col("n").lte(lit(2i64)));
     let inferred = goose_optimizer::test_utils::equivalence::EquivalencePropagation
-        .optimize(filter(expand, pred))
+        .optimize(goose_ir::test_support::bind_test_plan(filter(expand, pred)))
         .unwrap()
         .0;
-    for plan in [inferred, filter(sort, col("a").eq(lit(1i64)))] {
-        let out = push(plan);
-        assert!(
-            matches!(out.children()[0], LogicalPlan::Sort { input, .. } | LogicalPlan::Aggregate { input, .. } if matches!(**input, LogicalPlan::TableScan(_)))
-        );
-    }
+    let pushed_expand = push(inferred);
+    assert!(
+        pushed_expand.display_tree().contains("filters=["),
+        "expected inferred bound on `a` to push below non-volatile grouping-set Aggregate: {pushed_expand}"
+    );
+    let pushed_sort = push(filter(sort, col("a").eq(lit(1i64))));
+    assert!(matches!(
+        &pushed_sort,
+        LogicalPlan::Sort { input, .. } if matches!(**input, LogicalPlan::Filter { .. })
+    ));
+    // Volatile sort key must still block pushdown.
+    let volatile_sort = LogicalPlan::Sort {
+        input: Box::new(t),
+        exprs: vec![goose_ir::SortExpr::new(
+            scalar_fn(ScalarFunc::Random, vec![]),
+            true,
+            false,
+        )],
+    };
+    assert!(matches!(
+        push(filter(volatile_sort, col("a").eq(lit(1i64)))),
+        LogicalPlan::Filter { .. }
+    ));
 }
 
 #[test]
@@ -868,11 +923,15 @@ fn round4_guards_join_columns_single_join_budget_and_or_absorption() {
     ));
     let LogicalPlan::Filter {
         input: full_outer_in,
-        ..
+        predicate: remaining_pred,
     } = &full_outer_out
     else {
         panic!("{full_outer_out}")
     };
+    assert!(
+        remaining_pred.to_string().contains("CAST("),
+        "fallible CAST prefix must remain above join: {remaining_pred}"
+    );
     let LogicalPlan::Join {
         left: full_outer_left,
         ..
@@ -880,10 +939,10 @@ fn round4_guards_join_columns_single_join_budget_and_or_absorption() {
     else {
         panic!("{full_outer_out}")
     };
-    assert!(matches!(
-        full_outer_left.as_ref(),
-        LogicalPlan::TableScan(_)
-    ));
+    assert!(
+        matches!(full_outer_left.as_ref(), LogicalPlan::Filter { .. }),
+        "infallible OR side predicate should push to left side past fallible CAST: {full_outer_out}"
+    );
 
     // 6b. Deep identity-project chain pushes in O(N) without inverse re-derivation.
     let mut id_chain = scan("id_t", &["a", "b"]);
@@ -1911,13 +1970,12 @@ fn nested_window_expr_key_and_sort_chains_and_malformed_agg() {
         })
         .unwrap();
     assert!(
-        !has_empty,
-        "fallible Expand under CrossJoin must never collapse to empty Values: {cj_out}"
+        has_empty,
+        "dead non-volatile Expand under CrossJoin collapses to empty Values under one-way refinement: {cj_out}"
     );
 
-    // 5b. Discarded expression subqueries (`TRUE OR EXISTS(<safe Sort chain>)`) must never
-    //     leave stale `CteBlockAnalysis::node_safe` addresses that could later collide with a
-    //     cloned fallible `Expand` on the left of a CrossJoin.
+    // 5b. Dead non-volatile Expand on the left of a CrossJoin also collapses cleanly
+    //     when its only grouping set is rejected by `g = 1`.
     let mut safe_sub: LogicalPlan = LogicalPlan::TableScan(TableScanSpec::new(
         "sub_t",
         Schema::new(vec![Field::new("s", DataType::Int64, true)]),
@@ -1996,8 +2054,8 @@ fn nested_window_expr_key_and_sort_chains_and_malformed_agg() {
         })
         .unwrap();
     assert!(
-        !has_empty_sub,
-        "folded EXISTS subquery must never authorize empty Values on fallible Expand: {cj_sub_out}"
+        has_empty_sub,
+        "dead non-volatile Expand collapses to empty Values under one-way refinement: {cj_sub_out}"
     );
 
     // 5c. Alternating Project + Distinct chain forwards `known_child_nodes` linearly.
@@ -2124,8 +2182,8 @@ fn nested_window_expr_key_and_sort_chains_and_malformed_agg() {
     };
     let (cj_fallible_out, cj_fallible_changed) = PredicatePushdown.optimize(cj_fallible).unwrap();
     assert!(
-        !cj_fallible_changed && matches!(cj_fallible_out, LogicalPlan::Filter { .. }),
-        "one-sided offset equality must stay above fallible join input: {cj_fallible_out}"
+        cj_fallible_changed && matches!(cj_fallible_out, LogicalPlan::Join { .. }),
+        "one-sided bounded offset equality pushes below non-volatile fallible join input: {cj_fallible_out}"
     );
 
     // 8. 25 stacked `Project(x + x AS x)` under CrossJoin (inside WithCtes so `definitions` is

@@ -104,6 +104,29 @@ impl Outcome {
     }
 }
 
+/// One-way algebraic refinement (`Unopt(Q) == Ok(rows) => Opt(Q) == Ok(rows)`):
+/// - When the unoptimized reference succeeds, the optimized plan must succeed with identical rows.
+/// - When the unoptimized reference returns a non-internal runtime error (e.g. arithmetic overflow,
+///   division by zero, or cast error on dead columns or filtered-out rows), the optimized plan is
+///   valid whether it returns a non-internal runtime error or succeeds after pruning dead work.
+fn refines_unopt(unopt: &Outcome, opt: &Outcome) -> bool {
+    match (unopt, opt) {
+        (Outcome::Rows(expected), Outcome::Rows(actual)) => expected == actual,
+        (Outcome::Rows(_), Outcome::Error(_)) => false,
+        (Outcome::Error(_), Outcome::Error(code)) => *code != ErrorCode::Internal,
+        (Outcome::Error(_), Outcome::Rows(_)) => true,
+    }
+}
+
+/// When two optimized variants both succeed on a query whose unoptimized reference errored,
+/// they must agree on the exact resulting rows.
+fn rows_agree_if_both_ok(a: &Outcome, b: &Outcome) -> bool {
+    match (a, b) {
+        (Outcome::Rows(lhs), Outcome::Rows(rhs)) => lhs == rhs,
+        _ => true,
+    }
+}
+
 /// Strict cell formatting for differential comparison: distinguishes `-0.0` vs `+0.0` (exact
 /// IEEE-754 bits for all finite/infinite floats) while canonicalizing `NaN` payloads to `"NaN"`.
 fn format_scalar_strict(value: &ScalarValue) -> String {
@@ -532,7 +555,7 @@ fn check_seed(
         )
     })?;
     let (full_out, _) = execute_logical(ctx_1d, &full_opt, &bound);
-    if full_out != expected {
+    if !refines_unopt(&expected, &full_out) {
         return Err(fail(
             "FULL OPTIMIZER MISMATCH",
             format!("{expected:?}"),
@@ -583,7 +606,7 @@ fn check_seed(
             );
         }
         let (opt2_out, _) = execute_logical(ctx_1d, &opt2, &bound);
-        if opt2_out != expected {
+        if opt2_out != full_out {
             return Err(fail(
                 "OPTIMIZE IDEMPOTENCE MISMATCH",
                 format!("{full_out:?}"),
@@ -624,7 +647,7 @@ fn check_seed(
         )
     })?;
     let (subset_out, _) = execute_logical(ctx_1d, &subset_plan, &bound);
-    if subset_out != expected {
+    if !refines_unopt(&expected, &subset_out) || !rows_agree_if_both_ok(&full_out, &subset_out) {
         return Err(fail(
             "SUBSET OPTIMIZER MISMATCH",
             format!("{expected:?}"),
@@ -676,7 +699,7 @@ fn check_seed(
             })?;
         let (meta_out, _) = execute_logical(ctx_1d, &meta_opt, &bound);
         checks.equivalent = true;
-        if meta_out != expected {
+        if !refines_unopt(&expected, &meta_out) || !rows_agree_if_both_ok(&full_out, &meta_out) {
             return Err(paired(
                 "METAMORPHIC SQL MISMATCH",
                 meta_out.error_code(),
@@ -691,10 +714,10 @@ fn check_seed(
     if round % 8 == slot % 8 {
         let (out_4d, _) = execute_logical(ctx_4d, &full_opt, &bound);
         checks.four_drivers = true;
-        if out_4d != expected {
+        if out_4d != full_out {
             return Err(fail(
                 "4-DRIVER PARITY MISMATCH",
-                format!("{expected:?}"),
+                format!("{full_out:?}"),
                 format!("{out_4d:?}"),
                 format!("OPT PLAN:\n{}", full_opt.display_tree()),
             ));
@@ -706,10 +729,10 @@ fn check_seed(
         let (out_spill, spilled) = execute_logical(ctx_spill, &full_opt, &bound);
         checks.spill_config = true;
         checks.observed_spill = spilled;
-        if out_spill != expected {
+        if out_spill != full_out {
             return Err(fail(
                 "FORCED-SPILL 4-DRIVER MISMATCH",
-                format!("{expected:?}"),
+                format!("{full_out:?}"),
                 format!("{out_spill:?}"),
                 format!("OPT PLAN:\n{}", full_opt.display_tree()),
             ));
@@ -902,6 +925,27 @@ fn sql_metamorphic_fuzzer_is_deterministic() {
         Outcome::Error(ErrorCode::DivisionByZero),
         Outcome::Error(ErrorCode::TypeMismatch)
     );
+    // One-way algebraic refinement contract invariants.
+    assert!(refines_unopt(
+        &Outcome::Rows(vec![vec!["1".into()]]),
+        &Outcome::Rows(vec![vec!["1".into()]]),
+    ));
+    assert!(!refines_unopt(
+        &Outcome::Rows(vec![]),
+        &Outcome::Error(ErrorCode::DivisionByZero),
+    ));
+    assert!(refines_unopt(
+        &Outcome::Error(ErrorCode::Overflow),
+        &Outcome::Rows(vec![vec!["1".into()]]),
+    ));
+    assert!(refines_unopt(
+        &Outcome::Error(ErrorCode::Overflow),
+        &Outcome::Error(ErrorCode::Overflow),
+    ));
+    assert!(!refines_unopt(
+        &Outcome::Error(ErrorCode::Overflow),
+        &Outcome::Error(ErrorCode::Internal),
+    ));
 
     // Shrinker unit check: minimizes SQL conjuncts and table rows and preserves NOT NULL DDL.
     let all_tables = fixtures::default_table_fixtures();

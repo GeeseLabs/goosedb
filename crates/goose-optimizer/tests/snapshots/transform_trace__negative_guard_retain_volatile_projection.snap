@@ -1,0 +1,22 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: volatile_result.render_trace(&options)
+---
+== Initial Logical Plan == [verify: ok]
+Project: [1 AS v]
+│ facts: const={v=1}, not_null=[v]
+└─ Project: [RANDOM() AS r]
+   └─ TableScan: t projection=[*]
+
+== Optimization Passes ==
+[main iter 0] ProjectionPruning (APPLIED) [verify: ok]
+Project: [1 AS v]
+│ facts: const={v=1}, not_null=[v]
+└─ Project: [RANDOM() AS r]
+   └─ TableScan: t projection=[]
+
+== Final Logical Plan == [verify: ok]
+Project: [1 AS v]
+│ facts: const={v=1}, not_null=[v]
+└─ Project: [RANDOM() AS r]
+   └─ TableScan: t projection=[]

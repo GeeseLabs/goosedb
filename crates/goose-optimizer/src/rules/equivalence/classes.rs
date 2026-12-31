@@ -17,7 +17,6 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use goose_function::expr_is_infallible;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -43,16 +42,15 @@ use crate::rules::equivalence::constrained_column_in;
 use crate::rules::equivalence::domain_to_predicates;
 use crate::rules::equivalence::implied;
 use crate::rules::equivalence::propagate::Region;
-use crate::rules::equivalence::propagate::in_region;
 use crate::rules::equivalence::resolved_slot;
 use crate::rules::equivalence::resolved_slot_in;
 #[cfg(feature = "test-utils")]
 use crate::rules::equivalence::test_counters::TEST_KEY_INTERVALS;
+use crate::rules::predicate_pushdown::safety::expr_is_non_volatile;
 use crate::support::bindings::ExprKey;
 use crate::support::bindings::all_conjuncts_ref;
 use crate::support::bindings::column_id;
 use crate::support::bindings::resolved_col_ref;
-use crate::support::bindings::slot;
 use crate::support::bindings::substitute_columns;
 
 pub(crate) fn predicate_may_have_col_edge(e: &Expr) -> bool {
@@ -233,7 +231,6 @@ pub(crate) fn transfer_directed_bound(
 }
 
 pub(crate) struct Facts {
-    pub(crate) allow_ineq: bool,
     pub(crate) has_strict_edge: bool,
     // Each edge describes the target relative to the source.
     pub(crate) neighbors: BTreeMap<usize, Vec<(usize, BinaryOp)>>,
@@ -244,9 +241,8 @@ pub(crate) struct Facts {
     boundaries: HashMap<usize, (Arc<LogicalProperties>, usize)>,
 }
 impl Facts {
-    pub(crate) fn new(allow_ineq: bool) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            allow_ineq,
             has_strict_edge: false,
             neighbors: BTreeMap::new(),
             predicates: Vec::new(),
@@ -276,15 +272,10 @@ impl Facts {
         op: BinaryOp,
         r: &Expr,
     ) {
-        if !self.allow_ineq && op != BinaryOp::Eq {
-            return;
-        }
         let ty = l.get_type();
-        // Variant equality is transitive for filter propagation (never column substitution),
-        // and only when `allow_ineq` permits non-substitutable predicate derivation.
+        // Variant equality is transitive for filter propagation (never column substitution).
         if ty != r.get_type()
-            || (!is_substitutable_eq_type(&ty)
-                && !(self.allow_ineq && op == BinaryOp::Eq && ty == DataType::Variant))
+            || (!is_substitutable_eq_type(&ty) && !(op == BinaryOp::Eq && ty == DataType::Variant))
         {
             return;
         }
@@ -298,8 +289,7 @@ impl Facts {
         }
         let key = |e: &Expr| match e {
             Expr::Cast { expr, data_type }
-                if self.allow_ineq
-                    && op == BinaryOp::Eq
+                if op == BinaryOp::Eq
                     && data_type.is_integer()
                     && expr.get_type().is_integer()
                     && expr.get_type().widens_to(data_type) =>
@@ -441,7 +431,6 @@ impl Facts {
         &mut self,
         p: &LogicalPlan,
         root_index: &SchemaSlotIndex<'_>,
-        joins_safe: bool,
         region: &Region,
     ) {
         let root = root_index.schema();
@@ -449,11 +438,14 @@ impl Facts {
             LogicalPlan::Filter { input, predicate } => {
                 let in_schema = input.schema_ref();
                 let same_as_root = std::ptr::eq(in_schema.as_ref(), root);
-                let mut saw_fallible = false;
+                let mut saw_volatile = false;
                 all_conjuncts_ref(predicate, &mut |c| {
-                    if !crate::rules::predicate_pushdown::expr_is_total_for_filter(c, &in_schema) {
-                        saw_fallible = true;
+                    if !expr_is_non_volatile(c) {
+                        saw_volatile = true;
                         return false;
+                    }
+                    if !crate::rules::predicate_pushdown::expr_is_total_for_filter(c, &in_schema) {
+                        return true;
                     }
                     let pred = if same_as_root {
                         bound_in_root_indexed(c, root_index, root_index)
@@ -463,26 +455,20 @@ impl Facts {
                     if let Some(pred) = pred {
                         self.record(root_index, &pred);
                     }
-                    if self.allow_ineq {
-                        for box_pred in crate::support::disjunction::scan_bounds(c, &in_schema) {
-                            let pred = if same_as_root {
-                                bound_in_root_indexed(&box_pred, root_index, root_index)
-                            } else {
-                                bound_in_root_from_schema(&box_pred, &in_schema, root_index)
-                            };
-                            if let Some(pred) = pred {
-                                self.record(root_index, &pred);
-                            }
+                    for box_pred in crate::support::disjunction::scan_bounds(c, &in_schema) {
+                        let pred = if same_as_root {
+                            bound_in_root_indexed(&box_pred, root_index, root_index)
+                        } else {
+                            bound_in_root_from_schema(&box_pred, &in_schema, root_index)
+                        };
+                        if let Some(pred) = pred {
+                            self.record(root_index, &pred);
                         }
                     }
                     true
                 });
-                // A total filter can still read proven domains at a projection boundary.
-                if !saw_fallible
-                    && (joins_safe
-                        || (!in_region(input) && expr_is_infallible(predicate, Some(&in_schema))))
-                {
-                    self.collect(input, root_index, joins_safe, region);
+                if !saw_volatile {
+                    self.collect(input, root_index, region);
                 }
             }
             LogicalPlan::Join {
@@ -492,7 +478,7 @@ impl Facts {
                 condition,
                 schema,
                 ..
-            } if joins_safe => {
+            } if condition.as_ref().is_none_or(Expr::is_deterministic_scalar) => {
                 if let Some(cond) = condition {
                     let (ls, rs) = (left.schema_ref(), right.schema_ref());
                     let owned_merged;
@@ -519,8 +505,8 @@ impl Facts {
                     Region::Join(sides) => (&sides.0, &sides.1),
                     Region::Input(_) => (&unknown, &unknown),
                 };
-                self.collect(left, root_index, true, l);
-                self.collect(right, root_index, true, r);
+                self.collect(left, root_index, l);
+                self.collect(right, root_index, r);
             }
             _ => {
                 let Region::Input(Some(props)) = region else {
@@ -538,14 +524,12 @@ impl Facts {
                         if let Some(d) = props.domain(i) {
                             self.domains.insert(output, compact(d.clone()));
                         }
-                        if self.allow_ineq {
-                            for pred in restrictions(props, i, root, output) {
-                                self.record(root_index, &pred);
-                            }
+                        for pred in restrictions(props, i, root, output) {
+                            self.record(root_index, &pred);
                         }
                     }
                 }
-                if self.allow_ineq && infer {
+                if infer {
                     for class in &props.equivalences {
                         for pair in class.windows(2) {
                             if let (Some((_, a)), Some((_, b))) =
@@ -564,13 +548,9 @@ pub(crate) fn key_constraints(
     plan: &LogicalPlan,
     props: &LogicalProperties,
     i: usize,
-    include_properties: bool,
 ) -> Vec<Expr> {
     let schema = plan.schema_ref();
-    let mut direct = constraints(plan, i, !include_properties);
-    if !include_properties {
-        return direct;
-    }
+    let mut direct = constraints(plan, i);
     let known = direct
         .iter()
         .filter_map(|p| ProvenDomain::from_predicate(p, &schema).map(|(_, d)| d))
@@ -590,34 +570,23 @@ pub(crate) fn key_constraints(
     direct
 }
 
-pub(crate) fn bare_resolves(schema: &Schema, i: usize) -> bool {
-    schema
-        .fields
-        .get(i)
-        .is_some_and(|f| slot(&goose_ir::col_ref(f), schema) == Some(i))
-}
-
 // Return restrictions on the rows that reach an output column. Only descend through
 // operators which preserve that column's values, including nonempty grouping keys.
-// When `bare_only` is true (fallible destination), exclude constraints newly enabled
-// by qualified duplicate-slot resolution so error preservation matches baseline behavior.
 #[stacksafe::stacksafe]
-pub(crate) fn constraints(plan: &LogicalPlan, key: usize, bare_only: bool) -> Vec<Expr> {
+pub(crate) fn constraints(plan: &LogicalPlan, key: usize) -> Vec<Expr> {
     let mut out = Vec::new();
     match plan {
         LogicalPlan::Filter { input, predicate } => {
             let input_schema = input.schema_ref();
-            if !bare_only || bare_resolves(&input_schema, key) {
-                out.extend(
-                    split_conjunction_ref(predicate)
-                        .into_iter()
-                        .filter_map(|p| bound(p, &input_schema))
-                        .filter(|p| constrained_column(p, &input_schema) == Some(key)),
-                );
-            }
-            out.extend(constraints(input, key, bare_only));
+            out.extend(
+                split_conjunction_ref(predicate)
+                    .into_iter()
+                    .filter_map(|p| bound(p, &input_schema))
+                    .filter(|p| constrained_column(p, &input_schema) == Some(key)),
+            );
+            out.extend(constraints(input, key));
         }
-        LogicalPlan::WithCtes { body: input, .. } => out.extend(constraints(input, key, bare_only)),
+        LogicalPlan::WithCtes { body: input, .. } => out.extend(constraints(input, key)),
         LogicalPlan::Project {
             input,
             exprs,
@@ -639,9 +608,6 @@ pub(crate) fn constraints(plan: &LogicalPlan, key: usize, bare_only: bool) -> Ve
                     || (!grouping_sets.is_empty()
                         && !grouping_sets.iter().all(|s| s.keys.contains(&key)))
             ) {
-                return out;
-            }
-            if bare_only && !bare_resolves(schema, key) {
                 return out;
             }
             let expr =
@@ -692,11 +658,9 @@ pub(crate) fn constraints(plan: &LogicalPlan, key: usize, bare_only: bool) -> Ve
                     }
                 } else if let Some(src) = resolved_slot(expr, &input.schema_ref()) {
                     let in_schema = input.schema_ref();
-                    if in_schema.field(src).data_type == target_field.data_type
-                        && (!bare_only || bare_resolves(&in_schema, src))
-                    {
+                    if in_schema.field(src).data_type == target_field.data_type {
                         out.extend(
-                            constraints(input, src, bare_only)
+                            constraints(input, src)
                                 .into_iter()
                                 .map(|p| rename_constraint(p, &target)),
                         );
@@ -717,10 +681,10 @@ pub(crate) fn constraints(plan: &LogicalPlan, key: usize, bare_only: bool) -> Ve
                     JoinType::Inner | JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti
                 )
             {
-                out.extend(constraints(left, key, bare_only));
+                out.extend(constraints(left, key));
             }
             if key >= width && matches!(join_type, JoinType::Inner | JoinType::Right) {
-                out.extend(constraints(right, key - width, bare_only));
+                out.extend(constraints(right, key - width));
             }
         }
         _ => {}

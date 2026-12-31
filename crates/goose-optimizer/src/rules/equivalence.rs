@@ -37,7 +37,6 @@ use goose_ir::properties::widen_domain;
 
 use crate::BuiltinRuleId;
 use crate::OptimizerRule;
-use crate::algebra::CteBlockAnalysis;
 use crate::algebra::Scope;
 use crate::rules::predicate_pushdown::MAX_PROJECTED_PREDICATE_BYTES;
 use crate::rules::predicate_pushdown::normalize_predicate;
@@ -294,10 +293,13 @@ pub(crate) fn implied(props: &LogicalProperties, pred: &Expr, schema: &Schema) -
 }
 
 pub(crate) mod types {
+    #[cfg(feature = "test-utils")]
     use std::collections::HashMap;
 
+    #[cfg(feature = "test-utils")]
     use goose_ir::ScalarValue;
 
+    #[cfg(feature = "test-utils")]
     #[derive(Default)]
     pub struct DirectConsts {
         pub(crate) entries: HashMap<isize, ScalarValue>,
@@ -326,6 +328,7 @@ pub(crate) mod types {
         }
     }
 }
+#[cfg(feature = "test-utils")]
 pub(crate) use types::DirectConsts;
 pub(crate) use types::Enforced;
 
@@ -345,19 +348,16 @@ impl OptimizerRule for EquivalencePropagation {
         _stats: Option<&dyn goose_ir::StatisticsProvider>,
         memo: &mut PlanMemo,
     ) -> Result<(LogicalPlan, bool, Option<PlanId>), goose_ir::IrError> {
-        let analysis = CteBlockAnalysis::analyze_with_memo(&plan, root_id, memo);
         let mut root_scope = Scope::new();
         let empty_env = CteEnv::empty();
         let mut ctx = PropagateCtx {
             scope: &mut root_scope,
-            analysis: &analysis,
             memo,
         };
         let out = ctx.propagate(
             plan,
             PropagateFlags {
                 in_region: false,
-                allow_ineq: true,
                 need_props: false,
             },
             Some(root_id),

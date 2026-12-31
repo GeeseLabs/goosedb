@@ -269,7 +269,7 @@ fn window_keep_flags(
 ) -> Vec<bool> {
     let base_len = schema.len().saturating_sub(window_exprs.len());
     let win_required = |idx: usize, w: &goose_ir::WindowExpr| {
-        window_may_fail(w, schema)
+        window_must_retain(w)
             || schema
                 .fields
                 .get(base_len + idx)
@@ -294,29 +294,21 @@ fn window_keep_flags(
     }
 }
 
-/// An unused output that can raise an error still decides whether the query fails,
-/// so pruning keeps it.
-fn may_fail(expr: &Expr, input: &Schema) -> bool {
-    !goose_function::expr_is_infallible(expr, Some(input))
+/// Unreferenced non-volatile outputs may be pruned under one-way algebraic refinement;
+/// volatile or set-returning expressions stay so side effects and row multiplicity hold.
+fn must_retain_expr(expr: &Expr) -> bool {
+    !expr.intrinsic_properties().is_deterministic()
 }
 
 /// Whether pruning keeps a projection or aggregate output. Shared CTE consumers and the
 /// rewrite itself must agree, or a kept output would read a pruned column.
-fn keeps_projection(
-    expr: &Expr,
-    field: &goose_ir::Field,
-    required: &HashSet<ColumnId>,
-    input: &Schema,
-) -> bool {
-    required.contains(&field.column_id()) || may_fail(expr, input)
+fn keeps_projection(expr: &Expr, field: &goose_ir::Field, required: &HashSet<ColumnId>) -> bool {
+    required.contains(&field.column_id()) || must_retain_expr(expr)
 }
 
-/// Window aggregates can fail during accumulation even on plain columns.
-fn window_may_fail(w: &goose_ir::WindowExpr, schema: &Schema) -> bool {
-    w.expressions().any(|e| may_fail(e, schema))
-        || w.func.aggregate().is_some_and(|func| {
-            !func.accumulation_is_infallible(&w.get_type(), w.args.first().map(Expr::get_type))
-        })
+/// Volatile or set-returning window expressions stay even when their output is unused.
+fn window_must_retain(w: &goose_ir::WindowExpr) -> bool {
+    w.expressions().any(must_retain_expr)
 }
 
 fn required_for<'a>(
@@ -572,12 +564,11 @@ fn collect_cte_uses_memo<'a>(
             exprs,
             schema,
         } => {
-            let input_schema = input.schema_ref();
             count_fields(schema.len());
             let kept = exprs
                 .iter()
                 .zip(&schema.fields)
-                .filter(|(expr, field)| keeps_projection(expr, field, required, &input_schema))
+                .filter(|(expr, field)| keeps_projection(expr, field, required))
                 .map(|(expr, _)| expr);
             let cid = child_ids.and_then(|ids| ids.first().copied());
             collect(input, required_for(input, HashSet::new(), kept), cid)
@@ -605,12 +596,11 @@ fn collect_cte_uses_memo<'a>(
             schema,
             ..
         } => {
-            let input_schema = input.schema_ref();
             let key_count = goose_ir::plan::agg_key_count(group_exprs.len(), grouping_sets);
             let kept = aggr_exprs
                 .iter()
                 .zip(schema.fields.iter().skip(key_count))
-                .filter(|(agg, f)| keeps_projection(agg, f, required, &input_schema))
+                .filter(|(agg, f)| keeps_projection(agg, f, required))
                 .map(|(e, _)| e);
             let cid = child_ids.and_then(|ids| ids.first().copied());
             collect(
@@ -888,7 +878,7 @@ fn prune_inner(
             let any_dropped = exprs
                 .iter()
                 .zip(schema.fields.iter())
-                .any(|(expr, field)| !keeps_projection(expr, field, required, &input_schema));
+                .any(|(expr, field)| !keeps_projection(expr, field, required));
             if !any_dropped {
                 let mut child_req = HashSet::new();
                 add_required_keys(&input_schema, &mut child_req, exprs.iter());
@@ -906,7 +896,7 @@ fn prune_inner(
             let mut kept_exprs = Vec::with_capacity(exprs.len());
             let mut kept_fields = Vec::with_capacity(schema.len());
             for (expr, field) in exprs.iter().zip(schema.fields.iter()) {
-                if keeps_projection(expr, field, required, &input_schema) {
+                if keeps_projection(expr, field, required) {
                     kept_exprs.push(expr.clone());
                     kept_fields.push(field.clone());
                 }
@@ -1049,7 +1039,7 @@ fn prune_inner(
             let fields = schema.fields.split_off(key_count);
             let mut kept = Vec::new();
             for (agg, f) in std::mem::take(aggr_exprs).into_iter().zip(fields) {
-                if keeps_projection(&agg, &f, required, &input_schema) {
+                if keeps_projection(&agg, &f, required) {
                     kept.push(agg);
                     schema.fields.push(f);
                 }
@@ -1171,44 +1161,43 @@ fn prune_inner(
                 let other_index = slot_index(other);
                 if required.iter().all(|&k| {
                     kept_index.first_by_id(k).is_some() && other_index.first_by_id(k).is_none()
-                }) {
-                    let (on, filter) = crate::support::bindings::split_join_condition_infallible(
+                }) && condition.as_ref().is_none_or(Expr::is_deterministic_scalar)
+                    && nullable.volatility() != goose_ir::Volatility::Volatile
+                {
+                    let (on, _) = goose_ir::split_join_condition_with(
                         condition.as_ref(),
                         &ls_ref,
                         &rs_ref,
+                        |_| true,
                     );
-                    if filter.as_ref().is_none_or(Expr::is_infallible) {
-                        let keys = on
-                            .iter()
-                            .map(|(l, r)| {
-                                let (key, unique) = if preserve_left { (l, r) } else { (r, l) };
-                                if may_fail(key, kept)
-                                    || key.data_type(kept).ok()? != unique.data_type(other).ok()?
-                                {
-                                    return None;
-                                }
-                                other_index.unique_slot(unique)
-                            })
-                            .collect::<Option<Vec<_>>>();
-                        if keys.is_some_and(|k| {
-                            let facts = if let Some(nid) = null_id {
-                                memo.properties_for_id_ref(nullable, nid, uses.scope)
-                            } else {
-                                memo.properties_ref(nullable, uses.scope)
-                            };
-                            facts.infallible && facts.unique_on(&k)
-                        }) {
-                            drop(ls_ref);
-                            drop(rs_ref);
-                            let (preserved, pres_id) = if preserve_left {
-                                (new_left, next_lid)
-                            } else {
-                                (new_right, next_rid)
-                            };
-                            let (pruned, _, out_id) =
-                                prune_with_id(preserved, required, uses, pres_id, memo)?;
-                            return Ok((pruned, true, out_id));
-                        }
+                    let keys = on
+                        .iter()
+                        .map(|(l, r)| {
+                            let (key, unique) = if preserve_left { (l, r) } else { (r, l) };
+                            if key.data_type(kept).ok()? != unique.data_type(other).ok()? {
+                                return None;
+                            }
+                            other_index.unique_slot(unique)
+                        })
+                        .collect::<Option<Vec<_>>>();
+                    if keys.is_some_and(|k| {
+                        let facts = if let Some(nid) = null_id {
+                            memo.properties_for_id_ref(nullable, nid, uses.scope)
+                        } else {
+                            memo.properties_ref(nullable, uses.scope)
+                        };
+                        facts.unique_on(&k)
+                    }) {
+                        drop(ls_ref);
+                        drop(rs_ref);
+                        let (preserved, pres_id) = if preserve_left {
+                            (new_left, next_lid)
+                        } else {
+                            (new_right, next_rid)
+                        };
+                        let (pruned, _, out_id) =
+                            prune_with_id(preserved, required, uses, pres_id, memo)?;
+                        return Ok((pruned, true, out_id));
                     }
                 }
             }

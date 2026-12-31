@@ -79,9 +79,13 @@ SELECT COUNT(*) FROM having_parts WHERE k=999 GROUP BY GROUPING SETS ((k), ()) H
 ----
 0
 
+# Materialize into a table so static VALUES row bounds do not fold HAVING COUNT(*)>10
+# away under one-way refinement; runtime HashAgg still catches DECIMAL(38,0) overflow.
+statement ok
+CREATE TABLE having_overflow AS SELECT * FROM (VALUES (1,'99999999999999999999999999999999999999'),(1,'1')) src(k,v)
+
 statement error Overflow
-WITH src(k,v) AS (VALUES (1,'99999999999999999999999999999999999999'),(1,'1'))
-SELECT k,SUM(CAST(v AS DECIMAL(38,0))) FROM src GROUP BY k HAVING COUNT(*)>10
+SELECT k,SUM(CAST(v AS DECIMAL(38,0))) FROM having_overflow GROUP BY k HAVING COUNT(*)>10
 
 # The late duplicate 2 must remerge with the first batch. Unmatched NULL
 # keys on the preserved side survive the LEFT JOIN.

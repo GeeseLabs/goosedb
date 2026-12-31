@@ -186,7 +186,7 @@ fn execute(ctx: &Catalog, plan: &LogicalPlan) -> Result<Vec<Vec<String>>, ErrorC
     Ok(rows)
 }
 
-fn compare(ctx: &Catalog, plan: LogicalPlan, error: bool) {
+fn compare_with_contract(ctx: &Catalog, plan: LogicalPlan, error: bool, must_preserve_error: bool) {
     let plan = goose_ir::test_support::bind_test_plan(plan);
     let expected = execute(ctx, &plan);
     assert_eq!(expected.is_err(), error, "{plan}\n{expected:?}");
@@ -197,7 +197,39 @@ fn compare(ctx: &Catalog, plan: LogicalPlan, error: bool) {
             }
         })
         .unwrap();
-    assert_eq!(execute(ctx, &optimized), expected, "{optimized}");
+    let actual = execute(ctx, &optimized);
+    match (&expected, &actual) {
+        (Ok(_), _) => assert_eq!(actual, expected, "{optimized}"),
+        (Err(exp_code), Err(act_code)) => {
+            if *exp_code != ErrorCode::Internal {
+                assert_ne!(
+                    *act_code,
+                    ErrorCode::Internal,
+                    "optimizer turned runtime error {exp_code:?} into Internal:\n{optimized}"
+                );
+            }
+        }
+        (Err(exp_code), Ok(_)) if must_preserve_error => {
+            panic!("expected error {exp_code:?} to be preserved, got {actual:?}:\n{optimized}");
+        }
+        // One-way algebraic refinement: unoptimized runtime errors on dead columns or skipped rows
+        // may legitimately succeed once pruned or filtered earlier.
+        (Err(_), Ok(_)) => {}
+    }
+    let opt2 = Optimizer::default().optimize(optimized.clone()).unwrap();
+    assert_eq!(
+        execute(ctx, &opt2),
+        actual,
+        "optimizer was not idempotent:\npass 1:\n{optimized}\npass 2:\n{opt2}"
+    );
+}
+
+fn compare(ctx: &Catalog, plan: LogicalPlan, error: bool) {
+    compare_with_contract(ctx, plan, error, false);
+}
+
+fn compare_must_fail(ctx: &Catalog, plan: LogicalPlan) {
+    compare_with_contract(ctx, plan, true, true);
 }
 
 fn check(ctx: &Catalog, sql: &str, error: bool) {
@@ -532,7 +564,7 @@ fn advisory_filters_and_malformed_expand() {
             default_groups: vec![],
             schema: schema.clone(),
         };
-        compare(&ctx, filter(expand, col("k").eq(lit(1i64))), true);
+        compare_must_fail(&ctx, filter(expand, col("k").eq(lit(1i64))));
         // Contradiction detected only by EquivalencePropagation must not collapse malformed
         // Aggregate.
         let malformed_cycle = LogicalPlan::Aggregate {
@@ -546,13 +578,12 @@ fn advisory_filters_and_malformed_expand() {
             default_groups: vec![],
             schema: schema2.clone(),
         };
-        compare(
+        compare_must_fail(
             &ctx,
             filter(
                 malformed_cycle,
                 col("k").lt(col("a")).and(col("a").lt(col("k"))),
             ),
-            true,
         );
     }
 }
@@ -835,8 +866,8 @@ fn mixed_column_identities() {
         filter(union, qualified_col("r", "x").lt(lit(3i64))),
         false,
     );
-    // One-sided offset::safe_equality must not push below a fallible projection and drop failing
-    // rows.
+    // Under one-way algebraic refinement, pushing an infallible equality below a non-volatile
+    // fallible projection may skip failing rows rather than erroring.
     check(
         &ctx,
         "SELECT l.n, r.k FROM (SELECT x, y, CAST(s AS BIGINT) AS n FROM (VALUES (1,3,'bad'),(3,4,'7')) t(x,y,s)) l CROSS JOIN (VALUES (5),(6)) r(k) WHERE l.x + 1 = l.y",
@@ -2868,6 +2899,18 @@ fn exact_rows(result: &Result<Rows, ErrorCode>) -> Option<Vec<Vec<String>>> {
     )
 }
 
+/// One-way algebraic refinement (`Unopt == Ok(rows) => Opt == Ok(rows)`):
+/// succeeding references must match rows exactly; erroring references may either
+/// raise a non-internal runtime error or succeed after pruning dead work.
+fn refines_rows(reference: &Result<Rows, ErrorCode>, actual: &Result<Rows, ErrorCode>) -> bool {
+    match (reference, actual) {
+        (Ok(_), Ok(_)) => exact_rows(reference) == exact_rows(actual),
+        (Ok(_), Err(_)) => false,
+        (Err(_), Err(code)) => *code != ErrorCode::Internal,
+        (Err(_), Ok(_)) => true,
+    }
+}
+
 fn substitute(expr: &Expr, schema: &Schema, row: &[ScalarValue]) -> Expr {
     goose_ir::transform_expr_up_infallible(expr.clone(), &mut |node| {
         if let Expr::Column {
@@ -2945,7 +2988,7 @@ fn expression_case(seed: u64, stats: &mut FuzzStats) -> Result<(), String> {
             Err(_) => continue,
         };
         let simplified = run_rows(&ctx, &optimized);
-        if exact_rows(&simplified) != exact_rows(&vectorized) {
+        if !refines_rows(&vectorized, &simplified) {
             return Err(fail(format!(
                 "{rule} changed results\nvectorized: {vectorized:?}\nsimplified: {simplified:?}\n\
                  {optimized}"
@@ -2969,7 +3012,7 @@ fn expression_case(seed: u64, stats: &mut FuzzStats) -> Result<(), String> {
         if let Some(value) = FuncRegistry::get().eval_constant_expr(&constant) {
             stats.folded += 1;
             let folded = Ok(vec![vec![value]]);
-            if exact_rows(&folded) != exact_rows(&expected) {
+            if !refines_rows(&expected, &folded) {
                 return Err(fail(format!(
                     "ConstEval differs for {constant}\nvectorized: {expected:?}\nfolded: {folded:?}"
                 )));
@@ -2985,7 +3028,7 @@ fn expression_case(seed: u64, stats: &mut FuzzStats) -> Result<(), String> {
         match ConstantFolding.optimize(literal_plan) {
             Ok((simplified, _)) => {
                 let actual = run_rows(&ctx, &simplified);
-                if exact_rows(&actual) != exact_rows(&expected) {
+                if !refines_rows(&expected, &actual) {
                     return Err(fail(format!(
                         "simplify differs for {constant}\nvectorized: {expected:?}\nsimplified: \
                          {actual:?}\n{simplified}"

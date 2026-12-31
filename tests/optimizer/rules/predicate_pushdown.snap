@@ -264,7 +264,7 @@ WithCtes
          └─ CteRef 1
 
 
-== negative_fallible_materialized_producer_acts_as_error_fence
+== positive_push_common_filter_into_sum_materialized_cte
 WITH s AS MATERIALIZED (
   SELECT k, SUM(qty) AS total FROM fact GROUP BY k
 )
@@ -278,7 +278,8 @@ WithCtes
 ├─ CTE 1:
 │  └─ Project: [k, SUM(qty) AS total]
 │     └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
-│        └─ TableScan: fact projection=[k, qty]
+│        └─ Filter: (k IN (1, 2))
+│           └─ TableScan: fact projection=[k, qty], filters=[(k >= 1), (k <= 2), (k IN (1, 2))]
 └─ Body:
    └─ Sort: [k ASC NULLS LAST]
       └─ Project: [k, total, total AS b_total]

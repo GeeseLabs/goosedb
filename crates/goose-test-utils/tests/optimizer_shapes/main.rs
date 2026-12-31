@@ -101,7 +101,10 @@ impl Mismatch {
     fn check(stage: &'static str, expected: &Outcome, actual: &Outcome) -> Result<(), Self> {
         let (expected, actual) = match (expected, actual) {
             (Ok(expected), Ok(actual)) => (expected, actual),
-            (Err(a), Err(b)) if a == b && *a != ErrorCode::Internal => return Ok(()),
+            (Err(_), Ok(_)) => return Ok(()),
+            (Err(a), Err(b)) if *a != ErrorCode::Internal && *b != ErrorCode::Internal => {
+                return Ok(());
+            }
             _ => {
                 return Err(Self {
                     stage,

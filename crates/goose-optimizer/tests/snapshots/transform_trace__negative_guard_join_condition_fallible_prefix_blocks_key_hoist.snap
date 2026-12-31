@@ -9,14 +9,22 @@ Join (Inner): on=[], filter=((((1 / rd) > 0) AND (lk = rk)) AND (lv > 10))
 └─ TableScan: r projection=[*]
 
 == Optimization Passes ==
-[main iter 0] PredicatePushdown (unchanged) -- why-not: 0 Filter(s) and 1 residual Join filter(s) already at lowest valid boundary
-(0 passes modified the plan)
+[main iter 0] PredicatePushdown (APPLIED) [verify: ok]
+Join (Inner): on=[], filter=(((1 / rd) > 0) AND (lk = rk))
+│ facts: fallible, not_null=[lk, lv, rk], bounds={lv: [11, 9223372036854775807]}, equiv=[[lk, rk]]
+├─ Filter: (lv > 10)
+│  │ facts: not_null=[lv], bounds={lv: [11, 9223372036854775807]}
+│  └─ TableScan: l projection=[*], filters=[(lv > 10)]
+└─ TableScan: r projection=[*]
+[main iter 1] PredicatePushdown (unchanged) -- why-not: 1 Filter(s) and 1 residual Join filter(s) already at lowest valid boundary
 
 == Join Search Trace ==
 join path=abandoned reason=disconnected equijoin graph
 
 == Final Logical Plan == [verify: ok]
-Join (Inner): on=[], filter=((((1 / rd) > 0) AND (lk = rk)) AND (lv > 10))
+Join (Inner): on=[], filter=(((1 / rd) > 0) AND (lk = rk))
 │ facts: fallible, not_null=[lk, lv, rk], bounds={lv: [11, 9223372036854775807]}, equiv=[[lk, rk]]
-├─ TableScan: l projection=[*]
+├─ Filter: (lv > 10)
+│  │ facts: not_null=[lv], bounds={lv: [11, 9223372036854775807]}
+│  └─ TableScan: l projection=[*], filters=[(lv > 10)]
 └─ TableScan: r projection=[*]

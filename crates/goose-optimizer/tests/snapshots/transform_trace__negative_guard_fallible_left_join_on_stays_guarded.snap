@@ -1,0 +1,19 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: negative.render_trace(&options)
+---
+== Initial Logical Plan == [verify: ok]
+Join (Left): on=[lk = rk], filter=((100 DIV rv) > 5)
+│ facts: fallible
+├─ TableScan: l projection=[*]
+└─ TableScan: r projection=[*]
+
+== Optimization Passes ==
+[main iter 0] PredicatePushdown (unchanged) -- why-not: 0 Filter(s) and 1 residual Join filter(s) already at lowest valid boundary
+(0 passes modified the plan)
+
+== Final Logical Plan == [verify: ok]
+Join (Left): on=[lk = rk], filter=((100 DIV rv) > 5)
+│ facts: fallible
+├─ TableScan: l projection=[*]
+└─ TableScan: r projection=[*]
