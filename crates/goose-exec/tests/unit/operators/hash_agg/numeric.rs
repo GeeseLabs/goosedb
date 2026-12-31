@@ -2313,21 +2313,26 @@ fn decimal_limbs_and_int_avg_partial_emit_constant_high_and_merge() {
         .unwrap_err();
     assert!(err.message.contains("Negative partial aggregate count"));
 
-    // Non-zero high limb falls back to Flat and merges identically.
+    // The first non-zero high word may occur inside a slice. Fill its
+    // prefix with zero and retain the trailing zero after it.
     let mut wide = NumericAcc::new(&sum_spec).unwrap();
-    wide.push();
+    for _ in 0..4 {
+        wide.push();
+    }
     let huge = Vector::from_scalars(
         &DataType::Decimal(38, 2),
-        &[ScalarValue::Decimal128(20_000_000_000_000_000_000, 38, 2)],
+        &[ScalarValue::Decimal128(-20_000_000_000_000_000_000, 38, 2)],
     )
     .unwrap()
     .to_flat();
-    wide.update(&huge, std::iter::once((0, 0)));
-    let wide_partial = wide.emit(0..1, &sum_spec, HashAggMode::Partial).unwrap();
-    assert!(matches!(
-        &wide_partial[2],
-        Vector::Flat(FlatVector::Decimal128 { .. })
-    ));
+    wide.update(&huge, std::iter::once((2, 0)));
+    let wide_partial = wide.emit(1..4, &sum_spec, HashAggMode::Partial).unwrap();
+    for (row, hi) in [0, -2, 0].into_iter().enumerate() {
+        assert_eq!(
+            wide_partial[2].get_scalar(row),
+            ScalarValue::Decimal128(hi, 38, 0)
+        );
+    }
 }
 
 fn decimal_accumulators(groups: usize) -> Vec<NumericAcc> {
@@ -2670,6 +2675,32 @@ fn packed_decimal_partials_preserve_selected_limbs_and_narrow_overflow() {
             let out = col.emit_slice(0, 2, spec, HashAggMode::Single).unwrap();
             assert_eq!(out[0].get_scalar(0), value);
             assert!(out[0].get_scalar(1).is_null());
+        }
+        // Large signed limbs have cancelled. The packed writer can now
+        // encode the high word as a constant, including the empty group.
+        for (index, high) in [(0, 2), (1, 1)] {
+            let spec = &specs[index];
+            if index == 0 && !spec.wide_decimal_sum {
+                continue;
+            }
+            let partials = packed.cols[index]
+                .emit_slice(0, 2, spec, HashAggMode::Partial)
+                .unwrap();
+            assert!(matches!(&partials[high], Vector::Constant(c)
+                if c.len == 2 && *c.value() == ScalarValue::Decimal128(0,38,0)));
+            let mut merged = NumericAcc::new(spec).unwrap();
+            merged.push();
+            merged.push();
+            merged
+                .merge_partials(&partials, [(0, 0), (1, 1)].into_iter())
+                .unwrap();
+            let out = merged.emit(0..2, spec, HashAggMode::Final).unwrap();
+            let reference = packed.cols[index]
+                .emit_slice(0, 2, spec, HashAggMode::Single)
+                .unwrap();
+            for row in 0..2 {
+                assert_eq!(out[0].get_scalar(row), reference[0].get_scalar(row));
+            }
         }
         if precision == 18 {
             // The last negative partial brings the total back into range.
