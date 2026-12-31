@@ -1304,6 +1304,8 @@ fn fused_agg_reports_expression_errors_before_charging_for_migration() {
 
 #[test]
 fn high_cardinality_fused_groups_keep_their_packed_budget() {
+    use goose_vector::SpillRuntime;
+
     // Ordinary radix staging must not require a second group table for packed keys.
     let _guard = goose_ir::GlobalContext::isolated()
         .simulation(goose_ir::runtime::SimRuntime::from_seed(7))
@@ -1326,7 +1328,7 @@ fn high_cardinality_fused_groups_keep_their_packed_budget() {
         let keys = schema.fields[..width].iter().map(col_ref).collect();
         let agg = single_aggregate(&schema, keys, &[count_star()]);
         let inputs = [input(groups), input(65)];
-        let run = |drivers, configured, limit| {
+        let run = |drivers, configured, limit, spill: Option<Arc<dyn SpillRuntime>>| {
             let config = goose_exec::ExecutionConfig::default().with_num_drivers(drivers);
             let budget = goose_exec::test_utils::fault::FailAfterNBytes::new(limit);
             let mut op = agg.as_ref().clone().with_memory_pool(Some(&budget.pool()));
@@ -1335,8 +1337,11 @@ fn high_cardinality_fused_groups_keep_their_packed_budget() {
                 op.enable_shared_partitions(&schema, 2, Some(limit), false);
                 assert!(op.uses_radix());
             }
-            let ctx = goose_exec::ExecutionContext::local(&config, &catalog)
+            let mut ctx = goose_exec::ExecutionContext::local(&config, &catalog)
                 .with_memory_pool(budget.pool());
+            if let Some(disk) = spill {
+                ctx = ctx.with_spill_runtime(disk);
+            }
             let out = Arc::new(op).fused_merge(inputs.to_vec(), &ctx).unwrap();
             let mut seen = vec![false; groups];
             for batch in &out {
@@ -1363,13 +1368,21 @@ fn high_cardinality_fused_groups_keep_their_packed_budget() {
         };
         // The simulator runs one partition at a time. Keep its table and gid
         // index within a quarter of the sequential merge's peak.
-        let serial = run(1, false, 32 << 20);
-        let packed = run(2, false, 32 << 20);
+        let serial = run(1, false, 32 << 20, None);
+        let packed = run(2, false, 32 << 20, None);
         assert!(
             packed <= serial + serial / 4,
             "{width} keys: {packed} vs {serial}"
         );
-        assert_eq!(run(2, true, packed), packed);
+        assert_eq!(run(2, true, packed, None), packed);
+
+        // The output alone exceeds a quarter of the pool. Once the tables
+        // retire, retaining it still leaves over half the pool free.
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
+        let limit = groups * (width + 1) * size_of::<i64>() * 3;
+        run(1, false, limit, Some(disk.clone()));
+        assert_eq!(disk.files_created(), 0);
     }
 }
 
