@@ -187,16 +187,30 @@ fn fused_aggregate_reports_live_errors_in_tile_order() {
 
     // A conditional aggregate runs WHEN as a filter. Even a non-simple
     // condition must not divide by zero on a NULL left conjunct.
-    let conditional = sum(Expr::Case {
-        operand: None,
-        when_then: vec![(
-            col_ref(schema.field(1))
-                .and(binary(lit(1_i64), BinaryOp::IntDiv, x.clone()).gt(lit(0_i64))),
-            lit(1_i64),
-        )],
-        else_expr: Some(Box::new(lit(0_i64))),
-        data_type: DataType::Int64,
-    });
+    let conditional = |guard: Expr| {
+        sum(Expr::Case {
+            operand: None,
+            when_then: vec![(
+                guard.and(binary(lit(1_i64), BinaryOp::IntDiv, x.clone()).gt(lit(0_i64))),
+                lit(1_i64),
+            )],
+            else_expr: Some(Box::new(lit(0_i64))),
+            data_type: DataType::Int64,
+        })
+    };
+    // With two failures on row zero the first live aggregate must win.
+    // An unknown WHEN guard skips the division. A true guard evaluates it.
+    let overflow = on(sum(binary(x.clone(), BinaryOp::Sub, lit(i64::MIN))), 0);
+    for (guard, first) in [
+        (col_ref(schema.field(1)), ErrorCode::Overflow),
+        (x.clone().eq(lit(0_i64)), ErrorCode::DivisionByZero),
+    ] {
+        let mut pair = [conditional(guard), overflow.clone()];
+        check_plan(&pair, 0, 1, 64, None, Err(first));
+        pair.reverse();
+        check_plan(&pair, 0, 1, 64, None, Err(ErrorCode::Overflow));
+    }
+    let conditional = conditional(col_ref(schema.field(1)));
     check(&conditional, 0, 1, 129, None, Ok(ScalarValue::Int64(0)));
     check(&conditional, 0, 64, 129, None, Ok(ScalarValue::Int64(63)));
 

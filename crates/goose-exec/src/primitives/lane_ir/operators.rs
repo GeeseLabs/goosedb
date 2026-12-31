@@ -42,7 +42,6 @@ use crate::primitives::lane_ir::LaneLowerer;
 use crate::primitives::lane_ir::LaneProgram;
 use crate::primitives::lane_ir::Reg;
 use crate::primitives::lane_ir::TILE_LANES;
-use crate::primitives::lane_ir::TileOutcome;
 use crate::primitives::lane_ir::TileRegisterFile;
 use crate::primitives::lane_ir::TileSlice;
 use crate::primitives::lane_ir::eval_tile;
@@ -877,19 +876,6 @@ pub(in crate::primitives) struct LaneProjection {
 }
 
 impl LaneProjection {
-    /// A deferred projection can fail before the witnessed instruction on
-    /// the same row. Let the original expression order decide in that case.
-    pub(in crate::primitives) fn sql_error(
-        &self,
-        outcome: &TileOutcome,
-        regs: &TileRegisterFile,
-    ) -> Option<exn::Exn<ExecError>> {
-        if self.fallback_program.is_some() {
-            return None;
-        }
-        outcome.sql_error(&self.program, regs)
-    }
-
     pub(in crate::primitives) fn try_compile(
         bound: &CompiledProgram,
         input_schema: Arc<Schema>,
@@ -958,7 +944,9 @@ impl LaneProjection {
         if !has_filters && lane_outputs.is_empty() {
             return None;
         }
-        let program = lowerer.finish_with_inputs(&block.used_slots);
+        let mut program = lowerer.finish_with_inputs(&block.used_slots);
+        // A deferred projection can fail before the witnessed instruction on the same row.
+        program.recheck_faults |= !fallback.is_empty();
         // Retain the bound kernels and nested guards of unsupported outputs.
         let fallback_program = (!fallback.is_empty()).then(|| schedule(block, &fallback));
         // Only register inputs count for the dictionary shortcut.
@@ -1146,7 +1134,7 @@ impl LaneProjectEval {
                         )
                     };
                     if out.error_mask != 0 {
-                        return Err(self.0.sql_error(&out, regs));
+                        return Err(out.sql_error(&self.0.program, regs));
                     }
                     for (spec, mat) in lane_outputs.iter().zip(mats.iter_mut()) {
                         mat.write_sparse_tile(
@@ -1188,7 +1176,7 @@ impl LaneProjectEval {
                             )
                         };
                         if out.error_mask != 0 {
-                            return Err(self.0.sql_error(&out, regs));
+                            return Err(out.sql_error(&self.0.program, regs));
                         }
                         let lanes = (tile_len < TILE_LANES).then_some(&offsets[..tile_len]);
                         for (spec, mat) in lane_outputs.iter().zip(mats.iter_mut()) {

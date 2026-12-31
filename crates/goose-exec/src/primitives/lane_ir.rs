@@ -382,7 +382,8 @@ pub struct LaneProgram {
     input_bindings: Vec<Arc<[BoundSlot]>>,
     checked_slots: Vec<usize>,
     intermediate_filters: Vec<Box<[Reg]>>,
-    recheck_case: bool,
+    /// Conditional evaluation or deferred outputs can change same-row fault precedence.
+    recheck_faults: bool,
 }
 
 impl LaneProgram {
@@ -515,15 +516,14 @@ pub struct TileOutcome {
 
 impl TileOutcome {
     /// Recover the ordinary diagnostic for the first live arithmetic fault.
-    /// Call before reusing the registers, with the same checked program. The
-    /// caller must rule out speculative work and earlier fallible fallback slots.
+    /// Call before reusing the registers, with the same checked program.
     #[cold]
     pub fn sql_error(
         &self,
         program: &LaneProgram,
         regs: &TileRegisterFile,
     ) -> Option<exn::Exn<ExecError>> {
-        if program.recheck_case {
+        if program.recheck_faults {
             return None;
         }
         let (failed, lane) = self.first_arithmetic?;

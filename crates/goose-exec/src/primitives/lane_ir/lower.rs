@@ -1525,7 +1525,7 @@ impl LaneLowerer {
             reg_types: self.reg_types,
             used_cols,
             intermediate_filters: self.intermediate_filters,
-            recheck_case: self.recheck_case,
+            recheck_faults: self.recheck_case,
         }
     }
 }
