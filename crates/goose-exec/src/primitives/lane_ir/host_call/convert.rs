@@ -252,19 +252,24 @@ pub(crate) fn materialize_reg_lanes(
             TileVecValue::Constant(sv) if all_valid => {
                 return Ok(Vector::new_constant(sv.clone(), k));
             }
-            TileVecValue::Dense(vec) if all_valid => {
+            TileVecValue::Dense {
+                values,
+                exact_nulls,
+            } if *exact_nulls || all_valid => {
                 if k == tile_len {
-                    return Ok(vec.clone());
+                    return Ok(values.clone());
                 }
                 let mut idx = [0u32; TILE_LANES];
                 for (i, &lane) in lanes.iter().enumerate() {
                     idx[i] = u32::from(lane);
                 }
-                return Ok(vec.take_shared(&idx[..k]));
+                return Ok(values.take_shared(&idx[..k]));
             }
-            TileVecValue::Sparse { lanes_mask, values }
-                if all_valid && (active_mask & !*lanes_mask) == 0 =>
-            {
+            TileVecValue::Sparse {
+                lanes_mask,
+                values,
+                exact_nulls,
+            } if (*exact_nulls || all_valid) && (active_mask & !*lanes_mask) == 0 => {
                 if *lanes_mask == active_mask {
                     return Ok(values.clone());
                 }
@@ -400,11 +405,15 @@ pub(crate) fn scatter_vec_to_reg(
         } else if let Vector::Constant(cv) = out_vec {
             vecs.slots[slot] = TileVecValue::Constant(cv.value().clone());
         } else if lanes.len() == tile_len && active_mask == tile_mask_for_len(tile_len) {
-            vecs.slots[slot] = TileVecValue::Dense(out_vec);
+            vecs.slots[slot] = TileVecValue::Dense {
+                values: out_vec,
+                exact_nulls: true,
+            };
         } else {
             vecs.slots[slot] = TileVecValue::Sparse {
                 lanes_mask: active_mask,
                 values: out_vec,
+                exact_nulls: true,
             };
         }
         return Ok(());
@@ -609,8 +618,22 @@ pub(crate) fn eval_scalar_host(
     ty: &DataType,
     n: usize,
 ) -> exn::Result<Vector, ExecError> {
-    let refs: Vec<&Vector> = args.iter().collect();
-    if let [Vector::Dictionary(dict), rest @ ..] = refs.as_slice()
+    const INLINE_ARGS: usize = 8;
+    let mut inline_refs: [&Vector; INLINE_ARGS];
+    let heap_refs: Vec<&Vector>;
+    let refs: &[&Vector] = if args.is_empty() {
+        &[]
+    } else if args.len() <= INLINE_ARGS {
+        inline_refs = [&args[0]; INLINE_ARGS];
+        for (dst, src) in inline_refs.iter_mut().zip(args.iter()) {
+            *dst = src;
+        }
+        &inline_refs[..args.len()]
+    } else {
+        heap_refs = args.iter().collect();
+        &heap_refs
+    };
+    if let [Vector::Dictionary(dict), rest @ ..] = refs
         && dict.values.len() < dict.indices.len()
         && let Some(out) = entry
             .eval_dictionary(dict, rest, None, ty)
@@ -621,10 +644,10 @@ pub(crate) fn eval_scalar_host(
     if entry.uses_host() {
         let host = crate::pool::active_driver_host();
         entry
-            .eval_for_host(&host, &refs, None, ty, n)
+            .eval_for_host(&host, refs, None, ty, n)
             .map_err(ExecError::from_function)
     } else {
-        (entry.eval)(&refs, None, ty, n).map_err(ExecError::from_function)
+        (entry.eval)(refs, None, ty, n).map_err(ExecError::from_function)
     }
 }
 

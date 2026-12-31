@@ -158,23 +158,47 @@ pub(crate) struct HostCallSpec {
 /// Invariant: every lane bit set in `TileRegisterFile::valid[reg]` is guaranteed to have a
 /// non-null value addressable in this slot (`Constant` covers all lanes, `Dense` is indexed
 /// directly by `lane in 0..tile_len`, `Sparse` is indexed by popcount of lower bits in
-/// `lanes_mask` and satisfies `(valid[reg] & !lanes_mask) == 0`).
+/// `lanes_mask` and satisfies `(valid[reg] & !lanes_mask) == 0`). When `exact_nulls` is `true`,
+/// the backing [`Vector`]'s own null bitmap matches `TileRegisterFile::valid[reg]` on every
+/// covered lane, enabling zero-copy pass-through into host kernels even when NULLs are present.
 #[derive(Clone, Debug)]
 pub(crate) enum TileVecValue {
     AllNull,
     Constant(ScalarValue),
-    Dense(Vector),
-    Sparse { lanes_mask: u64, values: Vector },
+    Dense {
+        values: Vector,
+        exact_nulls: bool,
+    },
+    Sparse {
+        lanes_mask: u64,
+        values: Vector,
+        exact_nulls: bool,
+    },
 }
 
 impl TileVecValue {
+    #[inline]
+    pub(crate) fn with_exact_nulls(mut self, keep: bool) -> Self {
+        if !keep {
+            match &mut self {
+                Self::Dense { exact_nulls, .. } | Self::Sparse { exact_nulls, .. } => {
+                    *exact_nulls = false;
+                }
+                Self::AllNull | Self::Constant(_) => {}
+            }
+        }
+        self
+    }
+
     #[inline]
     pub(crate) fn decoded_at(&self, lane: usize) -> Option<DecodedRow<'_>> {
         match self {
             Self::AllNull => None,
             Self::Constant(sv) => (!sv.is_null()).then_some(DecodedRow::Constant(sv)),
-            Self::Dense(vec) => vec.decoded_row(lane),
-            Self::Sparse { lanes_mask, values } => {
+            Self::Dense { values, .. } => values.decoded_row(lane),
+            Self::Sparse {
+                lanes_mask, values, ..
+            } => {
                 if (*lanes_mask >> lane) & 1 == 0 {
                     return None;
                 }
@@ -193,6 +217,9 @@ impl TileVecValue {
 pub struct TileVecFile {
     pub(crate) slots: Vec<TileVecValue>,
     pub(crate) host_error: Option<exn::Exn<ExecError>>,
+    /// Reusable argument scratch buffer shared across `CallVectorFn` invocations to avoid
+    /// per-tile heap allocations.
+    pub(crate) args_scratch: Vec<Vector>,
 }
 
 impl TileVecFile {
@@ -201,6 +228,7 @@ impl TileVecFile {
         Self {
             slots,
             host_error: None,
+            args_scratch: Vec::new(),
         }
     }
 
@@ -275,7 +303,10 @@ pub(crate) fn eval_load_vec_col(
         host.vecs.slots[slot] = if valid == 0 {
             TileVecValue::AllNull
         } else {
-            TileVecValue::Dense(sliced)
+            TileVecValue::Dense {
+                values: sliced,
+                exact_nulls: true,
+            }
         };
         return;
     }
@@ -305,6 +336,7 @@ pub(crate) fn eval_load_vec_col(
         TileVecValue::Sparse {
             lanes_mask: active,
             values: gathered,
+            exact_nulls: true,
         }
     };
 }
@@ -380,13 +412,18 @@ pub(crate) fn eval_select_vec(
         return false;
     }
     if else_valid == 0 {
-        host.vecs.slots[dst_slot] = host.vecs.slots[then_slot].clone();
+        let keep_exact = (ctx.regs.valid[t] & active & !take_then) == 0;
+        host.vecs.slots[dst_slot] = host.vecs.slots[then_slot]
+            .clone()
+            .with_exact_nulls(keep_exact);
         return false;
     }
     if then_valid == 0
         && let Some(es) = else_slot_opt
     {
-        host.vecs.slots[dst_slot] = host.vecs.slots[es].clone();
+        let e = else_val.expect("else_slot_opt implies else_val").0 as usize;
+        let keep_exact = (ctx.regs.valid[e] & take_then) == 0;
+        host.vecs.slots[dst_slot] = host.vecs.slots[es].clone().with_exact_nulls(keep_exact);
         return false;
     }
 
@@ -409,6 +446,7 @@ pub(crate) fn eval_select_vec(
             host.vecs.slots[dst_slot] = TileVecValue::Sparse {
                 lanes_mask: dst_valid,
                 values,
+                exact_nulls: true,
             };
             false
         }
@@ -477,7 +515,11 @@ pub(crate) fn eval_call_vector_fn(
     let k = decode_mask_lanes(active, &mut lane_buf);
     let lanes = &lane_buf[..k];
 
-    let mut args = Vec::with_capacity(spec.args.len());
+    let mut args = std::mem::take(&mut host.vecs.args_scratch);
+    args.clear();
+    if args.capacity() < spec.args.len() {
+        args.reserve(spec.args.len() - args.len());
+    }
     for arg in &spec.args {
         match materialize_reg_lanes(
             program,
@@ -490,6 +532,8 @@ pub(crate) fn eval_call_vector_fn(
         ) {
             Ok(v) => args.push(v),
             Err(err) => {
+                args.clear();
+                host.vecs.args_scratch = args;
                 record_host_error(ctx, host.vecs, err);
                 return true;
             }
@@ -571,6 +615,9 @@ pub(crate) fn eval_call_vector_fn(
             .map_err(ExecError::from_function),
         HostCallOp::TrySubprogram { .. } => unreachable!("handled above"),
     };
+
+    args.clear();
+    host.vecs.args_scratch = args;
 
     let out_vec = match out_res {
         Ok(v) => v,

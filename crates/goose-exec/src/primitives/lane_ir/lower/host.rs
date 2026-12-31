@@ -311,7 +311,8 @@ impl LaneLowerer {
                 self.pop_mask();
                 return None;
             };
-            if !cond_expr.nodes[cond_id].infallible {
+            let cond_infallible = cond_expr.nodes[cond_id].infallible;
+            if !self.allow_host_calls && !cond_infallible {
                 self.defer_output();
             }
             let cond_reg = if let Some(ref op_v) = op_val {
@@ -334,7 +335,7 @@ impl LaneLowerer {
                 };
                 reg
             } else {
-                let cond_val = if simple {
+                let cond_val = if simple && (!self.allow_host_calls || cond_infallible) {
                     self.lower_filter_truth(&mut LaneRegion::new(cond_expr), cond_id, None)
                 } else {
                     self.lower_single(cond_expr)

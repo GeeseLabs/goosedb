@@ -20,6 +20,7 @@ use goose_exec::operators::filter::FilterOp;
 use goose_exec::operators::project::ProjectOp;
 use goose_exec::test_utils::expr_compile::ExprCompiler;
 use goose_exec::test_utils::ext::MemoryPoolTestExt;
+use goose_exec::test_utils::operators::project::eval_lane_outputs;
 use goose_exec::test_utils::primitives::lane_ir::eval_lane_expr_host;
 use goose_exec::test_utils::primitives::lane_ir::eval_lane_filter_host;
 use goose_ir::BinaryOp;
@@ -838,4 +839,159 @@ fn dictionary_and_constant_vector_encodings_and_eval_memory_stay_bounded() {
         assert!(projected.active_rows() > 0);
     }
     assert_eq!(goose_vector::eval_memory::held_bytes(), 0);
+}
+
+#[test]
+fn fallible_case_when_keeps_direct_fault_diagnostics_without_fallback() {
+    let _guard = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_EXEC_PRIMITIVES", "1")
+        .build()
+        .enter();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("flag", DataType::Boolean, true),
+        Field::new("x", DataType::Int64, false),
+        Field::new("y", DataType::Int64, false),
+    ]));
+    let out_schema = Arc::new(Schema::new(vec![
+        Field::new("c", DataType::Int64, false),
+        Field::new("q", DataType::Int64, false),
+    ]));
+    let fallible_case = Expr::Case {
+        operand: None,
+        when_then: vec![(
+            binary(
+                col("flag"),
+                BinaryOp::And,
+                binary(
+                    binary(lit(10_i64), BinaryOp::IntDiv, col("x")),
+                    BinaryOp::Gt,
+                    lit(1_i64),
+                ),
+            ),
+            lit(1_i64),
+        )],
+        else_expr: Some(Box::new(lit(0_i64))),
+        data_type: DataType::Int64,
+    };
+    let trailing_div = binary(lit(1_i64), BinaryOp::IntDiv, col("y"));
+    let op = ProjectOp::new_compiled(
+        vec![fallible_case, trailing_div],
+        &schema,
+        out_schema,
+        OperatorMetrics::new_arc(),
+    );
+
+    let make_batch = |flag: Option<bool>, x: i64, y: i64| {
+        let f_sv = flag.map_or(ScalarValue::Null(DataType::Boolean), ScalarValue::Boolean);
+        RowVector::new(
+            schema.clone(),
+            vec![
+                Vector::from_scalars(&DataType::Boolean, &[f_sv]).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(x)]).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(y)]).unwrap(),
+            ],
+        )
+        .unwrap()
+    };
+
+    // Short-circuited WHEN (`flag = false`) avoids x = 0 division and evaluates trailing `1 / y`.
+    let ok_batch = make_batch(Some(false), 0, 1);
+    let cols = eval_lane_outputs(&op, &ok_batch)
+        .expect("lane evaluator must handle fallible CASE WHEN directly")
+        .unwrap();
+    assert_eq!(cols[0].get_scalar(0), ScalarValue::Int64(0));
+    assert_eq!(cols[1].get_scalar(0), ScalarValue::Int64(1));
+
+    // Active fault inside CASE WHEN must be diagnosed directly without fallback.
+    let when_fault = make_batch(Some(true), 0, 1);
+    let err = eval_lane_outputs(&op, &when_fault)
+        .expect("fallible CASE WHEN fault must not defer to fallback")
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::DivisionByZero);
+
+    // Fault in a subsequent output after a fallible CASE WHEN must also be diagnosed directly
+    // (`direct_fault_regs` must not be frozen before the trailing `1 / y`).
+    let trailing_fault = make_batch(Some(true), 2, 0);
+    let err = eval_lane_outputs(&op, &trailing_fault)
+        .expect("trailing 1 / y fault after fallible CASE WHEN must not defer to fallback")
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::DivisionByZero);
+}
+
+#[test]
+fn nullable_vector_zero_copy_and_select_narrowed_nulls() {
+    let batch = multi_type_batch(150);
+
+    // Nullable Utf8 / Binary / Variant directly into host calls (dense & sparse zero-copy path).
+    let exprs = [
+        scalar_fn(ScalarFunc::Upper, vec![col("s")]),
+        scalar_fn(ScalarFunc::Like, vec![col("s"), lit("%a%")]),
+        scalar_fn(ScalarFunc::Length, vec![col("bin")]),
+        scalar_fn(
+            ScalarFunc::VariantGetFieldStr,
+            vec![
+                scalar_fn(ScalarFunc::VariantGetField, vec![col("v"), lit("a")]),
+                lit("b"),
+            ],
+        ),
+        // `eval_select_vec` `else_valid == 0` narrows `s` valid bits (`exact_nulls = false`).
+        scalar_fn(
+            ScalarFunc::Upper,
+            vec![Expr::Case {
+                operand: None,
+                when_then: vec![(col("b"), col("s"))],
+                else_expr: None,
+                data_type: DataType::Utf8,
+            }],
+        ),
+        // `eval_select_vec` `then_valid == 0` narrows `s` valid bits (`exact_nulls = false`).
+        scalar_fn(
+            ScalarFunc::Upper,
+            vec![Expr::Case {
+                operand: None,
+                when_then: vec![(col("b"), lit(ScalarValue::Null(DataType::Utf8)))],
+                else_expr: Some(Box::new(col("s"))),
+                data_type: DataType::Utf8,
+            }],
+        ),
+        // `eval_select_vec` with sparse child computed under `PushMask`.
+        scalar_fn(
+            ScalarFunc::Concat,
+            vec![
+                Expr::Case {
+                    operand: None,
+                    when_then: vec![(
+                        binary(col("i64"), BinaryOp::Gt, lit(40_i64)),
+                        scalar_fn(ScalarFunc::Lower, vec![col("s")]),
+                    )],
+                    else_expr: None,
+                    data_type: DataType::Utf8,
+                },
+                lit("!"),
+            ],
+        ),
+    ];
+
+    for expr in &exprs {
+        assert_vec_parity(expr, &batch);
+    }
+
+    let sparse_rows: Vec<u32> = (0..150u32).filter(|r| r % 5 == 0 || r % 11 == 0).collect();
+    let sparse_batch = batch
+        .clone()
+        .with_selection(SelectivityVector::from_sorted_u32_indices(
+            150,
+            &sparse_rows,
+        ));
+    for expr in &exprs {
+        assert_vec_parity(expr, &sparse_batch);
+    }
+
+    let dense_bools: Vec<bool> = (0..150).map(|r| r % 3 != 0).collect();
+    let dense_batch = batch.with_selection(SelectivityVector::from_bitmap(Bitmap::from_bools(
+        &dense_bools,
+    )));
+    for expr in &exprs {
+        assert_vec_parity(expr, &dense_batch);
+    }
 }

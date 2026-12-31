@@ -59,7 +59,7 @@ struct TryFixedAccum {
 enum TryResultAccum {
     Fixed(Box<TryFixedAccum>),
     Vec {
-        pieces: Vec<(u64, TileVecValue)>,
+        pieces: Vec<(u64, u64, TileVecValue)>,
         valid: u64,
     },
 }
@@ -160,7 +160,7 @@ fn eval_try_recursive(
             TryResultAccum::Vec { pieces, valid } => {
                 if sub_valid != 0 {
                     let slot = p.sub_program.vec_slot(p.result_reg);
-                    pieces.push((sub_valid, sub_vecs.slots[slot].clone()));
+                    pieces.push((mask, sub_valid, sub_vecs.slots[slot].clone()));
                     *valid |= sub_valid;
                 }
             }
@@ -286,7 +286,8 @@ pub(crate) fn eval_try_subprogram(
             if valid == 0 || pieces.is_empty() {
                 host.vecs.slots[slot] = TileVecValue::AllNull;
             } else if pieces.len() == 1 {
-                host.vecs.slots[slot] = pieces.pop().unwrap().1;
+                let (piece_mask, _, val) = pieces.pop().unwrap();
+                host.vecs.slots[slot] = val.with_exact_nulls(piece_mask == active);
             } else {
                 let mut lane_buf = [0u8; TILE_LANES];
                 let k = decode_mask_lanes(valid, &mut lane_buf);
@@ -295,13 +296,14 @@ pub(crate) fn eval_try_subprogram(
                     let lane = lanes[i] as usize;
                     pieces
                         .iter()
-                        .find(|(m, _)| (*m >> lane) & 1 != 0)
-                        .map(|(_, v)| (v, lane))
+                        .find(|(_, m, _)| (*m >> lane) & 1 != 0)
+                        .map(|(_, _, v)| (v, lane))
                 }) {
                     Ok(values) => {
                         host.vecs.slots[slot] = TileVecValue::Sparse {
                             lanes_mask: valid,
                             values,
+                            exact_nulls: true,
                         };
                     }
                     Err(err) => {
