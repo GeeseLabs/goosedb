@@ -90,18 +90,12 @@ impl Verifier<'_> {
                 let column = column_name(qualifier.as_deref(), name, *id);
                 let resolved = match schema.index_of_id(*id) {
                     Some(index) => schema.field(index).data_type.clone(),
-                    None => match schema.resolve_column(*id, qualifier.as_deref(), name) {
-                        Some(index) => {
-                            self.note_name(&column);
-                            schema.field(index).data_type.clone()
+                    None => match self.lateral_type(*id) {
+                        Some(resolved) => {
+                            self.note_correlated(&column);
+                            resolved
                         }
-                        None => match self.lateral_type(*id, qualifier.as_deref(), name) {
-                            Some(resolved) => {
-                                self.note_correlated(&column);
-                                resolved
-                            }
-                            None => return self.fail(VerifyErrorKind::UnresolvedColumn { column }),
-                        },
+                        None => return self.fail(VerifyErrorKind::UnresolvedColumn { column }),
                     },
                 };
                 if resolved != *data_type {
@@ -122,7 +116,7 @@ impl Verifier<'_> {
                 ..
             } => {
                 let column = column_name(qualifier.as_deref(), name, *id);
-                if *depth == 0 {
+                if *depth == 0 || !id.is_bound() {
                     return self.fail(VerifyErrorKind::UnresolvedColumn { column });
                 }
                 // Subquery boundaries always count +1 in `depth`. Intermediate join-right
@@ -130,13 +124,12 @@ impl Verifier<'_> {
                 // after an enclosing dependent-join scope has been lowered.
                 let mut inner_subqueries = 0usize;
                 let mut inner_laterals = 0usize;
-                let mut type_mismatch = None;
                 for (i, enclosing) in self.enclosing.iter().enumerate().rev() {
                     let reachable = *depth > inner_subqueries
                         && *depth <= inner_subqueries + inner_laterals + 1;
                     if reachable {
                         let scope = enclosing.schema();
-                        match scope.resolve_column(*id, qualifier.as_deref(), name) {
+                        match scope.index_of_id(*id) {
                             Some(index) if scope.field(index).data_type == *data_type => {
                                 if matches!(enclosing, EnclosingScope::Lateral(_)) {
                                     self.note_correlated(&column);
@@ -144,25 +137,19 @@ impl Verifier<'_> {
                                 return Ok(());
                             }
                             Some(index) => {
-                                let resolved = scope.field(index).data_type.clone();
-                                if id.is_bound() && scope.index_of_id(*id).is_some() {
-                                    return self.fail(VerifyErrorKind::ColumnType {
-                                        column,
-                                        stored: data_type.clone(),
-                                        resolved,
-                                    });
-                                }
-                                type_mismatch.get_or_insert(resolved);
+                                return self.fail(VerifyErrorKind::ColumnType {
+                                    column,
+                                    stored: data_type.clone(),
+                                    resolved: scope.field(index).data_type.clone(),
+                                });
                             }
                             None if aggregate_arg
                                 && matches!(enclosing, EnclosingScope::Subquery(_))
                                 && self.group_inputs.iter().any(|(level, input)| {
                                     *level == i
-                                        && input
-                                            .resolve_column(*id, qualifier.as_deref(), name)
-                                            .is_some_and(|idx| {
-                                                input.field(idx).data_type == *data_type
-                                            })
+                                        && input.index_of_id(*id).is_some_and(|idx| {
+                                            input.field(idx).data_type == *data_type
+                                        })
                                 }) =>
                             {
                                 self.note_correlated(&column);
@@ -175,13 +162,6 @@ impl Verifier<'_> {
                         EnclosingScope::Subquery(_) => inner_subqueries += 1,
                         EnclosingScope::Lateral(_) => inner_laterals += 1,
                     }
-                }
-                if let Some(resolved) = type_mismatch {
-                    return self.fail(VerifyErrorKind::ColumnType {
-                        column,
-                        stored: data_type.clone(),
-                        resolved,
-                    });
                 }
                 self.fail(VerifyErrorKind::UnresolvedColumn { column })
             }
@@ -208,14 +188,6 @@ impl Verifier<'_> {
         }
     }
 
-    fn note_name(&mut self, column: &str) {
-        let path = self.path.join(" > ");
-        self.report.name_resolved.push(NameResolution {
-            path,
-            column: column.to_owned(),
-        });
-    }
-
     fn note_correlated(&mut self, column: &str) {
         let path = self.path.join(" > ");
         self.report.correlated.push(NameResolution {
@@ -225,13 +197,8 @@ impl Verifier<'_> {
     }
 
     /// Bound plans keep a lateral join's references to its left input until decorrelation.
-    fn lateral_type(
-        &self,
-        id: crate::ColumnId,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Option<DataType> {
-        if self.phase != Phase::Bound {
+    fn lateral_type(&self, id: crate::ColumnId) -> Option<DataType> {
+        if self.phase != Phase::Bound || !id.is_bound() {
             return None;
         }
         self.enclosing.iter().rev().find_map(|enclosing| {
@@ -239,7 +206,7 @@ impl Verifier<'_> {
                 return None;
             };
             scope
-                .resolve_column(id, qualifier, name)
+                .index_of_id(id)
                 .map(|index| scope.field(index).data_type.clone())
         })
     }

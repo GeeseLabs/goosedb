@@ -947,14 +947,15 @@ fn prune_inner(
             schema: old_schema,
         } => {
             let before = window_exprs.len();
-            let base_len = old_schema.len().saturating_sub(window_exprs.len());
-            let old_win_meta: Vec<(String, goose_ir::ColumnId)> = (0..window_exprs.len())
-                .map(|idx| {
-                    old_schema.fields.get(base_len + idx).map_or_else(
-                        || (String::new(), goose_ir::ColumnId::UNBOUND),
-                        |f| (f.name.clone(), f.id),
-                    )
-                })
+            if old_schema.len() < window_exprs.len() {
+                return Err(IrError::invalid_plan(
+                    "Window schema is narrower than its expressions",
+                ));
+            }
+            let base_len = old_schema.len() - window_exprs.len();
+            let old_win_meta: Vec<(String, goose_ir::ColumnId)> = old_schema.fields[base_len..]
+                .iter()
+                .map(|f| (f.name.clone(), f.id))
                 .collect();
             let keep_flags =
                 window_keep_flags(window_exprs, *partition_limit, old_schema, required);
@@ -1037,6 +1038,10 @@ fn prune_inner(
                 None => input.schema_ref(),
             };
             let fields = schema.fields.split_off(key_count);
+            let old_carrier_id = carrier_already
+                .then(|| fields.first().map(|f| f.column_id()))
+                .flatten()
+                .filter(|id| id.is_bound());
             let mut kept = Vec::new();
             for (agg, f) in std::mem::take(aggr_exprs).into_iter().zip(fields) {
                 if keeps_projection(&agg, &f, required) {
@@ -1048,8 +1053,12 @@ fn prune_inner(
             if group_exprs.is_empty() && grouping_sets.is_empty() && kept.is_empty() {
                 // Keep a well-typed, one-row carrier even on empty input.
                 let count = goose_ir::count_star();
-                let f = count.to_field(&input_schema)?;
-                changed = !carrier_already;
+                let (carrier_id, id_changed) = match old_carrier_id {
+                    Some(id) => (id, false),
+                    None => (goose_ir::next_column_id(), true),
+                };
+                let f = count.to_field(&input_schema)?.with_id(carrier_id);
+                changed = !carrier_already || id_changed;
                 schema.fields.push(f);
                 kept.push(count);
             }

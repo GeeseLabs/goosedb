@@ -95,16 +95,65 @@ fn bound_plan_verifies_in_both_phases() {
     plan.verify(Phase::Bound).unwrap();
     plan.verify(Phase::Optimized).unwrap();
     let report = plan.verify_with(Phase::Bound, &NoTypes).unwrap();
-    assert!(report.name_resolved.is_empty(), "{report:?}");
+    assert!(report.correlated.is_empty(), "{report:?}");
 }
 
 #[test]
-fn unbound_references_resolve_by_name_and_are_reported() {
+fn rejects_unbound_references_and_schema_column_id_violations() {
     let plan = filter(scan(), gt(col_typed(None, "a", DataType::Int64), lit(1i64)));
-    let report = plan.verify_with(Phase::Bound, &NoTypes).unwrap();
-    assert_eq!(report.name_resolved.len(), 1, "{report:?}");
-    assert_eq!(report.name_resolved[0].column, "a#0");
-    assert_eq!(report.name_resolved[0].path, "Filter > predicate");
+    let error = plan.verify(Phase::Bound).unwrap_err();
+    assert_eq!(error.path, "Filter > predicate");
+    assert_eq!(
+        error.kind,
+        VerifyErrorKind::UnresolvedColumn {
+            column: "a#0".into(),
+        }
+    );
+
+    let unbound_scan = LogicalPlan::TableScan(TableScanSpec::new(
+        "t",
+        Schema::new(vec![Field::new("a", DataType::Int64, false)]),
+    ));
+    assert_eq!(
+        kind(&unbound_scan, Phase::Bound),
+        VerifyErrorKind::UnboundSchemaColumn {
+            index: 0,
+            name: "a".into(),
+        }
+    );
+
+    let [a, _] = fields();
+    let dup_project = project(
+        scan(),
+        vec![col_ref(&a), col_ref(&a)],
+        vec![a.clone(), a.clone()],
+    );
+    assert_eq!(
+        kind(&dup_project, Phase::Bound),
+        VerifyErrorKind::DuplicateSchemaColumnId {
+            index: 1,
+            name: "a".into(),
+            id: a.column_id(),
+        }
+    );
+
+    // Even a semi join whose output schema only keeps the left side must reject
+    // duplicate ColumnIds across its left and right inputs.
+    let dup_semi = LogicalPlan::Join {
+        left: Box::new(scan()),
+        right: Box::new(scan()),
+        kind: JoinType::LeftSemi.into(),
+        condition: None,
+        schema: Schema::new(fields().to_vec()),
+    };
+    assert_eq!(
+        kind(&dup_semi, Phase::Bound),
+        VerifyErrorKind::DuplicateSchemaColumnId {
+            index: 2,
+            name: "a".into(),
+            id: a.column_id(),
+        }
+    );
 }
 
 #[test]
@@ -128,11 +177,13 @@ fn rejects_stale_operator_type() {
 
 #[test]
 fn rejects_stale_column_type_and_unknown_columns() {
-    let plan = filter(scan(), gt(col_typed(None, "a", DataType::Int32), lit(1i32)));
+    let [a, _] = fields();
+    let stale_a = goose_ir::col_with_id(a.column_id(), None, "a", DataType::Int32);
+    let plan = filter(scan(), gt(stale_a, lit(1i32)));
     assert_eq!(
         kind(&plan, Phase::Bound),
         VerifyErrorKind::ColumnType {
-            column: "a#0".into(),
+            column: "a#1".into(),
             stored: DataType::Int32,
             resolved: DataType::Int64,
         }
@@ -153,7 +204,7 @@ fn rejects_stale_project_schema() {
     let wrong_type = project(
         scan(),
         vec![col_ref(&a)],
-        vec![Field::new("a", DataType::Utf8, false)],
+        vec![Field::new("a", DataType::Utf8, false).with_id(a.column_id())],
     );
     assert_eq!(
         kind(&wrong_type, Phase::Bound),
@@ -203,9 +254,16 @@ fn rejects_non_boolean_predicates() {
             data_type: DataType::Int64
         }
     );
+    let right = LogicalPlan::TableScan(TableScanSpec::new(
+        "u",
+        Schema::new(vec![
+            Field::new("a", DataType::Int64, false).with_id(ColumnId(3)),
+            Field::new("b", DataType::Int64, true).with_id(ColumnId(4)),
+        ]),
+    ));
     let join = LogicalPlan::Join {
         left: Box::new(scan()),
-        right: Box::new(scan()),
+        right: Box::new(right),
         kind: JoinType::LeftSemi.into(),
         condition: Some(col_ref(&a).eq(col_ref(&b)).and(col_ref(&b))),
         schema: Schema::new(fields().to_vec()),
@@ -296,8 +354,8 @@ fn rejects_union_width_and_type_mismatches() {
     assert_eq!(error.path, "Union");
     let text = LogicalPlan::Values {
         schema: Schema::new(vec![
-            Field::new("a", DataType::Utf8, false),
-            Field::new("b", DataType::Int64, true),
+            Field::new("a", DataType::Utf8, false).with_id(ColumnId(3)),
+            Field::new("b", DataType::Int64, true).with_id(ColumnId(4)),
         ]),
         rows: vec![],
     };
@@ -318,7 +376,9 @@ fn rejects_union_width_and_type_mismatches() {
 
 #[test]
 fn rejects_values_rows_that_do_not_fit_the_schema() {
-    let schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
+    let schema = Schema::new(vec![
+        Field::new("v", DataType::Int64, false).with_id(ColumnId(1)),
+    ]);
     let values = |rows| LogicalPlan::Values {
         schema: schema.clone(),
         rows,
@@ -356,7 +416,9 @@ fn rejects_values_rows_that_do_not_fit_the_schema() {
 fn optimized_phase_rejects_binder_only_expressions() {
     let [a, _] = fields();
     let one = LogicalPlan::Values {
-        schema: Schema::new(vec![Field::new("v", DataType::Int64, false)]),
+        schema: Schema::new(vec![
+            Field::new("v", DataType::Int64, false).with_id(ColumnId(3)),
+        ]),
         rows: vec![vec![ScalarValue::Int64(1)]],
     };
     let plan = filter(scan(), gt(col_ref(&a), Expr::ScalarSubquery(Box::new(one))));
@@ -386,7 +448,9 @@ fn outer_references_resolve_against_the_enclosing_scope() {
             Expr::Exists {
                 subquery: Box::new(filter(
                     LogicalPlan::Values {
-                        schema: Schema::new(vec![Field::new("v", DataType::Int64, false)]),
+                        schema: Schema::new(vec![
+                            Field::new("v", DataType::Int64, false).with_id(ColumnId(3)),
+                        ]),
                         rows: vec![],
                     },
                     gt(outer("a", depth), lit(1i64)),
