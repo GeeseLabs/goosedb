@@ -853,7 +853,6 @@ impl KeyPackLayout {
     /// `Direct64`) into GooseDB `Vector`s matching `self.fields`.
     pub fn unpack_u64_keys(&self, keys: &[u64], null_group: Option<u32>) -> Vec<Vector> {
         debug_assert_eq!(self.width(), PackedKeyWidth::U64);
-        let len = keys.len();
         if self.kind == PackedKeyKind::Direct64 {
             return vec![unpack_direct_single_64(
                 &self.fields[0].data_type,
@@ -861,20 +860,7 @@ impl KeyPackLayout {
                 null_group,
             )];
         }
-        self.fields
-            .iter()
-            .map(|field| {
-                unpack_field(field, len, |i| {
-                    let word = keys[i];
-                    let shifted = word >> field.bit_offset;
-                    if field.bit_width >= 64 {
-                        shifted
-                    } else {
-                        shifted & ((1u64 << field.bit_width) - 1)
-                    }
-                })
-            })
-            .collect()
+        self.unpack_fields(keys, |key, _| key)
     }
 
     /// Unpacks a slice of `Wide128` packed keys (plus optional dedicated `null_group` index for
@@ -904,23 +890,19 @@ impl KeyPackLayout {
                 nulls,
             })];
         }
+        self.unpack_fields(keys, |key, high| if high { key.hi as u64 } else { key.lo })
+    }
+
+    /// The planner keeps each field in one word. Shift it to bit zero and
+    /// let the field decoder read only its payload and optional validity bit.
+    fn unpack_fields<K: Copy>(&self, keys: &[K], word: impl Fn(K, bool) -> u64) -> Vec<Vector> {
         self.fields
             .iter()
             .map(|field| {
-                unpack_field(field, len, |i| {
-                    let k = keys[i];
-                    let (word, local_off) = if field.bit_offset < 64 {
-                        (k.lo, field.bit_offset)
-                    } else {
-                        (k.hi as u64, field.bit_offset - 64)
-                    };
-                    let shifted = word >> local_off;
-                    if field.bit_width >= 64 {
-                        shifted
-                    } else {
-                        shifted & ((1u64 << field.bit_width) - 1)
-                    }
-                })
+                let high = field.bit_offset >= 64;
+                let shift = field.bit_offset % 64;
+                debug_assert!(shift + field.bit_width <= 64);
+                unpack_field(field, keys.len(), |i| word(keys[i], high) >> shift)
             })
             .collect()
     }

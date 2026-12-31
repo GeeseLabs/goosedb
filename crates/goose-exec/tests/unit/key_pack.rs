@@ -235,43 +235,25 @@ fn packed_word_roundtrips_u64_u128_and_u192_across_limb_boundaries() {
 fn inline_string_packing_matches_across_key_pack_layout_and_hash_agg() {
     use goose_vector::StringViewBuilder;
 
-    let mut builder = StringViewBuilder::with_capacity(5);
-    builder.append_str("");
-    builder.append_str("a");
-    builder.append_str("ab");
-    builder.append_str("xyz");
-    builder.append_null();
-    let flat = builder.finish();
-
-    // 1. KeyPackLayout (U64 3-byte inline string) round-trips all 0..=3 byte strings and NULL.
     let layout = KeyPackLayout::plan(&[DataType::Utf8], &[false]).unwrap();
     assert_eq!(layout.width(), PackedKeyWidth::U64);
-    let keys = vec![
-        KeyPackLayout::encode_inline_str(b"", 3).unwrap(),
-        KeyPackLayout::encode_inline_str(b"a", 3).unwrap(),
-        KeyPackLayout::encode_inline_str(b"ab", 3).unwrap(),
-        KeyPackLayout::encode_inline_str(b"xyz", 3).unwrap(),
-        0u64, // NULL (valid bit 26 == 0)
-    ];
+    let mut keys = [0u64; 5];
+    let mut builder = StringViewBuilder::with_capacity(keys.len());
+    for (slot, text) in keys.iter_mut().zip(["", "a", "ab", "xyz"]) {
+        builder.append_str(text);
+        *slot = KeyPackLayout::encode_inline_str(text.as_bytes(), 3).unwrap();
+    }
+    builder.append_null();
+    let flat = builder.finish();
     let unpacked = layout.unpack_u64_keys(&keys, None);
     assert_eq!(unpacked.len(), 1);
-    for (row, expected) in [Some(""), Some("a"), Some("ab"), Some("xyz"), None]
-        .into_iter()
-        .enumerate()
-    {
-        match expected {
-            Some(s) => assert_eq!(
-                unpacked[0].get_scalar(row),
-                goose_ir::ScalarValue::Utf8(s.to_owned())
-            ),
-            None => assert!(unpacked[0].is_null(row)),
-        }
+    for row in 0..keys.len() {
+        assert_eq!(unpacked[0].get_scalar(row), flat.get_scalar(row));
     }
     assert!(KeyPackLayout::encode_inline_str(b"abcd", 3).is_none());
-    assert!(KeyPackLayout::encode_inline_str(b"1234567", 7).is_some());
     assert!(KeyPackLayout::encode_inline_str(b"12345678", 7).is_none());
 
-    // 2. hash_agg::packed encodes the same canonical 26-bit payload bits as KeyPackLayout.
+    // hash_agg::packed encodes the same canonical 26-bit payload bits as KeyPackLayout.
     let reader = KeyColReader::from_flat(&flat);
     let agg_layout = Layout::new(&[DataType::Utf8], &[reader], &[], vec![]).unwrap();
     let mut agg_words = [0u64; 5];
@@ -286,4 +268,48 @@ fn inline_string_packing_matches_across_key_pack_layout_and_hash_agg() {
     }
     // Row 4 is NULL: hash_agg marks the null bit at bit 26 with zeroed payload.
     assert_eq!(agg_words[4], 1u64 << 26);
+}
+
+#[test]
+fn packed_fields_keep_validity_separate_from_adjacent_bits() {
+    use goose_exec::test_utils::primitives::span::Wide128;
+    use goose_ir::ScalarValue;
+
+    let types = [
+        DataType::Utf8,
+        DataType::Boolean,
+        DataType::UInt8,
+        DataType::Int32,
+        DataType::Boolean,
+    ];
+    let layout = KeyPackLayout::plan(&types, &[false, true, true, false, true]).unwrap();
+    assert_eq!(layout.width(), PackedKeyWidth::W128);
+
+    // The first byte of the high word precedes the signed field. Both
+    // validity bits are followed by a true Boolean, even on NULL rows.
+    let rows = [
+        (Some("éclair"), Some(i32::MIN)),
+        (Some(""), None),
+        (None, Some(0)),
+    ];
+    let inline = |s: &str| KeyPackLayout::encode_inline_str(s.as_bytes(), 7).unwrap();
+    let tagged = |n: i32| (1i64 << 32) | i64::from(n.cast_unsigned());
+    let keys = rows.map(|(text, number)| Wide128 {
+        lo: text.map_or(0, inline) | (1 << 60),
+        hi: 1 | (number.map_or(0, tagged) << 8) | (1 << 41),
+    });
+    let cols = layout.unpack_w128_keys(&keys, None);
+    assert_eq!(cols.len(), types.len());
+    for (row, (text, number)) in rows.into_iter().enumerate() {
+        let expected = [
+            text.map_or(ScalarValue::Null(DataType::Utf8), ScalarValue::from),
+            ScalarValue::Boolean(true),
+            ScalarValue::UInt8(1),
+            number.map_or(ScalarValue::Null(DataType::Int32), ScalarValue::Int32),
+            ScalarValue::Boolean(true),
+        ];
+        for (col, value) in cols.iter().zip(expected) {
+            assert_eq!(col.get_scalar(row), value);
+        }
+    }
 }
