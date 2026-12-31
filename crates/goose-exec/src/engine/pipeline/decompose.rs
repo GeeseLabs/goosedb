@@ -27,16 +27,16 @@ use goose_vector::RuntimeFilter;
 
 use self::assemble::PipelineSpine;
 use self::assemble::assemble_pipeline;
-pub use self::assemble::enclosing_join_may_filter;
+pub(crate) use self::assemble::enclosing_join_may_filter;
 pub use self::empty_guard::JoinEmptySide;
 pub use self::empty_guard::ResolvedCteGuard;
 use self::empty_guard::empty_build_short_circuits_left;
-pub use self::empty_guard::empty_left_means_empty_output;
+pub(crate) use self::empty_guard::empty_left_means_empty_output;
 pub use self::empty_guard::empty_right_means_empty_output;
 pub use self::empty_guard::join_empty_side_needs_error_guard_for_fallible_with;
 use self::empty_guard::left_input_guarding_fallible_right;
 pub use self::empty_guard::plan_has_external_permission_cte_guard_with;
-pub use self::empty_guard::should_short_circuit_empty_join_side;
+pub(crate) use self::empty_guard::should_short_circuit_empty_join_side;
 pub use self::plan_props::plan_is_volatile_or_oneshot;
 pub use self::plan_props::plan_may_error;
 use self::plan_props::set_op_dedup_needs_empty_probe_guard;
@@ -59,7 +59,7 @@ use crate::planner::PhysicalPlan;
 use crate::planner::cardinality::plan_base_rows;
 use crate::planner::filter_lineage;
 
-pub fn decompose_pipeline<'plan>(
+pub(crate) fn decompose_pipeline<'plan>(
     plan: &'plan PhysicalPlan,
     ctx: &ExecutionContext<'_>,
     runtime_filters: Vec<RuntimeFilter>,

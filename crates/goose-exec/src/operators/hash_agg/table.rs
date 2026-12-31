@@ -12,17 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub mod arena;
-pub mod key_col;
-pub mod row_store;
-pub mod stores;
+pub(crate) mod arena;
+pub(crate) mod key_col;
+pub(crate) mod row_store;
+pub(crate) mod stores;
 
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::Weak;
 
 use goose_ir::Schema;
-use goose_ir::variant::VariantRef;
 use goose_vector::AlignedBuffer;
 use goose_vector::BinaryView;
 use goose_vector::Bitmap;
@@ -38,14 +37,6 @@ pub use self::arena::MAX_UTF8_PAGE_BYTES;
 #[cfg(feature = "test-utils")]
 pub use self::arena::MIN_UTF8_PAGE_BYTES;
 pub use self::arena::StringArena;
-pub(crate) use self::arena::eq_stored_str_view;
-pub(crate) use self::arena::rebase;
-pub use self::arena::store_str_bytes;
-pub use self::arena::store_str_bytes_paged;
-pub use self::arena::store_str_view_with_base;
-pub use self::arena::store_str_view_with_base_paged;
-pub(crate) use self::arena::stored_variant;
-pub use self::arena::stored_view_bytes;
 pub use self::key_col::GroupKeyStore;
 pub use self::key_col::KeyColReader;
 pub use self::key_col::ResolvedKeyVec;

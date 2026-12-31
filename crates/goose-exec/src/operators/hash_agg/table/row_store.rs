@@ -31,23 +31,20 @@ use crate::operators::hash_agg::table::StoredKeyCol;
 use crate::operators::hash_agg::table::StringArena;
 use crate::operators::hash_agg::table::StringBuffer;
 use crate::operators::hash_agg::table::StringView;
-use crate::operators::hash_agg::table::eq_stored_str_view;
-use crate::operators::hash_agg::table::rebase;
-use crate::operators::hash_agg::table::store_str_bytes_paged;
-use crate::operators::hash_agg::table::store_str_view_with_base_paged;
-use crate::operators::hash_agg::table::stored_variant;
-use crate::operators::hash_agg::table::stored_view_bytes;
-use crate::primitives::tuple_arena::ColumnGatherer;
-use crate::primitives::tuple_arena::GatherColSpec;
 use crate::primitives::tuple_arena::MIN_UTF8_PAGE_BYTES as VAR_PAGE_BYTES;
 use crate::primitives::tuple_arena::PagedRowBlocks;
 pub(crate) use crate::primitives::tuple_arena::RowColKind as RowKeyKind;
+use crate::primitives::tuple_arena::RowGatherSource;
 use crate::primitives::tuple_arena::RowSlotLayout;
 use crate::primitives::tuple_arena::VariantBacking;
 use crate::primitives::tuple_arena::eq_arena_views;
+use crate::primitives::tuple_arena::eq_view_against_buffers;
+use crate::primitives::tuple_arena::gather_row_range;
 use crate::primitives::tuple_arena::read_bit as is_null_bit;
 use crate::primitives::tuple_arena::read_fixed_word;
 use crate::primitives::tuple_arena::read_string_view_at as read_view;
+use crate::primitives::tuple_arena::rebase_row_slot_views;
+use crate::primitives::tuple_arena::rebase_string_view as rebase;
 use crate::primitives::tuple_arena::set_bit as set_null_bit;
 use crate::primitives::tuple_arena::write_bit;
 use crate::primitives::tuple_arena::write_fixed_word;
@@ -239,7 +236,7 @@ fn var_col_eq_reader(
                 return stored_null == input_null;
             }
             let stored = read_view(slot, off);
-            eq_stored_str_view(stored, arena, views[row], buffers.as_slice())
+            eq_view_against_buffers(stored, arena, views[row], buffers.as_slice())
         }
         KeyColReader::Variant {
             slices,
@@ -251,7 +248,7 @@ fn var_col_eq_reader(
                 return stored_null == input_null;
             }
             let stored = read_view(slot, off);
-            stored_variant(&stored, arena) == slices[row].as_variant(input_arena)
+            arena.view_variant(&stored) == slices[row].as_variant(input_arena)
         }
         KeyColReader::Const(sv) => {
             if stored_null {
@@ -260,13 +257,13 @@ fn var_col_eq_reader(
             let stored = read_view(slot, off);
             match (kind, sv) {
                 (RowKeyKind::Utf8, ScalarValue::Utf8(s)) => {
-                    stored_view_bytes(&stored, arena) == s.as_bytes()
+                    arena.view_bytes(&stored) == s.as_bytes()
                 }
                 (RowKeyKind::Binary, ScalarValue::Binary(b)) => {
-                    stored_view_bytes(&stored, arena) == b.as_slice()
+                    arena.view_bytes(&stored) == b.as_slice()
                 }
                 (RowKeyKind::Variant, ScalarValue::Variant(v)) => {
-                    stored_variant(&stored, arena) == v.as_ref()
+                    arena.view_variant(&stored) == v.as_ref()
                 }
                 _ => false,
             }
@@ -384,7 +381,9 @@ impl RowTupleStore {
                 off,
                 views,
                 buffers,
-            } => eq_stored_str_view(read_view(slot, off), &self.var_arena, views[row], buffers),
+            } => {
+                eq_view_against_buffers(read_view(slot, off), &self.var_arena, views[row], buffers)
+            }
             FastCol::FixedGeneral {
                 col,
                 off,
@@ -459,7 +458,7 @@ impl RowTupleStore {
                 } => {
                     for j in 0..n {
                         if groups[j] != u32::MAX
-                            && !eq_stored_str_view(
+                            && !eq_view_against_buffers(
                                 read_view(slot_ptrs[j], off),
                                 &self.var_arena,
                                 views[rows[j]],
@@ -613,11 +612,10 @@ impl RowTupleStore {
                         .then_some(ab.base)
                     });
                     nulls.is_none_or(|b| b.is_set(row)).then(|| {
-                        store_str_view_with_base_paged(
+                        self.var_arena.store_view_paged(
                             views[row],
                             buffers.as_slice(),
                             adopted,
-                            &mut self.var_arena,
                             VAR_PAGE_BYTES,
                         )
                     })
@@ -627,28 +625,22 @@ impl RowTupleStore {
                     arena,
                     nulls,
                 } => nulls.is_none_or(|b| b.is_set(row)).then(|| {
-                    store_str_bytes_paged(
-                        slices[row].as_bytes(arena),
-                        &mut self.var_arena,
-                        VAR_PAGE_BYTES,
-                    )
+                    self.var_arena
+                        .store_bytes_paged(slices[row].as_bytes(arena), VAR_PAGE_BYTES)
                 }),
                 KeyColReader::Const(v) => match v {
-                    ScalarValue::Utf8(s) => Some(store_str_bytes_paged(
-                        s.as_bytes(),
-                        &mut self.var_arena,
-                        VAR_PAGE_BYTES,
-                    )),
-                    ScalarValue::Binary(b) => Some(store_str_bytes_paged(
-                        b.as_slice(),
-                        &mut self.var_arena,
-                        VAR_PAGE_BYTES,
-                    )),
-                    ScalarValue::Variant(v) => Some(store_str_bytes_paged(
-                        v.as_bytes(),
-                        &mut self.var_arena,
-                        VAR_PAGE_BYTES,
-                    )),
+                    ScalarValue::Utf8(s) => Some(
+                        self.var_arena
+                            .store_bytes_paged(s.as_bytes(), VAR_PAGE_BYTES),
+                    ),
+                    ScalarValue::Binary(b) => Some(
+                        self.var_arena
+                            .store_bytes_paged(b.as_slice(), VAR_PAGE_BYTES),
+                    ),
+                    ScalarValue::Variant(v) => Some(
+                        self.var_arena
+                            .store_bytes_paged(v.as_bytes(), VAR_PAGE_BYTES),
+                    ),
                     _ => None,
                 },
                 _ => unreachable!("expected variable-length reader"),
@@ -718,7 +710,7 @@ impl RowTupleStore {
             let sa = read_view(a, off);
             let sb = read_view(b, off);
             if self.layout.kinds[col] == RowKeyKind::Variant {
-                if stored_variant(&sa, &self.var_arena) != stored_variant(&sb, &other.var_arena) {
+                if self.var_arena.view_variant(&sa) != other.var_arena.view_variant(&sb) {
                     return false;
                 }
                 continue;
@@ -741,17 +733,7 @@ impl RowTupleStore {
         let src = other.row_bytes(o_gid);
         let dst = self.rows.alloc_row();
         dst.copy_from_slice(src);
-        if var_base != 0 && self.layout.has_var_cols() {
-            for &col in &self.layout.var_cols {
-                if !is_null_bit(dst, col) {
-                    let off = self.layout.col_offsets[col];
-                    let v = read_view(dst, off);
-                    if !v.is_inline() {
-                        write_view(dst, off, rebase(v, var_base));
-                    }
-                }
-            }
-        }
+        rebase_row_slot_views(dst, &self.layout, var_base);
         for (col, (&other_null, self_null)) in other
             .col_has_null
             .iter()
@@ -820,39 +802,16 @@ impl RowTupleStore {
         len: usize,
         backing: &Arc<Vec<StringBuffer>>,
     ) -> exn::Result<Vec<Vector>, crate::error::ExecError> {
-        let end = start + len;
-        let num_cols = self.layout.kinds.len();
-        let rw = self.rows.row_width();
-        let backing_slice = backing.as_slice();
-        let variant_backing = VariantBacking::StringViews(backing_slice);
-        let mut out = Vec::with_capacity(num_cols);
-        for col_idx in 0..num_cols {
-            let kind = self.layout.kinds[col_idx];
-            let off = self.layout.col_offsets[col_idx];
-            let may_null = self.col_has_null[col_idx];
-            let mut gatherer = ColumnGatherer::new(kind, len, may_null, true);
-            let col = GatherColSpec {
-                slot: col_idx,
-                off,
-                nullable: may_null,
-            };
-            self.rows
-                .for_each_page_slice(start, end, |slice| {
-                    gatherer.gather_contiguous_slice::<false>(
-                        slice,
-                        rw,
-                        col,
-                        backing_slice,
-                        variant_backing,
-                    )
-                })
-                .map_err(crate::error::ExecError::from_vector)?;
-            out.push(
-                gatherer
-                    .finish(backing)
-                    .map_err(crate::error::ExecError::from_vector)?,
-            );
-        }
-        Ok(out)
+        gather_row_range::<false>(
+            RowGatherSource {
+                rows: &self.rows,
+                layout: &self.layout,
+                col_has_nulls: &self.col_has_null,
+                var_buffers: backing,
+                variant_backing: VariantBacking::StringViews(backing.as_slice()),
+            },
+            start,
+            len,
+        )
     }
 }

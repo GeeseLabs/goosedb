@@ -12,195 +12,59 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub mod cutoff;
-mod heap_topn;
+pub(crate) mod cutoff;
+pub(crate) mod heap_topn;
 mod kway_merge;
-pub mod merge;
-pub mod merge_ranges;
-pub mod radix;
+pub(crate) mod merge;
+pub(crate) mod merge_ranges;
+pub(crate) mod programs;
+pub(crate) mod radix;
 pub(crate) mod radix_kernels;
-pub mod topn;
+pub(crate) mod topn;
 
 use std::cmp::Ordering;
 use std::sync::Arc;
 
 pub(crate) use cutoff::SplitRank;
-pub use cutoff::TopNCutoff;
+pub(crate) use cutoff::TopNCutoff;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+#[cfg(feature = "test-utils")]
 use goose_ir::SortExpr;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
-#[cfg(feature = "test-utils")]
-pub use heap_topn::HEAP_SLOT;
-#[cfg(feature = "test-utils")]
-pub use heap_topn::HeapItem;
-pub use heap_topn::LocalTopNState;
+pub(crate) use heap_topn::LocalTopNState;
 pub(crate) use heap_topn::MergedTopN;
-pub use heap_topn::heap_candidate_bytes;
-pub use heap_topn::merge_topn_states;
+pub(crate) use heap_topn::heap_candidate_bytes;
+pub(crate) use heap_topn::merge_topn_states;
 use heap_topn::note_key_oom;
 pub use heap_topn::scalar_slice_bytes;
-#[cfg(feature = "test-utils")]
-pub use heap_topn::sort_candidates;
-#[cfg(feature = "test-utils")]
-pub use heap_topn::topn_batch_workspace;
 use heap_topn::topn_sort_fallback;
 pub use heap_topn::value_heap_bytes;
-pub use merge::FinishSortParams;
-pub use merge::LocalSortState;
-pub use merge::SortOutput;
-pub use merge::finish_sort_states;
+pub(crate) use merge::FinishSortParams;
+pub(crate) use merge::LocalSortState;
+pub(crate) use merge::SortOutput;
+pub(crate) use merge::finish_sort_states;
 pub(crate) use merge::finish_sort_states_for_output;
 pub(crate) use merge::finish_sort_states_with_spill_output;
+pub(crate) use programs::SortPrograms;
 
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::memory_pool::estimate_batches_bytes;
-use crate::operators::exchange::PreparedValue;
 use crate::operators::ordering::comparator;
 use crate::operators::ordering::compare_scalars_with_sort;
 use crate::operators::ordering::compare_vector_row_to_scalar;
 use crate::operators::ordering::concat_batches;
 use crate::pool::MorselThreadPool;
 
-/// A single cache for the sort, shared across drivers, spills and replay.
-/// Separate programs release each key's intermediates before admitting the next.
-pub struct SortPrograms {
-    pub(crate) exprs: Arc<Vec<SortExpr>>,
-    pub values: Vec<PreparedValue>,
-}
-
-impl SortPrograms {
-    pub fn new(exprs: Arc<Vec<SortExpr>>) -> Arc<Self> {
-        let values = exprs.iter().map(|_| PreparedValue::default()).collect();
-        Arc::new(Self { exprs, values })
-    }
-
-    pub fn eval_one(
-        &self,
-        index: usize,
-        batch: &RowVector,
-        preserve_dictionaries: bool,
-    ) -> exn::Result<Vector, ExecError> {
-        if preserve_dictionaries {
-            self.values[index].eval_preserving_dictionaries(
-                &self.exprs[index].expr,
-                batch,
-                batch.selection.as_ref(),
-            )
-        } else {
-            self.values[index].eval(&self.exprs[index].expr, batch, batch.selection.as_ref())
-        }
-    }
-
-    pub fn flat(
-        &self,
-        batch: &RowVector,
-        drivers: usize,
-        reservation: &mut MemoryReservation,
-        live: usize,
-        seen: goose_ir::hash::TableSet<usize>,
-    ) -> exn::Result<Vec<FlatVector>, ExecError> {
-        let mut evaluated_keys = 0;
-        self.flat_tracking(batch, drivers, reservation, live, seen, &mut evaluated_keys)
-    }
-
-    pub fn flat_tracking(
-        &self,
-        batch: &RowVector,
-        drivers: usize,
-        reservation: &mut MemoryReservation,
-        mut live: usize,
-        mut seen: goose_ir::hash::TableSet<usize>,
-        evaluated_keys: &mut usize,
-    ) -> exn::Result<Vec<FlatVector>, ExecError> {
-        let bounded = reservation.pool().is_some_and(|pool| pool.is_bounded());
-        let compacted;
-        let eval_batch = if bounded {
-            let referenced =
-                exprs_referenced_columns(self.exprs.iter().map(|s| &s.expr), &batch.schema);
-            let before = reservation.bytes();
-            compacted = compact_dictionary_columns(
-                batch,
-                batch.selection.as_ref(),
-                &referenced,
-                reservation,
-                &mut seen,
-                None,
-            )?;
-            live = live.saturating_add(reservation.bytes().saturating_sub(before));
-            &compacted
-        } else {
-            batch
-        };
-        if bounded {
-            let mut out = Vec::with_capacity(self.exprs.len());
-            for i in 0..self.exprs.len() {
-                reservation.try_resize(live)?;
-                let eval_scope = reservation
-                    .pool()
-                    .and_then(MemoryPool::enter_eval_memory_scope);
-                let val = self.eval_one(i, eval_batch, true)?;
-                *evaluated_keys += 1;
-                let mut temporary = goose_ir::hash::TableSet::default();
-                let mut peak = live;
-                val.visit_allocations(&mut |id, bytes| {
-                    if !seen.contains(&id) && temporary.insert(id) {
-                        peak = peak.saturating_add(bytes);
-                    }
-                });
-                reservation.absorb_eval_scope_resize(eval_scope, peak)?;
-                let flatten_target =
-                    peak.saturating_add(crate::operators::window::flatten_workspace_bytes(&val));
-                reservation.try_grow(flatten_target.saturating_sub(reservation.bytes()))?;
-                let key = val.try_to_flat_shared().map_err(ExecError::from_vector)?;
-                drop(val);
-                let mut flat_extra = 0usize;
-                key.visit_allocations(&mut |id, bytes| {
-                    if seen.insert(id) {
-                        flat_extra = flat_extra.saturating_add(bytes);
-                    }
-                });
-                live = live.saturating_add(flat_extra);
-                reservation.try_resize(live)?;
-                out.push(key);
-            }
-            return Ok(out);
-        }
-        let evaluate = |i| self.eval_one(i, eval_batch, false).map(|v| v.to_flat());
-        let parallel = drivers > 1 && self.exprs.len() > 1;
-        let admit = |result: exn::Result<FlatVector, ExecError>| {
-            let key = result?;
-            *evaluated_keys += 1;
-            key.visit_allocations(&mut |id, bytes| {
-                if seen.insert(id) {
-                    live = live.saturating_add(bytes);
-                }
-            });
-            // The initial workspace estimate may already cover these outputs.
-            reservation.try_grow(live.saturating_sub(reservation.bytes()))?;
-            Ok(key)
-        };
-        if parallel {
-            MorselThreadPool::global()
-                .map(self.exprs.len(), drivers, evaluate)
-                .into_iter()
-                .map(admit)
-                .collect()
-        } else {
-            (0..self.exprs.len()).map(evaluate).map(admit).collect()
-        }
-    }
-}
-
 // Deferred input still needs every column. Share variable-width broadcasts
 // through their original Arc instead of copying the payload on each retry.
-pub fn spill_slice(
+pub(crate) fn spill_slice(
     batch: &RowVector,
     start: usize,
     len: usize,
@@ -227,7 +91,7 @@ pub(crate) fn spill_slice_with_budget(
     Ok(batch.slice(start, len))
 }
 
-pub fn input_allocations(batch: &RowVector) -> goose_ir::hash::TableSet<usize> {
+pub(crate) fn input_allocations(batch: &RowVector) -> goose_ir::hash::TableSet<usize> {
     let mut seen = goose_ir::hash::TableSet::default();
     batch.visit_allocations(|id, _| {
         seen.insert(id);
@@ -236,7 +100,7 @@ pub fn input_allocations(batch: &RowVector) -> goose_ir::hash::TableSet<usize> {
 }
 
 #[cfg(feature = "test-utils")]
-pub fn sort_batches_parallel(
+pub(crate) fn sort_batches_parallel(
     batches: Vec<RowVector>,
     schema: Arc<Schema>,
     sort_exprs: &[SortExpr],
@@ -791,7 +655,7 @@ pub(crate) fn exprs_referenced_columns<'a>(
     referenced
 }
 
-pub fn descriptor_bytes(ty: &goose_ir::DataType, len: usize) -> usize {
+pub(crate) fn descriptor_bytes(ty: &goose_ir::DataType, len: usize) -> usize {
     match ty {
         DataType::Boolean => len.div_ceil(8),
         DataType::Int8 | DataType::UInt8 => len,
@@ -823,7 +687,7 @@ fn take_shared_descriptor_bytes(values: &Vector, used_len: usize) -> usize {
 
 /// Compact referenced dictionary columns down to active slice codes using shared variable-width
 /// buffers (`take_shared`), metering both scratch and retained new allocations.
-pub fn compact_dictionary_columns(
+pub(crate) fn compact_dictionary_columns(
     batch: &RowVector,
     active: Option<&goose_vector::SelectivityVector>,
     referenced: &[bool],
@@ -961,7 +825,7 @@ pub fn compact_dictionary_columns(
 /// Counts distinct fallible operations in `expr` (capped at 2). Expressions with at most 1
 /// fallible operation preserve exact row-order error semantics under left-to-right batch slicing.
 #[stacksafe::stacksafe]
-pub fn count_fallible_ops(expr: &goose_ir::Expr, schema: &Schema) -> usize {
+pub(crate) fn count_fallible_ops(expr: &goose_ir::Expr, schema: &Schema) -> usize {
     if goose_function::expr_is_infallible(expr, Some(schema)) {
         return 0;
     }

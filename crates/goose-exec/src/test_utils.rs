@@ -166,7 +166,45 @@ pub mod expr_compile {
 }
 
 pub mod expr_eval {
+    pub use crate::expr_eval::cache::*;
     pub use crate::expr_eval::*;
+
+    pub fn eval_expr_with_active(
+        expr: &goose_ir::Expr,
+        batch: &goose_vector::RowVector,
+        active: Option<&goose_vector::SelectivityVector>,
+    ) -> exn::Result<goose_vector::Vector, crate::ExecError> {
+        crate::expr_eval::eval_expr_with_active(expr, batch, active)
+    }
+
+    pub fn eval_filter(
+        expr: &goose_ir::Expr,
+        batch: &goose_vector::RowVector,
+    ) -> exn::Result<goose_vector::SelectivityVector, crate::ExecError> {
+        crate::expr_eval::eval_filter(expr, batch)
+    }
+
+    pub fn eval_filter_with_active(
+        expr: &goose_ir::Expr,
+        batch: &goose_vector::RowVector,
+        active: Option<&goose_vector::SelectivityVector>,
+    ) -> exn::Result<goose_vector::SelectivityVector, crate::ExecError> {
+        crate::expr_eval::eval_filter_with_active(expr, batch, active)
+    }
+
+    pub fn same_fixed_point_operand(left: &goose_ir::Expr, right: &goose_ir::Expr) -> bool {
+        crate::expr_eval::same_fixed_point_operand(left, right)
+    }
+
+    pub fn adjusted_decimal_product(
+        operands: [&goose_ir::Expr; 2],
+        previous: [Option<&goose_vector::Vector>; 2],
+        output: &goose_ir::DataType,
+        batch: &goose_vector::RowVector,
+        active: Option<&goose_vector::SelectivityVector>,
+    ) -> Option<goose_vector::Vector> {
+        crate::expr_eval::adjusted_decimal_product(operands, previous, output, batch, active)
+    }
 }
 
 pub mod flow {
@@ -531,7 +569,22 @@ pub mod operators {
         pub use crate::operators::distinct::*;
     }
     pub mod exchange {
+        pub use crate::expr_eval::cache::*;
         pub use crate::operators::exchange::*;
+
+        pub fn partition_batch(
+            batch: goose_vector::RowVector,
+            partitioning: &goose_ir::Partitioning,
+            num_partitions: usize,
+            rr_counter: &std::sync::atomic::AtomicUsize,
+        ) -> exn::Result<Vec<(usize, goose_vector::RowVector)>, crate::ExecError> {
+            crate::operators::exchange::partition_batch(
+                batch,
+                partitioning,
+                num_partitions,
+                rr_counter,
+            )
+        }
     }
     pub mod expand {
         pub use crate::operators::expand::*;
@@ -541,7 +594,24 @@ pub mod operators {
     }
     pub mod hash_agg {
         pub use crate::operators::hash_agg::adaptive::AdaptiveState;
+        pub use crate::operators::hash_agg::adaptive::DriverAggState;
+        pub use crate::operators::hash_agg::exec::HashAggExec;
+        pub use crate::operators::hash_agg::exec::Ingest;
+        pub use crate::operators::hash_agg::numeric::WideDecimal;
+        pub use crate::operators::hash_agg::slot::RollupPruneSpec;
+        pub use crate::operators::hash_agg::slot::columnar::ColumnarAccs;
+        pub use crate::operators::hash_agg::slot::scalar::AggSlot;
+        pub use crate::operators::hash_agg::slot::scalar::DecimalAverage;
+        pub use crate::operators::hash_agg::slot::spec::AggSpec;
+        pub use crate::operators::hash_agg::table::GenericAggTable;
         pub use crate::operators::hash_agg::*;
+
+        pub fn decode_dict_column(
+            column: &goose_vector::Vector,
+            labels: &goose_vector::Vector,
+        ) -> exn::Result<goose_vector::Vector, crate::ExecError> {
+            crate::operators::hash_agg::decode_dict_column(column, labels)
+        }
 
         pub mod adaptive {
             pub use crate::operators::hash_agg::adaptive::*;
@@ -558,6 +628,9 @@ pub mod operators {
         pub mod filtered {
             pub use crate::operators::hash_agg::filtered::*;
         }
+        pub mod index_budget {
+            pub use crate::operators::hash_agg::index_budget::*;
+        }
         pub mod moments {
             pub use crate::operators::hash_agg::moments::*;
         }
@@ -572,13 +645,20 @@ pub mod operators {
         pub mod packed {
             pub use crate::operators::hash_agg::packed::*;
         }
+        pub mod perfect {
+            pub use crate::operators::hash_agg::perfect::*;
+        }
         pub mod rollup {
-            pub use crate::operators::hash_agg::rollup::*;
+            pub use crate::operators::hash_agg::rollup::exec::*;
         }
         pub mod shared {
             pub use crate::operators::hash_agg::shared::*;
         }
         pub mod slot {
+            pub use crate::operators::hash_agg::slot::columnar::ColumnarAccs;
+            pub use crate::operators::hash_agg::slot::scalar::AggSlot;
+            pub use crate::operators::hash_agg::slot::scalar::DecimalAverage;
+            pub use crate::operators::hash_agg::slot::typed::TypedAccCol;
             pub use crate::operators::hash_agg::slot::*;
 
             pub mod scalar {
@@ -596,9 +676,21 @@ pub mod operators {
         }
         pub mod table {
             pub use crate::operators::hash_agg::table::*;
+
+            pub mod arena {
+                pub use crate::operators::hash_agg::table::arena::*;
+            }
         }
     }
+    pub mod ie_join {
+        pub use crate::operators::ie_join::*;
+    }
     pub mod hash_join {
+        pub use crate::operators::hash_join::assemble::take_with_null_sentinel;
+        pub use crate::operators::hash_join::build::ExactRfTarget;
+        pub use crate::operators::hash_join::build::HashJoinBuildSpec;
+        pub use crate::operators::hash_join::build::InputCharge;
+        pub use crate::operators::hash_join::table::*;
         pub use crate::operators::hash_join::*;
 
         pub mod build {
@@ -619,6 +711,41 @@ pub mod operators {
     }
     pub mod ordering {
         pub use crate::operators::ordering::*;
+
+        pub fn concat_batches(
+            schema: std::sync::Arc<goose_ir::Schema>,
+            batches: &[goose_vector::RowVector],
+            drivers: usize,
+        ) -> exn::Result<goose_vector::RowVector, crate::ExecError> {
+            crate::operators::ordering::concat_batches(schema, batches, drivers)
+        }
+
+        pub fn sort_row_indices<T: Copy + Send + Sync>(
+            rows: &mut [T],
+            drivers: usize,
+            cmp: impl Fn(&T, &T) -> std::cmp::Ordering + Sync,
+        ) {
+            crate::operators::ordering::sort_row_indices(rows, drivers, cmp);
+        }
+
+        pub fn encode_f64_ord(v: f64) -> u64 {
+            crate::operators::ordering::encode_f64_ord(v)
+        }
+
+        pub fn compare_scalars_with_sort(
+            a: &goose_ir::ScalarValue,
+            b: &goose_ir::ScalarValue,
+            s: &goose_ir::SortExpr,
+        ) -> std::cmp::Ordering {
+            crate::operators::ordering::compare_scalars_with_sort(a, b, s)
+        }
+
+        pub fn comparator<'a>(
+            keys: &'a [goose_vector::FlatVector],
+            specs: &[goose_ir::SortExpr],
+        ) -> Box<dyn Fn(usize, usize) -> std::cmp::Ordering + Sync + Send + 'a> {
+            crate::operators::ordering::comparator(keys, specs)
+        }
     }
     pub mod project {
         pub use crate::operators::project::*;
@@ -635,9 +762,79 @@ pub mod operators {
         pub use crate::operators::semi_filter::*;
     }
     pub mod sort {
-        pub use crate::operators::ordering::compare_scalars_with_sort;
         pub use crate::operators::ordering::compare_vector_row_to_scalar;
+        pub use crate::operators::sort::cutoff::TopNCutoff;
+        pub use crate::operators::sort::heap_topn::HEAP_SLOT;
+        pub use crate::operators::sort::heap_topn::HeapItem;
+        pub use crate::operators::sort::heap_topn::LocalTopNState;
+        pub use crate::operators::sort::heap_topn::heap_candidate_bytes;
+        pub use crate::operators::sort::heap_topn::merge_topn_states;
+        pub use crate::operators::sort::heap_topn::sort_candidates;
+        pub use crate::operators::sort::heap_topn::topn_batch_workspace;
+        pub use crate::operators::sort::merge::FinishSortParams;
+        pub use crate::operators::sort::merge::LocalSortState;
+        pub use crate::operators::sort::merge::SortOutput;
+        pub use crate::operators::sort::merge::finish_sort_states;
+        pub use crate::operators::sort::programs::SortPrograms;
         pub use crate::operators::sort::*;
+
+        pub fn compare_scalars_with_sort(
+            a: &goose_ir::ScalarValue,
+            b: &goose_ir::ScalarValue,
+            s: &goose_ir::SortExpr,
+        ) -> std::cmp::Ordering {
+            crate::operators::ordering::compare_scalars_with_sort(a, b, s)
+        }
+
+        pub fn sort_batches_parallel(
+            batches: Vec<goose_vector::RowVector>,
+            schema: std::sync::Arc<goose_ir::Schema>,
+            sort_exprs: &[goose_ir::SortExpr],
+            batch_size: usize,
+            drivers: usize,
+            output: std::ops::Range<usize>,
+        ) -> exn::Result<Vec<goose_vector::RowVector>, crate::ExecError> {
+            crate::operators::sort::sort_batches_parallel(
+                batches, schema, sort_exprs, batch_size, drivers, output,
+            )
+        }
+
+        pub fn spill_slice(
+            batch: &goose_vector::RowVector,
+            start: usize,
+            len: usize,
+            pool: Option<&std::sync::Arc<crate::MemoryPool>>,
+        ) -> exn::Result<(goose_vector::RowVector, crate::MemoryReservation), crate::ExecError>
+        {
+            crate::operators::sort::spill_slice(batch, start, len, pool)
+        }
+
+        pub fn count_fallible_ops(expr: &goose_ir::Expr, schema: &goose_ir::Schema) -> usize {
+            crate::operators::sort::count_fallible_ops(expr, schema)
+        }
+
+        pub fn compact_dictionary_columns(
+            batch: &goose_vector::RowVector,
+            active: Option<&goose_vector::SelectivityVector>,
+            referenced: &[bool],
+            scratch: &mut crate::MemoryReservation,
+            seen: &mut goose_ir::hash::TableSet<usize>,
+            added_ids: Option<&mut Vec<usize>>,
+        ) -> exn::Result<goose_vector::RowVector, crate::ExecError> {
+            crate::operators::sort::compact_dictionary_columns(
+                batch, active, referenced, scratch, seen, added_ids,
+            )
+        }
+
+        pub fn descriptor_bytes(ty: &goose_ir::DataType, len: usize) -> usize {
+            crate::operators::sort::descriptor_bytes(ty, len)
+        }
+
+        pub fn input_allocations(
+            batch: &goose_vector::RowVector,
+        ) -> goose_ir::hash::TableSet<usize> {
+            crate::operators::sort::input_allocations(batch)
+        }
 
         pub mod cutoff {
             pub use crate::operators::sort::cutoff::*;
@@ -650,7 +847,7 @@ pub mod operators {
         }
     }
     pub mod subquery_join {
-        pub use crate::operators::subquery_join::*;
+        pub use crate::operators::subquery_join::exec::*;
     }
     pub mod unnest {
         pub use crate::operators::unnest::*;
@@ -660,6 +857,9 @@ pub mod operators {
 
         pub mod frames {
             pub use crate::operators::window::frames::*;
+        }
+        pub mod keys {
+            pub use crate::operators::window::keys::*;
         }
         pub mod spill {
             pub use crate::operators::window::spill::ordered::ValueCursor;
@@ -672,6 +872,9 @@ pub mod operators {
 
             pub mod extrema {
                 pub use crate::operators::window::spill::extrema::*;
+            }
+            pub mod runs {
+                pub use crate::operators::window::spill::runs::*;
             }
         }
         pub mod unordered {

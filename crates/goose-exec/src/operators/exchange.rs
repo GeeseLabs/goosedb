@@ -23,12 +23,10 @@ use goose_vector::RowVector;
 use goose_vector::Vector;
 
 use crate::error::ExecError;
-pub use crate::expr_eval::CompiledKeys;
-pub use crate::expr_eval::KeyPrograms;
-pub use crate::expr_eval::PreparedFilter;
-pub use crate::expr_eval::PreparedValue;
-#[cfg(feature = "test-utils")]
-pub use crate::expr_eval::ProgramCache;
+pub(crate) use crate::expr_eval::CompiledKeys;
+pub(crate) use crate::expr_eval::KeyPrograms;
+pub(crate) use crate::expr_eval::PreparedFilter;
+pub(crate) use crate::expr_eval::PreparedValue;
 use crate::expr_eval::eval_expr;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
@@ -39,7 +37,7 @@ pub struct CompiledPartitioning {
     partitioning: Partitioning,
     pool: Option<Arc<MemoryPool>>,
     null_key_tracker: Option<Arc<std::sync::atomic::AtomicBool>>,
-    pub keys: Vec<PreparedValue>,
+    pub(crate) keys: Vec<PreparedValue>,
 }
 
 impl CompiledPartitioning {
@@ -69,6 +67,11 @@ impl CompiledPartitioning {
     pub fn with_null_key_tracker(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
         self.null_key_tracker = Some(flag);
         self
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn keys(&self) -> &[PreparedValue] {
+        &self.keys
     }
 
     fn record_null_key(&self, key: &Vector, selection: Option<&goose_vector::SelectivityVector>) {
@@ -119,7 +122,7 @@ impl CompiledPartitioning {
 
 /// Scatters a `RowVector` into `num_partitions` buckets according to `Partitioning`
 /// using vectorized column hashing + `RowVector::take`.
-pub fn partition_batch(
+pub(crate) fn partition_batch(
     batch: RowVector,
     partitioning: &Partitioning,
     num_partitions: usize,
@@ -140,7 +143,7 @@ pub fn partition_batch(
 }
 
 /// Supply each shard to its consumer before gathering the next one.
-pub fn scatter_batch(
+pub(crate) fn scatter_batch(
     batch: RowVector,
     partitioning: &Partitioning,
     num_partitions: usize,
@@ -158,7 +161,7 @@ pub fn scatter_batch(
     )
 }
 
-pub fn scatter(
+pub(crate) fn scatter(
     batch: RowVector,
     partitioning: &Partitioning,
     compiled: Option<(&CompiledPartitioning, usize)>,

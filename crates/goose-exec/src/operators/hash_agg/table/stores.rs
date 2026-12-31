@@ -42,11 +42,7 @@ use crate::operators::hash_agg::table::StringArena;
 use crate::operators::hash_agg::table::StringBuffer;
 use crate::operators::hash_agg::table::StringView;
 use crate::operators::hash_agg::table::Weak;
-use crate::operators::hash_agg::table::eq_stored_str_view;
 use crate::operators::hash_agg::table::next_group_id;
-use crate::operators::hash_agg::table::rebase;
-use crate::operators::hash_agg::table::store_str_view_with_base_paged;
-use crate::operators::hash_agg::table::stored_view_bytes;
 use crate::primitives::key_pack::integral_group_key;
 use crate::primitives::key_pack::null_group_bitmap;
 use crate::primitives::key_pack::unpack_word_keys;
@@ -55,6 +51,8 @@ use crate::primitives::open_addr::OpenAddrTable64;
 #[cfg(feature = "test-utils")]
 use crate::primitives::tuple_arena::MAX_UTF8_PAGE_BYTES;
 use crate::primitives::tuple_arena::eq_arena_views;
+use crate::primitives::tuple_arena::eq_view_against_buffers;
+use crate::primitives::tuple_arena::rebase_string_view as rebase;
 use crate::spill_arbiter::CheckCancelled;
 
 pub struct I64KeyStore {
@@ -379,10 +377,10 @@ impl GroupKeyStore for Utf8KeyStore {
         let (reader, row) = KeyColReader::cell(&columns[0], row);
         match &reader {
             KeyColReader::Utf8 { views, buffers, .. } => {
-                eq_stored_str_view(self.views[group], &self.arena, views[row], buffers)
+                eq_view_against_buffers(self.views[group], &self.arena, views[row], buffers)
             }
             KeyColReader::Const(ScalarValue::Utf8(s)) => {
-                stored_view_bytes(&self.views[group], &self.arena) == s.as_bytes()
+                self.arena.view_bytes(&self.views[group]) == s.as_bytes()
             }
             _ => unreachable!("Utf8 table requires a non-null Utf8 key"),
         }
@@ -537,15 +535,13 @@ impl Utf8AggTable {
             hash,
             // The slot tag rejects unrelated keys. Compare the descriptor
             // directly on a tag hit to avoid loading the parallel hash array.
-            |e, tbl| eq_stored_str_view(tbl.keys.views[e], &tbl.keys.arena, input, input_buffers),
+            |e, tbl| {
+                eq_view_against_buffers(tbl.keys.views[e], &tbl.keys.arena, input, input_buffers)
+            },
             |keys| {
-                let stored = store_str_view_with_base_paged(
-                    input,
-                    input_buffers,
-                    adopted_base,
-                    &mut keys.arena,
-                    page_bytes,
-                );
+                let stored =
+                    keys.arena
+                        .store_view_paged(input, input_buffers, adopted_base, page_bytes);
                 keys.views.push(stored);
             },
         )

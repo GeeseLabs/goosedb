@@ -188,6 +188,7 @@ impl WitnessGroups {
         self.count + usize::from(self.zero.is_some())
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

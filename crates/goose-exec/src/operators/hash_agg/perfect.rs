@@ -282,10 +282,6 @@ impl PerfectAggState {
         }
     }
 
-    pub fn num_groups(&self) -> usize {
-        self.present_slots.len()
-    }
-
     pub fn has_groups(&self) -> bool {
         !self.present_slots.is_empty()
     }

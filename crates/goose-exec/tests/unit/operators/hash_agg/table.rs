@@ -221,7 +221,7 @@ mod large_slab_tests {
                     );
                 }
             }
-            store_str_bytes_paged(&[2; 64], &mut arena, page);
+            arena.store_bytes_paged(&[2; 64], page);
             if sealed < 2 {
                 assert!(arena.tail.capacity() < MIN_UTF8_PAGE_BYTES);
             } else {
@@ -249,24 +249,21 @@ mod large_slab_tests {
         let mut arena = StringArena::default();
         assert!(arena.prepare_shared_input(&input, usize::MAX).is_none());
         let first = StringView::new_out_of_line(&bytes[..size / 4], 0, 0);
-        let copied = store_str_view_with_base(first, &input, None, &mut arena);
+        let copied = arena.store_view(first, &input, None);
         let next = StringView::new_out_of_line(&bytes[size / 4..], 0, (size / 4) as u32);
-        let reused = store_str_view_with_base(next, &input, None, &mut arena);
-        assert_ne!(stored_view_bytes(&copied, &arena).as_ptr(), bytes.as_ptr());
+        let reused = arena.store_view(next, &input, None);
+        assert_ne!(arena.view_bytes(&copied).as_ptr(), bytes.as_ptr());
         assert_eq!(
-            stored_view_bytes(&reused, &arena).as_ptr(),
+            arena.view_bytes(&reused).as_ptr(),
             bytes[size / 4..].as_ptr()
         );
 
         let mut copied = StringArena::default();
         let text = vec![b'b'; 600 * 1024];
-        let a = store_str_bytes(&text, &mut copied);
-        let b = store_str_bytes(&text, &mut copied);
+        let a = copied.store_bytes(&text);
+        let b = copied.store_bytes(&text);
         assert_ne!(a.out_of_line_loc().0, b.out_of_line_loc().0);
-        assert_eq!(
-            stored_view_bytes(&a, &copied),
-            stored_view_bytes(&b, &copied)
-        );
+        assert_eq!(copied.view_bytes(&a), copied.view_bytes(&b));
     }
 
     #[test]
@@ -278,14 +275,14 @@ mod large_slab_tests {
         assert!(arena.prepare_shared_input(&input, usize::MAX).is_none());
         assert!(arena.prepare_shared_input(&input, usize::MAX).is_none());
         let first = StringView::new_out_of_line(&bytes[..size / 2], 0, 0);
-        let copied = store_str_view_with_base(first, &input, None, &mut arena);
+        let copied = arena.store_view(first, &input, None);
         assert!(arena.prepare_shared_input(&input, size - 1).is_none());
         let base = arena.prepare_shared_input(&input, size).unwrap();
         let last = StringView::new_out_of_line(&bytes[size / 2..], 0, (size / 2) as u32);
-        let retained = store_str_view_with_base(last, &input, Some(base), &mut arena);
-        assert_eq!(stored_view_bytes(&copied, &arena), &bytes[..size / 2]);
+        let retained = arena.store_view(last, &input, Some(base));
+        assert_eq!(arena.view_bytes(&copied), &bytes[..size / 2]);
         assert_eq!(
-            stored_view_bytes(&retained, &arena).as_ptr(),
+            arena.view_bytes(&retained).as_ptr(),
             bytes[size / 2..].as_ptr()
         );
         let unrelated = Arc::new(vec![StringBuffer::Owned(Arc::new(vec![0; size]))]);

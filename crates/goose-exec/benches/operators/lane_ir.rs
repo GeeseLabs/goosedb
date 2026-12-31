@@ -594,7 +594,7 @@ mod aggregate {
 }
 
 mod chain {
-    use goose_exec::operators::filter::FilterOp;
+    use goose_exec::test_utils::operators::filter::FilterOp;
     use goose_exec::test_utils::primitives::fused_filter_project::ChainStep;
     use goose_exec::test_utils::primitives::fused_filter_project::FusedChainHarness;
     use goose_ir::GlobalContext;

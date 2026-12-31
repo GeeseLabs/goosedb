@@ -53,7 +53,7 @@ pub fn prepare(plan: &mut PhysicalPlan, catalog: &HashMap<String, Arc<dyn TableS
 
 /// Select the [`BuildSide`] (`Right`, `Left(Witness)`, or `Left(Membership)`) for a single
 /// [`PhysicalPlan::HashJoin`] node during physical search candidate construction.
-pub fn select_for_hash_join(
+pub(crate) fn select_for_hash_join(
     plan: &mut PhysicalPlan,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
     ctes: &HashMap<u64, f64>,

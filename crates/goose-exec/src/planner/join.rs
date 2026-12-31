@@ -41,7 +41,7 @@ use keys::float_hash_keys;
 use keys::forced_join_distribution;
 use keys::is_broadcast_cte_subtree;
 use keys::is_join_subtree;
-pub use keys::is_unfiltered_membership;
+pub(crate) use keys::is_unfiltered_membership;
 use keys::map_preferred_to_join_side;
 use keys::preferred_join_indices;
 use keys::should_flip_local_join;

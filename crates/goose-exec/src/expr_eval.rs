@@ -19,40 +19,37 @@
 //! and literals.
 
 use std::sync::Arc;
-use std::sync::OnceLock;
 
 use goose_function::eval_between_selection;
 use goose_function::eval_cmp_selection_with_active;
 use goose_function::select_boolean;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
-use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
-use goose_ir::Schema;
-use goose_ir::SortExpr;
 use goose_vector::MutableBitmap;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 use stacksafe::stacksafe;
 
+pub(crate) use self::cache::CompiledKeys;
+pub(crate) use self::cache::KeyPrograms;
+pub(crate) use self::cache::PreparedFilter;
+pub(crate) use self::cache::PreparedValue;
 use crate::error::ExecError;
-use crate::expr_compile::CompiledProgram;
 use crate::expr_compile::ExprCompiler;
 use crate::expr_compile::active_safe_filter_expr;
 use crate::expr_compile::literal_vector;
 pub(crate) use crate::expr_compile::simple_predicate;
 use crate::expr_compile::widen_column;
-use crate::memory_pool::MemoryPool;
-use crate::memory_pool::MemoryReservation;
 
 /// Exact identity for eager integer and decimal arithmetic within one batch and active mask.
 /// Logical expression equality also equates some differently typed expressions
 /// and can ignore the name used to resolve a bound column against fields without IDs.
 #[stacksafe]
-pub fn same_fixed_point_operand(left: &Expr, right: &Expr) -> bool {
+pub(crate) fn same_fixed_point_operand(left: &Expr, right: &Expr) -> bool {
     let fixed = |dt: &DataType| dt.is_integer() || matches!(dt, DataType::Decimal(..));
     match (left, right) {
         (
@@ -99,7 +96,7 @@ pub fn same_fixed_point_operand(left: &Expr, right: &Expr) -> bool {
 
 /// Reuse a completed operand when aggregate argument preparation has already
 /// materialized it. Only plain column reads and a literal may otherwise be fused.
-pub fn adjusted_decimal_product(
+pub(crate) fn adjusted_decimal_product(
     operands: [&Expr; 2],
     previous: [Option<&Vector>; 2],
     output: &DataType,
@@ -184,7 +181,7 @@ pub fn eval_expr(expr: &Expr, batch: &RowVector) -> exn::Result<Vector, ExecErro
 
 /// Evaluates an expression directly into a `Vector` through [`ExprCompiler`],
 /// propagating an optional active-row [`SelectivityVector`].
-pub fn eval_expr_with_active(
+pub(crate) fn eval_expr_with_active(
     expr: &Expr,
     batch: &RowVector,
     active: Option<&SelectivityVector>,
@@ -219,13 +216,16 @@ pub(crate) fn eval_on_rows(
 }
 
 /// Evaluates a predicate directly into a `SelectivityVector` through [`ExprCompiler`].
-pub fn eval_filter(expr: &Expr, batch: &RowVector) -> exn::Result<SelectivityVector, ExecError> {
+pub(crate) fn eval_filter(
+    expr: &Expr,
+    batch: &RowVector,
+) -> exn::Result<SelectivityVector, ExecError> {
     eval_filter_with_active(expr, batch, batch.selection.as_ref())
 }
 
 /// Evaluates a predicate while propagating an optional active-row `SelectivityVector`
 /// through [`ExprCompiler`].
-pub fn eval_filter_with_active(
+pub(crate) fn eval_filter_with_active(
     expr: &Expr,
     batch: &RowVector,
     active: Option<&SelectivityVector>,
@@ -343,7 +343,7 @@ pub(crate) fn filter_with<'a>(
 
 // Admit checked-expression copies, literal keys and lookup tables before
 // lowering. The retained program replaces this temporary high-water estimate.
-fn matcher_workspace(exprs: &[Expr]) -> usize {
+pub(crate) fn matcher_workspace(exprs: &[Expr]) -> usize {
     let mut bytes = 0usize;
     let mut patterns = goose_ir::hash::TableSet::default();
     for expr in exprs {
@@ -400,282 +400,319 @@ fn matcher_workspace(exprs: &[Expr]) -> usize {
     bytes
 }
 
-fn is_passthrough_expr(expr: &Expr) -> bool {
+pub(crate) fn is_passthrough_expr(expr: &Expr) -> bool {
     matches!(expr, Expr::Column { .. } | Expr::Literal(_))
 }
 
-/// Publish only admitted programs. A failed admission leaves the cache retryable.
-/// The charge lives as long as the shared program, independent of batch scratch.
-#[derive(Default)]
-pub struct ProgramCache {
-    pub program: OnceLock<Option<CompiledProgram>>,
-    charge: parking_lot::Mutex<(
-        Option<MemoryReservation>,
-        goose_vector::eval_memory::EvalScratchGuard,
-    )>,
-}
+pub(crate) mod cache {
+    use std::sync::Arc;
+    use std::sync::OnceLock;
 
-impl ProgramCache {
-    pub(crate) fn set_pool(&mut self, pool: Option<&Arc<MemoryPool>>) {
-        self.charge.get_mut().0 = pool
-            .filter(|p| p.is_bounded())
-            .map(|p| MemoryReservation::new(Some(p.clone()), "CompiledProgram"));
+    use goose_ir::ErrorCode;
+    use goose_ir::Expr;
+    use goose_ir::Schema;
+    use goose_ir::SortExpr;
+    use goose_vector::RowVector;
+    use goose_vector::SelectivityVector;
+    use goose_vector::Vector;
+
+    use crate::error::ExecError;
+    use crate::expr_compile::CompiledProgram;
+    use crate::expr_compile::ExprCompiler;
+    use crate::expr_eval::eval_expr;
+    use crate::expr_eval::eval_expr_with_active;
+    use crate::expr_eval::eval_filter;
+    use crate::expr_eval::eval_on_rows;
+    use crate::expr_eval::is_passthrough_expr;
+    use crate::expr_eval::matcher_workspace;
+    use crate::memory_pool::MemoryPool;
+    use crate::memory_pool::MemoryReservation;
+
+    /// Publish only admitted programs. A failed admission leaves the cache retryable.
+    /// The charge lives as long as the shared program, independent of batch scratch.
+    #[derive(Default)]
+    pub struct ProgramCache {
+        pub program: OnceLock<Option<CompiledProgram>>,
+        charge: parking_lot::Mutex<(
+            Option<MemoryReservation>,
+            goose_vector::eval_memory::EvalScratchGuard,
+        )>,
     }
 
-    pub fn get(
-        &self,
-        exprs: &[Expr],
-        compile: impl FnOnce() -> Option<CompiledProgram>,
-    ) -> exn::Result<Option<&CompiledProgram>, ExecError> {
-        if self.program.get().is_none() {
-            let mut charge = self.charge.lock();
+    impl ProgramCache {
+        pub(crate) fn set_pool(&mut self, pool: Option<&Arc<MemoryPool>>) {
+            self.charge.get_mut().0 = pool
+                .filter(|p| p.is_bounded())
+                .map(|p| MemoryReservation::new(Some(p.clone()), "CompiledProgram"));
+        }
+
+        pub fn get(
+            &self,
+            exprs: &[Expr],
+            compile: impl FnOnce() -> Option<CompiledProgram>,
+        ) -> exn::Result<Option<&CompiledProgram>, ExecError> {
             if self.program.get().is_none() {
-                let _scope = charge
-                    .0
-                    .as_ref()
-                    .and_then(MemoryReservation::pool)
-                    .and_then(MemoryPool::enter_eval_memory_scope);
-                let bounded = goose_vector::eval_memory::is_active();
-                let mut resize = |bytes| {
-                    if let Some(reservation) = &mut charge.0 {
-                        reservation.try_resize(bytes)
-                    } else {
-                        charge.1.try_resize(bytes).map_err(ExecError::from_vector)
-                    }
-                };
-                if bounded {
-                    resize(matcher_workspace(exprs))?;
-                }
-                let program = compile();
-                if bounded {
-                    let bytes = program
+                let mut charge = self.charge.lock();
+                if self.program.get().is_none() {
+                    let _scope = charge
+                        .0
                         .as_ref()
-                        .map_or(0, CompiledProgram::approx_memory_bytes);
-                    if let Err(err) = resize(bytes) {
-                        resize(0)?;
-                        if err.code == ErrorCode::MemoryLimitExceeded
-                            && !program.as_ref().is_some_and(CompiledProgram::has_matchers)
-                            && exprs.iter().all(is_passthrough_expr)
-                        {
-                            return Ok(None);
+                        .and_then(MemoryReservation::pool)
+                        .and_then(MemoryPool::enter_eval_memory_scope);
+                    let bounded = goose_vector::eval_memory::is_active();
+                    let mut resize = |bytes| {
+                        if let Some(reservation) = &mut charge.0 {
+                            reservation.try_resize(bytes)
+                        } else {
+                            charge.1.try_resize(bytes).map_err(ExecError::from_vector)
                         }
-                        return Err(err);
+                    };
+                    if bounded {
+                        resize(matcher_workspace(exprs))?;
+                    }
+                    let program = compile();
+                    if bounded {
+                        let bytes = program
+                            .as_ref()
+                            .map_or(0, CompiledProgram::approx_memory_bytes);
+                        if let Err(err) = resize(bytes) {
+                            resize(0)?;
+                            if err.code == ErrorCode::MemoryLimitExceeded
+                                && !program.as_ref().is_some_and(CompiledProgram::has_matchers)
+                                && exprs.iter().all(is_passthrough_expr)
+                            {
+                                return Ok(None);
+                            }
+                            return Err(err);
+                        }
+                    }
+                    let _ = self.program.set(program);
+                }
+            }
+            Ok(self.program.get().and_then(Option::as_ref))
+        }
+    }
+
+    /// Share a DAG only when evaluation order cannot affect which expression fails.
+    pub struct CompiledKeys {
+        exprs: Vec<Expr>,
+        programs: KeyPrograms,
+    }
+
+    impl CompiledKeys {
+        pub fn new(exprs: Vec<Expr>, schema: &Arc<Schema>) -> Self {
+            Self {
+                programs: KeyPrograms::new(&exprs, schema),
+                exprs,
+            }
+        }
+
+        pub(crate) fn sort(keys: &[SortExpr], schema: &Arc<Schema>) -> Self {
+            Self::new(keys.iter().map(|k| k.expr.clone()).collect(), schema)
+        }
+
+        pub fn eval(&self, batch: &RowVector) -> exn::Result<Vec<Vector>, ExecError> {
+            self.programs.eval(&self.exprs, batch)
+        }
+
+        pub fn eval_one(&self, i: usize, batch: &RowVector) -> exn::Result<Vector, ExecError> {
+            self.programs.eval_one(i, &self.exprs[i], batch)
+        }
+    }
+
+    /// Cached per-key compiled programs borrowing the plan's original key expressions.
+    pub struct KeyPrograms {
+        schema: Arc<Schema>,
+        shareable: bool,
+        pub shared: ProgramCache,
+        ordered: Vec<ProgramCache>,
+    }
+
+    impl KeyPrograms {
+        pub fn new(exprs: &[Expr], schema: &Arc<Schema>) -> Self {
+            Self {
+                ordered: exprs.iter().map(|_| ProgramCache::default()).collect(),
+                schema: schema.clone(),
+                shareable: exprs.len() > 1
+                    && exprs
+                        .iter()
+                        .all(|e| goose_function::expr_is_infallible(e, Some(schema))),
+                shared: ProgramCache::default(),
+            }
+        }
+
+        pub fn with_pool(mut self, pool: Option<&Arc<MemoryPool>>) -> Self {
+            self.shared.set_pool(pool);
+            for value in &mut self.ordered {
+                value.set_pool(pool);
+            }
+            self
+        }
+
+        fn shared(&self, exprs: &[Expr]) -> exn::Result<Option<&CompiledProgram>, ExecError> {
+            if !self.shareable {
+                return Ok(None);
+            }
+            self.shared.get(exprs, || {
+                ExprCompiler::compile_arc(exprs, self.schema.clone(), None)
+                    .ok()
+                    .filter(CompiledProgram::is_infallible)
+            })
+        }
+
+        pub fn eval(
+            &self,
+            exprs: &[Expr],
+            batch: &RowVector,
+        ) -> exn::Result<Vec<Vector>, ExecError> {
+            if let Some(result) = self.shared(exprs)?.and_then(|p| p.try_eval_trusted(batch)) {
+                return result;
+            }
+            exprs
+                .iter()
+                .enumerate()
+                .map(|(i, e)| self.eval_one(i, e, batch))
+                .collect()
+        }
+
+        pub(crate) fn shared_for_batches(
+            &self,
+            exprs: &[Expr],
+            batches: &[RowVector],
+        ) -> exn::Result<Option<&CompiledProgram>, ExecError> {
+            Ok(self
+                .shared(exprs)?
+                .filter(|p| batches.iter().all(|b| p.matches_batch_schema(b))))
+        }
+
+        fn single(
+            &self,
+            i: usize,
+            expr: &Expr,
+        ) -> exn::Result<Option<&CompiledProgram>, ExecError> {
+            let exprs = std::slice::from_ref(expr);
+            self.ordered[i].get(exprs, || {
+                ExprCompiler::compile_arc(exprs, self.schema.clone(), None).ok()
+            })
+        }
+
+        pub fn prepare(&self, exprs: &[Expr]) -> exn::Result<(), ExecError> {
+            if self.shared(exprs)?.is_none() {
+                for (i, expr) in exprs.iter().enumerate() {
+                    self.single(i, expr)?;
+                    if !goose_function::expr_is_infallible(expr, Some(&self.schema)) {
+                        break;
                     }
                 }
-                let _ = self.program.set(program);
             }
+            Ok(())
         }
-        Ok(self.program.get().and_then(Option::as_ref))
-    }
-}
 
-/// Share a DAG only when evaluation order cannot affect which expression fails.
-pub struct CompiledKeys {
-    exprs: Vec<Expr>,
-    programs: KeyPrograms,
-}
-
-impl CompiledKeys {
-    pub fn new(exprs: Vec<Expr>, schema: &Arc<Schema>) -> Self {
-        Self {
-            programs: KeyPrograms::new(&exprs, schema),
-            exprs,
+        pub(crate) fn eval_on_rows(
+            &self,
+            i: usize,
+            expr: &Expr,
+            batch: &RowVector,
+            rows: &[u32],
+        ) -> exn::Result<Vector, ExecError> {
+            self.single(i, expr)?
+                .and_then(|p| p.try_eval_one_on_rows_trusted(batch, rows))
+                .unwrap_or_else(|| eval_on_rows(expr, batch, rows))
         }
-    }
 
-    pub(crate) fn sort(keys: &[SortExpr], schema: &Arc<Schema>) -> Self {
-        Self::new(keys.iter().map(|k| k.expr.clone()).collect(), schema)
-    }
-
-    pub fn eval(&self, batch: &RowVector) -> exn::Result<Vec<Vector>, ExecError> {
-        self.programs.eval(&self.exprs, batch)
-    }
-
-    pub fn eval_one(&self, i: usize, batch: &RowVector) -> exn::Result<Vector, ExecError> {
-        self.programs.eval_one(i, &self.exprs[i], batch)
-    }
-}
-
-/// Cached per-key compiled programs borrowing the plan's original key expressions.
-pub struct KeyPrograms {
-    schema: Arc<Schema>,
-    shareable: bool,
-    pub shared: ProgramCache,
-    ordered: Vec<ProgramCache>,
-}
-
-impl KeyPrograms {
-    pub fn new(exprs: &[Expr], schema: &Arc<Schema>) -> Self {
-        Self {
-            ordered: exprs.iter().map(|_| ProgramCache::default()).collect(),
-            schema: schema.clone(),
-            shareable: exprs.len() > 1
-                && exprs
-                    .iter()
-                    .all(|e| goose_function::expr_is_infallible(e, Some(schema))),
-            shared: ProgramCache::default(),
+        pub fn eval_one(
+            &self,
+            i: usize,
+            expr: &Expr,
+            batch: &RowVector,
+        ) -> exn::Result<Vector, ExecError> {
+            self.single(i, expr)?
+                .and_then(|p| p.try_eval_one_trusted(batch, batch.selection.as_ref()))
+                .unwrap_or_else(|| eval_expr(expr, batch))
         }
     }
 
-    pub fn with_pool(mut self, pool: Option<&Arc<MemoryPool>>) -> Self {
-        self.shared.set_pool(pool);
-        for value in &mut self.ordered {
-            value.set_pool(pool);
+    #[derive(Default)]
+    pub struct PreparedValue(pub ProgramCache);
+
+    impl PreparedValue {
+        pub fn new(pool: Option<&Arc<MemoryPool>>) -> Self {
+            let mut prepared = Self::default();
+            prepared.0.set_pool(pool);
+            prepared
         }
-        self
-    }
 
-    fn shared(&self, exprs: &[Expr]) -> exn::Result<Option<&CompiledProgram>, ExecError> {
-        if !self.shareable {
-            return Ok(None);
+        #[cfg(feature = "test-utils")]
+        pub fn compiled(&self) -> Option<&CompiledProgram> {
+            self.0.program.get().and_then(Option::as_ref)
         }
-        self.shared.get(exprs, || {
-            ExprCompiler::compile_arc(exprs, self.schema.clone(), None)
-                .ok()
-                .filter(CompiledProgram::is_infallible)
-        })
-    }
 
-    pub fn eval(&self, exprs: &[Expr], batch: &RowVector) -> exn::Result<Vec<Vector>, ExecError> {
-        if let Some(result) = self.shared(exprs)?.and_then(|p| p.try_eval_trusted(batch)) {
-            return result;
+        pub fn eval(
+            &self,
+            expr: &Expr,
+            batch: &RowVector,
+            active: Option<&SelectivityVector>,
+        ) -> exn::Result<Vector, ExecError> {
+            self.eval_inner(expr, batch, active, false)
         }
-        exprs
-            .iter()
-            .enumerate()
-            .map(|(i, e)| self.eval_one(i, e, batch))
-            .collect()
-    }
 
-    pub(crate) fn shared_for_batches(
-        &self,
-        exprs: &[Expr],
-        batches: &[RowVector],
-    ) -> exn::Result<Option<&CompiledProgram>, ExecError> {
-        Ok(self
-            .shared(exprs)?
-            .filter(|p| batches.iter().all(|b| p.matches_batch_schema(b))))
-    }
-
-    fn single(&self, i: usize, expr: &Expr) -> exn::Result<Option<&CompiledProgram>, ExecError> {
-        let exprs = std::slice::from_ref(expr);
-        self.ordered[i].get(exprs, || {
-            ExprCompiler::compile_arc(exprs, self.schema.clone(), None).ok()
-        })
-    }
-
-    pub fn prepare(&self, exprs: &[Expr]) -> exn::Result<(), ExecError> {
-        if self.shared(exprs)?.is_none() {
-            for (i, expr) in exprs.iter().enumerate() {
-                self.single(i, expr)?;
-                if !goose_function::expr_is_infallible(expr, Some(&self.schema)) {
-                    break;
-                }
-            }
+        pub(crate) fn eval_preserving_dictionaries(
+            &self,
+            expr: &Expr,
+            batch: &RowVector,
+            active: Option<&SelectivityVector>,
+        ) -> exn::Result<Vector, ExecError> {
+            self.eval_inner(expr, batch, active, true)
         }
-        Ok(())
-    }
 
-    pub(crate) fn eval_on_rows(
-        &self,
-        i: usize,
-        expr: &Expr,
-        batch: &RowVector,
-        rows: &[u32],
-    ) -> exn::Result<Vector, ExecError> {
-        self.single(i, expr)?
-            .and_then(|p| p.try_eval_one_on_rows_trusted(batch, rows))
-            .unwrap_or_else(|| eval_on_rows(expr, batch, rows))
-    }
-
-    pub fn eval_one(
-        &self,
-        i: usize,
-        expr: &Expr,
-        batch: &RowVector,
-    ) -> exn::Result<Vector, ExecError> {
-        self.single(i, expr)?
-            .and_then(|p| p.try_eval_one_trusted(batch, batch.selection.as_ref()))
-            .unwrap_or_else(|| eval_expr(expr, batch))
-    }
-}
-
-#[derive(Default)]
-pub struct PreparedValue(pub ProgramCache);
-
-impl PreparedValue {
-    pub fn new(pool: Option<&Arc<MemoryPool>>) -> Self {
-        let mut prepared = Self::default();
-        prepared.0.set_pool(pool);
-        prepared
-    }
-
-    #[cfg(feature = "test-utils")]
-    pub fn compiled(&self) -> Option<&CompiledProgram> {
-        self.0.program.get().and_then(Option::as_ref)
-    }
-
-    pub fn eval(
-        &self,
-        expr: &Expr,
-        batch: &RowVector,
-        active: Option<&SelectivityVector>,
-    ) -> exn::Result<Vector, ExecError> {
-        self.eval_inner(expr, batch, active, false)
-    }
-
-    pub(crate) fn eval_preserving_dictionaries(
-        &self,
-        expr: &Expr,
-        batch: &RowVector,
-        active: Option<&SelectivityVector>,
-    ) -> exn::Result<Vector, ExecError> {
-        self.eval_inner(expr, batch, active, true)
-    }
-
-    fn eval_inner(
-        &self,
-        expr: &Expr,
-        batch: &RowVector,
-        active: Option<&SelectivityVector>,
-        preserve_dictionaries: bool,
-    ) -> exn::Result<Vector, ExecError> {
-        self.0
-            .get(std::slice::from_ref(expr), || {
-                ExprCompiler::compile_arc(std::slice::from_ref(expr), batch.schema.clone(), None)
+        fn eval_inner(
+            &self,
+            expr: &Expr,
+            batch: &RowVector,
+            active: Option<&SelectivityVector>,
+            preserve_dictionaries: bool,
+        ) -> exn::Result<Vector, ExecError> {
+            self.0
+                .get(std::slice::from_ref(expr), || {
+                    ExprCompiler::compile_arc(
+                        std::slice::from_ref(expr),
+                        batch.schema.clone(),
+                        None,
+                    )
                     .ok()
-            })?
-            .and_then(|p| {
-                if preserve_dictionaries {
-                    p.try_eval_one_preserving_dictionaries(batch, active)
-                } else {
-                    p.try_eval_one_trusted(batch, active)
-                }
-            })
-            .unwrap_or_else(|| eval_expr_with_active(expr, batch, active))
-    }
-}
-
-#[derive(Default)]
-pub struct PreparedFilter(ProgramCache);
-
-impl PreparedFilter {
-    pub fn new(pool: Option<&Arc<MemoryPool>>) -> Self {
-        let mut prepared = Self::default();
-        prepared.0.set_pool(pool);
-        prepared
+                })?
+                .and_then(|p| {
+                    if preserve_dictionaries {
+                        p.try_eval_one_preserving_dictionaries(batch, active)
+                    } else {
+                        p.try_eval_one_trusted(batch, active)
+                    }
+                })
+                .unwrap_or_else(|| eval_expr_with_active(expr, batch, active))
+        }
     }
 
-    pub fn eval(
-        &self,
-        expr: &Expr,
-        batch: &RowVector,
-    ) -> exn::Result<SelectivityVector, ExecError> {
-        self.0
-            .get(std::slice::from_ref(expr), || {
-                ExprCompiler::compile_filter_arc(expr, batch.schema.clone(), None).ok()
-            })?
-            .and_then(|p| p.try_eval_filter_trusted(batch, batch.selection.as_ref()))
-            .unwrap_or_else(|| eval_filter(expr, batch))
+    #[derive(Default)]
+    pub struct PreparedFilter(ProgramCache);
+
+    impl PreparedFilter {
+        pub fn new(pool: Option<&Arc<MemoryPool>>) -> Self {
+            let mut prepared = Self::default();
+            prepared.0.set_pool(pool);
+            prepared
+        }
+
+        pub fn eval(
+            &self,
+            expr: &Expr,
+            batch: &RowVector,
+        ) -> exn::Result<SelectivityVector, ExecError> {
+            self.0
+                .get(std::slice::from_ref(expr), || {
+                    ExprCompiler::compile_filter_arc(expr, batch.schema.clone(), None).ok()
+                })?
+                .and_then(|p| p.try_eval_filter_trusted(batch, batch.selection.as_ref()))
+                .unwrap_or_else(|| eval_filter(expr, batch))
+        }
     }
 }

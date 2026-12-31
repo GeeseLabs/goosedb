@@ -157,7 +157,7 @@ pub(crate) fn extract_null_join_keys(
 /// across the right build stage.
 /// Returns whether `filter` imposes no residual restriction on membership candidates.
 #[inline]
-pub fn is_unfiltered_membership(filter: Option<&Expr>) -> bool {
+pub(crate) fn is_unfiltered_membership(filter: Option<&Expr>) -> bool {
     matches!(
         filter,
         None | Some(Expr::Literal(goose_ir::ScalarValue::Boolean(true)))

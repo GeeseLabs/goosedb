@@ -38,21 +38,14 @@ pub(crate) mod table_scan;
 
 pub(crate) mod union;
 
-use std::path::PathBuf;
-use std::sync::Arc;
-
-use goose_ir::Schema;
-use goose_ir::SinkSpec;
-use goose_ir::SortExpr;
 use goose_vector::RuntimeFilter;
-use goose_vector::SinkDriverWriter;
-use goose_vector::SinkRuntime;
-use parking_lot::Mutex;
 
 pub(crate) use self::cross_fanout::CrossJoinFanout;
 use self::decompose::decompose_for_sink;
 pub(crate) use self::decompose::decompose_pipeline;
 pub(crate) use self::join_build::join_materialized_probe;
+pub(crate) use self::sink::PipelineSinkKind;
+pub(crate) use self::sink::Rank;
 pub(crate) use self::sink::topn_state;
 pub(crate) use self::source::ScanTopN;
 pub(crate) use self::stage::run_decomposed_pipeline;
@@ -64,127 +57,9 @@ pub(crate) use self::table_scan::compute_scan_headroom_and_rows;
 pub(crate) use self::table_scan::compute_scan_slot_bytes;
 pub(crate) use self::union::execute_filtered_union;
 use crate::engine::ExecutionContext;
-use crate::engine::grouping::partial::PartialSink;
-use crate::engine::pull::PhysicalPullSink;
-use crate::engine::steps::ForwardBatch;
 use crate::engine::steps::PipelineResult;
 use crate::error::ExecError;
-use crate::metrics::OperatorMetrics;
-use crate::operators::hash_agg::HashAggExec;
-use crate::operators::hash_agg::spill::AggSpillCoordinator;
-use crate::operators::hash_join::spill::GraceBuildCollector;
-use crate::operators::hash_join::spill::GracePartitionWriters;
-use crate::operators::sort::SortPrograms;
-use crate::operators::sort::TopNCutoff;
 use crate::planner::PhysicalPlan;
-use crate::stage::StageShuffleSink;
-
-/// A global TopN consuming a pipeline: the rows it keeps, their order, and the primary-key
-/// cutoff its drivers share with the pipeline's scan.
-#[derive(Clone, Copy)]
-pub struct Rank<'a> {
-    pub(crate) fetch: usize,
-    pub(crate) order: &'a [SortExpr],
-    pub(crate) cutoff: Option<&'a Arc<TopNCutoff>>,
-}
-
-#[derive(Clone)]
-pub enum PipelineSinkKind<'a> {
-    Branch {
-        push: &'a ForwardBatch<'a>,
-        target: &'a PipelineSinkKind<'a>,
-        done: &'a (dyn Fn() -> bool + Sync),
-        flush: &'a (dyn Fn() -> exn::Result<(), ExecError> + Sync),
-        ordered: bool,
-    },
-    Stream(&'a dyn StageShuffleSink),
-    Pull(&'a PhysicalPullSink),
-    GracePull(&'a PhysicalPullSink),
-
-    Collect,
-    SpillBoundary,
-    WindowInput(
-        Arc<OperatorMetrics>,
-        Option<crate::operators::window::RankPrefix>,
-    ),
-
-    HashAgg {
-        exec: Arc<HashAggExec>,
-        spill: Option<Arc<AggSpillCoordinator>>,
-        lanes: Option<Arc<crate::primitives::pipeline::FusedAggPlan>>,
-    },
-    HashAggStreamingPartial(Arc<HashAggExec>, PartialSink<'a>),
-
-    TopN(
-        usize,
-        Arc<Schema>,
-        Arc<SortPrograms>,
-        Arc<OperatorMetrics>,
-        Option<Arc<TopNCutoff>>,
-    ),
-    Sort(Arc<Schema>, Arc<SortPrograms>, Arc<OperatorMetrics>),
-
-    Witness(&'a crate::engine::witness::CandidateIndex),
-    GraceBuild(Arc<GraceBuildCollector>),
-    GracePartition(Arc<GracePartitionWriters>),
-
-    TableSink {
-        runtime: Arc<dyn SinkRuntime>,
-        spec: Arc<SinkSpec>,
-        input_schema: Arc<Schema>,
-
-        staging_dir: PathBuf,
-        worker_id: usize,
-        shared_writer: Option<Arc<Mutex<Box<dyn SinkDriverWriter>>>>,
-        metrics: Arc<OperatorMetrics>,
-    },
-}
-
-impl PipelineSinkKind<'_> {
-    fn branch_done(&self) -> bool {
-        matches!(self, Self::Branch {done, ..} if done())
-    }
-
-    fn branch_ordered(&self) -> bool {
-        match self {
-            Self::Branch { ordered: true, .. } => true,
-            Self::Branch { target, .. } => target.branch_ordered(),
-            _ => false,
-        }
-    }
-
-    pub(crate) fn target(&self) -> &Self {
-        match self {
-            Self::Branch { target, .. } => target.target(),
-            _ => self,
-        }
-    }
-
-    fn supports_parallel_unmatched(&self) -> bool {
-        match self.target() {
-            Self::HashAgg { exec, .. } | Self::HashAggStreamingPartial(exec, _) => exec
-                .agg_specs
-                .iter()
-                .all(|spec| spec.capabilities().radix_stage_final),
-            Self::Collect
-            | Self::SpillBoundary
-            | Self::WindowInput(..)
-            | Self::Sort(..)
-            | Self::TopN(..)
-            | Self::Witness(..)
-            | Self::GraceBuild(..)
-            | Self::GracePartition(..) => true,
-            _ => false,
-        }
-    }
-
-    fn can_flush_memory(&self) -> bool {
-        matches!(
-            self.target(),
-            Self::HashAggStreamingPartial(..) | Self::HashAgg { spill: Some(_), .. }
-        )
-    }
-}
 
 pub(crate) fn plan_is_simple_single_stage(plan: &PhysicalPlan) -> bool {
     match plan {
@@ -198,7 +73,7 @@ pub(crate) fn plan_is_simple_single_stage(plan: &PhysicalPlan) -> bool {
     }
 }
 
-pub fn run_streaming_pipeline(
+pub(crate) fn run_streaming_pipeline(
     plan: &PhysicalPlan,
     sink_kind: PipelineSinkKind,
     ctx: &ExecutionContext<'_>,
@@ -206,7 +81,7 @@ pub fn run_streaming_pipeline(
     run_pipeline_with_filters(plan, sink_kind, ctx, vec![])
 }
 
-pub fn run_pipeline_with_filters(
+pub(crate) fn run_pipeline_with_filters(
     plan: &PhysicalPlan,
     sink_kind: PipelineSinkKind,
     ctx: &ExecutionContext<'_>,

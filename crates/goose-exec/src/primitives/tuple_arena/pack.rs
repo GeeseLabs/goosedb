@@ -12,52 +12,41 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Column-to-row page packing and variable-length heap builders for `TupleContainer`.
+//! Column-to-row page packing and variable-length descriptor rebasing over
+//! `RowSlotLayout` and `TupleArena`.
 
 use goose_ir::ScalarValue;
-use goose_ir::hash::TableMap;
 use goose_vector::BinaryView;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
-use goose_vector::RowVector;
 use goose_vector::StringBuffer;
 use goose_vector::StringView;
 use goose_vector::Vector;
 
 use crate::error::ExecError;
-use crate::operators::hash_join::tuple_store::TupleLayout;
-use crate::operators::hash_join::tuple_store::shareable_var_buffers;
-pub(crate) use crate::primitives::tuple_arena::RowColKind as ColKind;
-use crate::primitives::tuple_arena::TupleArena;
-use crate::primitives::tuple_arena::bit_location;
-use crate::primitives::tuple_arena::fixed_scalar_raw_word;
-use crate::primitives::tuple_arena::read_bit as is_valid_bit;
-use crate::primitives::tuple_arena::read_string_view_at;
-use crate::primitives::tuple_arena::rebase_variant_ref;
-use crate::primitives::tuple_arena::set_bit as set_valid_bit;
-use crate::primitives::tuple_arena::write_fixed_word;
-use crate::primitives::tuple_arena::write_string_view_at;
-use crate::primitives::tuple_arena::write_variant_ref;
+use crate::primitives::tuple_arena::arena::TupleArena;
+use crate::primitives::tuple_arena::arena::rebase_string_view;
+use crate::primitives::tuple_arena::arena::rebase_variant_ref;
+use crate::primitives::tuple_arena::arena::write_variant_ref;
+use crate::primitives::tuple_arena::layout::RowColKind;
+use crate::primitives::tuple_arena::layout::RowSlotLayout;
+use crate::primitives::tuple_arena::layout::bit_location;
+use crate::primitives::tuple_arena::layout::fixed_scalar_raw_word;
+use crate::primitives::tuple_arena::layout::read_bit;
+use crate::primitives::tuple_arena::layout::read_string_view_at;
+use crate::primitives::tuple_arena::layout::set_bit;
+use crate::primitives::tuple_arena::layout::write_fixed_word;
+use crate::primitives::tuple_arena::layout::write_string_view_at;
+use crate::primitives::tuple_arena::slab_index::SharedVarMap;
 
 /// Target companion heap page size for freshly materialized variable-length payloads (~256 KiB).
 const VAR_HEAP_PAGE_BYTES: usize = 256 * 1024;
 
-const _: () = assert!(std::mem::size_of::<BinaryView>() == 16);
-
-pub(crate) type VarHeapBuilder = TupleArena<StringBuffer>;
-pub(crate) type VariantHeapBuilder = TupleArena<Vec<u8>>;
-
-/// Zero-copy `StringBuffer` mapping for one `(batch, slot)` variable-length column.
-/// `Some((mapping, identity))` means out-of-line `StringView`s reuse pre-registered
-/// shared `StringBuffer`s by remapping `buf_idx` without copying any string bytes.
-pub(crate) struct SharedVarMap {
-    pub(crate) mapping: Vec<u32>,
-    pub(crate) identity: bool,
-}
-
 /// Sentinel flag in the top bit of `buf_idx` while worker-local freshly materialized
 /// buffers are pending rebase after `shared_var_count`.
-const LOCAL_VAR_BUF_FLAG: u32 = 1u32 << 31;
+pub(crate) const LOCAL_VAR_BUF_FLAG: u32 = 1u32 << 31;
+
+const _: () = assert!(std::mem::size_of::<BinaryView>() == 16);
 
 /// Row-index range inside a source `RowVector` batch.
 pub(crate) enum SrcRows<'a> {
@@ -75,74 +64,10 @@ impl SrcRows<'_> {
     }
 }
 
-type SharedVarRegistration = (Vec<StringBuffer>, Vec<Vec<Option<SharedVarMap>>>);
-
-/// Pre-registers non-sparse `StringBuffer`s across all input batches so out-of-line
-/// `Utf8`/`Binary` views are packed zero-copy without duplicating string slabs.
-pub(crate) fn register_shared_var_buffers(
-    batches: &[RowVector],
-    kept_orig: &[usize],
-    layout: &TupleLayout,
-) -> exn::Result<SharedVarRegistration, ExecError> {
-    let num_batches = batches.len();
-    let num_slots = kept_orig.len();
-    if !layout.has_string_cols || num_batches == 0 {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    let mut backing: Vec<StringBuffer> = Vec::new();
-    let mut known: TableMap<(usize, usize), u32> = TableMap::default();
-    let mut register = |buffers: &[StringBuffer]| -> exn::Result<SharedVarMap, ExecError> {
-        let mut mapping = Vec::with_capacity(buffers.len());
-        let mut identity = true;
-        for (i, buf) in buffers.iter().enumerate() {
-            let id = match known.entry(buf.identity_key()) {
-                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    let id = u32::try_from(backing.len()).map_err(|_| {
-                        ExecError::overflow("Too many shared string buffers during tuple pack")
-                    })?;
-                    if (id & LOCAL_VAR_BUF_FLAG) != 0 {
-                        return Err(exn::Exn::new(ExecError::overflow(
-                            "Too many shared string buffers during tuple pack",
-                        )));
-                    }
-                    backing.push(buf.clone());
-                    *e.insert(id)
-                }
-            };
-            if id as usize != i {
-                identity = false;
-            }
-            mapping.push(id);
-        }
-        Ok(SharedVarMap { mapping, identity })
-    };
-
-    let mut maps: Vec<Vec<Option<SharedVarMap>>> = Vec::with_capacity(num_batches);
-    for batch in batches {
-        let active = batch.active_rows();
-        let filtered_sparse =
-            batch.selection.is_some() && active.saturating_mul(4) < batch.num_rows;
-        let mut row_maps = Vec::with_capacity(num_slots);
-        for (slot, &orig) in kept_orig.iter().enumerate() {
-            if !matches!(layout.kinds[slot], ColKind::Utf8 | ColKind::Binary) {
-                row_maps.push(None);
-                continue;
-            }
-            let entry = shareable_var_buffers(&batch.columns[orig], active, filtered_sparse)
-                .map(&mut register)
-                .transpose()?;
-            row_maps.push(entry);
-        }
-        maps.push(row_maps);
-    }
-    Ok((backing, maps))
-}
-
-/// Column-slot geometry for packing one column into a build tuple page.
+/// Column-slot geometry for packing one column into a paged row block.
 #[derive(Clone, Copy)]
 pub(crate) struct PackColSpec {
-    pub(crate) kind: ColKind,
+    pub(crate) kind: RowColKind,
     pub(crate) col_idx: usize,
     pub(crate) col_offset: usize,
     pub(crate) row_width: usize,
@@ -154,12 +79,13 @@ pub(crate) struct PagePackDest<'a> {
     pub(crate) dst_page: &'a mut [u8],
     pub(crate) dst_row_start: usize,
     pub(crate) shared_var: Option<&'a SharedVarMap>,
-    pub(crate) var_heap: &'a mut VarHeapBuilder,
-    pub(crate) variant_heap: &'a mut VariantHeapBuilder,
+    pub(crate) var_heap: &'a mut TupleArena<StringBuffer>,
+    pub(crate) variant_heap: &'a mut TupleArena<Vec<u8>>,
     pub(crate) has_null: &'a mut bool,
 }
 
-/// Packs one column of `src_rows` into `dest.dst_page` starting at `dest.dst_row_start`.
+/// Packs one column of `src_rows` into `dest.dst_page` starting at `dest.dst_row_start`
+/// (setting the validity bit to 1 for non-null rows).
 pub(crate) fn pack_column_into_page(
     vec: &Vector,
     col: PackColSpec,
@@ -197,8 +123,8 @@ pub(crate) fn pack_column_into_page(
             } = dest;
             let dst_page: &mut [u8] = dst_page;
             let dst_row_start = *dst_row_start;
-            let var_heap: &mut VarHeapBuilder = var_heap;
-            let variant_heap: &mut VariantHeapBuilder = variant_heap;
+            let var_heap: &mut TupleArena<StringBuffer> = var_heap;
+            let variant_heap: &mut TupleArena<Vec<u8>> = variant_heap;
             let has_null: &mut bool = has_null;
             let val = cv.value();
             if val.is_null() {
@@ -208,44 +134,44 @@ pub(crate) fn pack_column_into_page(
             let base = dst_row_start * row_width;
             let tag_mask = if tag_local_var { LOCAL_VAR_BUF_FLAG } else { 0 };
             match (kind, val) {
-                (ColKind::Null, _) => {
+                (RowColKind::Null, _) => {
                     *has_null = true;
                 }
-                (ColKind::Utf8, ScalarValue::Utf8(s)) => {
+                (RowColKind::Utf8, ScalarValue::Utf8(s)) => {
                     let view =
                         var_heap.push_tagged_view(s.as_bytes(), VAR_HEAP_PAGE_BYTES, tag_mask)?;
                     for k in 0..count {
                         let slot = &mut dst_page[base + k * row_width..base + (k + 1) * row_width];
-                        set_valid_bit(slot, col_idx);
+                        set_bit(slot, col_idx);
                         write_string_view_at(slot, col_offset, view);
                     }
                 }
-                (ColKind::Binary, ScalarValue::Binary(b)) => {
+                (RowColKind::Binary, ScalarValue::Binary(b)) => {
                     let view =
                         var_heap.push_tagged_view(b.as_slice(), VAR_HEAP_PAGE_BYTES, tag_mask)?;
                     for k in 0..count {
                         let slot = &mut dst_page[base + k * row_width..base + (k + 1) * row_width];
-                        set_valid_bit(slot, col_idx);
+                        set_bit(slot, col_idx);
                         write_string_view_at(slot, col_offset, view);
                     }
                 }
-                (ColKind::Variant, ScalarValue::Variant(v)) => {
+                (RowColKind::Variant, ScalarValue::Variant(v)) => {
                     let loc = variant_heap.push_bytes(v.as_bytes(), VAR_HEAP_PAGE_BYTES)?;
                     for k in 0..count {
                         let slot = &mut dst_page[base + k * row_width..base + (k + 1) * row_width];
-                        set_valid_bit(slot, col_idx);
+                        set_bit(slot, col_idx);
                         write_variant_ref(slot, col_offset, loc);
                     }
                 }
                 _ => {
                     let Some(word) = fixed_scalar_raw_word(kind, val) else {
                         return Err(exn::Exn::new(ExecError::type_mismatch(
-                            "Constant scalar type mismatch during hash join tuple pack",
+                            "Constant scalar type mismatch during tuple page pack",
                         )));
                     };
                     for k in 0..count {
                         let slot = &mut dst_page[base + k * row_width..base + (k + 1) * row_width];
-                        set_valid_bit(slot, col_idx);
+                        set_bit(slot, col_idx);
                         write_fixed_word(slot, col_offset, kind, word);
                     }
                 }
@@ -280,8 +206,8 @@ fn pack_flat_into_page(
     let dst_page: &mut [u8] = dst_page;
     let dst_row_start = *dst_row_start;
     let shared_var = *shared_var;
-    let var_heap: &mut VarHeapBuilder = var_heap;
-    let variant_heap: &mut VariantHeapBuilder = variant_heap;
+    let var_heap: &mut TupleArena<StringBuffer> = var_heap;
+    let variant_heap: &mut TupleArena<Vec<u8>> = variant_heap;
     let has_null: &mut bool = has_null;
     let base = dst_row_start * row_width;
     let val_nulls = flat.nulls();
@@ -380,21 +306,14 @@ fn pack_flat_into_page(
                             pos += row_width;
                         });
                     } else {
-                        let mapping = &sv_map.mapping;
                         for_each_src_row!(|_k, r| {
-                            let mut view: StringView = $extract(vslice[r]);
-                            if !view.is_inline() {
-                                let (id, _) = view.out_of_line_loc();
-                                view.set_buf_idx(mapping[id as usize]);
-                            }
+                            let view = sv_map.remap_view($extract(vslice[r]));
                             dst_page[pos + bit_byte] |= bit_mask;
                             write_string_view_at(dst_page, pos + col_offset, view);
                             pos += row_width;
                         });
                     }
                 } else {
-                    let mapping = &sv_map.mapping;
-                    let identity = sv_map.identity;
                     for_each_src_row!(|_k, r| {
                         if dict_nulls.is_some_and(|bm| !bm.is_set(r)) {
                             *has_null = true;
@@ -407,11 +326,7 @@ fn pack_flat_into_page(
                             pos += row_width;
                             continue;
                         }
-                        let mut view: StringView = $extract(vslice[vi]);
-                        if !identity && !view.is_inline() {
-                            let (id, _) = view.out_of_line_loc();
-                            view.set_buf_idx(mapping[id as usize]);
-                        }
+                        let view = sv_map.remap_view($extract(vslice[vi]));
                         dst_page[pos + bit_byte] |= bit_mask;
                         write_string_view_at(dst_page, pos + col_offset, view);
                         pos += row_width;
@@ -449,10 +364,10 @@ fn pack_flat_into_page(
     }
 
     match (kind, flat) {
-        (ColKind::Null, _) => {
+        (RowColKind::Null, _) => {
             *has_null = true;
         }
-        (ColKind::Boolean, FlatVector::Boolean { values, .. }) => {
+        (RowColKind::Boolean, FlatVector::Boolean { values, .. }) => {
             let mut pos = base;
             for_each_src_row!(|_k, r| {
                 if dict_nulls.is_some_and(|bm| !bm.is_set(r)) {
@@ -471,48 +386,48 @@ fn pack_flat_into_page(
                 pos += row_width;
             });
         }
-        (ColKind::Int8, FlatVector::Int8 { values, .. }) => {
+        (RowColKind::Int8, FlatVector::Int8 { values, .. }) => {
             pack_primitive!(values.as_slice(), 1);
         }
-        (ColKind::Int16, FlatVector::Int16 { values, .. }) => {
+        (RowColKind::Int16, FlatVector::Int16 { values, .. }) => {
             pack_primitive!(values.as_slice(), 2);
         }
-        (ColKind::Int32, FlatVector::Int32 { values, .. })
-        | (ColKind::Date32, FlatVector::Date32 { values, .. }) => {
+        (RowColKind::Int32, FlatVector::Int32 { values, .. })
+        | (RowColKind::Date32, FlatVector::Date32 { values, .. }) => {
             pack_primitive!(values.as_slice(), 4);
         }
-        (ColKind::Int64, FlatVector::Int64 { values, .. })
-        | (ColKind::TimestampMicros, FlatVector::TimestampMicros { values, .. }) => {
+        (RowColKind::Int64, FlatVector::Int64 { values, .. })
+        | (RowColKind::TimestampMicros, FlatVector::TimestampMicros { values, .. }) => {
             pack_primitive!(values.as_slice(), 8);
         }
-        (ColKind::UInt8, FlatVector::UInt8 { values, .. }) => {
+        (RowColKind::UInt8, FlatVector::UInt8 { values, .. }) => {
             pack_primitive!(values.as_slice(), 1);
         }
-        (ColKind::UInt16, FlatVector::UInt16 { values, .. }) => {
+        (RowColKind::UInt16, FlatVector::UInt16 { values, .. }) => {
             pack_primitive!(values.as_slice(), 2);
         }
-        (ColKind::UInt32, FlatVector::UInt32 { values, .. }) => {
+        (RowColKind::UInt32, FlatVector::UInt32 { values, .. }) => {
             pack_primitive!(values.as_slice(), 4);
         }
-        (ColKind::UInt64, FlatVector::UInt64 { values, .. }) => {
+        (RowColKind::UInt64, FlatVector::UInt64 { values, .. }) => {
             pack_primitive!(values.as_slice(), 8);
         }
-        (ColKind::Float32, FlatVector::Float32 { values, .. }) => {
+        (RowColKind::Float32, FlatVector::Float32 { values, .. }) => {
             pack_primitive!(values.as_slice(), 4);
         }
-        (ColKind::Float64, FlatVector::Float64 { values, .. }) => {
+        (RowColKind::Float64, FlatVector::Float64 { values, .. }) => {
             pack_primitive!(values.as_slice(), 8);
         }
-        (ColKind::Decimal128 { .. }, FlatVector::Decimal128 { values, .. }) => {
+        (RowColKind::Decimal128 { .. }, FlatVector::Decimal128 { values, .. }) => {
             pack_primitive!(values.as_slice(), 16);
         }
-        (ColKind::Utf8, FlatVector::Utf8 { views, buffers, .. }) => {
+        (RowColKind::Utf8, FlatVector::Utf8 { views, buffers, .. }) => {
             pack_views!(views.as_slice(), buffers.as_slice(), |v: StringView| v);
         }
-        (ColKind::Binary, FlatVector::Binary { views, buffers, .. }) => {
+        (RowColKind::Binary, FlatVector::Binary { views, buffers, .. }) => {
             pack_views!(views.as_slice(), buffers.as_slice(), |v: BinaryView| v.0);
         }
-        (ColKind::Variant, FlatVector::Variant { slices, arena, .. }) => {
+        (RowColKind::Variant, FlatVector::Variant { slices, arena, .. }) => {
             let sslice = slices.as_slice();
             let arena_bytes = arena.as_slice();
             let mut pos = base;
@@ -537,18 +452,37 @@ fn pack_flat_into_page(
         }
         _ => {
             return Err(exn::Exn::new(ExecError::type_mismatch(
-                "Flat vector type mismatch during hash join tuple pack",
+                "Flat vector type mismatch during tuple page pack",
             )));
         }
     }
     Ok(())
 }
 
+/// Rebases out-of-line 16-byte `StringView` descriptors in one fixed-first row slot
+/// (where a set bitmap bit marks NULL) by `var_base`.
+#[inline]
+pub(crate) fn rebase_row_slot_views(slot: &mut [u8], layout: &RowSlotLayout, var_base: u32) {
+    if var_base == 0 || !layout.has_var_cols() {
+        return;
+    }
+    for &col in &layout.var_cols {
+        if !read_bit(slot, col) {
+            let off = layout.col_offsets[col];
+            let view = read_string_view_at(slot, off);
+            if !view.is_inline() {
+                write_string_view_at(slot, off, rebase_string_view(view, var_base));
+            }
+        }
+    }
+}
+
 /// Adjusts freshly materialized worker-local `StringView` buffer indices (tagged with
-/// `LOCAL_VAR_BUF_FLAG`) and `Variant` arena indices after merging worker outputs.
+/// `LOCAL_VAR_BUF_FLAG`) and 12-byte `Variant` arena indices after merging worker outputs.
 pub(crate) fn rebase_local_page_heaps(
     pages: &mut [Vec<u8>],
-    layout: &TupleLayout,
+    layout: &RowSlotLayout,
+    row_width: usize,
     has_local_var: bool,
     var_base: u32,
     variant_base: u32,
@@ -562,7 +496,8 @@ pub(crate) fn rebase_local_page_heaps(
             .iter()
             .enumerate()
             .filter_map(|(c, k)| {
-                matches!(k, ColKind::Utf8 | ColKind::Binary).then_some((c, layout.col_offsets[c]))
+                matches!(k, RowColKind::Utf8 | RowColKind::Binary)
+                    .then_some((c, layout.col_offsets[c]))
             })
             .collect()
     } else {
@@ -574,17 +509,16 @@ pub(crate) fn rebase_local_page_heaps(
             .iter()
             .enumerate()
             .filter_map(|(c, k)| {
-                matches!(k, ColKind::Variant).then_some((c, layout.col_offsets[c]))
+                matches!(k, RowColKind::Variant).then_some((c, layout.col_offsets[c]))
             })
             .collect()
     } else {
         Vec::new()
     };
-    let rw = layout.geom.row_width;
     for page in pages {
-        for slot in page.chunks_exact_mut(rw) {
+        for slot in page.chunks_exact_mut(row_width) {
             for &(col, off) in &var_cols {
-                if is_valid_bit(slot, col) {
+                if read_bit(slot, col) {
                     let mut view = read_string_view_at(slot, off);
                     if !view.is_inline() {
                         let (buf_idx, _) = view.out_of_line_loc();
@@ -596,7 +530,7 @@ pub(crate) fn rebase_local_page_heaps(
                 }
             }
             for &(col, off) in &variant_cols {
-                if is_valid_bit(slot, col) {
+                if read_bit(slot, col) {
                     rebase_variant_ref(slot, off, variant_base);
                 }
             }

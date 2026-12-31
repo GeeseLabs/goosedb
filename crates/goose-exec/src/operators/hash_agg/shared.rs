@@ -25,8 +25,8 @@
 //! core (zero mutexes, zero cross-core cache-line migration, zero D-way hash table merge),
 //! emitted immediately, and dropped to keep peak memory low.
 
-pub mod finalize;
-pub mod stage;
+pub(crate) mod finalize;
+pub(crate) mod stage;
 
 use std::sync::Weak;
 use std::sync::atomic::AtomicU64;
