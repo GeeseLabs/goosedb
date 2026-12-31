@@ -344,6 +344,7 @@ fn relational_primitives_open_addr_and_segmented_reduce() {
         lo: vec![rkeys, rhashes, [10; TILE_LANES], unsigned],
         hi: vec![[0; TILE_LANES]; 4],
         valid: vec![u64::MAX, u64::MAX, u64::MAX, 0x7777_7777_7777_7770],
+        dec64_bound: vec![u64::MAX; 4],
     };
     let schema = Schema::from_fields([
         Field::new("i", DataType::Int64, false),
@@ -426,6 +427,7 @@ fn grouped_tile_retries_colliding_keys_and_null_once_after_refusal() {
         lo: vec![std::array::from_fn(|i| i as u64), [u64::MAX; TILE_LANES]],
         hi: vec![[0; TILE_LANES]; 2],
         valid: vec![!2, u64::MAX],
+        dec64_bound: vec![u64::MAX; 2],
     };
     let input = TileGroupInput {
         arg_regs: &[None],

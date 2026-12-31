@@ -52,6 +52,7 @@ enum Groups<'a> {
         lanes: &'a [u8],
         gids: &'a [u32],
         mask: u64,
+        ordered: bool,
     },
     Runs {
         lanes: &'a [u8],
@@ -84,7 +85,9 @@ impl Groups<'_> {
     fn count(self, counts: &mut [u64], valid: u64, tile: &mut TileReductions) {
         match self {
             Self::Global(mask) => counts[0] += u64::from((mask & valid).count_ones()),
-            Self::Scatter { lanes, gids, mask } => {
+            Self::Scatter {
+                lanes, gids, mask, ..
+            } => {
                 if mask & valid != mask {
                     for (&lane, &g) in lanes.iter().zip(gids) {
                         counts[g as usize] += (valid >> lane) & 1;
@@ -195,7 +198,9 @@ impl Groups<'_> {
                 values[0] = value[0];
                 aux[0] = state[0];
             }
-            Self::Scatter { lanes, gids, mask } => {
+            Self::Scatter {
+                lanes, gids, mask, ..
+            } => {
                 if mask & valid == mask {
                     for (&lane, &g) in lanes.iter().zip(gids) {
                         step(values, aux, g as usize, lane as usize);
@@ -321,12 +326,13 @@ impl TileReductions {
     fn scatter_add(
         lanes: &[u8],
         gids: &[u32],
+        ordered: bool,
         counts: &mut Option<[u8; SMALL_GROUP_LIMIT]>,
         mut add: impl FnMut(usize, usize, usize),
     ) {
         if counts.is_none() {
             let mut c = [0u8; SMALL_GROUP_LIMIT];
-            if ordered_tile(lanes) {
+            if ordered {
                 for (pos, &g) in (0..TILE_LANES).zip(gids) {
                     let g = g as usize;
                     c[g] += 1;
@@ -340,7 +346,7 @@ impl TileReductions {
                 }
             }
             *counts = Some(c);
-        } else if ordered_tile(lanes) {
+        } else if ordered {
             for (pos, &g) in (0..TILE_LANES).zip(gids) {
                 add(g as usize, pos, pos);
             }
@@ -363,18 +369,28 @@ impl TileReductions {
         let valid = regs.valid[reg];
         let lo = &regs.lo[reg];
         let hi = &regs.hi[reg];
+        let bound = regs.dec64_bound[reg];
+        let is_dec64 = (bound as i64) >= 0;
         // Bound the sum of absolute coefficients in any group by i64::MAX.
         // LIMIT is a low-bit mask. Fold all excess bits for a vectorizable test.
         const LIMIT: u64 = i64::MAX as u64 / TILE_LANES as u64;
         const { assert!(TILE_LANES.is_power_of_two()) }
         let excess = |lane: usize| {
             let word = lo[lane] as i64;
-            ((hi[lane] ^ (word >> 63)) as u64) | (word.unsigned_abs() & !LIMIT)
+            let hi_diff = if is_dec64 {
+                0
+            } else {
+                (hi[lane] ^ (word >> 63)) as u64
+            };
+            hi_diff | (word.unsigned_abs() & !LIMIT)
         };
-        // A genuinely wide column often needs only its first coefficient
-        // to reject the narrow loop. Keep the full proof vectorizable.
-        let dense_small =
-            || excess(0) == 0 && (0..TILE_LANES).fold(0u64, |bits, lane| bits | excess(lane)) == 0;
+        // O(1) proof from the tile's `dec64_bound`; only fall back to lane scanning when the
+        // coarse bound exceeds `LIMIT` (`2^57 - 1`).
+        let dense_small = || {
+            bound <= LIMIT
+                || (excess(0) == 0
+                    && (0..TILE_LANES).fold(0u64, |bits, lane| bits | excess(lane)) == 0)
+        };
         if let Some(g) = groups.dense_group(valid) {
             if let Some(delta) = self.single.get(reg) {
                 return delta.try_commit(state, g, &[TILE_LANES as u8]);
@@ -384,7 +400,11 @@ impl TileReductions {
             } else {
                 // Each limb sum fits in i128. Reduce them independently and
                 // propagate the carry from the unsigned low words only once.
-                let upper = Wide128::from_i128(sum_wide_slice(hi, i128::from));
+                let upper = if is_dec64 {
+                    Wide128::from_i128(sum_wide_slice(lo, |v| i128::from((v as i64) >> 63)))
+                } else {
+                    Wide128::from_i128(sum_wide_slice(hi, i128::from))
+                };
                 let mut total = Wide192 {
                     lo: 0,
                     mid: upper.lo,
@@ -400,7 +420,13 @@ impl TileReductions {
             return committed;
         }
 
-        let Groups::Scatter { lanes, gids, mask } = groups else {
+        let Groups::Scatter {
+            lanes,
+            gids,
+            mask,
+            ordered,
+        } = groups
+        else {
             return false;
         };
         let num_groups = match state {
@@ -418,7 +444,9 @@ impl TileReductions {
                 &self.counts.as_ref().expect("counted scatter")[..num_groups],
             );
         }
-        let fits = if lanes.len() == TILE_LANES {
+        let fits = if bound <= LIMIT {
+            true
+        } else if lanes.len() == TILE_LANES {
             dense_small()
         } else {
             lanes.iter().all(|&lane| excess(lane as usize) == 0)
@@ -427,18 +455,20 @@ impl TileReductions {
             return false;
         }
         let delta = if fits {
-            let mut partials = [[0i64; SMALL_GROUP_LIMIT]; PARTIALS];
-            Self::scatter_add(lanes, gids, &mut self.counts, |g, lane, pos| {
-                partials[pos % PARTIALS][g] += lo[lane] as i64;
+            let mut partials = [[0i64; PARTIALS]; SMALL_GROUP_LIMIT];
+            Self::scatter_add(lanes, gids, ordered, &mut self.counts, |g, lane, pos| {
+                partials[g][pos & (PARTIALS - 1)] += lo[lane] as i64;
             });
-            DecimalDelta::Narrow(std::array::from_fn(|g| partials.iter().map(|p| p[g]).sum()))
+            let mut collapsed = [0i64; SMALL_GROUP_LIMIT];
+            for g in 0..num_groups {
+                let p = partials[g];
+                collapsed[g] = p[0] + p[1] + p[2] + p[3];
+            }
+            DecimalDelta::Narrow(collapsed)
         } else {
             let mut sums = [Wide192::ZERO; SMALL_GROUP_LIMIT];
-            Self::scatter_add(lanes, gids, &mut self.counts, |g, lane, _| {
-                sums[g].add_wide128(Wide128 {
-                    lo: lo[lane],
-                    hi: hi[lane],
-                });
+            Self::scatter_add(lanes, gids, ordered, &mut self.counts, |g, lane, _| {
+                sums[g].add_wide128(regs.wide_lane(reg, lane));
             });
             DecimalDelta::Wide(sums)
         };
@@ -481,10 +511,7 @@ fn reduce(
             continue;
         }
         let lo = &regs.lo[r];
-        let decimal = |lane: usize| Wide128 {
-            lo: lo[lane],
-            hi: regs.hi[r][lane],
-        };
+        let decimal = |lane: usize| regs.wide_lane(r, lane);
         match col {
             TypedAccCol::SumI64 { sums, has_val } => {
                 if matches!(columns.specs[index].output_type, DataType::UInt64) {
@@ -602,6 +629,7 @@ pub fn global_reduce(
 }
 
 /// Scatter active lane values to their matching group IDs.
+#[cfg(feature = "test-utils")]
 #[inline]
 pub fn scatter_agg(
     accs: &mut ColumnarAccs,
@@ -615,12 +643,56 @@ pub fn scatter_agg(
     if lanes.is_empty() {
         return;
     }
+    let ordered = ordered_tile(lanes);
     let mask = if lanes.len() == TILE_LANES {
         u64::MAX
     } else {
         lanes.iter().fold(0u64, |mask, &lane| mask | (1u64 << lane))
     };
-    reduce(accs, arg_regs, regs, Groups::Scatter { lanes, gids, mask });
+    reduce(
+        accs,
+        arg_regs,
+        regs,
+        Groups::Scatter {
+            lanes,
+            gids,
+            mask,
+            ordered,
+        },
+    );
+}
+
+#[inline]
+pub(crate) fn scatter_agg_ordered(
+    accs: &mut ColumnarAccs,
+    arg_regs: &[Option<Reg>],
+    regs: &TileRegisterFile,
+    lanes: &[u8],
+    gids: &[u32],
+    ordered: bool,
+) {
+    debug_assert_eq!(lanes.len(), gids.len());
+    debug_assert!(lanes.len() <= TILE_LANES);
+    if lanes.is_empty() {
+        return;
+    }
+    let full_ordered = ordered && lanes.len() == TILE_LANES;
+    let mask = if full_ordered {
+        u64::MAX
+    } else {
+        lanes.iter().fold(0u64, |mask, &lane| mask | (1u64 << lane))
+    };
+    reduce(
+        accs,
+        arg_regs,
+        regs,
+        Groups::Scatter {
+            lanes,
+            gids,
+            mask,
+            ordered: full_ordered,
+        },
+    );
 }
 
 /// Output of [`segmented_reduce_64`] over one contiguous-key run segment.
@@ -865,7 +937,15 @@ pub fn ingest_tile_grouped_64<E>(
             admit,
         )?;
     }
-    scatter_agg(&mut table.accs, arg_regs, regs, &lanes[..n], &gids[..n]);
+    let ordered = n == TILE_LANES && active_mask == u64::MAX;
+    scatter_agg_ordered(
+        &mut table.accs,
+        arg_regs,
+        regs,
+        &lanes[..n],
+        &gids[..n],
+        ordered,
+    );
     Ok(())
 }
 
@@ -901,10 +981,7 @@ pub fn ingest_tile_grouped_128<E>(
     if active_mask == u64::MAX && tile_len == TILE_LANES {
         for i in 0..TILE_LANES {
             lanes[i] = i as u8;
-            tile_keys[i] = Wide128 {
-                lo: regs.lo[kr][i],
-                hi: regs.hi[kr][i],
-            };
+            tile_keys[i] = regs.wide_lane(kr, i);
             tile_hashes[i] = regs.lo[hr][i];
         }
         n = TILE_LANES;
@@ -917,10 +994,7 @@ pub fn ingest_tile_grouped_128<E>(
         while m != 0 {
             let lane = m.trailing_zeros() as usize;
             lanes[n] = lane as u8;
-            tile_keys[n] = Wide128 {
-                lo: regs.lo[kr][lane],
-                hi: regs.hi[kr][lane],
-            };
+            tile_keys[n] = regs.wide_lane(kr, lane);
             tile_hashes[n] = regs.lo[hr][lane];
             if let Some(kv) = key_valid {
                 if ((kv >> lane) & 1) != 0 {
@@ -944,6 +1018,14 @@ pub fn ingest_tile_grouped_128<E>(
         &mut gids[..n],
         admit,
     )?;
-    scatter_agg(&mut table.accs, arg_regs, regs, &lanes[..n], &gids[..n]);
+    let ordered = active_mask == u64::MAX && tile_len == TILE_LANES;
+    scatter_agg_ordered(
+        &mut table.accs,
+        arg_regs,
+        regs,
+        &lanes[..n],
+        &gids[..n],
+        ordered,
+    );
     Ok(())
 }

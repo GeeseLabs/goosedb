@@ -266,9 +266,8 @@ pub(crate) fn execute_standard_grouping(
     let single_bare_int_key = matches!(agg_exec.group_exprs.as_slice(), [Expr::Column { .. }])
         && agg_exec.key_types.first().is_some_and(integral_group_key);
     let skip_primitives = tail_start == steps.len()
-        && (single_bare_int_key
-            || agg_exec.allows_perfect_hash()
-            || agg_exec.has_grouped_fused_decimal_fast_path());
+        && !agg_exec.has_computed_decimal_agg()
+        && (single_bare_int_key || agg_exec.allows_perfect_hash());
     let fused_plan = if skip_primitives {
         None
     } else {

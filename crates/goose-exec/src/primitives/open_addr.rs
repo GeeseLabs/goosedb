@@ -438,6 +438,46 @@ pub fn open_addr_probe<K: Copy + Eq + Default>(
     debug_assert!(state.hashes_store.len() >= state.max_groups as usize);
 
     let start_groups = *state.num_groups;
+    if input.valid_mask.is_none() {
+        let mask = state.slots.len() - 1;
+        for (i, out) in out_gids[..n].iter_mut().enumerate() {
+            let hash = input.hashes[i];
+            let key = input.keys[i];
+            let first = hash as usize & mask;
+            let entry = state.slots[first];
+            if entry != EMPTY_SLOT && state.keys_store[entry as usize] == key {
+                *out = entry;
+                continue;
+            }
+            match key_slot(state.slots, state.keys_store, hash, &key) {
+                Ok(gid) => {
+                    *out = gid;
+                    continue;
+                }
+                Err(pos) => {
+                    let gid = *state.num_groups;
+                    if gid >= state.max_groups {
+                        return ProbeOutcome {
+                            processed: i,
+                            inserted: gid - start_groups,
+                            needs_grow: true,
+                        };
+                    }
+                    *state.num_groups = gid + 1;
+                    state.slots[pos] = gid;
+                    state.keys_store[gid as usize] = key;
+                    state.hashes_store[gid as usize] = hash;
+                    *out = gid;
+                }
+            }
+        }
+        return ProbeOutcome {
+            processed: n,
+            inserted: *state.num_groups - start_groups,
+            needs_grow: false,
+        };
+    }
+
     for (i, out) in out_gids[..n].iter_mut().enumerate() {
         let is_null = input.valid_mask.is_some_and(|bits| (bits >> i) & 1 == 0);
         let pos = if is_null {

@@ -317,7 +317,6 @@ pub(crate) fn materialize_reg_lanes(
         (!all_valid).then(|| Bitmap::from_raw_words(AlignedBuffer::from_slice(&[packed_valid]), k));
 
     let lo = &regs.lo[r];
-    let hi = &regs.hi[r];
     let flat = match arg.data_type {
         DataType::Boolean => {
             let bits = lo[0];
@@ -381,11 +380,7 @@ pub(crate) fn materialize_reg_lanes(
         DataType::Decimal(precision, scale) => FlatVector::Decimal128 {
             values: AlignedBuffer::from_fn(k, |i| {
                 let l = lanes[i] as usize;
-                Wide128 {
-                    lo: lo[l],
-                    hi: hi[l],
-                }
-                .to_i128()
+                regs.wide_lane(r, l).to_i128()
             }),
             precision,
             scale,
@@ -439,7 +434,12 @@ pub(crate) fn scatter_vec_to_reg(
         let sv = cv.value();
         if sv.is_null() {
             regs.valid[d] = 0;
-            regs.lo[d][0] = 0;
+            if dst_lane_ty == LaneType::Wide128 {
+                regs.lo[d][..tile_len].fill(0);
+                regs.dec64_bound[d] = 0;
+            } else {
+                regs.lo[d][0] = 0;
+            }
             return Ok(());
         }
         regs.valid[d] = active_mask;
@@ -510,6 +510,7 @@ pub(crate) fn scatter_vec_to_reg(
                     regs.lo[d][l] = w.lo;
                     regs.hi[d][l] = w.hi;
                 }
+                regs.mark_wide(d);
             }
             LaneType::Vector => unreachable!("handled above"),
         }
@@ -621,6 +622,7 @@ pub(crate) fn scatter_vec_to_reg(
                     regs.hi[d][l] = w.hi;
                 }
             }
+            regs.mark_wide(d);
         }
         LaneType::Vector => unreachable!("handled above"),
     }

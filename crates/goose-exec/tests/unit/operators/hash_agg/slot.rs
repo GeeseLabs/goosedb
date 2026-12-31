@@ -427,6 +427,7 @@ mod slot_tests {
             lo: vec![values],
             hi: vec![[0; TILE_LANES]],
             valid: vec![0b01_1111],
+            dec64_bound: vec![u64::MAX],
         };
         scatter_agg(
             &mut packed,

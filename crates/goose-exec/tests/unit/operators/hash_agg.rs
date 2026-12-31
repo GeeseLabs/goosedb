@@ -16,7 +16,6 @@ mod approx_quantile;
 mod count_distinct;
 mod exec;
 mod filtered;
-mod fused_decimal;
 mod moments;
 mod numeric;
 mod ordered;

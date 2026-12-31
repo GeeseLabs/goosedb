@@ -218,7 +218,6 @@ mod tests {
                 .to_vec(),
         );
         let p = PreparedArguments::compile_with_schema(&specs, false, Some(&schema)).unwrap();
-        assert!(p.fused_decimal_plan(&specs).is_some());
         let batch = RowVector::new(schema, vec![Vector::new_constant(250i64.into(), 1)]).unwrap();
         let args = arguments_for_execution(&specs, &batch, Some(&p), true).unwrap();
         assert!(

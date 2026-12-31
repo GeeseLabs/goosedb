@@ -70,8 +70,6 @@ fast_paths! {
     /// ROLLUP reuses an already grouped input for its finest level.
     AggRollupGroupedInput => "agg-rollup-grouped-input",
 
-    /// Fused single-pass decimal SUM/AVG/COUNT(*) for at most 16 groups.
-    AggFusedDecimal => "agg-fused-decimal",
     /// Multi-driver high-cardinality grouping through lock-free radix partitions.
     AggRadix => "agg-radix",
     /// Two dictionary-encoded keys grouped by code pair.

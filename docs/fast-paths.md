@@ -63,9 +63,8 @@ These run inside `HashAggExec` (`operators/hash_agg/`). The generic path is the 
 
 | Id | Selection point | Selected when | Generic path when off | TPC-H / TPC-DS |
 | --- | --- | --- | --- | --- |
-| `agg-fused-decimal` | `crates/goose-exec/src/operators/hash_agg/exec.rs:1785,1802,1827` | Every aggregate is SUM/AVG of a decimal product form or COUNT(*), there are at most 16 groups, and the state is global or keyed by two dictionary columns. | Evaluate arguments, then update each accumulator. | Observed: TPC-H Q19. SF5 Parquet: TPC-H Q01, Q19. |
 | `agg-radix` | `crates/goose-exec/src/operators/hash_agg/exec.rs:792,1542,1632` | Several drivers group on many distinct keys: at least 75% of rows start a group, or memory runs short. | Per-driver partitioned tables merged at the end. | SF5 Parquet: TPC-H Q11, Q13; 23 TPC-DS queries. |
-| `agg-dictionary-pairs` | `crates/goose-exec/src/operators/hash_agg/exec.rs:1198,1203` | Two dictionary-encoded keys with at most 64 code pairs. | Hash both keys. | SF5 Parquet: TPC-H Q01 when `agg-fused-decimal` is disabled. |
+| `agg-dictionary-pairs` | `crates/goose-exec/src/operators/hash_agg/exec.rs:1198,1203` | Two dictionary-encoded keys with at most 64 code pairs. | Hash both keys. | SF5 Parquet: fallback when `FusedAggPlan` is not selected. |
 | `agg-run-collapse` | `crates/goose-exec/src/operators/hash_agg/exec/ingest.rs:1230,1243` | One integer group key whose adjacent rows repeat enough to halve a batch of at least 32 rows, with only integer or narrow decimal SUM, MIN and MAX. | Hash and update every row. | Observed: TPC-H Q18. |
 
 ### Joins

@@ -18,7 +18,9 @@ use crate::primitives::key_pack::KeyPackLayout;
 use crate::primitives::lane_ir::KernelErrorKind;
 use crate::primitives::lane_ir::LaneType;
 use crate::primitives::lane_ir::TILE_LANES;
+use crate::primitives::lane_ir::TileRegisterFile;
 use crate::primitives::lane_ir::TileSlice;
+use crate::primitives::lane_ir::WIDE_DEC64_BOUND;
 use crate::primitives::lane_ir::eval::TileErrors;
 use crate::primitives::lane_ir::tile_mask_for_len;
 use crate::primitives::span::ColumnKind;
@@ -32,24 +34,39 @@ pub(crate) unsafe fn load_col_tile(
     span: &ColumnSpan,
     ty: LaneType,
     slice: TileSlice<'_>,
-    dst_lo: &mut [u64; TILE_LANES],
-    dst_hi: &mut [i64; TILE_LANES],
-    dst_valid: &mut u64,
+    batch_dec64_bound: u64,
+    regs: &mut TileRegisterFile,
+    dst_reg: usize,
 ) {
+    let dst_lo = &mut regs.lo[dst_reg];
+    let dst_hi = &mut regs.hi[dst_reg];
+    let dst_valid = &mut regs.valid[dst_reg];
+    let dst_dec64_bound = &mut regs.dec64_bound[dst_reg];
+    let known_dec64 = (batch_dec64_bound as i64) >= 0;
     let TileSlice {
         sel,
         base_idx,
         tile_len,
         active_mask,
     } = slice;
-    let full_mask = tile_mask_for_len(tile_len) & active_mask;
+    let tile_mask = tile_mask_for_len(tile_len);
+    let full_mask = tile_mask & active_mask;
     if span.is_all_null() {
         *dst_valid = 0;
-        dst_lo[0] = 0;
+        if ty == LaneType::Wide128 {
+            dst_lo[..tile_len].fill(0);
+            *dst_dec64_bound = 0;
+        } else {
+            dst_lo[0] = 0;
+        }
         return;
     }
     let Some(kind) = span.kind_enum() else {
         *dst_valid = 0;
+        if ty == LaneType::Wide128 {
+            dst_lo[..tile_len].fill(0);
+            *dst_dec64_bound = 0;
+        }
         return;
     };
 
@@ -68,8 +85,14 @@ pub(crate) unsafe fn load_col_tile(
                     let v = slot[0] as i64;
                     (v as u64, v >> 63)
                 };
+                let lo_i = lo as i64;
                 dst_lo[..tile_len].fill(lo);
-                dst_hi[..tile_len].fill(hi);
+                if hi == (lo_i >> 63) && lo_i != i64::MIN {
+                    *dst_dec64_bound = lo_i.unsigned_abs();
+                } else {
+                    dst_hi[..tile_len].fill(hi);
+                    *dst_dec64_bound = WIDE_DEC64_BOUND;
+                }
             }
             LaneType::F64 => {
                 let bits = if kind == ColumnKind::Float32 {
@@ -171,47 +194,187 @@ pub(crate) unsafe fn load_col_tile(
             (ColumnKind::Float64, LaneType::F64) => load_dict_typed!(u64, |v| v),
             (ColumnKind::Decimal64 | ColumnKind::Int64, LaneType::Wide128) => {
                 let val_ptr = span.aux as *const i64;
+                let all_valid = vmask == tile_mask;
+                if known_dec64 {
+                    if let Some(indices) = sel {
+                        for i in 0..tile_len {
+                            dst_lo[i] = if all_valid || ((vmask >> i) & 1) != 0 {
+                                let row = indices[base_idx + i] as usize;
+                                // SAFETY: `row < span.len` and `code < span.aux_len`.
+                                let code = unsafe { *idx_ptr.add(row) } as usize;
+                                unsafe { *val_ptr.add(code) as u64 }
+                            } else {
+                                0
+                            };
+                        }
+                    } else {
+                        // SAFETY: `base_idx + tile_len <= span.len`.
+                        let codes =
+                            unsafe { std::slice::from_raw_parts(idx_ptr.add(base_idx), tile_len) };
+                        if all_valid {
+                            for (i, &code) in codes.iter().enumerate() {
+                                // SAFETY: `HostBatchView` verified `code < span.aux_len`.
+                                dst_lo[i] = unsafe { *val_ptr.add(code as usize) as u64 };
+                            }
+                        } else {
+                            for (i, &code) in codes.iter().enumerate() {
+                                dst_lo[i] = if ((vmask >> i) & 1) != 0 {
+                                    // SAFETY: `HostBatchView` verified `code < span.aux_len`.
+                                    unsafe { *val_ptr.add(code as usize) as u64 }
+                                } else {
+                                    0
+                                };
+                            }
+                        }
+                    }
+                    *dst_dec64_bound = batch_dec64_bound;
+                    return;
+                }
+                let mut mag_or = 0u64;
                 if let Some(indices) = sel {
                     for i in 0..tile_len {
-                        let row = indices[base_idx + i] as usize;
-                        // SAFETY: `row < span.len` and `code < span.aux_len`.
-                        let code = unsafe { *idx_ptr.add(row) } as usize;
-                        let v = unsafe { *val_ptr.add(code) };
+                        let v = if all_valid || ((vmask >> i) & 1) != 0 {
+                            let row = indices[base_idx + i] as usize;
+                            // SAFETY: `row < span.len` and `code < span.aux_len`.
+                            let code = unsafe { *idx_ptr.add(row) } as usize;
+                            unsafe { *val_ptr.add(code) }
+                        } else {
+                            0
+                        };
                         dst_lo[i] = v as u64;
-                        dst_hi[i] = v >> 63;
+                        mag_or |= v.unsigned_abs();
                     }
                 } else {
                     // SAFETY: `base_idx + tile_len <= span.len`.
                     let codes =
                         unsafe { std::slice::from_raw_parts(idx_ptr.add(base_idx), tile_len) };
-                    for (i, &code) in codes.iter().enumerate() {
-                        // SAFETY: `HostBatchView` verified `code < span.aux_len`.
-                        let v = unsafe { *val_ptr.add(code as usize) };
-                        dst_lo[i] = v as u64;
-                        dst_hi[i] = v >> 63;
+                    if all_valid {
+                        for (i, &code) in codes.iter().enumerate() {
+                            // SAFETY: `HostBatchView` verified `code < span.aux_len`.
+                            let v = unsafe { *val_ptr.add(code as usize) };
+                            dst_lo[i] = v as u64;
+                            mag_or |= v.unsigned_abs();
+                        }
+                    } else {
+                        for (i, &code) in codes.iter().enumerate() {
+                            let v = if ((vmask >> i) & 1) != 0 {
+                                // SAFETY: `HostBatchView` verified `code < span.aux_len`.
+                                unsafe { *val_ptr.add(code as usize) }
+                            } else {
+                                0
+                            };
+                            dst_lo[i] = v as u64;
+                            mag_or |= v.unsigned_abs();
+                        }
                     }
+                }
+                if (mag_or as i64) >= 0 {
+                    *dst_dec64_bound = mag_or;
+                } else {
+                    for i in 0..tile_len {
+                        dst_hi[i] = (dst_lo[i] as i64) >> 63;
+                    }
+                    *dst_dec64_bound = WIDE_DEC64_BOUND;
                 }
             }
             (ColumnKind::Decimal128, LaneType::Wide128) => {
                 let val_ptr = span.aux as *const i128;
+                let all_valid = vmask == tile_mask;
+                if known_dec64 {
+                    if let Some(indices) = sel {
+                        for i in 0..tile_len {
+                            dst_lo[i] = if all_valid || ((vmask >> i) & 1) != 0 {
+                                let row = indices[base_idx + i] as usize;
+                                // SAFETY: `row < span.len` and `code < span.aux_len`.
+                                let code = unsafe { *idx_ptr.add(row) } as usize;
+                                unsafe { (*val_ptr.add(code) as i64) as u64 }
+                            } else {
+                                0
+                            };
+                        }
+                    } else {
+                        // SAFETY: `base_idx + tile_len <= span.len`.
+                        let codes =
+                            unsafe { std::slice::from_raw_parts(idx_ptr.add(base_idx), tile_len) };
+                        if all_valid {
+                            for (i, &code) in codes.iter().enumerate() {
+                                // SAFETY: `HostBatchView` verified `code < span.aux_len`.
+                                dst_lo[i] = unsafe { (*val_ptr.add(code as usize) as i64) as u64 };
+                            }
+                        } else {
+                            for (i, &code) in codes.iter().enumerate() {
+                                dst_lo[i] = if ((vmask >> i) & 1) != 0 {
+                                    // SAFETY: `HostBatchView` verified `code < span.aux_len`.
+                                    unsafe { (*val_ptr.add(code as usize) as i64) as u64 }
+                                } else {
+                                    0
+                                };
+                            }
+                        }
+                    }
+                    *dst_dec64_bound = batch_dec64_bound;
+                    return;
+                }
+                let mut wide_or = 0u64;
+                let mut mag_or = 0u64;
                 if let Some(indices) = sel {
                     for i in 0..tile_len {
-                        let row = indices[base_idx + i] as usize;
-                        // SAFETY: `row < span.len` and `code < span.aux_len`.
-                        let code = unsafe { *idx_ptr.add(row) } as usize;
-                        let w = Wide128::from_i128(unsafe { *val_ptr.add(code) });
+                        let w = if all_valid || ((vmask >> i) & 1) != 0 {
+                            let row = indices[base_idx + i] as usize;
+                            // SAFETY: `row < span.len` and `code < span.aux_len`.
+                            let code = unsafe { *idx_ptr.add(row) } as usize;
+                            Wide128::from_i128(unsafe { *val_ptr.add(code) })
+                        } else {
+                            Wide128::ZERO
+                        };
+                        let lo_i = w.lo as i64;
                         dst_lo[i] = w.lo;
-                        dst_hi[i] = w.hi;
+                        wide_or |= (w.hi ^ (lo_i >> 63)) as u64;
+                        mag_or |= lo_i.unsigned_abs();
+                    }
+                    if wide_or == 0 && (mag_or as i64) >= 0 {
+                        *dst_dec64_bound = mag_or;
+                    } else {
+                        for i in 0..tile_len {
+                            dst_hi[i] = if all_valid || ((vmask >> i) & 1) != 0 {
+                                let row = indices[base_idx + i] as usize;
+                                // SAFETY: `row < span.len` and `code < span.aux_len`.
+                                let code = unsafe { *idx_ptr.add(row) } as usize;
+                                Wide128::from_i128(unsafe { *val_ptr.add(code) }).hi
+                            } else {
+                                0
+                            };
+                        }
+                        *dst_dec64_bound = WIDE_DEC64_BOUND;
                     }
                 } else {
                     // SAFETY: `base_idx + tile_len <= span.len`.
                     let codes =
                         unsafe { std::slice::from_raw_parts(idx_ptr.add(base_idx), tile_len) };
                     for (i, &code) in codes.iter().enumerate() {
-                        // SAFETY: `HostBatchView` verified `code < span.aux_len`.
-                        let w = Wide128::from_i128(unsafe { *val_ptr.add(code as usize) });
+                        let w = if all_valid || ((vmask >> i) & 1) != 0 {
+                            // SAFETY: `HostBatchView` verified `code < span.aux_len`.
+                            Wide128::from_i128(unsafe { *val_ptr.add(code as usize) })
+                        } else {
+                            Wide128::ZERO
+                        };
+                        let lo_i = w.lo as i64;
                         dst_lo[i] = w.lo;
-                        dst_hi[i] = w.hi;
+                        wide_or |= (w.hi ^ (lo_i >> 63)) as u64;
+                        mag_or |= lo_i.unsigned_abs();
+                    }
+                    if wide_or == 0 && (mag_or as i64) >= 0 {
+                        *dst_dec64_bound = mag_or;
+                    } else {
+                        for (i, &code) in codes.iter().enumerate() {
+                            dst_hi[i] = if all_valid || ((vmask >> i) & 1) != 0 {
+                                // SAFETY: `HostBatchView` verified `code < span.aux_len`.
+                                Wide128::from_i128(unsafe { *val_ptr.add(code as usize) }).hi
+                            } else {
+                                0
+                            };
+                        }
+                        *dst_dec64_bound = WIDE_DEC64_BOUND;
                     }
                 }
             }
@@ -304,40 +467,181 @@ pub(crate) unsafe fn load_col_tile(
         (ColumnKind::Float32, LaneType::F64) => load_typed!(f32, |v| (v as f64).to_bits()),
         (ColumnKind::Decimal64 | ColumnKind::Int64, LaneType::Wide128) => {
             let base_ptr = span.data as *const i64;
+            let all_valid = vmask == tile_mask;
+            if known_dec64 {
+                if let Some(indices) = sel {
+                    for i in 0..tile_len {
+                        dst_lo[i] = if all_valid || ((vmask >> i) & 1) != 0 {
+                            let row = indices[base_idx + i] as usize;
+                            // SAFETY: Caller guarantees `row < span.len`.
+                            unsafe { *base_ptr.add(row) as u64 }
+                        } else {
+                            0
+                        };
+                    }
+                } else if all_valid {
+                    // SAFETY: Caller guarantees `base_idx + tile_len <= span.len`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            base_ptr.add(base_idx) as *const u64,
+                            dst_lo.as_mut_ptr(),
+                            tile_len,
+                        );
+                    }
+                } else {
+                    // SAFETY: Caller guarantees `base_idx + tile_len <= span.len`.
+                    let slice =
+                        unsafe { std::slice::from_raw_parts(base_ptr.add(base_idx), tile_len) };
+                    for i in 0..tile_len {
+                        dst_lo[i] = if ((vmask >> i) & 1) != 0 {
+                            slice[i] as u64
+                        } else {
+                            0
+                        };
+                    }
+                }
+                *dst_dec64_bound = batch_dec64_bound;
+                return;
+            }
+            let mut mag_or = 0u64;
             if let Some(indices) = sel {
                 for i in 0..tile_len {
-                    let row = indices[base_idx + i] as usize;
-                    // SAFETY: Caller guarantees `row < span.len`.
-                    let v = unsafe { *base_ptr.add(row) };
+                    let v = if all_valid || ((vmask >> i) & 1) != 0 {
+                        let row = indices[base_idx + i] as usize;
+                        // SAFETY: Caller guarantees `row < span.len`.
+                        unsafe { *base_ptr.add(row) }
+                    } else {
+                        0
+                    };
                     dst_lo[i] = v as u64;
-                    dst_hi[i] = v >> 63;
+                    mag_or |= v.unsigned_abs();
                 }
             } else {
                 // SAFETY: Caller guarantees `base_idx + tile_len <= span.len`.
                 let slice = unsafe { std::slice::from_raw_parts(base_ptr.add(base_idx), tile_len) };
-                for (i, &v) in slice.iter().enumerate() {
-                    dst_lo[i] = v as u64;
-                    dst_hi[i] = v >> 63;
+                if all_valid {
+                    for i in 0..tile_len {
+                        let v = slice[i];
+                        dst_lo[i] = v as u64;
+                        mag_or |= v.unsigned_abs();
+                    }
+                } else {
+                    for i in 0..tile_len {
+                        let v = if ((vmask >> i) & 1) != 0 { slice[i] } else { 0 };
+                        dst_lo[i] = v as u64;
+                        mag_or |= v.unsigned_abs();
+                    }
                 }
+            }
+            if (mag_or as i64) >= 0 {
+                *dst_dec64_bound = mag_or;
+            } else {
+                for i in 0..tile_len {
+                    dst_hi[i] = (dst_lo[i] as i64) >> 63;
+                }
+                *dst_dec64_bound = WIDE_DEC64_BOUND;
             }
         }
         (ColumnKind::Decimal128, LaneType::Wide128) => {
             let base_ptr = span.data as *const i128;
+            let all_valid = vmask == tile_mask;
+            if known_dec64 {
+                if let Some(indices) = sel {
+                    for i in 0..tile_len {
+                        dst_lo[i] = if all_valid || ((vmask >> i) & 1) != 0 {
+                            let row = indices[base_idx + i] as usize;
+                            // SAFETY: Caller guarantees `row < span.len`.
+                            unsafe { (*base_ptr.add(row) as i64) as u64 }
+                        } else {
+                            0
+                        };
+                    }
+                } else {
+                    // SAFETY: Caller guarantees `base_idx + tile_len <= span.len`.
+                    let slice =
+                        unsafe { std::slice::from_raw_parts(base_ptr.add(base_idx), tile_len) };
+                    if all_valid {
+                        for i in 0..tile_len {
+                            dst_lo[i] = (slice[i] as i64) as u64;
+                        }
+                    } else {
+                        for i in 0..tile_len {
+                            dst_lo[i] = if ((vmask >> i) & 1) != 0 {
+                                (slice[i] as i64) as u64
+                            } else {
+                                0
+                            };
+                        }
+                    }
+                }
+                *dst_dec64_bound = batch_dec64_bound;
+                return;
+            }
+            let mut wide_or = 0u64;
+            let mut mag_or = 0u64;
             if let Some(indices) = sel {
                 for i in 0..tile_len {
-                    let row = indices[base_idx + i] as usize;
-                    // SAFETY: Caller guarantees `row < span.len`.
-                    let w = Wide128::from_i128(unsafe { *base_ptr.add(row) });
+                    let w = if all_valid || ((vmask >> i) & 1) != 0 {
+                        let row = indices[base_idx + i] as usize;
+                        // SAFETY: Caller guarantees `row < span.len`.
+                        Wide128::from_i128(unsafe { *base_ptr.add(row) })
+                    } else {
+                        Wide128::ZERO
+                    };
+                    let lo_i = w.lo as i64;
                     dst_lo[i] = w.lo;
-                    dst_hi[i] = w.hi;
+                    wide_or |= (w.hi ^ (lo_i >> 63)) as u64;
+                    mag_or |= lo_i.unsigned_abs();
+                }
+                if wide_or == 0 && (mag_or as i64) >= 0 {
+                    *dst_dec64_bound = mag_or;
+                } else {
+                    for i in 0..tile_len {
+                        dst_hi[i] = if all_valid || ((vmask >> i) & 1) != 0 {
+                            let row = indices[base_idx + i] as usize;
+                            // SAFETY: Caller guarantees `row < span.len`.
+                            Wide128::from_i128(unsafe { *base_ptr.add(row) }).hi
+                        } else {
+                            0
+                        };
+                    }
+                    *dst_dec64_bound = WIDE_DEC64_BOUND;
                 }
             } else {
                 // SAFETY: Caller guarantees `base_idx + tile_len <= span.len`.
                 let slice = unsafe { std::slice::from_raw_parts(base_ptr.add(base_idx), tile_len) };
-                for (i, &v) in slice.iter().enumerate() {
-                    let w = Wide128::from_i128(v);
-                    dst_lo[i] = w.lo;
-                    dst_hi[i] = w.hi;
+                if all_valid {
+                    for i in 0..tile_len {
+                        let w = Wide128::from_i128(slice[i]);
+                        let lo_i = w.lo as i64;
+                        dst_lo[i] = w.lo;
+                        wide_or |= (w.hi ^ (lo_i >> 63)) as u64;
+                        mag_or |= lo_i.unsigned_abs();
+                    }
+                } else {
+                    for i in 0..tile_len {
+                        let w = if ((vmask >> i) & 1) != 0 {
+                            Wide128::from_i128(slice[i])
+                        } else {
+                            Wide128::ZERO
+                        };
+                        let lo_i = w.lo as i64;
+                        dst_lo[i] = w.lo;
+                        wide_or |= (w.hi ^ (lo_i >> 63)) as u64;
+                        mag_or |= lo_i.unsigned_abs();
+                    }
+                }
+                if wide_or == 0 && (mag_or as i64) >= 0 {
+                    *dst_dec64_bound = mag_or;
+                } else {
+                    for i in 0..tile_len {
+                        dst_hi[i] = if all_valid || ((vmask >> i) & 1) != 0 {
+                            Wide128::from_i128(slice[i]).hi
+                        } else {
+                            0
+                        };
+                    }
+                    *dst_dec64_bound = WIDE_DEC64_BOUND;
                 }
             }
         }
@@ -524,10 +828,13 @@ pub(crate) unsafe fn store_col_tile(
     ty: LaneType,
     base_idx: usize,
     tile_len: usize,
-    src_lo: &[u64; TILE_LANES],
-    src_hi: &[i64; TILE_LANES],
+    regs: &TileRegisterFile,
+    src_reg: usize,
     valid_mask: u64,
 ) {
+    let src_lo = &regs.lo[src_reg];
+    let src_hi = &regs.hi[src_reg];
+    let src_is_dec64 = regs.is_dec64(src_reg);
     if !out.valid_bits.is_null() {
         debug_assert!(base_idx.is_multiple_of(64));
         // SAFETY: Caller guarantees `valid_bits` has room for `base_idx >> 6`.
@@ -556,13 +863,22 @@ pub(crate) unsafe fn store_col_tile(
         }
         LaneType::Wide128 => {
             let ptr = (out.data as *mut Wide128).wrapping_add(base_idx);
-            for i in 0..tile_len {
-                // SAFETY: Caller guarantees `base_idx + tile_len <= out.len`.
-                unsafe {
-                    *ptr.add(i) = Wide128 {
-                        lo: src_lo[i],
-                        hi: src_hi[i],
-                    };
+            if src_is_dec64 {
+                for (i, &lo) in src_lo.iter().enumerate().take(tile_len) {
+                    // SAFETY: Caller guarantees `base_idx + tile_len <= out.len`.
+                    unsafe {
+                        *ptr.add(i) = Wide128::from_i64(lo as i64);
+                    }
+                }
+            } else {
+                for i in 0..tile_len {
+                    // SAFETY: Caller guarantees `base_idx + tile_len <= out.len`.
+                    unsafe {
+                        *ptr.add(i) = Wide128 {
+                            lo: src_lo[i],
+                            hi: src_hi[i],
+                        };
+                    }
                 }
             }
         }

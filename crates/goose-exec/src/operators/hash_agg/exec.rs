@@ -933,16 +933,17 @@ impl HashAggExec {
         self.perfect.domain.is_some() || self.perfect.allow_dynamic_dict
     }
 
-    /// Returns whether baseline `HashAggExec` has a compiled grouped fused-decimal fast path
-    /// (e.g. TPC-H Q01 `dictionary_pairs` + `FusedDecimalPlan`).
-    pub(crate) fn has_grouped_fused_decimal_fast_path(&self) -> bool {
-        !self.group_exprs.is_empty()
-            && self.fast_paths.enabled(FastPath::AggFusedDecimal)
-            && self
-                .prepared_args
-                .as_ref()
-                .and_then(|p| p.fused_decimal_plan(&self.agg_specs))
-                .is_some()
+    /// Returns whether this `HashAggExec` has any aggregate over a computed (non-bare-column)
+    /// decimal expression, which routes through `FusedAggPlan`'s native `Dec64` tile path to avoid
+    /// materializing intermediate 128-bit vectors.
+    pub(crate) fn has_computed_decimal_agg(&self) -> bool {
+        self.agg_specs.iter().any(|spec| {
+            matches!(spec.input_type, DataType::Decimal(..))
+                && spec
+                    .arg_expr
+                    .as_ref()
+                    .is_some_and(|e| !matches!(e, Expr::Column { .. }))
+        })
     }
 
     /// A materialized rollup level knows how many active rows it will ingest before

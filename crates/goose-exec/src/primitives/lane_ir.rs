@@ -33,7 +33,7 @@ pub(crate) mod vec_materializer;
 use std::sync::Arc;
 
 pub use eval::eval_tile;
-pub(crate) use eval::eval_tile_masked;
+pub(crate) use eval::eval_tile_masked_with_bounds;
 pub(crate) use eval::eval_tile_masked_with_host;
 #[cfg(feature = "test-utils")]
 pub use eval::run_program_batch;
@@ -55,6 +55,7 @@ pub(crate) use operators::LaneProjectEval;
 
 use crate::error::ExecError;
 use crate::expr_compile::prepare::BoundSlot;
+use crate::expr_compile::prepare::decimal_column_max_abs;
 use crate::expr_compile::prepare::decimal_column_within_precision;
 use crate::expr_compile::prepare::matches_input_bindings;
 use crate::expr_compile::prepare::physical_type_compatible;
@@ -448,6 +449,39 @@ impl LaneProgram {
         ) && self.matches_columns(batch)
     }
 
+    /// Validate the entire input binding once and record per-column `Dec64` upper magnitude
+    /// bounds for decimal columns checked by the contract.
+    pub(crate) fn matches_input_with_bounds(
+        &self,
+        batch: &RowVector,
+        bounds: &mut Vec<u64>,
+    ) -> bool {
+        if !matches_input_bindings(
+            &self.input_schema,
+            &batch.schema,
+            self.input_bindings.iter().flat_map(|slots| slots.iter()),
+        ) || self.input_schema.len() != batch.columns.len()
+        {
+            return false;
+        }
+        bounds.clear();
+        bounds.resize(batch.columns.len(), WIDE_DEC64_BOUND);
+        for &slot in &self.checked_slots {
+            let dt = &self.input_schema.field(slot).data_type;
+            let col = &batch.columns[slot];
+            if !physical_type_compatible(col, dt) {
+                return false;
+            }
+            if let DataType::Decimal(p, _) = dt {
+                let Some(max_abs) = decimal_column_max_abs(col, *p) else {
+                    return false;
+                };
+                bounds[slot] = max_abs;
+            }
+        }
+        true
+    }
+
     fn matches_columns(&self, batch: &RowVector) -> bool {
         self.input_schema.len() == batch.columns.len()
             && self.checked_slots.iter().all(|&slot| {
@@ -533,15 +567,42 @@ impl FilterCounts<'_> {
     }
 }
 
+/// Sentinel [`TileRegisterFile::dec64_bound`] value indicating full 128-bit `(lo, hi)` storage.
+/// Any value `< (1 << 63)` means every lane in `0..tile_len` is held in `lo` as a signed `i64`
+/// with `|v| <= dec64_bound`, and `hi` is omitted.
+pub const WIDE_DEC64_BOUND: u64 = u64::MAX;
+
 /// Reusable per-driver scratch register file for 64-lane CPU tile execution
 /// (allocated once per driver, zero allocations per batch/tile).
 pub struct TileRegisterFile {
     pub lo: Vec<[u64; TILE_LANES]>,
     pub hi: Vec<[i64; TILE_LANES]>,
     pub valid: Vec<u64>,
+    pub dec64_bound: Vec<u64>,
 }
 
 impl TileRegisterFile {
+    #[inline(always)]
+    pub fn is_dec64(&self, reg: usize) -> bool {
+        (self.dec64_bound[reg] as i64) >= 0
+    }
+
+    #[inline(always)]
+    pub fn wide_lane(&self, reg: usize, lane: usize) -> Wide128 {
+        let lo = self.lo[reg][lane];
+        let hi = if self.is_dec64(reg) {
+            (lo as i64) >> 63
+        } else {
+            self.hi[reg][lane]
+        };
+        Wide128 { lo, hi }
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_wide(&mut self, reg: usize) {
+        self.dec64_bound[reg] = WIDE_DEC64_BOUND;
+    }
+
     #[inline]
     fn true_mask(&self, src: Reg) -> u64 {
         let idx = src.0 as usize;
@@ -549,10 +610,12 @@ impl TileRegisterFile {
     }
 
     /// Heap storage retained by a driver with a fixed program. COUNT(*) alone
-    /// needs no registers and all three vectors stay empty.
+    /// needs no registers and all four vectors stay empty.
     pub(super) fn bytes_for_program(program: &LaneProgram) -> usize {
-        let per_reg =
-            size_of::<[u64; TILE_LANES]>() + size_of::<[i64; TILE_LANES]>() + size_of::<u64>();
+        let per_reg = size_of::<[u64; TILE_LANES]>()
+            + size_of::<[i64; TILE_LANES]>()
+            + size_of::<u64>()
+            + size_of::<u64>();
         program.num_regs().saturating_mul(per_reg)
     }
 
@@ -562,6 +625,7 @@ impl TileRegisterFile {
             lo: vec![[0u64; TILE_LANES]; n],
             hi: vec![[0i64; TILE_LANES]; n],
             valid: vec![0u64; n],
+            dec64_bound: vec![WIDE_DEC64_BOUND; n],
         }
     }
 
@@ -571,6 +635,7 @@ impl TileRegisterFile {
             self.lo.resize(num_regs, [0u64; TILE_LANES]);
             self.hi.resize(num_regs, [0i64; TILE_LANES]);
             self.valid.resize(num_regs, 0);
+            self.dec64_bound.resize(num_regs, WIDE_DEC64_BOUND);
         }
     }
 }
@@ -667,12 +732,8 @@ impl TileOutcome {
             Some(Vector::new_constant(value, 1))
         };
         let decimal = |reg, precision, scale| {
-            let (i, lo) = read(reg)?;
-            let coeff = Wide128 {
-                lo,
-                hi: regs.hi.get(i)?[lane],
-            }
-            .to_i128();
+            let (i, _) = read(reg)?;
+            let coeff = regs.wide_lane(i, lane).to_i128();
             Some(Vector::new_constant(
                 ScalarValue::Decimal128(coeff, precision, scale),
                 1,

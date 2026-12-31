@@ -19,6 +19,7 @@ mod unit {
     mod flow;
     mod fused_chain;
     mod key_pack;
+    mod lane_ir_dec64;
     mod lane_ir_host_calls;
     mod memory_pool;
     mod metrics;

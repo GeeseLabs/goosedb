@@ -602,6 +602,7 @@ struct HostBatchScratch {
     spans: Vec<ColumnSpan>,
     backings: Vec<ColumnBacking>,
     sel: Vec<u32>,
+    dec64_bounds: Vec<u64>,
 }
 
 impl HostBatchScratch {
@@ -610,6 +611,7 @@ impl HostBatchScratch {
             spans: Vec::new(),
             backings: Vec::new(),
             sel: Vec::new(),
+            dec64_bounds: Vec::new(),
         }
     }
 }
@@ -626,6 +628,7 @@ pub struct HostBatchView {
     spans: Vec<ColumnSpan>,
     _backings: Vec<ColumnBacking>,
     sel: Vec<u32>,
+    dec64_bounds: Vec<u64>,
     has_sel: bool,
     num_rows: u32,
 }
@@ -637,9 +640,11 @@ impl Drop for HostBatchView {
         // Vec shell to TLS so no batch payload is ever retained across batches.
         self._backings.clear();
         self.sel.clear();
+        self.dec64_bounds.clear();
         let spans = std::mem::take(&mut self.spans);
         let backings = std::mem::take(&mut self._backings);
         let sel = std::mem::take(&mut self.sel);
+        let dec64_bounds = std::mem::take(&mut self.dec64_bounds);
         let _ = HOST_BATCH_SCRATCH.try_with(|cell| {
             if let Ok(mut scratch) = cell.try_borrow_mut() {
                 if spans.capacity() <= MAX_HOST_BATCH_SCRATCH_COLS_CAP
@@ -657,6 +662,11 @@ impl Drop for HostBatchView {
                 {
                     scratch.sel = sel;
                 }
+                if dec64_bounds.capacity() <= MAX_HOST_BATCH_SCRATCH_COLS_CAP
+                    && dec64_bounds.capacity() > scratch.dec64_bounds.capacity()
+                {
+                    scratch.dec64_bounds = dec64_bounds;
+                }
             }
         });
     }
@@ -670,27 +680,29 @@ impl HostBatchView {
         Self::with_selection(batch, needed_cols, batch.selection.as_ref())
     }
 
-    pub(crate) fn with_selection(
+    /// Validates `program` against `batch`, records per-column `Dec64` magnitude bounds
+    /// computed during precision validation, and constructs a zero-copy [`HostBatchView`].
+    pub(crate) fn from_row_vector_for_program(
         batch: &RowVector,
-        needed_cols: Option<&[bool]>,
-        selection: Option<&SelectivityVector>,
+        program: &crate::primitives::lane_ir::LaneProgram,
     ) -> Option<Self> {
-        let num_cols = batch.columns.len();
-        if needed_cols.is_some_and(|need| {
-            need.iter()
-                .enumerate()
-                .any(|(ci, &used)| used && ci >= num_cols)
-        }) {
+        let mut view = Self::take_scratch(batch.columns.len(), u32::try_from(batch.num_rows).ok()?);
+        if !program.matches_input_with_bounds(batch, &mut view.dec64_bounds) {
             return None;
         }
-        let num_rows = u32::try_from(batch.num_rows).ok()?;
-        let (mut spans, mut backings, mut sel) = HOST_BATCH_SCRATCH
+        view.populate(batch, Some(&program.used_cols), batch.selection.as_ref())?;
+        Some(view)
+    }
+
+    fn take_scratch(num_cols: usize, num_rows: u32) -> Self {
+        let (mut spans, mut backings, mut sel, mut dec64_bounds) = HOST_BATCH_SCRATCH
             .try_with(|cell| {
                 cell.try_borrow_mut().ok().map(|mut scratch| {
                     (
                         std::mem::take(&mut scratch.spans),
                         std::mem::take(&mut scratch.backings),
                         std::mem::take(&mut scratch.sel),
+                        std::mem::take(&mut scratch.dec64_bounds),
                     )
                 })
             })
@@ -700,41 +712,70 @@ impl HostBatchView {
         spans.clear();
         backings.clear();
         sel.clear();
+        dec64_bounds.clear();
         spans.reserve(num_cols);
         backings.reserve(num_cols);
-
-        // Wrap in `HostBatchView` immediately so any early `None` return drops `_backings` and
-        // recycles the cleared `Vec` shells back to `HOST_BATCH_SCRATCH`.
-        let mut view = Self {
+        Self {
             spans,
             _backings: backings,
             sel,
+            dec64_bounds,
             has_sel: false,
             num_rows,
-        };
+        }
+    }
 
+    fn populate(
+        &mut self,
+        batch: &RowVector,
+        needed_cols: Option<&[bool]>,
+        selection: Option<&SelectivityVector>,
+    ) -> Option<()> {
+        let num_cols = batch.columns.len();
+        if needed_cols.is_some_and(|need| {
+            need.iter()
+                .enumerate()
+                .any(|(ci, &used)| used && ci >= num_cols)
+        }) {
+            return None;
+        }
         for (ci, col) in batch.columns.iter().enumerate() {
             if needed_cols.is_some_and(|need| !need.get(ci).copied().unwrap_or(false)) {
-                view.spans.push(ColumnSpan::null_span(num_rows));
-                view._backings.push(ColumnBacking::Borrowed);
+                self.spans.push(ColumnSpan::null_span(self.num_rows));
+                self._backings.push(ColumnBacking::Borrowed);
                 continue;
             }
             let schema_dt = &batch.schema.field(ci).data_type;
-            let (span, backing) = build_column_span(col, schema_dt, num_rows)?;
-            view.spans.push(span);
-            view._backings.push(backing);
+            let (span, backing) = build_column_span(col, schema_dt, self.num_rows)?;
+            self.spans.push(span);
+            self._backings.push(backing);
         }
-
         if let Some(sv) = selection {
-            sv.write_indices_into(&mut view.sel);
-            view.has_sel = true;
+            sv.write_indices_into(&mut self.sel);
+            self.has_sel = true;
         }
+        Some(())
+    }
+
+    pub(crate) fn with_selection(
+        batch: &RowVector,
+        needed_cols: Option<&[bool]>,
+        selection: Option<&SelectivityVector>,
+    ) -> Option<Self> {
+        let num_rows = u32::try_from(batch.num_rows).ok()?;
+        let mut view = Self::take_scratch(batch.columns.len(), num_rows);
+        view.populate(batch, needed_cols, selection)?;
         Some(view)
     }
 
     #[inline]
     pub fn cols_slice(&self) -> &[ColumnSpan] {
         &self.spans
+    }
+
+    #[inline]
+    pub(crate) fn dec64_bounds_opt(&self) -> Option<&[u64]> {
+        (!self.dec64_bounds.is_empty()).then_some(self.dec64_bounds.as_slice())
     }
 
     #[inline]
@@ -953,7 +994,8 @@ fn build_column_span(
             if dict.values.nulls().is_none() {
                 let dict_len = dict.values.len();
                 let indices = dict.indices.as_slice();
-                let codes_in_bounds = indices.iter().all(|&code| (code as usize) < dict_len);
+                let max_code = indices.iter().fold(0_u32, |max, &code| max.max(code));
+                let codes_in_bounds = indices.is_empty() || (max_code as usize) < dict_len;
                 if codes_in_bounds && let Ok(aux_len) = u32::try_from(dict_len) {
                     let (valid_bits, valid_buf) = align_bitmap(dict.nulls.as_ref());
                     let dict_parts: Option<(*const u8, ColumnKind, u8, i8)> =

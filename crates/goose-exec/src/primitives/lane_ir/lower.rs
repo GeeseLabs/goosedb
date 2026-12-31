@@ -190,6 +190,11 @@ impl LaneLowerer {
         self.live_out_regs.push(reg);
     }
 
+    #[inline]
+    pub(in crate::primitives) fn insts_len(&self) -> usize {
+        self.insts.len()
+    }
+
     fn alloc_reg(&mut self, ty: LaneType) -> Option<Reg> {
         let id = u16::try_from(self.reg_types.len()).ok()?;
         self.reg_types.push(ty);
