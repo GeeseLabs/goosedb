@@ -40,7 +40,6 @@ pub mod unnest;
 pub mod window;
 
 pub mod ordering;
-pub(crate) mod row_layout;
 
 /// Returns a cancellation error when either cancellation flag is set or the active
 /// `QueryDeadline` has expired.

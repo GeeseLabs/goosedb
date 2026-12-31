@@ -47,12 +47,12 @@ use self::pack::rebase_local_page_heaps;
 use self::pack::register_shared_var_buffers;
 use crate::error::ExecError;
 use crate::memory_pool::SharedSlabs;
-use crate::operators::row_layout::PagedRowGeometry;
-pub(crate) use crate::operators::row_layout::RowColKind as ColKind;
 use crate::pool::MorselThreadPool;
 use crate::primitives::tuple_arena::PagedRowBlocks;
-use crate::primitives::tuple_arena::bitmap_bytes;
+pub(crate) use crate::primitives::tuple_arena::RowColKind as ColKind;
+use crate::primitives::tuple_arena::RowSlotLayout;
 use crate::primitives::tuple_arena::buffer_bytes;
+use crate::primitives::tuple_arena::layout::PagedRowGeometry;
 use crate::primitives::tuple_arena::paged_bytes_allocated;
 use crate::primitives::tuple_arena::read_bit as is_valid_bit;
 
@@ -63,49 +63,41 @@ const PARALLEL_PACK_MIN_ROWS: usize = 16_384;
 
 const _: () = assert!(std::mem::size_of::<BinaryView>() == 16);
 
-/// Physical row-slot layout for `TupleContainer`.
+/// Physical row-slot layout for `TupleContainer`, pairing its logical [`Schema`] with a
+/// shared [`RowSlotLayout`] in schema order.
 #[derive(Clone, Debug)]
 pub(crate) struct TupleLayout {
     pub(crate) schema: Arc<Schema>,
-    pub(crate) kinds: Vec<ColKind>,
-    pub(crate) col_offsets: Vec<usize>,
+    pub(crate) slots: RowSlotLayout,
     pub(crate) geom: PagedRowGeometry,
-    pub(crate) has_var_cols: bool,
+    pub(crate) has_string_cols: bool,
     pub(crate) has_variant_cols: bool,
+}
+
+impl std::ops::Deref for TupleLayout {
+    type Target = RowSlotLayout;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.slots
+    }
 }
 
 impl TupleLayout {
     pub(crate) fn new(schema: Arc<Schema>) -> Self {
-        let num_cols = schema.len();
-        let null_bytes = bitmap_bytes(num_cols);
-        let mut kinds = Vec::with_capacity(num_cols);
-        let mut col_offsets = Vec::with_capacity(num_cols);
-        let mut offset = null_bytes;
-        let mut has_var_cols = false;
-        let mut has_variant_cols = false;
-        for f in &schema.fields {
-            let kind = ColKind::from_data_type(&f.data_type);
-            if matches!(kind, ColKind::Utf8 | ColKind::Binary) {
-                has_var_cols = true;
-            } else if matches!(kind, ColKind::Variant) {
-                has_variant_cols = true;
-            }
-            col_offsets.push(offset);
-            offset += kind.slot_width(12);
-            kinds.push(kind);
-        }
-        let geom = PagedRowGeometry::compute(offset, false);
+        let (slots, geom, has_string_cols, has_variant_cols) =
+            RowSlotLayout::in_order(schema.fields.iter().map(|f| &f.data_type));
         Self {
             schema,
-            kinds,
-            col_offsets,
+            slots,
             geom,
-            has_var_cols,
+            has_string_cols,
             has_variant_cols,
         }
     }
 
     /// Exact byte size of the fixed-width row pages for `num_rows`.
+    #[inline]
     pub(crate) fn fixed_bytes(&self, num_rows: usize) -> usize {
         num_rows.saturating_mul(self.geom.row_width)
     }
@@ -163,7 +155,7 @@ pub(crate) fn estimate_tuple_container_bytes(
     exclude_shared_strings: bool,
 ) -> usize {
     let mut bytes = layout.fixed_bytes(total_rows);
-    if !layout.has_var_cols && !layout.has_variant_cols {
+    if !layout.has_string_cols && !layout.has_variant_cols {
         return bytes;
     }
     let mut seen_slabs = SharedSlabs::default();
