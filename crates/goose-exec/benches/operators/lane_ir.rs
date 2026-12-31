@@ -264,14 +264,18 @@ enum Projection {
     AllOutputs,
     SingleUseChain,
     InternalSum,
+    Compare,
+    CompareLiteral,
 }
 
-const PROJECTIONS: [Projection; 5] = [
+const PROJECTIONS: [Projection; 7] = [
     Projection::Single,
     Projection::Aliases,
     Projection::AllOutputs,
     Projection::SingleUseChain,
     Projection::InternalSum,
+    Projection::Compare,
+    Projection::CompareLiteral,
 ];
 
 #[divan::bench(args = PROJECTIONS, sample_count = 25)]
@@ -309,6 +313,10 @@ fn project<const LANES: bool>(bencher: Bencher, shape: Projection, rows: Option<
         Projection::Single => vec![sum],
         Projection::Aliases => vec![sum; 8],
         Projection::SingleUseChain => vec![sum * lit(2i64)],
+        Projection::Compare => {
+            vec![col_ref(batch.schema.field(0)).lt(col_ref(batch.schema.field(1)))]
+        }
+        Projection::CompareLiteral => vec![col_ref(batch.schema.field(0)).eq(lit(10i64))],
         Projection::AllOutputs | Projection::InternalSum => {
             let mut outputs = vec![sum.clone() * lit(2i64), sum.clone() + lit(3i64)];
             if matches!(shape, Projection::AllOutputs) {
@@ -317,8 +325,12 @@ fn project<const LANES: bool>(bencher: Bencher, shape: Projection, rows: Option<
             outputs
         }
     };
+    let ty = match shape {
+        Projection::Compare | Projection::CompareLiteral => DataType::Boolean,
+        _ => DataType::Int64,
+    };
     let output = Schema::from_fields(
-        (0..exprs.len()).map(|i| Field::new(format!("out{i}"), DataType::Int64, nullable)),
+        (0..exprs.len()).map(|i| Field::new(format!("out{i}"), ty.clone(), nullable)),
     );
     let op = ProjectOp::new_compiled(
         exprs,
