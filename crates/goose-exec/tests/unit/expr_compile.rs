@@ -4995,3 +4995,342 @@ fn direct_case_scatter_dedups_variant_arena_and_retires_branches() {
         );
     });
 }
+
+#[test]
+fn multi_output_dict_split_respects_coalesce_short_prefix_and_adjusted_decimal_cols() {
+    let n = 8;
+    let dict_col = Vector::Dictionary(DictionaryVector {
+        values: Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("aa_0".into()),
+                    ScalarValue::Utf8("bb_1".into()),
+                ],
+            )
+            .unwrap()
+            .to_flat(),
+        ),
+        indices: AlignedBuffer::from_fn(n, |i| (i % 2) as u32),
+        nulls: None,
+    });
+    let other_col = Vector::from_scalars(
+        &DataType::Utf8,
+        &(0..n)
+            .map(|i| {
+                if i == 3 {
+                    ScalarValue::Null(DataType::Utf8)
+                } else {
+                    ScalarValue::Utf8(format!("{i}"))
+                }
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let other_dict = Vector::Dictionary(DictionaryVector {
+        values: Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("px_yes".into()),
+                    ScalarValue::Utf8("zz_no".into()),
+                ],
+            )
+            .unwrap()
+            .to_flat(),
+        ),
+        indices: AlignedBuffer::from_fn(n, |i| (i % 2) as u32),
+        nulls: None,
+    });
+    let dec_a = Vector::Dictionary(DictionaryVector {
+        values: Arc::new(FlatVector::Decimal128 {
+            values: AlignedBuffer::from_slice(&[1000, 2000]),
+            precision: 10,
+            scale: 2,
+            nulls: None,
+        }),
+        indices: AlignedBuffer::from_fn(n, |i| (i % 2) as u32),
+        nulls: None,
+    });
+    let dec_b = Vector::Flat(FlatVector::Decimal128 {
+        values: AlignedBuffer::from_fn(n, |i| ((i as i128) + 1) * 10),
+        precision: 10,
+        scale: 2,
+        nulls: None,
+    });
+    let a = int64s(n, |i| (i as i64) + 1);
+    let b = int64s(n, |i| (i as i64) * 10);
+
+    let batch = input(vec![
+        ("dict_col", dict_col),
+        ("other_col", other_col),
+        ("other_dict", other_dict),
+        ("dec_a", dec_a),
+        ("dec_b", dec_b),
+        ("a", a),
+        ("b", b),
+    ]);
+
+    // 1. Multi-column expression whose second column lives inside `Op::Coalesce` sub-block must
+    //    never be misclassified as single-column `dict_col` (which would zero out `other_col`).
+    let concat_coalesce = scalar_fn(
+        ScalarFunc::Concat,
+        vec![
+            col("dict_col"),
+            scalar_fn(ScalarFunc::Coalesce, vec![col("other_col"), lit("x")]),
+        ],
+    );
+    let sum_ab = col("a").add(col("b"));
+    let upper_dict = scalar_fn(ScalarFunc::Upper, vec![col("dict_col")]);
+    let prog = ExprCompiler::compile(
+        &[concat_coalesce, sum_ab.clone(), upper_dict.clone()],
+        &batch.schema,
+        None,
+    )
+    .unwrap();
+    let cols = prog.eval(&batch).unwrap();
+    for i in 0..n {
+        let prefix = if i % 2 == 0 { "aa_0" } else { "bb_1" };
+        let suffix = if i == 3 {
+            "x".to_string()
+        } else {
+            format!("{i}")
+        };
+        assert_eq!(
+            cols[0].get_scalar(i),
+            ScalarValue::Utf8(format!("{prefix}{suffix}")),
+            "row {i} must read real other_col inside COALESCE"
+        );
+        assert_eq!(
+            cols[1].get_scalar(i),
+            ScalarValue::Int64((i as i64) + 1 + (i as i64) * 10)
+        );
+        assert_eq!(
+            cols[2].get_scalar(i),
+            ScalarValue::Utf8(prefix.to_ascii_uppercase())
+        );
+    }
+    // Infallible single-column `UPPER(dict_col)` still preserves dictionary encoding even after a
+    // fallible sibling (`a + b`).
+    assert!(
+        matches!(cols[2], Vector::Dictionary(_)),
+        "expected UPPER(dict_col) after fallible a + b to preserve dictionary encoding, got {:?}",
+        cols[2]
+    );
+
+    // 2. `Op::ShortPrefixIn` (`SUBSTRING(other_dict, 1, 2) IN ('px')`) combined with `dict_col`
+    //    must track `matcher.slot` (`other_dict`) so `other_dict` is not replaced with NULLs.
+    let prefix_in = Expr::InList {
+        expr: Box::new(scalar_fn(
+            ScalarFunc::Substring,
+            vec![col("other_dict"), lit(1_i64), lit(2_i64)],
+        )),
+        list: vec![lit("px")],
+        negated: false,
+    };
+    let combined_prefix = Expr::Case {
+        operand: None,
+        when_then: vec![(prefix_in, col("dict_col"))],
+        else_expr: Some(Box::new(lit("miss"))),
+        data_type: DataType::Utf8,
+    };
+    let prog_prefix =
+        ExprCompiler::compile(&[combined_prefix, upper_dict.clone()], &batch.schema, None).unwrap();
+    let cols_prefix = prog_prefix.eval(&batch).unwrap();
+    for i in 0..n {
+        let expected = if i % 2 == 0 { "aa_0" } else { "miss" };
+        assert_eq!(
+            cols_prefix[0].get_scalar(i),
+            ScalarValue::Utf8(expected.into()),
+            "row {i} ShortPrefixIn slot mismatch"
+        );
+    }
+    assert!(matches!(cols_prefix[1], Vector::Dictionary(_)));
+
+    // 3. `Op::AdjustedDecimalProduct` (`dec_a * (1.00 - dec_b)`) references both `dec_a` and
+    //    `dec_b`; it must never misclassify as single-column `dec_a`.
+    let one_dec = lit(ScalarValue::Decimal128(100, 10, 2));
+    let adj_prod = binary(
+        col("dec_a"),
+        BinaryOp::Mul,
+        binary(one_dec, BinaryOp::Sub, col("dec_b")),
+    );
+    let prog_dec = ExprCompiler::compile(&[adj_prod, upper_dict], &batch.schema, None).unwrap();
+    assert!(matches!(root(&prog_dec, 0), Op::AdjustedDecimalProduct(_)));
+    let cols_dec = prog_dec.eval(&batch).unwrap();
+    for i in 0..n {
+        let a_val = if i % 2 == 0 { 1000_i128 } else { 2000_i128 };
+        let b_val = ((i as i128) + 1) * 10;
+        let expected = a_val * (100 - b_val);
+        let actual = match cols_dec[0].get_scalar(i) {
+            ScalarValue::Decimal128(value, ..) => value,
+            other => panic!("unexpected decimal scalar {other:?}"),
+        };
+        assert_eq!(actual, expected, "row {i} AdjustedDecimalProduct mismatch");
+    }
+    assert!(matches!(cols_dec[1], Vector::Dictionary(_)));
+}
+
+#[test]
+fn multi_output_fallible_dict_preserves_row_order_error_priority() {
+    let flatten_batch = |batch: &RowVector| {
+        let cols = batch
+            .columns
+            .iter()
+            .map(|c| Vector::Flat(c.to_flat()))
+            .collect();
+        RowVector::new(Arc::clone(&batch.schema), cols).unwrap()
+    };
+
+    // 1. Scalar-lane error precedence across tiles (`n = 128`, tile 0 = rows 0..64, tile 1 =
+    //    64..128): `[dict_x + 1, 100 / b]` with row 0 dividing by zero (`b = 0`) and row 70
+    //    overflowing (`dict_x = i64::MAX`). Splitting `dict_x + 1` must roll back to un-split
+    //    lockstep tile evaluation so tile 0's `DivisionByZero` beats tile 1's `Overflow`, matching
+    //    flat execution identically.
+    let n = 128;
+    let dict_x = Vector::Dictionary(DictionaryVector {
+        values: Arc::new(FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&[10, i64::MAX]),
+            nulls: None,
+        }),
+        indices: AlignedBuffer::from_fn(n, |i| u32::from(i == 70)),
+        nulls: None,
+    });
+    let b_row0_zero = int64s(n, |i| if i == 0 { 0 } else { 2 });
+    let arith_batch = input(vec![("dict_x", dict_x), ("b", b_row0_zero.clone())]);
+    let prog_arith = ExprCompiler::compile(
+        &[
+            col("dict_x").add(lit(1_i64)),
+            binary(lit(100_i64), BinaryOp::Div, col("b")),
+        ],
+        &arith_batch.schema,
+        None,
+    )
+    .unwrap();
+    let err_arith_dict = prog_arith.eval(&arith_batch).unwrap_err();
+    let err_arith_flat = prog_arith.eval(&flatten_batch(&arith_batch)).unwrap_err();
+    assert_eq!(err_arith_dict.code, ErrorCode::DivisionByZero);
+    assert_eq!(err_arith_dict.code, err_arith_flat.code);
+
+    // 2. Cross-tile host-call error precedence (`n = 128`): `[CAST(dict_a AS BIGINT), 100 / b]` and
+    //    `[CAST(dict_a AS BIGINT), 100 / b, UPPER(dict_c)]` with row 0 dividing by zero and row 70
+    //    (tile 1) failing CAST.
+    let dict_a_tile1_bad = Vector::Dictionary(DictionaryVector {
+        values: Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("10".into()),
+                    ScalarValue::Utf8("bad".into()),
+                ],
+            )
+            .unwrap()
+            .to_flat(),
+        ),
+        indices: AlignedBuffer::from_fn(n, |i| u32::from(i == 70)),
+        nulls: None,
+    });
+    let dict_c = Vector::Dictionary(DictionaryVector {
+        values: Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("alpha".into()),
+                    ScalarValue::Utf8("beta".into()),
+                ],
+            )
+            .unwrap()
+            .to_flat(),
+        ),
+        indices: AlignedBuffer::from_fn(n, |i| (i % 2) as u32),
+        nulls: None,
+    });
+
+    let batch = input(vec![
+        ("dict_a", dict_a_tile1_bad),
+        ("b", b_row0_zero),
+        ("dict_c", dict_c),
+    ]);
+    let cast_a = cast(col("dict_a"), DataType::Int64);
+    let div_b = binary(lit(100_i64), BinaryOp::Div, col("b"));
+    let upper_c = scalar_fn(ScalarFunc::Upper, vec![col("dict_c")]);
+
+    let prog_pair =
+        ExprCompiler::compile(&[cast_a.clone(), div_b.clone()], &batch.schema, None).unwrap();
+    let err_pair = prog_pair.eval(&batch).unwrap_err();
+    let err_pair_flat = prog_pair.eval(&flatten_batch(&batch)).unwrap_err();
+    assert_eq!(err_pair.code, ErrorCode::DivisionByZero);
+    assert_eq!(err_pair.code, err_pair_flat.code);
+
+    let prog_triple =
+        ExprCompiler::compile(&[cast_a, div_b, upper_c], &batch.schema, None).unwrap();
+    let err_triple = prog_triple.eval(&batch).unwrap_err();
+    let err_triple_flat = prog_triple.eval(&flatten_batch(&batch)).unwrap_err();
+    assert_eq!(err_triple.code, ErrorCode::DivisionByZero);
+    assert_eq!(err_triple.code, err_triple_flat.code);
+
+    // 3. Reverse cross-tile precedence: row 0 bad CAST beats row 70 division-by-zero.
+    let dict_a_row0_bad = Vector::Dictionary(DictionaryVector {
+        values: Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("10".into()),
+                    ScalarValue::Utf8("bad".into()),
+                ],
+            )
+            .unwrap()
+            .to_flat(),
+        ),
+        indices: AlignedBuffer::from_fn(n, |i| u32::from(i == 0)),
+        nulls: None,
+    });
+    let b_row70_zero = int64s(n, |i| if i == 70 { 0 } else { 2 });
+    let rev_batch = input(vec![
+        ("dict_a", dict_a_row0_bad),
+        ("b", b_row70_zero),
+        ("dict_c", batch.columns[2].clone()),
+    ]);
+    let err_rev = prog_triple.eval(&rev_batch).unwrap_err();
+    let err_rev_flat = prog_triple.eval(&flatten_batch(&rev_batch)).unwrap_err();
+    assert_eq!(err_rev.code, ErrorCode::TypeMismatch);
+    assert_eq!(err_rev.code, err_rev_flat.code);
+
+    // 4. When all rows succeed, both `CAST(dict_a)` and `UPPER(dict_c)` preserve dictionary
+    //    encoding in `O(|dict|)` time with zero eval_memory leak.
+    let ok_dict_a = Vector::Dictionary(DictionaryVector {
+        values: Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("10".into()),
+                    ScalarValue::Utf8("20".into()),
+                ],
+            )
+            .unwrap()
+            .to_flat(),
+        ),
+        indices: AlignedBuffer::from_fn(n, |i| (i % 2) as u32),
+        nulls: None,
+    });
+    let ok_b = int64s(n, |_| 5);
+    let ok_batch = input(vec![
+        ("dict_a", ok_dict_a),
+        ("b", ok_b),
+        ("dict_c", batch.columns[2].clone()),
+    ]);
+    let cols = prog_triple.eval(&ok_batch).unwrap();
+    assert_eq!(cols[0].get_scalar(0), ScalarValue::Int64(10));
+    assert_eq!(cols[0].get_scalar(1), ScalarValue::Int64(20));
+    assert_eq!(cols[1].get_scalar(0), ScalarValue::Float64(20.0));
+    assert_eq!(cols[2].get_scalar(0), ScalarValue::Utf8("ALPHA".into()));
+    assert_eq!(cols[2].get_scalar(1), ScalarValue::Utf8("BETA".into()));
+    assert!(
+        matches!(cols[0], Vector::Dictionary(_)),
+        "valid single-col dict CAST must stay dictionary-encoded"
+    );
+    assert!(
+        matches!(cols[2], Vector::Dictionary(_)),
+        "dict UPPER sibling must stay dictionary-encoded when all rows succeed"
+    );
+}

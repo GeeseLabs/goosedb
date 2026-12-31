@@ -299,8 +299,8 @@ fn is_reinterpret_cast_pair(from: &DataType, to: &DataType) -> bool {
 /// these slots at the original row positions or packs the surviving rows into a dense batch.
 #[derive(Clone, Debug)]
 pub(crate) struct LaneProjection {
-    single_col: Option<usize>,
-    has_volatile: bool,
+    pub(in crate::primitives::lane_ir) single_col: Option<usize>,
+    pub(in crate::primitives::lane_ir) has_volatile: bool,
     pub(in crate::primitives::lane_ir) all_infallible: bool,
     reinterpret_cast: Option<(usize, DataType)>,
     /// Per `lane_outputs` entry: `Some(inactive_value)` for `Op::NullIfValidity` outputs that
@@ -861,18 +861,20 @@ impl LaneProjection {
 
         // Multi-output projection with single-column dictionary-eligible outputs (e.g.
         // `[UPPER(dict_col), a + b]`): preserve dictionary encoding in `O(|dict|)` without
-        // flattening dictionary inputs.
+        // flattening dictionary inputs, falling back to lockstep tile execution if a fallible
+        // split output cannot prove zero SQL errors across all active rows.
         if let Some(split) = &self.dict_split
             && split.has_active_dictionary(batch, preserve_dictionaries)
-        {
-            return split.eval(
+            && let Some(res) = split.try_eval(
                 self,
                 batch,
                 active,
                 partial_mask,
                 inactive_bm,
                 preserve_dictionaries,
-            );
+            )
+        {
+            return res;
         }
 
         // Single-tile zero-copy handoff for a single Vector output (`Utf8`/`Binary`/`Variant`)
