@@ -600,3 +600,251 @@ mod aggregate {
         }
     }
 }
+
+mod chain {
+    use goose_exec::operators::filter::FilterOp;
+    use goose_exec::test_utils::primitives::fused_filter_project::ChainStep;
+    use goose_exec::test_utils::primitives::fused_filter_project::FusedChainHarness;
+    use goose_ir::GlobalContext;
+    use goose_ir::col;
+    use goose_test_kit::fixtures::batches_to_rows;
+
+    use super::*;
+
+    #[derive(Clone, Copy, Debug)]
+    enum ChainShape {
+        FilterProject,
+        ProjectFilter,
+        ProjectFilterProject,
+        FilterProjectFilterProject,
+    }
+
+    const SHAPES: [ChainShape; 4] = [
+        ChainShape::FilterProject,
+        ChainShape::ProjectFilter,
+        ChainShape::ProjectFilterProject,
+        ChainShape::FilterProjectFilterProject,
+    ];
+
+    #[divan::bench(args = SHAPES)]
+    fn fused(bencher: Bencher, shape: ChainShape) {
+        run::<true>(bencher, shape);
+    }
+
+    #[divan::bench(args = SHAPES)]
+    fn unfused(bencher: Bencher, shape: ChainShape) {
+        run::<false>(bencher, shape);
+    }
+
+    fn make_batch(rows: usize) -> RowVector {
+        let schema = Arc::new(Schema::from_fields([
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+            Field::new("c", DataType::Int64, false),
+        ]));
+        let mk = |mult: i64, offset: i64| {
+            let vals: Vec<ScalarValue> = (0..rows)
+                .map(|r| ScalarValue::Int64(((r as i64 * mult) % 1000) - offset))
+                .collect();
+            Vector::from_scalars(&DataType::Int64, &vals).unwrap()
+        };
+        RowVector::new(schema, vec![mk(37, 250), mk(53, 100), mk(19, 50)]).unwrap()
+    }
+
+    fn build_steps(shape: ChainShape, input_schema: &Arc<Schema>) -> Vec<ChainStep> {
+        let mid_ab = Arc::new(Schema::from_fields([
+            Field::new("p0", DataType::Int64, false),
+            Field::new("p1", DataType::Int64, false),
+            Field::new("c", DataType::Int64, false),
+        ]));
+        let out_2 = Arc::new(Schema::from_fields([
+            Field::new("o0", DataType::Int64, false),
+            Field::new("o1", DataType::Int64, false),
+        ]));
+        match shape {
+            ChainShape::FilterProject => vec![
+                ChainStep::Filter {
+                    op: FilterOp::new_compiled(
+                        binary(col("a"), BinaryOp::Gt, lit(0_i64)),
+                        input_schema,
+                        0.5,
+                        OperatorMetrics::new_arc(),
+                    ),
+                    name: "Filter1".into(),
+                },
+                ChainStep::Project {
+                    op: ProjectOp::new_compiled(
+                        vec![
+                            binary(col("a"), BinaryOp::Add, col("b")),
+                            binary(col("b"), BinaryOp::Mul, col("c")),
+                        ],
+                        input_schema,
+                        out_2,
+                        OperatorMetrics::new_arc(),
+                    ),
+                    name: "Project1".into(),
+                },
+            ],
+            ChainShape::ProjectFilter => vec![
+                ChainStep::Project {
+                    op: ProjectOp::new_compiled(
+                        vec![
+                            binary(col("a"), BinaryOp::Add, col("b")),
+                            binary(col("b"), BinaryOp::Sub, col("c")),
+                            col("c"),
+                        ],
+                        input_schema,
+                        mid_ab.clone(),
+                        OperatorMetrics::new_arc(),
+                    ),
+                    name: "Project1".into(),
+                },
+                ChainStep::Filter {
+                    op: FilterOp::new_compiled(
+                        binary(col("p0"), BinaryOp::Gt, lit(400_i64)),
+                        &mid_ab,
+                        0.5,
+                        OperatorMetrics::new_arc(),
+                    ),
+                    name: "Filter1".into(),
+                },
+            ],
+            ChainShape::ProjectFilterProject => vec![
+                ChainStep::Project {
+                    op: ProjectOp::new_compiled(
+                        vec![
+                            binary(col("a"), BinaryOp::Add, col("b")),
+                            binary(col("b"), BinaryOp::Sub, col("c")),
+                            col("c"),
+                        ],
+                        input_schema,
+                        mid_ab.clone(),
+                        OperatorMetrics::new_arc(),
+                    ),
+                    name: "Project1".into(),
+                },
+                ChainStep::Filter {
+                    op: FilterOp::new_compiled(
+                        binary(col("p0"), BinaryOp::Gt, lit(400_i64)),
+                        &mid_ab,
+                        0.5,
+                        OperatorMetrics::new_arc(),
+                    ),
+                    name: "Filter1".into(),
+                },
+                ChainStep::Project {
+                    op: ProjectOp::new_compiled(
+                        vec![
+                            binary(col("p0"), BinaryOp::Mul, lit(2_i64)),
+                            binary(col("p1"), BinaryOp::Add, col("c")),
+                        ],
+                        &mid_ab,
+                        out_2,
+                        OperatorMetrics::new_arc(),
+                    ),
+                    name: "Project2".into(),
+                },
+            ],
+            ChainShape::FilterProjectFilterProject => vec![
+                ChainStep::Filter {
+                    op: FilterOp::new_compiled(
+                        binary(col("a"), BinaryOp::Gt, lit(0_i64)),
+                        input_schema,
+                        0.5,
+                        OperatorMetrics::new_arc(),
+                    ),
+                    name: "Filter1".into(),
+                },
+                ChainStep::Project {
+                    op: ProjectOp::new_compiled(
+                        vec![
+                            binary(col("a"), BinaryOp::Add, col("b")),
+                            binary(col("b"), BinaryOp::Sub, col("c")),
+                            col("c"),
+                        ],
+                        input_schema,
+                        mid_ab.clone(),
+                        OperatorMetrics::new_arc(),
+                    ),
+                    name: "Project1".into(),
+                },
+                ChainStep::Filter {
+                    op: FilterOp::new_compiled(
+                        binary(col("p0"), BinaryOp::Gt, lit(400_i64)),
+                        &mid_ab,
+                        0.5,
+                        OperatorMetrics::new_arc(),
+                    ),
+                    name: "Filter2".into(),
+                },
+                ChainStep::Project {
+                    op: ProjectOp::new_compiled(
+                        vec![
+                            binary(col("p0"), BinaryOp::Mul, lit(2_i64)),
+                            binary(col("p1"), BinaryOp::Add, col("c")),
+                        ],
+                        &mid_ab,
+                        out_2,
+                        OperatorMetrics::new_arc(),
+                    ),
+                    name: "Project2".into(),
+                },
+            ],
+        }
+    }
+
+    fn eval_unfused(steps: &[ChainStep], mut batch: RowVector) -> Option<RowVector> {
+        for step in steps {
+            match step {
+                ChainStep::Filter { op, .. } => batch = op.process(batch).unwrap()?,
+                ChainStep::Project { op, .. } => batch = op.process(batch).unwrap(),
+            }
+        }
+        Some(batch)
+    }
+
+    fn run<const FUSED: bool>(bencher: Bencher, shape: ChainShape) {
+        let host = GlobalContext::isolated()
+            .env("GOOSE_EXEC_PRIMITIVES", "1")
+            .build();
+        let _guard = host.enter();
+        let batch = make_batch(default_rows());
+        let rows = batch.num_rows;
+        let schema = &batch.schema;
+
+        let unfused_steps = build_steps(shape, schema);
+        let fused_op =
+            FusedChainHarness::try_compile(schema.clone(), build_steps(shape, schema), host)
+                .expect("chain shape must fuse");
+
+        let expected = eval_unfused(&unfused_steps, batch.clone()).expect("non-empty output");
+        let actual = fused_op
+            .process(batch.clone())
+            .unwrap()
+            .expect("non-empty fused output");
+        assert_eq!(batches_to_rows(&[actual]), batches_to_rows(&[expected]));
+
+        let pool = MemoryPool::new(64 << 20);
+        let bencher = bencher.counter(ItemsCount::new(rows));
+        if FUSED {
+            bencher.bench_local(|| {
+                let _scope = EvalMemoryScope::enter(pool.clone());
+                black_box(fused_op.process(batch.clone()).unwrap())
+            });
+        } else {
+            bencher.bench_local(|| {
+                let _scope = EvalMemoryScope::enter(pool.clone());
+                black_box(eval_unfused(&unfused_steps, batch.clone()))
+            });
+        }
+        assert_eq!(pool.reserved_bytes(), 0);
+        if crate::enabled("GOOSE_BENCH_STATS") {
+            let name = if FUSED { "fused" } else { "unfused" };
+            let (insts, regs) = fused_op.program_stats();
+            eprintln!(
+                "lane_ir chain {name} {shape:?} rows={rows} insts={insts} regs={regs} peak_bytes={}",
+                pool.peak_bytes(),
+            );
+        }
+    }
+}

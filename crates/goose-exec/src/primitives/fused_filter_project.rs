@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Late-fused `Filter+ -> Project` single-pass 64-lane register-tile operator.
+//! Late-fused arbitrary `(Filter | Project)+` single-pass 64-lane register-tile operator.
 //!
 //! Installed in [`crate::engine::pipeline::stage`] after `variant_projection` so upstream
 //! planning passes (`grouping/*`, `FusedAggPlan`, `variant_projection`) continue observing
-//! unmodified `Filter`/`Project` steps. Evaluates consecutive `Filter+ -> Project` steps inside one
-//! [`LaneProgram`](crate::primitives::lane_ir::LaneProgram), computing projected expressions only
-//! on surviving lanes and compacting them directly into dense output vectors while restoring the
-//! exact `FilterExec -> ... -> ProjectExec` profile tree.
+//! unmodified `Filter`/`Project` steps. Evaluates any maximal contiguous `(Filter | Project)+`
+//! sequence of length >= 2 inside one [`LaneProgram`](crate::primitives::lane_ir::LaneProgram),
+//! keeping intermediate projected values in registers, computing downstream steps only on
+//! surviving lanes, and restoring the exact `FilterExec` / `ProjectExec` profile tree.
 
 use std::sync::Arc;
 
@@ -57,78 +57,139 @@ use crate::primitives::pipeline::pipeline_source_schema;
 use crate::primitives::pipeline::primitives_enabled_for_host;
 use crate::primitives::span::HostBatchView;
 
-/// Fused single-pass `Filter+ -> Project` operator.
+/// Individual operator retained inside a fused `(Filter | Project)+` chain for exact profiling,
+/// per-step metrics attribution, and schema-mismatch replay fallback.
+pub(crate) enum FusedStep {
+    Filter { op: FilterOp, name: String },
+    Project { op: ProjectOp, name: String },
+}
+
+impl FusedStep {
+    fn from_stream_step(step: StreamStep) -> Self {
+        match step {
+            StreamStep::Filter { op, name } => Self::Filter { op, name },
+            StreamStep::Project { op, name } => Self::Project { op, name },
+            _ => unreachable!("only Filter and Project steps enter a fused chain"),
+        }
+    }
+
+    fn into_stream_step(self) -> StreamStep {
+        match self {
+            Self::Filter { op, name } => StreamStep::Filter { op, name },
+            Self::Project { op, name } => StreamStep::Project { op, name },
+        }
+    }
+
+    fn metrics(&self) -> &OperatorMetrics {
+        match self {
+            Self::Filter { op, .. } => &op.metrics,
+            Self::Project { op, .. } => &op.metrics,
+        }
+    }
+}
+
+/// Fused single-pass `(Filter | Project)+` chain operator.
 pub struct FusedFilterProjectOp {
     projection: LaneProjection,
-    /// Preserves `CompiledFilter`'s `O(dict_size)` fast path when the filter chain is a simple
-    /// single-column predicate over a dictionary-encoded column.
+    /// Preserves `CompiledFilter`'s `O(dict_size)` fast path when the chain begins with a simple
+    /// single-column filter predicate over a dictionary-encoded base column.
     simple_single_dict_filter_col: Option<usize>,
+    has_filters: bool,
     need_kept_indices: bool,
     compaction_threshold: f64,
     output_schema: Arc<Schema>,
-    filters: Vec<(FilterOp, String)>,
-    project: ProjectOp,
-    project_name: String,
+    steps: Vec<FusedStep>,
     host: Arc<goose_ir::GlobalContext>,
 }
 
-type UnfusedParts = (Vec<(FilterOp, String)>, ProjectOp, String);
-
 impl FusedFilterProjectOp {
-    /// Attempts to compile a non-empty `Filter+` run followed by one `Project` into a single
-    /// `LaneProgram`. Returns `Err((filters, project, project_name))` unchanged if any filter
-    /// predicate cannot be lowered or primitives are disabled.
-    pub(crate) fn try_compile(
+    /// Attempts to compile a contiguous `(Filter | Project)+` sequence of length >= 2 into a
+    /// single `LaneProgram`. Returns `Err(steps)` unchanged if lowering fails or primitives are
+    /// disabled.
+    pub(crate) fn try_compile_chain(
         input_schema: Arc<Schema>,
-        filters: Vec<(FilterOp, String)>,
-        project: ProjectOp,
-        project_name: String,
+        steps: Vec<FusedStep>,
         host: Arc<goose_ir::GlobalContext>,
-    ) -> Result<Box<Self>, Box<UnfusedParts>> {
-        if !primitives_enabled_for_host(&host) || filters.is_empty() {
-            return Err(Box::new((filters, project, project_name)));
+    ) -> Result<Box<Self>, Vec<FusedStep>> {
+        if !primitives_enabled_for_host(&host) || steps.len() < 2 {
+            return Err(steps);
         }
 
         let mut lowerer = LaneLowerer::from_schema(Arc::clone(&input_schema)).with_host_calls();
-        for (filter_op, _) in &filters {
-            if filter_op
-                .compiled_program(&input_schema)
-                .and_then(|p| lowerer.lower_bound_filter(p, &input_schema))
-                .is_none()
-            {
-                return Err(Box::new((filters, project, project_name)));
+        let mut cur_schema = Arc::clone(&input_schema);
+        let mut seen_project = false;
+        let mut has_filters = false;
+        let mut simple_single_dict_filter_col = None;
+
+        for step in &steps {
+            match step {
+                FusedStep::Filter { op, .. } => {
+                    has_filters = true;
+                    if op
+                        .compiled_program(&cur_schema)
+                        .and_then(|p| lowerer.lower_bound_filter(p, &cur_schema))
+                        .is_none()
+                    {
+                        return Err(steps);
+                    }
+                    if !seen_project {
+                        simple_single_dict_filter_col = lowerer.simple_filter_column();
+                    }
+                }
+                FusedStep::Project { op, .. } => {
+                    seen_project = true;
+                    if op
+                        .compiled_program(&cur_schema)
+                        .and_then(|p| {
+                            lowerer.lower_bound_project_with_schema(
+                                p,
+                                &cur_schema,
+                                &op.output_schema,
+                            )
+                        })
+                        .is_none()
+                    {
+                        return Err(steps);
+                    }
+                    cur_schema = Arc::clone(&op.output_schema);
+                }
             }
         }
-        let simple_single_dict_filter_col = lowerer.simple_filter_column();
 
-        let Some(projection) = project.compiled_program(&input_schema).and_then(|p| {
-            LaneProjection::try_compile(p, input_schema, &project.output_schema, Some(lowerer))
-        }) else {
-            return Err(Box::new((filters, project, project_name)));
+        let Some(projection) = LaneProjection::from_chain(lowerer, &cur_schema) else {
+            return Err(steps);
         };
         let need_kept_indices = projection.needs_kept_indices();
-        let compaction_threshold = filters
-            .iter()
-            .map(|(f, _)| f.compaction_threshold)
-            .fold(0.0f64, f64::max);
-        let output_schema = Arc::clone(&project.output_schema);
+        let compaction_threshold = if has_filters {
+            steps
+                .iter()
+                .filter_map(|s| match s {
+                    FusedStep::Filter { op, .. } => Some(op.compaction_threshold),
+                    FusedStep::Project { .. } => None,
+                })
+                .fold(0.0f64, f64::max)
+        } else {
+            0.0
+        };
 
         Ok(Box::new(Self {
             projection,
             simple_single_dict_filter_col,
+            has_filters,
             need_kept_indices,
             compaction_threshold,
-            output_schema,
-            filters,
-            project,
-            project_name,
+            output_schema: cur_schema,
+            steps,
             host,
         }))
     }
 
     #[inline]
     pub(crate) fn metrics(&self) -> &OperatorMetrics {
-        &self.project.metrics
+        self.steps
+            .last()
+            .expect("fused chain has at least two steps")
+            .metrics()
     }
 
     #[inline]
@@ -136,64 +197,94 @@ impl FusedFilterProjectOp {
         &self.output_schema
     }
 
+    #[cfg(feature = "test-utils")]
+    #[inline]
+    pub(crate) fn program_stats(&self) -> (usize, usize) {
+        (
+            self.projection.program.insts.len(),
+            self.projection.program.num_regs(),
+        )
+    }
+
     pub(crate) fn profile_node(&self, mut child: ExecutionProfileNode) -> ExecutionProfileNode {
-        for (filter_op, name) in &self.filters {
-            child = ExecutionProfileNode {
-                kind: Kind::Filter,
-                rf_meta: Default::default(),
-                operator: name.clone(),
-                metrics: filter_op.metrics.snapshot(),
-                children: vec![child],
+        for step in &self.steps {
+            child = match step {
+                FusedStep::Filter { op, name } => ExecutionProfileNode {
+                    kind: Kind::Filter,
+                    rf_meta: Default::default(),
+                    operator: name.clone(),
+                    metrics: op.metrics.snapshot(),
+                    children: vec![child],
+                },
+                FusedStep::Project { op, name } => ExecutionProfileNode {
+                    kind: Kind::Project,
+                    rf_meta: Default::default(),
+                    operator: name.clone(),
+                    metrics: op.metrics.snapshot(),
+                    children: vec![child],
+                },
             };
         }
-        ExecutionProfileNode {
-            kind: Kind::Project,
-            rf_meta: Default::default(),
-            operator: self.project_name.clone(),
-            metrics: self.project.metrics.snapshot(),
-            children: vec![child],
-        }
+        child
     }
 
     fn replay_original(&self, mut batch: RowVector) -> exn::Result<Option<RowVector>, ExecError> {
-        for (filter_op, _) in &self.filters {
-            match filter_op.process(batch)? {
-                Some(next) => batch = next,
-                None => return Ok(None),
+        for step in &self.steps {
+            match step {
+                FusedStep::Filter { op, .. } => match op.process(batch)? {
+                    Some(next) => batch = next,
+                    None => return Ok(None),
+                },
+                FusedStep::Project { op, .. } => batch = op.process(batch)?,
             }
         }
-        self.project.process(batch).map(Some)
+        Ok(Some(batch))
     }
 
     fn record_fused_metrics(
         &self,
-        mut in_rows: u64,
+        mut cur_rows: u64,
         counts: FilterCounts<'_>,
         kept_rows: u64,
         out_bytes: Option<u64>,
         wall_ns: u64,
     ) {
-        for ((filter_op, _), rows) in self.filters.iter().zip(counts.into_outputs(kept_rows)) {
-            let m = &filter_op.metrics;
-            m.add_rows_in(in_rows);
-            m.add_batches_in(1);
-            if rows == 0 {
-                m.add_wall_ns(wall_ns);
-                return;
+        let mut filter_outputs = counts.into_outputs(kept_rows);
+        let last_idx = self.steps.len().saturating_sub(1);
+        for (idx, step) in self.steps.iter().enumerate() {
+            let is_last = idx == last_idx;
+            match step {
+                FusedStep::Filter { op, .. } => {
+                    let m = &op.metrics;
+                    m.add_rows_in(cur_rows);
+                    m.add_batches_in(1);
+                    let rows = filter_outputs.next().unwrap_or(kept_rows);
+                    if rows == 0 {
+                        m.add_wall_ns(wall_ns);
+                        return;
+                    }
+                    m.add_rows_out(rows);
+                    m.add_batches_out(1);
+                    if let Some(bytes) = out_bytes {
+                        m.add_output_bytes(bytes);
+                    }
+                    if is_last {
+                        m.add_wall_ns(wall_ns);
+                    }
+                    cur_rows = rows;
+                }
+                FusedStep::Project { op, .. } => {
+                    let m = &op.metrics;
+                    m.add_rows_in(cur_rows);
+                    m.add_batches_in(1);
+                    m.add_rows_out(cur_rows);
+                    m.add_batches_out(1);
+                    if is_last {
+                        m.add_wall_ns(wall_ns);
+                    }
+                }
             }
-            m.add_rows_out(rows);
-            m.add_batches_out(1);
-            if let Some(bytes) = out_bytes {
-                m.add_output_bytes(bytes);
-            }
-            in_rows = rows;
         }
-        let pm = &self.project.metrics;
-        pm.add_rows_in(kept_rows);
-        pm.add_batches_in(1);
-        pm.add_rows_out(kept_rows);
-        pm.add_batches_out(1);
-        pm.add_wall_ns(wall_ns);
     }
 
     pub(crate) fn process(&self, batch: RowVector) -> exn::Result<Option<RowVector>, ExecError> {
@@ -229,6 +320,28 @@ impl FusedFilterProjectOp {
             fallback_program,
             ..
         } = &self.projection;
+
+        // Pure pass-through / constant `Project+` chains with no filters and no intermediate
+        // register instructions assemble zero-copy without entering the tile loop.
+        if !self.has_filters
+            && lane_outputs.is_empty()
+            && fallback_program.is_none()
+            && program.insts.is_empty()
+        {
+            let cols = self
+                .projection
+                .assemble(num_rows, &batch, None, Vec::new(), Vec::new())?;
+            let mut out = RowVector::new_with_rows(Arc::clone(&self.output_schema), cols, num_rows)
+                .map_err(ExecError::from_vector)?;
+            if let Some(sel) = batch.selection {
+                out = out.with_selection(sel);
+            }
+            let out_bytes = crate::flow::is_active().then(|| out.decoded_bytes() as u64);
+            let wall_ns = global.monotonic_ns().saturating_sub(t0_ns);
+            self.record_fused_metrics(in_rows as u64, counts, in_rows as u64, out_bytes, wall_ns);
+            return Ok(Some(out));
+        }
+
         let dense_sel_bm = batch.selection.as_ref().and_then(|sel| {
             if sel.active_count().saturating_mul(4) >= num_rows {
                 sel.bitmap()
@@ -245,7 +358,8 @@ impl FusedFilterProjectOp {
         };
 
         let max_kept = in_rows;
-        let kept_bytes = if self.need_kept_indices {
+        let track_kept = self.need_kept_indices && (self.has_filters || batch.selection.is_some());
+        let kept_bytes = if track_kept {
             max_kept.saturating_mul(size_of::<u32>())
         } else {
             0
@@ -258,7 +372,7 @@ impl FusedFilterProjectOp {
         // Lazily initialize output buffers on the first surviving tile so 0%-survival batches
         // perform zero output allocations.
         let mut mats: Option<Vec<LaneMaterializer>> = None;
-        let mut kept_buf = if self.need_kept_indices {
+        let mut kept_buf = if track_kept {
             Some(KeptIndicesBuf::take_sized(max_kept))
         } else {
             None
@@ -505,15 +619,12 @@ impl FusedFilterProjectOp {
         };
         let source = compact.as_ref().unwrap_or(&batch);
         let fb_cols = if let Some(fb) = fallback_program {
-            // All lane outputs succeeded. The original projection kernels now
-            // see only surviving rows, with their nested guards intact.
             fb.eval(source, None, false)?
         } else {
             Vec::new()
         };
 
-        let gather = (!all_dense_survived && compact.is_none() && self.need_kept_indices)
-            .then_some(kept_slice);
+        let gather = (!all_dense_survived && compact.is_none() && track_kept).then_some(kept_slice);
         let cols = self.projection.assemble(
             kept_rows,
             source,
@@ -549,7 +660,7 @@ pub(crate) fn step_output_schema(cur: &Schema, step: &StreamStep) -> Option<Sche
     }
 }
 
-/// Fuses maximal consecutive `Filter+ -> Project` runs inside `steps` into
+/// Fuses maximal consecutive `(Filter | Project)+` runs (length >= 2) inside `steps` into
 /// [`StreamStep::FusedFilterProject`] using the pipeline's tracked input schemas.
 ///
 /// Must be called late (in [`crate::engine::pipeline::stage`] after `variant_projection`) so
@@ -572,56 +683,47 @@ pub(crate) fn fuse_filter_project_steps(
     let mut iter = old_steps.into_iter().peekable();
 
     while let Some(step) = iter.next() {
-        if matches!(step, StreamStep::Filter { .. })
+        if matches!(step, StreamStep::Filter { .. } | StreamStep::Project { .. })
             && let Some(input_schema) = cur_schema.clone()
         {
-            let mut pending_filters = Vec::new();
-            if let StreamStep::Filter { op, name } = step {
-                pending_filters.push((op, name));
-            }
-            while matches!(iter.peek(), Some(StreamStep::Filter { .. })) {
-                if let Some(StreamStep::Filter { op, name }) = iter.next() {
-                    pending_filters.push((op, name));
+            let mut run = vec![FusedStep::from_stream_step(step)];
+            while matches!(
+                iter.peek(),
+                Some(StreamStep::Filter { .. } | StreamStep::Project { .. })
+            ) {
+                if let Some(next) = iter.next() {
+                    run.push(FusedStep::from_stream_step(next));
                 }
             }
-            if matches!(iter.peek(), Some(StreamStep::Project { .. })) {
-                let Some(StreamStep::Project { op, name }) = iter.next() else {
-                    unreachable!()
-                };
-                let next_schema = op.output_schema.as_ref().clone();
-                match FusedFilterProjectOp::try_compile(
+            let next_schema = run
+                .iter()
+                .rev()
+                .find_map(|s| match s {
+                    FusedStep::Project { op, .. } => Some(op.output_schema.as_ref().clone()),
+                    FusedStep::Filter { .. } => None,
+                })
+                .unwrap_or_else(|| input_schema.clone());
+            if run.len() >= 2 {
+                match FusedFilterProjectOp::try_compile_chain(
                     Arc::new(input_schema),
-                    pending_filters,
-                    op,
-                    name,
+                    run,
                     Arc::clone(host),
                 ) {
                     Ok(fused) => {
                         out.push(StreamStep::FusedFilterProject(fused));
                     }
                     Err(unfused) => {
-                        let (filters, proj_op, proj_name) = *unfused;
-                        for (f_op, f_name) in filters {
-                            out.push(StreamStep::Filter {
-                                op: f_op,
-                                name: f_name,
-                            });
+                        for s in unfused {
+                            out.push(s.into_stream_step());
                         }
-                        out.push(StreamStep::Project {
-                            op: proj_op,
-                            name: proj_name,
-                        });
                     }
                 }
-                cur_schema = Some(next_schema);
-                continue;
+            } else {
+                for s in run {
+                    out.push(s.into_stream_step());
+                }
             }
-            for (f_op, f_name) in pending_filters {
-                out.push(StreamStep::Filter {
-                    op: f_op,
-                    name: f_name,
-                });
-            }
+            cur_schema = Some(next_schema);
             continue;
         }
 
