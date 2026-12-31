@@ -29,7 +29,6 @@ use goose_format::file::FILE_VERSION;
 use goose_format::file::FileHeader;
 use goose_format::file::FileTrailer;
 use goose_format::file::GooseFileView;
-use goose_format::file::GooseFileWriter;
 use goose_format::file::MAX_FOOTER_BYTES;
 use goose_format::fsst::FsstTable;
 use goose_format::paged::PageDecompressor;
@@ -41,6 +40,7 @@ use goose_format::test_utils::FOOTER_CODEC_NONE;
 use goose_format::test_utils::rkyv;
 use goose_io::test_utils::goose_db::codec::ColumnDecodeContext;
 use goose_io::test_utils::goose_db::codec::DecodedPageOffsetsExt as _;
+use goose_io::test_utils::goose_db::codec::GooseFileWriter;
 use goose_io::test_utils::goose_db::codec::PageDecodeScratch;
 use goose_io::test_utils::goose_db::codec::SharedDict;
 use goose_io::test_utils::goose_db::codec::decode_dict_vector;
@@ -526,9 +526,12 @@ fn large_footer_uses_lz4_and_round_trips() {
             .cgroup_memory_limit_bytes(Some(64 << 10))
             .build();
         let _scope = host.enter();
-        let err = GooseFileView::open_from_tail(bytes.len() as u64, tail_56, |_, _| {
-            panic!("oversized decompression must be rejected before fetching")
-        })
+        let err = GooseFileView::open_from_tail_with_reserve(
+            bytes.len() as u64,
+            tail_56,
+            |_, _| panic!("oversized decompression must be rejected before fetching"),
+            |n| goose_vector::eval_memory::ReadBudget::current().reserve(n, "Goose footer"),
+        )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
     }

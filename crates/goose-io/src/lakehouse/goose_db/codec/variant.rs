@@ -12,21 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Decoder for `PageEncoding::VariantShredded` pages into `goose_vector::Vector`.
+//! VariantShredded page encoder and decoder for `goose_vector::Vector`.
+
+use std::collections::BTreeMap;
 
 use exn::Result;
 use goose_format::paged::PageCodec;
 use goose_format::paged::PageEncoding;
 use goose_format::paged::PageEntry;
 use goose_format::paged::PageLayout;
-use goose_format::paged::VARIANT_SHREDDED_BOOL;
-use goose_format::paged::VARIANT_SHREDDED_DECIMAL;
-use goose_format::paged::VARIANT_SHREDDED_FLOAT;
-use goose_format::paged::VARIANT_SHREDDED_INT;
-use goose_format::paged::VARIANT_SHREDDED_MAX_COLUMNS;
-use goose_format::paged::VARIANT_SHREDDED_MAX_ROWS;
-use goose_format::paged::VARIANT_SHREDDED_STRING;
-use goose_format::paged::VARIANT_SHREDDED_UINT;
+use goose_format::paged::encode_dict_codes_body;
+use goose_format::paged::encode_dict_sidecar;
+use goose_format::paged::encode_utf8_plain_body;
+use goose_format::paged::page_len;
 use goose_format::schema::PhysicalType;
 use goose_format::schema::physical_type_for_ir;
 use goose_ir::DataType;
@@ -34,16 +32,270 @@ use goose_ir::Field;
 use goose_ir::VariantBuilder;
 use goose_ir::VariantRef;
 use goose_vector::FlatVector;
+use goose_vector::MutableBitmap;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
 use crate::IoError;
+use crate::goose_db::codec::bitpack::encode_i64_for_body;
+use crate::goose_db::codec::bitpack::encode_null_header;
 use crate::goose_db::codec::decode::ColumnDecodeContext;
 use crate::goose_db::codec::decode::PageDecodeScratch;
 use crate::goose_db::codec::decode::decode_page;
 use crate::goose_db::codec::decode::decode_page_selected;
 use crate::goose_db::codec::decode_bytes::SharedDict;
 use crate::goose_db::codec::decode_bytes::decode_dict_vector;
+
+const MAX_COLUMNS: usize = 8;
+const MAX_ROWS: usize = 4096;
+
+// Each tag denotes the original Variant subtype, independent of its physical lane.
+const INT: u8 = 1;
+const UINT: u8 = 2;
+const FLOAT: u8 = 3;
+const BOOL: u8 = 4;
+const STRING: u8 = 5;
+const DECIMAL: u8 = 6;
+
+fn kind(v: VariantRef<'_>) -> Option<u8> {
+    Some(match v {
+        VariantRef::Int(_) => INT,
+        VariantRef::UInt(_) => UINT,
+        VariantRef::Float(_) => FLOAT,
+        VariantRef::Boolean(_) => BOOL,
+        VariantRef::String(_) => STRING,
+        VariantRef::Decimal(..) => DECIMAL,
+        _ => return None,
+    })
+}
+
+fn frequent_fields(vector: &Vector) -> Vec<(&str, u8)> {
+    let samples = vector.len().min(128);
+    let mut counts = BTreeMap::new();
+    for i in 0..samples {
+        if let Some(VariantRef::Object(object)) = vector.variant_at(i * vector.len() / samples) {
+            for (key, v) in object.iter().take(64) {
+                if key.len() <= u8::MAX as usize
+                    && let Some(tag) = kind(v)
+                {
+                    *counts.entry((key, tag)).or_insert(0usize) += 1;
+                }
+            }
+        }
+    }
+    // One dominant subtype per key. Stable ties follow the sorted key/tag order.
+    let mut ranked: Vec<_> = counts
+        .into_iter()
+        .filter(|(_, n)| n * 4 >= samples)
+        .collect();
+    ranked.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let mut chosen = Vec::new();
+    for ((key, tag), _) in ranked {
+        if !chosen.iter().any(|&(k, _)| k == key) {
+            chosen.push((key, tag));
+            if chosen.len() == MAX_COLUMNS {
+                break;
+            }
+        }
+    }
+    chosen.sort_unstable();
+    chosen
+}
+
+struct StringDictionary {
+    bytes: Vec<u8>,
+    codes: Vec<u32>,
+}
+
+fn string_dictionary(
+    values: &[Option<VariantRef<'_>>],
+) -> Result<Option<StringDictionary>, IoError> {
+    let mut entries = Vec::new();
+    let mut codes = Vec::with_capacity(values.len());
+    let mut index = std::collections::HashMap::new();
+    let mut valid = 0;
+    for value in values {
+        if let Some(VariantRef::String(text)) = value {
+            let id = index.entry(*text).or_insert_with(|| {
+                entries.push(text.as_bytes());
+                (entries.len() - 1) as u32
+            });
+            if entries.len() > 256 {
+                return Ok(None);
+            }
+            codes.push(*id);
+            valid += 1;
+        } else {
+            codes.push(0);
+        }
+    }
+    if entries.len() * 2 > valid || entries.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(StringDictionary {
+        bytes: encode_dict_sidecar(&entries, None)?,
+        codes,
+    }))
+}
+
+fn encode_column(
+    tag: u8,
+    values: &[Option<VariantRef<'_>>],
+    out: &mut Vec<u8>,
+) -> Result<(), IoError> {
+    let mut valid = MutableBitmap::with_capacity(values.len());
+    for v in values {
+        valid.push(v.is_some());
+    }
+    let valid = valid.freeze();
+    if tag == STRING {
+        if let Some(StringDictionary {
+            bytes: dictionary,
+            codes,
+        }) = string_dictionary(values)?
+        {
+            out.extend_from_slice(&page_len(dictionary.len())?.to_le_bytes());
+            out.extend_from_slice(&dictionary);
+            encode_null_header(values.len(), Some(&valid), 0, out);
+            encode_dict_codes_body(&codes, out);
+            return Ok(());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+    }
+    encode_null_header(values.len(), Some(&valid), 0, out);
+    match tag {
+        STRING => encode_utf8_plain_body(
+            values.len(),
+            |i| values[i]?.as_str().map(str::as_bytes),
+            out,
+        ),
+        DECIMAL => {
+            let mut bytes = vec![[0u8; 17]; values.len()];
+            for (slot, v) in bytes.iter_mut().zip(values) {
+                if let Some(VariantRef::Decimal(value, scale)) = v {
+                    slot[..16].copy_from_slice(&value.to_le_bytes());
+                    slot[16] = *scale as u8;
+                }
+            }
+            encode_utf8_plain_body(
+                values.len(),
+                |i| values[i].map(|_| bytes[i].as_slice()),
+                out,
+            );
+        }
+        _ => {
+            let ints: Vec<_> = values
+                .iter()
+                .map(|v| match v {
+                    Some(VariantRef::Int(i)) => *i,
+                    Some(VariantRef::UInt(i)) => *i as i64,
+                    Some(VariantRef::Float(f)) => f.to_bits() as i64,
+                    Some(VariantRef::Boolean(b)) => i64::from(*b),
+                    _ => 0,
+                })
+                .collect();
+            encode_i64_for_body(&ints, Some(&valid), 0, out);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn encode(vector: &Vector) -> Result<Option<Vec<u8>>, IoError> {
+    let n = vector.len();
+    if !(16..=MAX_ROWS).contains(&n) {
+        return Ok(None);
+    }
+    let fields = frequent_fields(vector);
+    if fields.is_empty() {
+        return Ok(None);
+    }
+
+    let mut columns = vec![vec![None; n]; fields.len()];
+    let mut residual = VariantVectorBuilder::with_capacity_and_bytes(n, 0);
+    let mut rows = Vec::new();
+    let mut builder = VariantBuilder::new();
+    let mut objects = 0;
+    let input = (0..n).map(|i| vector.variant_at(i));
+    for (row, value) in input.enumerate() {
+        match value {
+            Some(VariantRef::Object(object)) => {
+                objects += 1;
+                let mut cold = false;
+                for (key, v) in object.iter() {
+                    if let Ok(index) = fields.binary_search_by_key(&key, |&(name, _)| name)
+                        && kind(v) == Some(fields[index].1)
+                    {
+                        columns[index][row] = Some(v);
+                        continue;
+                    }
+                    if !cold {
+                        builder.begin_object();
+                        cold = true;
+                    }
+                    builder.add_string(key).map_err(IoError::from)?;
+                    builder.add_value(v).map_err(IoError::from)?;
+                }
+                if !cold {
+                    continue;
+                }
+                builder.end_object().map_err(IoError::from)?;
+                residual
+                    .try_append_builder(&mut builder)
+                    .map_err(IoError::from_vector)?;
+            }
+            Some(v) => residual
+                .try_append_variant(v)
+                .map_err(IoError::from_vector)?,
+            None => residual.append_null(),
+        }
+        rows.push(row as u16);
+    }
+    if objects * 2 <= n {
+        return Ok(None);
+    }
+
+    let mut out = vec![fields.len() as u8];
+    for ((key, tag), values) in fields.into_iter().zip(columns) {
+        out.extend_from_slice(&[tag, key.len() as u8]);
+        out.extend_from_slice(key.as_bytes());
+        let pos = out.len();
+        out.extend_from_slice(&[0; 4]);
+        encode_column(tag, &values, &mut out)?;
+        let len = page_len(out.len() - pos - 4)?;
+        out[pos..pos + 4].copy_from_slice(&len.to_le_bytes());
+    }
+    if !rows.is_empty() {
+        out.extend_from_slice(&(rows.len() as u16).to_le_bytes());
+        for row in rows {
+            out.extend_from_slice(&row.to_le_bytes());
+        }
+        let residual_flat = residual.finish();
+        let FlatVector::Variant {
+            slices,
+            arena,
+            nulls,
+        } = &residual_flat
+        else {
+            unreachable!("VariantVectorBuilder produces FlatVector::Variant");
+        };
+        let rlen = slices.len();
+        let rnulls = encode_null_header(rlen, nulls.as_ref(), 0, &mut out);
+        if (rnulls as usize) < rlen {
+            encode_utf8_plain_body(
+                rlen,
+                |i| {
+                    nulls.as_ref().is_none_or(|b| b.is_set(i)).then(|| {
+                        let s = slices[i];
+                        let start = s.offset as usize;
+                        &arena[start..start + s.len as usize]
+                    })
+                },
+                &mut out,
+            );
+        }
+    }
+    Ok(Some(out))
+}
 
 fn invalid() -> IoError {
     IoError::data_corruption("Invalid Goose shredded Variant page")
@@ -68,10 +320,10 @@ impl Column<'_> {
             Vector::Flat(FlatVector::Int64 { values, .. }) => {
                 let v = values.as_slice()[row];
                 match self.tag {
-                    VARIANT_SHREDDED_INT => builder.add_i64(v),
-                    VARIANT_SHREDDED_UINT => builder.add_u64(v as u64),
-                    VARIANT_SHREDDED_FLOAT => builder.add_f64(f64::from_bits(v as u64)),
-                    VARIANT_SHREDDED_BOOL if matches!(v, 0 | 1) => builder.add_bool(v != 0),
+                    INT => builder.add_i64(v),
+                    UINT => builder.add_u64(v as u64),
+                    FLOAT => builder.add_f64(f64::from_bits(v as u64)),
+                    BOOL if matches!(v, 0 | 1) => builder.add_bool(v != 0),
                     _ => exn::bail!(invalid()),
                 }
             }
@@ -106,8 +358,8 @@ pub(crate) fn decode(
     let n = entry.num_rows as usize;
     let count = take(&mut raw, 1)?[0] as usize;
     if field.data_type != DataType::Variant
-        || !(1..=VARIANT_SHREDDED_MAX_ROWS).contains(&n)
-        || !(1..=VARIANT_SHREDDED_MAX_COLUMNS).contains(&count)
+        || !(1..=MAX_ROWS).contains(&n)
+        || !(1..=MAX_COLUMNS).contains(&count)
         || active.is_some_and(|rows| rows.iter().any(|&row| row as usize >= n))
     {
         exn::bail!(invalid());
@@ -126,11 +378,8 @@ pub(crate) fn decode(
         let mut body = take(&mut raw, len as usize)?;
         let mut dictionary = None;
         let (encoding, ty) = match tag {
-            VARIANT_SHREDDED_INT
-            | VARIANT_SHREDDED_UINT
-            | VARIANT_SHREDDED_FLOAT
-            | VARIANT_SHREDDED_BOOL => (PageEncoding::ForBitPack, DataType::Int64),
-            VARIANT_SHREDDED_STRING => {
+            INT | UINT | FLOAT | BOOL => (PageEncoding::ForBitPack, DataType::Int64),
+            STRING => {
                 let len = u32::from_le_bytes(take(&mut body, 4)?.try_into().unwrap());
                 if len == 0 {
                     (PageEncoding::Plain, DataType::Utf8)
@@ -143,7 +392,7 @@ pub(crate) fn decode(
                     (PageEncoding::DictBitPack, DataType::Utf8)
                 }
             }
-            VARIANT_SHREDDED_DECIMAL => (PageEncoding::Plain, DataType::Binary),
+            DECIMAL => (PageEncoding::Plain, DataType::Binary),
             _ => exn::bail!(invalid()),
         };
         let lane = PageEntry {

@@ -17,8 +17,8 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
-    use goose_format::test_utils::EncodeThreads;
-    use goose_format::test_utils::column_type_compatible;
+    use goose_io::test_utils::goose_db::codec::EncodeThreads;
+    use goose_io::test_utils::goose_db::codec::column_type_compatible;
 
     #[test]
     fn concurrent_stripe_writers_share_one_encoder_budget() {

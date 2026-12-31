@@ -16,7 +16,3 @@
 mod alp;
 #[path = "unit/paged/fastlanes.rs"]
 mod fastlanes;
-#[path = "unit/stripe.rs"]
-mod stripe;
-#[path = "unit/paged/zone_maps.rs"]
-mod zone_maps;

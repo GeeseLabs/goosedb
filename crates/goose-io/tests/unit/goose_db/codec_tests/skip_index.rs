@@ -16,12 +16,12 @@ mod tests {
     use goose_format::skip_index::pages_with_selected_codes;
     use goose_format::test_utils::MAX_BLOOM_KEYS;
     use goose_format::test_utils::MAX_PAGE_DICT_MASK_CODES;
-    use goose_format::test_utils::build_flat_bloom;
-    use goose_format::test_utils::build_page_dict_masks;
     use goose_format::test_utils::build_stripe_bloom;
     use goose_function::predicate::EarlyPredicate;
     use goose_io::test_utils::goose_db::codec::bloom_can_prune;
     use goose_io::test_utils::goose_db::codec::bloom_excludes;
+    use goose_io::test_utils::goose_db::codec::build_flat_bloom;
+    use goose_io::test_utils::goose_db::codec::build_page_dict_masks;
     use goose_io::test_utils::goose_db::codec::predicates_reject_nulls;
     use goose_ir::BinaryOp;
     use goose_ir::DataType;

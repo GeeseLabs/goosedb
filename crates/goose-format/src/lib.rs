@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Portable metadata and column encodings for native Goose files.
+//! Portable metadata, container framing, and column encodings for native `.goose` files.
 
 pub mod catalog;
-mod encoding;
+pub mod encoding;
 pub mod file;
 pub mod fsst;
 pub mod paged;
@@ -46,11 +46,8 @@ fn io_error(e: io::Error) -> IoError {
 pub mod test_utils {
     use bytes::Bytes;
     use exn::Result;
-    use goose_ir::DataType;
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
-    use goose_vector::Bitmap;
-    use goose_vector::FlatVector;
     pub use rkyv;
 
     pub use crate::encoding::CodecChoice;
@@ -62,54 +59,43 @@ pub mod test_utils {
     pub use crate::file::footer_record::FooterEnvelope;
     pub use crate::file::footer_record::GooseFileFooter;
     pub use crate::file::reseal_trailer_checksums;
-    pub use crate::paged::test_utils::FL_BLOCK;
-    pub use crate::paged::test_utils::FlCmp;
-    pub use crate::paged::test_utils::FlPredicate;
-    pub use crate::paged::test_utils::IntLikeKind;
-    pub use crate::paged::test_utils::MAX_PAGE_SUB_BLOCK_BYTES;
-    pub use crate::paged::test_utils::PAGE_INDEX_MAGIC;
-    pub use crate::paged::test_utils::PAGE_INDEX_VERSION;
-    pub use crate::paged::test_utils::PackedLanes;
-    pub use crate::paged::test_utils::PagedColumnWriteResult;
-    pub use crate::paged::test_utils::PforPage;
-    pub use crate::paged::test_utils::WriteColOpts;
-    pub use crate::paged::test_utils::bit_width_u64;
-    pub use crate::paged::test_utils::compress_page;
-    pub use crate::paged::test_utils::decode_alp_f32_selected;
-    pub use crate::paged::test_utils::decode_alp_f32_to_buffer;
-    pub use crate::paged::test_utils::decode_alp_f64_selected;
-    pub use crate::paged::test_utils::decode_alp_f64_to_buffer;
-    pub use crate::paged::test_utils::decode_fastlanes_1024;
-    pub use crate::paged::test_utils::dict_pays_off;
-    pub use crate::paged::test_utils::dict_prefix_too_distinct;
-    pub use crate::paged::test_utils::encode_dict_sidecar;
-    pub use crate::paged::test_utils::encode_null_header;
-    pub use crate::paged::test_utils::encode_pfor_body;
-    pub use crate::paged::test_utils::encode_plain_page;
-    pub use crate::paged::test_utils::encode_utf8_plain_body;
-    pub use crate::paged::test_utils::eval_fastlanes_1024_cmp_bitmap;
-    pub use crate::paged::test_utils::fastlanes_packed_len;
-    pub use crate::paged::test_utils::low_bits_mask;
-    pub use crate::paged::test_utils::pack_fastlanes_1024;
-    pub use crate::paged::test_utils::pack_u64_lanes;
-    pub use crate::paged::test_utils::sample_page_ranges;
-    pub use crate::paged::test_utils::spread_sample_too_distinct;
-    pub use crate::paged::test_utils::try_encode_alp_f32_body;
-    pub use crate::paged::test_utils::try_encode_alp_f64_body;
-    pub use crate::paged::test_utils::unpack_fastlanes_1024_selected;
-    pub use crate::paged::test_utils::unpack_u64_lanes;
-    pub use crate::paged::test_utils::unpack_u64_selected;
-    pub use crate::paged::test_utils::write_bytes_column;
-    pub use crate::paged::test_utils::write_paged_column;
-    pub use crate::paged::test_utils::write_u64_column;
-    pub use crate::stripe::test_utils::EncodeThreads;
-    pub use crate::stripe::test_utils::MAX_STRIPE_ROWS;
-    pub use crate::stripe::test_utils::StripeMeta;
-    pub use crate::stripe::test_utils::StripeOptions;
-    pub use crate::stripe::test_utils::StripeSizing;
-    pub use crate::stripe::test_utils::column_type_compatible;
-    pub use crate::stripe::test_utils::write_stripe;
-    pub use crate::stripe::test_utils::write_stripe_with_threads;
+    pub use crate::paged::FL_BLOCK;
+    pub use crate::paged::FlCmp;
+    pub use crate::paged::FlPredicate;
+    pub use crate::paged::MAX_PAGE_SUB_BLOCK_BYTES;
+    pub use crate::paged::PAGE_INDEX_MAGIC;
+    pub use crate::paged::PAGE_INDEX_VERSION;
+    pub use crate::paged::PackedLanes;
+    pub use crate::paged::PforPage;
+    pub use crate::paged::bit_width_u64;
+    pub use crate::paged::compress_page;
+    pub use crate::paged::decode_alp_f32_into;
+    pub use crate::paged::decode_alp_f32_selected_into;
+    pub use crate::paged::decode_alp_f64_into;
+    pub use crate::paged::decode_alp_f64_selected_into;
+    pub use crate::paged::decode_fastlanes_1024;
+    pub use crate::paged::dict_pays_off;
+    pub use crate::paged::dict_prefix_too_distinct;
+    pub use crate::paged::encode_dict_sidecar;
+    pub use crate::paged::encode_null_header_with;
+    pub use crate::paged::encode_pfor_body;
+    pub use crate::paged::encode_utf8_plain_body;
+    pub use crate::paged::eval_fastlanes_1024_cmp_words;
+    pub use crate::paged::fastlanes_packed_len;
+    pub use crate::paged::low_bits_mask;
+    pub use crate::paged::pack_fastlanes_1024;
+    pub use crate::paged::pack_u64_lanes;
+    pub use crate::paged::sample_page_ranges;
+    pub use crate::paged::spread_sample_too_distinct;
+    pub use crate::paged::try_encode_alp_f32_body;
+    pub use crate::paged::try_encode_alp_f64_body;
+    pub use crate::paged::unpack_fastlanes_1024_selected;
+    pub use crate::paged::unpack_u64_lanes;
+    pub use crate::paged::unpack_u64_selected;
+    pub use crate::stripe::MAX_STRIPE_ROWS;
+    pub use crate::stripe::StripeMeta;
+    pub use crate::stripe::StripeOptions;
+    pub use crate::stripe::StripeSizing;
 
     pub const DATA_START: u64 = crate::file::DATA_START;
     pub const FOOTER_CODEC_LZ4: u8 = crate::file::FOOTER_CODEC_LZ4;
@@ -150,23 +136,6 @@ pub mod test_utils {
         is_upper: bool,
     ) -> Result<Option<ScalarValue>, crate::IoError> {
         crate::schema::decode_scalar_bound(bytes, is_upper)
-    }
-
-    pub fn build_page_dict_masks(
-        codes: &[u32],
-        nulls: Option<&Bitmap>,
-        page_rows: usize,
-        dict_len: usize,
-    ) -> Option<Bytes> {
-        crate::skip_index::build_page_dict_masks(codes, nulls, page_rows, dict_len)
-    }
-
-    pub fn build_flat_bloom(
-        data_type: &DataType,
-        flat: &FlatVector,
-        nulls: Option<&Bitmap>,
-    ) -> Option<Bytes> {
-        crate::skip_index::build_flat_bloom(data_type, flat, nulls)
     }
 
     pub fn build_stripe_bloom(

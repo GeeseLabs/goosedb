@@ -16,10 +16,6 @@
 
 use exn::Result;
 use goose_ir::DataType;
-use goose_ir::ScalarValue;
-use goose_vector::FlatVector;
-use goose_vector::StringView;
-use goose_vector::Vector;
 
 use crate::IoError;
 
@@ -143,7 +139,7 @@ impl EncodingChoice {
     }
 }
 
-pub(crate) fn fixed_bytes(ty: &DataType, rows: usize) -> usize {
+pub fn fixed_bytes(ty: &DataType, rows: usize) -> usize {
     match ty {
         DataType::Null => 0,
         DataType::Boolean => rows.div_ceil(8),
@@ -153,40 +149,5 @@ pub(crate) fn fixed_bytes(ty: &DataType, rows: usize) -> usize {
         }
         DataType::Decimal(_, _) | DataType::Utf8 | DataType::Binary => rows.saturating_mul(16),
         _ => rows.saturating_mul(ty.nominal_byte_width()),
-    }
-}
-
-fn scalar_payload(value: &ScalarValue) -> usize {
-    match value {
-        ScalarValue::Utf8(s) if s.len() > StringView::INLINE_MAX => s.len(),
-        ScalarValue::Binary(b) if b.len() > StringView::INLINE_MAX => b.len(),
-        ScalarValue::Variant(v) => v.as_bytes().len(),
-        _ => 0,
-    }
-}
-
-pub(crate) fn lane_payload(vector: &Vector, row: usize) -> usize {
-    match vector.decoded_row(row) {
-        None => 0,
-        Some(goose_vector::DecodedRow::Constant(v)) => scalar_payload(v),
-        Some(goose_vector::DecodedRow::Flat(FlatVector::Utf8 { views, .. }, i)) => {
-            if views[i].is_inline() {
-                0
-            } else {
-                views[i].len as usize
-            }
-        }
-        Some(goose_vector::DecodedRow::Flat(FlatVector::Binary { views, .. }, i)) => {
-            let view = views[i].0;
-            if view.is_inline() {
-                0
-            } else {
-                view.len as usize
-            }
-        }
-        Some(goose_vector::DecodedRow::Flat(FlatVector::Variant { slices, .. }, i)) => {
-            slices[i].len as usize
-        }
-        Some(goose_vector::DecodedRow::Flat(_, _)) => 0,
     }
 }

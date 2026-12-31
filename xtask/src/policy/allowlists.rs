@@ -327,7 +327,6 @@ pub const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ("crates/goose-exec/src/pool/credit.rs", 1, 0, 2),
     ("crates/goose-exec/src/pool/signal.rs", 1, 0, 0),
     ("crates/goose-exec/src/pool/worker.rs", 5, 0, 0),
-    ("crates/goose-format/src/stripe.rs", 0, 0, 2),
     ("crates/goose-io/src/cache/caching.rs", 1, 0, 0),
     ("crates/goose-io/src/cache/caching/refill.rs", 4, 0, 0),
     (
@@ -350,6 +349,12 @@ pub const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
         2,
     ),
     ("crates/goose-io/src/global.rs", 2, 0, 1),
+    (
+        "crates/goose-io/src/lakehouse/goose_db/codec/stripe.rs",
+        0,
+        0,
+        2,
+    ),
     (
         "crates/goose-io/src/lakehouse/goose_db/scan/cursor.rs",
         1,
@@ -601,8 +606,8 @@ pub const PROCESS_SINGLETON_ALLOWLIST: &[(&str, usize)] = &[
         1,
     ),
     ("crates/goose-exec/src/metrics.rs", 2),
-    ("crates/goose-format/src/stripe.rs", 1),
     ("crates/goose-function/src/registry.rs", 1),
+    ("crates/goose-io/src/lakehouse/goose_db/codec/stripe.rs", 1),
     ("crates/goose-io/src/store/uring/linux.rs", 1),
     ("crates/goose-io/src/workspace/mounts.rs", 1),
     ("crates/goose-ir/src/plan.rs", 1),

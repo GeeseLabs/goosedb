@@ -36,11 +36,12 @@ use goose_vector::StringView;
 use goose_vector::Vector;
 
 use crate::IoError;
+use crate::goose_db::codec::bitpack::bitmap_from_validity_mask;
 
 fn gather_nulls(offsets: &DecodedPageOffsets, active_rows: Option<&[u32]>) -> Option<Bitmap> {
     let bm = offsets.nulls.as_ref()?;
     match active_rows {
-        None => Some(bm.clone()),
+        None => Some(bitmap_from_validity_mask(bm)),
         Some(rows) => {
             let mut out = MutableBitmap::with_capacity(rows.len());
             let mut any_null = false;
@@ -500,7 +501,8 @@ impl DecodedPageOffsetsExt for DecodedPageOffsets {
             let (views, used_slab, is_ascii) = build_split_plain_views::<StringView>(
                 &payload,
                 byte_lens,
-                self.nulls.as_ref(),
+                self.nulls.is_some(),
+                |i| self.nulls.as_ref().is_none_or(|bm| bm.is_set(i)),
                 true,
                 self.is_ascii,
             )?;
@@ -512,14 +514,15 @@ impl DecodedPageOffsetsExt for DecodedPageOffsets {
             Ok(Vector::Flat(FlatVector::Utf8 {
                 views,
                 buffers,
-                nulls: self.nulls.clone(),
+                nulls: self.nulls.as_ref().map(bitmap_from_validity_mask),
                 is_ascii,
             }))
         } else {
             let (views, used_slab, _) = build_split_plain_views::<BinaryView>(
                 &payload,
                 byte_lens,
-                self.nulls.as_ref(),
+                self.nulls.is_some(),
+                |i| self.nulls.as_ref().is_none_or(|bm| bm.is_set(i)),
                 false,
                 true,
             )?;
@@ -531,7 +534,7 @@ impl DecodedPageOffsetsExt for DecodedPageOffsets {
             Ok(Vector::Flat(FlatVector::Binary {
                 views,
                 buffers,
-                nulls: self.nulls.clone(),
+                nulls: self.nulls.as_ref().map(bitmap_from_validity_mask),
             }))
         }
     }
@@ -663,7 +666,8 @@ impl DecodedPageOffsetsExt for DecodedPageOffsets {
             let (views, used_slab, is_ascii) = build_split_plain_views::<StringView>(
                 &payload,
                 sub_lens,
-                sub_nulls.as_ref(),
+                sub_nulls.is_some(),
+                |i| sub_nulls.as_ref().is_none_or(|bm| bm.is_set(i)),
                 true,
                 self.is_ascii,
             )?;
@@ -682,7 +686,8 @@ impl DecodedPageOffsetsExt for DecodedPageOffsets {
             let (views, used_slab, _) = build_split_plain_views::<BinaryView>(
                 &payload,
                 sub_lens,
-                sub_nulls.as_ref(),
+                sub_nulls.is_some(),
+                |i| sub_nulls.as_ref().is_none_or(|bm| bm.is_set(i)),
                 false,
                 true,
             )?;
@@ -741,7 +746,8 @@ pub fn predicates_supported_by_offsets(preds: &[EarlyPredicate], data_type: &Dat
 fn build_split_plain_views<V: Copy + Default + From<StringView> + Send + Sync + 'static>(
     payload: &[u8],
     byte_lens: &[u32],
-    nulls: Option<&Bitmap>,
+    has_nulls: bool,
+    is_valid: impl Fn(usize) -> bool,
     is_utf8: bool,
     claimed_ascii: bool,
 ) -> Result<(goose_vector::AlignedBuffer<V>, bool, bool), IoError> {
@@ -762,7 +768,7 @@ fn build_split_plain_views<V: Copy + Default + From<StringView> + Send + Sync + 
     }
     let utf8_mode: u8 = if !is_utf8 || payload_is_ascii {
         0
-    } else if nulls.is_none() {
+    } else if !has_nulls {
         std::str::from_utf8(payload)
             .map_err(|_| IoError::data_corruption("Invalid UTF-8 in Goose page"))?;
         1
@@ -772,7 +778,7 @@ fn build_split_plain_views<V: Copy + Default + From<StringView> + Send + Sync + 
     let mut views = MutableBuffer::<V>::with_capacity(byte_lens.len());
     let mut used_slab = false;
     let mut pos = 0usize;
-    if nulls.is_none() && utf8_mode == 0 {
+    if !has_nulls && utf8_mode == 0 {
         for &l in byte_lens {
             let end = pos + l as usize;
             let slice = &payload[pos..end];
@@ -791,7 +797,7 @@ fn build_split_plain_views<V: Copy + Default + From<StringView> + Send + Sync + 
     } else {
         for (i, &l) in byte_lens.iter().enumerate() {
             let end = pos + l as usize;
-            if nulls.is_some_and(|bm| !bm.is_set(i)) {
+            if has_nulls && !is_valid(i) {
                 views.push(V::default());
                 pos = end;
                 continue;

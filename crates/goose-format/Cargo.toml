@@ -43,4 +43,3 @@ zstd = { workspace = true }
 
 [dev-dependencies]
 goose-format = { workspace = true, features = ["test-utils"] }
-goose-vector = { workspace = true, features = ["test-utils"] }

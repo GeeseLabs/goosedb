@@ -16,64 +16,87 @@
 //!
 //! - Page-level dictionary inverted bitmaps map each dictionary code of a `DictBitPack` column
 //!   chunk to the set of pages that contain it, so an equality or `IN` predicate reads only the
-//!   pages holding a matching code. A dictionary too large for one bitmap row per code maps each
-//!   code to row `code & (buckets - 1)` of a power-of-two bucket count instead; a bucket row is the
-//!   union of its codes' pages, so it can only over-select pages. A reader tells the two layouts
-//!   apart by the bitmap length alone. The bitmaps are at most a few KiB per chunk and live in the
-//!   data area after their stripe's Bloom filters; the catalog keeps only a checksummed span per
-//!   chunk, so opening a file, counting rows or scanning without a NULL-rejecting predicate on a
-//!   dictionary column reads none of their bytes.
-//! - Stripe-level Split-Block Bloom Filters over the non-null values of a selective column let
-//!   planning skip a whole stripe when every probed literal misses. The filters live in the data
-//!   area after their stripe's column chunks, and the catalog keeps only a checksummed span per
-//!   chunk, so opening a file or planning a scan without equality or `IN` predicates reads none of
-//!   their bytes.
-//!
-//! Both are advisory: readers that predate them read files identically, and a reader that finds an
-//! entry whose size or checksum does not match falls back to reading every page or stripe.
-
-use std::collections::HashSet;
+//!   pages holding a matching code.
+//! - Stripe-level Split-Block Bloom Filters (256-bit blocks, XXH3-64 hashes) over the non-null
+//!   values of a selective column let planning skip a whole stripe when every probed literal
+//!   misses.
 
 use bytes::Bytes;
-use goose_ir::DataType;
-use goose_ir::hash::hash_bytes;
-use goose_vector::Bitmap;
-use goose_vector::FlatVector;
-use goose_vector::runtime_filter::SBBF_BLOCK_BYTES;
-use goose_vector::runtime_filter::Sbbf256;
+
+/// Byte width of one Split-Block Bloom Filter block (256 bits = 8 x `u32`).
+pub const SBBF_BLOCK_BYTES: usize = 32;
+
+/// Parquet-compatible 256-bit Split-Block Bloom Filter over a contiguous byte slice.
+pub struct Sbbf256<B>(B);
+
+impl<B: AsRef<[u8]>> Sbbf256<B> {
+    /// Each block must be complete and addressable by the upper 32 hash bits.
+    pub fn new(bytes: B) -> Option<Self> {
+        let len = bytes.as_ref().len();
+        let blocks = u32::try_from(len / SBBF_BLOCK_BYTES).ok()?;
+        (blocks != 0 && len.is_multiple_of(SBBF_BLOCK_BYTES)).then_some(Self(bytes))
+    }
+
+    #[inline]
+    fn probe(&self, hash: u64) -> (usize, [u32; 8]) {
+        const SALT: [u32; 8] = [
+            0x47b6_137b,
+            0x4497_4d91,
+            0x8824_ad5b,
+            0xa2b7_289d,
+            0x7054_95c7,
+            0x2df1_424b,
+            0x9efc_4947,
+            0x5c6b_fb31,
+        ];
+        let blocks = self.0.as_ref().len() / SBBF_BLOCK_BYTES;
+        let index = (((hash >> 32) * blocks as u64) >> 32) as usize;
+        let bits = SALT.map(|salt| 1u32 << ((hash as u32).wrapping_mul(salt) >> 27));
+        (index, bits)
+    }
+
+    #[inline]
+    pub fn might_contain(&self, hash: u64) -> bool {
+        let (index, bits) = self.probe(hash);
+        let (blocks, _) = self.0.as_ref().as_chunks::<SBBF_BLOCK_BYTES>();
+        let (words, _) = blocks[index].as_chunks::<4>();
+        words
+            .iter()
+            .zip(bits)
+            .all(|(word, bit)| u32::from_le_bytes(*word) & bit != 0)
+    }
+}
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> Sbbf256<B> {
+    #[inline]
+    pub fn insert(&mut self, hash: u64) {
+        let (index, bits) = self.probe(hash);
+        let (blocks, _) = self.0.as_mut().as_chunks_mut::<SBBF_BLOCK_BYTES>();
+        let (words, _) = blocks[index].as_chunks_mut::<4>();
+        for (word, bit) in words.iter_mut().zip(bits) {
+            *word = (u32::from_le_bytes(*word) | bit).to_le_bytes();
+        }
+    }
+}
 
 /// Largest dictionary that receives a page-level inverted bitmap.
-pub(crate) const MAX_PAGE_DICT_MASK_CODES: usize = 4_096;
-/// Upper bound on one column chunk's page-level dictionary bitmap, which keeps the read that a
-/// filtered scan adds for it small. Readers treat a longer span as absent.
-pub(crate) const MAX_PAGE_DICT_MASK_BYTES: usize = 4 << 10;
-/// Fewest bucket rows a bucketed page-level bitmap has. With fewer, each row unions so many codes
-/// that it rarely skips a page, so no bitmap is written.
+pub const MAX_PAGE_DICT_MASK_CODES: usize = 4_096;
+/// Upper bound on one column chunk's page-level dictionary bitmap.
+pub const MAX_PAGE_DICT_MASK_BYTES: usize = 4 << 10;
 const MIN_PAGE_DICT_MASK_BUCKETS: usize = 64;
 
 const BLOOM_VERSION: u8 = 1;
 const BLOOM_HASH_XXH3_64: u8 = 1;
 const BLOOM_HEADER_BYTES: usize = 8;
 const BLOOM_BLOCK_BITS: usize = SBBF_BLOCK_BYTES * 8;
-/// Sizing target for a new filter.
 const BLOOM_BITS_PER_KEY: usize = 10;
-/// A filter that would fall below this density after hitting `MAX_BLOOM_BLOCKS` is not written.
 const BLOOM_MIN_BITS_PER_KEY: usize = 8;
-/// 256 KiB of filter blocks per column chunk.
 const MAX_BLOOM_BLOCKS: usize = 8_192;
-pub(crate) const MAX_BLOOM_KEYS: usize =
-    MAX_BLOOM_BLOCKS * BLOOM_BLOCK_BITS / BLOOM_MIN_BITS_PER_KEY;
-/// Largest encoded filter: the header and `MAX_BLOOM_BLOCKS` blocks.
-pub(crate) const MAX_BLOOM_FILTER_BYTES: usize =
-    BLOOM_HEADER_BYTES + MAX_BLOOM_BLOCKS * SBBF_BLOCK_BYTES;
-/// Smaller chunks are cheap to scan and their zone maps are already tight.
-const MIN_BLOOM_VALUES: usize = 1_024;
-/// Smaller dictionaries already provide a cheap exact membership test.
+pub const MAX_BLOOM_KEYS: usize = MAX_BLOOM_BLOCKS * BLOOM_BLOCK_BITS / BLOOM_MIN_BITS_PER_KEY;
+pub const MAX_BLOOM_FILTER_BYTES: usize = BLOOM_HEADER_BYTES + MAX_BLOOM_BLOCKS * SBBF_BLOCK_BYTES;
+pub const MIN_BLOOM_VALUES: usize = 1_024;
 const MIN_BLOOM_DICT_KEYS: usize = 32;
 
-/// Number of bitmap rows for a dictionary of `dict_len` codes over pages of `stride` bitmap bytes:
-/// one row per code when that fits the size bounds, otherwise the largest power-of-two bucket
-/// count that does, or `None` when that leaves fewer than `MIN_PAGE_DICT_MASK_BUCKETS` buckets.
 fn page_dict_mask_rows(dict_len: usize, stride: usize) -> Option<usize> {
     if dict_len <= MAX_PAGE_DICT_MASK_CODES
         && dict_len.checked_mul(stride)? <= MAX_PAGE_DICT_MASK_BYTES
@@ -85,7 +108,6 @@ fn page_dict_mask_rows(dict_len: usize, stride: usize) -> Option<usize> {
     (buckets >= MIN_PAGE_DICT_MASK_BUCKETS && buckets < dict_len).then_some(buckets)
 }
 
-/// Bitmap row that holds `code` when the bitmap has `rows` rows for `dict_len` codes.
 #[inline]
 fn page_dict_mask_row(code: usize, rows: usize, dict_len: usize) -> usize {
     if rows == dict_len {
@@ -95,13 +117,10 @@ fn page_dict_mask_row(code: usize, rows: usize, dict_len: usize) -> usize {
     }
 }
 
-/// Builds the code-major page bitmap for a dictionary-encoded column chunk, bucketing codes when
-/// the dictionary is too large for one row per code. Returns `None` when the chunk has one page,
-/// its dictionary is empty, a code is out of range, or even the bucketed bitmap would be too
-/// coarse to skip pages.
-pub(crate) fn build_page_dict_masks(
+/// Builds the code-major page bitmap for a dictionary-encoded column chunk.
+pub fn build_page_dict_masks_with(
     codes: &[u32],
-    nulls: Option<&Bitmap>,
+    is_valid: impl Fn(usize) -> bool,
     page_rows: usize,
     dict_len: usize,
 ) -> Option<Bytes> {
@@ -114,7 +133,7 @@ pub(crate) fn build_page_dict_masks(
     let rows = page_dict_mask_rows(dict_len, stride)?;
     let mut out = vec![0u8; rows * stride];
     for (row, &code) in codes.iter().enumerate() {
-        if nulls.is_some_and(|b| !b.is_set(row)) {
+        if !is_valid(row) {
             continue;
         }
         let code = code as usize;
@@ -128,9 +147,6 @@ pub(crate) fn build_page_dict_masks(
 }
 
 /// Returns, per page, whether the page may hold any dictionary code selected by `dict_mask`.
-/// Returns `None` when the bitmap length is neither `dict_mask.len() * ceil(num_pages / 8)` nor a
-/// bucketed layout: a power-of-two count of at least `MIN_PAGE_DICT_MASK_BUCKETS` rows that is
-/// smaller than the dictionary.
 pub fn pages_with_selected_codes(
     masks: &[u8],
     dict_mask: &[bool],
@@ -165,81 +181,8 @@ pub fn pages_with_selected_codes(
     )
 }
 
-pub fn bloom_supported(data_type: &DataType) -> bool {
-    matches!(
-        data_type,
-        DataType::Int32
-            | DataType::Date32
-            | DataType::Int64
-            | DataType::UInt64
-            | DataType::Decimal(..)
-            | DataType::Utf8
-            | DataType::Binary
-    )
-}
-
-/// Hashes the non-null value at `row` in its canonical byte form: little-endian `i64` (`Int32`
-/// and `Date32` values widened to their physical `Int64` storage), `u64` or `i128` (decimal
-/// mantissa), or the raw UTF-8/binary bytes.
-fn hash_row(data_type: &DataType, flat: &FlatVector, row: usize) -> Option<u64> {
-    Some(match (data_type, flat) {
-        (DataType::Int32, FlatVector::Int32 { values, .. })
-        | (DataType::Date32, FlatVector::Date32 { values, .. }) => {
-            hash_bytes(&i64::from(values.as_slice()[row]).to_le_bytes())
-        }
-        (DataType::Int64, FlatVector::Int64 { values, .. }) => {
-            hash_bytes(&values.as_slice()[row].to_le_bytes())
-        }
-        (DataType::UInt64, FlatVector::UInt64 { values, .. }) => {
-            hash_bytes(&values.as_slice()[row].to_le_bytes())
-        }
-        (DataType::Decimal(..), FlatVector::Decimal128 { values, .. }) => {
-            hash_bytes(&values.as_slice()[row].to_le_bytes())
-        }
-        (DataType::Utf8, FlatVector::Utf8 { views, buffers, .. }) => {
-            hash_bytes(views.as_slice()[row].as_bytes(buffers))
-        }
-        (DataType::Binary, FlatVector::Binary { views, buffers, .. }) => {
-            hash_bytes(views.as_slice()[row].0.as_bytes(buffers))
-        }
-        _ => return None,
-    })
-}
-
-/// Builds a stripe Bloom filter for a non-dictionary column chunk of a supported type when it has
-/// at least `MIN_BLOOM_VALUES` non-null values and few enough distinct values to keep
-/// `BLOOM_MIN_BITS_PER_KEY` within `MAX_BLOOM_BLOCKS`.
-pub(crate) fn build_flat_bloom(
-    data_type: &DataType,
-    flat: &FlatVector,
-    nulls: Option<&Bitmap>,
-) -> Option<Bytes> {
-    if !bloom_supported(data_type) {
-        return None;
-    }
-    let rows = flat.len();
-    let non_null = nulls.map_or(rows, Bitmap::count_ones);
-    if non_null < MIN_BLOOM_VALUES {
-        return None;
-    }
-    let mut hashes = HashSet::with_capacity(non_null.min(MAX_BLOOM_KEYS + 1));
-    for row in 0..rows {
-        if nulls.is_some_and(|b| !b.is_set(row)) {
-            continue;
-        }
-        hashes.insert(hash_row(data_type, flat, row)?);
-        if hashes.len() > MAX_BLOOM_KEYS {
-            return None;
-        }
-    }
-    if hashes.len() < 2 {
-        return None;
-    }
-    Some(encode_bloom(hashes.into_iter()))
-}
-
 /// Distinct dictionary entries are already deduplicated. Hash them directly into the blocks.
-pub(crate) fn build_stripe_bloom(
+pub fn build_stripe_bloom(
     non_null: u64,
     hashes: impl ExactSizeIterator<Item = u64>,
 ) -> Option<Bytes> {
@@ -248,7 +191,8 @@ pub(crate) fn build_stripe_bloom(
     .then(|| encode_bloom(hashes))
 }
 
-fn encode_bloom(hashes: impl ExactSizeIterator<Item = u64>) -> Bytes {
+/// Encodes a set of distinct XXH3-64 hashes into a `.goose` Split-Block Bloom Filter.
+pub fn encode_bloom(hashes: impl ExactSizeIterator<Item = u64>) -> Bytes {
     let num_blocks = (hashes.len() * BLOOM_BITS_PER_KEY)
         .div_ceil(BLOOM_BLOCK_BITS)
         .clamp(1, MAX_BLOOM_BLOCKS);
@@ -263,6 +207,7 @@ fn encode_bloom(hashes: impl ExactSizeIterator<Item = u64>) -> Bytes {
     Bytes::from(out)
 }
 
+/// Parses a `.goose` Split-Block Bloom Filter header and returns a read-only filter view.
 pub fn decode_bloom(filter: &[u8]) -> Option<Sbbf256<&[u8]>> {
     let (header, body) = filter.split_first_chunk::<BLOOM_HEADER_BYTES>()?;
     if header[0] != BLOOM_VERSION || header[1] != BLOOM_HASH_XXH3_64 {
