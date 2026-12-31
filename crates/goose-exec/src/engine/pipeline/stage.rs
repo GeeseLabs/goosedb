@@ -177,6 +177,82 @@ fn enable_right_semi_early_stop(
     }
 }
 
+/// Returns `true` when `sink_kind` can release its resident state between `Union`
+/// branches or before a serial `Grace` retry.
+fn sink_can_flush_memory(sink_kind: &PipelineSinkKind<'_>, ctx: &ExecutionContext<'_>) -> bool {
+    sink_kind.can_flush_memory()
+        || (ctx.spill_runtime.is_some()
+            && matches!(
+                sink_kind.target(),
+                PipelineSinkKind::SpillBoundary | PipelineSinkKind::Sort(..)
+            ))
+}
+
+fn flush_driver_sink(
+    sink: &mut DriverSink<'_>,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<(), ExecError> {
+    match sink {
+        DriverSink::HashAggStreamingPartial(agg) => agg.flush_groups(ctx),
+        DriverSink::HashAgg(agg) => agg.flush_memory(),
+        DriverSink::FusedPrimitives(agg) => agg.flush_memory(&|| ctx.check_cancelled()),
+        DriverSink::SpillableSort(_, state, _) => {
+            let mut sort = state.lock();
+            sort.check_spill_error()?;
+            sort.flush_buffered_to_disk_with(ctx.effective_cancelled(), ctx.parent_cancelled)
+        }
+        DriverSink::Collect(buffer) => buffer.flush_boundary_to_disk(),
+        _ => Ok(()),
+    }
+}
+
+/// Seals a multi-branch `Union` only when its downstream sink cannot release state
+/// between branches and may crowd a constrained pool. Streaming, spillable-flushable
+/// (`HashAgg`, `Sort`), and comfortably fitting bounded `TopN` sinks stream directly.
+fn union_sink_needs_seal(
+    inputs: &[crate::planner::PhysicalPlan],
+    sink_kind: &PipelineSinkKind<'_>,
+    ordered: bool,
+    ctx: &ExecutionContext<'_>,
+) -> bool {
+    if inputs.len() <= 1 || ctx.spill_runtime.is_none() {
+        return false;
+    }
+    let Some(pool) = ctx
+        .memory_pool
+        .as_ref()
+        .filter(|pool| pool.is_constrained())
+    else {
+        return false;
+    };
+    match sink_kind.target() {
+        PipelineSinkKind::Pull(_)
+        | PipelineSinkKind::Stream(_)
+        | PipelineSinkKind::GracePartition(_)
+        | PipelineSinkKind::SpillBoundary
+        | PipelineSinkKind::HashAggStreamingPartial(..)
+        | PipelineSinkKind::HashAgg(_, Some(_))
+        | PipelineSinkKind::FusedPrimitives(_, Some(_))
+        | PipelineSinkKind::Sort(..) => false,
+        PipelineSinkKind::TopN(fetch, schema, programs, ..) => {
+            let drivers =
+                if ordered || matches!(sink_kind, PipelineSinkKind::Branch { ordered: true, .. }) {
+                    1
+                } else {
+                    ctx.config.num_drivers.max(1)
+                };
+            let per_row =
+                crate::operators::sort::heap_candidate_bytes(schema.len(), programs.exprs.len())
+                    .saturating_add(schema.nominal_row_bytes());
+            let est_bytes = (*fetch as u64)
+                .saturating_mul(per_row as u64)
+                .saturating_mul(drivers as u64);
+            !pool.has_headroom_for(est_bytes)
+        }
+        _ => true,
+    }
+}
+
 pub(crate) fn run_decomposed_pipeline_in_stage(
     mut source: PipelineSource,
     mut steps: Vec<StreamStep>,
@@ -206,22 +282,8 @@ pub(crate) fn run_decomposed_pipeline_in_stage(
                 | PipelineSinkKind::FusedPrimitives(_, Some(_)),
             ) => {}
             (PipelineSource::Grace { .. }, _) => source = seal_pipeline_output(source, ctx)?,
-            (PipelineSource::Union(..), _)
-                if ctx.spill_runtime.is_some()
-                    && ctx
-                        .memory_pool
-                        .as_ref()
-                        .is_some_and(|pool| pool.is_constrained())
-                    && !matches!(
-                        sink_kind.target(),
-                        PipelineSinkKind::Pull(_)
-                            | PipelineSinkKind::Stream(_)
-                            | PipelineSinkKind::GracePartition(_)
-                            | PipelineSinkKind::SpillBoundary
-                            | PipelineSinkKind::HashAggStreamingPartial(..)
-                            | PipelineSinkKind::HashAgg(_, Some(_))
-                            | PipelineSinkKind::FusedPrimitives(_, Some(_))
-                    ) =>
+            (PipelineSource::Union(inputs, ..), _)
+                if union_sink_needs_seal(inputs, &sink_kind, ordered, ctx) =>
             {
                 source = seal_pipeline_output(source, ctx)?;
             }
@@ -283,22 +345,14 @@ pub(crate) fn run_decomposed_pipeline_in_stage(
             // branches require no extra hash tables, sort buffers or sink writers.
             let slots: Vec<_> = (0..drivers).map(|_| Mutex::new(None)).collect();
             let done = || sink_kind.branch_done() || pipeline_limit_exhausted(&steps);
+            let can_flush = bounded && sink_can_flush_memory(&sink_kind, ctx);
             let flush = || {
                 if let PipelineSinkKind::Branch { flush, .. } = &sink_kind {
                     return flush();
                 }
                 for slot in &slots {
-                    match slot.lock().as_mut() {
-                        Some((DriverSink::HashAggStreamingPartial(agg), _)) => {
-                            agg.flush_groups(ctx)?;
-                        }
-                        Some((DriverSink::HashAgg(agg), _)) => {
-                            agg.flush_memory()?;
-                        }
-                        Some((DriverSink::FusedPrimitives(agg), _)) => {
-                            agg.flush_memory(&|| ctx.check_cancelled())?;
-                        }
-                        _ => {}
+                    if let Some((sink, _)) = slot.lock().as_mut() {
+                        flush_driver_sink(sink, ctx)?;
                     }
                 }
                 Ok(())
@@ -361,7 +415,7 @@ pub(crate) fn run_decomposed_pipeline_in_stage(
             let children = if let Some(schedule) = parallel_schedule {
                 crate::engine::pipeline::union::run_parallel_union_branches(
                     schedule,
-                    bounded && sink_kind.can_flush_memory(),
+                    can_flush,
                     ctx,
                     &done,
                     &flush,
@@ -406,8 +460,7 @@ pub(crate) fn run_decomposed_pipeline_in_stage(
                     };
                     let routed = filter_lineage::union_filters(input, &schema, &filters);
                     children.push(run_pipeline_with_filters(input, branch, ctx, routed)?.profile);
-                    if bounded
-                        && sink_kind.can_flush_memory()
+                    if can_flush
                         && let Some(next) = inputs.get(idx + 1)
                         && crate::engine::pipeline::union::should_flush_before(next, drivers, ctx)
                     {
@@ -477,16 +530,9 @@ pub(crate) fn run_decomposed_pipeline_in_stage(
             )?;
             let retry = retry.into_inner();
             if !retry.is_empty() {
-                if bounded && sink_kind.can_flush_memory() {
+                if bounded && sink_can_flush_memory(&sink_kind, ctx) {
                     for sink in &mut sinks {
-                        match sink {
-                            DriverSink::HashAggStreamingPartial(agg) => agg.flush_groups(ctx)?,
-                            DriverSink::HashAgg(agg) => agg.flush_memory()?,
-                            DriverSink::FusedPrimitives(agg) => {
-                                agg.flush_memory(&|| ctx.check_cancelled())?
-                            }
-                            _ => {}
-                        }
+                        flush_driver_sink(sink, ctx)?;
                     }
                 }
                 let sink = &mut sinks[0];

@@ -1262,36 +1262,80 @@ impl SpillableBatchBuffer {
         live_bytes: Option<usize>,
     ) -> exn::Result<(), ExecError> {
         let boundary = self.mode == OutputMode::Boundary;
-        if let Some(reservation) = reservation
-            && !(boundary && self.pool.as_ref().is_some_and(|pool| pool.under_pressure()))
-        {
-            if let Some(live_bytes) = live_bytes {
-                self.memory_bytes = live_bytes;
-                self.slabs.extend(reservation.slab_keys());
+        match reservation {
+            Some(reservation)
+                if !(boundary && self.pool.as_ref().is_some_and(|pool| pool.under_pressure())) =>
+            {
+                if let Some(live_bytes) = live_bytes {
+                    self.memory_bytes = live_bytes;
+                    self.slabs.extend(reservation.slab_keys());
+                }
+                self.in_memory.push_back(BufferedBatch {
+                    batch,
+                    reservation: Some(reservation),
+                });
             }
-            self.in_memory.push_back(BufferedBatch {
-                batch,
-                reservation: Some(reservation),
-            });
+            other => {
+                drop(other);
+                let runtime = self.runtime.as_ref().expect("spill requires a runtime");
+                let mut writer = runtime
+                    .create_spill_file(self.label)
+                    .map_err(ExecError::from_io)?;
+                if boundary {
+                    for slot in self.in_memory.drain(..) {
+                        let bytes = writer
+                            .write_streaming_batch(&slot.batch)
+                            .map_err(ExecError::from_io)?;
+                        self.metrics.add_spilled_bytes(bytes);
+                    }
+                }
+                let bytes = writer
+                    .write_streaming_batch(&batch)
+                    .map_err(ExecError::from_io)?;
+                self.metrics.add_spill_files(1);
+                self.metrics.add_spilled_bytes(bytes);
+                self.writer = Some(writer);
+            }
+        }
+        Ok(())
+    }
+
+    /// Relinquishes any resident prefix and coalescer tail of a boundary buffer to disk,
+    /// preserving exact FIFO order and releasing all held pool reservations before the next
+    /// branch or serial retry opens.
+    pub(crate) fn flush_boundary_to_disk(&mut self) -> exn::Result<(), ExecError> {
+        if self.mode != OutputMode::Boundary || self.runtime.is_none() {
+            return Ok(());
+        }
+        let coalesced = if let Some(mut coalescer) = self.coalescer.take() {
+            let res = coalescer.flush();
+            self.coalescer = Some(coalescer);
+            res?
         } else {
+            None
+        };
+        if self.in_memory.is_empty() && coalesced.is_none() {
+            return Ok(());
+        }
+        if self.writer.is_none() {
             let runtime = self.runtime.as_ref().expect("spill requires a runtime");
-            let mut writer = runtime
+            let writer = runtime
                 .create_spill_file(self.label)
                 .map_err(ExecError::from_io)?;
-            if boundary {
-                for slot in self.in_memory.drain(..) {
-                    let bytes = writer
-                        .write_streaming_batch(&slot.batch)
-                        .map_err(ExecError::from_io)?;
-                    self.metrics.add_spilled_bytes(bytes);
-                }
-            }
-            let bytes = writer
-                .write_streaming_batch(&batch)
-                .map_err(ExecError::from_io)?;
             self.metrics.add_spill_files(1);
-            self.metrics.add_spilled_bytes(bytes);
             self.writer = Some(writer);
+        }
+        if !self.in_memory.is_empty() {
+            let writer = self.writer.as_mut().expect("spill writer initialized");
+            for slot in self.in_memory.drain(..) {
+                let bytes = writer
+                    .write_streaming_batch(&slot.batch)
+                    .map_err(ExecError::from_io)?;
+                self.metrics.add_spilled_bytes(bytes);
+            }
+        }
+        if let Some(batch) = coalesced {
+            self.push_uncoalesced(batch, None)?;
         }
         Ok(())
     }

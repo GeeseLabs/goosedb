@@ -214,8 +214,14 @@ fn pool_allows_concurrent(est_bytes: u64, ctx: &ExecutionContext<'_>) -> bool {
         .is_none_or(|pool| pool.has_headroom_for(est_bytes))
 }
 
+/// Minimum available headroom below which a constrained serial `Union` proactively
+/// flushes downstream state before opening a stateful branch. Matches the minimum
+/// parallel extra-budget cap (`32 MiB`) so ample bounded pools keep state resident
+/// until actual memory pressure while tight pools release memory eagerly.
+const SERIAL_FLUSH_TIGHT_AVAILABLE_BYTES: u64 = 32 << 20;
+
 /// An unknown estimate (for example, a pending CTE) is not a reservation failure.
-/// Leave the aggregate registered for arbitration while there is room to continue.
+/// Leave the downstream sink registered for arbitration while there is room to continue.
 pub(crate) fn should_flush_before(
     plan: &PhysicalPlan,
     drivers: usize,
@@ -225,7 +231,14 @@ pub(crate) fn should_flush_before(
         return true;
     }
     estimate_branch(plan, drivers, ctx).is_some_and(|(_, bytes)| {
-        bytes > 0 && (tight_branch_budget(ctx) || !pool_allows_concurrent(bytes, ctx))
+        bytes > 0 && (tight_serial_flush_budget(ctx) || !pool_allows_concurrent(bytes, ctx))
+    })
+}
+
+fn tight_serial_flush_budget(ctx: &ExecutionContext<'_>) -> bool {
+    ctx.memory_pool.as_ref().is_some_and(|pool| {
+        pool.is_constrained()
+            && (pool.available_bytes() as u64) < SERIAL_FLUSH_TIGHT_AVAILABLE_BYTES
     })
 }
 

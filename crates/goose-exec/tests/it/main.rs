@@ -20,3 +20,4 @@ mod grouping_admission;
 #[path = "../common/rows.rs"]
 mod rows;
 mod scale_components;
+mod union_elastic_backpressure;
