@@ -157,8 +157,50 @@ fn decimal_scalar_coeff(value: &ScalarValue) -> Option<i128> {
     }
 }
 
+pub(super) enum PartialCol<'a, T> {
+    Flat {
+        values: &'a [T],
+        nulls: Option<&'a Bitmap>,
+    },
+    Const(Option<T>),
+}
+
+impl<T: Copy> PartialCol<'_, T> {
+    #[inline]
+    pub(super) fn get(&self, r: usize) -> Option<T> {
+        match self {
+            Self::Flat { values, nulls } => nulls.is_none_or(|b| b.is_set(r)).then(|| values[r]),
+            Self::Const(v) => *v,
+        }
+    }
+}
+
+pub(super) type Int64Col<'a> = PartialCol<'a, i64>;
+
+impl<'a> PartialCol<'a, i64> {
+    pub(super) fn decode(
+        column: Option<&'a Vector>,
+        invalid: &'static str,
+        missing: &'static str,
+    ) -> exn::Result<Self, ExecError> {
+        match column {
+            Some(Vector::Flat(FlatVector::Int64 { values, nulls })) => Ok(Self::Flat {
+                values: values.as_slice(),
+                nulls: nulls.as_ref(),
+            }),
+            Some(Vector::Constant(c)) => match c.value() {
+                ScalarValue::Int64(v) => Ok(Self::Const(Some(*v))),
+                ScalarValue::Null(DataType::Int64) => Ok(Self::Const(None)),
+                _ => Err(exn::Exn::new(ExecError::invalid_sql(invalid))),
+            },
+            Some(Vector::Flat(_)) => Err(exn::Exn::new(ExecError::invalid_sql(invalid))),
+            _ => Err(exn::Exn::new(ExecError::internal(missing))),
+        }
+    }
+}
+
 #[inline]
-fn non_negative_count(n: i64) -> Result<u64, ExecError> {
+pub(super) fn non_negative_count(n: i64) -> Result<u64, ExecError> {
     u64::try_from(n).map_err(|_| ExecError::internal("Negative partial aggregate count"))
 }
 
@@ -789,26 +831,7 @@ impl NumericAcc {
                 _ => Err(ExecError::internal("Missing numeric partial state")),
             }
         };
-        enum PartialCol<'a, T> {
-            Flat {
-                values: &'a [T],
-                nulls: Option<&'a Bitmap>,
-            },
-            Const(Option<T>),
-        }
-        impl<T: Copy> PartialCol<'_, T> {
-            #[inline]
-            fn get(&self, r: usize) -> Option<T> {
-                match self {
-                    Self::Flat { values, nulls } => {
-                        nulls.is_none_or(|b| b.is_set(r)).then(|| values[r])
-                    }
-                    Self::Const(v) => *v,
-                }
-            }
-        }
         type Dec128Col<'a> = PartialCol<'a, i128>;
-        type Int64Col<'a> = PartialCol<'a, i64>;
         let dec128_col =
             |i: usize, err_msg: &'static str| -> exn::Result<Dec128Col<'_>, ExecError> {
                 match cols.get(i) {
@@ -829,22 +852,8 @@ impl NumericAcc {
                     ))),
                 }
             };
-        let int64_col = |i: usize, err_msg: &'static str| -> exn::Result<Int64Col<'_>, ExecError> {
-            match cols.get(i) {
-                Some(Vector::Flat(FlatVector::Int64 { values, nulls })) => Ok(Int64Col::Flat {
-                    values: values.as_slice(),
-                    nulls: nulls.as_ref(),
-                }),
-                Some(Vector::Constant(c)) => match c.value() {
-                    ScalarValue::Int64(v) => Ok(Int64Col::Const(Some(*v))),
-                    ScalarValue::Null(DataType::Int64) => Ok(Int64Col::Const(None)),
-                    _ => Err(exn::Exn::new(ExecError::invalid_sql(err_msg))),
-                },
-                Some(Vector::Flat(_)) => Err(exn::Exn::new(ExecError::invalid_sql(err_msg))),
-                _ => Err(exn::Exn::new(ExecError::internal(
-                    "Missing numeric partial state",
-                ))),
-            }
+        let int64_col = |i: usize, err: &'static str| {
+            Int64Col::decode(cols.get(i), err, "Missing numeric partial state")
         };
         match self {
             Self::DecimalSum { .. } | Self::DecimalExtremum { .. } => {

@@ -275,27 +275,70 @@ mod slot_tests {
     }
 
     #[test]
-    fn merge_partials_rejects_negative_count() {
-        let specs = Arc::new(vec![AggSpec {
-            func: AggFunc::Count,
-            arg_expr: None,
-            extra_arg: None,
-            extra_type: DataType::Null,
-            filter_expr: None,
-            order_by: Default::default(),
-            input_type: DataType::Int64,
-            output_type: DataType::Int64,
-            wide_decimal_sum: false,
-            distinct: false,
-            ignore_nulls: false,
-            limit: None,
-            name: "c".into(),
-        }]);
-        let mut accs = ColumnarAccs::new(specs);
+    fn merge_partials_selects_rows_across_count_and_wide_sum_states() {
+        use ScalarValue::Int64;
+
+        let schema = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
+        let specs = [
+            goose_ir::count_star(),
+            goose_ir::sum(goose_ir::col("v")),
+            goose_ir::count(goose_ir::col("v")),
+        ]
+        .map(|expr| AggSpec::from_expr(&expr, &schema).unwrap());
+        let mut accs = ColumnarAccs::new(Arc::new(Vec::from(specs)));
         accs.push_group();
-        let bad = Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(-1)]).unwrap();
-        let err = accs.merge_partials(&[0], &[], &[bad]).unwrap_err();
+        accs.push_group();
+
+        // The two wide sums cancel across the low-word carry. Skip the corrupt row.
+        let null = ScalarValue::Null(DataType::Int64);
+        let flat = |values: &[ScalarValue]| Vector::from_scalars(&DataType::Int64, values).unwrap();
+        let columns = [
+            Vector::new_constant(Int64(3), 4),
+            flat(&[Int64(-1), Int64(1), Int64(1), null.clone()]),
+            flat(&[Int64(0), null.clone(), Int64(-1), null.clone()]),
+            flat(&[Int64(3), Int64(-1), Int64(2), null.clone()]),
+        ];
+        accs.merge_partials(&[1, 0, 1], &[2, 3, 0], &columns)
+            .unwrap();
+        let out = accs.emit_columns(0, 2, HashAggMode::Final).unwrap();
+        for (row, expected) in [[Int64(3), null, Int64(0)], [Int64(6), Int64(0), Int64(5)]]
+            .into_iter()
+            .enumerate()
+        {
+            for (i, value) in expected.into_iter().enumerate() {
+                assert_eq!(out[i].get_scalar(row), value);
+            }
+        }
+    }
+
+    #[test]
+    fn merge_partials_rejects_negative_counts_and_overflow() {
+        let schema = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
+        let count = goose_ir::count_star();
+        let sum = goose_ir::sum(goose_ir::col("v"));
+        let pair = |a, b| {
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[ScalarValue::Int64(a), ScalarValue::Int64(b)],
+            )
+            .unwrap()
+        };
+        let merge = |expr: &Expr, columns: &[Vector]| {
+            let spec = AggSpec::from_expr(expr, &schema).unwrap();
+            let mut accs = ColumnarAccs::new(Arc::new(vec![spec]));
+            accs.push_group();
+            accs.merge_partials(&[0, 0], &[], columns).unwrap_err()
+        };
+        let err = merge(&count, &[pair(0, -1)]);
         assert!(err.message.contains("Negative partial aggregate count"));
+        assert_eq!(
+            merge(&count, &[pair(i64::MAX, 1)]).code,
+            goose_ir::ErrorCode::Overflow
+        );
+        assert_eq!(
+            merge(&sum, &[pair(-1, 1), pair(i64::MAX, 0)]).code,
+            goose_ir::ErrorCode::Overflow
+        );
     }
 
     #[test]
