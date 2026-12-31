@@ -300,7 +300,9 @@ impl SqlBinder<'_> {
                     None => all_const = false,
                 }
             }
-            if !series.with_ordinality && all_const && !has_null && (!series.lateral || is_temporal)
+            if !series.with_ordinality
+                && !has_null
+                && (!series.lateral || (all_const && is_temporal))
             {
                 return Ok(PreparedSeries::ConstantRange);
             }

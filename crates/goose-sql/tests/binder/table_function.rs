@@ -146,6 +146,10 @@ fn range_diagnostics() {
             "range(DATE '2024-01-01', DATE '2024-01-02', INTERVAL '1 day -24 hour')",
             "Range step must be nonzero",
         ),
+        (
+            "generate_series(-9223372036854775808::BIGINT, 9223372036854775807)",
+            "generate_series() requires constant arguments",
+        ),
     ] {
         let sql = format!("SELECT * FROM {call}");
         let error = error(&sql);
