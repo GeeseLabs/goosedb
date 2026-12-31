@@ -24,20 +24,130 @@ use std::path::PathBuf;
 
 use exn::Result;
 pub use goose_format::catalog::ColumnWriteOptions as GooseColumnWriteOptions;
-pub use goose_format::catalog::WriteOptions as GooseWriteOptions;
+use goose_format::catalog::WriteOptions as FormatWriteOptions;
+use goose_format::stripe::StripeOptions;
 use goose_ir::Schema;
+use goose_ir::SinkOptions;
 use goose_vector::RowVector;
 use serde::Deserialize;
 use serde::Serialize;
 
 use crate::IoError;
+use crate::adaptive_encoder::EncoderProfile;
 use crate::goose_db::ColumnSummaries;
 use crate::goose_db::catalog;
 use crate::goose_db::catalog::summarize_columns;
+use crate::goose_db::codec::error::FormatResultExt as _;
 use crate::goose_db::codec::file::GooseFileWriter as FormatFileWriter;
+use crate::goose_db::codec::schema::format_profile_from_ir;
+use crate::goose_db::codec::schema::goose_schema_from_ir;
+use crate::goose_db::codec::schema::ir_profile_from_format;
 use crate::goose_db::io_error;
 use crate::sink::SinkWriteMode;
 use crate::sink::new_run_id;
+
+/// Engine-level write options for `.goose` files, bridging `goose_ir::SinkOptions` and
+/// `goose_ir::ParquetEncoderProfile` (`EncoderProfile`) to standalone `goose_format::WriteOptions`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GooseWriteOptions {
+    pub profile: EncoderProfile,
+    pub column_options: BTreeMap<String, GooseColumnWriteOptions>,
+    pub compression: Option<String>,
+    pub target_stripe_bytes: Option<u64>,
+    pub target_column_chunk_bytes: Option<u64>,
+    pub stripe_rows: Option<usize>,
+    pub page_rows: Option<usize>,
+}
+
+impl GooseWriteOptions {
+    pub fn from_sink_options(options: &SinkOptions) -> Self {
+        Self {
+            profile: options.profile,
+            column_options: options
+                .column_options
+                .iter()
+                .map(|(name, o)| {
+                    (
+                        name.clone(),
+                        GooseColumnWriteOptions {
+                            encoding: o.encoding.clone(),
+                            compression: o.compression.clone(),
+                        },
+                    )
+                })
+                .collect(),
+            compression: options.compression.clone(),
+            target_stripe_bytes: options.target_row_group_bytes,
+            target_column_chunk_bytes: options.target_column_chunk_bytes,
+            stripe_rows: options.row_group_rows,
+            page_rows: options.page_rows,
+        }
+    }
+
+    pub fn to_sink_options(&self) -> SinkOptions {
+        SinkOptions {
+            profile: self.profile,
+            column_options: self
+                .column_options
+                .iter()
+                .map(|(name, o)| {
+                    (
+                        name.clone(),
+                        goose_ir::ColumnWriteOptions {
+                            encoding: o.encoding.clone(),
+                            compression: o.compression.clone(),
+                        },
+                    )
+                })
+                .collect(),
+            compression: self.compression.clone(),
+            target_row_group_bytes: self.target_stripe_bytes,
+            target_column_chunk_bytes: self.target_column_chunk_bytes,
+            row_group_rows: self.stripe_rows,
+            page_rows: self.page_rows,
+            ..SinkOptions::default()
+        }
+    }
+
+    pub fn to_format_options(&self) -> FormatWriteOptions {
+        FormatWriteOptions {
+            profile: format_profile_from_ir(self.profile),
+            column_options: self.column_options.clone(),
+            compression: self.compression.clone(),
+            target_stripe_bytes: self.target_stripe_bytes,
+            target_column_chunk_bytes: self.target_column_chunk_bytes,
+            stripe_rows: self.stripe_rows,
+            page_rows: self.page_rows,
+        }
+    }
+
+    pub fn from_format_options(options: &FormatWriteOptions) -> Self {
+        Self {
+            profile: ir_profile_from_format(options.profile),
+            column_options: options.column_options.clone(),
+            compression: options.compression.clone(),
+            target_stripe_bytes: options.target_stripe_bytes,
+            target_column_chunk_bytes: options.target_column_chunk_bytes,
+            stripe_rows: options.stripe_rows,
+            page_rows: options.page_rows,
+        }
+    }
+
+    /// Validates these write options against `schema` without producing internal stripe options.
+    pub fn validate(&self, schema: &Schema) -> Result<(), IoError> {
+        self.prepare(schema).map(|_| ())
+    }
+
+    /// Validates these write options against `schema`.
+    pub fn validate_for_schema(&self, schema: &Schema) -> Result<(), IoError> {
+        self.validate(schema)
+    }
+
+    pub fn prepare(&self, schema: &Schema) -> Result<StripeOptions, IoError> {
+        let format_schema = goose_schema_from_ir(schema);
+        self.to_format_options().prepare(&format_schema).into_io()
+    }
+}
 
 pub(crate) mod write_options_serde {
     #[derive(Default, serde::Serialize, serde::Deserialize)]

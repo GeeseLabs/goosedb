@@ -15,18 +15,20 @@
 //! Dedicated on-disk type system, compact binary scalar encoding, and table-level
 //! 1024-register HyperLogLog sketches for `.goose` files.
 //!
-//! Decoupled from RPC `stage_scan::Wire*` types so RPC changes never alter disk format.
+//! Decoupled from engine IR and RPC wire types so engine changes never alter disk format.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
 use exn::Result;
-use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
 
-use crate::IoError;
+use crate::FormatError;
+
+/// Largest supported fixed-point decimal precision on `.goose` disk.
+pub const MAX_DECIMAL_PRECISION: u8 = 38;
+/// Largest decimal precision whose coefficients fit in physical `Int64`.
+pub const MAX_NARROW_DECIMAL_PRECISION: u8 = 18;
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(derive(Debug))]
@@ -48,9 +50,9 @@ pub(crate) const HLL_REGISTERS: usize = 1 << HLL_P;
 pub(crate) const MAX_SCALAR_BYTES_LEN: usize = 64;
 
 #[inline]
-pub fn micros_to_nanos(micros: i64) -> Result<i64, IoError> {
+pub fn micros_to_nanos(micros: i64) -> Result<i64, FormatError> {
     micros.checked_mul(NANOS_PER_MICRO).ok_or_else(|| {
-        IoError::overflow(format!(
+        FormatError::overflow(format!(
             "Timestamp {micros} us exceeds i64 Unix nanosecond range"
         ))
         .into()
@@ -68,64 +70,152 @@ pub fn nanos_to_micros(nanos: i64) -> i64 {
 }
 
 #[inline]
-pub fn nanos_i128_to_micros(nanos: i128) -> Result<i64, IoError> {
+pub fn nanos_i128_to_micros(nanos: i128) -> Result<i64, FormatError> {
     i64::try_from(nanos.div_euclid(i128::from(NANOS_PER_MICRO))).map_err(|_| {
-        IoError::data_corruption(format!(
+        FormatError::data_corruption(format!(
             "Timestamp {nanos} ns exceeds i64 microsecond range"
         ))
         .into()
     })
 }
 
-/// Canonical minimal 64-bit physical type chosen for an IR `DataType` on `.goose` disk.
+/// Validates `(precision, scale)` against SQL decimal bounds (`1..=38`, `0..=precision`).
 #[inline]
-pub fn physical_type_for_ir(dt: &DataType) -> PhysicalType {
-    match dt {
-        DataType::Null => PhysicalType::Null,
-        DataType::Boolean => PhysicalType::Boolean,
-        DataType::Int8
-        | DataType::Int16
-        | DataType::Int32
-        | DataType::Int64
-        | DataType::UInt8
-        | DataType::UInt16
-        | DataType::UInt32
-        | DataType::Date32
-        | DataType::TimestampMicros => PhysicalType::Int64,
-        DataType::UInt64 => PhysicalType::UInt64,
-        DataType::Float32 | DataType::Float64 => PhysicalType::Float64,
-        DataType::Decimal(p, _) if *p <= DataType::MAX_NARROW_DECIMAL_PRECISION => {
-            PhysicalType::Int64
+pub fn validate_decimal_type(precision: u8, scale: i8) -> Result<(), FormatError> {
+    if !(1..=MAX_DECIMAL_PRECISION).contains(&precision) || !(0..=precision as i8).contains(&scale)
+    {
+        exn::bail!(FormatError::data_corruption(format!(
+            "Invalid DECIMAL({precision},{scale})"
+        )));
+    }
+    Ok(())
+}
+
+/// Format-native typed scalar value stored in `.goose` stripe and table zone-map bounds.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FormatScalar {
+    Boolean(bool),
+    Int8(i8),
+    Int16(i16),
+    Int32(i32),
+    Int64(i64),
+    UInt8(u8),
+    UInt16(u16),
+    UInt32(u32),
+    UInt64(u64),
+    Float32(f32),
+    Float64(f64),
+    Date32(i32),
+    TimestampMicros(i64),
+    Decimal128(i128, u8, i8),
+    Utf8(String),
+    Binary(Vec<u8>),
+}
+
+impl FormatScalar {
+    #[inline]
+    pub fn is_nan(&self) -> bool {
+        match self {
+            Self::Float32(x) => x.is_nan(),
+            Self::Float64(x) => x.is_nan(),
+            _ => false,
         }
-        DataType::Decimal(_, _) => PhysicalType::Int128,
-        DataType::Binary | DataType::Utf8 | DataType::Variant => PhysicalType::Binary,
-        _ => unreachable!("unsupported DataType: {dt:?}"),
+    }
+
+    #[inline]
+    pub fn is_float(&self) -> bool {
+        matches!(self, Self::Float32(_) | Self::Float64(_))
+    }
+
+    #[inline]
+    pub fn as_integer(&self) -> Option<i128> {
+        Some(match *self {
+            Self::Int8(v) => i128::from(v),
+            Self::Int16(v) => i128::from(v),
+            Self::Int32(v) => i128::from(v),
+            Self::Int64(v) => i128::from(v),
+            Self::UInt8(v) => i128::from(v),
+            Self::UInt16(v) => i128::from(v),
+            Self::UInt32(v) => i128::from(v),
+            Self::UInt64(v) => i128::from(v),
+            _ => return None,
+        })
+    }
+
+    pub fn partial_cmp_bound(&self, other: &Self) -> Option<Ordering> {
+        match (self, other) {
+            (Self::Boolean(a), Self::Boolean(b)) => Some(a.cmp(b)),
+            (Self::Int8(a), Self::Int8(b)) => Some(a.cmp(b)),
+            (Self::Int16(a), Self::Int16(b)) => Some(a.cmp(b)),
+            (Self::Int32(a), Self::Int32(b)) => Some(a.cmp(b)),
+            (Self::Int64(a), Self::Int64(b)) => Some(a.cmp(b)),
+            (Self::UInt8(a), Self::UInt8(b)) => Some(a.cmp(b)),
+            (Self::UInt16(a), Self::UInt16(b)) => Some(a.cmp(b)),
+            (Self::UInt32(a), Self::UInt32(b)) => Some(a.cmp(b)),
+            (Self::UInt64(a), Self::UInt64(b)) => Some(a.cmp(b)),
+            (Self::Float32(a), Self::Float32(b)) => a.partial_cmp(b),
+            (Self::Float64(a), Self::Float64(b)) => a.partial_cmp(b),
+            (Self::Date32(a), Self::Date32(b)) => Some(a.cmp(b)),
+            (Self::TimestampMicros(a), Self::TimestampMicros(b)) => Some(a.cmp(b)),
+            (Self::Decimal128(a, p1, s1), Self::Decimal128(b, p2, s2)) if p1 == p2 && s1 == s2 => {
+                Some(a.cmp(b))
+            }
+            (Self::Utf8(a), Self::Utf8(b)) => Some(a.cmp(b)),
+            (Self::Binary(a), Self::Binary(b)) => Some(a.cmp(b)),
+            _ => None,
+        }
+    }
+
+    /// Whether this scalar matches the logical and physical type declared by `field`.
+    pub fn matches_field(&self, field: &GooseField) -> bool {
+        match &field.logical_type {
+            GooseLogicalType::None | GooseLogicalType::Extension { .. } => matches!(
+                (self, field.physical_type),
+                (Self::Boolean(_), PhysicalType::Boolean)
+                    | (Self::Int64(_), PhysicalType::Int64)
+                    | (Self::UInt64(_), PhysicalType::UInt64)
+                    | (Self::Float64(_), PhysicalType::Float64)
+                    | (Self::Binary(_), PhysicalType::Binary)
+            ),
+            GooseLogicalType::Int {
+                bit_width,
+                is_signed,
+            } => matches!(
+                (self, *bit_width, *is_signed),
+                (Self::Int8(_), 8, true)
+                    | (Self::Int16(_), 16, true)
+                    | (Self::Int32(_), 32, true)
+                    | (Self::Int64(_), 64, true)
+                    | (Self::UInt8(_), 8, false)
+                    | (Self::UInt16(_), 16, false)
+                    | (Self::UInt32(_), 32, false)
+                    | (Self::UInt64(_), 64, false)
+            ),
+            GooseLogicalType::Float { bit_width } => matches!(
+                (self, *bit_width),
+                (Self::Float32(_), 32) | (Self::Float64(_), 64)
+            ),
+            GooseLogicalType::Utf8 => matches!(self, Self::Utf8(_)),
+            GooseLogicalType::Date => matches!(self, Self::Date32(_)),
+            GooseLogicalType::Timestamp { .. } => matches!(self, Self::TimestampMicros(_)),
+            GooseLogicalType::Decimal { precision, scale } => {
+                matches!(self, Self::Decimal128(_, p, s) if p == precision && s == scale)
+            }
+            GooseLogicalType::Variant
+            | GooseLogicalType::List
+            | GooseLogicalType::Struct
+            | GooseLogicalType::Map => false,
+        }
     }
 }
 
-/// Whether a column chunk of IR type `dt` may store physical type `pt`. Decimal and timestamp
-/// chunks store `Int64` when all values fit and widen to `Int128` otherwise.
-pub(crate) fn physical_type_compatible_with_ir(pt: PhysicalType, dt: &DataType) -> bool {
-    match dt {
-        DataType::Decimal(..) | DataType::TimestampMicros => {
-            pt == PhysicalType::Int128 || pt == PhysicalType::Int64
-        }
-        _ => pt == physical_type_for_ir(dt),
-    }
-}
-
-fn plain_physical_into_ir(pt: PhysicalType) -> Result<DataType, IoError> {
-    Ok(match pt {
-        PhysicalType::Null => DataType::Null,
-        PhysicalType::Boolean => DataType::Boolean,
-        PhysicalType::Int64 => DataType::Int64,
-        PhysicalType::UInt64 => DataType::UInt64,
-        PhysicalType::Float64 => DataType::Float64,
-        PhysicalType::Binary => DataType::Binary,
-        PhysicalType::Int128 => exn::bail!(IoError::data_corruption(
+fn validate_plain_physical(pt: PhysicalType) -> Result<(), FormatError> {
+    if pt == PhysicalType::Int128 {
+        exn::bail!(FormatError::data_corruption(
             "Unsupported standalone Goose physical type Int128 without Decimal logical type"
-        )),
-    })
+        ));
+    }
+    Ok(())
 }
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -183,274 +273,240 @@ pub struct GooseSchema {
 }
 
 impl GooseSchema {
-    pub fn from_ir(schema: &Schema) -> Self {
-        let fields = schema
-            .fields
-            .iter()
-            .enumerate()
-            .map(|(idx, f)| {
-                let physical_type = physical_type_for_ir(&f.data_type);
-                let logical_type = match f.data_type {
-                    DataType::Int8 => GooseLogicalType::Int {
-                        bit_width: 8,
-                        is_signed: true,
-                    },
-                    DataType::Int16 => GooseLogicalType::Int {
-                        bit_width: 16,
-                        is_signed: true,
-                    },
-                    DataType::Int32 => GooseLogicalType::Int {
-                        bit_width: 32,
-                        is_signed: true,
-                    },
-                    DataType::UInt8 => GooseLogicalType::Int {
-                        bit_width: 8,
-                        is_signed: false,
-                    },
-                    DataType::UInt16 => GooseLogicalType::Int {
-                        bit_width: 16,
-                        is_signed: false,
-                    },
-                    DataType::UInt32 => GooseLogicalType::Int {
-                        bit_width: 32,
-                        is_signed: false,
-                    },
-                    DataType::Float32 => GooseLogicalType::Float { bit_width: 32 },
-                    DataType::Utf8 => GooseLogicalType::Utf8,
-                    DataType::Date32 => GooseLogicalType::Date,
-                    DataType::TimestampMicros => GooseLogicalType::Timestamp { timezone: None },
-                    DataType::Decimal(precision, scale) => {
-                        GooseLogicalType::Decimal { precision, scale }
-                    }
-                    DataType::Variant => GooseLogicalType::Variant,
-                    _ => GooseLogicalType::None,
-                };
-                GooseField {
-                    id: (idx + 1) as u32,
-                    name: f.name.clone(),
-                    physical_type,
-                    logical_type,
-                    nullable: f.nullable,
-                    metadata: BTreeMap::new(),
-                }
-            })
-            .collect();
-        Self {
-            fields,
-            metadata: BTreeMap::new(),
-        }
+    pub fn len(&self) -> usize {
+        self.fields.len()
     }
 
-    /// Builds the schema of `schema` with caller-assigned field IDs, such as Apache Iceberg
-    /// field IDs, so readers can resolve renamed and reordered columns by ID.
-    pub fn from_ir_with_field_ids(schema: &Schema, field_ids: &[i32]) -> Result<Self, IoError> {
-        if field_ids.len() != schema.len() {
-            exn::bail!(IoError::internal(format!(
-                "Expected {} Goose field IDs, got {}",
-                schema.len(),
-                field_ids.len()
-            )));
-        }
-        let mut out = Self::from_ir(schema);
-        let mut seen = HashSet::with_capacity(field_ids.len());
-        for (field, &id) in out.fields.iter_mut().zip(field_ids) {
-            field.id = u32::try_from(id)
-                .ok()
-                .filter(|&id| id != 0 && seen.insert(id))
-                .ok_or_else(|| {
-                    IoError::invalid_sql(format!("Invalid or duplicate Goose field id {id}"))
-                })?;
-        }
-        Ok(out)
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty()
     }
 
-    pub fn to_ir(&self) -> Result<Schema, IoError> {
-        let mut fields = Vec::with_capacity(self.fields.len());
+    /// Validates unique non-zero field IDs and every field's logical/physical type pairing.
+    pub fn validate(&self) -> Result<(), FormatError> {
         let mut ids = HashSet::with_capacity(self.fields.len());
         for f in &self.fields {
             if f.id == 0 || !ids.insert(f.id) {
-                exn::bail!(IoError::data_corruption(format!(
+                exn::bail!(FormatError::data_corruption(format!(
                     "Invalid or duplicate Goose field id {}",
                     f.id
                 )));
             }
-            fields.push(f.to_ir()?);
+            f.validate()?;
         }
-        Ok(Schema::new(fields))
+        Ok(())
     }
 }
 
 impl GooseField {
-    pub fn to_ir(&self) -> Result<Field, IoError> {
-        let dt = match &self.logical_type {
-            GooseLogicalType::None => plain_physical_into_ir(self.physical_type)?,
+    /// Validates that `self.logical_type` is supported and pairs legally with `self.physical_type`.
+    pub fn validate(&self) -> Result<(), FormatError> {
+        match &self.logical_type {
+            GooseLogicalType::None | GooseLogicalType::Extension { .. } => {
+                validate_plain_physical(self.physical_type)?;
+            }
             GooseLogicalType::Int {
                 bit_width,
                 is_signed,
             } => match (*bit_width, *is_signed) {
-                (8, true) => {
+                (8 | 16 | 32 | 64, true) | (8 | 16 | 32, false) => {
                     if self.physical_type != PhysicalType::Int64 {
-                        exn::bail!(IoError::data_corruption(
-                            "Goose Int8 logical type requires Int64 physical storage"
-                        ));
+                        let prefix = if *is_signed { "Int" } else { "UInt" };
+                        exn::bail!(FormatError::data_corruption(format!(
+                            "Goose {prefix}{bit_width} logical type requires Int64 physical storage"
+                        )));
                     }
-                    DataType::Int8
-                }
-                (16, true) => {
-                    if self.physical_type != PhysicalType::Int64 {
-                        exn::bail!(IoError::data_corruption(
-                            "Goose Int16 logical type requires Int64 physical storage"
-                        ));
-                    }
-                    DataType::Int16
-                }
-                (32, true) => {
-                    if self.physical_type != PhysicalType::Int64 {
-                        exn::bail!(IoError::data_corruption(
-                            "Goose Int32 logical type requires Int64 physical storage"
-                        ));
-                    }
-                    DataType::Int32
-                }
-                (64, true) => {
-                    if self.physical_type != PhysicalType::Int64 {
-                        exn::bail!(IoError::data_corruption(
-                            "Goose Int64 logical type requires Int64 physical storage"
-                        ));
-                    }
-                    DataType::Int64
-                }
-                (8, false) => {
-                    if self.physical_type != PhysicalType::Int64 {
-                        exn::bail!(IoError::data_corruption(
-                            "Goose UInt8 logical type requires Int64 physical storage"
-                        ));
-                    }
-                    DataType::UInt8
-                }
-                (16, false) => {
-                    if self.physical_type != PhysicalType::Int64 {
-                        exn::bail!(IoError::data_corruption(
-                            "Goose UInt16 logical type requires Int64 physical storage"
-                        ));
-                    }
-                    DataType::UInt16
-                }
-                (32, false) => {
-                    if self.physical_type != PhysicalType::Int64 {
-                        exn::bail!(IoError::data_corruption(
-                            "Goose UInt32 logical type requires Int64 physical storage"
-                        ));
-                    }
-                    DataType::UInt32
                 }
                 (64, false) => {
                     if self.physical_type != PhysicalType::UInt64 {
-                        exn::bail!(IoError::data_corruption(
+                        exn::bail!(FormatError::data_corruption(
                             "Goose UInt64 logical type requires UInt64 physical storage"
                         ));
                     }
-                    DataType::UInt64
                 }
-                (w, s) => exn::bail!(IoError::data_corruption(format!(
+                (w, s) => exn::bail!(FormatError::data_corruption(format!(
                     "Unsupported Goose LogicalInt width={w} signed={s}"
                 ))),
             },
             GooseLogicalType::Float { bit_width } => match *bit_width {
-                32 => {
+                32 | 64 => {
                     if self.physical_type != PhysicalType::Float64 {
-                        exn::bail!(IoError::data_corruption(
-                            "Goose Float32 logical type requires Float64 physical storage"
-                        ));
+                        exn::bail!(FormatError::data_corruption(format!(
+                            "Goose Float{bit_width} logical type requires Float64 physical storage"
+                        )));
                     }
-                    DataType::Float32
                 }
-                64 => {
-                    if self.physical_type != PhysicalType::Float64 {
-                        exn::bail!(IoError::data_corruption(
-                            "Goose Float64 logical type requires Float64 physical storage"
-                        ));
-                    }
-                    DataType::Float64
-                }
-                w => exn::bail!(IoError::data_corruption(format!(
+                w => exn::bail!(FormatError::data_corruption(format!(
                     "Unsupported Goose LogicalFloat width={w}"
                 ))),
             },
             GooseLogicalType::Utf8 => {
                 if self.physical_type != PhysicalType::Binary {
-                    exn::bail!(IoError::data_corruption(
+                    exn::bail!(FormatError::data_corruption(
                         "Goose Utf8 logical type requires Binary physical storage"
                     ));
                 }
-                DataType::Utf8
             }
             GooseLogicalType::Date => {
                 if self.physical_type != PhysicalType::Int64 {
-                    exn::bail!(IoError::data_corruption(
+                    exn::bail!(FormatError::data_corruption(
                         "Goose Date logical type requires Int64 physical storage"
                     ));
                 }
-                DataType::Date32
             }
             GooseLogicalType::Timestamp { timezone } => {
                 if !matches!(
                     self.physical_type,
                     PhysicalType::Int64 | PhysicalType::Int128
                 ) {
-                    exn::bail!(IoError::data_corruption(
+                    exn::bail!(FormatError::data_corruption(
                         "Goose Timestamp logical type requires Int64 or Int128 physical storage"
                     ));
                 }
                 if let Some(tz) = timezone {
-                    exn::bail!(IoError::data_corruption(format!(
+                    exn::bail!(FormatError::data_corruption(format!(
                         "Unsupported Goose Timestamp timezone '{tz}'"
                     )));
                 }
-                DataType::TimestampMicros
             }
             GooseLogicalType::Decimal { precision, scale } => {
-                let dt = goose_ir::decimal::decimal_type(i32::from(*precision), i32::from(*scale))
-                    .map_err(|e| {
-                        exn::Exn::new(IoError::data_corruption(format!(
-                            "Invalid Goose Decimal({precision}, {scale}): {e}"
-                        )))
-                    })?;
+                validate_decimal_type(*precision, *scale).map_err(|e| {
+                    exn::Exn::new(FormatError::data_corruption(format!(
+                        "Invalid Goose Decimal({precision}, {scale}): {e}"
+                    )))
+                })?;
+                let canonical = if *precision <= MAX_NARROW_DECIMAL_PRECISION {
+                    PhysicalType::Int64
+                } else {
+                    PhysicalType::Int128
+                };
                 // A field declares the canonical type for its precision, or `Int128`; only
                 // its chunks narrow wider decimals to `Int64`.
-                if self.physical_type != physical_type_for_ir(&dt)
-                    && self.physical_type != PhysicalType::Int128
-                {
-                    exn::bail!(IoError::data_corruption(format!(
+                if self.physical_type != canonical && self.physical_type != PhysicalType::Int128 {
+                    exn::bail!(FormatError::data_corruption(format!(
                         "Incompatible physical type {:?} for Goose Decimal({precision}, {scale})",
                         self.physical_type
                     )));
                 }
-                dt
             }
             GooseLogicalType::Variant => {
                 if self.physical_type != PhysicalType::Binary {
-                    exn::bail!(IoError::data_corruption(
+                    exn::bail!(FormatError::data_corruption(
                         "Goose Variant logical type requires Binary physical storage"
                     ));
                 }
-                DataType::Variant
             }
-            // Unknown extension types transparently fall back to their underlying storage type.
-            GooseLogicalType::Extension { .. } => plain_physical_into_ir(self.physical_type)?,
-            GooseLogicalType::List => exn::bail!(IoError::data_corruption(
+            GooseLogicalType::List => exn::bail!(FormatError::data_corruption(
                 "Unsupported Goose nested type List"
             )),
-            GooseLogicalType::Struct => exn::bail!(IoError::data_corruption(
+            GooseLogicalType::Struct => exn::bail!(FormatError::data_corruption(
                 "Unsupported Goose nested type Struct"
             )),
-            GooseLogicalType::Map => exn::bail!(IoError::data_corruption(
+            GooseLogicalType::Map => exn::bail!(FormatError::data_corruption(
                 "Unsupported Goose nested type Map"
             )),
-        };
-        Ok(Field::new(self.name.clone(), dt, self.nullable))
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn is_narrow_decimal(&self) -> bool {
+        matches!(
+            self.logical_type,
+            GooseLogicalType::Decimal { precision, .. }
+                if (1..=MAX_NARROW_DECIMAL_PRECISION).contains(&precision)
+        )
+    }
+
+    #[inline]
+    pub fn is_int64_backed(&self) -> bool {
+        matches!(
+            self.logical_type,
+            GooseLogicalType::Int {
+                bit_width: 8 | 16 | 32 | 64,
+                is_signed: true,
+            } | GooseLogicalType::Int {
+                bit_width: 8 | 16 | 32,
+                is_signed: false,
+            } | GooseLogicalType::Date
+                | GooseLogicalType::Timestamp { .. }
+        ) || self.is_narrow_decimal()
+            || (matches!(
+                self.logical_type,
+                GooseLogicalType::None | GooseLogicalType::Extension { .. }
+            ) && self.physical_type == PhysicalType::Int64)
+    }
+
+    /// Whether a column chunk of this field may store physical type `pt`. Decimal and timestamp
+    /// chunks store `Int64` when all values fit and widen to `Int128` otherwise.
+    #[inline]
+    pub fn physical_type_compatible(&self, pt: PhysicalType) -> bool {
+        match self.logical_type {
+            GooseLogicalType::Decimal { .. } | GooseLogicalType::Timestamp { .. } => {
+                pt == PhysicalType::Int128 || pt == PhysicalType::Int64
+            }
+            _ => pt == self.physical_type,
+        }
+    }
+
+    /// Minimum uncompressed logical byte footprint for `rows` values of this field.
+    pub fn fixed_bytes(&self, rows: usize) -> usize {
+        match &self.logical_type {
+            GooseLogicalType::None | GooseLogicalType::Extension { .. } => {
+                match self.physical_type {
+                    PhysicalType::Null => 0,
+                    PhysicalType::Boolean => rows.div_ceil(8),
+                    PhysicalType::Int64 | PhysicalType::UInt64 | PhysicalType::Float64 => {
+                        rows.saturating_mul(8)
+                    }
+                    PhysicalType::Int128 | PhysicalType::Binary => rows.saturating_mul(16),
+                }
+            }
+            GooseLogicalType::Int { bit_width, .. } => match *bit_width {
+                8 => rows,
+                16 => rows.saturating_mul(2),
+                32 => rows.saturating_mul(4),
+                _ => rows.saturating_mul(8),
+            },
+            GooseLogicalType::Float { bit_width } => match *bit_width {
+                32 => rows.saturating_mul(4),
+                _ => rows.saturating_mul(8),
+            },
+            GooseLogicalType::Date => rows.saturating_mul(4),
+            GooseLogicalType::Timestamp { .. } | GooseLogicalType::Variant => {
+                rows.saturating_mul(8)
+            }
+            GooseLogicalType::Utf8 | GooseLogicalType::Decimal { .. } => rows.saturating_mul(16),
+            GooseLogicalType::List | GooseLogicalType::Struct | GooseLogicalType::Map => 0,
+        }
+    }
+
+    pub fn type_name(&self) -> String {
+        match &self.logical_type {
+            GooseLogicalType::None | GooseLogicalType::Extension { .. } => {
+                format!("{:?}", self.physical_type)
+            }
+            GooseLogicalType::Int {
+                bit_width,
+                is_signed,
+            } => {
+                let prefix = if *is_signed { "Int" } else { "UInt" };
+                format!("{prefix}{bit_width}")
+            }
+            GooseLogicalType::Float { bit_width } => format!("Float{bit_width}"),
+            GooseLogicalType::Utf8 => "Utf8".to_owned(),
+            GooseLogicalType::Date => "Date32".to_owned(),
+            GooseLogicalType::Timestamp { .. } => "Timestamp".to_owned(),
+            GooseLogicalType::Decimal { precision, scale } => {
+                format!("Decimal({precision}, {scale})")
+            }
+            GooseLogicalType::Variant => "Variant".to_owned(),
+            GooseLogicalType::List => "List".to_owned(),
+            GooseLogicalType::Struct => "Struct".to_owned(),
+            GooseLogicalType::Map => "Map".to_owned(),
+        }
     }
 }
+
 // =============================================================================
 // Compact binary scalar encoding for stripe/table min & max bounds
 // =============================================================================
@@ -508,54 +564,57 @@ pub(crate) fn binary_prefix_upper(bytes: &[u8]) -> Option<Vec<u8>> {
 
 /// Encode a stripe/table bound using at most 64 payload bytes for byte strings.
 /// A shortened upper bound uses the ordinary scalar tag so readers can also prune with it.
-pub(crate) fn encode_scalar_bound(val: &ScalarValue, is_upper: bool) -> Result<Vec<u8>, IoError> {
+pub(crate) fn encode_scalar_bound(
+    val: &FormatScalar,
+    is_upper: bool,
+) -> Result<Vec<u8>, FormatError> {
     let mut out = Vec::new();
     match val {
-        ScalarValue::Boolean(v) => {
+        FormatScalar::Boolean(v) => {
             out.push(SCALAR_BOOL);
             out.push(u8::from(*v));
         }
-        ScalarValue::Int8(v) => {
+        FormatScalar::Int8(v) => {
             out.push(SCALAR_I8);
             out.extend_from_slice(&v.to_le_bytes());
         }
-        ScalarValue::Int16(v) => {
+        FormatScalar::Int16(v) => {
             out.push(SCALAR_I16);
             out.extend_from_slice(&v.to_le_bytes());
         }
-        ScalarValue::Int32(v) => {
+        FormatScalar::Int32(v) => {
             out.push(SCALAR_I32);
             out.extend_from_slice(&v.to_le_bytes());
         }
-        ScalarValue::Int64(v) => {
+        FormatScalar::Int64(v) => {
             out.push(SCALAR_I64);
             out.extend_from_slice(&v.to_le_bytes());
         }
-        ScalarValue::UInt8(v) => {
+        FormatScalar::UInt8(v) => {
             out.push(SCALAR_U8);
             out.push(*v);
         }
-        ScalarValue::UInt16(v) => {
+        FormatScalar::UInt16(v) => {
             out.push(SCALAR_U16);
             out.extend_from_slice(&v.to_le_bytes());
         }
-        ScalarValue::UInt32(v) => {
+        FormatScalar::UInt32(v) => {
             out.push(SCALAR_U32);
             out.extend_from_slice(&v.to_le_bytes());
         }
-        ScalarValue::UInt64(v) => {
+        FormatScalar::UInt64(v) => {
             out.push(SCALAR_U64);
             out.extend_from_slice(&v.to_le_bytes());
         }
-        ScalarValue::Float32(v) => {
+        FormatScalar::Float32(v) => {
             out.push(SCALAR_F32);
             out.extend_from_slice(&v.to_bits().to_le_bytes());
         }
-        ScalarValue::Float64(v) => {
+        FormatScalar::Float64(v) => {
             out.push(SCALAR_F64);
             out.extend_from_slice(&v.to_bits().to_le_bytes());
         }
-        ScalarValue::Utf8(s) => {
+        FormatScalar::Utf8(s) => {
             if s.len() <= MAX_SCALAR_BYTES_LEN {
                 out.reserve(1 + s.len());
                 out.push(SCALAR_UTF8);
@@ -570,7 +629,7 @@ pub(crate) fn encode_scalar_bound(val: &ScalarValue, is_upper: bool) -> Result<V
                 out.extend_from_slice(truncate_utf8_prefix(s, MAX_SCALAR_BYTES_LEN).as_bytes());
             }
         }
-        ScalarValue::Binary(b) => {
+        FormatScalar::Binary(b) => {
             if b.len() <= MAX_SCALAR_BYTES_LEN {
                 out.push(SCALAR_BINARY);
                 out.extend_from_slice(b);
@@ -584,11 +643,11 @@ pub(crate) fn encode_scalar_bound(val: &ScalarValue, is_upper: bool) -> Result<V
                 out.extend_from_slice(&b[..MAX_SCALAR_BYTES_LEN]);
             }
         }
-        ScalarValue::Date32(v) => {
+        FormatScalar::Date32(v) => {
             out.push(SCALAR_DATE32);
             out.extend_from_slice(&v.to_le_bytes());
         }
-        ScalarValue::TimestampMicros(v) => {
+        FormatScalar::TimestampMicros(v) => {
             if let Ok(nanos) = micros_to_nanos(*v) {
                 out.push(SCALAR_TIMESTAMP_NANOS);
                 out.extend_from_slice(&nanos.to_le_bytes());
@@ -598,17 +657,13 @@ pub(crate) fn encode_scalar_bound(val: &ScalarValue, is_upper: bool) -> Result<V
                 out.extend_from_slice(&nanos.to_le_bytes());
             }
         }
-        ScalarValue::Decimal128(v, p, s) => {
+        FormatScalar::Decimal128(v, p, s) => {
             out.reserve(19);
             out.push(SCALAR_DECIMAL128);
             out.extend_from_slice(&v.to_le_bytes());
             out.push(*p);
             out.push(*s as u8);
         }
-        ScalarValue::Null(_) | ScalarValue::Variant(_) => {
-            // Null and Variant do not carry ordered min/max bounds.
-        }
-        _ => {}
     }
     Ok(out)
 }
@@ -620,13 +675,13 @@ pub(crate) fn encode_scalar_bound(val: &ScalarValue, is_upper: bool) -> Result<V
 pub(crate) fn decode_scalar_bound(
     bytes: &[u8],
     is_upper: bool,
-) -> Result<Option<ScalarValue>, IoError> {
+) -> Result<Option<FormatScalar>, FormatError> {
     let Some((&tag, rest)) = bytes.split_first() else {
         return Ok(None);
     };
-    let expect_len = |n: usize| -> Result<&[u8], IoError> {
+    let expect_len = |n: usize| -> Result<&[u8], FormatError> {
         if rest.len() != n {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Invalid Goose scalar statistic length"
             ));
         }
@@ -635,119 +690,119 @@ pub(crate) fn decode_scalar_bound(
     Ok(match tag {
         SCALAR_BOOL => {
             let b = expect_len(1)?;
-            Some(ScalarValue::Boolean(b[0] != 0))
+            Some(FormatScalar::Boolean(b[0] != 0))
         }
         SCALAR_I8 => {
             let b = expect_len(1)?;
-            Some(ScalarValue::Int8(b[0] as i8))
+            Some(FormatScalar::Int8(b[0] as i8))
         }
         SCALAR_I16 => {
             let b = expect_len(2)?;
-            Some(ScalarValue::Int16(i16::from_le_bytes(
+            Some(FormatScalar::Int16(i16::from_le_bytes(
                 b.try_into().unwrap(),
             )))
         }
         SCALAR_I32 => {
             let b = expect_len(4)?;
-            Some(ScalarValue::Int32(i32::from_le_bytes(
+            Some(FormatScalar::Int32(i32::from_le_bytes(
                 b.try_into().unwrap(),
             )))
         }
         SCALAR_I64 => {
             let b = expect_len(8)?;
-            Some(ScalarValue::Int64(i64::from_le_bytes(
+            Some(FormatScalar::Int64(i64::from_le_bytes(
                 b.try_into().unwrap(),
             )))
         }
         SCALAR_U8 => {
             let b = expect_len(1)?;
-            Some(ScalarValue::UInt8(b[0]))
+            Some(FormatScalar::UInt8(b[0]))
         }
         SCALAR_U16 => {
             let b = expect_len(2)?;
-            Some(ScalarValue::UInt16(u16::from_le_bytes(
+            Some(FormatScalar::UInt16(u16::from_le_bytes(
                 b.try_into().unwrap(),
             )))
         }
         SCALAR_U32 => {
             let b = expect_len(4)?;
-            Some(ScalarValue::UInt32(u32::from_le_bytes(
+            Some(FormatScalar::UInt32(u32::from_le_bytes(
                 b.try_into().unwrap(),
             )))
         }
         SCALAR_U64 => {
             let b = expect_len(8)?;
-            Some(ScalarValue::UInt64(u64::from_le_bytes(
+            Some(FormatScalar::UInt64(u64::from_le_bytes(
                 b.try_into().unwrap(),
             )))
         }
         SCALAR_F32 => {
             let b = expect_len(4)?;
-            Some(ScalarValue::Float32(f32::from_bits(u32::from_le_bytes(
+            Some(FormatScalar::Float32(f32::from_bits(u32::from_le_bytes(
                 b.try_into().unwrap(),
             ))))
         }
         SCALAR_F64 => {
             let b = expect_len(8)?;
-            Some(ScalarValue::Float64(f64::from_bits(u64::from_le_bytes(
+            Some(FormatScalar::Float64(f64::from_bits(u64::from_le_bytes(
                 b.try_into().unwrap(),
             ))))
         }
         SCALAR_UTF8 => {
             let s = std::str::from_utf8(rest)
-                .map_err(|_| IoError::data_corruption("Invalid UTF-8 in Goose scalar stat"))?;
-            Some(ScalarValue::Utf8(s.to_owned()))
+                .map_err(|_| FormatError::data_corruption("Invalid UTF-8 in Goose scalar stat"))?;
+            Some(FormatScalar::Utf8(s.to_owned()))
         }
-        SCALAR_BINARY => Some(ScalarValue::Binary(rest.to_vec())),
+        SCALAR_BINARY => Some(FormatScalar::Binary(rest.to_vec())),
         SCALAR_UTF8_TRUNC_LOWER => {
             let s = std::str::from_utf8(rest)
-                .map_err(|_| IoError::data_corruption("Invalid UTF-8 in Goose scalar stat"))?;
+                .map_err(|_| FormatError::data_corruption("Invalid UTF-8 in Goose scalar stat"))?;
             if is_upper {
                 None
             } else {
-                Some(ScalarValue::Utf8(s.to_owned()))
+                Some(FormatScalar::Utf8(s.to_owned()))
             }
         }
         SCALAR_BINARY_TRUNC_LOWER => {
             if is_upper {
                 None
             } else {
-                Some(ScalarValue::Binary(rest.to_vec()))
+                Some(FormatScalar::Binary(rest.to_vec()))
             }
         }
         SCALAR_UTF8_TRUNC_UPPER => {
             let _ = std::str::from_utf8(rest)
-                .map_err(|_| IoError::data_corruption("Invalid UTF-8 in Goose scalar stat"))?;
+                .map_err(|_| FormatError::data_corruption("Invalid UTF-8 in Goose scalar stat"))?;
             None
         }
         SCALAR_BINARY_TRUNC_UPPER => None,
         SCALAR_DATE32 => {
             let b = expect_len(4)?;
-            Some(ScalarValue::Date32(i32::from_le_bytes(
+            Some(FormatScalar::Date32(i32::from_le_bytes(
                 b.try_into().unwrap(),
             )))
         }
         SCALAR_TIMESTAMP_NANOS => {
             let b = expect_len(8)?;
             let nanos = i64::from_le_bytes(b.try_into().unwrap());
-            Some(ScalarValue::TimestampMicros(nanos_to_micros(nanos)))
+            Some(FormatScalar::TimestampMicros(nanos_to_micros(nanos)))
         }
         SCALAR_TIMESTAMP_NANOS_I128 => {
             let b = expect_len(16)?;
             let nanos = i128::from_le_bytes(b.try_into().unwrap());
-            Some(ScalarValue::TimestampMicros(nanos_i128_to_micros(nanos)?))
+            Some(FormatScalar::TimestampMicros(nanos_i128_to_micros(nanos)?))
         }
         SCALAR_DECIMAL128 => {
             let b = expect_len(18)?;
             let v = i128::from_le_bytes(b[0..16].try_into().unwrap());
             let p = b[16];
             let s = b[17] as i8;
-            let _ = goose_ir::decimal::decimal_type(i32::from(p), i32::from(s)).map_err(|e| {
-                exn::Exn::new(IoError::data_corruption(format!(
+            validate_decimal_type(p, s).map_err(|e| {
+                exn::Exn::new(FormatError::data_corruption(format!(
                     "Invalid Goose decimal scalar stat: {e}"
                 )))
             })?;
-            Some(ScalarValue::Decimal128(v, p, s))
+            Some(FormatScalar::Decimal128(v, p, s))
         }
         _ => None,
     })

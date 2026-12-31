@@ -1106,8 +1106,6 @@ dependencies = [
  "bytes",
  "crc32fast",
  "exn",
- "goose-ir",
- "goose-vector",
  "hashcrew",
  "lz4_flex",
  "rkyv",

@@ -52,7 +52,7 @@ Every package below is checked against an **exact** normal direct dependency all
 | `goose-sql` | `exn`, `goose-function`, `goose-ir`, `goose-parser`, `stacksafe` | Front end: SQL binder and type-checker |
 | `goose-exec` | `crossbeam-deque`, `datasketches`, `exn`, `fastant`, `goose-function`, `goose-ir`, `goose-vector`, `parking_lot`, `rkyv`, `stacksafe` | Core: physical planner, pure local morsel engine, memory pools, stage trait seams |
 | `goose-distributed` | `exn`, `fastant`, `goose-exec`, `goose-function`, `goose-ir`, `goose-vector`, `lz4_flex`, `parking_lot`, `rkyv`, `stacksafe` | Distributed runtime: `StageDag`, AQE, three-tier shuffle reservoir, framed TCP/tunnel transport, wire chunk codecs |
-| `goose-format` | `bytes`, `crc32fast`, `exn`, `goose-function`, `goose-ir`, `goose-vector`, `hashcrew`, `lz4_flex`, `rkyv`, `zstd` | Codec: native `.goose` metadata, encodings, and pruning indexes |
+| `goose-format` | `bytes`, `crc32fast`, `exn`, `hashcrew`, `lz4_flex`, `rkyv`, `zstd` | Standalone format SDK (0 internal `goose-*` deps): native `.goose` 1.0 metadata, container framing, pure encodings, and skip indexes |
 | `goose-parquet` | `arrow-array`, `arrow-schema`, `bytes`, `exn`, `goose-function`, `goose-ir`, `goose-vector`, `lz4_flex`, `parking_lot`, `parquet`, `snap`, `zstd` | Codec: synchronous Parquet decoding and pruning |
 | `goose-sample` | `exn`, `goose-ir`, `goose-vector`, `serde`, `serde_json` | Data: bundled sample datasets and sample URI helpers |
 | `goose-io` | Exact 50-crate storage/auth/workspace allowlist (`schemars` optional behind `workspace-schema`) | Storage edge: OpenDAL, Iceberg, Parquet/CSV/JSON/Avro/`.goose`, cache, spill, `Goosefile` |
@@ -86,7 +86,7 @@ Every package below is checked against an **exact** normal direct dependency all
 
 **Distributed execution runtime (`goose-distributed`).** `goose-distributed` depends downward on `goose-exec` (plus `lz4_flex` for shuffle wire chunk compression), while forbidding `goose-format`, `goose-io`, `goose-parquet`, `goose-sample`, `goose-session`, `goose-dataframe`, `goose-control`, `goose-cli`, `tokio`, `serde`, `arrow-*`, `parquet`, and all other `IO_ONLY` crates.
 
-**Format crates (`goose-format`, `goose-parquet`).** Both are strictly synchronous single-file codec crates: they exclude storage and network clients, async runtimes, Iceberg, and every crate above `goose-vector`/`goose-function`. `goose-format` additionally excludes Parquet and Arrow.
+**Format crates (`goose-format`, `goose-parquet`).** Both are strictly synchronous single-file codec crates: they exclude storage and network clients, async runtimes, and Iceberg. `goose-format` is additionally isolated as a standalone `.goose` 1.0 format SDK with **zero internal `goose-*` dependencies** (only `bytes`, `crc32fast`, `exn`, `hashcrew`, `lz4_flex`, `rkyv`, and `zstd`), excluding Parquet, Arrow, and every GooseDB engine crate; `goose-parquet` excludes every crate above `goose-vector`/`goose-function`.
 
 **Storage edge (`goose-io`).** `goose-io` may depend on the core data-vocabulary crates (`goose-ir`, `goose-vector`, `goose-function`), codecs (`goose-format`, `goose-parquet`), and `goose-sample` so it can decode directly into `RowVector`s and evaluate range pruning, but it may **never** depend upward on `goose-parser`, `goose-sql`, `goose-optimizer`, `goose-exec`, `goose-distributed`, `goose-session`, `goose-dataframe`, `goose-control`, or `goose-cli`.
 

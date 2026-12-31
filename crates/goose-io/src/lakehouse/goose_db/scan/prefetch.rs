@@ -28,6 +28,7 @@ use goose_ir::Schema;
 use crate::IoError;
 use crate::goose_db::catalog;
 use crate::goose_db::catalog::ColumnViewStatsExt as _;
+use crate::goose_db::codec::error::FormatResultExt as _;
 #[cfg(feature = "test-utils")]
 use crate::goose_db::fsst::FsstTable;
 #[cfg(feature = "test-utils")]
@@ -35,6 +36,8 @@ use crate::goose_db::paged::OffsetsBlock;
 #[cfg(feature = "test-utils")]
 use crate::goose_db::paged::PageIndex;
 use crate::goose_db::paged::PagedColumnMeta;
+#[cfg(feature = "test-utils")]
+use crate::goose_db::paged::PagedColumnMetaExt as _;
 #[cfg(feature = "test-utils")]
 use crate::goose_db::paged::SharedDict;
 #[cfg(feature = "test-utils")]
@@ -165,7 +168,7 @@ pub fn slice_coalesced_paged_col(
                 IoError::data_corruption("Coalesced Goose metadata span out of bounds")
             })?;
         let sub = bytes.slice(rel..end);
-        s.verify(&sub)?;
+        s.verify(&sub).into_io()?;
         Ok(sub)
     };
     let data = bytes.slice(0..data_len);
@@ -375,23 +378,23 @@ impl GooseTableSource {
                             raw_offsets[col_i] = sliced.offsets;
                         }
                         MetaSlotKind::PageIndex(span) => {
-                            span.verify(&bytes)?;
+                            span.verify(&bytes).into_io()?;
                             raw_idx[col_i] = Some(bytes);
                         }
                         MetaSlotKind::Dict(span) => {
-                            span.verify(&bytes)?;
+                            span.verify(&bytes).into_io()?;
                             raw_dict[col_i] = Some(bytes);
                         }
                         MetaSlotKind::Fsst(span) => {
-                            span.verify(&bytes)?;
+                            span.verify(&bytes).into_io()?;
                             raw_fsst[col_i] = Some(bytes);
                         }
                         MetaSlotKind::ZstdDict(span) => {
-                            span.verify(&bytes)?;
+                            span.verify(&bytes).into_io()?;
                             raw_zdict[col_i] = Some(bytes);
                         }
                         MetaSlotKind::Offsets(span) => {
-                            span.verify(&bytes)?;
+                            span.verify(&bytes).into_io()?;
                             raw_offsets[col_i] = Some(bytes);
                         }
                     }
@@ -402,7 +405,8 @@ impl GooseTableSource {
                 let field = schema.field(i);
                 let narrow_dec = p.is_narrow_decimal(&field.data_type);
                 let index =
-                    PageIndex::decode(raw_idx[i].as_ref().unwrap(), p.page_count, p.data_len)?;
+                    PageIndex::decode(raw_idx[i].as_ref().unwrap(), p.page_count, p.data_len)
+                        .into_io()?;
                 if index.split_offsets != p.offsets.is_some() {
                     exn::bail!(IoError::data_corruption(
                         "Goose page index split-offsets flag disagrees with offsets block span"
@@ -417,15 +421,18 @@ impl GooseTableSource {
                     None => None,
                 };
                 let fsst = match &raw_fsst[i] {
-                    Some(b) => Some(Arc::new(FsstTable::deserialize(b)?)),
+                    Some(b) => Some(Arc::new(FsstTable::deserialize(b).into_io()?)),
                     None => None,
                 };
                 let offsets = match raw_offsets[i].take() {
-                    Some(b) => Some(Arc::new(OffsetsBlock::decode(
-                        b,
-                        p.page_count,
-                        field.data_type == goose_ir::DataType::Utf8,
-                    )?)),
+                    Some(b) => Some(Arc::new(
+                        OffsetsBlock::decode(
+                            b,
+                            p.page_count,
+                            field.data_type == goose_ir::DataType::Utf8,
+                        )
+                        .into_io()?,
+                    )),
                     None => None,
                 };
                 guard[i] = Some(Arc::new(SharedColMeta {

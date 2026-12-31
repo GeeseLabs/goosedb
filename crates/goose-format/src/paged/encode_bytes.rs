@@ -18,7 +18,7 @@ use std::collections::HashSet;
 
 use exn::Result;
 
-use crate::IoError;
+use crate::FormatError;
 use crate::paged::DICT_ENTRIES_ZSTD;
 use crate::paged::MAX_ZSTD_DICT_ENTRY_BYTES;
 use crate::paged::PageCodec;
@@ -151,15 +151,18 @@ pub fn dict_pays_off(
 /// entry. With a `zstd_level`, entries of `MIN_ZSTD_DICT_ENTRY_BYTES` to
 /// `MAX_ZSTD_DICT_ENTRY_BYTES` are stored as `[raw_len: u32][Zstd frame]` after the count, which
 /// is flagged with `DICT_ENTRIES_ZSTD`, when that saves at least 15%.
-pub fn encode_dict_sidecar(entries: &[&[u8]], zstd_level: Option<i32>) -> Result<Vec<u8>, IoError> {
+pub fn encode_dict_sidecar(
+    entries: &[&[u8]],
+    zstd_level: Option<i32>,
+) -> Result<Vec<u8>, FormatError> {
     let count = u32::try_from(entries.len())
-        .map_err(|_| IoError::overflow("Goose dictionary exceeds u32 entries"))?;
+        .map_err(|_| FormatError::overflow("Goose dictionary exceeds u32 entries"))?;
     let raw_len = entries.iter().map(|s| 4 + s.len()).sum::<usize>();
     let mut raw = Vec::with_capacity(4 + raw_len);
     raw.extend_from_slice(&count.to_le_bytes());
     for s in entries {
         let len = u32::try_from(s.len())
-            .map_err(|_| IoError::overflow("Goose dictionary entry exceeds 4 GiB"))?;
+            .map_err(|_| FormatError::overflow("Goose dictionary entry exceeds 4 GiB"))?;
         raw.extend_from_slice(&len.to_le_bytes());
         raw.extend_from_slice(s);
     }

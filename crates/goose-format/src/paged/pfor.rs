@@ -36,7 +36,7 @@
 
 use exn::Result;
 
-use crate::IoError;
+use crate::FormatError;
 use crate::paged::bitpack::bit_width_u64;
 use crate::paged::bitpack::low_bits_mask;
 use crate::paged::bitpack::pack_u64_lanes;
@@ -154,8 +154,8 @@ pub struct PforPage<'a> {
 }
 
 impl<'a> PforPage<'a> {
-    pub fn parse(body: &'a [u8], num_rows: usize) -> Result<Self, IoError> {
-        let truncated = || IoError::data_corruption("Truncated PFOR page");
+    pub fn parse(body: &'a [u8], num_rows: usize) -> Result<Self, FormatError> {
+        let truncated = || FormatError::data_corruption("Truncated PFOR page");
         let header = body
             .first_chunk::<PFOR_HEADER_BYTES>()
             .ok_or_else(truncated)?;
@@ -177,7 +177,9 @@ impl<'a> PforPage<'a> {
         let rest = &body[PFOR_HEADER_BYTES + lanes.byte_len()..];
         let (&exc_bw, rest) = rest.split_first().ok_or_else(truncated)?;
         if exc_count > num_rows || bw >= 64 || u32::from(bw) + u32::from(exc_bw) > 64 {
-            exn::bail!(IoError::data_corruption("Invalid PFOR exception header"));
+            exn::bail!(FormatError::data_corruption(
+                "Invalid PFOR exception header"
+            ));
         }
         let rows_len = 2 * exc_count;
         let high_len = (exc_count * usize::from(exc_bw)).div_ceil(8);
@@ -191,7 +193,7 @@ impl<'a> PforPage<'a> {
         for k in 0..exc_count {
             let row = page.exc_row(k);
             if row >= num_rows || prev.is_some_and(|p| p >= row) {
-                exn::bail!(IoError::data_corruption("Invalid PFOR exception row"));
+                exn::bail!(FormatError::data_corruption("Invalid PFOR exception row"));
             }
             prev = Some(row);
         }

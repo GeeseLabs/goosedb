@@ -27,11 +27,13 @@ use goose_vector::Vector;
 use crate::IoError;
 use crate::decoded_cache::Cache;
 use crate::decoded_cache::Key;
+use crate::goose_db::codec::error::FormatResultExt as _;
 use crate::goose_db::fsst::FsstTable;
 use crate::goose_db::paged::OffsetsBlock;
 use crate::goose_db::paged::PageDecompressor;
 use crate::goose_db::paged::PageEncoding;
 use crate::goose_db::paged::PageIndex;
+use crate::goose_db::paged::PagedColumnMetaExt as _;
 use crate::goose_db::paged::SharedDict;
 use crate::goose_db::paged::decode_dict_vector;
 use crate::goose_db::paged::page_pruned_by_predicates;
@@ -222,7 +224,7 @@ impl GooseMorselCursor {
                 }
                 if let Some(shared) = &guard[i] {
                     let shared = Arc::clone(shared);
-                    let decomp = PageDecompressor::new(shared.raw_zdict.as_deref())?;
+                    let decomp = PageDecompressor::new(shared.raw_zdict.as_deref()).into_io()?;
                     let prefetched_data = shared.prefetched_data.clone().or_else(|| {
                         let slice = self.get_prefetched_slice(i)?;
                         let dl = usize::try_from(self.cols[i].chunk.paged.data_len).ok()?;
@@ -433,7 +435,7 @@ impl GooseMorselCursor {
                 p.offsets.is_some(),
             )
         };
-        let index = PageIndex::decode(&idx_bytes, page_count, data_len)?;
+        let index = PageIndex::decode(&idx_bytes, page_count, data_len).into_io()?;
         if index.split_offsets != expects_offsets {
             exn::bail!(IoError::data_corruption(
                 "Goose page index split-offsets flag disagrees with offsets block span"
@@ -464,18 +466,17 @@ impl GooseMorselCursor {
         // deserializes linearly in nanoseconds without encoder tables, so decode directly rather
         // than paying BLAKE3 hashing and global decoded_cache mutex contention per stripe.
         let fsst = match &fsst_bytes {
-            Some(bytes) => Some(Arc::new(FsstTable::deserialize(bytes)?)),
+            Some(bytes) => Some(Arc::new(FsstTable::deserialize(bytes).into_io()?)),
             None => None,
         };
         let offsets = match offsets_bytes {
-            Some(bytes) => Some(Arc::new(OffsetsBlock::decode(
-                bytes,
-                page_count,
-                field_dt == goose_ir::DataType::Utf8,
-            )?)),
+            Some(bytes) => Some(Arc::new(
+                OffsetsBlock::decode(bytes, page_count, field_dt == goose_ir::DataType::Utf8)
+                    .into_io()?,
+            )),
             None => None,
         };
-        let decomp = PageDecompressor::new(zdict_bytes.as_deref())?;
+        let decomp = PageDecompressor::new(zdict_bytes.as_deref()).into_io()?;
         let shared = Arc::new(SharedColMeta {
             index,
             dict,
@@ -539,23 +540,23 @@ impl GooseMorselCursor {
                     raw_offsets[col_i] = sliced.offsets;
                 }
                 MetaSlotKind::PageIndex(span) => {
-                    span.verify(&bytes)?;
+                    span.verify(&bytes).into_io()?;
                     raw_idx[col_i] = Some(bytes);
                 }
                 MetaSlotKind::Dict(span) => {
-                    span.verify(&bytes)?;
+                    span.verify(&bytes).into_io()?;
                     raw_dict[col_i] = Some(bytes);
                 }
                 MetaSlotKind::Fsst(span) => {
-                    span.verify(&bytes)?;
+                    span.verify(&bytes).into_io()?;
                     raw_fsst[col_i] = Some(bytes);
                 }
                 MetaSlotKind::ZstdDict(span) => {
-                    span.verify(&bytes)?;
+                    span.verify(&bytes).into_io()?;
                     raw_zdict[col_i] = Some(bytes);
                 }
                 MetaSlotKind::Offsets(span) => {
-                    span.verify(&bytes)?;
+                    span.verify(&bytes).into_io()?;
                     raw_offsets[col_i] = Some(bytes);
                 }
             }

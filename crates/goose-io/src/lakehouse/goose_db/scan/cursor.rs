@@ -44,6 +44,8 @@ use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
 use crate::IoError;
+use crate::goose_db::codec::error::FormatResultExt as _;
+use crate::goose_db::codec::schema::goose_field_from_ir;
 use crate::goose_db::paged::ColumnDecodeContext;
 use crate::goose_db::paged::DecodedPageOffsetsExt as _;
 use crate::goose_db::paged::PageCodec;
@@ -315,10 +317,11 @@ pub(crate) fn open_goose_morsel_cursor(
     let sv = gm.file.stripe(gm.stripe_idx)?;
     let mut cols = Vec::with_capacity(gm.needed_cols.len());
     for (local_i, &stripe_col_i) in gm.needed_cols.iter().enumerate() {
-        let cv = sv.column(stripe_col_i)?;
-        cv.validate_for_field(gm.schema.field(local_i))?;
+        let cv = sv.column(stripe_col_i).into_io()?;
+        let format_field = goose_field_from_ir((stripe_col_i + 1) as u32, gm.schema.field(local_i));
+        cv.validate_for_field(&format_field).into_io()?;
         cols.push(ColScanState {
-            chunk: cv.to_owned_meta()?,
+            chunk: cv.to_owned_meta().into_io()?,
             output_needed: false,
             evaluated: false,
             meta: None,
@@ -732,14 +735,17 @@ impl MorselBatchCursor for GooseMorselCursor {
                                     next_active.push((p_idx, cur_sel, decoded_cols));
                                     continue;
                                 }
-                                let page_offsets = match offsets_block.decode_page(
-                                    p_idx,
-                                    entry.num_rows as usize,
-                                    entry.null_count,
-                                    &mut meta.decomp,
-                                    &mut pooled.1,
-                                    &mut pooled.0.tmp_u64,
-                                ) {
+                                let page_offsets = match offsets_block
+                                    .decode_page(
+                                        p_idx,
+                                        entry.num_rows as usize,
+                                        entry.null_count,
+                                        &mut meta.decomp,
+                                        &mut pooled.1,
+                                        &mut pooled.0.tmp_u64,
+                                    )
+                                    .into_io()
+                                {
                                     Ok(po) => po,
                                     Err(err) => {
                                         self.morsel.source_ctx.scratch_pool.lock().push(pooled);
@@ -939,14 +945,17 @@ impl MorselBatchCursor for GooseMorselCursor {
                                     let page_offsets = if let Some(offsets_block) =
                                         meta.shared.offsets.as_deref()
                                     {
-                                        match offsets_block.decode_page(
-                                            p_idx,
-                                            entry.num_rows as usize,
-                                            entry.null_count,
-                                            &mut meta.decomp,
-                                            &mut pooled.1,
-                                            &mut pooled.0.tmp_u64,
-                                        ) {
+                                        match offsets_block
+                                            .decode_page(
+                                                p_idx,
+                                                entry.num_rows as usize,
+                                                entry.null_count,
+                                                &mut meta.decomp,
+                                                &mut pooled.1,
+                                                &mut pooled.0.tmp_u64,
+                                            )
+                                            .into_io()
+                                        {
                                             Ok(po) => Some(po),
                                             Err(err) => {
                                                 self.morsel
@@ -983,12 +992,15 @@ impl MorselBatchCursor for GooseMorselCursor {
                                         let keep = need_out && sel.active_count() > 0;
                                         (sel, keep.then_some(vec))
                                     } else {
-                                        let raw = meta.decomp.decompress(
-                                            &bytes,
-                                            entry.uncompressed_len as usize,
-                                            entry.codec(),
-                                            &mut pooled.1,
-                                        )?;
+                                        let raw = meta
+                                            .decomp
+                                            .decompress(
+                                                &bytes,
+                                                entry.uncompressed_len as usize,
+                                                entry.codec(),
+                                                &mut pooled.1,
+                                            )
+                                            .into_io()?;
                                         let eff_dict = meta
                                             .shared
                                             .dict

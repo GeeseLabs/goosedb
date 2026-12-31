@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::ScalarValue;
+use goose_format::schema::FormatScalar;
 use goose_ir::stats::Estimate;
 use goose_ir::stats::Provenance;
 
@@ -30,15 +30,14 @@ impl GooseTableSource {
         let summary = self.column_summaries.get(index)?;
         let non_null_rows = total_rows.saturating_sub(summary.null_count);
         let has_null = summary.null_count > 0;
-        let integer = |v: &ScalarValue| match v {
-            ScalarValue::Date32(n) => Some(i128::from(*n)),
+        let integer = |v: &FormatScalar| match v {
+            FormatScalar::Date32(n) => Some(i128::from(*n)),
             _ => v.as_integer(),
         };
 
-        let is_const = summary.min_value().is_some_and(|lo| {
-            !matches!(lo, ScalarValue::Float32(_) | ScalarValue::Float64(_))
-                && summary.max_value() == Some(lo)
-        });
+        let is_const = summary
+            .min_value()
+            .is_some_and(|lo| !lo.is_float() && summary.max_value() == Some(lo));
         if non_null_rows == 0 {
             return Some(CachedNdv {
                 including_null: Estimate::Exact {

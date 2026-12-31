@@ -492,7 +492,7 @@ fn page_index_encode_rejects_oversized_stats_block_instead_of_truncating() {
         split_offsets: false,
     };
     let err = oversized.encode().unwrap_err();
-    assert_eq!(err.code, goose_ir::ErrorCode::Internal);
+    assert_eq!(err.kind, goose_format::FormatErrorKind::Internal);
     assert!(err.message.contains("stats block"), "{}", err.message);
     // A directory whose own record exceeds the limit is rejected rather than dropped.
     let too_many = PageIndex {
@@ -579,7 +579,7 @@ fn extension_type_fallback_kv_metadata_and_advisory_write_options() {
         }],
         metadata: BTreeMap::new(),
     };
-    let err = list_schema.to_ir().unwrap_err();
+    let err = goose_io::test_utils::goose_db::codec::goose_schema_to_ir(&list_schema).unwrap_err();
     assert!(err.message.contains("Unsupported Goose nested type List"));
 }
 

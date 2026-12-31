@@ -808,7 +808,7 @@ fn bloom_filters_live_in_the_data_area_after_their_stripe() {
     let mut bloom_bytes = 0u64;
     for s in 0..tv.num_stripes() {
         let stripe =
-            goose_format::test_utils::stripe_to_owned_meta(tv.stripe(s).unwrap(), &tv.ir_schema)
+            goose_format::test_utils::stripe_to_owned_meta(tv.stripe(s).unwrap(), &tv.schema)
                 .unwrap();
         // The stripe's filters are contiguous, in column order, right after its column chunks.
         let chunks_end = stripe
@@ -984,8 +984,7 @@ fn page_dict_masks_live_in_the_data_area_after_their_stripe() {
     let db = inspect(&path);
     let tv = db.view();
     let stripe =
-        goose_format::test_utils::stripe_to_owned_meta(tv.stripe(0).unwrap(), &tv.ir_schema)
-            .unwrap();
+        goose_format::test_utils::stripe_to_owned_meta(tv.stripe(0).unwrap(), &tv.schema).unwrap();
     let (cat, v) = (&stripe.columns[0], &stripe.columns[1]);
     let span = cat.page_dict_mask.expect("bitmap span");
     assert!(v.page_dict_mask.is_none());
@@ -1136,7 +1135,7 @@ fn dataset_commit_preserves_page_dict_masks_across_parts() {
         let tv = file.view();
         assert_eq!(tv.num_stripes(), 1);
         let stripe =
-            goose_format::test_utils::stripe_to_owned_meta(tv.stripe(0).unwrap(), &tv.ir_schema)
+            goose_format::test_utils::stripe_to_owned_meta(tv.stripe(0).unwrap(), &tv.schema)
                 .unwrap();
         let span = stripe.columns[0].page_dict_mask.expect("bitmap span");
         assert!(stripe.columns[1].page_dict_mask.is_none());

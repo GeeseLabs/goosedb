@@ -24,7 +24,7 @@
 use bytes::Bytes;
 use exn::Result;
 
-use crate::IoError;
+use crate::FormatError;
 use crate::paged::PageCodec;
 use crate::paged::bitpack::PageDecompressor;
 use crate::paged::bitpack::StripeDecomp;
@@ -85,16 +85,16 @@ fn decode_for_u32_stream(
     num_rows: usize,
     tmp_u64: &mut Vec<u64>,
     label: &str,
-) -> Result<(Vec<u32>, usize), IoError> {
+) -> Result<(Vec<u32>, usize), FormatError> {
     if src.len() < 5 {
-        exn::bail!(IoError::data_corruption(format!(
+        exn::bail!(FormatError::data_corruption(format!(
             "Truncated Goose offsets {label} header"
         )));
     }
     let min_v = u32::from_le_bytes(src[0..4].try_into().unwrap());
     let bw = src[4];
     if bw > 32 {
-        exn::bail!(IoError::data_corruption(format!(
+        exn::bail!(FormatError::data_corruption(format!(
             "Invalid Goose offsets {label} bit width"
         )));
     }
@@ -103,14 +103,14 @@ fn decode_for_u32_stream(
     } else {
         num_rows
             .checked_mul(usize::from(bw))
-            .ok_or_else(|| IoError::data_corruption("Goose offsets bit count overflow"))?
+            .ok_or_else(|| FormatError::data_corruption("Goose offsets bit count overflow"))?
             .div_ceil(8)
     };
     let end = 5usize
         .checked_add(packed_bytes)
         .filter(|&e| e <= src.len())
         .ok_or_else(|| {
-            IoError::data_corruption(format!("Truncated Goose offsets {label} payload"))
+            FormatError::data_corruption(format!("Truncated Goose offsets {label} payload"))
         })?;
     let mut out = Vec::with_capacity(num_rows);
     if bw == 0 {
@@ -122,7 +122,7 @@ fn decode_for_u32_stream(
                 .ok()
                 .and_then(|dv| min_v.checked_add(dv))
                 .ok_or_else(|| {
-                    IoError::data_corruption(format!("Goose offsets {label} value overflow"))
+                    FormatError::data_corruption(format!("Goose offsets {label} value overflow"))
                 })?;
             out.push(v);
         }
@@ -171,15 +171,15 @@ impl OffsetsBlockBuilder {
     }
 
     /// Encodes one page's raw offsets record with adaptive compression into `self.payload`.
-    fn push_raw_record(&mut self) -> Result<(), IoError> {
+    fn push_raw_record(&mut self) -> Result<(), FormatError> {
         let raw_len = u32::try_from(self.scratch.len())
-            .map_err(|_| IoError::overflow("Goose offsets page exceeds 4 GiB"))?;
+            .map_err(|_| FormatError::overflow("Goose offsets page exceeds 4 GiB"))?;
         if self.preferred_codec != PageCodec::None && self.scratch.len() >= 32 {
             let compressed =
                 compress_page(&self.scratch, self.preferred_codec, self.zstd_level, None)?;
             if compressed.len().saturating_mul(100) <= self.scratch.len().saturating_mul(90) {
                 let comp_len = u32::try_from(compressed.len()).map_err(|_| {
-                    IoError::overflow("Goose compressed offsets page exceeds 4 GiB")
+                    FormatError::overflow("Goose compressed offsets page exceeds 4 GiB")
                 })?;
                 self.payload.extend_from_slice(&compressed);
                 self.entries.push((comp_len, raw_len, self.preferred_codec));
@@ -191,7 +191,7 @@ impl OffsetsBlockBuilder {
         Ok(())
     }
 
-    pub fn push_all_null(&mut self) -> Result<(), IoError> {
+    pub fn push_all_null(&mut self) -> Result<(), FormatError> {
         self.scratch.clear();
         self.scratch.push(PAGE_KIND_ALL_NULL);
         self.push_raw_record()
@@ -203,9 +203,9 @@ impl OffsetsBlockBuilder {
         has_nulls: bool,
         is_valid: impl Fn(usize) -> bool,
         value: &[u8],
-    ) -> Result<(), IoError> {
+    ) -> Result<(), FormatError> {
         let byte_len = u32::try_from(value.len())
-            .map_err(|_| IoError::overflow("Goose string length exceeds u32"))?;
+            .map_err(|_| FormatError::overflow("Goose string length exceeds u32"))?;
         let is_ascii = !self.is_utf8 || value.is_ascii();
         let has_delta = self.is_utf8 && !is_ascii;
         let mut flags = PAGE_KIND_CONSTANT;
@@ -232,14 +232,14 @@ impl OffsetsBlockBuilder {
         has_nulls: bool,
         is_valid: impl Fn(usize) -> bool,
         get_row: impl Fn(usize) -> &'a [u8],
-    ) -> Result<(), IoError> {
+    ) -> Result<(), FormatError> {
         let mut byte_lens = Vec::with_capacity(num_rows);
         let mut all_ascii = true;
         for i in 0..num_rows {
             if !has_nulls || is_valid(i) {
                 let s = get_row(i);
                 let l = u32::try_from(s.len())
-                    .map_err(|_| IoError::overflow("Goose string length exceeds u32"))?;
+                    .map_err(|_| FormatError::overflow("Goose string length exceeds u32"))?;
                 byte_lens.push(l);
                 if self.is_utf8 && all_ascii && !s.is_ascii() {
                     all_ascii = false;
@@ -275,9 +275,9 @@ impl OffsetsBlockBuilder {
         self.push_raw_record()
     }
 
-    pub fn finish(self) -> Result<Vec<u8>, IoError> {
+    pub fn finish(self) -> Result<Vec<u8>, FormatError> {
         let page_count = u32::try_from(self.entries.len())
-            .map_err(|_| IoError::overflow("Goose offsets page count exceeds u32"))?;
+            .map_err(|_| FormatError::overflow("Goose offsets page count exceeds u32"))?;
         let dir_bytes = self.entries.len().saturating_mul(OFFSETS_DIR_ENTRY_BYTES);
         let mut out = Vec::with_capacity(OFFSETS_HEADER_BYTES + dir_bytes + self.payload.len());
         out.extend_from_slice(OFFSETS_MAGIC);
@@ -313,43 +313,43 @@ impl OffsetsBlock {
         bytes: Bytes,
         expected_pages: u32,
         expected_is_utf8: bool,
-    ) -> Result<Self, IoError> {
+    ) -> Result<Self, FormatError> {
         if bytes.len() < OFFSETS_HEADER_BYTES || &bytes[0..4] != OFFSETS_MAGIC {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Invalid Goose offsets block magic"
             ));
         }
         let version = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
         if version != OFFSETS_VERSION {
-            exn::bail!(IoError::data_corruption(format!(
+            exn::bail!(FormatError::data_corruption(format!(
                 "Unsupported Goose offsets block version {version}"
             )));
         }
         let flags = bytes[6];
         if flags & !OFFSETS_FLAG_IS_UTF8 != 0 || bytes[7] != 0 {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Invalid flags or reserved byte in Goose offsets block"
             ));
         }
         let is_utf8 = (flags & OFFSETS_FLAG_IS_UTF8) != 0;
         if is_utf8 != expected_is_utf8 {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Goose offsets block UTF-8 flag does not match column type"
             ));
         }
         let page_count = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         if page_count != expected_pages {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Goose offsets block page count mismatch"
             ));
         }
         let dir_bytes = (page_count as usize)
             .checked_mul(OFFSETS_DIR_ENTRY_BYTES)
-            .ok_or_else(|| IoError::data_corruption("Goose offsets directory size overflow"))?;
+            .ok_or_else(|| FormatError::data_corruption("Goose offsets directory size overflow"))?;
         let data_base = OFFSETS_HEADER_BYTES
             .checked_add(dir_bytes)
             .filter(|&e| e <= bytes.len())
-            .ok_or_else(|| IoError::data_corruption("Truncated Goose offsets directory"))?;
+            .ok_or_else(|| FormatError::data_corruption("Truncated Goose offsets directory"))?;
         let mut entries = Vec::with_capacity(page_count as usize);
         let mut rel = data_base;
         for i in 0..page_count as usize {
@@ -363,14 +363,16 @@ impl OffsetsBlock {
                 || uncomp_len == 0
                 || uncomp_len > MAX_OFFSETS_PAGE_UNCOMPRESSED_BYTES
             {
-                exn::bail!(IoError::data_corruption(
+                exn::bail!(FormatError::data_corruption(
                     "Invalid Goose offsets page directory entry"
                 ));
             }
             let next_rel = rel
                 .checked_add(comp_len)
                 .filter(|&e| e <= bytes.len())
-                .ok_or_else(|| IoError::data_corruption("Truncated Goose offsets page payload"))?;
+                .ok_or_else(|| {
+                    FormatError::data_corruption("Truncated Goose offsets page payload")
+                })?;
             entries.push(OffsetsPageDirEntry {
                 rel_offset: rel,
                 compressed_len: comp_len,
@@ -380,7 +382,7 @@ impl OffsetsBlock {
             rel = next_rel;
         }
         if rel != bytes.len() {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Trailing bytes in Goose offsets block"
             ));
         }
@@ -409,18 +411,19 @@ impl OffsetsBlock {
         decomp: &mut PageDecompressor,
         decomp_ctx: &mut StripeDecomp,
         tmp_u64: &mut Vec<u64>,
-    ) -> Result<DecodedPageOffsets, IoError> {
-        let entry = self
-            .entries
-            .get(page_idx)
-            .ok_or_else(|| IoError::data_corruption("Goose offsets page index out of bounds"))?;
+    ) -> Result<DecodedPageOffsets, FormatError> {
+        let entry = self.entries.get(page_idx).ok_or_else(|| {
+            FormatError::data_corruption("Goose offsets page index out of bounds")
+        })?;
         let slice = &self.bytes[entry.rel_offset..entry.rel_offset + entry.compressed_len];
         let raw = decomp.decompress(slice, entry.uncompressed_len, entry.codec, decomp_ctx)?;
         let Some((&page_flags, rest)) = raw.split_first() else {
-            exn::bail!(IoError::data_corruption("Empty Goose offsets page record"));
+            exn::bail!(FormatError::data_corruption(
+                "Empty Goose offsets page record"
+            ));
         };
         if page_flags & PAGE_FLAG_RESERVED_MASK != 0 {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Non-zero reserved flags in Goose offsets page"
             ));
         }
@@ -428,14 +431,14 @@ impl OffsetsBlock {
         let is_ascii = (page_flags & PAGE_FLAG_IS_ASCII) != 0;
         let has_delta = (page_flags & PAGE_FLAG_HAS_UTF8_DELTA) != 0;
         if has_delta && (!self.is_utf8 || is_ascii) {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Invalid UTF-8 delta flag in Goose offsets page"
             ));
         }
         match kind_tag {
             PAGE_KIND_ALL_NULL => {
                 if !rest.is_empty() || expected_null_count as usize != num_rows {
-                    exn::bail!(IoError::data_corruption(
+                    exn::bail!(FormatError::data_corruption(
                         "Invalid AllNull Goose offsets page"
                     ));
                 }
@@ -456,7 +459,7 @@ impl OffsetsBlock {
                     Some(bm) => num_rows - bm.count_ones(),
                 };
                 if observed_nulls != expected_null_count as usize {
-                    exn::bail!(IoError::data_corruption(
+                    exn::bail!(FormatError::data_corruption(
                         "Goose offsets null count mismatch"
                     ));
                 }
@@ -468,7 +471,7 @@ impl OffsetsBlock {
                 let body = &rest[body_start..];
                 let expected_body = if has_delta { 8 } else { 4 };
                 if body.len() != expected_body {
-                    exn::bail!(IoError::data_corruption(
+                    exn::bail!(FormatError::data_corruption(
                         "Invalid Constant Goose offsets body length"
                     ));
                 }
@@ -479,7 +482,7 @@ impl OffsetsBlock {
                     0
                 };
                 if utf8_delta > byte_len {
-                    exn::bail!(IoError::data_corruption(
+                    exn::bail!(FormatError::data_corruption(
                         "Goose offsets UTF-8 delta exceeds byte length"
                     ));
                 }
@@ -503,7 +506,7 @@ impl OffsetsBlock {
                     Some(bm) => num_rows - bm.count_ones(),
                 };
                 if observed_nulls != expected_null_count as usize {
-                    exn::bail!(IoError::data_corruption(
+                    exn::bail!(FormatError::data_corruption(
                         "Goose offsets null count mismatch"
                     ));
                 }
@@ -518,7 +521,7 @@ impl OffsetsBlock {
                 if let Some(bm) = &nulls {
                     for (i, &l) in byte_lens.iter().enumerate() {
                         if !bm.is_set(i) && l != 0 {
-                            exn::bail!(IoError::data_corruption(
+                            exn::bail!(FormatError::data_corruption(
                                 "Non-zero byte length on null row in Goose offsets"
                             ));
                         }
@@ -532,13 +535,13 @@ impl OffsetsBlock {
                         "utf8_delta",
                     )?;
                     if after_bytes + used != body.len() {
-                        exn::bail!(IoError::data_corruption(
+                        exn::bail!(FormatError::data_corruption(
                             "Trailing bytes in Goose offsets page record"
                         ));
                     }
                     for (&bl, &dl) in byte_lens.iter().zip(&deltas) {
                         if dl > bl {
-                            exn::bail!(IoError::data_corruption(
+                            exn::bail!(FormatError::data_corruption(
                                 "Goose offsets UTF-8 delta exceeds byte length"
                             ));
                         }
@@ -546,7 +549,7 @@ impl OffsetsBlock {
                     Some(deltas)
                 } else {
                     if after_bytes != body.len() {
-                        exn::bail!(IoError::data_corruption(
+                        exn::bail!(FormatError::data_corruption(
                             "Trailing bytes in Goose offsets page record"
                         ));
                     }
@@ -564,7 +567,9 @@ impl OffsetsBlock {
                     },
                 })
             }
-            _ => exn::bail!(IoError::data_corruption("Unknown Goose offsets page kind")),
+            _ => exn::bail!(FormatError::data_corruption(
+                "Unknown Goose offsets page kind"
+            )),
         }
     }
 }

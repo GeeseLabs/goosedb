@@ -22,16 +22,20 @@ use goose_format::catalog::summarize_raw_columns;
 use goose_format::schema::GooseSchema;
 use goose_function::stats::ColumnStats;
 use goose_ir::DataType;
+use goose_ir::Field;
 
 use crate::IoError;
+use crate::goose_db::codec::error::FormatResultExt as _;
+use crate::goose_db::codec::schema::format_scalar_to_ir;
+use crate::goose_db::codec::schema::goose_field_from_ir;
 
 /// `(field_id, storage_bytes, bounds and null count)` of each column of a table.
 pub(crate) type ColumnSummaries = Vec<(u32, u64, ColumnStats)>;
 
 fn into_column_stats(raw: ColumnChunkStats) -> ColumnStats {
     ColumnStats {
-        min: raw.min,
-        max: raw.max,
+        min: raw.min.map(format_scalar_to_ir),
+        max: raw.max.map(format_scalar_to_ir),
         null_count: raw.null_count,
         nan_count: raw.nan_count,
     }
@@ -47,7 +51,8 @@ pub trait ColumnViewStatsExt {
 
 impl ColumnViewStatsExt for ColumnChunkView<'_> {
     fn stats(&self, data_type: &DataType) -> Result<ColumnStats, IoError> {
-        self.chunk_stats(data_type).map(into_column_stats)
+        let field = goose_field_from_ir(1, &Field::new("", data_type.clone(), true));
+        self.chunk_stats(&field).into_io().map(into_column_stats)
     }
 }
 

@@ -17,6 +17,7 @@
 use std::sync::Arc;
 
 use exn::Result;
+use goose_format::FormatError;
 use goose_format::fsst::FsstTable;
 use goose_format::fsst::for_each_fsst_row;
 use goose_format::fsst::parse_fsst_page_header;
@@ -32,6 +33,7 @@ use goose_vector::Vector;
 
 use crate::IoError;
 use crate::goose_db::codec::decode::PageDecodeScratch;
+use crate::goose_db::codec::error::FormatResultExt as _;
 
 /// Decodes one non-null FSST row into `slab` at `*out_pos`, validates UTF-8 when high bits are
 /// set, and pushes the inline or out-of-line `StringView` into `views`.
@@ -42,13 +44,13 @@ fn decode_fsst_view_into(
     slab: &mut Vec<u8>,
     out_pos: &mut usize,
     views: &mut MutableBuffer<StringView>,
-) -> Result<(), IoError> {
+) -> Result<(), FormatError> {
     let row_start = *out_pos;
     let (row_end, non_ascii) = fsst.decode_into_padded(encoded, slab, row_start)?;
     if (non_ascii & 0x8080_8080_8080_8080) != 0
         && std::str::from_utf8(&slab[row_start..row_end]).is_err()
     {
-        exn::bail!(IoError::data_corruption(
+        exn::bail!(FormatError::data_corruption(
             "Decoded FSST string is not valid UTF-8"
         ));
     }
@@ -57,9 +59,9 @@ fn decode_fsst_view_into(
         views.push(StringView::new_inline(&slab[row_start..row_end]));
     } else {
         let offset = u32::try_from(row_start)
-            .map_err(|_| IoError::overflow("FSST string buffer offset exceeds u32"))?;
+            .map_err(|_| FormatError::overflow("FSST string buffer offset exceeds u32"))?;
         let sv = StringView::try_new_out_of_line(&slab[row_start..row_end], 0, offset)
-            .map_err(IoError::from_vector)?;
+            .map_err(|e| FormatError::internal(e.to_string()))?;
         views.push(sv);
         *out_pos = row_end;
     }
@@ -76,7 +78,7 @@ pub fn decode_utf8_fsst_to_vector(
     fsst: &FsstTable,
     tmp_u64: &mut Vec<u64>,
 ) -> Result<Vector, IoError> {
-    let (min_l, bw, packed_lens, comp_data) = parse_fsst_page_header(body, num_rows)?;
+    let (min_l, bw, packed_lens, comp_data) = parse_fsst_page_header(body, num_rows).into_io()?;
     let mut views = MutableBuffer::<StringView>::with_capacity(num_rows);
     let init_cap = comp_data.len().saturating_mul(2).saturating_add(64);
     let mut slab = vec![0u8; init_cap];
@@ -97,7 +99,8 @@ pub fn decode_utf8_fsst_to_vector(
             }
             Ok(true)
         },
-    )?;
+    )
+    .into_io()?;
 
     slab.truncate(out_pos);
     let buffers = if out_pos > 0 {
@@ -124,7 +127,7 @@ pub fn decode_utf8_fsst_selected_to_vector(
     fsst: &FsstTable,
     tmp_u64: &mut Vec<u64>,
 ) -> Result<Vector, IoError> {
-    let (min_l, bw, packed_lens, comp_data) = parse_fsst_page_header(body, num_rows)?;
+    let (min_l, bw, packed_lens, comp_data) = parse_fsst_page_header(body, num_rows).into_io()?;
     let out_rows = active_rows.len();
     let mut views = MutableBuffer::<StringView>::with_capacity(out_rows);
     let mut slab = vec![0u8; out_rows.saturating_mul(32).saturating_add(64)];
@@ -150,7 +153,8 @@ pub fn decode_utf8_fsst_selected_to_vector(
                 &mut slab,
                 &mut out_pos,
                 &mut views,
-            )?;
+            )
+            .into_io()?;
         }
     } else {
         let mut next_slot = 0usize;
@@ -176,7 +180,8 @@ pub fn decode_utf8_fsst_selected_to_vector(
                 }
                 Ok(true)
             },
-        )?;
+        )
+        .into_io()?;
     }
 
     slab.truncate(out_pos);
@@ -213,7 +218,8 @@ pub fn eval_fsst_like_page(
     negated: bool,
     scratch: &mut PageDecodeScratch,
 ) -> Result<SelectivityVector, IoError> {
-    let (min_l, bw, packed_lens, comp_data) = parse_fsst_page_header(page.body, page.num_rows)?;
+    let (min_l, bw, packed_lens, comp_data) =
+        parse_fsst_page_header(page.body, page.num_rows).into_io()?;
     let init_cap = comp_data.len().saturating_mul(3).saturating_add(64);
     if scratch.fsst_slab.len() < init_cap {
         scratch.fsst_slab.resize(init_cap, 0);
@@ -241,7 +247,8 @@ pub fn eval_fsst_like_page(
             }
             Ok(true)
         },
-    )?;
+    )
+    .into_io()?;
 
     let mut bits = MutableBitmap::new_all_unset(page.num_rows);
     let mut matcher = LiteralLikeMatcher::new(pattern, scratch.fsst_spans.len());
@@ -271,7 +278,8 @@ pub fn eval_fsst_eq_page(
     target: &[u8],
     tmp_u64: &mut Vec<u64>,
 ) -> Result<SelectivityVector, IoError> {
-    let (min_l, bw, packed_lens, comp) = parse_fsst_page_header(page.body, page.num_rows)?;
+    let (min_l, bw, packed_lens, comp) =
+        parse_fsst_page_header(page.body, page.num_rows).into_io()?;
     let mut encoded_target = Vec::with_capacity(target.len());
     page.fsst.encode_one(target, &mut encoded_target);
     let tlen = encoded_target.len();
@@ -303,7 +311,8 @@ pub fn eval_fsst_eq_page(
             }
             Ok(true)
         },
-    )?;
+    )
+    .into_io()?;
     Ok(SelectivityVector::from_bitmap(bits.freeze()))
 }
 
@@ -315,7 +324,8 @@ pub fn eval_fsst_prefix_page(
     prefix: &[u8],
     tmp_u64: &mut Vec<u64>,
 ) -> Result<SelectivityVector, IoError> {
-    let (min_l, bw, packed_lens, comp) = parse_fsst_page_header(page.body, page.num_rows)?;
+    let (min_l, bw, packed_lens, comp) =
+        parse_fsst_page_header(page.body, page.num_rows).into_io()?;
     let mut bits = MutableBitmap::new_all_unset(page.num_rows);
     for_each_fsst_row(
         min_l,
@@ -333,7 +343,8 @@ pub fn eval_fsst_prefix_page(
             }
             Ok(true)
         },
-    )?;
+    )
+    .into_io()?;
     Ok(SelectivityVector::from_bitmap(bits.freeze()))
 }
 

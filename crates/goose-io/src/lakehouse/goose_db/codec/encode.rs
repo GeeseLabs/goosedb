@@ -26,7 +26,6 @@ use goose_format::catalog::EncoderProfile;
 use goose_format::encoding::CodecChoice;
 use goose_format::encoding::DEFAULT_ZSTD_LEVEL;
 use goose_format::encoding::EncodingChoice;
-use goose_format::encoding::fixed_bytes;
 use goose_format::paged::FL_BLOCK;
 use goose_format::paged::MAX_DICT_CARD;
 use goose_format::paged::PageCodec;
@@ -72,7 +71,9 @@ use crate::goose_db::codec::encode_scalar::write_null_column;
 use crate::goose_db::codec::encode_scalar::write_u64_column;
 use crate::goose_db::codec::encode_scalar::write_variant_column;
 use crate::goose_db::codec::encode_scalar::write_wide_i128_column;
+use crate::goose_db::codec::error::FormatResultExt as _;
 use crate::goose_db::codec::int_like::IntLikeKind;
+use crate::goose_db::codec::schema::fixed_bytes;
 use crate::goose_db::codec::skip_index::build_flat_bloom;
 use crate::goose_db::codec::skip_index::build_page_dict_masks;
 
@@ -218,14 +219,14 @@ pub fn write_paged_column(
                 if let Some(bm) = nulls.as_ref() {
                     for (i, &v) in slice.iter().enumerate() {
                         if bm.is_set(i) {
-                            nanos.push(micros_to_nanos(v)?);
+                            nanos.push(micros_to_nanos(v).into_io()?);
                         } else {
                             nanos.push(0);
                         }
                     }
                 } else {
                     for &v in slice {
-                        nanos.push(micros_to_nanos(v)?);
+                        nanos.push(micros_to_nanos(v).into_io()?);
                     }
                 }
                 write_int_like_column(
@@ -601,7 +602,9 @@ fn write_int_like_column(
                     let sz = if codec == PageCodec::None {
                         buf.len()
                     } else {
-                        compress_page(&buf, codec, DEFAULT_ZSTD_LEVEL, None)?.len()
+                        compress_page(&buf, codec, DEFAULT_ZSTD_LEVEL, None)
+                            .into_io()?
+                            .len()
                     };
                     total += sz as u64;
                 }
@@ -630,7 +633,7 @@ fn write_int_like_column(
         dict_codes = None;
     }
 
-    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
+    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice)).into_io()?;
     let mut stripe_min: Option<i64> = None;
     let mut stripe_max: Option<i64> = None;
     let mut raw = Vec::with_capacity(32 * 1024);
@@ -696,7 +699,8 @@ fn write_int_like_column(
                 min_max,
             },
             page_codec,
-        )?;
+        )
+        .into_io()?;
     }
 
     let non_null = num_rows as u64 - sink.total_nulls;
@@ -732,12 +736,12 @@ fn write_int_like_column(
         for v in dv {
             dict_bytes.extend_from_slice(&v.to_le_bytes());
         }
-        Some(write_block_span(out, &dict_bytes)?)
+        Some(write_block_span(out, &dict_bytes).into_io()?)
     } else {
         None
     };
 
-    let summary = sink.finish()?;
+    let summary = sink.finish().into_io()?;
     Ok(PagedColumnWriteResult {
         meta: PagedColumnMeta {
             dict: dict_span,
@@ -775,6 +779,6 @@ pub fn write_paged_column_with_pgi(
         profile,
         page_rows,
     )?;
-    res.meta.page_index = write_block_span(out, &res.page_index_bytes)?;
+    res.meta.page_index = write_block_span(out, &res.page_index_bytes).into_io()?;
     Ok(res)
 }

@@ -120,6 +120,18 @@ fn exact_normal_dependency_pinning_covers_all_crates_and_rejects_drift() {
     dist_with_format.insert("goose-format");
     let err = check_normal_dependencies("goose-distributed", &dist_with_format).unwrap_err();
     assert!(err.contains("goose-distributed"), "{err}");
+
+    let format_allowed = expected_normal_dependencies("goose-format").unwrap();
+    assert!(
+        format_allowed.iter().all(|dep| !dep.starts_with("goose-")),
+        "goose-format must have zero internal goose-* dependencies: {format_allowed:?}"
+    );
+    for forbidden in ["goose-common", "goose-ir", "goose-vector", "goose-function"] {
+        let mut with_internal: BTreeSet<&str> = format_allowed.iter().copied().collect();
+        with_internal.insert(forbidden);
+        let err = check_normal_dependencies("goose-format", &with_internal).unwrap_err();
+        assert!(err.contains("goose-format"), "{err}");
+    }
 }
 
 #[test]

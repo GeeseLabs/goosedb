@@ -20,7 +20,7 @@ use std::io::Write;
 
 use exn::Result;
 
-use crate::IoError;
+use crate::FormatError;
 use crate::encoding::CodecChoice;
 use crate::encoding::ColumnCodec;
 use crate::encoding::DEFAULT_ZSTD_LEVEL;
@@ -36,10 +36,13 @@ use crate::paged::index::PageMinMax;
 use crate::schema::PhysicalType;
 use crate::stripe::BlockSpan;
 
-pub fn write_block_span(out: &mut (impl Seek + Write), bytes: &[u8]) -> Result<BlockSpan, IoError> {
+pub fn write_block_span(
+    out: &mut (impl Seek + Write),
+    bytes: &[u8],
+) -> Result<BlockSpan, FormatError> {
     let offset = out.stream_position().map_err(io_error)?;
     let len = u32::try_from(bytes.len())
-        .map_err(|_| IoError::overflow("Goose metadata block exceeds 4 GiB"))?;
+        .map_err(|_| FormatError::overflow("Goose metadata block exceeds 4 GiB"))?;
     let crc32 = crc32fast::hash(bytes);
     out.write_all(bytes).map_err(io_error)?;
     Ok(BlockSpan {
@@ -95,7 +98,7 @@ impl PageSink {
         raw: &'a [u8],
         encoding: PageEncoding,
         codec: PageCodec,
-    ) -> Result<StoredPage<'a>, IoError> {
+    ) -> Result<StoredPage<'a>, FormatError> {
         if codec != PageCodec::None {
             let compressed = compress_page(raw, codec, self.zstd_level, None)?;
             if compressed.len() < raw.len() {
@@ -120,7 +123,7 @@ impl PageSink {
         num_rows: usize,
         page_rows: usize,
         zstd_level: i32,
-    ) -> Result<Self, IoError> {
+    ) -> Result<Self, FormatError> {
         Ok(Self {
             data_offset: out.stream_position().map_err(io_error)?,
             pages: Vec::with_capacity(num_rows.div_ceil(page_rows.max(1))),
@@ -139,7 +142,7 @@ impl PageSink {
         out: &mut impl Write,
         payload: PagePayload<'_>,
         codec: PageCodec,
-    ) -> Result<(), IoError> {
+    ) -> Result<(), FormatError> {
         let page = self.compress(payload.raw, payload.encoding, codec)?;
         self.push_stored(
             out,
@@ -157,7 +160,7 @@ impl PageSink {
         num_rows: usize,
         null_count: u32,
         min_max: PageMinMax,
-    ) -> Result<(), IoError> {
+    ) -> Result<(), FormatError> {
         let StoredPage {
             bytes,
             raw_len,
@@ -179,18 +182,18 @@ impl PageSink {
     }
 
     /// Records an entry whose bytes the caller already wrote at `rel_offset`.
-    pub fn record(&mut self, entry: PageEntry) -> Result<(), IoError> {
+    pub fn record(&mut self, entry: PageEntry) -> Result<(), FormatError> {
         self.rel_offset = self
             .rel_offset
             .checked_add(entry.compressed_len)
-            .ok_or_else(|| IoError::overflow("Goose stripe column exceeds 4 GiB"))?;
+            .ok_or_else(|| FormatError::overflow("Goose stripe column exceeds 4 GiB"))?;
         self.total_uncompressed += u64::from(entry.uncompressed_len);
         self.total_nulls += u64::from(entry.null_count);
         self.pages.push(entry);
         Ok(())
     }
 
-    pub fn finish(self) -> Result<PageSinkSummary, IoError> {
+    pub fn finish(self) -> Result<PageSinkSummary, FormatError> {
         let page_count = self.pages.len() as u32;
         let page_index_bytes = PageIndex {
             pages: self.pages,
@@ -216,8 +219,8 @@ impl PageSink {
     }
 }
 
-pub fn page_len(len: usize) -> Result<u32, IoError> {
-    u32::try_from(len).map_err(|_| IoError::overflow("Goose page exceeds 4 GiB").into())
+pub fn page_len(len: usize) -> Result<u32, FormatError> {
+    u32::try_from(len).map_err(|_| FormatError::overflow("Goose page exceeds 4 GiB").into())
 }
 
 impl PageSinkSummary {

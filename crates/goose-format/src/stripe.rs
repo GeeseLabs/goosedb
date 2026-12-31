@@ -15,12 +15,12 @@
 use std::collections::BTreeMap;
 
 use exn::Result;
-use goose_ir::ScalarValue;
 
 use crate::EncoderProfile;
-use crate::IoError;
+use crate::FormatError;
 use crate::encoding::CodecChoice;
 use crate::paged::PagedColumnMeta;
+use crate::schema::FormatScalar;
 
 pub(crate) mod internal_types {
     use std::collections::BTreeMap;
@@ -193,9 +193,9 @@ impl Default for StripeSizing {
 }
 
 impl StripeSizing {
-    pub fn with_exact_rows(mut self, rows: Option<usize>) -> Result<Self, IoError> {
+    pub fn with_exact_rows(mut self, rows: Option<usize>) -> Result<Self, FormatError> {
         if rows.is_some_and(|n| !(1..=MAX_STRIPE_ROWS).contains(&n)) {
-            exn::bail!(IoError::invalid_sql(
+            exn::bail!(FormatError::invalid_input(
                 "Goose stripe_rows must be between 1 and 1048576"
             ));
         }
@@ -264,8 +264,8 @@ pub struct ColumnChunkMeta {
     pub logical_bytes: u64,
     pub null_count: u64,
     pub distinct_count: Option<DistinctCount>,
-    pub min: Option<ScalarValue>,
-    pub max: Option<ScalarValue>,
+    pub min: Option<FormatScalar>,
+    pub max: Option<FormatScalar>,
     pub paged: PagedColumnMeta,
     /// Data-area span of the chunk's optional stripe Bloom filter (see `skip_index`).
     pub bloom: Option<BlockSpan>,
@@ -299,9 +299,9 @@ pub struct BlockSpan {
 }
 
 impl BlockSpan {
-    pub fn verify(&self, bytes: &[u8]) -> Result<(), IoError> {
+    pub fn verify(&self, bytes: &[u8]) -> Result<(), FormatError> {
         if bytes.len() != self.compressed_len as usize || crc32fast::hash(bytes) != self.crc32 {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Invalid Goose column block checksum"
             ));
         }

@@ -32,11 +32,10 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use exn::Result;
-use goose_ir::Schema;
 use rkyv::rancor::Error;
 use rkyv::util::AlignedVec;
 
-use crate::IoError;
+use crate::FormatError;
 use crate::MAGIC;
 use crate::catalog::ASSIGNED_FIELD_IDS_KEY;
 use crate::catalog::Extensions;
@@ -110,22 +109,22 @@ impl FileHeader {
         out
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<Self, IoError> {
+    pub fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
         let Some((header, _)) = bytes.split_first_chunk::<FILE_HEADER_BYTES>() else {
-            exn::bail!(IoError::data_corruption("Truncated Goose file header"));
+            exn::bail!(FormatError::data_corruption("Truncated Goose file header"));
         };
         if &header[0..8] != MAGIC {
-            exn::bail!(IoError::data_corruption("Invalid Goose file magic"));
+            exn::bail!(FormatError::data_corruption("Invalid Goose file magic"));
         }
         let version = u16::from_le_bytes(header[8..10].try_into().unwrap());
         if version != FILE_VERSION {
-            exn::bail!(IoError::data_corruption(format!(
+            exn::bail!(FormatError::data_corruption(format!(
                 "Unsupported Goose file version {version} (expected {FILE_VERSION})"
             )));
         }
         let flags = u16::from_le_bytes(header[10..12].try_into().unwrap());
         if flags != 0 {
-            exn::bail!(IoError::data_corruption(format!(
+            exn::bail!(FormatError::data_corruption(format!(
                 "Unsupported Goose file header flags 0x{flags:04x}"
             )));
         }
@@ -184,44 +183,46 @@ impl FileTrailer {
     /// `file_len >= 68` -> `magic` -> `trailer_crc32` -> `version == 1` -> `reserved == 0` ->
     /// `incompat_features == 0` -> `footer_codec` -> `footer_offset` + `footer_comp_len` ->
     /// `footer_uncomp_len` cap.
-    pub fn decode(tail: &[u8], file_len: u64) -> Result<Self, IoError> {
+    pub fn decode(tail: &[u8], file_len: u64) -> Result<Self, FormatError> {
         if file_len < MIN_FILE_BYTES || tail.len() < FILE_TRAILER_BYTES {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Goose file is too small to contain header and trailer"
             ));
         }
         let trailer = &tail[tail.len() - FILE_TRAILER_BYTES..];
         if &trailer[48..56] != MAGIC {
-            exn::bail!(IoError::data_corruption("Invalid Goose trailer magic"));
+            exn::bail!(FormatError::data_corruption("Invalid Goose trailer magic"));
         }
         let stored_crc = u32::from_le_bytes(trailer[44..48].try_into().unwrap());
         let computed_crc = crc32fast::hash(&trailer[0..44]);
         if stored_crc != computed_crc {
-            exn::bail!(IoError::data_corruption("Goose trailer checksum mismatch"));
+            exn::bail!(FormatError::data_corruption(
+                "Goose trailer checksum mismatch"
+            ));
         }
         let version = u16::from_le_bytes(trailer[22..24].try_into().unwrap());
         if version != FILE_VERSION {
-            exn::bail!(IoError::data_corruption(format!(
+            exn::bail!(FormatError::data_corruption(format!(
                 "Unsupported Goose file version {version} (expected {FILE_VERSION})"
             )));
         }
         let reserved = trailer[21];
         let reserved2 = u32::from_le_bytes(trailer[40..44].try_into().unwrap());
         if reserved != 0 || reserved2 != 0 {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Non-zero reserved bytes in Goose trailer"
             ));
         }
         let incompat_features = u64::from_le_bytes(trailer[24..32].try_into().unwrap());
         if incompat_features & !SUPPORTED_FILE_INCOMPAT_FEATURES != 0 {
-            exn::bail!(IoError::data_corruption(format!(
+            exn::bail!(FormatError::data_corruption(format!(
                 "Unsupported Goose file incompatible feature flags 0x{incompat_features:016x}"
             )));
         }
         let ro_compat_features = u64::from_le_bytes(trailer[32..40].try_into().unwrap());
         let footer_codec = trailer[20];
         if !matches!(footer_codec, FOOTER_CODEC_NONE | FOOTER_CODEC_LZ4) {
-            exn::bail!(IoError::data_corruption(format!(
+            exn::bail!(FormatError::data_corruption(format!(
                 "Unsupported Goose footer codec {footer_codec}"
             )));
         }
@@ -235,15 +236,15 @@ impl FileTrailer {
             || footer_offset < DATA_START
             || footer_offset.checked_add(u64::from(footer_comp_len)) != Some(expected_footer_end)
         {
-            exn::bail!(IoError::data_corruption("Invalid Goose footer bounds"));
+            exn::bail!(FormatError::data_corruption("Invalid Goose footer bounds"));
         }
         if footer_uncomp_len == 0 || (footer_uncomp_len as usize) > MAX_FOOTER_BYTES {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Invalid Goose footer uncompressed length"
             ));
         }
         if footer_codec == FOOTER_CODEC_NONE && footer_comp_len != footer_uncomp_len {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Uncompressed Goose footer length mismatch"
             ));
         }
@@ -251,7 +252,7 @@ impl FileTrailer {
             && (footer_comp_len as usize)
                 > lz4_flex::block::get_maximum_output_size(footer_uncomp_len as usize)
         {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Compressed Goose footer length exceeds LZ4 bound"
             ));
         }
@@ -293,7 +294,7 @@ pub fn reseal_trailer_checksums(image: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[cfg(feature = "test-utils")]
-fn reseal_pages(out: &mut Vec<u8>, view: &GooseFileView) -> Result<(), IoError> {
+fn reseal_pages(out: &mut Vec<u8>, view: &GooseFileView) -> Result<(), FormatError> {
     if view.validate_all_stripes().is_err() {
         return Ok(());
     }
@@ -405,11 +406,11 @@ impl GooseFileFooter {
         options: WriteOptions,
         metadata: BTreeMap<String, String>,
         sort_keys: Vec<SortKey>,
-    ) -> Result<Self, IoError> {
+    ) -> Result<Self, FormatError> {
         let total_rows = stripes
             .iter()
             .try_fold(0u64, |acc, s| acc.checked_add(s.num_rows))
-            .ok_or_else(|| IoError::overflow("Goose file row count overflow"))?;
+            .ok_or_else(|| FormatError::overflow("Goose file row count overflow"))?;
         let total_storage_bytes = stripes
             .iter()
             .flat_map(|s| s.columns.iter())
@@ -433,25 +434,25 @@ impl GooseFileFooter {
     }
 
     /// Serializes the uncompressed `rkyv` [`FooterEnvelope::V1`] payload.
-    pub fn encode_raw(self) -> Result<Vec<u8>, IoError> {
+    pub fn encode_raw(self) -> Result<Vec<u8>, FormatError> {
         if self.stripes.stripe_ids.len() > MAX_STRIPES || self.schema.fields.len() > MAX_FIELDS {
-            exn::bail!(IoError::overflow("Goose footer count exceeds limit"));
+            exn::bail!(FormatError::overflow("Goose footer count exceeds limit"));
         }
         let envelope = FooterEnvelope::V1(self);
         let raw = rkyv::to_bytes::<Error>(&envelope)
-            .map_err(|e| IoError::internal(format!("Cannot encode Goose footer: {e}")))?;
+            .map_err(|e| FormatError::internal(format!("Cannot encode Goose footer: {e}")))?;
         if raw.is_empty() || raw.len() > MAX_FOOTER_BYTES {
-            exn::bail!(IoError::overflow("Goose footer exceeds 64 MiB"));
+            exn::bail!(FormatError::overflow("Goose footer exceeds 64 MiB"));
         }
         Ok(raw.into_vec())
     }
 
     /// Serializes and optionally LZ4-compresses the [`FooterEnvelope::V1`] payload.
     /// Returns `(encoded_bytes, codec, uncompressed_len, crc32)`.
-    pub fn encode_payload(self) -> Result<(Vec<u8>, u8, u32, u32), IoError> {
+    pub fn encode_payload(self) -> Result<(Vec<u8>, u8, u32, u32), FormatError> {
         let raw = self.encode_raw()?;
         let uncomp_len = u32::try_from(raw.len())
-            .map_err(|_| IoError::overflow("Goose footer length exceeds u32"))?;
+            .map_err(|_| FormatError::overflow("Goose footer length exceeds u32"))?;
         let (bytes, codec) = if raw.len() > FOOTER_INLINE_UNCOMPRESSED_MAX {
             let compressed = lz4_flex::block::compress(&raw);
             if compressed.len() < raw.len() {
@@ -474,7 +475,6 @@ pub struct GooseFileView {
     pub trailer: FileTrailer,
     pub file_len: u64,
     pub schema: GooseSchema,
-    pub ir_schema: Arc<Schema>,
     pub total_rows: u64,
     pub total_storage_bytes: u64,
     pub total_stripes: usize,
@@ -498,16 +498,16 @@ impl GooseFileView {
     /// Opens and validates a `.goose` file from an in-memory byte slice, checking both the
     /// front header and the tail trailer + footer.
     #[cfg(feature = "test-utils")]
-    pub fn open_bytes(bytes: &[u8]) -> Result<Self, IoError> {
+    pub fn open_bytes(bytes: &[u8]) -> Result<Self, FormatError> {
         FileHeader::decode(bytes)?;
         let len = bytes.len() as u64;
         Self::open_from_tail(len, bytes, |offset, size| {
             let start = usize::try_from(offset)
-                .map_err(|_| IoError::data_corruption("Goose footer offset overflow"))?;
+                .map_err(|_| FormatError::data_corruption("Goose footer offset overflow"))?;
             let end = start
                 .checked_add(size)
                 .filter(|&e| e <= bytes.len())
-                .ok_or_else(|| IoError::data_corruption("Truncated Goose footer payload"))?;
+                .ok_or_else(|| FormatError::data_corruption("Truncated Goose footer payload"))?;
             Ok(Bytes::copy_from_slice(&bytes[start..end]))
         })
     }
@@ -518,8 +518,8 @@ impl GooseFileView {
     pub fn open_from_tail(
         file_len: u64,
         tail: &[u8],
-        read_range: impl FnMut(u64, usize) -> Result<Bytes, IoError>,
-    ) -> Result<Self, IoError> {
+        read_range: impl FnMut(u64, usize) -> Result<Bytes, FormatError>,
+    ) -> Result<Self, FormatError> {
         Self::open_from_tail_with_reserve(file_len, tail, read_range, |_| Ok(()))
     }
 
@@ -528,15 +528,15 @@ impl GooseFileView {
     pub fn open_from_tail_with_reserve<G>(
         file_len: u64,
         tail: &[u8],
-        mut read_range: impl FnMut(u64, usize) -> Result<Bytes, IoError>,
-        reserve: impl FnOnce(usize) -> Result<G, IoError>,
-    ) -> Result<Self, IoError> {
+        mut read_range: impl FnMut(u64, usize) -> Result<Bytes, FormatError>,
+        reserve: impl FnOnce(usize) -> Result<G, FormatError>,
+    ) -> Result<Self, FormatError> {
         let trailer = FileTrailer::decode(tail, file_len)?;
         let comp_len = trailer.footer_comp_len as usize;
         let uncomp_len = trailer.footer_uncomp_len as usize;
         let tail_start = file_len
             .checked_sub(tail.len() as u64)
-            .ok_or_else(|| IoError::data_corruption("Goose tail exceeds file length"))?;
+            .ok_or_else(|| FormatError::data_corruption("Goose tail exceeds file length"))?;
         if tail_start == 0 {
             FileHeader::decode(tail)?;
         }
@@ -555,18 +555,20 @@ impl GooseFileView {
             let end = rel
                 .checked_add(comp_len)
                 .filter(|&e| e <= tail.len())
-                .ok_or_else(|| IoError::data_corruption("Truncated Goose footer in tail"))?;
+                .ok_or_else(|| FormatError::data_corruption("Truncated Goose footer in tail"))?;
             &tail[rel..end]
         } else {
             fetched = read_range(trailer.footer_offset, comp_len)?;
             if fetched.len() != comp_len {
-                exn::bail!(IoError::data_corruption("Short Goose footer read"));
+                exn::bail!(FormatError::data_corruption("Short Goose footer read"));
             }
             &fetched
         };
 
         if crc32fast::hash(payload) != trailer.footer_crc32 {
-            exn::bail!(IoError::data_corruption("Goose footer checksum mismatch"));
+            exn::bail!(FormatError::data_corruption(
+                "Goose footer checksum mismatch"
+            ));
         }
 
         let mut aligned = AlignedVec::<16>::with_capacity(uncomp_len);
@@ -577,16 +579,16 @@ impl GooseFileView {
             FOOTER_CODEC_LZ4 => {
                 aligned.resize(uncomp_len, 0);
                 let n = lz4_flex::block::decompress_into(payload, &mut aligned).map_err(|e| {
-                    IoError::data_corruption(format!("Invalid LZ4 Goose footer: {e}"))
+                    FormatError::data_corruption(format!("Invalid LZ4 Goose footer: {e}"))
                 })?;
                 if n != uncomp_len {
-                    exn::bail!(IoError::data_corruption(
+                    exn::bail!(FormatError::data_corruption(
                         "LZ4 Goose footer uncompressed length mismatch"
                     ));
                 }
             }
             other => {
-                exn::bail!(IoError::data_corruption(format!(
+                exn::bail!(FormatError::data_corruption(format!(
                     "Unsupported Goose footer codec {other}"
                 )));
             }
@@ -604,19 +606,21 @@ impl GooseFileView {
     /// Reconstructs a validated [`GooseFileView`] from an uncompressed `rkyv` footer payload
     /// bounded by `data_end`.
     #[cfg(feature = "test-utils")]
-    pub fn from_footer_bytes(bytes: &[u8], data_end: u64) -> Result<Self, IoError> {
+    pub fn from_footer_bytes(bytes: &[u8], data_end: u64) -> Result<Self, FormatError> {
         if bytes.is_empty() || bytes.len() > MAX_FOOTER_BYTES {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Invalid Goose stage footer length"
             ));
         }
         if data_end < DATA_START {
-            exn::bail!(IoError::data_corruption("Invalid Goose stage data bound"));
+            exn::bail!(FormatError::data_corruption(
+                "Invalid Goose stage data bound"
+            ));
         }
         let mut aligned = AlignedVec::<16>::with_capacity(bytes.len());
         aligned.extend_from_slice(bytes);
         let len_u32 = u32::try_from(bytes.len())
-            .map_err(|_| IoError::data_corruption("Goose stage footer length overflow"))?;
+            .map_err(|_| FormatError::data_corruption("Goose stage footer length overflow"))?;
         let trailer = FileTrailer {
             footer_offset: data_end,
             footer_comp_len: len_u32,
@@ -630,7 +634,7 @@ impl GooseFileView {
         let file_len = data_end
             .checked_add(u64::from(len_u32))
             .and_then(|v| v.checked_add(FILE_TRAILER_BYTES as u64))
-            .ok_or_else(|| IoError::data_corruption("Goose stage file length overflow"))?;
+            .ok_or_else(|| FormatError::data_corruption("Goose stage file length overflow"))?;
         Self::from_aligned_footer(aligned, trailer, file_len, None)
     }
 
@@ -639,19 +643,21 @@ impl GooseFileView {
         trailer: FileTrailer,
         file_len: u64,
         tail_prefix: Option<(u64, &[u8])>,
-    ) -> Result<Self, IoError> {
+    ) -> Result<Self, FormatError> {
         let envelope =
             rkyv::access::<ArchivedFooterEnvelope, Error>(&aligned).map_err(invalid_archive)?;
         let ArchivedFooterEnvelope::V1(archived) = envelope;
         if archived.stripes.stripe_ids.len() > MAX_STRIPES
             || archived.schema.fields.len() > MAX_FIELDS
         {
-            exn::bail!(IoError::data_corruption("Goose footer count exceeds limit"));
+            exn::bail!(FormatError::data_corruption(
+                "Goose footer count exceeds limit"
+            ));
         }
 
         let schema =
             rkyv::deserialize::<GooseSchema, Error>(&archived.schema).map_err(invalid_archive)?;
-        let ir_schema = Arc::new(schema.to_ir()?);
+        schema.validate()?;
         let options =
             rkyv::deserialize::<WriteOptions, Error>(&archived.options).map_err(invalid_archive)?;
         let metadata = archived
@@ -661,16 +667,14 @@ impl GooseFileView {
             .collect();
         let sort_keys = rkyv::deserialize::<Vec<SortKey>, Error>(&archived.sort_keys)
             .map_err(invalid_archive)?;
-        let (total_stripes, stripe_rows) =
-            validate_stripe_batch(&archived.stripes, ir_schema.len())?;
+        let (total_stripes, stripe_rows) = validate_stripe_batch(&archived.stripes, schema.len())?;
         let total_rows = archived.total_rows.to_native();
         if stripe_rows != total_rows {
-            exn::bail!(IoError::data_corruption(format!(
+            exn::bail!(FormatError::data_corruption(format!(
                 "Goose file claims {total_rows} rows but its stripes hold {stripe_rows}"
             )));
         }
-        let column_summaries =
-            decode_summaries(&archived.column_summaries, &ir_schema, total_rows)?;
+        let column_summaries = decode_summaries(&archived.column_summaries, &schema, total_rows)?;
         let extensions = rkyv::deserialize::<Extensions, Error>(&archived.extensions)
             .map_err(invalid_archive)?;
         let ordered_skip_indexes = batch_skip_indexes_sorted(&archived.stripes);
@@ -694,7 +698,6 @@ impl GooseFileView {
             trailer,
             file_len,
             schema,
-            ir_schema,
             total_rows,
             total_storage_bytes,
             total_stripes,
@@ -713,12 +716,14 @@ impl GooseFileView {
     /// A view of only the stripes in `ranges`, which are ascending, disjoint, half-open ranges
     /// of stripe positions. It shares this view's footer buffer, and its row, byte and column
     /// totals cover the selected stripes.
-    pub fn select_stripes(&self, ranges: &[(u32, u32)]) -> Result<Self, IoError> {
+    pub fn select_stripes(&self, ranges: &[(u32, u32)]) -> Result<Self, FormatError> {
         let mut selected = Vec::new();
         let mut next = 0u32;
         for &(start, end) in ranges {
             if start < next || start >= end || end as usize > self.total_stripes {
-                exn::bail!(IoError::data_corruption("Invalid Goose stripe selection"));
+                exn::bail!(FormatError::data_corruption(
+                    "Invalid Goose stripe selection"
+                ));
             }
             selected.extend((start..end).map(|idx| self.footer_position(idx as usize) as u32));
             next = end;
@@ -728,14 +733,13 @@ impl GooseFileView {
             trailer: self.trailer,
             file_len: self.file_len,
             schema: self.schema.clone(),
-            ir_schema: Arc::clone(&self.ir_schema),
             total_rows: 0,
             total_storage_bytes: 0,
             total_stripes: selected.len(),
             options: self.options.clone(),
             metadata: self.metadata.clone(),
             sort_keys: self.sort_keys.clone(),
-            column_summaries: vec![MergedColumnSummary::default(); self.ir_schema.len()],
+            column_summaries: vec![MergedColumnSummary::default(); self.schema.len()],
             extensions: self.extensions.clone(),
             ordered_skip_indexes: self.ordered_skip_indexes,
             page_index_region: self.page_index_region,
@@ -743,7 +747,7 @@ impl GooseFileView {
             selected: Some(selected.into()),
         };
         for idx in 0..view.total_stripes {
-            let stripe = view.stripe(idx)?.to_owned_meta(&view.ir_schema)?;
+            let stripe = view.stripe(idx)?.to_owned_meta(&view.schema)?;
             view.total_rows = view.total_rows.saturating_add(stripe.num_rows);
             for (summary, column) in view.column_summaries.iter_mut().zip(&stripe.columns) {
                 summary.record_stripe_col(column, stripe.num_rows, None);
@@ -801,14 +805,14 @@ impl GooseFileView {
 
     /// Returns verified `PGI1` bytes for `span` directly from the initial tail read buffer when
     /// the tail read already covered `span`, avoiding an extra storage round-trip.
-    pub fn cached_page_index_bytes(&self, span: &BlockSpan) -> Result<Option<Bytes>, IoError> {
+    pub fn cached_page_index_bytes(&self, span: &BlockSpan) -> Result<Option<Bytes>, FormatError> {
         let Some((base, buf)) = &self.tail_page_indexes else {
             return Ok(None);
         };
         let end = span
             .offset
             .checked_add(u64::from(span.compressed_len))
-            .ok_or_else(|| IoError::data_corruption("Goose page index span overflow"))?;
+            .ok_or_else(|| FormatError::data_corruption("Goose page index span overflow"))?;
         let buf_end = base.saturating_add(buf.len() as u64);
         if span.offset < *base || end > buf_end {
             return Ok(None);
@@ -844,7 +848,7 @@ impl GooseFileView {
         self.total_stripes
     }
 
-    pub fn stripe(&self, idx: usize) -> Result<StripeView<'_>, IoError> {
+    pub fn stripe(&self, idx: usize) -> Result<StripeView<'_>, FormatError> {
         StripeView::new(
             &self.archived().stripes,
             self.footer_position(idx),
@@ -855,10 +859,10 @@ impl GooseFileView {
     }
 
     /// Validates every stripe's column dimensions, bounds (`[12 .. footer_offset)`),
-    /// zone-map types, and physical-type compatibility against `ir_schema`.
-    pub fn validate_all_stripes(&self) -> Result<(), IoError> {
+    /// zone-map types, and physical-type compatibility against `schema`.
+    pub fn validate_all_stripes(&self) -> Result<(), FormatError> {
         for idx in 0..self.total_stripes {
-            self.stripe(idx)?.validate_for_schema(&self.ir_schema)?;
+            self.stripe(idx)?.validate_for_schema(&self.schema)?;
         }
         Ok(())
     }
@@ -1006,18 +1010,20 @@ impl<W> GooseContainerWriter<W> {
 impl<W: Seek + Write> GooseContainerWriter<W> {
     pub fn new(
         mut out: W,
-        schema: &Schema,
+        schema: GooseSchema,
         options: WriteOptions,
         sort_keys: Vec<SortKey>,
         metadata: BTreeMap<String, String>,
-    ) -> Result<Self, IoError> {
+    ) -> Result<Self, FormatError> {
         if out.stream_position().map_err(io_error)? != 0 {
-            exn::bail!(IoError::internal(
-                "GooseFileWriter requires output positioned at offset 0"
+            exn::bail!(FormatError::internal(
+                "GooseContainerWriter requires output positioned at offset 0"
             ));
         }
         if out.seek(std::io::SeekFrom::End(0)).map_err(io_error)? != 0 {
-            exn::bail!(IoError::internal("GooseFileWriter requires empty output"));
+            exn::bail!(FormatError::internal(
+                "GooseContainerWriter requires empty output"
+            ));
         }
         Self::new_stream(out, schema, options, sort_keys, metadata)
     }
@@ -1027,11 +1033,12 @@ impl<W: Write> GooseContainerWriter<W> {
     /// Start a fresh stream. The first byte written must be byte zero of the object.
     pub fn new_stream(
         out: W,
-        schema: &Schema,
+        schema: GooseSchema,
         options: WriteOptions,
         sort_keys: Vec<SortKey>,
         metadata: BTreeMap<String, String>,
-    ) -> Result<Self, IoError> {
+    ) -> Result<Self, FormatError> {
+        schema.validate()?;
         let mut out = CountingWriter::new(out);
         let header = FileHeader::v1().encode();
         out.write_all(&header).map_err(io_error)?;
@@ -1047,14 +1054,14 @@ impl<W: Write> GooseContainerWriter<W> {
         meta: StripeMeta,
         hlls: &[Option<crate::schema::TableHll>],
         page_indexes: Vec<Bytes>,
-    ) -> Result<(), IoError> {
+    ) -> Result<(), FormatError> {
         self.table.push_stripe(meta, hlls, page_indexes)
     }
 
     /// Flushes contiguous trailing `PGI1` page indexes, writes
     /// `FooterEnvelope::V1(GooseFileFooter)` and the 56-byte [`FileTrailer`], and returns the
     /// inner writer and write receipt.
-    pub fn finish(mut self) -> Result<(W, GooseFileWriteReceipt), IoError> {
+    pub fn finish(mut self) -> Result<(W, GooseFileWriteReceipt), FormatError> {
         let num_cols = self.table.schema.fields.len();
         let num_stripes = self.table.stripes.len();
         for col_idx in 0..num_cols {
@@ -1080,7 +1087,7 @@ impl<W: Write> GooseContainerWriter<W> {
         let total_rows = footer.total_rows;
         let (payload, codec, uncomp_len, footer_crc32) = footer.encode_payload()?;
         let comp_len = u32::try_from(payload.len())
-            .map_err(|_| IoError::overflow("Goose footer compressed length exceeds u32"))?;
+            .map_err(|_| FormatError::overflow("Goose footer compressed length exceeds u32"))?;
         self.out.write_all(&payload).map_err(io_error)?;
         let trailer = FileTrailer {
             footer_offset,

@@ -17,26 +17,21 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use exn::Result;
-use goose_ir::DataType;
-pub use goose_ir::ParquetEncoderProfile as EncoderProfile;
-use goose_ir::ScalarValue;
-use goose_ir::Schema;
-use goose_ir::SinkOptions;
 use rkyv::rancor::Error;
 
-use crate::IoError;
+use crate::FormatError;
 use crate::encoding::CodecChoice;
 use crate::encoding::EncodingChoice;
-use crate::encoding::fixed_bytes;
 use crate::paged;
 use crate::paged::PagedColumnMeta;
+use crate::schema::FormatScalar;
+use crate::schema::GooseField;
 use crate::schema::GooseSchema;
 use crate::schema::MAX_SCALAR_BYTES_LEN;
 use crate::schema::PhysicalType;
 use crate::schema::TableHll;
 use crate::schema::decode_scalar_bound;
 use crate::schema::encode_scalar_bound;
-use crate::schema::physical_type_compatible_with_ir;
 use crate::skip_index::MAX_BLOOM_FILTER_BYTES;
 use crate::skip_index::MAX_PAGE_DICT_MASK_BYTES;
 use crate::stripe;
@@ -58,6 +53,26 @@ use crate::stripe::StripeBatch;
 use crate::stripe::StripeMeta;
 use crate::stripe::StripeOptions;
 use crate::stripe::StripeSizing;
+
+/// Compression/encoding effort profile persisted inside `.goose` file footers.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Default,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+pub enum EncoderProfile {
+    FastQuery,
+    #[default]
+    Balanced,
+    CompactArchive,
+}
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(derive(Debug))]
@@ -82,73 +97,26 @@ pub struct WriteOptions {
 }
 
 impl WriteOptions {
-    pub fn from_sink_options(options: &SinkOptions) -> Self {
-        Self {
-            profile: options.profile,
-            column_options: options
-                .column_options
-                .iter()
-                .map(|(name, o)| {
-                    (
-                        name.clone(),
-                        ColumnWriteOptions {
-                            encoding: o.encoding.clone(),
-                            compression: o.compression.clone(),
-                        },
-                    )
-                })
-                .collect(),
-            compression: options.compression.clone(),
-            target_stripe_bytes: options.target_row_group_bytes,
-            target_column_chunk_bytes: options.target_column_chunk_bytes,
-            stripe_rows: options.row_group_rows,
-            page_rows: options.page_rows,
-        }
-    }
-
-    pub fn to_sink_options(&self) -> SinkOptions {
-        SinkOptions {
-            profile: self.profile,
-            column_options: self
-                .column_options
-                .iter()
-                .map(|(name, o)| {
-                    (
-                        name.clone(),
-                        goose_ir::ColumnWriteOptions {
-                            encoding: o.encoding.clone(),
-                            compression: o.compression.clone(),
-                        },
-                    )
-                })
-                .collect(),
-            compression: self.compression.clone(),
-            target_row_group_bytes: self.target_stripe_bytes,
-            target_column_chunk_bytes: self.target_column_chunk_bytes,
-            row_group_rows: self.stripe_rows,
-            page_rows: self.page_rows,
-            ..SinkOptions::default()
-        }
-    }
-
     /// Validates these write options against `schema` without producing internal stripe options.
-    pub fn validate(&self, schema: &Schema) -> Result<(), IoError> {
+    pub fn validate(&self, schema: &GooseSchema) -> Result<(), FormatError> {
         self.prepare(schema).map(|_| ())
     }
 
     /// Validates these write options against `schema`.
-    pub fn validate_for_schema(&self, schema: &Schema) -> Result<(), IoError> {
+    pub fn validate_for_schema(&self, schema: &GooseSchema) -> Result<(), FormatError> {
         self.validate(schema)
     }
 
-    pub fn prepare(&self, schema: &Schema) -> Result<StripeOptions, IoError> {
-        fn dimension(value: u64, key: &str) -> Result<usize, IoError> {
+    pub fn prepare(&self, schema: &GooseSchema) -> Result<StripeOptions, FormatError> {
+        fn dimension(value: u64, key: &str) -> Result<usize, FormatError> {
             usize::try_from(value)
                 .ok()
                 .filter(|&n| n > 0)
                 .ok_or_else(|| {
-                    IoError::invalid_sql(format!("Goose {key} must be a positive addressable size"))
-                        .into()
+                    FormatError::invalid_input(format!(
+                        "Goose {key} must be a positive addressable size"
+                    ))
+                    .into()
                 })
         }
         let mut sizing = StripeSizing::default().with_exact_rows(self.stripe_rows)?;
@@ -162,7 +130,7 @@ impl WriteOptions {
         let mut column_options = BTreeMap::new();
         for (name, opts) in &self.column_options {
             if opts.encoding.is_none() && opts.compression.is_none() {
-                exn::bail!(IoError::invalid_sql(format!(
+                exn::bail!(FormatError::invalid_input(format!(
                     "Goose column '{name}' requires an encoding or compression option"
                 )));
             }
@@ -170,12 +138,14 @@ impl WriteOptions {
                 .fields
                 .iter()
                 .find(|field| &field.name == name)
-                .ok_or_else(|| IoError::invalid_sql(format!("Unknown Goose column '{name}'")))?;
+                .ok_or_else(|| {
+                    FormatError::invalid_input(format!("Unknown Goose column '{name}'"))
+                })?;
             let encoding = EncodingChoice::parse(opts.encoding.as_deref())?;
-            if !encoding.compatible(&field.data_type) {
-                exn::bail!(IoError::invalid_sql(format!(
+            if !encoding.compatible(field) {
+                exn::bail!(FormatError::invalid_input(format!(
                     "Goose encoding {encoding:?} is incompatible with column '{name}' ({})",
-                    field.data_type
+                    field.type_name()
                 )));
             }
             let compression = match &opts.compression {
@@ -186,7 +156,7 @@ impl WriteOptions {
         }
         let page_rows = match self.page_rows {
             Some(n) if (1..=stripe::MAX_STRIPE_ROWS).contains(&n) => n,
-            Some(_) => exn::bail!(IoError::invalid_sql(
+            Some(_) => exn::bail!(FormatError::invalid_input(
                 "Goose page_rows must be between 1 and 1048576"
             )),
             None => paged::PAGE_ROWS,
@@ -224,14 +194,14 @@ pub(crate) use internal_types::TableColumnSummary;
 pub(crate) const MAX_STRIPES: usize = 1_048_576;
 pub(crate) const MAX_FIELDS: usize = 131_072;
 
-pub(crate) fn invalid_archive(e: Error) -> IoError {
-    IoError::data_corruption(format!("Invalid Goose footer archive: {e}"))
+pub(crate) fn invalid_archive(e: Error) -> FormatError {
+    FormatError::data_corruption(format!("Invalid Goose footer archive: {e}"))
 }
 
-fn scalar_exceeds_bound_len(v: &ScalarValue) -> bool {
+fn scalar_exceeds_bound_len(v: &FormatScalar) -> bool {
     match v {
-        ScalarValue::Utf8(s) => s.len() > MAX_SCALAR_BYTES_LEN,
-        ScalarValue::Binary(b) => b.len() > MAX_SCALAR_BYTES_LEN,
+        FormatScalar::Utf8(s) => s.len() > MAX_SCALAR_BYTES_LEN,
+        FormatScalar::Binary(b) => b.len() > MAX_SCALAR_BYTES_LEN,
         _ => false,
     }
 }
@@ -244,7 +214,7 @@ pub enum SummaryBound {
     #[default]
     Unset,
     /// Every non-null stripe contributed a valid bound and this is their extremum.
-    Known(ScalarValue),
+    Known(FormatScalar),
     /// At least one non-all-null stripe lacked a valid bound (e.g. NaN float, Variant, or
     /// truncated string upper bound), so the merged extremum is unknown.
     Incomplete,
@@ -252,14 +222,14 @@ pub enum SummaryBound {
 
 impl SummaryBound {
     #[inline]
-    pub fn known(&self) -> Option<&ScalarValue> {
+    pub fn known(&self) -> Option<&FormatScalar> {
         match self {
             Self::Known(v) => Some(v),
             Self::Unset | Self::Incomplete => None,
         }
     }
 
-    fn from_archived(bound: Option<ScalarValue>, has_non_null: bool) -> Self {
+    fn from_archived(bound: Option<FormatScalar>, has_non_null: bool) -> Self {
         match bound {
             Some(v) => Self::Known(v),
             None if has_non_null => Self::Incomplete,
@@ -273,7 +243,7 @@ impl SummaryBound {
             (_, Self::Incomplete) => *self = Self::Incomplete,
             (Self::Unset, Self::Known(b)) => *self = Self::Known(b.clone()),
             (Self::Known(a), Self::Known(b)) => {
-                if b.partial_cmp(a).is_some_and(|o| o.is_lt()) {
+                if b.partial_cmp_bound(a).is_some_and(|o| o.is_lt()) {
                     *self = Self::Known(b.clone());
                 }
             }
@@ -286,33 +256,33 @@ impl SummaryBound {
             (_, Self::Incomplete) => *self = Self::Incomplete,
             (Self::Unset, Self::Known(b)) => *self = Self::Known(b.clone()),
             (Self::Known(a), Self::Known(b)) => {
-                if b.partial_cmp(a).is_some_and(|o| o.is_gt()) {
+                if b.partial_cmp_bound(a).is_some_and(|o| o.is_gt()) {
                     *self = Self::Known(b.clone());
                 }
             }
         }
     }
 
-    fn record_min(&mut self, value: Option<&ScalarValue>) {
+    fn record_min(&mut self, value: Option<&FormatScalar>) {
         match (&*self, value) {
             (Self::Incomplete, _) => {}
             (_, None) => *self = Self::Incomplete,
             (Self::Unset, Some(b)) => *self = Self::Known(b.clone()),
             (Self::Known(a), Some(b)) => {
-                if b.partial_cmp(a).is_some_and(|o| o.is_lt()) {
+                if b.partial_cmp_bound(a).is_some_and(|o| o.is_lt()) {
                     *self = Self::Known(b.clone());
                 }
             }
         }
     }
 
-    fn record_max(&mut self, value: Option<&ScalarValue>) {
+    fn record_max(&mut self, value: Option<&FormatScalar>) {
         match (&*self, value) {
             (Self::Incomplete, _) => {}
             (_, None) => *self = Self::Incomplete,
             (Self::Unset, Some(b)) => *self = Self::Known(b.clone()),
             (Self::Known(a), Some(b)) => {
-                if b.partial_cmp(a).is_some_and(|o| o.is_gt()) {
+                if b.partial_cmp_bound(a).is_some_and(|o| o.is_gt()) {
                     *self = Self::Known(b.clone());
                 }
             }
@@ -337,12 +307,12 @@ pub struct MergedColumnSummary {
 
 impl MergedColumnSummary {
     #[inline]
-    pub fn min_value(&self) -> Option<&ScalarValue> {
+    pub fn min_value(&self) -> Option<&FormatScalar> {
         self.min.known()
     }
 
     #[inline]
-    pub fn max_value(&self) -> Option<&ScalarValue> {
+    pub fn max_value(&self) -> Option<&FormatScalar> {
         self.max.known()
     }
 
@@ -352,9 +322,7 @@ impl MergedColumnSummary {
         } else {
             match (&self.min, &self.max) {
                 (SummaryBound::Known(lo), SummaryBound::Known(hi))
-                    if !matches!(lo, ScalarValue::Float32(_) | ScalarValue::Float64(_))
-                        && !scalar_exceeds_bound_len(lo)
-                        && lo == hi =>
+                    if !lo.is_float() && !scalar_exceeds_bound_len(lo) && lo == hi =>
                 {
                     Some(1)
                 }
@@ -365,19 +333,19 @@ impl MergedColumnSummary {
 
     fn from_archive(
         s: &ArchivedTableColumnSummary,
-        data_type: &DataType,
+        field: &GooseField,
         total_rows: u64,
-    ) -> Result<Self, IoError> {
+    ) -> Result<Self, FormatError> {
         let null_count = s.null_count.to_native();
         if null_count > total_rows {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Goose table column summary null_count exceeds total_rows"
             ));
         }
         let has_non_null = total_rows > null_count;
         let min = decode_bound(&s.min_scalar, false)?;
         let max = decode_bound(&s.max_scalar, true)?;
-        validate_minmax_bounds(min.as_ref(), max.as_ref(), data_type)?;
+        validate_minmax_bounds(min.as_ref(), max.as_ref(), field)?;
         let hll = TableHll::from_registers(&s.hll_registers);
         let exact_distinct = s
             .exact_distinct
@@ -455,7 +423,7 @@ impl MergedColumnSummary {
         self.recompute_exact_distinct();
     }
 
-    pub(crate) fn encode(&self) -> Result<TableColumnSummary, IoError> {
+    pub(crate) fn encode(&self) -> Result<TableColumnSummary, FormatError> {
         Ok(TableColumnSummary {
             null_count: self.null_count,
             storage_bytes: self.storage_bytes,
@@ -483,9 +451,9 @@ impl MergedColumnSummary {
     }
 }
 
-fn decode_bound(bytes: &[u8], upper: bool) -> Result<Option<ScalarValue>, IoError> {
+fn decode_bound(bytes: &[u8], upper: bool) -> Result<Option<FormatScalar>, FormatError> {
     if bytes.len() > MAX_SCALAR_BYTES_LEN + 1 {
-        exn::bail!(IoError::data_corruption("Oversized Goose scalar bound"));
+        exn::bail!(FormatError::data_corruption("Oversized Goose scalar bound"));
     }
     decode_scalar_bound(bytes, upper)
 }
@@ -517,10 +485,12 @@ impl<'a> StripeView<'a> {
         data_start: u64,
         committed_end: u64,
         ordered_skip_indexes: bool,
-    ) -> Result<Self, IoError> {
+    ) -> Result<Self, FormatError> {
         let num_stripes = batch.stripe_ids.len();
         if stripe_idx >= num_stripes {
-            exn::bail!(IoError::data_corruption("Goose stripe index out of bounds"));
+            exn::bail!(FormatError::data_corruption(
+                "Goose stripe index out of bounds"
+            ));
         }
         Ok(Self {
             batch,
@@ -546,16 +516,16 @@ impl<'a> StripeView<'a> {
         self.num_columns
     }
 
-    pub fn column(&self, col_idx: usize) -> Result<ColumnChunkView<'a>, IoError> {
+    pub fn column(&self, col_idx: usize) -> Result<ColumnChunkView<'a>, FormatError> {
         if col_idx >= self.num_columns {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Goose column index out of stripe bounds"
             ));
         }
         let chunk_idx = col_idx
             .checked_mul(self.num_stripes)
             .and_then(|v| v.checked_add(self.stripe_idx))
-            .ok_or_else(|| IoError::data_corruption("Goose chunk index overflow"))?;
+            .ok_or_else(|| FormatError::data_corruption("Goose chunk index overflow"))?;
         Ok(ColumnChunkView {
             batch: self.batch,
             chunk_idx,
@@ -566,11 +536,13 @@ impl<'a> StripeView<'a> {
         })
     }
 
-    pub fn validate_for_schema(&self, schema: &Schema) -> Result<(), IoError> {
+    pub fn validate_for_schema(&self, schema: &GooseSchema) -> Result<(), FormatError> {
         let num_rows = self.num_rows();
         if num_rows == 0 || num_rows > MAX_STRIPE_ROWS as u64 || self.num_columns() != schema.len()
         {
-            exn::bail!(IoError::data_corruption("Invalid Goose stripe dimensions"));
+            exn::bail!(FormatError::data_corruption(
+                "Invalid Goose stripe dimensions"
+            ));
         }
         for (idx, field) in schema.fields.iter().enumerate() {
             let col = self.column(idx)?;
@@ -579,11 +551,13 @@ impl<'a> StripeView<'a> {
         Ok(())
     }
 
-    pub(crate) fn to_owned_meta(self, schema: &Schema) -> Result<StripeMeta, IoError> {
+    pub(crate) fn to_owned_meta(self, schema: &GooseSchema) -> Result<StripeMeta, FormatError> {
         let num_rows = self.num_rows();
         if num_rows == 0 || num_rows > MAX_STRIPE_ROWS as u64 || self.num_columns() != schema.len()
         {
-            exn::bail!(IoError::data_corruption("Invalid Goose stripe dimensions"));
+            exn::bail!(FormatError::data_corruption(
+                "Invalid Goose stripe dimensions"
+            ));
         }
         let mut columns = Vec::with_capacity(schema.len());
         for (idx, field) in schema.fields.iter().enumerate() {
@@ -642,11 +616,11 @@ fn find_required_span(
     ((entry.flags.to_native() & STREAM_FLAG_REQUIRED) != 0).then(|| entry.span.to_native())
 }
 
-fn pool_slice(pool: &ArchivedScalarPool, idx: usize) -> Result<&[u8], IoError> {
+fn pool_slice(pool: &ArchivedScalarPool, idx: usize) -> Result<&[u8], FormatError> {
     let start = pool.offsets[idx].to_native() as usize;
     let end = pool.offsets[idx + 1].to_native() as usize;
     pool.data.get(start..end).ok_or_else(|| {
-        IoError::data_corruption("Goose scalar pool byte range out of bounds").into()
+        FormatError::data_corruption("Goose scalar pool byte range out of bounds").into()
     })
 }
 
@@ -712,15 +686,15 @@ impl<'a> ColumnChunkView<'a> {
         }
     }
 
-    /// Zone-map bounds for a column of `data_type`. Bounds of another type, NaN bounds and
+    /// Zone-map bounds for a column of `field`. Bounds of another type, NaN bounds and
     /// `min > max` are rejected so pruning never compares a literal with a misread bound.
-    pub fn chunk_stats(&self, data_type: &DataType) -> Result<ColumnChunkStats, IoError> {
+    pub fn chunk_stats(&self, field: &GooseField) -> Result<ColumnChunkStats, FormatError> {
         let stats = self.decode_stats()?;
-        validate_minmax_bounds(stats.min.as_ref(), stats.max.as_ref(), data_type)?;
+        validate_minmax_bounds(stats.min.as_ref(), stats.max.as_ref(), field)?;
         Ok(stats)
     }
 
-    fn decode_stats(&self) -> Result<ColumnChunkStats, IoError> {
+    fn decode_stats(&self) -> Result<ColumnChunkStats, FormatError> {
         let min = decode_bound(pool_slice(&self.batch.min_scalars, self.chunk_idx)?, false)?;
         let max = decode_bound(pool_slice(&self.batch.max_scalars, self.chunk_idx)?, true)?;
         Ok(ColumnChunkStats {
@@ -822,7 +796,7 @@ impl<'a> ColumnChunkView<'a> {
         )
     }
 
-    pub fn paged_meta(&self) -> Result<PagedColumnMeta, IoError> {
+    pub fn paged_meta(&self) -> Result<PagedColumnMeta, FormatError> {
         let idx = self.chunk_idx_u32();
         let b = self.batch;
         let i = self.chunk_idx;
@@ -842,7 +816,8 @@ impl<'a> ColumnChunkView<'a> {
         meta.validate_range(self.data_start, self.committed_end)?;
         Ok(meta)
     }
-    pub fn validate_for_field(&self, field: &goose_ir::Field) -> Result<(), IoError> {
+
+    pub fn validate_for_field(&self, field: &GooseField) -> Result<(), FormatError> {
         let null_count = self.null_count();
         if self.stripe_rows == 0
             || self.stripe_rows > MAX_STRIPE_ROWS as u64
@@ -850,7 +825,7 @@ impl<'a> ColumnChunkView<'a> {
             || null_count > self.stripe_rows
             || (!field.nullable && null_count > 0)
         {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Invalid Goose column size or nullability"
             ));
         }
@@ -860,16 +835,18 @@ impl<'a> ColumnChunkView<'a> {
         } else {
             0
         };
-        let minimum = fixed_bytes(&field.data_type, stripe_rows_usize).saturating_add(null_bytes);
+        let minimum = field
+            .fixed_bytes(stripe_rows_usize)
+            .saturating_add(null_bytes);
         if self.logical_bytes() < minimum as u64 {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Invalid Goose logical column length"
             ));
         }
-        self.chunk_stats(&field.data_type)?;
+        self.chunk_stats(field)?;
         let p = self.paged_meta()?;
-        if !physical_type_compatible_with_ir(p.physical_type, &field.data_type) {
-            exn::bail!(IoError::data_corruption(format!(
+        if !field.physical_type_compatible(p.physical_type) {
+            exn::bail!(FormatError::data_corruption(format!(
                 "Incompatible Goose physical type {:?} for column '{}'",
                 p.physical_type, field.name
             )));
@@ -877,7 +854,7 @@ impl<'a> ColumnChunkView<'a> {
         Ok(())
     }
 
-    pub fn to_owned_meta(self) -> Result<ColumnChunkMeta, IoError> {
+    pub fn to_owned_meta(self) -> Result<ColumnChunkMeta, FormatError> {
         let st = self.decode_stats()?;
         let idx = self.chunk_idx_u32();
         let kvs = &self.batch.chunk_metadata;
@@ -902,29 +879,30 @@ impl<'a> ColumnChunkView<'a> {
 }
 
 pub(crate) fn validate_minmax_bounds(
-    min: Option<&ScalarValue>,
-    max: Option<&ScalarValue>,
-    data_type: &DataType,
-) -> Result<(), IoError> {
-    let is_nan = |v: &ScalarValue| match v {
-        ScalarValue::Float32(x) => x.is_nan(),
-        ScalarValue::Float64(x) => x.is_nan(),
-        _ => false,
-    };
+    min: Option<&FormatScalar>,
+    max: Option<&FormatScalar>,
+    field: &GooseField,
+) -> Result<(), FormatError> {
     if let Some(lo) = min
-        && (lo.data_type() != *data_type || is_nan(lo))
+        && (!lo.matches_field(field) || lo.is_nan())
     {
-        exn::bail!(IoError::data_corruption("Invalid Goose zone-map min bound"));
+        exn::bail!(FormatError::data_corruption(
+            "Invalid Goose zone-map min bound"
+        ));
     }
     if let Some(hi) = max
-        && (hi.data_type() != *data_type || is_nan(hi))
+        && (!hi.matches_field(field) || hi.is_nan())
     {
-        exn::bail!(IoError::data_corruption("Invalid Goose zone-map max bound"));
+        exn::bail!(FormatError::data_corruption(
+            "Invalid Goose zone-map max bound"
+        ));
     }
     if let (Some(lo), Some(hi)) = (min, max)
-        && !lo.partial_cmp(hi).is_some_and(|o| o.is_le())
+        && !lo.partial_cmp_bound(hi).is_some_and(|o| o.is_le())
     {
-        exn::bail!(IoError::data_corruption("Invalid Goose zone-map bounds"));
+        exn::bail!(FormatError::data_corruption(
+            "Invalid Goose zone-map bounds"
+        ));
     }
     Ok(())
 }
@@ -932,21 +910,21 @@ pub(crate) fn validate_minmax_bounds(
 pub(crate) fn validate_stripe_batch(
     b: &ArchivedStripeBatch,
     cols: usize,
-) -> Result<(usize, u64), IoError> {
+) -> Result<(usize, u64), FormatError> {
     let s = b.stripe_ids.len();
     if b.stripe_rows.len() != s || b.num_columns.to_native() as usize != cols {
-        exn::bail!(IoError::data_corruption(
+        exn::bail!(FormatError::data_corruption(
             "Invalid Goose stripe batch dimensions"
         ));
     }
     let n = s
         .checked_mul(cols)
-        .ok_or_else(|| IoError::data_corruption("Goose stripe chunk count overflow"))?;
+        .ok_or_else(|| FormatError::data_corruption("Goose stripe chunk count overflow"))?;
     let mut rows = 0;
     for r in b.stripe_rows.iter() {
         let r = r.to_native();
         if !(1..=MAX_STRIPE_ROWS as u64).contains(&r) {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Invalid Goose stripe row count in StripeBatch"
             ));
         }
@@ -965,7 +943,7 @@ pub(crate) fn validate_stripe_batch(
         b.paged_physical_type.len(),
     ] {
         if len != n {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Goose chunk array length mismatch"
             ));
         }
@@ -976,7 +954,7 @@ pub(crate) fn validate_stripe_batch(
             || pool.offsets[n].to_native() as usize != pool.data.len()
             || !pool.offsets.is_sorted()
         {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Invalid Goose scalar pool offsets"
             ));
         }
@@ -989,29 +967,29 @@ pub(crate) fn validate_stripe_batch(
         let is_required = (flags & STREAM_FLAG_REQUIRED) != 0;
         let is_advisory = (flags & STREAM_FLAG_ADVISORY) != 0;
         if is_required == is_advisory {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Goose stream must set exactly one of REQUIRED or ADVISORY"
             ));
         }
         if is_required {
             if StreamKind::from_u16(kind_raw).is_none() {
-                exn::bail!(IoError::data_corruption(format!(
+                exn::bail!(FormatError::data_corruption(format!(
                     "Unknown required Goose stream kind {kind_raw}"
                 )));
             }
             if (flags & !(STREAM_FLAG_REQUIRED | STREAM_FLAG_ADVISORY)) != 0 {
-                exn::bail!(IoError::data_corruption(
+                exn::bail!(FormatError::data_corruption(
                     "Unknown flags on required Goose stream"
                 ));
             }
             if (idx as usize) >= n {
-                exn::bail!(IoError::data_corruption(
+                exn::bail!(FormatError::data_corruption(
                     "Goose required stream index out of range"
                 ));
             }
             let key = (idx, kind_raw);
             if prev_required.replace(key).is_some_and(|prev| prev >= key) {
-                exn::bail!(IoError::data_corruption(
+                exn::bail!(FormatError::data_corruption(
                     "Goose required stream indices out of order or duplicate"
                 ));
             }
@@ -1022,7 +1000,7 @@ pub(crate) fn validate_stripe_batch(
             .last()
             .is_some_and(|v| v.0.to_native() as usize >= n)
     {
-        exn::bail!(IoError::data_corruption(
+        exn::bail!(FormatError::data_corruption(
             "Invalid Goose chunk metadata index"
         ));
     }
@@ -1031,18 +1009,18 @@ pub(crate) fn validate_stripe_batch(
 
 pub(crate) fn decode_summaries(
     summaries: &[ArchivedTableColumnSummary],
-    schema: &Schema,
+    schema: &GooseSchema,
     rows: u64,
-) -> Result<Vec<MergedColumnSummary>, IoError> {
+) -> Result<Vec<MergedColumnSummary>, FormatError> {
     if summaries.len() != schema.len() {
-        exn::bail!(IoError::data_corruption(
+        exn::bail!(FormatError::data_corruption(
             "Goose table column summaries length mismatch"
         ));
     }
     summaries
         .iter()
         .zip(&schema.fields)
-        .map(|(s, f)| MergedColumnSummary::from_archive(s, &f.data_type, rows))
+        .map(|(s, f)| MergedColumnSummary::from_archive(s, f, rows))
         .collect()
 }
 
@@ -1062,15 +1040,16 @@ pub struct OwnedTableEntry {
 }
 
 impl OwnedTableEntry {
-    pub fn new(schema: &Schema, options: WriteOptions) -> Self {
+    pub fn new(schema: GooseSchema, options: WriteOptions) -> Self {
+        let cols = schema.len();
         Self {
-            schema: GooseSchema::from_ir(schema),
+            schema,
             next_stripe_id: 0,
             total_rows: 0,
             total_storage_bytes: 0,
             stripes: Vec::new(),
             pending_page_indexes: Vec::new(),
-            column_summaries: vec![MergedColumnSummary::default(); schema.len()],
+            column_summaries: vec![MergedColumnSummary::default(); cols],
             options,
             metadata: BTreeMap::new(),
             sort_keys: Vec::new(),
@@ -1082,12 +1061,12 @@ impl OwnedTableEntry {
         mut stripe: StripeMeta,
         hlls: &[Option<TableHll>],
         page_indexes: Vec<Bytes>,
-    ) -> Result<(), IoError> {
+    ) -> Result<(), FormatError> {
         stripe.stripe_id = self.next_stripe_id;
         self.next_stripe_id = self
             .next_stripe_id
             .checked_add(1)
-            .ok_or_else(|| IoError::overflow("Goose stripe ID overflow"))?;
+            .ok_or_else(|| FormatError::overflow("Goose stripe ID overflow"))?;
         self.total_rows = self.total_rows.saturating_add(stripe.num_rows);
         for (idx, col) in stripe.columns.iter().enumerate() {
             self.total_storage_bytes = self.total_storage_bytes.saturating_add(col.storage_bytes());
@@ -1108,13 +1087,13 @@ impl OwnedTableEntry {
 pub(crate) fn encode_stripes(
     num_columns: usize,
     stripes: &[StripeMeta],
-) -> Result<StripeBatch, IoError> {
+) -> Result<StripeBatch, FormatError> {
     let s = stripes.len();
     let n = s
         .checked_mul(num_columns)
-        .ok_or_else(|| IoError::overflow("Goose stripe chunk count overflow"))?;
+        .ok_or_else(|| FormatError::overflow("Goose stripe chunk count overflow"))?;
     if n > crate::file::MAX_FOOTER_BYTES / size_of::<BlockSpan>() {
-        exn::bail!(IoError::overflow(
+        exn::bail!(FormatError::overflow(
             "Goose stripe chunk count exceeds catalog budget"
         ));
     }
@@ -1149,7 +1128,7 @@ pub(crate) fn encode_stripes(
             let col = stripe
                 .columns
                 .get(col_idx)
-                .ok_or_else(|| IoError::data_corruption("Goose stripe missing column chunk"))?;
+                .ok_or_else(|| FormatError::data_corruption("Goose stripe missing column chunk"))?;
             uncompressed_len.push(col.uncompressed_len);
             logical_bytes.push(col.logical_bytes);
             null_count.push(col.null_count);
@@ -1166,7 +1145,7 @@ pub(crate) fn encode_stripes(
                 min_data.extend_from_slice(&b);
             }
             let min_off = u32::try_from(min_data.len())
-                .map_err(|_| IoError::overflow("Goose min_scalars pool exceeds 4 GiB"))?;
+                .map_err(|_| FormatError::overflow("Goose min_scalars pool exceeds 4 GiB"))?;
             min_offsets.push(min_off);
 
             if let Some(v) = &col.max {
@@ -1174,7 +1153,7 @@ pub(crate) fn encode_stripes(
                 max_data.extend_from_slice(&b);
             }
             let max_off = u32::try_from(max_data.len())
-                .map_err(|_| IoError::overflow("Goose max_scalars pool exceeds 4 GiB"))?;
+                .map_err(|_| FormatError::overflow("Goose max_scalars pool exceeds 4 GiB"))?;
             max_offsets.push(max_off);
 
             let p = &col.paged;
@@ -1274,8 +1253,8 @@ pub const ASSIGNED_FIELD_IDS_KEY: &str = "goose.assigned-field-ids";
 /// Format-native column zone-map bounds and null count for a stripe chunk or merged file summary.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ColumnChunkStats {
-    pub min: Option<ScalarValue>,
-    pub max: Option<ScalarValue>,
+    pub min: Option<FormatScalar>,
+    pub max: Option<FormatScalar>,
     pub null_count: Option<u64>,
     pub nan_count: Option<u64>,
 }
@@ -1286,22 +1265,22 @@ pub type RawColumnSummaries = Vec<(u32, u64, ColumnChunkStats)>;
 /// File-level statistics of each column, keyed by the field ID the writer stored:
 /// `(field_id, storage_bytes, bounds and null count)`. A bound some stripe could not
 /// record is omitted, so the remaining bounds always cover every stored value.
-fn normalize_summary_bound(bound: &ScalarValue, is_upper: bool) -> Option<ScalarValue> {
+fn normalize_summary_bound(bound: &FormatScalar, is_upper: bool) -> Option<FormatScalar> {
     match bound {
-        ScalarValue::Utf8(s) if s.len() > MAX_SCALAR_BYTES_LEN => {
+        FormatScalar::Utf8(s) if s.len() > MAX_SCALAR_BYTES_LEN => {
             if is_upper {
-                crate::schema::utf8_prefix_upper(s).map(ScalarValue::Utf8)
+                crate::schema::utf8_prefix_upper(s).map(FormatScalar::Utf8)
             } else {
-                Some(ScalarValue::Utf8(
+                Some(FormatScalar::Utf8(
                     crate::schema::truncate_utf8_prefix(s, MAX_SCALAR_BYTES_LEN).to_owned(),
                 ))
             }
         }
-        ScalarValue::Binary(b) if b.len() > MAX_SCALAR_BYTES_LEN => {
+        FormatScalar::Binary(b) if b.len() > MAX_SCALAR_BYTES_LEN => {
             if is_upper {
-                crate::schema::binary_prefix_upper(b).map(ScalarValue::Binary)
+                crate::schema::binary_prefix_upper(b).map(FormatScalar::Binary)
             } else {
-                Some(ScalarValue::Binary(b[..MAX_SCALAR_BYTES_LEN].to_vec()))
+                Some(FormatScalar::Binary(b[..MAX_SCALAR_BYTES_LEN].to_vec()))
             }
         }
         _ => Some(bound.clone()),

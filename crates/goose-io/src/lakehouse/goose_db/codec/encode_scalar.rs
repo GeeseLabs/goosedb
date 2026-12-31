@@ -55,6 +55,7 @@ use crate::goose_db::codec::encode::WriteColOpts;
 use crate::goose_db::codec::encode::build_hll_for_slice;
 use crate::goose_db::codec::encode::exact_distinct_from_bounds;
 use crate::goose_db::codec::encode::page_ord_bounds;
+use crate::goose_db::codec::error::FormatResultExt as _;
 use crate::goose_db::io_error;
 
 #[derive(Clone, Copy)]
@@ -67,7 +68,9 @@ impl WideI128Kind {
     fn to_scalar(self, v: i128) -> Result<ScalarValue, IoError> {
         Ok(match self {
             Self::Decimal { precision, scale } => ScalarValue::Decimal128(v, precision, scale),
-            Self::TimestampNanos => ScalarValue::TimestampMicros(nanos_i128_to_micros(v)?),
+            Self::TimestampNanos => {
+                ScalarValue::TimestampMicros(nanos_i128_to_micros(v).into_io()?)
+            }
         })
     }
 }
@@ -89,7 +92,7 @@ pub(crate) fn write_wide_i128_column(
     let num_rows = vals.len();
     let page_codec = codec_choice_to_page_codec(codec_choice, PageCodec::Lz4);
     let split = encoding_choice == EncodingChoice::ByteStreamSplit;
-    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
+    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice)).into_io()?;
     let mut stripe_min: Option<i128> = None;
     let mut stripe_max: Option<i128> = None;
     let mut raw = Vec::with_capacity(64 * 1024);
@@ -127,9 +130,10 @@ pub(crate) fn write_wide_i128_column(
                 min_max,
             },
             codec,
-        )?;
+        )
+        .into_io()?;
     }
-    let summary = sink.finish()?;
+    let summary = sink.finish().into_io()?;
     let non_null = vals.len() as u64 - summary.null_count;
     let hll = build_hll_for_slice(vals, nulls, non_null, |v| {
         (v as u64) ^ ((v >> 64) as u64).rotate_left(29)
@@ -178,7 +182,7 @@ pub fn write_u64_column(
             PageCodec::None
         },
     );
-    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
+    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice)).into_io()?;
     let mut stripe_min: Option<u64> = None;
     let mut stripe_max: Option<u64> = None;
     let mut raw = Vec::with_capacity(32 * 1024);
@@ -220,9 +224,10 @@ pub fn write_u64_column(
                 min_max,
             },
             codec,
-        )?;
+        )
+        .into_io()?;
     }
-    let summary = sink.finish()?;
+    let summary = sink.finish().into_io()?;
     let non_null = vals.len() as u64 - summary.null_count;
     let hll = build_hll_for_slice(vals, nulls, non_null, |v| v);
     let distinct_count = exact_distinct_from_bounds(non_null, stripe_min, stripe_max);
@@ -259,7 +264,7 @@ pub(crate) fn write_f32_column(
     let num_rows = vals.len();
     let page_codec = codec_choice_to_page_codec(codec_choice, PageCodec::Lz4);
     let alp_codec = codec_choice_to_page_codec(codec_choice, PageCodec::None);
-    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
+    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice)).into_io()?;
     let mut stripe_min: Option<f32> = None;
     let mut stripe_max: Option<f32> = None;
     let mut stripe_has_nan = false;
@@ -333,9 +338,10 @@ pub(crate) fn write_f32_column(
                 min_max,
             },
             codec,
-        )?;
+        )
+        .into_io()?;
     }
-    let summary = sink.finish()?;
+    let summary = sink.finish().into_io()?;
     Ok(PagedColumnWriteResult {
         meta: summary.meta(PhysicalType::Float64),
         page_index_bytes: summary.page_index_bytes,
@@ -375,7 +381,7 @@ pub(crate) fn write_f64_column(
     let num_rows = vals.len();
     let page_codec = codec_choice_to_page_codec(codec_choice, PageCodec::Lz4);
     let alp_codec = codec_choice_to_page_codec(codec_choice, PageCodec::None);
-    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
+    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice)).into_io()?;
     let mut stripe_min: Option<f64> = None;
     let mut stripe_max: Option<f64> = None;
     let mut stripe_has_nan = false;
@@ -449,9 +455,10 @@ pub(crate) fn write_f64_column(
                 min_max,
             },
             codec,
-        )?;
+        )
+        .into_io()?;
     }
-    let summary = sink.finish()?;
+    let summary = sink.finish().into_io()?;
     Ok(PagedColumnWriteResult {
         meta: summary.meta(PhysicalType::Float64),
         page_index_bytes: summary.page_index_bytes,
@@ -487,7 +494,7 @@ pub(crate) fn write_bool_column(
         ..
     } = opts;
     let page_codec = codec_choice_to_page_codec(codec_choice, PageCodec::None);
-    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
+    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice)).into_io()?;
     let mut stripe_min: Option<bool> = None;
     let mut stripe_max: Option<bool> = None;
     let mut raw = Vec::with_capacity(1024);
@@ -541,9 +548,10 @@ pub(crate) fn write_bool_column(
                 min_max,
             },
             codec,
-        )?;
+        )
+        .into_io()?;
     }
-    let summary = sink.finish()?;
+    let summary = sink.finish().into_io()?;
     Ok(PagedColumnWriteResult {
         meta: summary.meta(PhysicalType::Boolean),
         page_index_bytes: summary.page_index_bytes,
@@ -574,7 +582,7 @@ pub(crate) fn write_null_column(
         page_rows,
         ..
     } = opts;
-    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
+    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice)).into_io()?;
     let all_null_header = [1u8];
     for page_start in (0..num_rows).step_by(page_rows) {
         let len = (num_rows - page_start).min(page_rows);
@@ -588,9 +596,10 @@ pub(crate) fn write_null_column(
                 min_max: PageMinMax::None,
             },
             PageCodec::None,
-        )?;
+        )
+        .into_io()?;
     }
-    let summary = sink.finish()?;
+    let summary = sink.finish().into_io()?;
     Ok(PagedColumnWriteResult {
         meta: summary.meta(PhysicalType::Null),
         page_index_bytes: summary.page_index_bytes,
@@ -625,7 +634,7 @@ pub(crate) fn write_variant_column(
     } = opts;
     let num_rows = slices.len();
     let page_codec = codec_choice_to_page_codec(codec_choice, PageCodec::Lz4);
-    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
+    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice)).into_io()?;
     let mut raw = Vec::with_capacity(16 * 1024);
     let get_row = |i: usize| -> &[u8] {
         let s = slices[i];
@@ -669,7 +678,8 @@ pub(crate) fn write_variant_column(
                     min_max: PageMinMax::None,
                 },
                 PageCodec::None,
-            )?;
+            )
+            .into_io()?;
             continue;
         }
         if is_const {
@@ -688,7 +698,8 @@ pub(crate) fn write_variant_column(
                     min_max: PageMinMax::None,
                 },
                 PageCodec::None,
-            )?;
+            )
+            .into_io()?;
             continue;
         }
         if len > 1 && page_payload_bytes > MAX_PAGE_SUB_BLOCK_BYTES {
@@ -724,7 +735,8 @@ pub(crate) fn write_variant_column(
                     },
                     &mut raw,
                 );
-                let compressed = compress_page(&raw, page_codec, sink.zstd_level, None)?;
+                let compressed =
+                    compress_page(&raw, page_codec, sink.zstd_level, None).into_io()?;
                 let (final_bytes, final_codec) =
                     if page_codec != PageCodec::None && compressed.len() >= raw.len() {
                         (raw.as_slice(), PageCodec::None)
@@ -734,8 +746,8 @@ pub(crate) fn write_variant_column(
                 let sb_crc = crc32fast::hash(final_bytes);
                 page_hasher.update(final_bytes);
                 out.write_all(final_bytes).map_err(io_error)?;
-                let sb_comp = page_len(final_bytes.len())?;
-                let sb_uncomp = page_len(raw.len())?;
+                let sb_comp = page_len(final_bytes.len()).into_io()?;
+                let sb_uncomp = page_len(raw.len()).into_io()?;
                 sub_blocks.push(SubBlockEntry {
                     rel_offset: sub_rel,
                     compressed_len: sb_comp,
@@ -759,7 +771,8 @@ pub(crate) fn write_variant_column(
                 null_count: pnulls,
                 layout: PageLayout::SubBlocks(sub_blocks.into_boxed_slice()),
                 min_max: PageMinMax::None,
-            })?;
+            })
+            .into_io()?;
             continue;
         }
 
@@ -774,21 +787,26 @@ pub(crate) fn write_variant_column(
             },
             &mut raw,
         );
-        let mut best = sink.compress(&raw, PageEncoding::Plain, page_codec)?;
+        let mut best = sink
+            .compress(&raw, PageEncoding::Plain, page_codec)
+            .into_io()?;
         let candidate;
         if encoding_choice == EncodingChoice::Auto
             && let Some(bytes) =
                 crate::goose_db::codec::variant::encode(&vector.slice(page_start, len))?
         {
             candidate = bytes;
-            let shredded = sink.compress(&candidate, PageEncoding::VariantShredded, page_codec)?;
+            let shredded = sink
+                .compress(&candidate, PageEncoding::VariantShredded, page_codec)
+                .into_io()?;
             if shredded.bytes.len() < best.bytes.len() {
                 best = shredded;
             }
         }
-        sink.push_stored(out, best, len, pnulls, PageMinMax::None)?;
+        sink.push_stored(out, best, len, pnulls, PageMinMax::None)
+            .into_io()?;
     }
-    let summary = sink.finish()?;
+    let summary = sink.finish().into_io()?;
     Ok(PagedColumnWriteResult {
         meta: summary.meta(PhysicalType::Binary),
         page_index_bytes: summary.page_index_bytes,
@@ -812,6 +830,6 @@ pub fn write_u64_column_with_pgi(
     opts: WriteColOpts,
 ) -> Result<PagedColumnWriteResult, IoError> {
     let mut res = write_u64_column(out, vals, nulls, opts)?;
-    res.meta.page_index = write_block_span(out, &res.page_index_bytes)?;
+    res.meta.page_index = write_block_span(out, &res.page_index_bytes).into_io()?;
     Ok(res)
 }

@@ -39,6 +39,7 @@ use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 
 use crate::IoError;
+use crate::goose_db::codec::error::FormatResultExt as _;
 
 pub fn encode_null_header(
     num_rows: usize,
@@ -87,7 +88,7 @@ pub(crate) fn decode_null_header(
     raw: &[u8],
     num_rows: usize,
 ) -> Result<(Option<Bitmap>, usize, bool), IoError> {
-    match decode_null_header_raw(raw, num_rows)? {
+    match decode_null_header_raw(raw, num_rows).into_io()? {
         (NullHeaderRaw::AllValid, end) => Ok((None, end, false)),
         (NullHeaderRaw::AllNull, end) => Ok((Some(Bitmap::new_all_unset(num_rows)), end, true)),
         (NullHeaderRaw::Bitmap(bytes), end) => {
@@ -101,7 +102,7 @@ pub(crate) fn decode_null_header_selected(
     num_rows: usize,
     active_rows: &[u32],
 ) -> Result<(Option<Bitmap>, usize, bool), IoError> {
-    match decode_null_header_raw(raw, num_rows)? {
+    match decode_null_header_raw(raw, num_rows).into_io()? {
         (NullHeaderRaw::AllValid, end) => Ok((None, end, false)),
         (NullHeaderRaw::AllNull, end) => {
             Ok((Some(Bitmap::new_all_unset(active_rows.len())), end, true))
@@ -207,7 +208,7 @@ pub(crate) fn decode_alp_f64_to_buffer(
     num_rows: usize,
 ) -> Result<MutableBuffer<f64>, IoError> {
     let mut buf = MutableBuffer::<f64>::zeroed(num_rows);
-    decode_alp_f64_into(body, buf.as_mut_slice())?;
+    decode_alp_f64_into(body, buf.as_mut_slice()).into_io()?;
     Ok(buf)
 }
 
@@ -216,7 +217,7 @@ pub(crate) fn decode_alp_f32_to_buffer(
     num_rows: usize,
 ) -> Result<MutableBuffer<f32>, IoError> {
     let mut buf = MutableBuffer::<f32>::zeroed(num_rows);
-    decode_alp_f32_into(body, buf.as_mut_slice())?;
+    decode_alp_f32_into(body, buf.as_mut_slice()).into_io()?;
     Ok(buf)
 }
 
@@ -226,7 +227,7 @@ pub(crate) fn decode_alp_f64_selected(
     active_rows: &[u32],
 ) -> Result<MutableBuffer<f64>, IoError> {
     let mut buf = MutableBuffer::<f64>::zeroed(active_rows.len());
-    decode_alp_f64_selected_into(body, num_rows, active_rows, buf.as_mut_slice())?;
+    decode_alp_f64_selected_into(body, num_rows, active_rows, buf.as_mut_slice()).into_io()?;
     Ok(buf)
 }
 
@@ -236,6 +237,6 @@ pub(crate) fn decode_alp_f32_selected(
     active_rows: &[u32],
 ) -> Result<MutableBuffer<f32>, IoError> {
     let mut buf = MutableBuffer::<f32>::zeroed(active_rows.len());
-    decode_alp_f32_selected_into(body, num_rows, active_rows, buf.as_mut_slice())?;
+    decode_alp_f32_selected_into(body, num_rows, active_rows, buf.as_mut_slice()).into_io()?;
     Ok(buf)
 }

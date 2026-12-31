@@ -52,10 +52,12 @@ use crate::goose_db::GooseFileView;
 use crate::goose_db::catalog;
 use crate::goose_db::catalog::ColumnViewStatsExt as _;
 use crate::goose_db::catalog::MergedColumnSummary;
+use crate::goose_db::codec::error::FormatResultExt as _;
 use crate::goose_db::fsst::FsstTable;
 use crate::goose_db::paged::OffsetsBlock;
 use crate::goose_db::paged::PageDecodeScratch;
 use crate::goose_db::paged::PageIndex;
+use crate::goose_db::paged::PagedColumnMetaExt as _;
 use crate::goose_db::paged::SharedDict;
 use crate::goose_db::paged::StripeDecomp;
 use crate::goose_db::root::LocationReader;
@@ -790,7 +792,10 @@ impl GooseTableSource {
         let mut stats = Vec::with_capacity(self.schema.len());
         for i in 0..self.schema.len() {
             stats.push(Some(
-                stripe.column(i)?.stats(&self.schema.field(i).data_type)?,
+                stripe
+                    .column(i)
+                    .into_io()?
+                    .stats(&self.schema.field(i).data_type)?,
             ));
         }
         Ok(can_prune_with_filters(filters, &self.schema, &stats))

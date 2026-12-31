@@ -23,21 +23,87 @@ pub mod schema;
 pub mod skip_index;
 pub mod stripe;
 
+use std::fmt;
 use std::io;
 
 pub use catalog::EncoderProfile;
 pub use catalog::WriteOptions;
-pub use goose_vector::IoError;
 
 pub const MAGIC: &[u8; 8] = b"GOOSEDB1";
 
-fn io_error(e: io::Error) -> IoError {
-    match e.downcast::<IoError>() {
+/// Machine-readable classification of errors returned by `goose-format`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormatErrorKind {
+    DataCorruption,
+    InvalidInput,
+    Overflow,
+    NotFound,
+    AccessDenied,
+    Transport,
+    Internal,
+}
+
+/// Self-contained error type for `.goose` format metadata, container, and codec operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormatError {
+    pub kind: FormatErrorKind,
+    pub message: String,
+}
+
+impl FormatError {
+    pub fn new(kind: FormatErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    pub fn data_corruption(message: impl Into<String>) -> Self {
+        Self::new(FormatErrorKind::DataCorruption, message)
+    }
+
+    pub fn invalid_input(message: impl Into<String>) -> Self {
+        Self::new(FormatErrorKind::InvalidInput, message)
+    }
+
+    pub fn overflow(message: impl Into<String>) -> Self {
+        Self::new(FormatErrorKind::Overflow, message)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(FormatErrorKind::NotFound, message)
+    }
+
+    pub fn access_denied(message: impl Into<String>) -> Self {
+        Self::new(FormatErrorKind::AccessDenied, message)
+    }
+
+    pub fn transport(message: impl Into<String>) -> Self {
+        Self::new(FormatErrorKind::Transport, message)
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(FormatErrorKind::Internal, message)
+    }
+}
+
+impl fmt::Display for FormatError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for FormatError {}
+
+fn io_error(e: io::Error) -> FormatError {
+    match e.downcast::<FormatError>() {
         Ok(cause) => cause,
         Err(e) => match e.kind() {
-            io::ErrorKind::NotFound => IoError::table_not_found(format!("Goose file: {e}")),
-            io::ErrorKind::PermissionDenied => IoError::auth_required(format!("Goose file: {e}")),
-            _ => IoError::transport(format!("Goose file: {e}")),
+            io::ErrorKind::NotFound => FormatError::not_found(format!("Goose file: {e}")),
+            io::ErrorKind::PermissionDenied => {
+                FormatError::access_denied(format!("Goose file: {e}"))
+            }
+            _ => FormatError::transport(format!("Goose file: {e}")),
         },
     }
 }
@@ -46,8 +112,6 @@ fn io_error(e: io::Error) -> IoError {
 pub mod test_utils {
     use bytes::Bytes;
     use exn::Result;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
     pub use rkyv;
 
     pub use crate::encoding::CodecChoice;
@@ -111,7 +175,7 @@ pub mod test_utils {
         table: &crate::fsst::FsstTable,
         encoded: &[u8],
         dst: &mut Vec<u8>,
-    ) -> Result<(usize, u64), crate::IoError> {
+    ) -> Result<(usize, u64), crate::FormatError> {
         table.decode_into_padded(encoded, dst, 0)
     }
 
@@ -125,16 +189,16 @@ pub mod test_utils {
     }
 
     pub fn encode_scalar_bound(
-        val: &ScalarValue,
+        val: &crate::schema::FormatScalar,
         is_upper: bool,
-    ) -> Result<Vec<u8>, crate::IoError> {
+    ) -> Result<Vec<u8>, crate::FormatError> {
         crate::schema::encode_scalar_bound(val, is_upper)
     }
 
     pub fn decode_scalar_bound(
         bytes: &[u8],
         is_upper: bool,
-    ) -> Result<Option<ScalarValue>, crate::IoError> {
+    ) -> Result<Option<crate::schema::FormatScalar>, crate::FormatError> {
         crate::schema::decode_scalar_bound(bytes, is_upper)
     }
 
@@ -147,8 +211,8 @@ pub mod test_utils {
 
     pub fn stripe_to_owned_meta(
         view: crate::catalog::StripeView<'_>,
-        schema: &Schema,
-    ) -> Result<crate::stripe::StripeMeta, crate::IoError> {
+        schema: &crate::schema::GooseSchema,
+    ) -> Result<crate::stripe::StripeMeta, crate::FormatError> {
         view.to_owned_meta(schema)
     }
 }

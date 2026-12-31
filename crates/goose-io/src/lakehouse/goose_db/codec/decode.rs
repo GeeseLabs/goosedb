@@ -69,6 +69,7 @@ use crate::goose_db::codec::decode_bytes::decode_plain_variant_selected_to_vecto
 use crate::goose_db::codec::decode_bytes::decode_plain_variant_to_vector;
 use crate::goose_db::codec::decode_bytes::materialize_dict_vector;
 use crate::goose_db::codec::decode_bytes::select_dict_codes;
+use crate::goose_db::codec::error::FormatResultExt as _;
 use crate::goose_db::codec::fsst::FsstPageRef;
 use crate::goose_db::codec::fsst::decode_utf8_fsst_selected_to_vector;
 use crate::goose_db::codec::fsst::decode_utf8_fsst_to_vector;
@@ -240,7 +241,7 @@ fn decode_i64_rle_to_vec(
     out.reserve(num_rows);
     let mut pos = vend;
     for &v in &run_vals {
-        let cnt = read_varint_u32(body, &mut pos)? as usize + 1;
+        let cnt = read_varint_u32(body, &mut pos).into_io()? as usize + 1;
         if out.len().saturating_add(cnt) > num_rows {
             exn::bail!(IoError::data_corruption("RLE run lengths exceed page rows"));
         }
@@ -329,12 +330,14 @@ pub fn decode_sub_block_raw(
             "Goose sub-block checksum mismatch"
         ));
     }
-    let raw = decomp.decompress_owned(
-        compressed,
-        sb.uncompressed_len as usize,
-        sb.codec,
-        decomp_ctx,
-    )?;
+    let raw = decomp
+        .decompress_owned(
+            compressed,
+            sb.uncompressed_len as usize,
+            sb.codec,
+            decomp_ctx,
+        )
+        .into_io()?;
     if let Some((po, row_start)) = page_offsets {
         po.decode_sub_block_payload_owned(raw, row_start, sb.num_rows as usize)
     } else {
@@ -456,7 +459,7 @@ pub fn decode_byte_stream_split(
             let mut values = MutableBuffer::<i64>::with_capacity(nanos.len());
             for (idx, &ns) in nanos.iter().enumerate() {
                 if nulls.as_ref().is_none_or(|b| b.is_set(idx)) {
-                    values.push(nanos_i128_to_micros(ns)?);
+                    values.push(nanos_i128_to_micros(ns).into_io()?);
                 } else {
                     values.push(0);
                 }
@@ -565,7 +568,7 @@ fn decode_constant_page(
                     "Truncated Constant wide Timestamp page"
                 ));
             };
-            let v = nanos_i128_to_micros(i128::from_le_bytes(*chunk))?;
+            let v = nanos_i128_to_micros(i128::from_le_bytes(*chunk)).into_io()?;
             Ok(const_or_flat_primitive(
                 v,
                 out_rows,
@@ -767,7 +770,7 @@ fn decode_plain_page(
             let mut values = MutableBuffer::<i64>::with_capacity(nanos.len());
             for (idx, &ns) in nanos.as_slice().iter().enumerate() {
                 if nulls.as_ref().is_none_or(|b| b.is_set(idx)) {
-                    values.push(nanos_i128_to_micros(ns)?);
+                    values.push(nanos_i128_to_micros(ns).into_io()?);
                 } else {
                     values.push(0);
                 }

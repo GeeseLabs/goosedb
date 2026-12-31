@@ -50,6 +50,7 @@ pub(crate) mod paged {
     pub(crate) use crate::goose_db::codec::offsets::DecodedPageOffsetsExt;
     pub(crate) use crate::goose_db::codec::offsets::predicates_supported_by_offsets;
     pub(crate) use crate::goose_db::codec::pruning::page_pruned_by_predicates;
+    pub(crate) use crate::goose_db::codec::schema::PagedColumnMetaExt;
 }
 
 pub(crate) mod skip_index {
@@ -69,7 +70,6 @@ use bytes::Bytes;
 use catalog::ColumnViewStatsExt as _;
 use exn::Result;
 pub(crate) use goose_format::file::FILE_TRAILER_BYTES;
-pub(crate) use goose_format::file::GooseFileView;
 pub(crate) use goose_format::file::MIN_FILE_BYTES;
 pub(crate) use goose_format::schema;
 pub(crate) use goose_format::stripe;
@@ -100,6 +100,7 @@ use crate::IoError;
 use crate::credentials::StorageCredentials;
 use crate::decoded_cache::Cache;
 use crate::decoded_cache::Key;
+pub(crate) use crate::goose_db::codec::file::GooseFileView;
 use crate::local_path_from_location;
 use crate::object_store::ObjectStore;
 use crate::parquet_reader::prefetch::ObjectStoreScanOptions;
@@ -287,7 +288,7 @@ impl GooseFile {
     }
 
     pub fn write_options(&self) -> GooseWriteOptions {
-        self.view.options.clone()
+        GooseWriteOptions::from_format_options(&self.view.options)
     }
 
     /// Returns declared sort keys resolved to column names.
@@ -330,7 +331,7 @@ impl GooseFile {
             total_rows: self.view.total_rows,
             total_storage_bytes: self.view.total_storage_bytes,
             column_summaries: self.view.column_summaries.clone(),
-            write_options: self.view.options.clone(),
+            write_options: GooseWriteOptions::from_format_options(&self.view.options),
             scan_options: ObjectStoreScanOptions::default(),
             credentials: self.credentials.clone(),
             scan_metrics: Arc::new(GooseScanCounters::default()),

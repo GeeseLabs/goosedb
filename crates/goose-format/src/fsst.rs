@@ -18,7 +18,7 @@
 
 use exn::Result;
 
-use crate::IoError;
+use crate::FormatError;
 use crate::paged::bit_width_u64;
 use crate::paged::pack_u64_lanes;
 use crate::paged::unpack_u64_lanes;
@@ -156,13 +156,13 @@ impl FsstTable {
         out
     }
 
-    pub fn deserialize(bytes: &[u8]) -> Result<Self, IoError> {
+    pub fn deserialize(bytes: &[u8]) -> Result<Self, FormatError> {
         if bytes.is_empty() {
-            exn::bail!(IoError::data_corruption("Empty FSST symbol table"));
+            exn::bail!(FormatError::data_corruption("Empty FSST symbol table"));
         }
         let nsyms = usize::from(bytes[0]);
         if nsyms > MAX_SYMS {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Invalid FSST symbol count in table"
             ));
         }
@@ -174,14 +174,14 @@ impl FsstTable {
         let mut pos = 1usize;
         for idx in 0..nsyms {
             if pos >= bytes.len() {
-                exn::bail!(IoError::data_corruption(
+                exn::bail!(FormatError::data_corruption(
                     "Truncated FSST symbol table header"
                 ));
             }
             let len = usize::from(bytes[pos]);
             pos += 1;
             if len == 0 || len > 8 || pos + len > bytes.len() {
-                exn::bail!(IoError::data_corruption(
+                exn::bail!(FormatError::data_corruption(
                     "Invalid FSST symbol length in table"
                 ));
             }
@@ -195,7 +195,7 @@ impl FsstTable {
             sym_u64[idx] = u64::from_le_bytes(arr);
         }
         if pos != bytes.len() {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Trailing bytes in FSST symbol table"
             ));
         }
@@ -288,11 +288,11 @@ impl FsstTable {
         encoded: &[u8],
         buf: &mut Vec<u8>,
         mut out_pos: usize,
-    ) -> Result<(usize, u64), IoError> {
+    ) -> Result<(usize, u64), FormatError> {
         let needed = out_pos
             .checked_add(encoded.len().saturating_mul(8))
             .and_then(|v| v.checked_add(8))
-            .ok_or_else(|| IoError::overflow("FSST decoded buffer overflow"))?;
+            .ok_or_else(|| FormatError::overflow("FSST decoded buffer overflow"))?;
         if needed > buf.len() {
             let new_len = needed.max(buf.len().saturating_mul(2)).max(256);
             buf.resize(new_len, 0);
@@ -309,7 +309,9 @@ impl FsstTable {
             i += 1;
             if code == usize::from(ESCAPE_CODE) {
                 if i >= n {
-                    exn::bail!(IoError::data_corruption("Truncated FSST escape sequence"));
+                    exn::bail!(FormatError::data_corruption(
+                        "Truncated FSST escape sequence"
+                    ));
                 }
                 let b = encoded[i];
                 i += 1;
@@ -318,7 +320,9 @@ impl FsstTable {
                 out_pos += 1;
             } else {
                 if code >= nsyms {
-                    exn::bail!(IoError::data_corruption("FSST symbol code out of bounds"));
+                    exn::bail!(FormatError::data_corruption(
+                        "FSST symbol code out of bounds"
+                    ));
                 }
                 let sym = &syms[code];
                 non_ascii |= sym_u64[code];
@@ -330,7 +334,7 @@ impl FsstTable {
     }
 
     #[inline]
-    pub fn decoded_starts_with(&self, encoded: &[u8], prefix: &[u8]) -> Result<bool, IoError> {
+    pub fn decoded_starts_with(&self, encoded: &[u8], prefix: &[u8]) -> Result<bool, FormatError> {
         let plen = prefix.len();
         if plen == 0 {
             return Ok(true);
@@ -343,7 +347,9 @@ impl FsstTable {
             i += 1;
             if code == ESCAPE_CODE {
                 if i >= n {
-                    exn::bail!(IoError::data_corruption("Truncated FSST escape sequence"));
+                    exn::bail!(FormatError::data_corruption(
+                        "Truncated FSST escape sequence"
+                    ));
                 }
                 if encoded[i] != prefix[matched] {
                     return Ok(false);
@@ -353,7 +359,9 @@ impl FsstTable {
             } else {
                 let idx = usize::from(code);
                 if idx >= self.nsyms {
-                    exn::bail!(IoError::data_corruption("FSST symbol code out of bounds"));
+                    exn::bail!(FormatError::data_corruption(
+                        "FSST symbol code out of bounds"
+                    ));
                 }
                 let s = self.syms[idx].as_slice();
                 let take = s.len().min(plen - matched);
@@ -526,28 +534,33 @@ pub fn encode_utf8_fsst_rows<'a>(
 pub type FsstPageHeader<'a> = (usize, u8, &'a [u8], &'a [u8]);
 
 #[inline]
-pub fn parse_fsst_page_header(body: &[u8], num_rows: usize) -> Result<FsstPageHeader<'_>, IoError> {
+pub fn parse_fsst_page_header(
+    body: &[u8],
+    num_rows: usize,
+) -> Result<FsstPageHeader<'_>, FormatError> {
     if body.len() < 5 {
-        exn::bail!(IoError::data_corruption("Truncated FSST page header"));
+        exn::bail!(FormatError::data_corruption("Truncated FSST page header"));
     }
     let min_l = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
     let bw = body[4];
     if bw > 64 {
-        exn::bail!(IoError::data_corruption("Invalid FSST length bit-width"));
+        exn::bail!(FormatError::data_corruption(
+            "Invalid FSST length bit-width"
+        ));
     }
     let packed_bytes = if bw == 0 {
         0
     } else {
         num_rows
             .checked_mul(usize::from(bw))
-            .ok_or_else(|| IoError::data_corruption("FSST packed-length bit count overflow"))?
+            .ok_or_else(|| FormatError::data_corruption("FSST packed-length bit count overflow"))?
             .div_ceil(8)
     };
     let data_start = 5usize
         .checked_add(packed_bytes)
-        .ok_or_else(|| IoError::data_corruption("FSST data offset overflow"))?;
+        .ok_or_else(|| FormatError::data_corruption("FSST data offset overflow"))?;
     if data_start > body.len() {
-        exn::bail!(IoError::data_corruption(
+        exn::bail!(FormatError::data_corruption(
             "Truncated FSST packed length section"
         ));
     }
@@ -564,16 +577,16 @@ pub fn for_each_fsst_row<'a>(
     comp_data: &'a [u8],
     num_rows: usize,
     tmp_u64: &mut Vec<u64>,
-    mut on_row: impl FnMut(usize, &'a [u8]) -> Result<bool, IoError>,
-) -> Result<(), IoError> {
+    mut on_row: impl FnMut(usize, &'a [u8]) -> Result<bool, FormatError>,
+) -> Result<(), FormatError> {
     let mut pos = 0usize;
     if bw == 0 {
         for i in 0..num_rows {
             let end = pos
                 .checked_add(min_l)
-                .ok_or_else(|| IoError::data_corruption("FSST row offset overflow"))?;
+                .ok_or_else(|| FormatError::data_corruption("FSST row offset overflow"))?;
             if end > comp_data.len() {
-                exn::bail!(IoError::data_corruption("Truncated FSST row payload"));
+                exn::bail!(FormatError::data_corruption("Truncated FSST row payload"));
             }
             if !on_row(i, &comp_data[pos..end])? {
                 break;
@@ -586,12 +599,12 @@ pub fn for_each_fsst_row<'a>(
             let comp_len = usize::try_from(d)
                 .ok()
                 .and_then(|v| v.checked_add(min_l))
-                .ok_or_else(|| IoError::data_corruption("FSST row length overflow"))?;
+                .ok_or_else(|| FormatError::data_corruption("FSST row length overflow"))?;
             let end = pos
                 .checked_add(comp_len)
-                .ok_or_else(|| IoError::data_corruption("FSST row offset overflow"))?;
+                .ok_or_else(|| FormatError::data_corruption("FSST row offset overflow"))?;
             if end > comp_data.len() {
-                exn::bail!(IoError::data_corruption("Truncated FSST row payload"));
+                exn::bail!(FormatError::data_corruption("Truncated FSST row payload"));
             }
             if !on_row(i, &comp_data[pos..end])? {
                 break;
