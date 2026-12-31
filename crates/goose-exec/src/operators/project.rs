@@ -32,7 +32,7 @@ pub struct ProjectOp {
     pub output_schema: Arc<Schema>,
     pub metrics: Arc<OperatorMetrics>,
     pub compiled: OnceLock<Option<CompiledProgram>>,
-    pub(crate) lane_project: OnceLock<Option<LaneProjectEval>>,
+    pub(crate) lane_project: OnceLock<Option<Box<LaneProjectEval>>>,
 }
 
 impl ProjectOp {
@@ -65,7 +65,7 @@ impl ProjectOp {
         let schema_arc = Arc::new(input_schema.clone());
         let program = ExprCompiler::compile_arc(&self.exprs, Arc::clone(&schema_arc), None).ok();
         self.lane_project = OnceLock::from(program.as_ref().and_then(|bound| {
-            LaneProjectEval::try_compile(bound, schema_arc, &self.output_schema)
+            LaneProjectEval::try_compile(bound, schema_arc, &self.output_schema).map(Box::new)
         }));
         self.compiled = OnceLock::from(program);
     }
@@ -92,43 +92,14 @@ impl ProjectOp {
         let compiled = self.compiled_program(&batch.schema);
         let lane = self.lane_project.get_or_init(|| {
             LaneProjectEval::try_compile(compiled?, Arc::clone(&batch.schema), &self.output_schema)
+                .map(Box::new)
         });
-        let prefer_columns = lane
-            .as_ref()
-            .is_some_and(|lp| lp.prefers_whole_columns(&batch));
-        let try_lanes = || lane.as_ref()?.try_eval(&batch);
-        let cols = if !prefer_columns && let Some(result) = try_lanes() {
+        let cols = if let Some(result) = lane.as_ref().and_then(|lp| lp.try_eval(&batch)) {
             result?
         } else if let Some(program) =
             compiled.filter(|program| program.matches_batch_schema(&batch))
         {
-            // Pass the lazy selection straight to the compiled evaluator instead of
-            // eagerly compacting (deep-copying all wide pass-through columns). If a
-            // fallible expression fails on a partially selected batch, lazily retry on
-            // the compacted active rows so dead-lane errors never leak.
-            match program.eval_checked_active(&batch, batch.selection.as_ref()) {
-                Ok(cols) => cols,
-                Err(err)
-                    if prefer_columns && err.code == goose_ir::ErrorCode::MemoryLimitExceeded =>
-                {
-                    // The pure DAG has rolled back its reservations. Its allocation
-                    // tracking can exceed the space needed for the lane outputs.
-                    try_lanes().unwrap_or(Err(err))?
-                }
-                Err(err)
-                    if batch.selection.is_some()
-                        && !program.is_infallible()
-                        && !matches!(
-                            err.code,
-                            goose_ir::ErrorCode::Cancelled
-                                | goose_ir::ErrorCode::MemoryLimitExceeded
-                        ) =>
-                {
-                    batch = batch.into_compact();
-                    program.eval_checked_active(&batch, None)?
-                }
-                Err(err) => return Err(err),
-            }
+            program.eval_checked_active(&batch, batch.selection.as_ref())?
         } else {
             if batch.selection.is_some()
                 && !self

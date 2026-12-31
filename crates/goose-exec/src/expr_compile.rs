@@ -12,22 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Schema-checked vector programs with shared eager subexpressions and isolated guards.
+//! Schema-checked expression compilation front-end (`prepare`, `dag`, `matchers`) backed by the
+//! unified 64-lane `LaneProgram` evaluator.
 
-pub(crate) mod case;
 pub(crate) mod dag;
-pub(crate) mod eval;
-pub(crate) mod filter;
 pub(crate) mod matchers;
 pub(crate) mod prepare;
 
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use dag::CompileOptions;
 use dag::DagBlock;
-pub(crate) use eval::literal_vector;
-pub(crate) use eval::widen_column;
-use filter::CompiledFilter;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Schema;
@@ -38,10 +34,14 @@ use prepare::BoundSlot;
 pub(crate) use prepare::active_safe_filter_expr;
 use prepare::collect_bound_slots;
 pub(crate) use prepare::expr_decimal_inputs_in_contract;
+pub(crate) use prepare::literal_vector;
 use prepare::prepare_scalar_expr;
 pub(crate) use prepare::simple_predicate;
 
 use crate::ExecError;
+use crate::primitives::lane_ir::LaneFilterEval;
+pub(crate) use crate::primitives::lane_ir::materializer::widen_column;
+use crate::primitives::lane_ir::operators::LaneProjection;
 
 /// Trusted logical optimizer proofs for the exact compiled input schema and output list.
 /// Each nonempty flag vector must match its corresponding list in length and order.
@@ -92,17 +92,20 @@ impl CompileHints {
     }
 }
 
-/// Reusable expressions and their output properties for a fixed input schema.
+/// Reusable bound expressions and their compiled `LaneProgram` evaluators for a fixed input
+/// schema.
 #[derive(Debug, Clone)]
 pub struct CompiledProgram {
     input_schema: Arc<Schema>,
     bound_slots: Arc<[BoundSlot]>,
     decimal_bound_slots: Vec<(usize, u8)>,
     block: Arc<DagBlock>,
-    filter: Option<CompiledFilter>,
+    is_filter_typed: bool,
     output_types: Vec<DataType>,
     output_infallible: Vec<bool>,
     all_infallible: bool,
+    lane_project: OnceLock<Arc<LaneProjection>>,
+    lane_filter: OnceLock<Option<Arc<LaneFilterEval>>>,
 }
 
 impl CompiledProgram {
@@ -130,9 +133,38 @@ impl CompiledProgram {
         &self.block
     }
 
-    #[cfg(feature = "test-utils")]
-    pub(crate) fn filter_ref(&self) -> Option<&CompiledFilter> {
-        self.filter.as_ref()
+    fn projection(&self) -> &LaneProjection {
+        self.lane_project
+            .get_or_init(|| {
+                Arc::new(
+                    LaneProjection::try_compile_for_types(
+                        self,
+                        Arc::clone(&self.input_schema),
+                        &self.output_types,
+                    )
+                    .expect("LaneLowerer::with_host_calls covers every validated CompiledProgram"),
+                )
+            })
+            .as_ref()
+    }
+
+    fn checked_filter(&self) -> exn::Result<&LaneFilterEval, ExecError> {
+        self.check_single()?;
+        if !self.is_filter_typed {
+            exn::bail!(ExecError::type_mismatch(
+                "Filter must return BOOLEAN or NULL"
+            ));
+        }
+        self.lane_filter
+            .get_or_init(|| {
+                LaneFilterEval::try_compile(self, Arc::clone(&self.input_schema)).map(Arc::new)
+            })
+            .as_deref()
+            .ok_or_else(|| {
+                exn::Exn::new(ExecError::type_mismatch(
+                    "Filter must return BOOLEAN or NULL",
+                ))
+            })
     }
 
     /// Retained program storage, excluding the input schema shared with the operator.
@@ -148,10 +180,6 @@ impl CompiledProgram {
             + self.output_types.capacity() * size_of::<DataType>()
             + self.output_infallible.capacity()
             + self.block.approx_memory_bytes(&mut Default::default())
-            + self
-                .filter
-                .as_ref()
-                .map_or(0, CompiledFilter::approx_memory_bytes)
     }
 
     /// Returns whether this program retains compiled matchers (`IN`, `LIKE`, `REGEX`).
@@ -204,7 +232,7 @@ impl CompiledProgram {
         active: Option<&SelectivityVector>,
     ) -> exn::Result<Vec<Vector>, ExecError> {
         self.validate_batch(batch)?;
-        self.block.eval(batch, active, false)
+        self.projection().eval(batch, active, false, true)
     }
 
     pub fn eval_one(
@@ -214,7 +242,8 @@ impl CompiledProgram {
     ) -> exn::Result<Vector, ExecError> {
         self.check_single()?;
         self.validate_batch(batch)?;
-        self.block.one(batch, active, false)
+        let mut cols = self.projection().eval(batch, active, false, true)?;
+        Ok(cols.pop().expect("single output"))
     }
 
     pub fn eval_filter(&self, batch: &RowVector) -> exn::Result<SelectivityVector, ExecError> {
@@ -228,17 +257,7 @@ impl CompiledProgram {
     ) -> exn::Result<SelectivityVector, ExecError> {
         let filter = self.checked_filter()?;
         self.validate_batch(batch)?;
-        filter.eval_with_active(batch, active)
-    }
-
-    fn checked_filter(&self) -> exn::Result<&CompiledFilter, ExecError> {
-        self.check_single()?;
-        let Some(filter) = &self.filter else {
-            exn::bail!(ExecError::type_mismatch(
-                "Filter must return BOOLEAN or NULL"
-            ));
-        };
-        Ok(filter)
+        filter.eval(batch, active)
     }
 
     pub(crate) fn try_eval_trusted(
@@ -264,7 +283,7 @@ impl CompiledProgram {
         batch: &RowVector,
         active: Option<&SelectivityVector>,
     ) -> exn::Result<Vec<Vector>, ExecError> {
-        self.block.eval(batch, active, false)
+        self.projection().eval(batch, active, false, true)
     }
 
     pub(crate) fn try_eval_one_trusted(
@@ -288,7 +307,8 @@ impl CompiledProgram {
         }
         Some((|| {
             self.check_single()?;
-            self.block.one(batch, active, true)
+            let mut cols = self.projection().eval(batch, active, true, true)?;
+            Ok(cols.pop().expect("single output"))
         })())
     }
 
@@ -320,7 +340,8 @@ impl CompiledProgram {
         active: Option<&SelectivityVector>,
     ) -> exn::Result<Vector, ExecError> {
         self.check_single()?;
-        self.block.one(batch, active, false)
+        let mut cols = self.projection().eval(batch, active, false, true)?;
+        Ok(cols.pop().expect("single output"))
     }
 
     pub(crate) fn eval_filter_checked_active(
@@ -329,7 +350,7 @@ impl CompiledProgram {
         active: Option<&SelectivityVector>,
     ) -> exn::Result<SelectivityVector, ExecError> {
         let filter = self.checked_filter()?;
-        filter.eval_with_active(batch, active)
+        filter.eval(batch, active)
     }
 
     pub(crate) fn eval_one_on_rows_checked(
@@ -338,14 +359,8 @@ impl CompiledProgram {
         rows: &[u32],
     ) -> exn::Result<Vector, ExecError> {
         self.check_single()?;
-        self.block.on_rows(
-            eval::Frame {
-                batch,
-                slots: None,
-                preserve_dictionaries: false,
-            },
-            rows,
-        )
+        let mut cols = self.projection().eval_on_rows(batch, rows)?;
+        Ok(cols.pop().expect("single output"))
     }
 }
 
@@ -435,20 +450,21 @@ impl ExprCompiler {
         decimal_bound_slots.sort_unstable();
         decimal_bound_slots.dedup();
         let block = DagBlock::compile_with_options(&checked_exprs, &schema, options)?;
-        let filter = matches!(
+        let is_filter_typed = matches!(
             output_types.as_slice(),
             [DataType::Boolean | DataType::Null]
-        )
-        .then(|| CompiledFilter::compile(&block));
+        );
         Ok(CompiledProgram {
             input_schema: schema,
             bound_slots: bound_slots.into(),
             decimal_bound_slots,
             block,
-            filter,
+            is_filter_typed,
             output_types,
             all_infallible: output_infallible.iter().all(|&flag| flag),
             output_infallible,
+            lane_project: OnceLock::new(),
+            lane_filter: OnceLock::new(),
         })
     }
 

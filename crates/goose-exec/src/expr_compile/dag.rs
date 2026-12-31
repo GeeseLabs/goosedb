@@ -31,7 +31,6 @@ use goose_ir::UnaryOp;
 use goose_ir::hash::TableMap;
 
 use crate::ExecError;
-use crate::expr_compile::filter::CompiledFilter;
 use crate::expr_compile::matchers::CompiledInSet;
 use crate::expr_compile::matchers::CompiledShortPrefix;
 use crate::expr_compile::prepare;
@@ -135,7 +134,7 @@ pub enum Op {
         operand: Option<Block>,
         branches: Vec<(Block, Block)>,
         otherwise: Option<Block>,
-        simple: Option<CompiledFilter>,
+        simple: bool,
     },
 }
 
@@ -145,7 +144,6 @@ pub struct DagNode {
     pub inputs: Vec<NodeId>,
     pub output_type: DataType,
     pub infallible: bool,
-    pub active_safe: bool,
     pub uses: u32,
     pub node_count: usize,
 }
@@ -260,7 +258,7 @@ impl DagBlock {
                     operand,
                     branches,
                     otherwise,
-                    simple,
+                    ..
                 } => {
                     branches.capacity() * size_of::<(Block, Block)>()
                         + operand
@@ -269,14 +267,35 @@ impl DagBlock {
                             .chain(branches.iter().flat_map(|(w, t)| [w, t]))
                             .map(|b| b.approx_memory_bytes(seen))
                             .sum::<usize>()
-                        + simple
-                            .as_ref()
-                            .map_or(0, CompiledFilter::approx_memory_bytes)
                 }
                 _ => 0,
             };
         }
         bytes
+    }
+
+    #[stacksafe::stacksafe]
+    pub(crate) fn has_volatile(&self) -> bool {
+        self.nodes.iter().any(|n| match n.op.as_ref() {
+            Op::ScalarFn(entry) => !entry.func.is_deterministic(),
+            Op::Guard(_, block) | Op::Try(block) | Op::ShortPrefixIn(_, block) => {
+                block.has_volatile()
+            }
+            Op::Coalesce(blocks) => blocks.iter().any(|b| b.has_volatile()),
+            Op::Case {
+                operand,
+                branches,
+                otherwise,
+                ..
+            } => {
+                operand.as_ref().is_some_and(|b| b.has_volatile())
+                    || otherwise.as_ref().is_some_and(|b| b.has_volatile())
+                    || branches
+                        .iter()
+                        .any(|(w, t)| w.has_volatile() || t.has_volatile())
+            }
+            _ => false,
+        })
     }
 
     #[stacksafe::stacksafe]
@@ -581,9 +600,6 @@ impl Builder<'_, '_> {
             self.ids.insert(key, id);
         }
         let op: Arc<Op> = op.into();
-        let active_safe = infallible
-            || prepare::active_safe_filter_expr(expr, self.schema)
-            || matches!(op.as_ref(), Op::CompiledRegex(_)) && self.nodes[inputs[0]].infallible;
         let nested_size = |b: &Block| b.nodes[b.outputs[0]].node_count;
         let nested = match op.as_ref() {
             Op::Guard(_, rhs) | Op::Try(rhs) => nested_size(rhs),
@@ -615,7 +631,6 @@ impl Builder<'_, '_> {
             inputs,
             output_type,
             infallible,
-            active_safe,
             uses: 0,
         });
         id
@@ -846,22 +861,19 @@ impl Builder<'_, '_> {
                     .map(|(w, t)| Ok((self.nested(w)?, self.nested(t)?)))
                     .collect::<exn::Result<Vec<_>, ExecError>>()?;
                 let otherwise = else_expr.as_deref().map(|v| self.nested(v)).transpose()?;
-                let simple = if self.options.allow_specializations()
+                let simple = self.options.allow_specializations()
                     && operand.is_none()
-                    && let [(w, t)] = when_then.as_slice()
-                    && prepare::simple_predicate(w)
-                    && matches!(t, Expr::Column { .. } | Expr::Literal(_))
-                    && t.get_type() == e.get_type()
+                    && matches!(
+                        when_then.as_slice(),
+                        [(w, t)]
+                            if prepare::simple_predicate(w)
+                                && matches!(t, Expr::Column { .. } | Expr::Literal(_))
+                                && t.get_type() == e.get_type()
+                    )
                     && else_expr.as_deref().is_none_or(|v| {
                         matches!(v, Expr::Literal(_)) && v.get_type() == e.get_type()
                     })
-                    // Variant assembly needs decoded arena admission in assemble_case.
-                    && !matches!(e.get_type(), DataType::Null | DataType::Variant)
-                {
-                    Some(CompiledFilter::compile(&branches[0].0))
-                } else {
-                    None
-                };
+                    && !matches!(e.get_type(), DataType::Null | DataType::Variant);
                 return Ok(self.insert(
                     e,
                     vec![],

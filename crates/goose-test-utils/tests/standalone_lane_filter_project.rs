@@ -32,7 +32,6 @@ use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::Field;
-use goose_ir::GlobalContext;
 use goose_ir::ScalarValue as V;
 use goose_ir::Schema;
 use goose_ir::lit;
@@ -60,15 +59,7 @@ fn run_sql_mode(
     batch: RowVector,
     batch_size: usize,
     compaction_threshold: f64,
-    primitives_on: bool,
 ) -> Result<Vec<Vec<(V, bool)>>, ErrorCode> {
-    let global = GlobalContext::isolated()
-        .env(
-            "GOOSE_EXEC_PRIMITIVES",
-            if primitives_on { "1" } else { "0" },
-        )
-        .build();
-    let _guard = global.enter();
     let mut cfg = ExecutionConfig::default()
         .with_num_drivers(1)
         .with_batch_size(batch_size)
@@ -223,13 +214,13 @@ fn standalone_lane_filter_and_project_match_baseline_across_shapes() {
 
     for n in [0usize, 1, 63, 64, 65, 129, 300] {
         let batch = build_rich_batch(n);
-        for batch_size in [64usize, 130] {
-            for compaction in [0.0, 1.0] {
-                for sql in queries {
-                    let prim = run_sql_mode(sql, "t", batch.clone(), batch_size, compaction, true);
-                    let base = run_sql_mode(sql, "t", batch.clone(), batch_size, compaction, false);
+        for sql in queries {
+            let base = run_sql_mode(sql, "t", batch.clone(), n.max(1), 0.0);
+            for batch_size in [64usize, 130] {
+                for compaction in [0.0, 1.0] {
+                    let actual = run_sql_mode(sql, "t", batch.clone(), batch_size, compaction);
                     assert_eq!(
-                        prim, base,
+                        actual, base,
                         "standalone LaneProgram mismatch: n={n} batch_size={batch_size} compaction={compaction} sql={sql}"
                     );
                 }
@@ -240,10 +231,6 @@ fn standalone_lane_filter_and_project_match_baseline_across_shapes() {
 
 #[test]
 fn repeated_lane_outputs_share_values_and_validity() {
-    let global = GlobalContext::isolated()
-        .env("GOOSE_EXEC_PRIMITIVES", "1")
-        .build();
-    let _guard = global.enter();
     let input = Arc::new(Schema::new(vec![
         Field::nullable("x", DataType::Int64).with_id(ColumnId(1)),
     ]));
@@ -347,10 +334,6 @@ fn repeated_lane_outputs_share_values_and_validity() {
 
 #[test]
 fn narrow_decimal_aliases_reserve_one_widened_buffer() {
-    let _guard = GlobalContext::isolated()
-        .env("GOOSE_EXEC_PRIMITIVES", "1")
-        .build()
-        .enter();
     let decimal = DataType::Decimal(8, 2);
     let schema = Arc::new(Schema::from_fields([
         Field::new("d", decimal.clone(), true),
@@ -385,8 +368,9 @@ fn narrow_decimal_aliases_reserve_one_widened_buffer() {
         (4095, 4096, false),
         (4096, 8193, true),
     ] {
-        let lane_bytes = MutableBuffer::<i64>::allocation_bytes_for_capacity(n)
-            + MutableBuffer::<u64>::allocation_bytes_for_capacity(n.div_ceil(64));
+        // `x + 1` produces no nulls, so its lazy validity bitmap is never allocated and the
+        // upfront validity reservation is released before passthrough widening runs.
+        let lane_bytes = MutableBuffer::<i64>::allocation_bytes_for_capacity(n);
         let sparse = entries > n;
         let dictionary = Vector::from_dictionary(
             AlignedBuffer::from_fn(n, |i| {
@@ -437,10 +421,6 @@ fn narrow_decimal_aliases_reserve_one_widened_buffer() {
 
 #[test]
 fn mixed_projection_restores_the_active_mask_after_case_fallback() {
-    let global = GlobalContext::isolated()
-        .env("GOOSE_EXEC_PRIMITIVES", "1")
-        .build();
-    let _guard = global.enter();
     let batch = build_rich_batch(129);
     let col = |idx| goose_ir::col_ref(batch.schema.field(idx));
     // Lowering reaches the THEN mask before encountering the unsupported Utf8 load.
@@ -643,9 +623,7 @@ fn standalone_lane_expr_cache_distinguishes_qualified_and_distinct_column_ids() 
     )
     .unwrap();
     let sql = r#"SELECT a.b + 1, "a.b" + 1 FROM (SELECT 10 AS b, 20 AS "a.b") AS a"#;
-    let prim = run_sql_mode(sql, "dummy", dummy_batch.clone(), 64, 0.0, true).unwrap();
-    let base = run_sql_mode(sql, "dummy", dummy_batch, 64, 0.0, false).unwrap();
-    assert_eq!(prim, base);
+    let prim = run_sql_mode(sql, "dummy", dummy_batch, 64, 0.0).unwrap();
     assert_eq!(
         prim,
         vec![vec![(V::Int64(11), false), (V::Int64(21), false)]]
@@ -710,11 +688,10 @@ fn standalone_lane_cast_bigint_to_decimal38_high_scale_overflows() {
     )
     .unwrap();
     let sql = "SELECT CAST(v AS DECIMAL(38, 25)) FROM t";
-    let prim_err = run_sql_mode(sql, "t", overflow_batch.clone(), 64, 0.0, true).unwrap_err();
-    let base_err = run_sql_mode(sql, "t", overflow_batch, 64, 0.0, false).unwrap_err();
-    assert_eq!(prim_err, base_err);
+    let err = run_sql_mode(sql, "t", overflow_batch, 64, 0.0).unwrap_err();
+    assert_eq!(err, ErrorCode::Overflow);
 
-    // Boundary just below 10^38 (`9_999_999_999_999 * 10^25`) must succeed identically.
+    // Boundary just below 10^38 (`9_999_999_999_999 * 10^25`) must succeed with exact values.
     let ok_batch = RowVector::new(
         schema,
         vec![Vector::Flat(FlatVector::Int64 {
@@ -723,9 +700,15 @@ fn standalone_lane_cast_bigint_to_decimal38_high_scale_overflows() {
         })],
     )
     .unwrap();
-    let prim_ok = run_sql_mode(sql, "t", ok_batch.clone(), 64, 0.0, true).unwrap();
-    let base_ok = run_sql_mode(sql, "t", ok_batch, 64, 0.0, false).unwrap();
-    assert_eq!(prim_ok, base_ok);
+    let ok = run_sql_mode(sql, "t", ok_batch, 64, 0.0).unwrap();
+    let bound = 9_999_999_999_999i128 * 10i128.pow(25);
+    assert_eq!(
+        ok,
+        vec![
+            vec![(V::Decimal128(-bound, 38, 25), false)],
+            vec![(V::Decimal128(bound, 38, 25), false)],
+        ]
+    );
 }
 
 #[test]
@@ -792,50 +775,26 @@ fn bench_standalone_lane_filter_project_ab() {
     ];
 
     for (label, sql) in cases {
-        let measure = |primitives_on: bool| {
-            let global = GlobalContext::isolated()
-                .env(
-                    "GOOSE_EXEC_PRIMITIVES",
-                    if primitives_on { "1" } else { "0" },
-                )
-                .build();
-            let _guard = global.enter();
-            let cfg = ExecutionConfig::default()
-                .with_num_drivers(1)
-                .with_batch_size(4096)
-                .with_morsel_size(4096);
-            let mut ctx = SessionContext::with_config(cfg);
-            ctx.register_memory("t", (*batch.schema).clone(), vec![batch.clone()]);
-            let logical = ctx.query_logical_plan(sql).unwrap();
-            let optimized = ctx.optimize_logical(&logical).unwrap();
-            let (warm, _) = ctx.execute_logical_plan(optimized.clone()).unwrap();
-            let rows: usize = warm.iter().map(RowVector::active_rows).sum();
-            let mut times = Vec::new();
-            for _ in 0..7 {
-                let t0 = fastant::Instant::now();
-                let (out, _) = ctx.execute_logical_plan(optimized.clone()).unwrap();
-                let cnt: usize = out.iter().map(RowVector::active_rows).sum();
-                assert_eq!(cnt, rows);
-                times.push(t0.elapsed().as_secs_f64() * 1000.0);
-            }
-            times.sort_by(f64::total_cmp);
-            let values = warm
-                .iter()
-                .flat_map(|b| {
-                    b.active_indices()
-                        .map(|r| b.get_row(r).into_iter().map(norm_cell).collect::<Vec<_>>())
-                })
-                .collect::<Vec<_>>();
-            (times[times.len() / 2], values)
-        };
-
-        let (base_ms, base_rows) = measure(false);
-        let (prim_ms, prim_rows) = measure(true);
-        assert_eq!(base_rows, prim_rows, "{label}");
-        let prim_rows = prim_rows.len();
-        eprintln!(
-            "STANDALONE_FILTER_PROJECT_1M[{label}]: baseline={base_ms:.2}ms lane_program={prim_ms:.2}ms speedup={:.2}x rows={prim_rows}",
-            base_ms / prim_ms
-        );
+        let cfg = ExecutionConfig::default()
+            .with_num_drivers(1)
+            .with_batch_size(4096)
+            .with_morsel_size(4096);
+        let mut ctx = SessionContext::with_config(cfg);
+        ctx.register_memory("t", (*batch.schema).clone(), vec![batch.clone()]);
+        let logical = ctx.query_logical_plan(sql).unwrap();
+        let optimized = ctx.optimize_logical(&logical).unwrap();
+        let (warm, _) = ctx.execute_logical_plan(optimized.clone()).unwrap();
+        let rows: usize = warm.iter().map(RowVector::active_rows).sum();
+        let mut times = Vec::new();
+        for _ in 0..7 {
+            let t0 = fastant::Instant::now();
+            let (out, _) = ctx.execute_logical_plan(optimized.clone()).unwrap();
+            let cnt: usize = out.iter().map(RowVector::active_rows).sum();
+            assert_eq!(cnt, rows);
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        let med_ms = times[times.len() / 2];
+        eprintln!("STANDALONE_FILTER_PROJECT_1M[{label}]: lane_program={med_ms:.2}ms rows={rows}");
     }
 }

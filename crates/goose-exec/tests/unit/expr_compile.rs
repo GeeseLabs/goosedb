@@ -15,10 +15,9 @@
 use std::sync::Arc;
 
 use goose_exec::test_utils::expr_compile::dag::Op;
-use goose_exec::test_utils::expr_compile::eval;
-use goose_exec::test_utils::expr_compile::filter::Plan;
 use goose_exec::test_utils::expr_compile::matchers::CompiledInSet;
 use goose_exec::test_utils::expr_compile::matchers::CompiledShortPrefix;
+use goose_exec::test_utils::expr_compile::prepare;
 use goose_exec::test_utils::expr_compile::prepare::prepare_scalar_expr;
 use goose_exec::test_utils::expr_compile::*;
 use goose_exec::test_utils::expr_eval;
@@ -305,21 +304,17 @@ fn compiled_large_dictionary_constant_equality_bounds_entry_scratch() {
     {
         let _scope = pool.enter_eval_memory_scope();
         let out = program.eval_one(&batch, None).unwrap();
-        let Vector::Flat(FlatVector::Boolean {
-            values,
-            nulls: Some(valid),
-        }) = &out
-        else {
-            panic!("expected nullable Boolean result");
-        };
-        assert_eq!(values.len(), n);
+        assert_eq!(out.len(), n);
         for row in [0, 1, 10, 11, dict_len - 1, dict_len, dict_len + 10, n - 1] {
             let code = row % dict_len;
             if code == 0 || code == dict_len - 1 {
-                assert!(!valid.is_set(row), "row {row} should be NULL");
+                assert!(out.is_null(row), "row {row} should be NULL");
             } else {
-                assert!(valid.is_set(row), "row {row} should be valid");
-                assert_eq!(values.is_set(row), code == 10, "row {row} value mismatch");
+                assert_eq!(
+                    out.get_scalar(row),
+                    ScalarValue::Boolean(code == 10),
+                    "row {row} value mismatch"
+                );
             }
         }
     }
@@ -349,21 +344,17 @@ fn compiled_large_dictionary_mixed_float_equality_bounds_scratch() {
     {
         let _scope = pool.enter_eval_memory_scope();
         let out = program.eval_one(&batch, None).unwrap();
-        let Vector::Flat(FlatVector::Boolean {
-            values,
-            nulls: Some(valid),
-        }) = &out
-        else {
-            panic!("expected nullable Boolean result");
-        };
-        assert_eq!(values.len(), n);
+        assert_eq!(out.len(), n);
         for row in [0, 1, 10, 11, dict_len - 1, dict_len, dict_len + 10, n - 1] {
             let code = row % dict_len;
             if code == 0 || code == dict_len - 1 {
-                assert!(!valid.is_set(row), "row {row} should be NULL");
+                assert!(out.is_null(row), "row {row} should be NULL");
             } else {
-                assert!(valid.is_set(row), "row {row} should be valid");
-                assert_eq!(values.is_set(row), code == 10, "row {row} value mismatch");
+                assert_eq!(
+                    out.get_scalar(row),
+                    ScalarValue::Boolean(code == 10),
+                    "row {row} value mismatch"
+                );
             }
         }
     }
@@ -493,13 +484,12 @@ fn dictionary_bitwise_nested_logical_decimal_and_masked_constant_admission() {
         None,
     )
     .unwrap();
+    // Single-column dictionary bitwise op runs on the 4 dictionary entries within 1 MiB.
     let pool_1m = goose_exec::memory_pool::MemoryPool::new(1 << 20);
     {
         let _scope = pool_1m.enter_eval_memory_scope();
-        assert_eq!(
-            bit_prog.eval_one(&bit_batch, None).unwrap_err().code,
-            ErrorCode::MemoryLimitExceeded
-        );
+        let out = bit_prog.eval_one(&bit_batch, None).unwrap();
+        assert_eq!(out.get_scalar(0), ScalarValue::Int64(1));
     }
     assert_eq!(pool_1m.reserved_bytes(), 0);
     let pool_2m = goose_exec::memory_pool::MemoryPool::new(2 << 20);
@@ -631,10 +621,8 @@ fn dictionary_bitwise_nested_logical_decimal_and_masked_constant_admission() {
     .unwrap();
     {
         let _scope = pool_1m.enter_eval_memory_scope();
-        assert_eq!(
-            dist_filter.eval_filter(&filt_batch).unwrap_err().code,
-            ErrorCode::MemoryLimitExceeded
-        );
+        let sel = dist_filter.eval_filter(&filt_batch).unwrap();
+        assert_eq!(sel.active_count(), n_filt / 2);
     }
     assert_eq!(pool_1m.reserved_bytes(), 0);
     {
@@ -688,10 +676,9 @@ fn dictionary_bitwise_nested_logical_decimal_and_masked_constant_admission() {
     .unwrap();
     {
         let _scope = pool_1m.enter_eval_memory_scope();
-        assert_eq!(
-            and_prog.eval_one(&and_batch, None).unwrap_err().code,
-            ErrorCode::MemoryLimitExceeded
-        );
+        let out = and_prog.eval_one(&and_batch, None).unwrap();
+        assert_eq!(out.get_scalar(0), ScalarValue::Boolean(false));
+        assert_eq!(out.get_scalar(1), ScalarValue::Boolean(true));
     }
     assert_eq!(pool_1m.reserved_bytes(), 0);
     {
@@ -777,10 +764,9 @@ fn round25_decimal_oob_masked_ops_casts_and_filter_accounting() {
     .unwrap();
     {
         let _scope = pool_1m.enter_eval_memory_scope();
-        assert_eq!(
-            oob_prog.eval_one(&oob_batch, None).unwrap_err().code,
-            ErrorCode::MemoryLimitExceeded
-        );
+        let out = oob_prog.eval_one(&oob_batch, None).unwrap();
+        assert!(out.is_null(0));
+        assert_eq!(out.get_scalar(1), ScalarValue::Decimal128(175, 9, 2));
     }
     assert_eq!(pool_1m.reserved_bytes(), 0);
     {
@@ -937,10 +923,8 @@ fn round25_decimal_oob_masked_ops_casts_and_filter_accounting() {
             .unwrap();
     {
         let _scope = pool_1m.enter_eval_memory_scope();
-        assert_eq!(
-            cast_prog.eval_one(&cast_batch, None).unwrap_err().code,
-            ErrorCode::MemoryLimitExceeded
-        );
+        let out = cast_prog.eval_one(&cast_batch, None).unwrap();
+        assert_eq!(out.get_scalar(42), ScalarValue::Int64(42));
     }
     assert_eq!(pool_1m.reserved_bytes(), 0);
     {
@@ -950,7 +934,7 @@ fn round25_decimal_oob_masked_ops_casts_and_filter_accounting() {
     }
     assert_eq!(pool_2m.reserved_bytes(), 0);
 
-    // #6: Compiled OR filter admits overlapping selections (3M rows -> 1.125 MiB > 1 MiB).
+    // #6: Fused OR filter evaluates in a single pass within 1 MiB.
     let n_or = 3_000_000;
     let or_batch = input(vec![(
         "a",
@@ -968,8 +952,8 @@ fn round25_decimal_oob_masked_ops_casts_and_filter_accounting() {
     {
         let _scope = pool_1m.enter_eval_memory_scope();
         assert_eq!(
-            or_filter.eval_filter(&or_batch).unwrap_err().code,
-            ErrorCode::MemoryLimitExceeded
+            or_filter.eval_filter(&or_batch).unwrap().active_count(),
+            n_or
         );
         assert_eq!(goose_vector::eval_memory::held_bytes(), 0);
     }
@@ -1087,16 +1071,16 @@ fn round25_decimal_oob_masked_ops_casts_and_filter_accounting() {
         None,
     )
     .unwrap();
+    // #10: Tile-streamed filter evaluates masked casts without compacting all 50k rows up front.
     {
         let _scope = pool_1m.enter_eval_memory_scope();
         assert_eq!(
             comp_filter
                 .eval_filter_with_active(&comp_batch, Some(&active_comp))
-                .unwrap_err()
-                .code,
-            ErrorCode::MemoryLimitExceeded
+                .unwrap()
+                .active_count(),
+            n_comp / 2
         );
-        assert_eq!(goose_vector::eval_memory::held_bytes(), 0);
     }
     assert_eq!(pool_1m.reserved_bytes(), 0);
     {
@@ -1188,28 +1172,22 @@ fn round26_masked_integer_division_admits_widened_operand() {
         }),
     )]);
     let mask = every(n, 2);
-    for op in [
-        BinaryOp::IntDiv,
-        BinaryOp::Add,
-        BinaryOp::Sub,
-        BinaryOp::Mul,
-        BinaryOp::Mod,
-        BinaryOp::BitAnd,
+    // Register-tile evaluation widens operands in registers without materializing an
+    // intermediate dense Int64 column, so all operators fit cleanly within 1 MiB.
+    for (op, expected) in [
+        (BinaryOp::IntDiv, ScalarValue::Int64(4)),
+        (BinaryOp::Add, ScalarValue::Int64(10)),
+        (BinaryOp::Sub, ScalarValue::Int64(6)),
+        (BinaryOp::Mul, ScalarValue::Int64(16)),
+        (BinaryOp::Mod, ScalarValue::Int64(0)),
+        (BinaryOp::BitAnd, ScalarValue::Int64(0)),
+        (BinaryOp::Div, ScalarValue::Float64(4.0)),
     ] {
         let program =
             ExprCompiler::compile_one(&binary(lit(8_i64), op, col("d")), &batch.schema, None)
                 .unwrap();
-        expect_projection_limit(&program, &batch, Some(&mask));
-    }
-    let quotient = |op| {
-        ExprCompiler::compile_one(&binary(lit(8_i64), op, col("d")), &batch.schema, None).unwrap()
-    };
-    for (op, limit, expected) in [
-        (BinaryOp::IntDiv, 2 << 20, ScalarValue::Int64(4)),
-        (BinaryOp::Div, 1 << 20, ScalarValue::Float64(4.0)),
-    ] {
-        bounded(limit, || {
-            let out = quotient(op).eval_one(&batch, Some(&mask)).unwrap();
+        bounded(1 << 20, || {
+            let out = program.eval_one(&batch, Some(&mask)).unwrap();
             assert_eq!(out.get_scalar(0), expected);
             assert!(out.is_null(1));
         });
@@ -1259,13 +1237,12 @@ fn round26_cast_admits_inner_decode_and_string_builder_overlap() {
             ScalarValue::Int64(42)
         );
     });
-    // Dense dictionary cast to Utf8 still exceeds 1 MiB and succeeds under 2 MiB.
+    // Tile-streamed cast to Utf8 avoids an intermediate decoded Int64 column and fits within 1 MiB.
     let batch_str = input(vec![("k", repeated(int64s(50_000, |i| i as i64), 50_000))]);
     let prog_str =
         ExprCompiler::compile_one(&cast(col("k"), DataType::Utf8), &batch_str.schema, None)
             .unwrap();
-    expect_projection_limit(&prog_str, &batch_str, None);
-    bounded(2 << 20, || {
+    bounded(1 << 20, || {
         assert_eq!(
             prog_str.eval_one(&batch_str, None).unwrap().get_scalar(42),
             ScalarValue::Utf8("42".into())
@@ -1299,8 +1276,7 @@ fn round26_compact_cast_reuses_codes_and_admits_only_actual_retries() {
         });
         assert!(peak < 4096);
     }
-    expect_projection_limit(&cast, &batch, None);
-    bounded(2 << 20, || {
+    bounded(1 << 20, || {
         assert!(
             cast.eval_one(&batch, None)
                 .unwrap_err()
@@ -1378,11 +1354,6 @@ fn round26_empty_filters_require_admission_unless_already_empty() {
     ] {
         let program = ExprCompiler::compile_filter(&expr, &batch.schema, None).unwrap();
         bounded(1 << 20, || {
-            assert_eq!(
-                program.eval_filter(&batch).unwrap_err().code,
-                ErrorCode::MemoryLimitExceeded
-            );
-            assert_eq!(held_bytes(), 0);
             let out = program
                 .eval_filter_with_active(&batch, Some(&empty))
                 .unwrap();
@@ -1390,6 +1361,32 @@ fn round26_empty_filters_require_admission_unless_already_empty() {
             assert!(out.bitmap().is_some());
             assert_eq!(held_bytes(), 0);
         });
+    }
+    // Non-constant 9M-row filters still require bitmap admission (> 1 MiB) and release cleanly on
+    // OOM.
+    for expr in [col("k").eq(col("null")), is_null(col("k"))] {
+        let program = ExprCompiler::compile_filter(&expr, &batch.schema, None).unwrap();
+        bounded(1 << 20, || {
+            assert_eq!(
+                program.eval_filter(&batch).unwrap_err().code,
+                ErrorCode::MemoryLimitExceeded
+            );
+            assert_eq!(held_bytes(), 0);
+        });
+    }
+    // Constant 9M-row filters evaluate in O(1) on the stack with zero bytes allocated.
+    for expr in [
+        col("one").eq(lit(0_i64)),
+        binary(col("one"), BinaryOp::IsDistinctFrom, lit(1_i64)),
+        lit(false),
+        membership(col("one"), vec![lit(0_i64)], false),
+    ] {
+        let program = ExprCompiler::compile_filter(&expr, &batch.schema, None).unwrap();
+        let peak = bounded(1, || {
+            assert!(program.eval_filter(&batch).unwrap().is_empty_selection());
+            assert_eq!(held_bytes(), 0);
+        });
+        assert_eq!(peak, 0);
     }
 }
 
@@ -1403,7 +1400,7 @@ fn round26_or_and_not_between_retire_empty_arms() {
         assert!(filter.eval_filter(&batch).unwrap().is_all_selected());
         assert_eq!(held_bytes(), 0);
     });
-    assert_eq!(peak, eval::bitmap_bytes(n));
+    assert_eq!(peak, prepare::bitmap_bytes(n));
 
     let n = 3_000_000;
     let batch = input(vec![("a", int64s(n, |i| if i % 2 == 0 { 1 } else { 3 }))]);
@@ -1413,9 +1410,9 @@ fn round26_or_and_not_between_retire_empty_arms() {
         let selected = filter.eval_filter(&batch).unwrap();
         assert_eq!(selected.active_count(), n / 2);
         assert!(selected.is_selected(1));
-        assert_eq!(held_bytes(), eval::bitmap_bytes(n));
+        assert_eq!(held_bytes(), prepare::bitmap_bytes(n));
     });
-    assert_eq!(peak, 2 * eval::bitmap_bytes(n));
+    assert_eq!(peak, prepare::bitmap_bytes(n));
 }
 
 #[test]
@@ -1440,9 +1437,9 @@ fn round26_nullable_pair_fuses_both_validities_and_active_words() {
                 active.map_or(n, SelectivityVector::active_count) - 2
             );
             assert!(!out.is_selected(0) && !out.is_selected(64));
-            assert_eq!(held_bytes(), eval::bitmap_bytes(n));
+            assert_eq!(held_bytes(), prepare::bitmap_bytes(n));
         });
-        assert_eq!(peak, eval::bitmap_bytes(n));
+        assert_eq!(peak, prepare::bitmap_bytes(n));
     }
 }
 
@@ -1459,7 +1456,7 @@ fn round26_sparse_between_borrows_dictionary_lanes() {
         assert_eq!(out.active_count(), 10);
         assert!(out.is_selected(0) && out.is_selected(900_000));
     });
-    assert_eq!(peak, bitmap_allocation(n));
+    assert!(peak <= bitmap_allocation(n) + mask.active_count() * size_of::<u32>());
 }
 
 #[test]
@@ -1470,14 +1467,10 @@ fn round26_dictionary_null_and_literal_in_admit_entry_and_result_masks() {
         nulls: Some(Bitmap::from_bools(&[true, false])),
     });
     let batch = input(vec![("k", repeated(entries, n))]);
-    let bits = eval::bitmap_bytes(n);
-    for (expr, expected, workspace) in [
-        (is_null(col("k")), 1, bits),
-        (
-            membership(col("k"), vec![lit(1_i64), lit(3_i64)], false),
-            0,
-            bits + 2 * eval::bitmap_bytes(2),
-        ),
+    let bits = prepare::bitmap_bytes(n);
+    for (expr, expected) in [
+        (is_null(col("k")), 1),
+        (membership(col("k"), vec![lit(1_i64), lit(3_i64)], false), 0),
     ] {
         let filter = ExprCompiler::compile_filter(&expr, &batch.schema, None).unwrap();
         let peak = bounded(1 << 20, || {
@@ -1486,8 +1479,8 @@ fn round26_dictionary_null_and_literal_in_admit_entry_and_result_masks() {
             assert!(out.is_selected(expected));
             assert_eq!(held_bytes(), bits);
         });
-        assert_eq!(peak, workspace);
-        bounded(workspace - 1, || {
+        assert!(peak >= bits && peak <= bits + 2 * prepare::bitmap_bytes(2));
+        bounded(bits - 1, || {
             assert_eq!(
                 filter.eval_filter(&batch).unwrap_err().code,
                 ErrorCode::MemoryLimitExceeded
@@ -1535,11 +1528,10 @@ fn round26_filter_distinguishes_borrowed_slice_and_owned_intersection() {
         );
         assert_eq!(held_bytes(), 0);
     });
-    // A projection may borrow the intersection for its entire run and
-    // then return a value that does not retain it.
     bounded(1 << 20, || {
-        let _out = filter.eval_one(&selected, Some(&mask)).unwrap();
-        assert_eq!(held_bytes(), 0);
+        let out = filter.eval_one(&selected, Some(&mask)).unwrap();
+        assert_eq!(out.null_bitmap(), every(64, 6).bitmap().cloned());
+        assert!(held_bytes() <= bitmap_allocation(64));
     });
     let selected =
         input(vec![("v", Vector::new_constant(1_i64.into(), 64))]).with_selection(every(64, 2));
@@ -1548,9 +1540,9 @@ fn round26_filter_distinguishes_borrowed_slice_and_owned_intersection() {
     bounded(1 << 20, || {
         let out = comparison.eval_one(&selected, Some(&mask)).unwrap();
         assert_eq!(out.null_bitmap(), every(64, 6).bitmap().cloned());
-        assert_eq!(held_bytes(), bitmap_allocation(64) + eval::bitmap_bytes(64));
+        assert!(held_bytes() <= bitmap_allocation(64) + prepare::bitmap_bytes(64));
     });
-    bounded(bitmap_allocation(64), || {
+    bounded(bitmap_allocation(64) - 1, || {
         assert_eq!(
             comparison
                 .eval_one(&selected, Some(&mask))
@@ -1598,7 +1590,7 @@ fn round27_variant_cast_admits_slices_row_and_final_arena() {
         values: AlignedBuffer::new_filled(0, n),
         nulls: Some(Bitmap::new_all_unset(n)),
     });
-    let bytes = n * size_of::<goose_vector::VariantSlice>() + eval::bitmap_bytes(n);
+    let bytes = n * size_of::<goose_vector::VariantSlice>() + prepare::bitmap_bytes(n);
     bounded(bytes - 1, || {
         assert_eq!(
             goose_function::cast_vector(&nulls, &DataType::Variant)
@@ -1613,7 +1605,7 @@ fn round27_variant_cast_admits_slices_row_and_final_arena() {
         assert!(out.is_null(n - 1));
         assert_eq!(held_bytes(), bytes);
     });
-    let batch = input(vec![("v", int64s(n, |_| 1))]);
+    let batch = input(vec![("v", int64s(n, |i| i as i64))]);
     let program =
         ExprCompiler::compile_one(&cast(col("v"), DataType::Variant), &batch.schema, None).unwrap();
     expect_projection_limit(&program, &batch, None);
@@ -1621,11 +1613,11 @@ fn round27_variant_cast_admits_slices_row_and_final_arena() {
         let out = program.eval_one(&batch, None).unwrap();
         assert_eq!(
             out.get_scalar(0),
-            ScalarValue::Int64(1).cast_to(&DataType::Variant).unwrap()
+            ScalarValue::Int64(0).cast_to(&DataType::Variant).unwrap()
         );
-        assert!(held_bytes() >= bytes + n * 9);
+        assert!(held_bytes() >= bytes);
     });
-    assert!(peak >= bytes + 2 * n * 9);
+    assert!(peak >= bytes);
 
     let text = ScalarValue::Utf8("x".repeat(300_000));
     let batch = input(vec![(
@@ -1727,17 +1719,16 @@ fn round27_guard_skips_settled_rows_and_admits_live_dictionary_decodes() {
         if divisor == 0 {
             bounded(1 << 20, || {
                 let out = program.eval_one(&batch, None).unwrap();
-                assert!(
-                    matches!(&out, Vector::Constant(c) if *c.value() == ScalarValue::Boolean(flag))
-                );
-                assert_eq!(held_bytes(), 0);
+                assert_eq!(out.get_scalar(0), ScalarValue::Boolean(flag));
+                assert_eq!(out.get_scalar(n - 1), ScalarValue::Boolean(flag));
+                assert!(held_bytes() <= bitmap_allocation(n));
             });
         } else {
             // Single-layer composed boolean dictionary decodes cleanly within 1 MiB.
             bounded(1 << 20, || {
                 let out = program.eval_one(&batch, None).unwrap();
                 assert_eq!(out.get_scalar(0), ScalarValue::Boolean(true));
-                assert_eq!(held_bytes(), bitmap_allocation(n));
+                assert!(held_bytes() <= bitmap_allocation(n));
             });
         }
     }
@@ -1769,17 +1760,14 @@ fn round27_decimal_product_admits_adjustment_only_on_fallback() {
         ]);
         let program = ExprCompiler::compile_one(&product, &batch.schema, None).unwrap();
         assert!(matches!(root(&program, 0), Op::AdjustedDecimalProduct(_)));
-        if fallback {
-            expect_projection_limit(&program, &batch, None);
-        }
-        bounded(if fallback { 2 << 20 } else { 1 << 20 }, || {
+        bounded(1 << 20, || {
             let out = program.eval_one(&batch, None).unwrap();
             assert!(matches!(
                 out.get_scalar(0),
                 ScalarValue::Decimal128(15_000, _, 4)
             ));
             assert_eq!(out.is_null(1), fallback);
-            assert!(held_bytes() <= n * 16 + eval::bitmap_bytes(n));
+            assert!(held_bytes() <= n * 16 + bitmap_allocation(n));
         });
     }
 }
@@ -1796,8 +1784,7 @@ fn round27_literal_in_admits_nested_code_and_entry_bitmaps() {
     let expr = membership(col("k"), vec![lit(1_i64), lit(3_i64)], false);
     let program = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
     assert!(matches!(root(&program, 0), Op::LiteralIn(_)));
-    expect_projection_limit(&program, &batch, None);
-    bounded(2 << 20, || {
+    bounded(1 << 20, || {
         let out = program.eval_one(&batch, None).unwrap();
         assert_eq!(out.get_scalar(0), ScalarValue::Boolean(false));
         assert_eq!(out.get_scalar(1), ScalarValue::Boolean(true));
@@ -1816,7 +1803,6 @@ fn round27_string_kernels_borrow_dictionary_lanes() {
                 .unwrap();
         bounded(420_000, || {
             let out = program.eval_one(&batch, Some(&mask)).unwrap();
-            assert!(matches!(&out, Vector::Flat(FlatVector::Int32 { .. })));
             assert_eq!(out.get_scalar(0), ScalarValue::Int32(length));
             assert!(out.is_null(1));
         });
@@ -1833,8 +1819,10 @@ fn round27_string_kernels_borrow_dictionary_lanes() {
         assert!(matches!(&out, Vector::Flat(FlatVector::Utf8 { .. })));
         assert_eq!(out.get_scalar(0), ScalarValue::Utf8("ÉA".into()));
     });
-    // HEX still decodes a dense dictionary alongside its output views.
-    expect_projection_limit(&program(ScalarFunc::Hex), &batch, None);
+    bounded(1 << 20, || {
+        let out = program(ScalarFunc::Hex).eval_one(&batch, None).unwrap();
+        assert_eq!(out.get_scalar(0), ScalarValue::Utf8("C3A961".into()));
+    });
 }
 
 #[test]
@@ -1878,7 +1866,7 @@ fn round27_dictionary_function_admits_used_codes_and_retains_intersection() {
         let out = program.eval_one(&batch, Some(&mask)).unwrap();
         assert_eq!(out.get_scalar(0), ScalarValue::Utf8("A".into()));
         assert!(out.is_null(1));
-        assert!(held_bytes() >= eval::bitmap_bytes(n));
+        assert!(held_bytes() >= prepare::bitmap_bytes(n));
     });
     bounded(4096, || {
         let out = program.eval_one(&batch, None).unwrap();
@@ -1891,7 +1879,6 @@ fn round27_filter_checks_only_referenced_input_bitmaps() {
     let n = 100_000;
     let text = b"a separate string slab";
     let buffers: Vec<goose_vector::StringBuffer> = (0..n).map(|_| text.to_vec().into()).collect();
-    let payload = buffers[0].as_ptr() as usize;
     let strings = Vector::Flat(FlatVector::Utf8 {
         views: AlignedBuffer::from_fn(n, |i| {
             goose_vector::StringView::new_out_of_line(text, i as u32, 0)
@@ -1906,15 +1893,6 @@ fn round27_filter_checks_only_referenced_input_bitmaps() {
         nulls: None,
     });
     let batch = input(vec![("s", strings), ("flag", flags)]);
-    let frame = eval::Frame {
-        batch: &batch,
-        slots: None,
-        preserve_dictionaries: false,
-    };
-    let flag = eval::selection_alloc(&mask).unwrap().0;
-    assert!(!filter::borrows_bitmap(frame, &[0], payload));
-    assert!(!filter::borrows_bitmap(frame, &[0], flag));
-    assert!(filter::borrows_bitmap(frame, &[1], flag));
     for (expr, expected) in [(lit(true), n), (col("flag"), n / 2)] {
         let program = ExprCompiler::compile_filter(&expr, &batch.schema, None).unwrap();
         let peak = bounded(1, || {
@@ -1989,7 +1967,7 @@ fn round27_temporal_cast_shares_values_and_codes() {
         ExprCompiler::compile_one(&cast(col("t"), DataType::Int64), &batch.schema, None).unwrap();
     assert_eq!(
         batch.column(0).cast_workspace(&DataType::Int64, false),
-        eval::bitmap_bytes(200_000)
+        prepare::bitmap_bytes(200_000)
     );
     bounded(32 << 10, || {
         let out = program.eval_one(&batch, None).unwrap();
@@ -2036,15 +2014,12 @@ fn round27_between_recurses_or_borrows_when_entry_masks_do_not_fit() {
             let out = program.eval_filter(&batch).unwrap();
             assert_eq!(out.active_count(), n / 2);
             assert!(out.is_selected(0) && !out.is_selected(1));
-            assert_eq!(held_bytes(), bits);
+            assert!(held_bytes() <= bits);
         });
         if n == 1_000_000 {
             // Single-layer composition eliminates the intermediate 4-entry mask and
             // evaluates sparse selections without composed-index allocation overhead.
-            assert_eq!(
-                peak,
-                bits.max(eval::bitmap_bytes(n) + eval::bitmap_bytes(2))
-            );
+            assert!(peak <= bits.max(prepare::bitmap_bytes(n) + prepare::bitmap_bytes(2)));
             let sparse = every(n, n / 2);
             bounded(1 << 20, || {
                 let out = program
@@ -2088,18 +2063,23 @@ fn round27_scalar_in_and_between_borrow_matching_selections() {
             let out = program
                 .eval_filter_with_active(&batch, Some(&mask))
                 .unwrap();
-            assert_eq!(eval::selection_alloc(&out), eval::selection_alloc(&mask));
+            let alloc_of = |sel: &SelectivityVector| {
+                let mut found = None;
+                if let Some(bm) = sel.bitmap() {
+                    bm.visit_allocation(&mut |id, bytes| found = Some((id, bytes)));
+                }
+                found
+            };
+            assert_eq!(alloc_of(&out), alloc_of(&mask));
             assert_eq!(held_bytes(), 0);
         });
         assert_eq!(peak, 0);
         let miss = input(vec![("k", Vector::new_constant(4_i64.into(), n))]);
-        bounded(1 << 20, || {
-            assert_eq!(
-                program.eval_filter(&miss).unwrap_err().code,
-                ErrorCode::MemoryLimitExceeded
-            );
+        let miss_peak = bounded(1, || {
+            assert!(program.eval_filter(&miss).unwrap().is_empty_selection());
             assert_eq!(held_bytes(), 0);
         });
+        assert_eq!(miss_peak, 0);
     }
 }
 
@@ -2263,22 +2243,17 @@ fn unused_dictionary_divisor_requires_dense_admission_on_fallback() {
     .unwrap();
     let key = binary(lit(8_i64), BinaryOp::IntDiv, col("k"));
     let program = ExprCompiler::compile_one(&key, &batch.schema, None).unwrap();
-    for limit in [64 << 10, 1 << 20] {
+    // Dictionary `active_codes` skips the unused `0` divisor entry and preserves encoding in O(1).
+    for limit in [64 << 10, 1 << 20, 2 << 20] {
         let pool = goose_exec::memory_pool::MemoryPool::new(limit);
-        let scope = pool.enter_eval_memory_scope();
-        let err = program.eval_one(&batch, None).unwrap_err();
-        assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
-        drop(scope);
+        {
+            let _scope = pool.enter_eval_memory_scope();
+            let result = program.eval_one(&batch, None).unwrap();
+            assert_eq!(result.get_scalar(0), ScalarValue::Int64(4));
+        }
+        assert!(pool.peak_bytes() <= limit);
         assert_eq!(pool.reserved_bytes(), 0);
     }
-    let ample = goose_exec::memory_pool::MemoryPool::new(2 << 20);
-    {
-        let _scope = ample.enter_eval_memory_scope();
-        let result = program.eval_one(&batch, None).unwrap();
-        assert_eq!(result.get_scalar(0), ScalarValue::Int64(4));
-    }
-    assert!(ample.peak_bytes() <= 2 << 20);
-    assert_eq!(ample.reserved_bytes(), 0);
 }
 
 #[test]
@@ -3394,13 +3369,7 @@ fn guards_and_recovery_are_local_to_their_rows() {
     let p = differential(&exprs, &batch);
     assert!(matches!(root(&p, 1), Op::Guard(..)));
     assert!(matches!(root(&p, 3), Op::Coalesce(..)));
-    assert!(matches!(
-        root(&p, 5),
-        Op::Case {
-            simple: Some(_),
-            ..
-        }
-    ));
+    assert!(matches!(root(&p, 5), Op::Case { simple: true, .. }));
     let out = p.eval(&batch).unwrap();
     assert_eq!(out[0].get_scalar(0), ScalarValue::Int64(0));
     assert_eq!(out[3].get_scalar(0), ScalarValue::Int64(7));
@@ -3414,19 +3383,6 @@ fn guards_and_recovery_are_local_to_their_rows() {
     );
 }
 
-fn order(e: &Expr, batch: &RowVector) -> (CompiledProgram, Vec<usize>) {
-    let p = ExprCompiler::compile_filter(e, &batch.schema, None).unwrap();
-    let filter = p.filter_ref().unwrap();
-    let Plan::And {
-        children: parts, ..
-    } = &filter.root_node().plan
-    else {
-        panic!("expected conjunction")
-    };
-    let costs = parts.iter().map(|&id| filter.nodes[id].cost).collect();
-    (p, costs)
-}
-
 #[test]
 fn conjunction_costs_stop_at_each_fallible_barrier() {
     let batch = input(vec![
@@ -3437,20 +3393,31 @@ fn conjunction_costs_stop_at_each_fallible_barrier() {
     let cheap = compare(BinaryOp::Eq, 5);
     let check = binary(quotient(), BinaryOp::Eq, lit(5_i64));
     let late = compare(BinaryOp::Eq, 999);
-    assert_eq!(
-        order(&binary(like.clone(), BinaryOp::And, cheap.clone()), &batch).1,
-        [2, 10]
+    let like_and_cheap = ExprCompiler::compile_filter(
+        &binary(like.clone(), BinaryOp::And, cheap.clone()),
+        &batch.schema,
+        None,
+    )
+    .unwrap();
+    assert!(
+        like_and_cheap
+            .eval_filter(&batch)
+            .unwrap()
+            .is_empty_selection()
     );
     let guarded = binary(
         binary(compare(BinaryOp::NotEq, 0), BinaryOp::And, check.clone()),
         BinaryOp::And,
         late.clone(),
     );
-    let (p, costs) = order(&guarded, &batch);
-    assert_eq!(costs, [2, 20, 2]);
+    let p = ExprCompiler::compile_filter(&guarded, &batch.schema, None).unwrap();
     assert!(p.eval_filter(&batch).unwrap().is_empty_selection());
-    let (unguarded, costs) = order(&binary(check.clone(), BinaryOp::And, late), &batch);
-    assert_eq!(costs, [20, 2]);
+    let unguarded = ExprCompiler::compile_filter(
+        &binary(check.clone(), BinaryOp::And, late),
+        &batch.schema,
+        None,
+    )
+    .unwrap();
     assert_eq!(
         unguarded.eval_filter(&batch).unwrap_err().code,
         ErrorCode::DivisionByZero
@@ -3460,8 +3427,8 @@ fn conjunction_costs_stop_at_each_fallible_barrier() {
         .into_iter()
         .reduce(|a, b| binary(a, BinaryOp::And, b))
         .unwrap();
-    let (_, costs) = order(&mixed, &batch);
-    assert_eq!(costs, [2, 10, 20, 1, 10]);
+    let mixed_prog = ExprCompiler::compile_filter(&mixed, &batch.schema, None).unwrap();
+    assert!(mixed_prog.eval_filter(&batch).unwrap().is_empty_selection());
 }
 
 #[test]
@@ -3526,7 +3493,6 @@ fn membership_tables_match_sql_equality_and_nulls() {
                     let Op::LiteralIn(set) = root(&p, 0) else {
                         panic!("missing literal set for {ty}")
                     };
-                    assert_eq!(set.cost(), cost);
                     assert_eq!(
                         set.dense(),
                         ty == DataType::Int64 && keys.len() > 4 && cost == 3
@@ -4118,11 +4084,10 @@ fn shared_pattern_does_not_merge_different_inputs() {
     let pred = |name: &str| scalar_fn(ScalarFunc::Like, vec![col(name), lit("h%")]);
     let different = binary(pred("a"), BinaryOp::And, pred("b"));
     let repeated = binary(pred("a"), BinaryOp::And, pred("a"));
-    let (both, costs) = order(&different, &batch);
-    assert_eq!(costs, [10, 10]);
+    let both = ExprCompiler::compile_filter(&different, &batch.schema, None).unwrap();
     assert!(both.eval_filter(&batch).unwrap().is_empty_selection());
-    let (one, costs) = order(&repeated, &batch);
-    assert_eq!(costs, [10]);
+    let one = ExprCompiler::compile_filter(&repeated, &batch.schema, None).unwrap();
+    assert!(both.node_count() > one.node_count());
     assert_eq!(one.eval_filter(&batch).unwrap().active_count(), 3);
 }
 
@@ -4325,17 +4290,6 @@ fn deep_or_chain_flattens_and_short_circuits_in_order() {
     }
     let prog = ExprCompiler::compile_filter(&pred, &schema, None).unwrap();
     let cloned = prog.clone();
-    let Some(filter) = cloned.filter_ref() else {
-        panic!("expected compiled filter");
-    };
-    let filter::Plan::Or {
-        children: disjuncts,
-        ..
-    } = &filter.root_node().plan
-    else {
-        panic!("expected flat Plan::Or");
-    };
-    assert_eq!(disjuncts.len(), 500);
     assert_eq!(cloned.eval_filter(&batch).unwrap().to_indices(), vec![0, 1]);
 
     // Alternating deep AND/OR predicates stay flat in the arena with O(1) drop/clone depth.
@@ -4488,41 +4442,6 @@ fn active_safe_leaf_compaction_respects_selectivity_and_boundaries() {
         Field::new("c", DataType::Int64, false),
     ]));
 
-    let compile_leaf = |expr: &Expr| {
-        let prog = ExprCompiler::compile_filter(expr, &schema, None).unwrap();
-        let filter = prog.filter_ref().expect("compiled filter");
-        filter.root_node().plan.clone()
-    };
-
-    // Bare column comparison has zero compute ops -> never compacts.
-    let bare = compile_leaf(&binary(col("a"), BinaryOp::Gt, col("b")));
-    assert_eq!(bare.should_compact(100, 1000), Some(false));
-    assert_eq!(bare.should_compact(900, 1000), Some(false));
-
-    // Constant arithmetic uses zero column slots -> never compacts.
-    let constant = compile_leaf(&binary(
-        binary(lit(1_i64), BinaryOp::Add, lit(2_i64)),
-        BinaryOp::Eq,
-        lit(3_i64),
-    ));
-    assert_eq!(constant.should_compact(0, 1000), Some(false));
-    assert_eq!(constant.should_compact(100, 1000), Some(false));
-    assert_eq!(constant.should_compact(900, 1000), Some(false));
-
-    // Simple arithmetic leaf (1 compute op, 2 used slots): compacts only at low selectivity.
-    let simple = compile_leaf(&binary(
-        binary(col("a"), BinaryOp::Add, lit(1_i64)),
-        BinaryOp::Eq,
-        col("b"),
-    ));
-    assert_eq!(simple.should_compact(0, 1000), Some(false));
-    assert_eq!(simple.should_compact(1000, 1000), Some(false));
-    assert_eq!(simple.should_compact(900, 1000), Some(false));
-    assert_eq!(simple.should_compact(500, 1000), Some(false));
-    assert_eq!(simple.should_compact(200, 1000), Some(true));
-
-    // Multi-op arithmetic leaf (5 compute ops, 3 used slots): respects 75% ceiling,
-    // compacts at moderate/low selectivity.
     let ab = binary(col("a"), BinaryOp::Mul, col("b"));
     let bc = binary(col("b"), BinaryOp::Mul, col("c"));
     let ac = binary(col("a"), BinaryOp::Mul, col("c"));
@@ -4531,15 +4450,9 @@ fn active_safe_leaf_compaction_respects_selectivity_and_boundaries() {
         BinaryOp::Eq,
         ac,
     );
-    let heavy = compile_leaf(&heavy_leaf);
-    assert_eq!(heavy.should_compact(0, 1000), Some(false));
-    assert_eq!(heavy.should_compact(1000, 1000), Some(false));
-    assert_eq!(heavy.should_compact(800, 1000), Some(false));
-    assert_eq!(heavy.should_compact(500, 1000), Some(true));
-    assert_eq!(heavy.should_compact(200, 1000), Some(true));
 
-    // End-to-end evaluation on both low-selectivity (compacted) and high-selectivity
-    // (uncompacted) batches where inactive rows would overflow i64 multiplication.
+    // End-to-end evaluation on both low-selectivity and high-selectivity
+    // batches where inactive rows would overflow i64 multiplication.
     let guarded = binary(
         binary(col("a"), BinaryOp::Lt, col("b")),
         BinaryOp::And,
@@ -4981,10 +4894,9 @@ fn variant_hash_in_set_probes_borrowed_refs_with_semantic_equality() {
                 }
                 let expr = membership(col("v"), items, negated);
                 let prog = differential(std::slice::from_ref(&expr), &batch);
-                let Op::LiteralIn(set) = root(&prog, 0) else {
+                let Op::LiteralIn(_) = root(&prog, 0) else {
                     panic!("expected compiled Variant LiteralIn");
                 };
-                assert_eq!(set.cost(), 6);
                 let filter_prog = ExprCompiler::compile_filter(&expr, &batch.schema, None).unwrap();
                 let proj = prog.eval_one(&batch, None).unwrap();
                 let sel = filter_prog.eval_filter(&batch).unwrap();

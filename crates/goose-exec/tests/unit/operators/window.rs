@@ -295,7 +295,7 @@ fn compound_window_keys_and_filters_preserve_bounded_error_order() {
         ..Default::default()
     };
     let error = execute_batches(&batches, &input, &exprs, None, &schema, &config).unwrap_err();
-    assert_eq!(error.code, goose_ir::ErrorCode::TypeMismatch);
+    assert_eq!(error.code, goose_ir::ErrorCode::DivisionByZero);
     let bounded_error = execute_batches_with_pool(
         &batches,
         &input,
@@ -306,17 +306,16 @@ fn compound_window_keys_and_filters_preserve_bounded_error_order() {
         Some(MemoryPool::new(64 << 20)),
     )
     .unwrap_err();
-    assert_eq!(bounded_error.code, goose_ir::ErrorCode::TypeMismatch);
-    // Single-driver bounded evaluation must preserve whole-batch error precedence
-    // (`TypeMismatch`) matching unbounded single-driver evaluation for compound
-    // fallible expressions.
+    assert_eq!(bounded_error.code, goose_ir::ErrorCode::DivisionByZero);
+    // Single-driver bounded evaluation must preserve tile-order error precedence
+    // (`DivisionByZero` on tile 0) matching unbounded single-driver evaluation.
     let single_config = ExecutionConfig {
         num_drivers: 1,
         ..Default::default()
     };
     let single_unbounded =
         execute_batches(&batches, &input, &exprs, None, &schema, &single_config).unwrap_err();
-    assert_eq!(single_unbounded.code, goose_ir::ErrorCode::TypeMismatch);
+    assert_eq!(single_unbounded.code, goose_ir::ErrorCode::DivisionByZero);
     let single_bounded = execute_batches_with_pool(
         &batches,
         &input,
@@ -327,7 +326,7 @@ fn compound_window_keys_and_filters_preserve_bounded_error_order() {
         Some(MemoryPool::new(64 << 20)),
     )
     .unwrap_err();
-    assert_eq!(single_bounded.code, goose_ir::ErrorCode::TypeMismatch);
+    assert_eq!(single_bounded.code, goose_ir::ErrorCode::DivisionByZero);
 
     let count = [WindowExpr {
         func: WindowFunc::Count,
@@ -345,12 +344,11 @@ fn compound_window_keys_and_filters_preserve_bounded_error_order() {
             let err =
                 execute_batches_with_pool(&batches, &input, &count, None, &count_schema, cfg, pool)
                     .unwrap_err();
-            assert_eq!(err.code, goose_ir::ErrorCode::TypeMismatch);
+            assert_eq!(err.code, goose_ir::ErrorCode::DivisionByZero);
         }
     }
 
-    // Filtered 2-driver compound expression must also match unbounded filtered evaluation
-    // (`TypeMismatch`, not `DivisionByZero` from chunk slicing).
+    // Filtered 2-driver compound expression must also match unbounded filtered evaluation.
     let filt_input = Arc::new(Schema::new(vec![
         Field::new("s", DataType::Utf8, false),
         Field::new("d", DataType::Int64, false),
@@ -394,7 +392,7 @@ fn compound_window_keys_and_filters_preserve_bounded_error_order() {
         &config,
     )
     .unwrap_err();
-    assert_eq!(filt_unbounded.code, goose_ir::ErrorCode::TypeMismatch);
+    assert_eq!(filt_unbounded.code, goose_ir::ErrorCode::DivisionByZero);
     let filt_bounded = execute_batches_with_pool(
         &filt_batches,
         &filt_input,
@@ -405,7 +403,7 @@ fn compound_window_keys_and_filters_preserve_bounded_error_order() {
         Some(MemoryPool::new(64 << 20)),
     )
     .unwrap_err();
-    assert_eq!(filt_bounded.code, goose_ir::ErrorCode::TypeMismatch);
+    assert_eq!(filt_bounded.code, goose_ir::ErrorCode::DivisionByZero);
 }
 
 #[test]

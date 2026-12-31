@@ -254,7 +254,7 @@ pub(crate) unsafe fn eval_tile_masked_with_host(
         errors: TileErrors::default(),
     };
 
-    for inst in &program.insts {
+    for (pc, inst) in program.insts.iter().enumerate() {
         match *inst {
             LaneInst::LoadCol { dst, col_idx, ty } => {
                 let d = dst.0 as usize;
@@ -580,6 +580,30 @@ pub(crate) unsafe fn eval_tile_masked_with_host(
                 };
                 if eval_call_vector_fn(program, &mut ctx, env, cols, cur_slice, dst, call_idx) {
                     break;
+                }
+                let pc_u32 = pc as u32;
+                let spec = &program.host_calls[usize::from(call_idx)];
+                for arg in &spec.args {
+                    if arg.lane_ty == LaneType::Vector {
+                        let slot = program.vec_slot(arg.reg);
+                        if program.vec_slot_last_use[slot] == pc_u32 {
+                            env.vecs.retire_slot(slot);
+                        }
+                    }
+                }
+                if let crate::primitives::lane_ir::host_call::HostCallOp::TrySubprogram {
+                    captured,
+                    ..
+                } = &spec.op
+                {
+                    for &(reg, ty, _) in captured {
+                        if ty == LaneType::Vector {
+                            let slot = program.vec_slot(reg);
+                            if program.vec_slot_last_use[slot] == pc_u32 {
+                                env.vecs.retire_slot(slot);
+                            }
+                        }
+                    }
                 }
             }
         }

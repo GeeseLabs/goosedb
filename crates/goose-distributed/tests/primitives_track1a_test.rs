@@ -361,18 +361,7 @@ fn unqualified_scan_fuses_filter_project_and_grouping() {
             .filter_map(|s| s.strip_prefix("op "))
             .collect();
         // HashAggregate would also appear if the fused sink replayed its input.
-        assert_eq!(
-            ops,
-            [
-                "Filter 3",
-                "Project 2",
-                "Filter 3",
-                "Project 2",
-                "HashAggregate 2",
-                "FusedFilterProject 3",
-                "FusedPrimitivesAgg 3",
-            ]
-        );
+        assert_eq!(ops, ["FusedFilterProject 3", "FusedPrimitivesAgg 3"]);
         return;
     }
     assert!(
@@ -408,24 +397,18 @@ fn unqualified_scan_fuses_filter_project_and_grouping() {
     let batch = row_batch(&schema, &[values]);
     let source = MemoryTableSource::new("t", schema, vec![batch]);
     let tables = HashMap::from([("t".to_owned(), Arc::new(source) as Arc<dyn TableSource>)]);
-    for enabled in ["0", "1"] {
-        let _guard = GlobalContext::isolated()
-            .env("GOOSE_EXEC_PRIMITIVES", enabled)
-            .build()
-            .enter();
-        let cfg = ExecutionConfig::default().with_num_drivers(1);
-        let ctx = ExecutionContext::local(&cfg, &tables);
-        let (projected, _) = execute_physical_plan(input, &ctx).unwrap();
-        assert_eq!(
-            batches_to_rows(&projected),
-            vec![vec![ScalarValue::Int64(8)]; 2]
-        );
-        let (grouped, _) = execute_physical_plan(&plan, &ctx).unwrap();
-        assert_eq!(
-            batches_to_rows(&grouped),
-            vec![vec![ScalarValue::Int64(8), ScalarValue::Int64(2)]]
-        );
-    }
+    let cfg = ExecutionConfig::default().with_num_drivers(1);
+    let ctx = ExecutionContext::local(&cfg, &tables);
+    let (projected, _) = execute_physical_plan(input, &ctx).unwrap();
+    assert_eq!(
+        batches_to_rows(&projected),
+        vec![vec![ScalarValue::Int64(8)]; 2]
+    );
+    let (grouped, _) = execute_physical_plan(&plan, &ctx).unwrap();
+    assert_eq!(
+        batches_to_rows(&grouped),
+        vec![vec![ScalarValue::Int64(8), ScalarValue::Int64(2)]]
+    );
 }
 
 #[test]
@@ -437,7 +420,6 @@ fn fused_group_growth_replays_only_unconsumed_rows() {
         .with_batch_size(1024)
         .with_morsel_size(1024);
     let host = GlobalContext::isolated()
-        .env("GOOSE_EXEC_PRIMITIVES", "1")
         .env("GOOSE_FLOW_SAMPLE_MS", "10")
         .env("GOOSE_FLOW_SAMPLE_OUT", "discard")
         .build();

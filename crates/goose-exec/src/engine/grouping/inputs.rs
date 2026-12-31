@@ -31,7 +31,6 @@ use goose_vector::eval_memory::EvalScratchGuard;
 
 use crate::engine::steps::StreamStep;
 use crate::error::ExecError;
-use crate::expr_compile::case::guarded_value;
 use crate::expr_eval::KeyPrograms;
 use crate::expr_eval::eval_expr;
 use crate::memory_pool::MemoryPool;
@@ -41,6 +40,7 @@ use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::filtered::CompiledPredicate;
 use crate::operators::hash_agg::filtered::replay_selection;
 use crate::operators::project::ProjectOp;
+use crate::primitives::lane_ir::materializer::scatter_guarded_value as guarded_value;
 
 struct Guard {
     start: usize,

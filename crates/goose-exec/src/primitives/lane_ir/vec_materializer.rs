@@ -15,9 +15,14 @@
 //! Batch-level output materializer for [`crate::primitives::lane_ir::LaneType::Vector`]
 //! (`Utf8`, `Binary`, `Variant`, `Null`) projection slots across 64-lane tiles.
 
+use std::hash::BuildHasher;
+
 use goose_ir::DataType;
+use goose_ir::hash::TableHashState;
+use goose_ir::hash::TableMap;
 use goose_vector::BinaryViewBuilder;
 use goose_vector::StringViewBuilder;
+use goose_vector::VariantSlice;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
@@ -27,43 +32,110 @@ use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::lane_ir::host_call::TileVecValue;
 use crate::primitives::lane_ir::host_call::append_vec_lane_binary;
 use crate::primitives::lane_ir::host_call::append_vec_lane_utf8;
-use crate::primitives::lane_ir::host_call::append_vec_lane_variant;
+use crate::primitives::lane_ir::host_call::variant_lane_bytes;
 use crate::primitives::lane_ir::operators::TileRegView;
 
+const MAX_VARIANT_DEDUP_ENTRIES: usize = 4_096;
+
 enum VecOutBuilder {
-    Null,
     Utf8(StringViewBuilder),
     Binary(BinaryViewBuilder),
-    Variant(VariantVectorBuilder),
+    Variant {
+        builder: VariantVectorBuilder,
+        hasher: TableHashState,
+        dedup: TableMap<u64, VariantSlice>,
+    },
 }
 
 /// Monotone append-only materializer for variable-width and `Null` lane outputs.
 ///
-/// Works uniformly across dense batch projection, compacted filtered projection, and
-/// strictly-ascending sparse `SelectivityVector` projection.
+/// Lazily allocates its typed builder only when the first non-null lane arrives so all-NULL
+/// outputs materialize as zero-byte `Vector::Constant(Null)` without allocating view slabs.
+/// Tracks `eval_memory` bytes reserved by the underlying builders and releases them on `Drop`
+/// if evaluation aborts before [`Self::into_vector`] succeeds.
 pub(crate) struct VecMaterializer {
-    builder: VecOutBuilder,
+    data_type: DataType,
+    cap: usize,
+    builder: Option<VecOutBuilder>,
     cursor: usize,
+    reserved_bytes: usize,
+}
+
+impl Drop for VecMaterializer {
+    fn drop(&mut self) {
+        if self.reserved_bytes != 0 {
+            goose_vector::eval_memory::release_eval_bytes(self.reserved_bytes);
+            self.reserved_bytes = 0;
+        }
+    }
 }
 
 impl VecMaterializer {
     pub(crate) fn try_with_capacity(dt: &DataType, cap: usize) -> exn::Result<Self, ExecError> {
-        let builder = match dt {
-            DataType::Null => VecOutBuilder::Null,
-            DataType::Utf8 => VecOutBuilder::Utf8(
-                StringViewBuilder::try_with_capacity(cap).map_err(ExecError::from_vector)?,
-            ),
-            DataType::Binary => VecOutBuilder::Binary(
-                BinaryViewBuilder::try_with_capacity(cap).map_err(ExecError::from_vector)?,
-            ),
-            DataType::Variant => VecOutBuilder::Variant(
-                VariantVectorBuilder::try_with_capacity(cap).map_err(ExecError::from_vector)?,
-            ),
-            other => exn::bail!(ExecError::type_mismatch(format!(
-                "VecMaterializer only supports non-fixed types, got {other}"
-            ))),
-        };
-        Ok(Self { builder, cursor: 0 })
+        if !matches!(
+            dt,
+            DataType::Null | DataType::Utf8 | DataType::Binary | DataType::Variant
+        ) {
+            exn::bail!(ExecError::type_mismatch(format!(
+                "VecMaterializer only supports non-fixed types, got {dt}"
+            )));
+        }
+        Ok(Self {
+            data_type: dt.clone(),
+            cap,
+            builder: None,
+            cursor: 0,
+            reserved_bytes: 0,
+        })
+    }
+
+    fn ensure_builder(&mut self) -> exn::Result<&mut VecOutBuilder, ExecError> {
+        if self.builder.is_none() {
+            let cap = self.cap.max(self.cursor);
+            let before = goose_vector::eval_memory::held_bytes();
+            let built = match &self.data_type {
+                DataType::Utf8 => StringViewBuilder::try_with_capacity(cap)
+                    .map(VecOutBuilder::Utf8)
+                    .map_err(ExecError::from_vector),
+                DataType::Binary => BinaryViewBuilder::try_with_capacity(cap)
+                    .map(VecOutBuilder::Binary)
+                    .map_err(ExecError::from_vector),
+                DataType::Variant => VariantVectorBuilder::try_with_capacity(cap)
+                    .map(|builder| VecOutBuilder::Variant {
+                        builder,
+                        hasher: TableHashState::default(),
+                        dedup: TableMap::default(),
+                    })
+                    .map_err(ExecError::from_vector),
+                other => Err(exn::Exn::new(ExecError::type_mismatch(format!(
+                    "Unexpected non-null value for {other} vector materializer"
+                )))),
+            };
+            let after = goose_vector::eval_memory::held_bytes();
+            self.reserved_bytes = self
+                .reserved_bytes
+                .saturating_add(after.saturating_sub(before));
+            let mut b = built?;
+            match &mut b {
+                VecOutBuilder::Utf8(sb) => {
+                    for _ in 0..self.cursor {
+                        sb.append_null();
+                    }
+                }
+                VecOutBuilder::Binary(bb) => {
+                    for _ in 0..self.cursor {
+                        bb.append_null();
+                    }
+                }
+                VecOutBuilder::Variant { builder: vb, .. } => {
+                    for _ in 0..self.cursor {
+                        vb.append_null();
+                    }
+                }
+            }
+            self.builder = Some(b);
+        }
+        Ok(self.builder.as_mut().expect("initialized above"))
     }
 
     #[inline]
@@ -71,21 +143,22 @@ impl VecMaterializer {
         if count == 0 {
             return;
         }
-        match &mut self.builder {
-            VecOutBuilder::Null => {}
-            VecOutBuilder::Utf8(b) => {
-                for _ in 0..count {
-                    b.append_null();
+        if let Some(builder) = &mut self.builder {
+            match builder {
+                VecOutBuilder::Utf8(b) => {
+                    for _ in 0..count {
+                        b.append_null();
+                    }
                 }
-            }
-            VecOutBuilder::Binary(b) => {
-                for _ in 0..count {
-                    b.append_null();
+                VecOutBuilder::Binary(b) => {
+                    for _ in 0..count {
+                        b.append_null();
+                    }
                 }
-            }
-            VecOutBuilder::Variant(b) => {
-                for _ in 0..count {
-                    b.append_null();
+                VecOutBuilder::Variant { builder: b, .. } => {
+                    for _ in 0..count {
+                        b.append_null();
+                    }
                 }
             }
         }
@@ -99,16 +172,50 @@ impl VecMaterializer {
         lane: usize,
         is_valid: bool,
     ) -> exn::Result<(), ExecError> {
-        if !is_valid {
+        if !is_valid || self.data_type == DataType::Null {
             self.push_nulls(1);
             return Ok(());
         }
-        match &mut self.builder {
-            VecOutBuilder::Null => {}
-            VecOutBuilder::Utf8(b) => append_vec_lane_utf8(b, val, lane)?,
-            VecOutBuilder::Binary(b) => append_vec_lane_binary(b, val, lane)?,
-            VecOutBuilder::Variant(b) => append_vec_lane_variant(b, val, lane)?,
-        }
+        let _ = self.ensure_builder()?;
+        let before = goose_vector::eval_memory::held_bytes();
+        let res = match self.builder.as_mut().expect("initialized above") {
+            VecOutBuilder::Utf8(b) => append_vec_lane_utf8(b, val, lane),
+            VecOutBuilder::Binary(b) => append_vec_lane_binary(b, val, lane),
+            VecOutBuilder::Variant {
+                builder,
+                hasher,
+                dedup,
+            } => match variant_lane_bytes(val, lane)? {
+                Some(bytes) => {
+                    let hash = hasher.hash_one(bytes);
+                    if let Some(&slice) = dedup.get(&hash)
+                        && builder.slice_bytes(slice) == bytes
+                    {
+                        builder
+                            .try_append_slice(slice)
+                            .map_err(ExecError::from_vector)
+                    } else {
+                        builder
+                            .try_append_variant_bytes_slice(bytes)
+                            .map(|slice| {
+                                if dedup.len() < MAX_VARIANT_DEDUP_ENTRIES {
+                                    dedup.insert(hash, slice);
+                                }
+                            })
+                            .map_err(ExecError::from_vector)
+                    }
+                }
+                None => {
+                    builder.append_null();
+                    Ok(())
+                }
+            },
+        };
+        let after = goose_vector::eval_memory::held_bytes();
+        self.reserved_bytes = self
+            .reserved_bytes
+            .saturating_add(after.saturating_sub(before));
+        res?;
         self.cursor += 1;
         Ok(())
     }
@@ -189,13 +296,24 @@ impl VecMaterializer {
             self.push_nulls(len - self.cursor);
         }
         debug_assert_eq!(self.cursor, len);
-        Ok(match self.builder {
-            VecOutBuilder::Null => Vector::new_null(DataType::Null, len),
-            VecOutBuilder::Utf8(b) => Vector::Flat(b.finish()),
-            VecOutBuilder::Binary(b) => Vector::Flat(b.finish()),
-            VecOutBuilder::Variant(b) => {
-                Vector::Flat(b.try_finish().map_err(ExecError::from_vector)?)
-            }
-        })
+        let builder = self.builder.take();
+        let before = goose_vector::eval_memory::held_bytes();
+        let out = match builder {
+            None => Ok(Vector::new_null(self.data_type.clone(), len)),
+            Some(VecOutBuilder::Utf8(b)) => Ok(Vector::Flat(b.finish())),
+            Some(VecOutBuilder::Binary(b)) => Ok(Vector::Flat(b.finish())),
+            Some(VecOutBuilder::Variant { builder: b, .. }) => b
+                .try_finish()
+                .map(Vector::Flat)
+                .map_err(ExecError::from_vector),
+        };
+        let after = goose_vector::eval_memory::held_bytes();
+        self.reserved_bytes = self
+            .reserved_bytes
+            .saturating_add(after.saturating_sub(before));
+        let vec = out?;
+        // Ownership of retained `eval_memory` bytes transfers to the caller's EvalMemoryScope.
+        self.reserved_bytes = 0;
+        Ok(vec)
     }
 }

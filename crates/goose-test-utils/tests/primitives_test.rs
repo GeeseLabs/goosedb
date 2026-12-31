@@ -519,11 +519,7 @@ fn collect_rows(batches: &[RowVector]) -> Vec<Vec<ScalarValue>> {
     rows
 }
 
-fn run_sql_with_primitives(sql: &str, enabled: bool, drivers: usize) -> Vec<Vec<ScalarValue>> {
-    let global = goose_ir::GlobalContext::isolated()
-        .env("GOOSE_EXEC_PRIMITIVES", if enabled { "1" } else { "0" })
-        .build();
-    let _guard = global.enter();
+fn run_sql_with_drivers(sql: &str, drivers: usize) -> Vec<Vec<ScalarValue>> {
     let mut ctx = SessionContext::with_config(
         ExecutionConfig::default()
             .with_num_drivers(drivers)
@@ -531,7 +527,7 @@ fn run_sql_with_primitives(sql: &str, enabled: bool, drivers: usize) -> Vec<Vec<
     );
     let output = ctx
         .execute_etl_sql(sql)
-        .unwrap_or_else(|e| panic!("SQL failed (enabled={enabled}): {e:?}\n{sql}"));
+        .unwrap_or_else(|e| panic!("SQL failed (drivers={drivers}): {e:?}\n{sql}"));
     let SqlOutput::Rows { batches, .. } = output else {
         panic!("expected rows");
     };
@@ -542,11 +538,11 @@ fn run_sql_with_primitives(sql: &str, enabled: bool, drivers: usize) -> Vec<Vec<
 fn differential_tpch_22_queries_match_baseline_exactly() {
     for q in 1..=22 {
         let call = format!("CALL sample_query('tpch', {q})");
-        let base = run_sql_with_primitives(&call, false, 4);
-        let cand = run_sql_with_primitives(&call, true, 4);
+        let base = run_sql_with_drivers(&call, 1);
+        let cand = run_sql_with_drivers(&call, 4);
         assert_eq!(
             cand, base,
-            "TPC-H Q{q:02} differed between primitives=1 and primitives=0"
+            "TPC-H Q{q:02} differed between 4-driver and 1-driver execution"
         );
     }
 }
@@ -586,8 +582,8 @@ fn differential_filter_project_agg_edge_cases_and_long_string_fallback() {
          GROUP BY flag, status ORDER BY flag, status",
     ];
     for sql in queries {
-        let base = run_sql_with_primitives(sql, false, 2);
-        let cand = run_sql_with_primitives(sql, true, 2);
+        let base = run_sql_with_drivers(sql, 1);
+        let cand = run_sql_with_drivers(sql, 2);
         assert_eq!(cand, base, "Mismatch on query: {sql}");
     }
 }
@@ -599,29 +595,25 @@ fn tight_memory_pool_spill_fallback_matches_baseline() {
                WHERE i >= 100 \
                GROUP BY (i % 5000) \
                ORDER BY k";
-    let run_tight = |enabled: bool| -> Vec<Vec<ScalarValue>> {
-        let global = goose_ir::GlobalContext::isolated()
-            .env("GOOSE_EXEC_PRIMITIVES", if enabled { "1" } else { "0" })
-            .build();
-        let _guard = global.enter();
+    let run_with_limit = |limit: Option<usize>| -> Vec<Vec<ScalarValue>> {
         let spill_dir = tempfile::tempdir().unwrap();
         let mut ctx = SessionContext::with_config(
             ExecutionConfig::default()
                 .with_num_drivers(2)
                 .with_morsel_size(512)
-                .with_memory_limit_bytes(Some(384 * 1024)),
+                .with_memory_limit_bytes(limit),
         )
         .with_spill_dir(spill_dir.path());
         let output = ctx
             .execute_etl_sql(sql)
-            .unwrap_or_else(|e| panic!("Spill query failed (enabled={enabled}): {e:?}"));
+            .unwrap_or_else(|e| panic!("Spill query failed (limit={limit:?}): {e:?}"));
         let SqlOutput::Rows { batches, .. } = output else {
             panic!("expected rows");
         };
         collect_rows(&batches)
     };
-    let base = run_tight(false);
-    let cand = run_tight(true);
+    let base = run_with_limit(None);
+    let cand = run_with_limit(Some(384 * 1024));
     assert_eq!(cand.len(), 5000);
     assert_eq!(cand, base);
 }
@@ -783,9 +775,10 @@ fn case_and_or_dead_branch_errors_are_masked() {
          WHERE x = 0 OR (100 / x) > 5",
     ];
     for sql in queries {
-        let base = run_sql_with_primitives(sql, false, 2);
-        let cand = run_sql_with_primitives(sql, true, 2);
+        let base = run_sql_with_drivers(sql, 1);
+        let cand = run_sql_with_drivers(sql, 2);
         assert_eq!(cand, base, "Dead-branch guard mismatch on: {sql}");
+        assert!(!base.is_empty(), "Expected non-empty result on: {sql}");
     }
 }
 
@@ -912,8 +905,8 @@ fn float32_keys_const_str_lane0_float_div_zero_and_utf8_alias_swap() {
          HAVING SUM(i) > 100000 ORDER BY k, b LIMIT 50",
     ];
     for sql in queries {
-        let base = run_sql_with_primitives(sql, false, 4);
-        let cand = run_sql_with_primitives(sql, true, 4);
+        let base = run_sql_with_drivers(sql, 1);
+        let cand = run_sql_with_drivers(sql, 4);
         assert_eq!(cand, base, "Regression mismatch on: {sql}");
     }
 }

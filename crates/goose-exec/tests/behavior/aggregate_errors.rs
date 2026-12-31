@@ -54,71 +54,68 @@ fn fused_aggregate_reports_live_errors_in_tile_order() {
     let x = col_ref(schema.field(0));
     let quotient = sum(binary(x.clone() + lit(1_i64), BinaryOp::IntDiv, x.clone()));
 
-    let check_plan =
-        |aggs: &[Expr], zero: usize, max: usize, batch_size, filter: Option<Expr>, expected| {
-            let mut values = vec![ScalarValue::Int64(1); zero.max(max) + 1];
-            values[zero] = ScalarValue::Int64(0);
-            values[max] = ScalarValue::Int64(i64::MAX);
-            let mut keep = vec![ScalarValue::Boolean(true); values.len()];
-            keep[zero] = ScalarValue::Null(DataType::Boolean);
-            keep[max] = ScalarValue::Boolean(false);
-            let batch = make_batch(&schema, vec![values, keep]);
-            let source = MemoryTableSource::new("t", schema.clone(), vec![batch]);
-            let tables =
-                HashMap::from([("t".to_owned(), Arc::new(source) as Arc<dyn TableSource>)]);
-            let mut input = PhysicalPlan::Scan {
-                spec: TableScanSpec::new("t", schema.clone()),
-            };
-            if let Some(predicate) = filter {
-                input = PhysicalPlan::Filter {
-                    input: Box::new(input),
-                    predicate,
-                };
-            }
-            let output = Schema::from_fields(
-                aggs.iter()
-                    .enumerate()
-                    .map(|(i, agg)| Field::nullable(format!("s{i}"), agg.get_type())),
-            );
-            let plan = PhysicalPlan::HashAgg {
-                input: Box::new(input),
-                group_exprs: vec![],
-                aggr_exprs: aggs.to_vec(),
-                default_groups: vec![],
-                default_key_positions: vec![],
-                mode: HashAggMode::Single,
-                schema: output,
-            };
-            let run = |enabled: &str, size| {
-                let _guard = GlobalContext::isolated()
-                    .env("GOOSE_EXEC_PRIMITIVES", enabled)
-                    .build()
-                    .enter();
-                let config = ExecutionConfig::default()
-                    .with_num_drivers(1)
-                    .with_batch_size(size);
-                let ctx = ExecutionContext::local(&config, &tables);
-                execute_physical_plan(&plan, &ctx)
-                    .map(|(batches, _)| batches[0].get_row(0)[0].clone())
-                    .map_err(|err| err.code)
-            };
-            assert_eq!(run("0", batch_size), expected);
-            // Only a fault on a different live row can change the result.
-            // An ordinary driver fed a tile at a time is an independent
-            // witness for the error, including the same filters and guards.
-            let reference = if expected.is_err() && batch_size > TILE_LANES {
-                let tiled = run("0", TILE_LANES);
-                assert!(tiled.is_err());
-                tiled
-            } else {
-                expected
-            };
-            assert_eq!(
-                run("1", batch_size),
-                reference,
-                "zero={zero} max={max} batch_size={batch_size}"
-            );
+    let check_plan = |aggs: &[Expr],
+                      zero: usize,
+                      max: usize,
+                      batch_size,
+                      filter: Option<Expr>,
+                      expected: Result<ScalarValue, ErrorCode>| {
+        let mut values = vec![ScalarValue::Int64(1); zero.max(max) + 1];
+        values[zero] = ScalarValue::Int64(0);
+        values[max] = ScalarValue::Int64(i64::MAX);
+        let mut keep = vec![ScalarValue::Boolean(true); values.len()];
+        keep[zero] = ScalarValue::Null(DataType::Boolean);
+        keep[max] = ScalarValue::Boolean(false);
+        let batch = make_batch(&schema, vec![values, keep]);
+        let source = MemoryTableSource::new("t", schema.clone(), vec![batch]);
+        let tables = HashMap::from([("t".to_owned(), Arc::new(source) as Arc<dyn TableSource>)]);
+        let mut input = PhysicalPlan::Scan {
+            spec: TableScanSpec::new("t", schema.clone()),
         };
+        if let Some(predicate) = filter {
+            input = PhysicalPlan::Filter {
+                input: Box::new(input),
+                predicate,
+            };
+        }
+        let output = Schema::from_fields(
+            aggs.iter()
+                .enumerate()
+                .map(|(i, agg)| Field::nullable(format!("s{i}"), agg.get_type())),
+        );
+        let plan = PhysicalPlan::HashAgg {
+            input: Box::new(input),
+            group_exprs: vec![],
+            aggr_exprs: aggs.to_vec(),
+            default_groups: vec![],
+            default_key_positions: vec![],
+            mode: HashAggMode::Single,
+            schema: output,
+        };
+        let run = |size| {
+            let config = ExecutionConfig::default()
+                .with_num_drivers(1)
+                .with_batch_size(size);
+            let ctx = ExecutionContext::local(&config, &tables);
+            execute_physical_plan(&plan, &ctx)
+                .map(|(batches, _)| batches[0].get_row(0)[0].clone())
+                .map_err(|err| err.code)
+        };
+        // On tiled execution, an earlier tile's fault wins before a later tile's fault.
+        // Feed a single tile at a time as an independent witness when `batch_size > TILE_LANES`.
+        let reference = if expected.is_err() && batch_size > TILE_LANES {
+            let tiled = run(TILE_LANES);
+            assert!(tiled.is_err());
+            tiled
+        } else {
+            expected
+        };
+        assert_eq!(
+            run(batch_size),
+            reference,
+            "zero={zero} max={max} batch_size={batch_size}"
+        );
+    };
 
     let check = |agg: &Expr, zero, max, batch_size, filter, expected| {
         check_plan(
@@ -267,18 +264,8 @@ fn inline_key_fallback_checks_arguments_before_serializing_partial_sums() {
             mode: HashAggMode::Single,
             schema: output.clone(),
         };
-        for enabled in ["0", "1"] {
-            let _guard = GlobalContext::isolated()
-                .env("GOOSE_EXEC_PRIMITIVES", enabled)
-                .build()
-                .enter();
-            let err = execute_physical_plan(&plan, &ctx).unwrap_err();
-            assert_eq!(
-                err.code,
-                ErrorCode::DivisionByZero,
-                "key={key}, primitives={enabled}"
-            );
-        }
+        let err = execute_physical_plan(&plan, &ctx).unwrap_err();
+        assert_eq!(err.code, ErrorCode::DivisionByZero, "key={key}");
     }
 }
 

@@ -123,12 +123,6 @@ fn decimal_try_cast_checks_the_input_contract_before_reusing_a_register() {
         0.0,
         OperatorMetrics::new_arc(),
     );
-    for enabled in ["0", "1"] {
-        let _guard = goose_ir::GlobalContext::isolated()
-            .env("GOOSE_EXEC_PRIMITIVES", enabled)
-            .build()
-            .enter();
-        let out = op.process(batch.clone()).unwrap().unwrap();
-        assert!(out.active_indices().eq([0]));
-    }
+    let out = op.process(batch).unwrap().unwrap();
+    assert!(out.active_indices().eq([0]));
 }

@@ -654,9 +654,12 @@ mod spill_tests {
                 num_drivers: 2,
                 ..Default::default()
             };
-            for keys in [
-                vec![cast.clone(), div.clone()],
-                vec![goose_ir::binary(cast, goose_ir::BinaryOp::Add, div)],
+            for (keys, expected_code) in [
+                (vec![cast.clone(), div.clone()], code),
+                (
+                    vec![goose_ir::binary(cast, goose_ir::BinaryOp::Add, div)],
+                    ErrorCode::DivisionByZero,
+                ),
             ] {
                 let mut expr = window(WindowFunc::RowNumber, vec![], None, None, DataType::Int64);
                 expr.partition_by = keys;
@@ -665,7 +668,7 @@ mod spill_tests {
                 let schema = Arc::new(stage_schema(&exprs, None, &input));
                 let expected =
                     execute_batches(&batches, &input, &exprs, None, &schema, &config).unwrap_err();
-                assert_eq!(expected.code, code);
+                assert_eq!(expected.code, expected_code);
                 let pool = MemoryPool::new(3 * cap);
                 let runtime = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
                 let metrics = OperatorMetrics::new_arc();

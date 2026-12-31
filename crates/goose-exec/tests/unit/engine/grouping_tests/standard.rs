@@ -563,38 +563,33 @@ fn streaming_distinct_matches_serial_with_nulls_global_empty_having_and_spill() 
 
     const LIMIT: usize = 256 * 1024;
     let spill_dir = tempfile::tempdir().unwrap();
-    for primitives in ["0", "1"] {
-        let host = GlobalContext::isolated()
-            .independent_runtime()
-            .parallelism(4)
-            .env("GOOSE_EXEC_PRIMITIVES", primitives)
-            .build();
-        let _guard = host.enter();
-        for drivers in [1, 4] {
-            for limit in [None, Some(LIMIT)] {
-                let cfg = ExecutionConfig::for_host(&host)
-                    .with_num_drivers(drivers)
-                    .with_batch_size(256)
-                    .with_memory_limit_bytes(limit);
-                let pool =
-                    goose_exec::MemoryPool::for_host(limit.unwrap_or(usize::MAX), host.clone());
-                let mut ctx =
-                    ExecutionContext::local(&cfg, &catalog).with_memory_pool(pool.clone());
-                if limit.is_some() {
-                    ctx = ctx.with_spill_runtime(Arc::new(goose_io::DiskSpillRuntime::new(
-                        spill_dir.path(),
-                    )));
-                }
-                let actual = collect_sorted(&filtered_plan, &ctx);
-                let case = format!("primitives={primitives}, drivers={drivers}, limit={limit:?}");
-                compare_rows(&filtered_rows, &actual, &ResultPolicy::ordered())
-                    .unwrap_or_else(|err| panic!("{case}: {err}"));
-                if let Some(runtime) = &ctx.spill_runtime {
-                    assert!(runtime.bytes_spilled() > 0, "{case}");
-                    assert!(pool.peak_bytes() <= LIMIT, "{case}");
-                }
-                assert_eq!(pool.reserved_bytes(), 0, "{case}");
+    let host = GlobalContext::isolated()
+        .independent_runtime()
+        .parallelism(4)
+        .build();
+    let _guard = host.enter();
+    for drivers in [1, 4] {
+        for limit in [None, Some(LIMIT)] {
+            let cfg = ExecutionConfig::for_host(&host)
+                .with_num_drivers(drivers)
+                .with_batch_size(256)
+                .with_memory_limit_bytes(limit);
+            let pool = goose_exec::MemoryPool::for_host(limit.unwrap_or(usize::MAX), host.clone());
+            let mut ctx = ExecutionContext::local(&cfg, &catalog).with_memory_pool(pool.clone());
+            if limit.is_some() {
+                ctx = ctx.with_spill_runtime(Arc::new(goose_io::DiskSpillRuntime::new(
+                    spill_dir.path(),
+                )));
             }
+            let actual = collect_sorted(&filtered_plan, &ctx);
+            let case = format!("drivers={drivers}, limit={limit:?}");
+            compare_rows(&filtered_rows, &actual, &ResultPolicy::ordered())
+                .unwrap_or_else(|err| panic!("{case}: {err}"));
+            if let Some(runtime) = &ctx.spill_runtime {
+                assert!(runtime.bytes_spilled() > 0, "{case}");
+                assert!(pool.peak_bytes() <= LIMIT, "{case}");
+            }
+            assert_eq!(pool.reserved_bytes(), 0, "{case}");
         }
     }
 

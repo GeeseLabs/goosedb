@@ -32,7 +32,6 @@ use goose_io::DiskSpillRuntime;
 use goose_ir::BinaryOp;
 use goose_ir::DataType as D;
 use goose_ir::Field;
-use goose_ir::GlobalContext;
 use goose_ir::JoinType;
 use goose_ir::ScalarValue as V;
 use goose_ir::Schema;
@@ -85,10 +84,6 @@ fn sql(ctx: &SessionContext, query: &str, limit: usize) -> (Vec<Vec<V>>, Executi
 
 #[test]
 fn decimal_cast_rounds_once() {
-    let global = GlobalContext::isolated()
-        .env("GOOSE_EXEC_PRIMITIVES", "1")
-        .build();
-    let _guard = global.enter();
     for (raw, scale) in [
         (-5_629_499_534_213_119_375_i128, 4),
         (1, 30),
@@ -170,21 +165,15 @@ fn selected_tiles_mask_division_and_overflow() {
         let expected: Vec<_> = (0..n)
             .filter(|&i| mask[i] && i % 5 != 0 && i % 3 == 1)
             .collect();
-        for enabled in ["0", "1"] {
-            let global = GlobalContext::isolated()
-                .env("GOOSE_EXEC_PRIMITIVES", enabled)
-                .build();
-            let _guard = global.enter();
-            let filtered = filter.process(selected.clone()).unwrap().unwrap();
-            assert_eq!(filtered.active_indices().collect::<Vec<_>>(), expected);
-            let out = project.process(filtered).unwrap();
-            assert_eq!(out.active_rows(), expected.len());
-            for i in out.active_indices() {
-                assert_eq!(
-                    out.get_row(i),
-                    [V::Float64(exact), V::Int64(3), V::Int64(8)]
-                );
-            }
+        let filtered = filter.process(selected).unwrap().unwrap();
+        assert_eq!(filtered.active_indices().collect::<Vec<_>>(), expected);
+        let out = project.process(filtered).unwrap();
+        assert_eq!(out.active_rows(), expected.len());
+        for i in out.active_indices() {
+            assert_eq!(
+                out.get_row(i),
+                [V::Float64(exact), V::Int64(3), V::Int64(8)]
+            );
         }
     }
 }

@@ -16,8 +16,12 @@
 //! `k`-row [`Vector`]s, plus standalone host kernel helpers (`ScalarFn`, `InList`,
 //! `NullIfValidity`).
 
+use std::hash::BuildHasher;
+
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
+use goose_ir::hash::TableHashState;
+use goose_ir::hash::TableMap;
 use goose_vector::AlignedBuffer;
 use goose_vector::BinaryViewBuilder;
 use goose_vector::Bitmap;
@@ -25,6 +29,7 @@ use goose_vector::DecodedRow;
 use goose_vector::FlatVector;
 use goose_vector::SelectivityVector;
 use goose_vector::StringViewBuilder;
+use goose_vector::VariantSlice;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
@@ -147,29 +152,21 @@ pub(crate) fn append_vec_lane_binary(
     Ok(())
 }
 
-/// Appends one decoded Variant value from `TileVecValue` into a `VariantVectorBuilder`.
-pub(crate) fn append_vec_lane_variant(
-    builder: &mut VariantVectorBuilder,
+/// Borrows the raw Variant payload bytes at `lane` in `val`, or `None` for NULL.
+pub(crate) fn variant_lane_bytes(
     val: &TileVecValue,
     lane: usize,
-) -> exn::Result<(), ExecError> {
+) -> exn::Result<Option<&[u8]>, ExecError> {
     match val.decoded_at(lane) {
         Some(DecodedRow::Flat(FlatVector::Variant { slices, arena, .. }, r)) => {
-            builder
-                .try_append_variant_bytes(slices[r].as_bytes(arena.as_slice()))
-                .map_err(ExecError::from_vector)?;
+            Ok(Some(slices[r].as_bytes(arena.as_slice())))
         }
-        Some(DecodedRow::Constant(ScalarValue::Variant(v))) => {
-            builder
-                .try_append_variant_bytes(v.as_bytes())
-                .map_err(ExecError::from_vector)?;
-        }
-        None => builder.append_null(),
+        Some(DecodedRow::Constant(ScalarValue::Variant(v))) => Ok(Some(v.as_bytes())),
+        None => Ok(None),
         _ => exn::bail!(ExecError::type_mismatch(
             "Expected Variant value in vector lane register"
         )),
     }
-    Ok(())
 }
 
 pub(crate) fn build_merged_vec<'a>(
@@ -207,9 +204,28 @@ pub(crate) fn build_merged_vec<'a>(
         DataType::Variant => {
             let mut builder =
                 VariantVectorBuilder::try_with_capacity(k).map_err(ExecError::from_vector)?;
+            let hasher = TableHashState::default();
+            let mut dedup: TableMap<u64, VariantSlice> = TableMap::default();
             for i in 0..k {
                 if let Some((src, l)) = pick(i) {
-                    append_vec_lane_variant(&mut builder, src, l)?;
+                    match variant_lane_bytes(src, l)? {
+                        Some(bytes) => {
+                            let hash = hasher.hash_one(bytes);
+                            if let Some(&slice) = dedup.get(&hash)
+                                && builder.slice_bytes(slice) == bytes
+                            {
+                                builder
+                                    .try_append_slice(slice)
+                                    .map_err(ExecError::from_vector)?;
+                            } else {
+                                let slice = builder
+                                    .try_append_variant_bytes_slice(bytes)
+                                    .map_err(ExecError::from_vector)?;
+                                dedup.insert(hash, slice);
+                            }
+                        }
+                        None => builder.append_null(),
+                    }
                 } else {
                     builder.append_null();
                 }

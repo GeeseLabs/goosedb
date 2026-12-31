@@ -28,11 +28,9 @@ use goose_ir::types::canonical_f32_bits;
 use goose_ir::types::canonical_f64_bits;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
-use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
-use crate::expr_compile::eval;
 use crate::primitives::open_addr::EMPTY_SLOT;
 use crate::primitives::open_addr::next_capacity;
 use crate::primitives::open_addr::probe_slot;
@@ -272,23 +270,6 @@ pub fn boolean(len: usize, mut at: impl FnMut(usize) -> Option<bool>) -> Vector 
     })
 }
 
-pub fn selected(
-    len: usize,
-    active: Option<&SelectivityVector>,
-    mut at: impl FnMut(usize) -> bool,
-) -> SelectivityVector {
-    let mut bits = MutableBitmap::new_all_unset(len);
-    for row in active
-        .unwrap_or(&SelectivityVector::all(len))
-        .iter_selected()
-    {
-        if at(row) {
-            bits.set(row);
-        }
-    }
-    SelectivityVector::from_bitmap(bits.freeze())
-}
-
 impl CompiledInSet {
     pub fn approx_memory_bytes(&self) -> usize {
         match &self.keys {
@@ -346,15 +327,6 @@ impl CompiledInSet {
         })
     }
 
-    pub fn cost(&self) -> usize {
-        match self.keys {
-            Storage::Number(Lookup::Hash(_))
-            | Storage::Bytes(Lookup::Hash(_))
-            | Storage::Variant(VariantLookup::Hash { .. }) => 6,
-            _ => 3,
-        }
-    }
-
     #[cfg(feature = "test-utils")]
     pub fn dense(&self) -> bool {
         matches!(self.keys, Storage::DenseBitset { .. })
@@ -369,36 +341,6 @@ impl CompiledInSet {
             goose_vector::DecodedRow::Constant(sv) => self.keys.scalar(sv),
         };
         (found || !self.has_null).then_some(found != self.negated)
-    }
-
-    pub(crate) fn projection_workspace(
-        &self,
-        input: &Vector,
-        active: Option<&SelectivityVector>,
-    ) -> usize {
-        if input.is_empty() || active.is_some_and(SelectivityVector::is_empty_selection) {
-            return 0;
-        }
-        let masked = active.is_some_and(|m| !m.is_all_selected());
-        if self.empty {
-            return eval::bitmap_bytes(input.len()) * usize::from(masked);
-        }
-        match input {
-            Vector::Dictionary(d) if d.values.len() < input.len() => {
-                let mut bytes = 0usize;
-                if masked && d.nulls.is_some() {
-                    bytes = bytes.saturating_add(eval::bitmap_bytes(input.len()));
-                }
-                let dict_bits = eval::bitmap_bytes(d.values.len());
-                // Used-code mask plus Boolean values and validity for the flat dictionary entries.
-                bytes.saturating_add(dict_bits.saturating_mul(3))
-            }
-            Vector::Constant(_) => {
-                let bits = eval::bitmap_bytes(input.len());
-                bits * usize::from(masked && !input.is_empty() && self.probe(input, 0).is_some())
-            }
-            _ => 2 * eval::bitmap_bytes(input.len()),
-        }
     }
 
     pub fn eval_vector(&self, input: &Vector, active: Option<&SelectivityVector>) -> Vector {
@@ -435,64 +377,6 @@ impl CompiledInSet {
                 None
             }
         })
-    }
-
-    pub(crate) fn filter_workspace(&self, input: &Vector) -> usize {
-        let mut bytes = eval::bitmap_bytes(input.len());
-        if self.empty || (self.negated && self.has_null) {
-            return bytes;
-        }
-        if let Vector::Dictionary(d) = input
-            && d.values.len() < input.len()
-        {
-            // The used-code mask and the result for those entries overlap the expanded selection.
-            bytes = bytes.saturating_add(2 * eval::bitmap_bytes(d.values.len()));
-        }
-        bytes
-    }
-
-    pub fn eval_filter(
-        &self,
-        input: &Vector,
-        active: Option<&SelectivityVector>,
-    ) -> SelectivityVector {
-        let len = input.len();
-        if self.negated && self.has_null
-            || len == 0
-            || active.is_some_and(SelectivityVector::is_empty_selection)
-        {
-            return SelectivityVector::empty(len);
-        }
-        if self.empty {
-            return if self.negated {
-                active
-                    .cloned()
-                    .unwrap_or_else(|| SelectivityVector::all(len))
-            } else {
-                SelectivityVector::empty(len)
-            };
-        }
-        if let Vector::Constant(_) = input {
-            return if self.probe(input, 0) == Some(true) {
-                active
-                    .cloned()
-                    .unwrap_or_else(|| SelectivityVector::all(len))
-            } else {
-                SelectivityVector::empty(len)
-            };
-        }
-        if let Vector::Dictionary(d) = input
-            && d.values.len() < len
-        {
-            let (_, used) = d.active_codes(active.and_then(SelectivityVector::bitmap));
-            let values_vec = d.values.to_vector();
-            let hits = self.eval_filter(&values_vec, Some(&SelectivityVector::from_bitmap(used)));
-            return selected(len, active, |r| {
-                d.nulls.as_ref().is_none_or(|m| m.is_set(r))
-                    && hits.is_selected(d.indices[r] as usize)
-            });
-        }
-        selected(len, active, |r| self.probe(input, r) == Some(true))
     }
 }
 
@@ -666,23 +550,7 @@ impl CompiledShortPrefix {
         })
     }
 
-    pub fn eval_vector(&self, batch: &RowVector) -> Option<Vector> {
-        self.eval_input(batch.column(self.slot))
-    }
-
     pub(crate) fn eval_input(&self, input: &Vector) -> Option<Vector> {
         Some(boolean(input.len(), self.probe(input)?))
-    }
-
-    pub(crate) fn eval_filter_input(
-        &self,
-        input: &Vector,
-        active: Option<&SelectivityVector>,
-    ) -> Option<SelectivityVector> {
-        if self.negated && self.has_null {
-            return Some(SelectivityVector::empty(input.len()));
-        }
-        let probe = self.probe(input)?;
-        Some(selected(input.len(), active, |r| probe(r) == Some(true)))
     }
 }

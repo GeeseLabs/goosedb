@@ -804,9 +804,7 @@ mod chain {
     }
 
     fn run<const FUSED: bool>(bencher: Bencher, shape: ChainShape) {
-        let host = GlobalContext::isolated()
-            .env("GOOSE_EXEC_PRIMITIVES", "1")
-            .build();
+        let host = GlobalContext::isolated().build();
         let _guard = host.enter();
         let batch = make_batch(default_rows());
         let rows = batch.num_rows;

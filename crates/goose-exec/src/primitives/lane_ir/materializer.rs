@@ -16,10 +16,15 @@
 //! projection slots (both fixed-width and non-fixed `LaneType::Vector` columns).
 
 use goose_ir::DataType;
+use goose_ir::ScalarValue;
 use goose_vector::AlignedBuffer;
+use goose_vector::BinaryViewBuilder;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
+use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
+use goose_vector::StringViewBuilder;
+use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 use goose_vector::eval_memory::EvalScratchGuard;
 
@@ -158,7 +163,7 @@ enum LaneOutBuf {
         precision: u8,
         scale: i8,
     },
-    Vec(VecMaterializer),
+    Vec(Box<VecMaterializer>),
 }
 
 /// Unified typed output buffer supporting dense full-batch projection, sparse scatter projection,
@@ -175,9 +180,29 @@ pub(crate) struct LaneMaterializer {
 impl LaneMaterializer {
     /// Pre-size fixed-width output buffers before sparse random-index writes.
     /// `VecMaterializer` appends strictly-ascending sparse indices on demand.
-    pub(crate) fn pad_sparse_init(&mut self, rows: usize) {
+    pub(crate) fn pad_sparse_init(&mut self, rows: usize, has_gaps: bool) {
         if matches!(self.buf, LaneOutBuf::Vec(_)) {
             return;
+        }
+        if has_gaps && self.valid.is_none() {
+            self.valid = Some(MutableBuffer::<u64>::zeroed(self.max_words));
+        }
+        self.pad_to(rows);
+    }
+
+    /// Initialize holes in an output that preserves the input row positions, marking the
+    /// skipped range `out_pos..rows` as NULL in the validity bitmap.
+    pub(crate) fn pad_to_masked(&mut self, out_pos: usize, rows: usize) {
+        if !matches!(self.buf, LaneOutBuf::Vec(_)) && rows > out_pos && self.valid.is_none() {
+            let mut buf = MutableBuffer::<u64>::zeroed(self.max_words);
+            let slice = buf.as_mut_slice();
+            let full_words = out_pos >> 6;
+            let rem_bits = out_pos & 63;
+            slice[..full_words].fill(u64::MAX);
+            if rem_bits != 0 {
+                slice[full_words] = (1u64 << rem_bits) - 1;
+            }
+            self.valid = Some(buf);
         }
         self.pad_to(rows);
     }
@@ -226,7 +251,7 @@ impl LaneMaterializer {
                 scale,
             },
             DataType::Utf8 | DataType::Binary | DataType::Variant | DataType::Null => {
-                LaneOutBuf::Vec(VecMaterializer::try_with_capacity(dt, cap)?)
+                LaneOutBuf::Vec(Box::new(VecMaterializer::try_with_capacity(dt, cap)?))
             }
             _ => unreachable!("checked by supports_lane_materialization"),
         };
@@ -251,6 +276,45 @@ impl LaneMaterializer {
     #[inline]
     pub(crate) fn set_reserved_bytes(&mut self, bytes: usize) {
         self.reserved_bytes = bytes;
+    }
+
+    #[inline]
+    pub(crate) fn is_all_null(&self, len: usize) -> bool {
+        if matches!(self.buf, LaneOutBuf::Vec(_)) || len == 0 {
+            return false;
+        }
+        let words = len.div_ceil(TILE_LANES);
+        self.valid
+            .as_ref()
+            .is_some_and(|v| v.as_slice()[..words].iter().all(|&w| w == 0))
+    }
+
+    /// Actual retained backing allocation bytes for fixed-width buffers (`0` for `VecMaterializer`,
+    /// which self-meters into `eval_memory`, and `0` when an all-NULL output collapses to a
+    /// constant NULL vector).
+    #[inline]
+    pub(crate) fn fixed_retained_bytes(
+        &self,
+        dt: &DataType,
+        len: usize,
+        non_null_inactive: Option<bool>,
+    ) -> usize {
+        if matches!(self.buf, LaneOutBuf::Vec(_)) {
+            return 0;
+        }
+        if non_null_inactive.is_some() {
+            return Self::fixed_value_bytes(dt, len);
+        }
+        if self.is_all_null(len) {
+            return 0;
+        }
+        let mut bytes = Self::fixed_value_bytes(dt, len);
+        if self.valid.is_some() {
+            bytes = bytes.saturating_add(MutableBuffer::<u64>::allocation_bytes_for_capacity(
+                len.div_ceil(TILE_LANES),
+            ));
+        }
+        bytes
     }
 
     fn grow_buf_to(&mut self, new_cap: usize) {
@@ -351,8 +415,10 @@ impl LaneMaterializer {
         let src_hi = &regs.hi[reg];
         let vmask = regs.valid[reg] & mask;
         let full_64 = lanes.is_none();
+        let all_appended_valid =
+            (vmask.count_ones() as usize) == lanes.map_or(TILE_LANES, <[u8]>::len);
 
-        if self.valid.is_some() || vmask != mask {
+        if self.valid.is_some() || !all_appended_valid {
             let valid = self.valid.get_or_insert_with(|| {
                 let mut buf = MutableBuffer::<u64>::zeroed(self.max_words);
                 let slice = buf.as_mut_slice();
@@ -585,6 +651,47 @@ impl LaneMaterializer {
         Ok(())
     }
 
+    pub(crate) fn into_vector_with_inactive(
+        self,
+        len: usize,
+        dt: &DataType,
+        non_null_inactive: Option<bool>,
+    ) -> exn::Result<Vector, ExecError> {
+        if let Some(inactive_val) = non_null_inactive
+            && let LaneOutBuf::Boolean(mut words) = self.buf
+        {
+            let words_needed = len.div_ceil(64);
+            words.resize(words_needed, 0);
+            if let Some(mut valid) = self.valid {
+                valid.resize(words_needed, 0);
+                let dst = words.as_mut_slice();
+                let v = valid.as_slice();
+                if inactive_val {
+                    for (d, &vw) in dst.iter_mut().zip(v) {
+                        *d |= !vw;
+                    }
+                    if !len.is_multiple_of(64)
+                        && let Some(last) = dst.last_mut()
+                    {
+                        *last &= (1u64 << (len % 64)) - 1;
+                    }
+                } else {
+                    for (d, &vw) in dst.iter_mut().zip(v) {
+                        *d &= vw;
+                    }
+                }
+            }
+            return Ok(Vector::Flat(FlatVector::Boolean {
+                values: Bitmap::from_raw_words(freeze_output(words)?, len),
+                nulls: None,
+            }));
+        }
+        if self.is_all_null(len) {
+            return Ok(Vector::new_null(dt.clone(), len));
+        }
+        self.into_vector(len)
+    }
+
     pub(crate) fn into_vector(self, len: usize) -> exn::Result<Vector, ExecError> {
         if let LaneOutBuf::Vec(v) = self.buf {
             return v.into_vector(len);
@@ -666,4 +773,274 @@ impl LaneMaterializer {
         };
         Ok(Vector::Flat(flat))
     }
+}
+
+/// Widens a narrow `Int64`-backed decimal column into its logical `Decimal128` representation.
+pub(crate) fn widen_column(input: &Vector, ty: &DataType) -> exn::Result<Vector, ExecError> {
+    let mut output = EvalScratchGuard::default();
+    let widened = project_column(
+        input,
+        ty,
+        None,
+        &mut EvalScratchGuard::default(),
+        &mut output,
+    )?;
+    output.transfer_to_scope();
+    Ok(widened)
+}
+
+/// A pass-through output can borrow the input, gather it, or widen narrow
+/// coefficients. Both reservations stay reversible until all outputs succeed.
+pub(crate) fn project_column(
+    input: &Vector,
+    ty: &DataType,
+    selected: Option<&[u32]>,
+    gathered: &mut EvalScratchGuard,
+    widened: &mut EvalScratchGuard,
+) -> exn::Result<Vector, ExecError> {
+    let rows = selected.map_or(input.len(), <[u32]>::len);
+    let gather_bytes = selected.map_or(0, |_| input.gather_buffer_bytes(rows));
+    if let DataType::Decimal(precision, scale) = *ty {
+        let row = |i: usize| selected.map_or(i, |indices| indices[i] as usize);
+        let widened_bytes = |rows, validity: bool| {
+            let mut bytes = MutableBuffer::<i128>::allocation_bytes_for_capacity(rows);
+            if validity {
+                bytes =
+                    bytes.saturating_add(FlatVector::values_buffer_bytes(&DataType::Boolean, rows));
+            }
+            bytes
+        };
+        if let Vector::Flat(FlatVector::Int64 { values, nulls }) = input {
+            // Gather directly into the final width, borrowing existing validity when dense.
+            widened
+                .try_reserve_additional(widened_bytes(rows, selected.is_some() && nulls.is_some()))
+                .map_err(ExecError::from_vector)?;
+            return Ok(Vector::Flat(FlatVector::Decimal128 {
+                values: AlignedBuffer::from_fn(rows, |i| i128::from(values[row(i)])),
+                precision,
+                scale,
+                nulls: match selected {
+                    Some(indices) => nulls.as_ref().map(|valid| valid.take(indices)),
+                    None => nulls.clone(),
+                },
+            }));
+        }
+        if let Vector::Dictionary(d) = input
+            && let FlatVector::Int64 { values, .. } = d.values.as_ref()
+            // A dense dictionary can share validity. A gather needs fresh codes.
+            && widened_bytes(rows, input.may_have_nulls())
+                < widened_bytes(values.len(), false).saturating_add(gather_bytes)
+        {
+            let nullable = input.may_have_nulls();
+            widened
+                .try_reserve_additional(widened_bytes(rows, nullable))
+                .map_err(ExecError::from_vector)?;
+            let mut valid = nullable.then(|| MutableBitmap::new_all_set(rows));
+            let values = AlignedBuffer::from_fn(rows, |i| {
+                let src = row(i);
+                // A NULL row can carry a sentinel code outside the dictionary.
+                if let Some(mask) = &mut valid
+                    && input.is_null(src)
+                {
+                    mask.unset(i);
+                    return 0;
+                }
+                i128::from(values[d.indices[src] as usize])
+            });
+            return Ok(Vector::Flat(FlatVector::Decimal128 {
+                values,
+                precision,
+                scale,
+                nulls: valid.map(MutableBitmap::freeze),
+            }));
+        }
+    }
+    let column = if let Some(indices) = selected {
+        gathered
+            .try_reserve_additional(gather_bytes)
+            .map_err(ExecError::from_vector)?;
+        // Retaining consumers compact sparse payloads when they take ownership.
+        input.take_shared(indices)
+    } else {
+        input.clone()
+    };
+    let DataType::Decimal(precision, scale) = *ty else {
+        return Ok(column);
+    };
+    Ok(match &column {
+        Vector::Constant(c) => match *c.value() {
+            ScalarValue::Int64(v) => Vector::new_constant(
+                ScalarValue::Decimal128(i128::from(v), precision, scale),
+                c.len,
+            ),
+            ScalarValue::Null(DataType::Int64) => Vector::new_null(ty.clone(), c.len),
+            _ => column,
+        },
+        Vector::Dictionary(d) if d.values.data_type() == DataType::Int64 => {
+            let entries = project_column(&d.values.to_vector(), ty, None, gathered, widened)?;
+            Vector::from_dictionary(d.indices.clone(), entries, d.nulls.clone())
+                .map_err(ExecError::from_vector)?
+        }
+        _ => column,
+    })
+}
+
+/// Scatters a guarded branch evaluated only on `rows` back into a `len`-row vector, optionally
+/// filling `misses` with an `otherwise` scalar (used by `AggregateInputs` for `FILTER` /
+/// conditional aggregates).
+pub(crate) fn scatter_guarded_value(
+    target: &DataType,
+    len: usize,
+    rows: Option<&[u32]>,
+    otherwise: Option<(&ScalarValue, &[u32])>,
+    eval: impl FnOnce() -> exn::Result<Vector, ExecError>,
+) -> exn::Result<Vector, ExecError> {
+    let cast_to_target = |v: Vector| -> exn::Result<Vector, ExecError> {
+        if v.data_type() == *target {
+            Ok(v)
+        } else {
+            goose_function::cast_vector(&v, target).map_err(ExecError::from_vector)
+        }
+    };
+    let Some(rows) = rows else {
+        return cast_to_target(eval()?);
+    };
+    let otherwise = otherwise
+        .map(|(v, misses)| v.cast_to(target).map(|v| (v, misses)))
+        .transpose()
+        .map_err(ExecError::from)?;
+    if rows.is_empty() {
+        return Ok(match otherwise {
+            Some((value, _)) => Vector::new_constant(value, len),
+            None => Vector::new_null(target.clone(), len),
+        });
+    }
+    let mark = goose_vector::eval_memory::held_bytes();
+    let evaluated = cast_to_target(eval()?)?;
+    let eval_bytes = goose_vector::eval_memory::held_bytes().saturating_sub(mark);
+
+    if *target == DataType::Null {
+        drop(evaluated);
+        goose_vector::eval_memory::release_eval_bytes(eval_bytes);
+        return Ok(Vector::new_null(DataType::Null, len));
+    }
+
+    let mut pos = vec![u32::MAX; len];
+    for (src_idx, &dst_row) in rows.iter().enumerate() {
+        pos[dst_row as usize] = src_idx as u32;
+    }
+    let miss_sentinel = u32::MAX - 1;
+    let miss_val = if let Some((val, misses)) = otherwise {
+        if !val.is_null() {
+            for &dst_row in misses {
+                pos[dst_row as usize] = miss_sentinel;
+            }
+            Some(val)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let out = match target {
+        DataType::Utf8 => {
+            let mut b =
+                StringViewBuilder::try_with_capacity(len).map_err(ExecError::from_vector)?;
+            for &p in &pos {
+                if p == u32::MAX {
+                    b.append_null();
+                } else if p == miss_sentinel {
+                    match miss_val.as_ref() {
+                        Some(ScalarValue::Utf8(s)) => {
+                            b.try_append_str(s).map_err(ExecError::from_vector)?;
+                        }
+                        _ => b.append_null(),
+                    }
+                } else {
+                    match evaluated.get_scalar(p as usize) {
+                        ScalarValue::Utf8(s) => {
+                            b.try_append_str(&s).map_err(ExecError::from_vector)?;
+                        }
+                        _ => b.append_null(),
+                    }
+                }
+            }
+            Vector::Flat(b.finish())
+        }
+        DataType::Binary => {
+            let mut b =
+                BinaryViewBuilder::try_with_capacity(len).map_err(ExecError::from_vector)?;
+            for &p in &pos {
+                if p == u32::MAX {
+                    b.append_null();
+                } else if p == miss_sentinel {
+                    match miss_val.as_ref() {
+                        Some(ScalarValue::Binary(bytes)) => {
+                            b.try_append(bytes).map_err(ExecError::from_vector)?;
+                        }
+                        _ => b.append_null(),
+                    }
+                } else {
+                    match evaluated.get_scalar(p as usize) {
+                        ScalarValue::Binary(bytes) => {
+                            b.try_append(&bytes).map_err(ExecError::from_vector)?;
+                        }
+                        _ => b.append_null(),
+                    }
+                }
+            }
+            Vector::Flat(b.finish())
+        }
+        DataType::Variant => {
+            let mut b =
+                VariantVectorBuilder::try_with_capacity(len).map_err(ExecError::from_vector)?;
+            for &p in &pos {
+                if p == u32::MAX {
+                    b.append_null();
+                } else if p == miss_sentinel {
+                    match miss_val.as_ref() {
+                        Some(ScalarValue::Variant(v)) => {
+                            b.try_append_variant_bytes(v.as_bytes())
+                                .map_err(ExecError::from_vector)?;
+                        }
+                        _ => b.append_null(),
+                    }
+                } else {
+                    match evaluated.get_scalar(p as usize) {
+                        ScalarValue::Variant(v) => {
+                            b.try_append_variant_bytes(v.as_bytes())
+                                .map_err(ExecError::from_vector)?;
+                        }
+                        _ => b.append_null(),
+                    }
+                }
+            }
+            Vector::Flat(b.try_finish().map_err(ExecError::from_vector)?)
+        }
+        _ => {
+            let mut scratch = EvalScratchGuard::default();
+            let bytes = FlatVector::values_buffer_bytes(target, len)
+                .saturating_add(FlatVector::values_buffer_bytes(&DataType::Boolean, len));
+            scratch
+                .try_reserve_total(bytes)
+                .map_err(ExecError::from_vector)?;
+            let mut scalars = Vec::with_capacity(len);
+            let null_sv = ScalarValue::Null(target.clone());
+            for &p in &pos {
+                if p == u32::MAX {
+                    scalars.push(null_sv.clone());
+                } else if p == miss_sentinel {
+                    scalars.push(miss_val.clone().unwrap_or_else(|| null_sv.clone()));
+                } else {
+                    scalars.push(evaluated.get_scalar(p as usize));
+                }
+            }
+            scratch.transfer_to_scope();
+            Vector::from_scalars(target, &scalars).map_err(ExecError::from_vector)?
+        }
+    };
+    drop(evaluated);
+    goose_vector::eval_memory::release_eval_bytes(eval_bytes);
+    Ok(out)
 }

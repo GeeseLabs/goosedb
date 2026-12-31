@@ -24,7 +24,6 @@ use std::sync::Arc;
 
 pub(crate) use convert::append_vec_lane_binary;
 pub(crate) use convert::append_vec_lane_utf8;
-pub(crate) use convert::append_vec_lane_variant;
 use convert::build_merged_vec;
 use convert::compute_dense_valid_mask;
 use convert::compute_vec_valid_mask;
@@ -33,6 +32,7 @@ use convert::eval_nullif_validity;
 use convert::eval_scalar_host;
 use convert::materialize_reg_lanes;
 use convert::scatter_vec_to_reg;
+pub(crate) use convert::variant_lane_bytes;
 use goose_function::CompiledLikeMatcher;
 use goose_function::CompiledRegexMatcher;
 use goose_function::FuncRegistry;
@@ -216,6 +216,8 @@ impl TileVecValue {
 #[derive(Default)]
 pub struct TileVecFile {
     pub(crate) slots: Vec<TileVecValue>,
+    pub(crate) slot_bytes: Vec<usize>,
+    pub(crate) pinned: Vec<bool>,
     pub(crate) host_error: Option<exn::Exn<ExecError>>,
     /// Reusable argument scratch buffer shared across `CallVectorFn` invocations to avoid
     /// per-tile heap allocations.
@@ -224,9 +226,11 @@ pub struct TileVecFile {
 
 impl TileVecFile {
     pub fn for_program(program: &LaneProgram) -> Self {
-        let slots = vec![TileVecValue::AllNull; program.vec_slot_types.len()];
+        let n = program.vec_slot_types.len();
         Self {
-            slots,
+            slots: vec![TileVecValue::AllNull; n],
+            slot_bytes: vec![0; n],
+            pinned: vec![false; n],
             host_error: None,
             args_scratch: Vec::new(),
         }
@@ -236,6 +240,22 @@ impl TileVecFile {
     #[inline]
     pub(crate) fn clear_tile(&mut self) {
         self.slots.fill(TileVecValue::AllNull);
+        self.slot_bytes.fill(0);
+        self.pinned.fill(false);
+    }
+
+    /// Drops a dead intermediate vector slot immediately after its last consuming host call,
+    /// releasing its `eval_memory` charge unless pinned by a zero-copy aliasing downstream op.
+    #[inline]
+    pub(crate) fn retire_slot(&mut self, slot: usize) {
+        if self.pinned[slot] {
+            return;
+        }
+        self.slots[slot] = TileVecValue::AllNull;
+        let bytes = std::mem::take(&mut self.slot_bytes[slot]);
+        if bytes != 0 {
+            goose_vector::eval_memory::release_eval_bytes(bytes);
+        }
     }
 
     #[inline]
@@ -540,6 +560,7 @@ pub(crate) fn eval_call_vector_fn(
         }
     }
 
+    let call_mark = goose_vector::eval_memory::held_bytes();
     let out_res: exn::Result<Vector, ExecError> = match &spec.op {
         HostCallOp::Unary(entry) => (entry.eval)(entry.op, &args[0], None, &spec.output_type)
             .map_err(ExecError::from_function),
@@ -638,6 +659,22 @@ pub(crate) fn eval_call_vector_fn(
     ) {
         record_host_error(ctx, host.vecs, err);
         return true;
+    }
+    let call_delta = goose_vector::eval_memory::held_bytes().saturating_sub(call_mark);
+    if spec.dst_lane_ty == LaneType::Vector {
+        let dst_slot = program.vec_slot(dst);
+        host.vecs.slot_bytes[dst_slot] = call_delta;
+        if call_delta == 0 {
+            // A zero-allocation vector result may borrow buffers from its vector arguments;
+            // keep those argument slots pinned until tile end so their charges stay live.
+            for arg in &spec.args {
+                if arg.lane_ty == LaneType::Vector {
+                    host.vecs.pinned[program.vec_slot(arg.reg)] = true;
+                }
+            }
+        }
+    } else if call_delta != 0 {
+        goose_vector::eval_memory::release_eval_bytes(call_delta);
     }
     false
 }
