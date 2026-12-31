@@ -45,6 +45,7 @@ use crate::operators::hash_agg::adaptive::AdaptiveState;
 use crate::operators::hash_agg::adaptive::DriverAggState;
 use crate::operators::hash_agg::adaptive::TARGET_LOCAL_L2_BYTES;
 use crate::operators::hash_agg::filtered;
+use crate::operators::hash_agg::numeric::wide_decimal::DECIMAL_LIMBS_BYTES;
 use crate::operators::hash_agg::shared;
 use crate::operators::hash_agg::slot::AggSlot;
 use crate::operators::hash_agg::slot::AggSpec;
@@ -74,12 +75,12 @@ fn agg_entry_bytes(spec: &AggSpec) -> usize {
     }
     match spec.func {
         AggFunc::Count => 8,
-        AggFunc::Sum if spec.wide_decimal_sum => 40,
+        AggFunc::Sum if spec.wide_decimal_sum => DECIMAL_LIMBS_BYTES,
         AggFunc::Sum => match spec.output_type {
             DataType::Float32 | DataType::Float64 => 9,
             _ => 17,
         },
-        AggFunc::Avg if matches!(spec.input_type, DataType::Decimal(..)) => 40,
+        AggFunc::Avg if matches!(spec.input_type, DataType::Decimal(..)) => DECIMAL_LIMBS_BYTES,
         AggFunc::Avg if spec.has_int_avg_state() => 24,
         AggFunc::Avg => 16,
         AggFunc::StddevSamp => 24,

@@ -25,6 +25,8 @@ use goose_vector::MutableBuffer;
 use goose_vector::Vector;
 
 use crate::error::ExecError;
+use crate::operators::hash_agg::DecimalAverage;
+use crate::operators::hash_agg::numeric::WideDecimal;
 use crate::operators::hash_agg::slot::AggSlot;
 use crate::operators::hash_agg::slot::AggSpec;
 use crate::operators::hash_agg::slot::HashAggMode;
@@ -43,15 +45,18 @@ fn map_aligned_buffer<S: Copy, D: Copy + Default + Send + Sync + 'static>(
     mb.freeze()
 }
 
-pub(crate) fn emit_count_col(counts: &[u64], collapse_constant: bool) -> Vector {
+pub(crate) fn emit_count_col(
+    counts: &[impl Copy + Eq + Into<u64>],
+    collapse_constant: bool,
+) -> Vector {
     if collapse_constant
         && let Some(&first) = counts.first()
         && counts[1..].iter().all(|&c| c == first)
     {
-        return Vector::new_constant(ScalarValue::Int64(first as i64), counts.len());
+        return Vector::new_constant(ScalarValue::Int64(first.into() as i64), counts.len());
     }
     Vector::Flat(FlatVector::Int64 {
-        values: map_aligned_buffer(counts, |c| c as i64),
+        values: map_aligned_buffer(counts, |c| c.into() as i64),
         nulls: None,
     })
 }
@@ -98,13 +103,131 @@ fn integer_limbs<S: Copy>(
     [lower, upper]
 }
 
-pub(crate) fn emit_int_avg_partial<S: Copy>(
+/// Zero-count groups are NULL. Invoke the numeric implementation only for live groups.
+fn emit_average<T: Copy>(
+    sums: &[T],
+    counts: &[u64],
+    divide: impl Fn(T, u64) -> f64,
+) -> Vec<Vector> {
+    debug_assert_eq!(sums.len(), counts.len());
+    let mut values = MutableBuffer::with_capacity(sums.len());
+    let nulls = if counts.contains(&0) {
+        let mut valid = MutableBitmap::with_capacity(sums.len());
+        for (&sum, &n) in sums.iter().zip(counts) {
+            valid.push(n != 0);
+            values.push(if n == 0 { 0.0 } else { divide(sum, n) });
+        }
+        Some(valid.freeze())
+    } else {
+        for (&sum, &n) in sums.iter().zip(counts) {
+            values.push(divide(sum, n));
+        }
+        None
+    };
+    vec![Vector::Flat(FlatVector::Float64 {
+        values: values.freeze(),
+        nulls,
+    })]
+}
+
+/// SUM sends its presence or count first. AVG sends the exact count last.
+/// Both use the same signed decimal limbs on disk and across drivers.
+pub(crate) fn emit_decimal_partial(
+    totals: &[WideDecimal],
+    counts: &[impl Copy + Eq + Into<u64>],
+    scale: i8,
+    sum: bool,
+) -> Vec<Vector> {
+    let len = totals.len();
+    debug_assert_eq!(len, counts.len());
+    let mut lows = MutableBuffer::with_capacity(len);
+    let mut highs = None;
+    for (i, (&total, &count)) in totals.iter().zip(counts).enumerate() {
+        let (lo, hi) = if count.into() == 0 {
+            (0, 0)
+        } else {
+            total.parts()
+        };
+        lows.push(lo);
+        if hi != 0 && highs.is_none() {
+            let mut values = MutableBuffer::with_capacity(len);
+            values.resize(i, 0);
+            highs = Some(values);
+        }
+        if let Some(values) = &mut highs {
+            values.push(hi);
+        }
+    }
+    let decimal = |values: MutableBuffer<i128>, scale| {
+        Vector::Flat(FlatVector::Decimal128 {
+            values: values.freeze(),
+            precision: 38,
+            scale,
+            nulls: None,
+        })
+    };
+    let low = decimal(lows, scale);
+    let high = match highs {
+        Some(values) => decimal(values, 0),
+        None if len == 0 => decimal(MutableBuffer::with_capacity(0), 0),
+        None => Vector::new_constant(ScalarValue::Decimal128(0, 38, 0), len),
+    };
+    let count = emit_count_col(counts, true);
+    if sum {
+        vec![count, low, high]
+    } else {
+        vec![low, high, count]
+    }
+}
+
+pub(crate) fn emit_decimal_avg(
+    totals: &[WideDecimal],
+    counts: &[u64],
+    scale: i8,
+    mode: HashAggMode,
+) -> Vec<Vector> {
+    if mode == HashAggMode::Partial {
+        return emit_decimal_partial(totals, counts, scale, false);
+    }
+    emit_average(totals, counts, |total, count| {
+        DecimalAverage {
+            total,
+            count,
+            scale,
+        }
+        .value()
+        .expect("nonempty group")
+    })
+}
+
+pub(crate) fn emit_int_avg<S: Copy>(
     sums: &[S],
     counts: &[u64],
+    mode: HashAggMode,
     value: impl Fn(S) -> i128 + Copy,
 ) -> Vec<Vector> {
-    let [lo, hi] = integer_limbs(sums, None, value);
-    vec![lo, hi, emit_count_col(counts, true)]
+    if mode == HashAggMode::Partial {
+        let [lo, hi] = integer_limbs(sums, None, value);
+        vec![lo, hi, emit_count_col(counts, true)]
+    } else {
+        emit_average(sums, counts, |sum, count| {
+            DecimalAverage::int_value(value(sum), count)
+        })
+    }
+}
+
+pub(crate) fn emit_float_avg(sums: &[f64], counts: &[u64], mode: HashAggMode) -> Vec<Vector> {
+    if mode == HashAggMode::Partial {
+        vec![
+            Vector::Flat(FlatVector::Float64 {
+                values: AlignedBuffer::from_slice(sums),
+                nulls: None,
+            }),
+            emit_count_col(counts, true),
+        ]
+    } else {
+        emit_average(sums, counts, |sum, count| sum / count as f64)
+    }
 }
 
 pub(crate) fn emit_integer_sum<S: Copy>(
@@ -119,19 +242,12 @@ pub(crate) fn emit_integer_sum<S: Copy>(
         return Ok(Vec::from(integer_limbs(sums, nulls, value)));
     }
     let flat = match output_type {
-        DataType::UInt64 => {
-            let mut values = MutableBuffer::with_capacity(sums.len());
-            for &sum in sums {
-                values.push(
-                    u64::try_from(value(sum))
-                        .map_err(|_| ExecError::overflow("Unsigned SUM overflow"))?,
-                );
-            }
-            FlatVector::UInt64 {
-                values: values.freeze(),
-                nulls,
-            }
-        }
+        DataType::UInt64 => FlatVector::UInt64 {
+            values: try_map_valid_buffer(sums, flags, |sum| {
+                u64::try_from(value(sum)).map_err(|_| ExecError::overflow("Unsigned SUM overflow"))
+            })?,
+            nulls,
+        },
         DataType::Int32 => FlatVector::Int32 {
             values: try_map_valid_buffer(sums, flags, |sum| {
                 i32::try_from(value(sum)).map_err(|_| ExecError::overflow("Integer SUM overflow"))
@@ -172,40 +288,7 @@ impl TypedAccCol {
                 nulls: build_validity_from_flags(&has_val[start..end]),
             })]),
             Self::Avg { sums, counts } => {
-                if mode == HashAggMode::Partial {
-                    Ok(vec![
-                        Vector::Flat(FlatVector::Float64 {
-                            values: AlignedBuffer::from_slice(&sums[start..end]),
-                            nulls: None,
-                        }),
-                        emit_count_col(&counts[start..end], true),
-                    ])
-                } else {
-                    let mut mb = MutableBuffer::<f64>::with_capacity(len);
-                    let any_zero = counts[start..end].contains(&0);
-                    let nulls = if !any_zero {
-                        for (&s, &c) in sums[start..end].iter().zip(&counts[start..end]) {
-                            mb.push(s / (c as f64));
-                        }
-                        None
-                    } else {
-                        let mut bm = MutableBitmap::with_capacity(len);
-                        for (&s, &c) in sums[start..end].iter().zip(&counts[start..end]) {
-                            if c == 0 {
-                                mb.push(0.0);
-                                bm.push(false);
-                            } else {
-                                mb.push(s / (c as f64));
-                                bm.push(true);
-                            }
-                        }
-                        Some(bm.freeze())
-                    };
-                    Ok(vec![Vector::Flat(FlatVector::Float64 {
-                        values: mb.freeze(),
-                        nulls,
-                    })])
-                }
+                Ok(emit_float_avg(&sums[start..end], &counts[start..end], mode))
             }
             Self::ExtremumI64 { vals, has_val, .. } => {
                 let nulls = build_validity_from_flags(&has_val[start..end]);

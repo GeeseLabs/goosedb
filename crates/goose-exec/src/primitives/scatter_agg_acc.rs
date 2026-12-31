@@ -16,24 +16,26 @@ use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_vector::AlignedBuffer;
 use goose_vector::FlatVector;
-use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 use goose_vector::Vector;
 
 use crate::error::ExecError;
 use crate::operators::hash_agg::AggSpec;
-use crate::operators::hash_agg::DecimalAverage;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_agg::numeric::merge_decimal_limbs;
 use crate::operators::hash_agg::numeric::visit_decimal_coefficients;
 use crate::operators::hash_agg::numeric::visit_decimal_limbs;
+use crate::operators::hash_agg::numeric::wide_decimal::DECIMAL_LIMBS_BYTES;
 use crate::operators::hash_agg::numeric::wide_decimal::SUM_OVERFLOW;
 use crate::operators::hash_agg::numeric::wide_decimal::add_extreme;
 use crate::operators::hash_agg::numeric::wide_decimal::add_sum;
 use crate::operators::hash_agg::slot::build_validity_from_flags;
 use crate::operators::hash_agg::slot::columnar::PartialRows;
 use crate::operators::hash_agg::slot::emit::emit_count_col;
-use crate::operators::hash_agg::slot::emit::emit_int_avg_partial;
+use crate::operators::hash_agg::slot::emit::emit_decimal_avg;
+use crate::operators::hash_agg::slot::emit::emit_decimal_partial;
+use crate::operators::hash_agg::slot::emit::emit_float_avg;
+use crate::operators::hash_agg::slot::emit::emit_int_avg;
 use crate::operators::hash_agg::slot::emit::emit_integer_sum;
 use crate::operators::hash_agg::slot::typed::update_float_extremum;
 use crate::operators::hash_agg::slot::typed::update_integer_extremum;
@@ -199,10 +201,10 @@ impl PrimitiveAccSpec {
         match self {
             Self::CountStar | Self::CountCol => 8,
             Self::SumI64 { .. } | Self::SumU64 => 17,
-            Self::SumDecimal { .. } => 25,
+            Self::SumDecimal { .. } => size_of::<Wide192>() + size_of::<u8>(),
             Self::SumF64 => 9,
             Self::AvgI64 => 24,
-            Self::AvgDecimal { .. } => 32,
+            Self::AvgDecimal { .. } => DECIMAL_LIMBS_BYTES,
             Self::AvgF64 => 16,
             Self::MinI64 { .. }
             | Self::MaxI64 { .. }
@@ -739,25 +741,13 @@ impl PrimitiveAccCol {
                 mode == HashAggMode::Partial && spec.has_signed_sum_state(),
                 Wide128::to_i128,
             ),
-            Self::SumU64 { sums, has_val } => {
-                let flags = &has_val[start..end];
-                let sums = &sums[start..end];
-                let nulls = build_validity_from_flags(flags);
-                let mut buf = MutableBuffer::<u64>::with_capacity(len);
-                for (&s, &f) in sums.iter().zip(flags) {
-                    if f != 0 {
-                        let v = u64::try_from(s.to_i128())
-                            .map_err(|_| ExecError::overflow("Unsigned SUM overflow"))?;
-                        buf.push(v);
-                    } else {
-                        buf.push(0);
-                    }
-                }
-                Ok(vec![Vector::Flat(FlatVector::UInt64 {
-                    values: buf.freeze(),
-                    nulls,
-                })])
-            }
+            Self::SumU64 { sums, has_val } => emit_integer_sum(
+                &sums[start..end],
+                &has_val[start..end],
+                &DataType::UInt64,
+                false,
+                Wide128::to_i128,
+            ),
             Self::SumDecimal {
                 sums,
                 has_val,
@@ -766,52 +756,16 @@ impl PrimitiveAccCol {
             } => {
                 let flags = &has_val[start..end];
                 let sums = &sums[start..end];
-                let nulls = build_validity_from_flags(flags);
                 if mode == HashAggMode::Partial && *wide {
-                    let mut lo_buf = MutableBuffer::<i128>::with_capacity(len);
-                    let mut hi_buf = MutableBuffer::<i128>::with_capacity(len);
-                    let mut cnt_buf = MutableBuffer::<i64>::with_capacity(len);
-                    for (&s, &f) in sums.iter().zip(flags) {
-                        if f != 0 {
-                            let (lo, hi) = s.to_wide_decimal().parts();
-                            lo_buf.push(lo);
-                            hi_buf.push(hi);
-                            cnt_buf.push(1);
-                        } else {
-                            lo_buf.push(0);
-                            hi_buf.push(0);
-                            cnt_buf.push(0);
-                        }
-                    }
-                    return Ok(vec![
-                        Vector::Flat(FlatVector::Int64 {
-                            values: cnt_buf.freeze(),
-                            nulls: None,
-                        }),
-                        Vector::Flat(FlatVector::Decimal128 {
-                            values: lo_buf.freeze(),
-                            precision: 38,
-                            scale: *scale,
-                            nulls: None,
-                        }),
-                        Vector::Flat(FlatVector::Decimal128 {
-                            values: hi_buf.freeze(),
-                            precision: 38,
-                            scale: 0,
-                            nulls: None,
-                        }),
-                    ]);
+                    return Ok(emit_decimal_partial(sums, flags, *scale, true));
                 }
+                let nulls = build_validity_from_flags(flags);
                 let mut buf = MutableBuffer::<i128>::with_capacity(len);
                 for (&s, &f) in sums.iter().zip(flags) {
                     if f & SUM_OVERFLOW != 0 {
                         exn::bail!(ExecError::overflow("Decimal SUM overflow"));
                     }
-                    buf.push(if f != 0 {
-                        s.to_wide_decimal().sum()?
-                    } else {
-                        0
-                    });
+                    buf.push(if f != 0 { s.sum()? } else { 0 });
                 }
                 Ok(vec![Vector::Flat(FlatVector::Decimal128 {
                     values: buf.freeze(),
@@ -824,131 +778,24 @@ impl PrimitiveAccCol {
                 values: AlignedBuffer::from_slice(&sums[start..end]),
                 nulls: build_validity_from_flags(&has_val[start..end]),
             })]),
-            Self::AvgI64 { sums, counts } => {
-                let sums = &sums[start..end];
-                let counts = &counts[start..end];
-                if mode == HashAggMode::Partial {
-                    return Ok(emit_int_avg_partial(sums, counts, Wide128::to_i128));
-                }
-                let mut buf = MutableBuffer::<f64>::with_capacity(len);
-                let any_zero = counts.contains(&0);
-                let mut bm = any_zero.then(|| MutableBitmap::with_capacity(len));
-                for (&s, &c) in sums.iter().zip(counts) {
-                    if c == 0 {
-                        buf.push(0.0);
-                        if let Some(b) = bm.as_mut() {
-                            b.push(false);
-                        }
-                    } else {
-                        buf.push(DecimalAverage::int_value(s.to_i128(), c));
-                        if let Some(b) = bm.as_mut() {
-                            b.push(true);
-                        }
-                    }
-                }
-                Ok(vec![Vector::Flat(FlatVector::Float64 {
-                    values: buf.freeze(),
-                    nulls: bm.map(MutableBitmap::freeze),
-                })])
-            }
+            Self::AvgI64 { sums, counts } => Ok(emit_int_avg(
+                &sums[start..end],
+                &counts[start..end],
+                mode,
+                Wide128::to_i128,
+            )),
             Self::AvgDecimal {
                 sums,
                 counts,
                 scale,
-            } => {
-                let sums = &sums[start..end];
-                let counts = &counts[start..end];
-                if mode == HashAggMode::Partial {
-                    let mut lo_buf = MutableBuffer::<i128>::with_capacity(len);
-                    let mut hi_buf = MutableBuffer::<i128>::with_capacity(len);
-                    let mut cnt_buf = MutableBuffer::<i64>::with_capacity(len);
-                    for (&s, &c) in sums.iter().zip(counts) {
-                        let (lo, hi) = s.to_wide_decimal().parts();
-                        lo_buf.push(lo);
-                        hi_buf.push(hi);
-                        cnt_buf.push(c as i64);
-                    }
-                    return Ok(vec![
-                        Vector::Flat(FlatVector::Decimal128 {
-                            values: lo_buf.freeze(),
-                            precision: 38,
-                            scale: *scale,
-                            nulls: None,
-                        }),
-                        Vector::Flat(FlatVector::Decimal128 {
-                            values: hi_buf.freeze(),
-                            precision: 38,
-                            scale: 0,
-                            nulls: None,
-                        }),
-                        Vector::Flat(FlatVector::Int64 {
-                            values: cnt_buf.freeze(),
-                            nulls: None,
-                        }),
-                    ]);
-                }
-                let mut buf = MutableBuffer::<f64>::with_capacity(len);
-                let any_zero = counts.contains(&0);
-                let mut bm = any_zero.then(|| MutableBitmap::with_capacity(len));
-                for (&s, &c) in sums.iter().zip(counts) {
-                    let val = DecimalAverage {
-                        total: s.to_wide_decimal(),
-                        count: c,
-                        scale: *scale,
-                    }
-                    .value();
-                    match val {
-                        Some(v) => {
-                            buf.push(v);
-                            if let Some(b) = bm.as_mut() {
-                                b.push(true);
-                            }
-                        }
-                        None => {
-                            buf.push(0.0);
-                            if let Some(b) = bm.as_mut() {
-                                b.push(false);
-                            }
-                        }
-                    }
-                }
-                Ok(vec![Vector::Flat(FlatVector::Float64 {
-                    values: buf.freeze(),
-                    nulls: bm.map(MutableBitmap::freeze),
-                })])
-            }
+            } => Ok(emit_decimal_avg(
+                &sums[start..end],
+                &counts[start..end],
+                *scale,
+                mode,
+            )),
             Self::AvgF64 { sums, counts } => {
-                let sums = &sums[start..end];
-                let counts = &counts[start..end];
-                if mode == HashAggMode::Partial {
-                    return Ok(vec![
-                        Vector::Flat(FlatVector::Float64 {
-                            values: AlignedBuffer::from_slice(sums),
-                            nulls: None,
-                        }),
-                        emit_count_col(counts, true),
-                    ]);
-                }
-                let mut buf = MutableBuffer::<f64>::with_capacity(len);
-                let any_zero = counts.contains(&0);
-                let mut bm = any_zero.then(|| MutableBitmap::with_capacity(len));
-                for (&s, &c) in sums.iter().zip(counts) {
-                    if c == 0 {
-                        buf.push(0.0);
-                        if let Some(b) = bm.as_mut() {
-                            b.push(false);
-                        }
-                    } else {
-                        buf.push(s / (c as f64));
-                        if let Some(b) = bm.as_mut() {
-                            b.push(true);
-                        }
-                    }
-                }
-                Ok(vec![Vector::Flat(FlatVector::Float64 {
-                    values: buf.freeze(),
-                    nulls: bm.map(MutableBitmap::freeze),
-                })])
+                Ok(emit_float_avg(&sums[start..end], &counts[start..end], mode))
             }
             Self::ExtremumI64 {
                 vals,
@@ -1182,7 +1029,7 @@ impl PrimitiveAccTable {
                     wide: true,
                     ..
                 } => visit_decimal_limbs(states, partials.pairs(), true, |group, value, count| {
-                    sums[group].merge(Wide192::from_wide_decimal(value));
+                    sums[group].merge(value);
                     has_val[group] |= u8::from(count != 0);
                     Ok(())
                 })?,
@@ -1194,13 +1041,13 @@ impl PrimitiveAccTable {
                 } => {
                     visit_decimal_coefficients(states, partials.pairs(), |group, value| {
                         // A narrow SUM retains any i128 prefix overflow, even after cancellation.
-                        let Some(mut total) = sums[group].narrow_i128() else {
+                        let Some(mut total) = sums[group].narrow() else {
                             has_val[group] |= SUM_OVERFLOW;
                             return;
                         };
                         add_sum(&mut total, &mut has_val[group], value);
                         sums[group] = Wide192::ZERO;
-                        sums[group].add_wide128(Wide128::from_i128(total));
+                        sums[group].add(total);
                     })?
                 }
                 PrimitiveAccCol::AvgI64 { sums, counts } => {
@@ -1208,7 +1055,7 @@ impl PrimitiveAccTable {
                 }
                 PrimitiveAccCol::AvgDecimal { sums, counts, .. } => {
                     merge_decimal_limbs(states, partials.pairs(), false, counts, |group, value| {
-                        sums[group].merge(Wide192::from_wide_decimal(value))
+                        sums[group].merge(value)
                     })?
                 }
                 PrimitiveAccCol::AvgF64 { sums, counts } => {

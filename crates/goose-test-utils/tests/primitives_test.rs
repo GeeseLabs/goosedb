@@ -17,6 +17,7 @@
 use std::sync::Arc;
 
 use goose_exec::ExecutionConfig;
+use goose_exec::test_utils::operators::hash_agg::numeric::WideDecimal;
 use goose_exec::test_utils::primitives::hash::DEFAULT_HASH_SEED;
 use goose_exec::test_utils::primitives::hash::hash_mix64;
 use goose_exec::test_utils::primitives::key_pack::KeyPackLayout;
@@ -89,6 +90,7 @@ fn pod_descriptors_are_repr_c_without_drop_and_wide128_carry_matches_i128() {
         (-10i128.pow(30), 10i128.pow(29)),
         (i128::MAX, 1),
         (i128::MIN, -1),
+        (i128::MIN, i128::MIN),
     ];
     for (a, b) in pairs {
         let wa = Wide128::from_i128(a);
@@ -98,17 +100,25 @@ fn pod_descriptors_are_repr_c_without_drop_and_wide128_carry_matches_i128() {
         assert_eq!(wa.checked_sub(wb).map(Wide128::to_i128), a.checked_sub(b));
         assert_eq!(wa.checked_mul(wb).map(Wide128::to_i128), a.checked_mul(b));
         assert_eq!(wa.cmp_signed(wb), a.cmp(&b));
+
+        let mut total = Wide192::ZERO;
+        total.add_wide128(wa);
+        total.add(b);
+        assert_eq!(total.narrow(), a.checked_add(b));
+        let (low, high) = total.parts();
+        assert_eq!(WideDecimal::from_parts(low, high), total);
+        total.sub(b);
+        assert_eq!(total.narrow(), Some(a));
     }
 
-    // Wide192 accumulates beyond i128::MAX without overflow and converts to WideDecimal accurately.
+    // The decimal coefficient remains available beyond i128::MAX.
     let mut acc = Wide192::ZERO;
     let big = 10i128.pow(37);
     for _ in 0..25 {
         acc.add_wide128(Wide128::from_i128(big));
     }
-    assert!(acc.narrow_i128().is_none());
-    let wd = acc.to_wide_decimal();
-    let approx = wd.coefficient();
+    assert!(acc.narrow().is_none());
+    let approx = acc.coefficient();
     let expected = 25.0 * 1e37;
     assert!((approx - expected).abs() / expected < 1e-12);
 }

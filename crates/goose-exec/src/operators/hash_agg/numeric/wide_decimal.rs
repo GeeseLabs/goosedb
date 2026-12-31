@@ -17,66 +17,13 @@
 use goose_vector::Bitmap;
 
 use crate::error::ExecError;
+pub use crate::primitives::span::Wide192 as WideDecimal;
 
-/// The sum of at most u64::MAX signed i128 coefficients fits in 192 bits.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct WideDecimal {
-    low: u128,
-    high: i64,
-}
+/// Ordinary decimal limbs and packed AVG store a count beside each total.
+pub(crate) const DECIMAL_LIMBS_BYTES: usize = size_of::<WideDecimal>() + size_of::<u64>();
 
 impl WideDecimal {
     pub(crate) const RADIX: u128 = 10_000_000_000_000_000_000;
-
-    #[inline(always)]
-    pub(crate) const fn from_raw(low: u128, high: i64) -> Self {
-        Self { low, high }
-    }
-
-    pub(crate) const fn raw_parts(self) -> (u128, i64) {
-        (self.low, self.high)
-    }
-
-    #[inline]
-    pub fn add(&mut self, value: i128) {
-        self.merge(Self {
-            low: value as u128,
-            high: (value >> 127) as i64,
-        });
-    }
-
-    #[inline]
-    pub fn sub(&mut self, value: i128) {
-        let (low, borrow) = self.low.overflowing_sub(value as u128);
-        self.low = low;
-        self.high = self
-            .high
-            .wrapping_sub((value >> 127) as i64)
-            .wrapping_sub(i64::from(borrow));
-    }
-
-    #[inline]
-    pub fn merge(&mut self, other: Self) {
-        let (low, carry) = self.low.overflowing_add(other.low);
-        self.low = low;
-        self.high = self
-            .high
-            .wrapping_add(other.high)
-            .wrapping_add(i64::from(carry));
-    }
-
-    fn negated(self) -> Self {
-        let low = self.low.wrapping_neg();
-        Self {
-            low,
-            high: (!self.high).wrapping_add(i64::from(low == 0)),
-        }
-    }
-
-    pub fn narrow(self) -> Option<i128> {
-        let v = self.low as i128;
-        (self.high == (v >> 127) as i64).then_some(v)
-    }
 
     pub fn sum(self) -> exn::Result<i128, ExecError> {
         self.narrow()
@@ -89,9 +36,9 @@ impl WideDecimal {
         if let Some(v) = self.narrow() {
             return v as f64;
         }
-        let negative = self.high < 0;
+        let negative = self.hi < 0;
         let mag = if negative { self.negated() } else { self };
-        let value = (mag.high as u64 as f64) * 2f64.powi(128) + mag.low as f64;
+        let value = (mag.hi as u64 as f64) * 2f64.powi(128) + mag.low_bits() as f64;
         if negative { -value } else { value }
     }
 
@@ -104,11 +51,11 @@ impl WideDecimal {
             }
             return (v % Self::RADIX as i128, v / Self::RADIX as i128);
         }
-        let negative = self.high < 0;
+        let negative = self.hi < 0;
         let mag = if negative { self.negated() } else { self };
-        let mut rem = mag.high as u64 as u128;
+        let mut rem = mag.hi as u64 as u128;
         let mut quotient = 0u128;
-        for limb in [(mag.low >> 64) as u64, mag.low as u64] {
+        for limb in [mag.mid, mag.lo] {
             let word = (rem << 64) | u128::from(limb);
             quotient = (quotient << 64) | (word / Self::RADIX);
             rem = word % Self::RADIX;
@@ -124,8 +71,9 @@ impl WideDecimal {
             let bottom = u128::from(mag as u64) * Self::RADIX;
             let top = (mag >> 64) * Self::RADIX + (bottom >> 64);
             sum = Self {
-                low: (top << 64) | u128::from(bottom as u64),
-                high: (top >> 64) as i64,
+                lo: bottom as u64,
+                mid: top as u64,
+                hi: (top >> 64) as i64,
             };
             if high < 0 {
                 sum = sum.negated();
