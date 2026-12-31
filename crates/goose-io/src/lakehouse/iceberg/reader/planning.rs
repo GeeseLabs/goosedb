@@ -61,8 +61,8 @@ const MAX_PAGE_INDEX_PREFETCH_BYTES: u64 = 4 << 20;
 /// Upper bound on concurrent Parquet page-index prefetches per wave, derived from
 /// `HostIoScheduler::object_capacity()` so it scales with node cores and
 /// `GOOSE_OBJECT_IO_CONCURRENCY`.
-fn page_index_prefetch_width() -> usize {
-    goose_vector::io_scheduler::HostIoScheduler::current()
+fn page_index_prefetch_width(host: &goose_ir::GlobalContext) -> usize {
+    goose_vector::io_scheduler::HostIoScheduler::current_for_host(host)
         .object_capacity()
         .clamp(32, 256)
 }
@@ -134,7 +134,7 @@ impl IcebergTableSource {
             budget -= len;
             requests.push((resolved_key, start, len as usize, tail));
         }
-        for wave in requests.chunks(page_index_prefetch_width()) {
+        for wave in requests.chunks(page_index_prefetch_width(&self.host)) {
             let store = Arc::clone(store);
             let ranges: Vec<(String, u64, usize)> = wave
                 .iter()

@@ -709,10 +709,6 @@ impl HostIoScheduler {
     pub fn current_for_host(host: &GlobalContext) -> Arc<Self> {
         host.extension_or_init(Self::for_host)
     }
-
-    pub fn current() -> Arc<Self> {
-        Self::current_for_host(&GlobalContext::current())
-    }
 }
 impl DeviceQueues {
     pub fn for_host(host: Arc<GlobalContext>, capacity: usize) -> Self {

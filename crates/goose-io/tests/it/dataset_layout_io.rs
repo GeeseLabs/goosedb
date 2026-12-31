@@ -29,7 +29,7 @@ use goose_io::TextScanOptions;
 use goose_io::TextTableSource;
 use goose_io::commit_sink;
 use goose_io::credentials::StorageCredentials;
-use goose_io::open_any_location;
+use goose_io::open_any_location_for_host;
 use goose_io::staging_dir_for;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
@@ -326,7 +326,9 @@ fn local_hash_filenames_are_preserved_for_goose_and_compressed_text() {
         writer.write_batch(&batch).unwrap();
         commit_sink(&config, &schema, vec![writer.finish().unwrap()]).unwrap();
     }
-    let source = open_any_location(
+    let host = goose_ir::GlobalContext::current();
+    let source = open_any_location_for_host(
+        &host,
         "t",
         goose_dir.to_str().unwrap(),
         StorageCredentials::default(),
@@ -338,12 +340,13 @@ fn local_hash_filenames_are_preserved_for_goose_and_compressed_text() {
     );
 
     // 2. Local compressed text file containing `#` keeps `.gz` compression detection across both
-    //    `open_any_location` and `TextTableSource`.
+    //    `open_any_location_for_host` and `TextTableSource`.
     let gz_path = root.join("report#1.csv.gz");
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     std::io::Write::write_all(&mut encoder, b"id\n7\n").unwrap();
     std::fs::write(&gz_path, encoder.finish().unwrap()).unwrap();
-    let text_source = open_any_location(
+    let text_source = open_any_location_for_host(
+        &host,
         "gz_t",
         gz_path.to_str().unwrap(),
         StorageCredentials::default(),

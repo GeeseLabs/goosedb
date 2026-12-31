@@ -335,7 +335,7 @@ pub(crate) fn execute_worker_stage(
         .stage_identity()
         .and_then(|(job, _)| state.inbox.shuffle_profile(job))
         .map(|_| {
-            goose_ir::task_path::Attempt::begin(|| {
+            goose_ir::task_path::Attempt::begin_for_host(Arc::clone(&state.host), || {
                 static ORIGIN: std::sync::OnceLock<fastant::Instant> = std::sync::OnceLock::new();
                 ORIGIN
                     .get_or_init(fastant::Instant::now)

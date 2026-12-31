@@ -183,13 +183,14 @@ impl SpillGovernor {
         policy: SpillCapacityPolicy,
         probe: Arc<dyn SpillVolumeProbe>,
     ) -> Self {
+        let remote = RemoteCleanupQueue::for_host(&host);
         Self {
             host,
             policy,
             probe,
             query_quota: None,
             next_generation: AtomicU64::new(1),
-            remote: RemoteCleanupQueue::default(),
+            remote,
             state: Mutex::new(GovernorState {
                 devices: HashMap::new(),
                 warned_root_devices: HashSet::new(),
@@ -202,7 +203,16 @@ impl SpillGovernor {
     }
 
     pub fn with_host(mut self, host: Arc<GlobalContext>) -> Self {
+        self.remote.set_io_services(host.runtime_service());
         self.host = host;
+        self
+    }
+
+    pub(crate) fn with_io_services(
+        mut self,
+        services: Arc<crate::global::IoGlobalServices>,
+    ) -> Self {
+        self.remote.set_io_services(services);
         self
     }
 

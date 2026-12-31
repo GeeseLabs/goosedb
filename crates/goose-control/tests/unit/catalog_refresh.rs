@@ -22,7 +22,7 @@ use goose_control::ControlError;
 use goose_control::catalog_refresh::location_stamps;
 use goose_control::catalog_refresh::location_stamps_with_limit;
 use goose_control::catalog_refresh::refresh_tables;
-use goose_control::catalog_refresh::stamp_probe_concurrency;
+use goose_control::catalog_refresh::stamp_probe_concurrency_for_host;
 use goose_io::BoxFuture;
 use goose_io::IoError;
 use goose_io::ObjectStore;
@@ -79,9 +79,10 @@ fn remote_location_stamps_probe_concurrently_and_stay_sorted() {
     let parts = (0..150).rev().filter(|&n| n != 13);
     let mut locations: Vec<String> = parts.clone().map(part).collect();
     locations.insert(40, local.clone());
+    let host = GlobalContext::current();
     let store = Arc::new(VersionedStore::default());
     let opened = Arc::clone(&store);
-    let stamps = location_stamps(&locations, |_| Ok(opened as Arc<dyn ObjectStore>))
+    let stamps = location_stamps(&host, &locations, |_| Ok(opened as Arc<dyn ObjectStore>))
         .unwrap()
         .unwrap();
     let mut expected: Vec<_> = parts.map(|n| (part(n), n, 10 * n)).collect();
@@ -90,7 +91,7 @@ fn remote_location_stamps_probe_concurrently_and_stay_sorted() {
     assert_eq!(stamps, expected);
     assert_eq!(
         store.peak.load(Ordering::Acquire),
-        stamp_probe_concurrency()
+        stamp_probe_concurrency_for_host(&host)
     );
     assert_eq!(store.in_flight.load(Ordering::Acquire), 0);
 
@@ -99,7 +100,7 @@ fn remote_location_stamps_probe_concurrently_and_stay_sorted() {
     let store = Arc::new(VersionedStore::default());
     let opened = Arc::clone(&store);
     assert_eq!(
-        location_stamps(&locations, |_| Ok(opened as Arc<dyn ObjectStore>)).unwrap(),
+        location_stamps(&host, &locations, |_| Ok(opened as Arc<dyn ObjectStore>)).unwrap(),
         None
     );
     assert_eq!(store.probes.load(Ordering::Relaxed), 150);
@@ -107,8 +108,8 @@ fn remote_location_stamps_probe_concurrently_and_stay_sorted() {
 }
 
 /// Answers no probe until as many are in flight as one refresh may issue.
-#[derive(Default)]
 struct SaturatedStore {
+    limit: usize,
     in_flight: AtomicUsize,
     peak: AtomicUsize,
     saturated: ManualResetEvent,
@@ -122,7 +123,7 @@ impl ObjectStore for SaturatedStore {
         Box::pin(async move {
             let now = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
             self.peak.fetch_max(now, Ordering::AcqRel);
-            if now == stamp_probe_concurrency() {
+            if now == self.limit {
                 self.saturated.set();
             }
             tokio::time::timeout(std::time::Duration::from_secs(10), self.saturated.wait())
@@ -156,29 +157,36 @@ impl ObjectStore for SaturatedStore {
 #[tokio::test(flavor = "multi_thread")]
 async fn tables_probe_concurrently_under_one_shared_limit() {
     const TABLES: usize = 6;
-    let store = Arc::new(SaturatedStore::default());
+    let host = GlobalContext::builder_from_host().build();
+    let limit = stamp_probe_concurrency_for_host(&host);
+    let store = Arc::new(SaturatedStore {
+        limit,
+        in_flight: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+        saturated: ManualResetEvent::new(),
+    });
     let probed = Arc::clone(&store);
+    let host_for_refresh = Arc::clone(&host);
     let stamps = tokio::task::spawn_blocking(move || {
-        let host = GlobalContext::builder_from_host().build();
-        refresh_tables(&host, TABLES, TABLES, move |table, probes| {
-            let files: Vec<_> = (0..stamp_probe_concurrency() / 2)
+        let host_in_task = Arc::clone(&host_for_refresh);
+        refresh_tables(&host_for_refresh, TABLES, TABLES, move |table, probes| {
+            let files: Vec<_> = (0..limit / 2)
                 .map(|file| format!("s3://fixture/{table}/{file}"))
                 .collect();
             let store = Arc::clone(&probed);
-            location_stamps_with_limit(Some(probes), &files, |_| Ok(store as Arc<dyn ObjectStore>))
+            location_stamps_with_limit(&host_in_task, Some(probes), &files, |_| {
+                Ok(store as Arc<dyn ObjectStore>)
+            })
         })
     })
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(
-        store.peak.load(Ordering::Acquire),
-        stamp_probe_concurrency()
-    );
+    assert_eq!(store.peak.load(Ordering::Acquire), limit);
     assert_eq!(stamps.len(), TABLES);
     for (table, files) in stamps.into_iter().enumerate() {
         let files = files.unwrap();
-        assert_eq!(files.len(), stamp_probe_concurrency() / 2);
+        assert_eq!(files.len(), limit / 2);
         assert!(
             files
                 .iter()

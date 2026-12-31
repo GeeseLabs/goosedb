@@ -335,7 +335,10 @@ impl ControlPlane {
                     .remaining()
                     .is_some_and(|rem| plan.bytes > rem)
             {
-                let key = prepared.cache_probe.take().and_then(|p| p.compute_key());
+                let key = prepared
+                    .cache_probe
+                    .take()
+                    .and_then(|p| p.compute_key(&self.global));
                 if let Some(cache_key) = key {
                     if let Some(cached) = self.result_cache.get(&cache_key) {
                         chosen_route = RoutingMode::LocalScaleUp;

@@ -16,6 +16,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::policy::allowlists::AMBIENT_GLOBAL_CONTEXT_ALLOWLIST;
 use crate::policy::allowlists::PROCESS_SINGLETON_ALLOWLIST;
 use crate::policy::allowlists::Ratchet;
 use crate::policy::allowlists::TASK_LOCAL_ALLOWLIST;
@@ -27,6 +28,14 @@ use crate::policy::tokens::after_pair;
 use crate::policy::tokens::inert_macro_end;
 use crate::policy::tokens::is_word;
 use crate::policy::tokens::text_at;
+use crate::policy::tokens::use_item_end;
+
+pub const AMBIENT_GLOBAL_CONTEXT: Ratchet<'_> = Ratchet {
+    name: "AMBIENT_GLOBAL_CONTEXT_ALLOWLIST",
+    allowlist: AMBIENT_GLOBAL_CONTEXT_ALLOWLIST,
+    calls: "ambient GlobalContext/IoGlobalContext/HostIoScheduler::current",
+    rule: "do not introduce new GlobalContext::current(), IoGlobalContext::current(), or HostIoScheduler::current() fallbacks in production sources; pass &GlobalContext explicitly",
+};
 
 pub const TASK_LOCALS: Ratchet<'_> = Ratchet {
     name: "TASK_LOCAL_ALLOWLIST",
@@ -471,5 +480,52 @@ pub fn process_singleton_sites(tokens: &[Token<'_>]) -> Vec<usize> {
     let stateful_aliases = collect_stateful_type_aliases(tokens, &imports);
     let mut sites = Vec::new();
     scan_process_singletons(tokens, &imports, &stateful_aliases, &mut sites);
+    sites
+}
+
+fn is_ambient_global_current_path(path: &[&str]) -> bool {
+    matches!(
+        path.last_chunk::<2>(),
+        Some([
+            "GlobalContext" | "IoGlobalContext" | "HostIoScheduler",
+            "current"
+        ])
+    )
+}
+
+/// Returns byte offsets of production references to `GlobalContext::current`,
+/// `IoGlobalContext::current`, and `HostIoScheduler::current` (including imported aliases and
+/// function-value references such as `unwrap_or_else(GlobalContext::current)`), skipping `use`
+/// items and inert macros such as `stringify!`.
+pub fn ambient_global_context_sites(tokens: &[Token<'_>]) -> Vec<usize> {
+    let imports = Imports::collect(tokens);
+    let mut sites = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        if let Some(end) = qualified_inert_macro_end(tokens, index) {
+            index = end;
+            continue;
+        }
+        if tokens[index].text == "use"
+            && let Some(end) = use_item_end(tokens, index)
+        {
+            index = end + 1;
+            continue;
+        }
+        if (is_word(&tokens[index])
+            || (tokens[index].text == ":" && text_at(tokens, index + 1) == ":"))
+            && let Some((path, end)) = parse_path(tokens, index)
+        {
+            let matched = std::iter::once(path.clone())
+                .chain(imports.expand(&path))
+                .any(|candidate| is_ambient_global_current_path(&candidate));
+            if matched {
+                sites.push(tokens[index].offset);
+            }
+            index = end;
+            continue;
+        }
+        index += 1;
+    }
     sites
 }

@@ -103,8 +103,8 @@ impl ControlPlane {
     }
 }
 
-/// Tables one statement refreshes at once. This is the lowest [`stamp_probe_concurrency`], so
-/// every table in progress can hold a probe permit.
+/// Tables one statement refreshes at once. This is the lowest
+/// [`stamp_probe_concurrency_for_host`], so every table in progress can hold a probe permit.
 const MAX_CONCURRENT_TABLES: usize = 16;
 
 /// Helper threads that all statements on a host occupy at once. A statement that finds none
@@ -117,8 +117,8 @@ impl goose_ir::runtime::Service for RefreshHelpers {
 
 struct RefreshHelpers(Arc<Semaphore>);
 
-fn probe_limit() -> Arc<Semaphore> {
-    Arc::new(Semaphore::new(stamp_probe_concurrency()))
+fn probe_limit(host: &goose_ir::GlobalContext) -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(stamp_probe_concurrency_for_host(host)))
 }
 
 /// Release the listing permit before probing versions, which take their own permits.
@@ -170,7 +170,7 @@ impl<T, F: Fn(usize, &Arc<Semaphore>) -> exn::Result<T, ControlError>> RefreshPa
 
 /// Runs `refresh` for the tables `0..count` on up to `workers` threads, including the calling
 /// one, and returns the results in table order. The listings and version probes of all tables
-/// share one limit of [`stamp_probe_concurrency`].
+/// share one limit of [`stamp_probe_concurrency_for_host`].
 ///
 /// After a failure no further table starts. Tables start in order, so the error returned is
 /// that of the first failing table however the threads interleave.
@@ -182,7 +182,7 @@ pub fn refresh_tables<T: Send + 'static>(
 ) -> exn::Result<Vec<T>, ControlError> {
     let pass = Arc::new(RefreshPass {
         refresh,
-        probes: probe_limit(),
+        probes: probe_limit(host),
         progress: Mutex::new(Progress {
             next: 0,
             running: 0,
@@ -312,25 +312,28 @@ pub(crate) fn parquet_stamps(
 }
 /// Listings and version probes a refresh keeps in flight at once across all of its tables,
 /// derived from `HostIoScheduler::object_capacity()`.
-pub fn stamp_probe_concurrency() -> usize {
-    (goose_vector::io_scheduler::HostIoScheduler::current().object_capacity() / 2).clamp(16, 128)
+pub fn stamp_probe_concurrency_for_host(host: &goose_ir::GlobalContext) -> usize {
+    (goose_vector::io_scheduler::HostIoScheduler::current_for_host(host).object_capacity() / 2)
+        .clamp(16, 128)
 }
 
 type ObjectVersion = exn::Result<Option<(u64, u64)>, goose_io::IoError>;
 
 pub(crate) fn parquet_location_stamps(
+    host: &goose_ir::GlobalContext,
     locations: &[String],
     credentials: &goose_io::credentials::StorageCredentials,
 ) -> exn::Result<Option<Vec<FileStamp>>, ControlError> {
-    parquet_stamps_with_limit(None, locations, credentials)
+    parquet_stamps_with_limit(host, None, locations, credentials)
 }
 
 pub(crate) fn parquet_stamps_with_limit(
+    host: &goose_ir::GlobalContext,
     probes: Option<&Arc<Semaphore>>,
     locations: &[String],
     credentials: &goose_io::credentials::StorageCredentials,
 ) -> exn::Result<Option<Vec<FileStamp>>, ControlError> {
-    location_stamps_with_limit(probes, locations, |first| {
+    location_stamps_with_limit(host, probes, locations, |first| {
         goose_io::open_store_for_location(first, credentials.clone()).map_err(ControlError::from_io)
     })
 }
@@ -338,13 +341,15 @@ pub(crate) fn parquet_stamps_with_limit(
 /// Stamps `locations` in sorted order, or `None` when a remote object has no version. The
 /// remote objects are read through one store, opened for the first of them.
 pub fn location_stamps(
+    host: &goose_ir::GlobalContext,
     locations: &[String],
     open_store: impl FnOnce(&str) -> exn::Result<Arc<dyn goose_io::ObjectStore>, ControlError>,
 ) -> exn::Result<Option<Vec<FileStamp>>, ControlError> {
-    location_stamps_with_limit(None, locations, open_store)
+    location_stamps_with_limit(host, None, locations, open_store)
 }
 
 pub fn location_stamps_with_limit(
+    host: &goose_ir::GlobalContext,
     probes: Option<&Arc<Semaphore>>,
     locations: &[String],
     open_store: impl FnOnce(&str) -> exn::Result<Arc<dyn goose_io::ObjectStore>, ControlError>,
@@ -356,7 +361,8 @@ pub fn location_stamps_with_limit(
         .collect();
     let versions = match remote.first() {
         Some(first) => object_versions(
-            probes.cloned().unwrap_or_else(probe_limit),
+            host,
+            probes.cloned().unwrap_or_else(|| probe_limit(host)),
             open_store(first)?,
             remote,
         ),
@@ -385,11 +391,12 @@ pub fn location_stamps_with_limit(
 /// holds a permit of [`probe_limit`], so a dataset of many files waits for a few round trips
 /// instead of one per file and tables refreshed together stay within one limit.
 fn object_versions(
+    host: &goose_ir::GlobalContext,
     limit: Arc<Semaphore>,
     store: Arc<dyn goose_io::ObjectStore>,
     locations: Vec<String>,
 ) -> Vec<ObjectVersion> {
-    let window = stamp_probe_concurrency();
+    let window = stamp_probe_concurrency_for_host(host);
     goose_io::run_io(async move {
         let (store, limit) = (&store, &limit);
         let mut waiting = locations.iter().enumerate().map(|(index, location)| {
@@ -508,7 +515,8 @@ impl ControlCatalog {
                         goose_io::expand_parquet_locations(roots, credentials)
                             .map_err(ControlError::from_io)?
                     };
-                    let current = parquet_stamps_with_limit(probes, &expanded, credentials)?;
+                    let host = Arc::clone(self.read_session().global_context());
+                    let current = parquet_stamps_with_limit(&host, probes, &expanded, credentials)?;
                     if current.is_some() && current == *files {
                         return Ok(None);
                     }

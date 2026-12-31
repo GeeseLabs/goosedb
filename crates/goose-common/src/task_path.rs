@@ -176,10 +176,6 @@ impl Clock {
 
 pub struct Attempt(Option<Clock>, PhantomData<Rc<()>>);
 impl Attempt {
-    pub fn begin(now_ns: fn() -> u64) -> Self {
-        Self::begin_for_host(crate::GlobalContext::current(), now_ns)
-    }
-
     pub fn begin_for_host(host: Arc<crate::GlobalContext>, now_ns: fn() -> u64) -> Self {
         let now = now_ns();
         let cpu = host.thread_cpu_time_ns();

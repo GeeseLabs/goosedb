@@ -33,7 +33,6 @@ use crate::spill::governor::QuerySpillAccount;
 use crate::spill::object::ObjectSpillShared;
 use crate::spill::object::RemoteSpillBackend;
 use crate::spill::object::backend::CLEANUP_DEADLINE_MS;
-use crate::spill::object::backend::on_io_thread;
 
 /// Default multipart upload part size (`8 MiB`).
 pub const DEFAULT_REMOTE_SPILL_PART_BYTES: usize = 8 * 1024 * 1024;
@@ -303,12 +302,32 @@ pub(crate) struct PendingRemoteCleanup {
 
 #[derive(Default)]
 pub(crate) struct RemoteCleanupQueue {
+    io_services: Option<Arc<crate::global::IoGlobalServices>>,
     tracked: AtomicUsize,
     pub(crate) queue: Mutex<VecDeque<PendingRemoteCleanup>>,
     draining: Mutex<()>,
 }
 
 impl RemoteCleanupQueue {
+    pub(crate) fn for_host(host: &GlobalContext) -> Self {
+        Self {
+            io_services: Some(host.runtime_service()),
+            tracked: AtomicUsize::new(0),
+            queue: Mutex::new(VecDeque::new()),
+            draining: Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn set_io_services(&mut self, services: Arc<crate::global::IoGlobalServices>) {
+        self.io_services = Some(services);
+    }
+
+    fn on_io_thread(&self) -> bool {
+        self.io_services
+            .as_ref()
+            .is_some_and(|services| services.is_io_runtime_thread())
+    }
+
     pub(crate) fn reserve(&self) -> bool {
         self.tracked
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -373,7 +392,7 @@ impl RemoteCleanupQueue {
     }
 
     pub(crate) fn drain(&self) {
-        if self.tracked.load(Ordering::Acquire) == 0 || on_io_thread() {
+        if self.tracked.load(Ordering::Acquire) == 0 || self.on_io_thread() {
             return;
         }
         let _guard = self.draining.lock();

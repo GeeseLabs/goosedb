@@ -33,9 +33,11 @@ use self::allowlists::PORTABLE_CORE;
 use self::allowlists::SIMD_DISPATCH_BOUNDARY;
 use self::allowlists::STD_LOCKS;
 use self::allowlists::UNMANAGED_ALLOWLIST;
+use self::globals::AMBIENT_GLOBAL_CONTEXT;
 use self::globals::PROCESS_SINGLETONS;
 use self::globals::TASK_LOCALS;
 use self::globals::THREAD_LOCALS;
+use self::globals::ambient_global_context_sites;
 use self::globals::process_singleton_sites;
 use self::globals::task_local_sites;
 use self::globals::thread_local_sites;
@@ -229,6 +231,11 @@ fn check_repository() -> Result<(), String> {
             TASK_LOCALS.check_sites(path, source, &task_local_sites(&tokens))?;
             THREAD_LOCALS.check_sites(path, source, &thread_local_sites(&tokens))?;
             PROCESS_SINGLETONS.check_sites(path, source, &process_singleton_sites(&tokens))?;
+            AMBIENT_GLOBAL_CONTEXT.check_sites(
+                path,
+                source,
+                &ambient_global_context_sites(&tokens),
+            )?;
             checked_src.insert(path.as_str());
         }
         if counts_unmanaged(path, test_only) {
@@ -241,6 +248,7 @@ fn check_repository() -> Result<(), String> {
     TASK_LOCALS.check_entries(&checked_src)?;
     THREAD_LOCALS.check_entries(&checked_src)?;
     PROCESS_SINGLETONS.check_entries(&checked_src)?;
+    AMBIENT_GLOBAL_CONTEXT.check_entries(&checked_src)?;
     let checked_tests = sources
         .iter()
         .map(|(path, _)| path.as_str())

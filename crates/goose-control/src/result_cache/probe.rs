@@ -314,7 +314,10 @@ fn extract_source_probe(
     }
 }
 
-pub(crate) fn resolve_source_probe(probe: SourceProbe) -> Option<SourceFingerprint> {
+pub(crate) fn resolve_source_probe(
+    host: &goose_ir::GlobalContext,
+    probe: SourceProbe,
+) -> Option<SourceFingerprint> {
     match probe {
         SourceProbe::Iceberg {
             location,
@@ -335,7 +338,9 @@ pub(crate) fn resolve_source_probe(probe: SourceProbe) -> Option<SourceFingerpri
         }),
         SourceProbe::Files { kind, stamps } => Some(SourceFingerprint::Files { kind, stamps }),
         SourceProbe::ParquetPending { keys, creds } => {
-            let stamps = parquet_location_stamps(&keys, &creds).ok().flatten()?;
+            let stamps = parquet_location_stamps(host, &keys, &creds)
+                .ok()
+                .flatten()?;
             if stamps.is_empty() {
                 return None;
             }
@@ -401,7 +406,7 @@ pub(crate) fn resolve_source_probe(probe: SourceProbe) -> Option<SourceFingerpri
                     }
                 }
             }
-            let stamps = location_stamps(&keys, |first| {
+            let stamps = location_stamps(host, &keys, |first| {
                 goose_io::open_store_for_location(first, creds.clone())
                     .map_err(crate::ControlError::from_io)
             })

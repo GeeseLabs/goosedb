@@ -452,8 +452,9 @@ impl BuiltinFileFormat {
     }
 }
 
-/// Opens a local or remote dataset using built-in formats and the host's registered drivers.
-pub fn open_any_location(
+/// Opens a local or remote dataset using built-in formats and `host`'s registered drivers.
+pub fn open_any_location_for_host(
+    host: &goose_ir::GlobalContext,
     name: impl Into<String>,
     location: &str,
     credentials: credentials::StorageCredentials,
@@ -462,7 +463,7 @@ pub fn open_any_location(
         name,
         location,
         credentials,
-        IoGlobalContext::current().format_registry(),
+        IoGlobalContext::of(host).format_registry(),
     )
 }
 

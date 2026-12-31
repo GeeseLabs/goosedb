@@ -535,11 +535,11 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    let (host, io) = request.resolved_host_and_io();
     assert!(
-        !crate::global::is_io_runtime_thread(),
+        !io.is_io_runtime_thread_in(),
         "run_io must never be called from an async goose-io runtime thread"
     );
-    let (host, io) = request.resolved_host_and_io();
     request.host = Some(Arc::clone(&host));
     request.io = Some(Arc::clone(&io));
     let (tx, rx) = crate::io_channel::io_oneshot();

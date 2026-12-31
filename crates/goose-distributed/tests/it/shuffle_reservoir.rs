@@ -97,7 +97,7 @@ fn instances_share_runtime_pools_and_keep_separate_accounting() {
     };
     let host = root();
     let _entered = host.enter();
-    let io = IoGlobalContext::current();
+    let io = IoGlobalContext::of(&host);
     let exec = ExecGlobalContext::current();
     let dist = DistributedGlobalContext::current();
     let runtime = io_runtime();
@@ -106,7 +106,7 @@ fn instances_share_runtime_pools_and_keep_separate_accounting() {
         let _child = child.enter();
         assert_eq!(Arc::ptr_eq(&pool, &MorselThreadPool::global()), shared);
         assert_eq!(Arc::ptr_eq(&runtime, &io_runtime()), shared);
-        assert!(!Arc::ptr_eq(&io, &IoGlobalContext::current()));
+        assert!(!Arc::ptr_eq(&io, &IoGlobalContext::of(&child)));
         assert!(!Arc::ptr_eq(&exec, &ExecGlobalContext::current()));
         assert!(!Arc::ptr_eq(&dist, &DistributedGlobalContext::current()));
         let (tx, rx) = std::sync::mpsc::channel();
