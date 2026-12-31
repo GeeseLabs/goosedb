@@ -337,8 +337,8 @@ fn reseal_pages(out: &mut Vec<u8>, view: &GooseFileView) -> Result<(), IoError> 
     }
     for stream in &mut stripes.streams {
         let off = stream.span.offset as usize;
-        let clen = stream.span.compressed_len as usize;
-        if let Some(slice) = out.get(off..off + clen) {
+        let comp_len = stream.span.compressed_len as usize;
+        if let Some(slice) = out.get(off..off + comp_len) {
             let crc = crc32fast::hash(slice);
             changed |= stream.span.crc32 != crc;
             stream.span.crc32 = crc;
