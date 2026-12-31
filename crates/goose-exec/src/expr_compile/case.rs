@@ -114,24 +114,50 @@ fn assemble_shared_dictionary(
     }))
 }
 
-/// Restore a compact guarded value to its input row domain, leaving the
-/// unselected positions NULL just like CASE without an ELSE branch.
-pub(crate) fn scatter_selected(
-    value: Vector,
-    target: &DataType,
-    rows: &[u32],
-    len: usize,
-) -> exn::Result<Vector, ExecError> {
-    let value = if value.data_type() == *target {
-        value
+fn branch_value(value: Vector, target: &DataType) -> exn::Result<Vector, ExecError> {
+    if value.data_type() == *target {
+        Ok(value)
     } else {
-        goose_function::cast_vector(&value, target).map_err(ExecError::from_vector)?
+        goose_function::cast_vector(&value, target).map_err(ExecError::from_vector)
+    }
+}
+
+impl CaseTarget {
+    fn assign(
+        &mut self,
+        target: &DataType,
+        rows: &[u32],
+        eval: impl FnOnce() -> exn::Result<Vector, ExecError>,
+    ) -> exn::Result<(), ExecError> {
+        let mark = goose_vector::eval_memory::held_bytes();
+        let value = branch_value(eval()?, target)?;
+        let bytes = goose_vector::eval_memory::held_bytes().saturating_sub(mark);
+        self.scatter(rows, &value)?;
+        self.clear_variant_dedup();
+        drop(value);
+        if self.copies_payload() {
+            goose_vector::eval_memory::release_eval_bytes(bytes);
+        }
+        Ok(())
+    }
+}
+
+/// Evaluate a single guarded branch, restoring NULLs to unselected rows.
+/// All rows are active when there is no index list.
+pub(crate) fn guarded_value(
+    target: &DataType,
+    len: usize,
+    rows: Option<&[u32]>,
+    eval: impl FnOnce() -> exn::Result<Vector, ExecError>,
+) -> exn::Result<Vector, ExecError> {
+    let Some(rows) = rows else {
+        return branch_value(eval()?, target);
     };
-    if rows.len() == len {
-        return Ok(value);
+    if rows.is_empty() {
+        return Ok(Vector::new_null(target.clone(), len));
     }
     let mut output = CaseTarget::try_new(target, len)?;
-    output.scatter(rows, &value)?;
+    output.assign(target, rows, eval)?;
     output.try_finish()
 }
 
@@ -1334,35 +1360,16 @@ pub fn case(
             return Ok(());
         }
         if writer.is_none() && rows.len() == n {
-            let v = eval(value, rows)?;
-            let v = if v.data_type() == *target {
-                v
-            } else {
-                goose_function::cast_vector(&v, target).map_err(ExecError::from_vector)?
-            };
-            single_full = Some(v);
+            single_full = Some(branch_value(eval(value, rows)?, target)?);
             return Ok(());
         }
         if writer.is_none() {
             writer = Some(CaseTarget::try_new(target, n)?);
         }
-        let target_buf = writer.as_mut().unwrap();
-        let mark = goose_vector::eval_memory::held_bytes();
-        let v = eval(value, rows)?;
-        let v = if v.data_type() == *target {
-            v
-        } else {
-            goose_function::cast_vector(&v, target).map_err(ExecError::from_vector)?
-        };
-        let branch_bytes = goose_vector::eval_memory::held_bytes().saturating_sub(mark);
-        target_buf.scatter(rows, &v)?;
-        target_buf.clear_variant_dedup();
-        let release_branch = target_buf.copies_payload();
-        drop(v);
-        if release_branch {
-            goose_vector::eval_memory::release_eval_bytes(branch_bytes);
-        }
-        Ok(())
+        writer
+            .as_mut()
+            .unwrap()
+            .assign(target, rows, || eval(value, rows))
     };
 
     for (when, then) in branches {

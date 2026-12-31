@@ -29,7 +29,7 @@ use goose_vector::eval_memory::EvalScratchGuard;
 
 use crate::engine::steps::StreamStep;
 use crate::error::ExecError;
-use crate::expr_compile::case::scatter_selected;
+use crate::expr_compile::case::guarded_value;
 use crate::expr_eval::KeyPrograms;
 use crate::memory_pool::MemoryPool;
 use crate::metrics::OperatorMetrics;
@@ -45,11 +45,29 @@ struct Guard {
 }
 
 pub struct AggregateInputs {
-    exprs: Vec<Expr>,
+    pub(crate) exprs: Vec<Expr>,
+    pool: Option<Arc<MemoryPool>>,
     programs: KeyPrograms,
     guards: Vec<Guard>,
     pub(crate) output_schema: Arc<Schema>,
     pub(crate) metrics: Arc<OperatorMetrics>,
+}
+
+#[derive(Default)]
+struct Bindings {
+    exprs: Vec<Expr>,
+    fields: Vec<Field>,
+}
+
+impl Bindings {
+    fn bind(&mut self, expr: &mut Expr, dt: &DataType) -> usize {
+        let slot = self.fields.len();
+        let field = Field::nullable(format!("value_{slot}"), dt.clone());
+        self.exprs
+            .push(std::mem::replace(expr, goose_ir::col_ref(&field)));
+        self.fields.push(field);
+        slot
+    }
 }
 
 pub(super) fn bind(
@@ -58,33 +76,27 @@ pub(super) fn bind(
     metrics: Arc<OperatorMetrics>,
     pool: Option<&Arc<MemoryPool>>,
 ) -> StreamStep {
-    let mut exprs = Vec::new();
-    let mut fields = Vec::new();
+    let mut inputs = Bindings::default();
     let mut guards = Vec::new();
-    let mut bind = |expr: &mut Expr, dt: &DataType| {
-        let slot = fields.len();
-        let field = Field::nullable(format!("value_{slot}"), dt.clone());
-        exprs.push(std::mem::replace(expr, goose_ir::col_ref(&field)));
-        fields.push(field);
-        slot
-    };
     for (expr, dt) in exec.group_exprs.iter_mut().zip(&exec.key_types) {
-        bind(expr, dt);
+        inputs.bind(expr, dt);
     }
-    let mut prepared = exec.prepared_args.take();
+    let mut prepared = exec
+        .prepared_args
+        .take()
+        .filter(|p| p.applies_to(&exec.agg_specs));
     for (i, spec) in Arc::make_mut(&mut exec.agg_specs).iter_mut().enumerate() {
         let predicate = spec
             .filter_expr
             .as_mut()
-            .map(|expr| bind(expr, &DataType::Boolean));
-        let mut end = predicate.map_or(0, |slot| slot + 1);
+            .map(|expr| inputs.bind(expr, &DataType::Boolean));
         if let Some(expr) = &mut spec.arg_expr {
-            end = bind(expr, &spec.input_type) + 1;
+            inputs.bind(expr, &spec.input_type);
         }
         if !spec.capabilities().config_extra_arg
             && let Some(expr) = &mut spec.extra_arg
         {
-            end = bind(expr, &spec.extra_type) + 1;
+            inputs.bind(expr, &spec.extra_type);
         }
         // Ordered-set aggregates use the argument itself as their single order key.
         if matches!(spec.func, AggFunc::Mode | AggFunc::PercentileDisc)
@@ -95,7 +107,7 @@ pub(super) fn bind(
         } else if !spec.ordering().is_empty() {
             for sort in Arc::make_mut(&mut spec.order_by) {
                 let dt = sort.expr.get_type();
-                end = bind(&mut sort.expr, &dt) + 1;
+                inputs.bind(&mut sort.expr, &dt);
             }
         }
         if let Some(predicate) = predicate {
@@ -104,11 +116,12 @@ pub(super) fn bind(
                 .and_then(|p| p.compiled_filters.get_mut(i)?.take());
             guards.push(Guard {
                 predicate,
-                end,
+                end: inputs.fields.len(),
                 compiled,
             });
         }
     }
+    let Bindings { exprs, fields } = inputs;
     let output_schema = Arc::new(Schema::new(fields));
     exec.recompile_inputs(&output_schema);
     if guards.is_empty() {
@@ -120,6 +133,7 @@ pub(super) fn bind(
     let programs = KeyPrograms::new(&exprs, &Arc::new(input_schema)).with_pool(pool);
     StreamStep::AggregateInputs(Box::new(AggregateInputs {
         exprs,
+        pool: pool.cloned(),
         guards,
         programs,
         output_schema,
@@ -128,6 +142,14 @@ pub(super) fn bind(
 }
 
 impl AggregateInputs {
+    pub(crate) fn recompile(&mut self, schema: &Schema) {
+        self.programs =
+            KeyPrograms::new(&self.exprs, &Arc::new(schema.clone())).with_pool(self.pool.as_ref());
+        for guard in &mut self.guards {
+            guard.compiled = CompiledPredicate::compile(&self.exprs[guard.predicate], schema);
+        }
+    }
+
     pub(crate) fn process(&self, batch: RowVector) -> exn::Result<RowVector, ExecError> {
         let active = batch.active_rows();
         self.metrics.add_rows_in(active as u64);
@@ -135,6 +157,10 @@ impl AggregateInputs {
         if active == 0 {
             return Ok(RowVector::empty(self.output_schema.clone()));
         }
+        let _scope = self
+            .pool
+            .as_ref()
+            .and_then(MemoryPool::enter_eval_memory_scope);
         let mut cols = Vec::with_capacity(self.exprs.len());
         for guard in &self.guards {
             self.append_plain(&batch, &mut cols, guard.predicate)?;
@@ -143,31 +169,36 @@ impl AggregateInputs {
                 &batch,
                 guard.compiled.as_ref(),
             )?;
-            let count = selected.active_count();
-            let values = selected.into_bitmap();
+            let mut scratch = EvalScratchGuard::default();
+            let rows = if selected.is_all_selected() || guard.end == guard.predicate + 1 {
+                None
+            } else {
+                let count = selected.active_count();
+                scratch
+                    .try_reserve_total(count.saturating_mul(size_of::<u32>()))
+                    .map_err(ExecError::from_vector)?;
+                let mut rows = Vec::with_capacity(count);
+                rows.extend(selected.iter_selected().map(|r| r as u32));
+                Some(rows)
+            };
             cols.push(Vector::Flat(FlatVector::Boolean {
-                values: values.clone(),
+                values: selected.into_bitmap(),
                 nulls: None,
             }));
-            if cols.len() == guard.end {
-                continue;
-            }
-            let mut scratch = EvalScratchGuard::default();
-            scratch
-                .try_reserve_total(count.saturating_mul(size_of::<u32>()))
-                .map_err(ExecError::from_vector)?;
-            let mut rows = Vec::with_capacity(count);
-            rows.extend(values.iter_set_bits().map(|r| r as u32));
             for i in cols.len()..guard.end {
                 let dt = &self.output_schema.field(i).data_type;
-                cols.push(if rows.is_empty() {
-                    Vector::new_null(dt.clone(), batch.num_rows)
-                } else {
-                    let value = self
-                        .programs
-                        .eval_on_rows(i, &self.exprs[i], &batch, &rows)?;
-                    scatter_selected(value, dt, &rows, batch.num_rows)?
-                });
+                cols.push(guarded_value(
+                    dt,
+                    batch.num_rows,
+                    rows.as_deref(),
+                    || match rows.as_deref() {
+                        None => self.programs.eval_one(i, &self.exprs[i], &batch),
+                        Some(indices) => {
+                            self.programs
+                                .eval_on_rows(i, &self.exprs[i], &batch, indices)
+                        }
+                    },
+                )?);
             }
         }
         self.append_plain(&batch, &mut cols, self.exprs.len())?;

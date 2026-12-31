@@ -659,11 +659,15 @@ pub struct PreparedArguments {
 }
 
 impl PreparedArguments {
+    pub(crate) fn applies_to(&self, specs: &Arc<Vec<AggSpec>>) -> bool {
+        self.source.as_ptr() == Arc::as_ptr(specs)
+    }
+
     pub fn fused_decimal_plan(
         &self,
         specs: &Arc<Vec<AggSpec>>,
     ) -> Option<&crate::operators::hash_agg::fused_decimal::FusedDecimalPlan> {
-        (self.source.as_ptr() == Arc::as_ptr(specs))
+        self.applies_to(specs)
             .then_some(self.fused_decimal.as_ref())
             .flatten()
     }
@@ -851,7 +855,7 @@ pub fn arguments_for_execution(
 ) -> exn::Result<Vec<Argument>, ExecError> {
     // Rebinding for external aggregation replaces the argument list. Arc::make_mut
     // dissociates this weak reference even when there is only one strong owner.
-    let prepared = prepared.filter(|p| p.source.as_ptr() == Arc::as_ptr(specs));
+    let prepared = prepared.filter(|p| p.applies_to(specs));
     arguments_with_programs(specs, batch, prepared, allow_narrow_decimal)
 }
 

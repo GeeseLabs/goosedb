@@ -231,31 +231,16 @@ fn raw_aggregate_inputs_keep_the_filter_evaluation_domain() {
         *filter = Some(Box::new(predicate.clone()));
         agg
     };
-    let aggregates = vec![
+    let aggregates = [
         count_distinct(x.clone()),
         filtered(count_star()),
-        filtered(sum(binary(lit(10_i64), BinaryOp::IntDiv, x))),
+        filtered(sum(binary(lit(10_i64), BinaryOp::IntDiv, x.clone()))),
     ];
-    let output = Schema::from_fields([
-        Field::new("n", DataType::Int64, false),
-        Field::new("kept", DataType::Int64, false),
-        Field::nullable("s", DataType::Int64),
-    ]);
     let tables = HashMap::new();
     let config = ExecutionConfig::default().with_num_drivers(1);
     let dir = tempfile::tempdir().unwrap();
     let spill = Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
-    // DISTINCT requires a replayable input when spilling is enabled. An unknown
-    // left conjunct must skip the addition, and a false predicate must skip DIV.
-    for (max, zero, expected) in [
-        (
-            Null(DataType::Boolean),
-            false,
-            Ok(vec![Int64(3), Int64(2), Int64(10)]),
-        ),
-        (Boolean(true), false, Err(ErrorCode::Overflow)),
-        (Boolean(false), true, Err(ErrorCode::DivisionByZero)),
-    ] {
+    let check = |aggs: &[Expr], max, zero, expected: Result<Vec<ScalarValue>, ErrorCode>| {
         let plan = PhysicalPlan::HashAgg {
             input: Box::new(PhysicalPlan::Values {
                 schema: schema.clone(),
@@ -267,16 +252,23 @@ fn raw_aggregate_inputs_keep_the_filter_evaluation_domain() {
                 ],
             }),
             group_exprs: vec![],
-            aggr_exprs: aggregates.clone(),
+            aggr_exprs: aggs.to_vec(),
             default_groups: vec![],
             default_key_positions: vec![],
             mode: HashAggMode::Single,
-            schema: output.clone(),
+            schema: Schema::from_fields(
+                aggs.iter()
+                    .enumerate()
+                    .map(|(i, e)| Field::nullable(format!("a{i}"), e.get_type())),
+            ),
         };
-        for raw in [false, true] {
+        for limit in [None, Some(1 << 20), Some(1)] {
+            if limit == Some(1) && expected.is_err() {
+                continue;
+            }
             let mut ctx = ExecutionContext::local(&config, &tables);
-            let pool = goose_exec::MemoryPool::new(1 << 20);
-            if raw {
+            let pool = goose_exec::MemoryPool::new(limit.unwrap_or(usize::MAX));
+            if limit.is_some() {
                 ctx = ctx
                     .with_memory_pool(pool.clone())
                     .with_spill_runtime(spill.clone());
@@ -284,10 +276,52 @@ fn raw_aggregate_inputs_keep_the_filter_evaluation_domain() {
             let result = execute_physical_plan(&plan, &ctx)
                 .map(|(batches, _)| batches[0].get_row(0))
                 .map_err(|e| e.code);
-            assert_eq!(result, expected, "raw={raw}");
+            if limit == Some(1) {
+                assert_eq!(result, Err(ErrorCode::MemoryLimitExceeded));
+            } else {
+                assert_eq!(result, expected, "limit={limit:?}");
+            }
             assert_eq!(pool.reserved_bytes(), 0);
         }
-    }
+    };
+    // An unknown left conjunct must skip the addition. A false predicate skips DIV.
+    check(
+        &aggregates,
+        Null(DataType::Boolean),
+        false,
+        Ok(vec![Int64(3), Int64(2), Int64(10)]),
+    );
+    check(&aggregates, Boolean(true), false, Err(ErrorCode::Overflow));
+    check(
+        &aggregates,
+        Boolean(false),
+        true,
+        Err(ErrorCode::DivisionByZero),
+    );
+
+    // A second argument runs before the order key, even with both faults in one batch.
+    let ordered = Expr::Aggregate {
+        func: goose_ir::AggFunc::StringAgg,
+        args: vec![
+            lit(ScalarValue::Utf8("v".into())),
+            goose_ir::cast(
+                binary(lit(1_i64), BinaryOp::IntDiv, x.clone()),
+                DataType::Utf8,
+            ),
+        ],
+        distinct: true,
+        order_by: vec![goose_ir::SortExpr::new(x + lit(1_i64), true, false)],
+        filter: None,
+        data_type: DataType::Utf8,
+        ignore_nulls: false,
+        limit: None,
+    };
+    check(
+        &[ordered],
+        Boolean(true),
+        true,
+        Err(ErrorCode::DivisionByZero),
+    );
 }
 
 #[test]

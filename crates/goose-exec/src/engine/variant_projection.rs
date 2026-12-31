@@ -104,27 +104,31 @@ pub(crate) fn apply(
     let mut uses = vec![Uses::default(); output_schema.len()];
     let mut projected = false;
     for step in steps.iter() {
-        match step {
+        let exprs = match step {
             StreamStep::RuntimeFilter { col_slots, .. } => {
                 for slot in col_slots.iter().flatten() {
                     if let Some(usage) = uses.get_mut(*slot) {
                         usage.whole = true;
                     }
                 }
+                continue;
             }
-            StreamStep::Filter { op, .. } if record(&op.predicate, output_schema, &mut uses) => {}
-            StreamStep::Limit { .. } => {}
-            StreamStep::Project { op, .. }
-                if op
-                    .exprs
-                    .iter()
-                    .all(|expr| record(expr, output_schema, &mut uses)) =>
-            {
-                projected = true;
-                break;
+            StreamStep::Filter { op, .. } if record(&op.predicate, output_schema, &mut uses) => {
+                continue;
             }
+            StreamStep::Limit { .. } => continue,
+            StreamStep::Project { op, .. } => &op.exprs,
+            StreamStep::AggregateInputs(op) => &op.exprs,
             _ => return,
+        };
+        if !exprs
+            .iter()
+            .all(|expr| record(expr, output_schema, &mut uses))
+        {
+            return;
         }
+        projected = true;
+        break;
     }
     let direct_agg = !projected
         && matches!(
@@ -232,6 +236,11 @@ pub(crate) fn apply(
                     op.recompile(&schema);
                 }
                 StreamStep::Project { op, .. } => {
+                    op.exprs.iter_mut().for_each(&mut rewrite);
+                    op.recompile(&schema);
+                    break;
+                }
+                StreamStep::AggregateInputs(op) => {
                     op.exprs.iter_mut().for_each(&mut rewrite);
                     op.recompile(&schema);
                     break;
