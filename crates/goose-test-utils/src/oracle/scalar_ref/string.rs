@@ -196,6 +196,7 @@ pub(crate) fn text(func: ScalarFunc, values: &[ScalarValue], target: &DataType) 
             split_part(s, delimiter, *index).to_owned()
         }
         (Replace, [Utf8(s), Utf8(from), Utf8(to)]) => return bounded(replace(s, from, to)),
+        (Translate, [Utf8(s), Utf8(from), Utf8(to)]) => translate(s, from, to),
         (Repeat, [Utf8(s), Int64(n)]) => {
             let count = (*n).max(0) as u128;
             if s.len() as u128 * count > MAX_STRING_BYTES {
@@ -292,6 +293,25 @@ fn replace(s: &str, from: &str, to: &str) -> String {
         } else {
             out.push(ch);
             rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
+}
+
+/// Single-pass character-by-character translation: each character's first index in `from`
+/// maps to the corresponding character in `to`, or deletes the character if `to` is shorter.
+fn translate(s: &str, from: &str, to: &str) -> String {
+    let from_chars: Vec<char> = from.chars().collect();
+    let to_chars: Vec<char> = to.chars().collect();
+    let mut out = String::new();
+    for ch in s.chars() {
+        match from_chars.iter().position(|&fc| fc == ch) {
+            Some(idx) => {
+                if let Some(&rep) = to_chars.get(idx) {
+                    out.push(rep);
+                }
+            }
+            None => out.push(ch),
         }
     }
     out

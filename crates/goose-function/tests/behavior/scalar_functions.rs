@@ -743,3 +743,320 @@ fn round_large_float_and_width_bucket_exact_boundary_regressions() {
         ScalarValue::Int64((i64::MAX - 1) / 2 + 1)
     );
 }
+
+fn translate_reference(s: &str, from: &str, to: &str) -> String {
+    let from_chars: Vec<char> = from.chars().collect();
+    let to_chars: Vec<char> = to.chars().collect();
+    let mut out = String::new();
+    for ch in s.chars() {
+        match from_chars.iter().position(|&fc| fc == ch) {
+            Some(idx) => {
+                if let Some(&rep) = to_chars.get(idx) {
+                    out.push(rep);
+                }
+            }
+            None => out.push(ch),
+        }
+    }
+    out
+}
+
+#[test]
+fn translate_semantics_ascii_fast_path_utf8_and_nulls() {
+    assert!(goose_function::scalar_is_total(ScalarFunc::Translate));
+    assert!(goose_function::expr_is_infallible(
+        &goose_ir::scalar_fn(
+            ScalarFunc::Translate,
+            vec![goose_ir::lit("abc"), goose_ir::lit("a"), goose_ir::lit("A"),],
+        ),
+        None,
+    ));
+
+    let cases = [
+        ("abcd1'23aa4", "a4'", "B5_", "Bbcd1_23BB5"),
+        ("abcd1234", "a4", "", "bcd123"),
+        ("abcd1234", "a4", "A", "Abcd123"),
+        // First-occurrence wins in `from`, keeping character index alignment with `to`.
+        ("aaa", "aa", "XY", "XXX"),
+        ("ab", "aab", "XYZ", "XZ"),
+        ("abc", "aa", "", "bc"),
+        ("a", "aa", "aX", "a"),
+        ("é", "éé", "éX", "é"),
+        // Simultaneous single-pass swap and extra `to` characters ignored.
+        ("xy", "xy", "yx", "yx"),
+        ("abc", "a", "XYZ", "Xbc"),
+        // Empty string boundaries and identity mappings.
+        ("", "abc", "xyz", ""),
+        ("hello", "", "xyz", "hello"),
+        ("hello", "", "", "hello"),
+        ("hello", "elo", "elo", "hello"),
+        ("unchanged", "xyz", "123", "unchanged"),
+        // ASCII fast path with multi-byte UTF-8 input and NUL bytes.
+        ("héllo", "hl", "HL", "HéLLo"),
+        ("héllo世界!", "h!", "H", "Héllo世界"),
+        ("a\0b\0c", "\0b", "X", "aXXc"),
+        ("a\0b", "b", "\0", "a\0\0"),
+        // General UTF-8 (`SmallUtf8`) mapping, deletion, and byte-width expansion.
+        ("héllo世界", "é世", "e地", "hello地界"),
+        ("αβγδ", "βδ", "B", "αBγ"),
+        ("🦀a🦆b🦀", "🦀🦆", "🦢", "🦢ab🦢"),
+        ("aaaa", "a", "🦀", "🦀🦀🦀🦀"),
+        ("🦀🦀", "🦀", "", ""),
+        // Large UTF-8 (`> 16` distinct keys) with duplicate before and after promotion.
+        (
+            "αβγδεζηθικλμνξοπρςστυφχψω",
+            "αβγδεζηθικλμνξοπρςα",
+            "ABCDEFGHIJKLMNOPQR!",
+            "ABCDEFGHIJKLMNOPQRστυφχψω",
+        ),
+        (
+            "αβγδεζηθικλμνξοπρσ",
+            "αβγδεζηθικλμνξοπρσ",
+            "αβγδεζηθικλμνξοπ",
+            "αβγδεζηθικλμνξοπ",
+        ),
+    ];
+    for (input, from, to, expected) in cases {
+        let got = eval1(
+            ScalarFunc::Translate,
+            &[
+                ScalarValue::Utf8(input.into()),
+                ScalarValue::Utf8(from.into()),
+                ScalarValue::Utf8(to.into()),
+            ],
+            &DataType::Utf8,
+        );
+        assert_eq!(
+            got,
+            ScalarValue::Utf8(expected.into()),
+            "translate({input:?}, {from:?}, {to:?})"
+        );
+        assert_eq!(translate_reference(input, from, to), expected);
+    }
+
+    // Constant folding folds literal calls identically.
+    let folded = reg().eval_constant_expr(&goose_ir::scalar_fn(
+        ScalarFunc::Translate,
+        vec![
+            goose_ir::lit("héllo世界"),
+            goose_ir::lit("é世"),
+            goose_ir::lit("e地"),
+        ],
+    ));
+    assert_eq!(folded, Some(ScalarValue::Utf8("hello地界".into())));
+
+    // NULL propagation across every argument position.
+    let null_utf8 = ScalarValue::Null(DataType::Utf8);
+    let null_untyped = ScalarValue::Null(DataType::Null);
+    for args in [
+        [
+            null_utf8.clone(),
+            ScalarValue::Utf8("a".into()),
+            ScalarValue::Utf8("b".into()),
+        ],
+        [
+            ScalarValue::Utf8("a".into()),
+            null_utf8.clone(),
+            ScalarValue::Utf8("b".into()),
+        ],
+        [
+            ScalarValue::Utf8("a".into()),
+            ScalarValue::Utf8("a".into()),
+            null_utf8.clone(),
+        ],
+        [
+            null_untyped.clone(),
+            ScalarValue::Utf8("a".into()),
+            ScalarValue::Utf8("b".into()),
+        ],
+        [
+            ScalarValue::Utf8("a".into()),
+            null_untyped.clone(),
+            ScalarValue::Utf8("b".into()),
+        ],
+        [
+            ScalarValue::Utf8("a".into()),
+            ScalarValue::Utf8("a".into()),
+            null_untyped,
+        ],
+    ] {
+        assert_eq!(
+            eval1(ScalarFunc::Translate, &args, &DataType::Utf8),
+            ScalarValue::Null(DataType::Utf8)
+        );
+    }
+}
+
+#[test]
+fn translate_vectorized_dictionary_selectivity_and_differential_property() {
+    // 1. Dictionary preservation with constant `from`/`to` and sparse active mask.
+    let dict_values = Vector::from_scalars(
+        &DataType::Utf8,
+        &[
+            ScalarValue::Utf8("héllo".into()),
+            ScalarValue::Utf8("world_long_string_out_of_line".into()),
+            ScalarValue::Null(DataType::Utf8),
+            ScalarValue::Utf8("no_match_here".into()),
+        ],
+    )
+    .unwrap();
+    let indices = goose_vector::AlignedBuffer::from_slice(&[0u32, 1, 2, 3, 0, 1, 3, 0, 1, 2]);
+    let dict_vec = Vector::from_dictionary(indices, dict_values, None).unwrap();
+    let c_from = Vector::new_constant(ScalarValue::Utf8("hl_".into()), 10);
+    let c_to = Vector::new_constant(ScalarValue::Utf8("HL".into()), 10);
+    let active = SelectivityVector::from_bitmap(Bitmap::from_bools(&[
+        true, true, true, false, true, false, true, true, true, true,
+    ]));
+    let out = reg()
+        .eval_scalar(
+            ScalarFunc::Translate,
+            &[&dict_vec, &c_from, &c_to],
+            Some(&active),
+            &DataType::Utf8,
+            10,
+        )
+        .unwrap();
+    assert!(
+        matches!(out, Vector::Dictionary(_)),
+        "expected dictionary output for low-cardinality dictionary input"
+    );
+    for row in 0..10 {
+        let expected = if !active.is_selected(row) {
+            ScalarValue::Null(DataType::Utf8)
+        } else {
+            match dict_vec.get_scalar(row) {
+                ScalarValue::Utf8(s) => ScalarValue::Utf8(translate_reference(&s, "hl_", "HL")),
+                _ => ScalarValue::Null(DataType::Utf8),
+            }
+        };
+        assert_eq!(out.get_scalar(row), expected, "dict row {row}");
+    }
+
+    // 2. Empty batch and empty selectivity mask.
+    let empty_str = Vector::new_null(DataType::Utf8, 0);
+    let empty_out = reg()
+        .eval_scalar(
+            ScalarFunc::Translate,
+            &[&empty_str, &empty_str, &empty_str],
+            None,
+            &DataType::Utf8,
+            0,
+        )
+        .unwrap();
+    assert_eq!(empty_out.len(), 0);
+    let none_active = SelectivityVector::from_bitmap(Bitmap::new_all_unset(10));
+    let masked_out = reg()
+        .eval_scalar(
+            ScalarFunc::Translate,
+            &[&dict_vec, &c_from, &c_to],
+            Some(&none_active),
+            &DataType::Utf8,
+            10,
+        )
+        .unwrap();
+    for row in 0..10 {
+        assert!(masked_out.get_scalar(row).is_null());
+    }
+
+    // 3. Deterministic property test comparing flat constant-map, flat varying-map, and scalar
+    //    evaluation against the reference model across ASCII, multi-byte, and >16-key maps.
+    let alphabet: &[char] = &[
+        'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r',
+        '\'', '_', '\0', 'é', 'ü', 'α', 'β', '世', '地', '中', '🦀', '🦆', '🦢',
+    ];
+    let mut state: u64 = 0x51a7_c0de_1249_cafe;
+    let mut next_usize = |bound: usize| -> usize {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 33) as usize) % bound
+    };
+    let mut gen_str = |max_len: usize, ascii_only: bool| -> String {
+        let len = next_usize(max_len + 1);
+        let pool = if ascii_only {
+            &alphabet[..21]
+        } else {
+            alphabet
+        };
+        let mut s = String::with_capacity(len);
+        for _ in 0..len {
+            s.push(pool[next_usize(pool.len())]);
+        }
+        s
+    };
+
+    let rows = 128;
+    let mut s_vals = Vec::with_capacity(rows);
+    let mut f_vals = Vec::with_capacity(rows);
+    let mut t_vals = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let ascii_map = row % 3 == 0;
+        let max_map = if row % 5 == 0 { 26 } else { 8 };
+        s_vals.push(if row % 11 == 0 {
+            ScalarValue::Null(DataType::Utf8)
+        } else {
+            ScalarValue::Utf8(gen_str(28, false))
+        });
+        f_vals.push(if row % 13 == 0 {
+            ScalarValue::Null(DataType::Utf8)
+        } else {
+            ScalarValue::Utf8(gen_str(max_map, ascii_map))
+        });
+        t_vals.push(if row % 17 == 0 {
+            ScalarValue::Null(DataType::Utf8)
+        } else {
+            ScalarValue::Utf8(gen_str(max_map, ascii_map))
+        });
+    }
+    let s_vec = Vector::from_scalars(&DataType::Utf8, &s_vals).unwrap();
+    let f_vec = Vector::from_scalars(&DataType::Utf8, &f_vals).unwrap();
+    let t_vec = Vector::from_scalars(&DataType::Utf8, &t_vals).unwrap();
+    let varying = reg()
+        .eval_scalar(
+            ScalarFunc::Translate,
+            &[&s_vec, &f_vec, &t_vec],
+            None,
+            &DataType::Utf8,
+            rows,
+        )
+        .unwrap();
+    for row in 0..rows {
+        let expected = match (&s_vals[row], &f_vals[row], &t_vals[row]) {
+            (ScalarValue::Utf8(s), ScalarValue::Utf8(f), ScalarValue::Utf8(t)) => {
+                ScalarValue::Utf8(translate_reference(s, f, t))
+            }
+            _ => ScalarValue::Null(DataType::Utf8),
+        };
+        assert_eq!(varying.get_scalar(row), expected, "varying row {row}");
+    }
+
+    // Constant `from`/`to` over the same flat `s_vec` across ASCII, SmallUtf8, and LargeUtf8 plans.
+    for (from, to) in [
+        ("ace'_b", "ACE"),
+        ("é世🦀a", "e地"),
+        ("abcdefghijklmnoéüαβ世🦀", "ABCDEFGHIJKLMNOeuAB地"),
+    ] {
+        let cf = Vector::new_constant(ScalarValue::Utf8(from.into()), rows);
+        let ct = Vector::new_constant(ScalarValue::Utf8(to.into()), rows);
+        let batch = reg()
+            .eval_scalar(
+                ScalarFunc::Translate,
+                &[&s_vec, &cf, &ct],
+                None,
+                &DataType::Utf8,
+                rows,
+            )
+            .unwrap();
+        for (row, s_val) in s_vals.iter().enumerate() {
+            let expected = match s_val {
+                ScalarValue::Utf8(s) => ScalarValue::Utf8(translate_reference(s, from, to)),
+                _ => ScalarValue::Null(DataType::Utf8),
+            };
+            assert_eq!(
+                batch.get_scalar(row),
+                expected,
+                "const ({from:?}, {to:?}) row {row}"
+            );
+        }
+    }
+}

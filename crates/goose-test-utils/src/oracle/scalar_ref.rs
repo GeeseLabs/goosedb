@@ -61,8 +61,8 @@ pub(crate) fn reference_scalar(
         Upper | Lower | Length | OctetLength | StartsWith | EndsWith | Contains => {
             string::basic_text(func, values, target)
         }
-        Trim | Ltrim | Rtrim | Substring | Replace | Left | Right | Reverse | Repeat
-        | SplitPart | Strpos | Lpad | Rpad => string::text(func, values, target),
+        Trim | Ltrim | Rtrim | Substring | Replace | Translate | Left | Right | Reverse
+        | Repeat | SplitPart | Strpos | Lpad | Rpad => string::text(func, values, target),
         ExtractYear | ExtractMonth | ExtractDay | DatePart | DateTrunc | DateDiff | DateAdd => {
             temporal::temporal(func, values, target)
         }

@@ -70,3 +70,75 @@ fn literal_sensitive_date_add_verifies_after_every_optimizer_pass() {
         .unwrap();
     verify_plan(&optimized, Phase::Optimized).unwrap();
 }
+
+#[test]
+fn select_version_and_translate_sql_regressions() {
+    use goose_ir::DataType;
+    use goose_ir::ErrorCode;
+    use goose_ir::ScalarValue;
+    use goose_test_utils::sql_fixture::SqlFixture;
+
+    for drivers in [1usize, 4] {
+        let ctx = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(drivers));
+
+        // Explicit `SELECT version()` end-to-end contract.
+        let version_df = ctx.fixture_query("SELECT version()").unwrap();
+        assert_eq!(version_df.schema().len(), 1);
+        assert_eq!(version_df.schema().field(0).data_type, DataType::Utf8);
+        let version_batches = version_df.collect().unwrap();
+        assert_eq!(version_batches.len(), 1);
+        assert_eq!(version_batches[0].num_rows, 1);
+        let ScalarValue::Utf8(version_text) = version_batches[0].column(0).get_scalar(0) else {
+            panic!("SELECT version() must return non-null Utf8");
+        };
+        assert!(!version_text.is_empty());
+        assert!(
+            version_text.contains(goose_function::PG_COMPAT_SERVER_VERSION),
+            "version string {version_text:?} missing server version constant"
+        );
+        assert!(
+            version_text.contains(env!("CARGO_PKG_VERSION")),
+            "version string {version_text:?} missing package version"
+        );
+        assert!(
+            version_text.contains("GooseDB"),
+            "version string {version_text:?} missing GooseDB identifier"
+        );
+
+        let aliased = ctx
+            .fixture_query("SELECT version() AS v, LENGTH(version()) > 0, version() IS NOT NULL")
+            .unwrap();
+        assert_eq!(aliased.schema().field(0).name, "v");
+        let aliased_rows = aliased.collect().unwrap();
+        assert_eq!(
+            aliased_rows[0].column(0).get_scalar(0),
+            ScalarValue::Utf8(version_text.clone())
+        );
+        assert_eq!(
+            aliased_rows[0].column(1).get_scalar(0),
+            ScalarValue::Boolean(true)
+        );
+        assert_eq!(
+            aliased_rows[0].column(2).get_scalar(0),
+            ScalarValue::Boolean(true)
+        );
+
+        let Err(bad_version) = ctx.fixture_query("SELECT version(1)") else {
+            panic!("expected InvalidSql for SELECT version(1)");
+        };
+        assert_eq!(bad_version.code, ErrorCode::InvalidSql);
+
+        // End-to-end `translate(...)` query matching the benchmark registry probe pin.
+        let pin_df = ctx
+            .fixture_query(
+                "SELECT sum(length(translate(CAST(d AS VARCHAR), '23', 'a'))) \
+                 FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits",
+            )
+            .unwrap();
+        let pin_batches = pin_df.collect().unwrap();
+        assert_eq!(
+            pin_batches[0].column(0).get_scalar(0),
+            ScalarValue::Int64(90_000)
+        );
+    }
+}

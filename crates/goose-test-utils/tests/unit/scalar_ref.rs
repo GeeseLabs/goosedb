@@ -427,9 +427,10 @@ fn positional_string_functions_match_the_registry() {
 fn growing_string_functions_match_the_registry() {
     use ScalarFunc::*;
     for text in TEXTS {
-        for from in ["", "a", "aa", "x", "🦆", "é"] {
-            for to in ["", "XY", "🦢"] {
+        for from in ["", "a", "aa", "x", "🦆", "é", "aé🦆"] {
+            for to in ["", "XY", "🦢", "X"] {
                 check(Replace, &[s(text), s(from), s(to)]);
+                check(Translate, &[s(text), s(from), s(to)]);
             }
         }
         for count in [i64::MIN, -1, 0, 1, 3, 9_000_000, i64::MAX] {
@@ -447,6 +448,9 @@ fn growing_string_functions_match_the_registry() {
     check(Repeat, &[null(DataType::Utf8), i(2)]);
     check(Lpad, &[s("a"), i(3), null(DataType::Utf8)]);
     check(Replace, &[s("a"), null(DataType::Utf8), s("b")]);
+    check(Translate, &[null(DataType::Utf8), s("a"), s("b")]);
+    check(Translate, &[s("a"), null(DataType::Utf8), s("b")]);
+    check(Translate, &[s("a"), s("a"), null(DataType::Utf8)]);
 }
 
 #[test]
@@ -764,7 +768,7 @@ fn numeric_casts_match_independent_expectations() {
 }
 
 /// Every function that `reference_scalar` models.
-const MODELED: [ScalarFunc; 37] = {
+const MODELED: [ScalarFunc; 38] = {
     use ScalarFunc::*;
     [
         Abs,
@@ -789,6 +793,7 @@ const MODELED: [ScalarFunc; 37] = {
         Rtrim,
         Substring,
         Replace,
+        Translate,
         Left,
         Right,
         Reverse,
@@ -924,6 +929,7 @@ fn binder_expressions() -> (Vec<String>, Vec<String>) {
             "RIGHT(c_s, c_u8)",
             "LEFT(c_s, -3)",
             "REPLACE(c_s, 'l', 'LL')",
+            "TRANSLATE(c_s, 'l', 'L')",
             "REVERSE(c_s)",
             "REPEAT(c_s, c_u8)",
             "SPLIT_PART(c_s, ',', c_i32)",
