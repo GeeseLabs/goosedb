@@ -1192,6 +1192,70 @@ fn fused_agg_reports_expression_errors_before_charging_for_migration() {
     }
 }
 
+#[test]
+fn high_cardinality_fused_groups_keep_their_packed_budget() {
+    // Ordinary radix staging must not require a second group table for packed keys.
+    let _guard = goose_ir::GlobalContext::isolated()
+        .simulation(goose_ir::runtime::SimRuntime::from_seed(7))
+        .build()
+        .enter();
+    let config = goose_exec::ExecutionConfig::default().with_num_drivers(2);
+    let catalog = Default::default();
+    let schema = Schema::from_fields([
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Int64, false),
+    ])
+    .with_global_ids();
+    let input = |n| {
+        let key = Vector::Flat(FlatVector::Int64 {
+            values: AlignedBuffer::from_fn(n, |i| i as i64),
+            nulls: None,
+        });
+        RowVector::new(Arc::new(schema.clone()), vec![key.clone(), key]).unwrap()
+    };
+    for (width, groups) in [(1, 32_768), (2, 32_769)] {
+        let keys = schema.fields[..width].iter().map(col_ref).collect();
+        let agg = single_aggregate(&schema, keys, &[count_star()]);
+        let inputs = [input(groups), input(65)];
+        let run = |configured, limit| {
+            let budget = goose_exec::test_utils::fault::FailAfterNBytes::new(limit);
+            let mut op = agg.as_ref().clone().with_memory_pool(Some(&budget.pool()));
+            op.metrics = OperatorMetrics::new_arc();
+            if configured {
+                op.enable_shared_partitions(&schema, 2, Some(limit), false);
+                assert!(op.uses_radix());
+            }
+            let ctx = goose_exec::ExecutionContext::local(&config, &catalog)
+                .with_memory_pool(budget.pool());
+            let out = Arc::new(op).fused_merge(inputs.to_vec(), &ctx).unwrap();
+            let mut seen = vec![false; groups];
+            for batch in &out {
+                for row in batch.active_indices() {
+                    let ScalarValue::Int64(k) = batch.column(0).get_scalar(row) else {
+                        panic!()
+                    };
+                    assert!(!std::mem::replace(&mut seen[k as usize], true));
+                    assert_eq!(
+                        batch.column(width - 1).get_scalar(row),
+                        ScalarValue::Int64(k)
+                    );
+                    let count = 1 + i64::from(k < 65);
+                    assert_eq!(
+                        batch.column(width).get_scalar(row),
+                        ScalarValue::Int64(count)
+                    );
+                }
+            }
+            assert!(seen.into_iter().all(|present| present));
+            drop((out, ctx));
+            budget.assert_clean();
+            budget.peak_bytes()
+        };
+        let packed = run(false, 32 << 20);
+        assert_eq!(run(true, packed), packed);
+    }
+}
+
 /// The merge must admit its full storage while the source table is still live.
 /// A failed partition must leave no output or metrics behind before replay.
 #[test]

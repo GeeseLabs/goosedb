@@ -903,11 +903,6 @@ impl HashAggExec {
         self.radix.is_some()
     }
 
-    /// Returns whether this `HashAggExec` is configured for multi-driver radix partitioning.
-    pub(crate) fn radix_enabled(&self) -> bool {
-        self.radix.is_some()
-    }
-
     /// Returns whether this `HashAggExec` has a statically certified multi-column small-domain
     /// direct-indexed perfect hash layout (`domain_size <= 65,536`) or dynamic dictionary-key
     /// perfect-hash detection enabled.

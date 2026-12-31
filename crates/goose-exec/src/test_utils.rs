@@ -874,7 +874,6 @@ pub mod primitives {
                 schema,
                 &mut Vec::new(),
                 0,
-                1,
                 crate::pool::active_driver_host(),
             )
         }

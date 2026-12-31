@@ -359,7 +359,6 @@ pub(crate) fn execute_standard_grouping(
                     &tail_schema,
                     &mut steps,
                     tail_start,
-                    ctx.config.num_drivers,
                     host,
                 )
             })
