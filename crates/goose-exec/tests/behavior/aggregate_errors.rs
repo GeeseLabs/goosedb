@@ -31,6 +31,8 @@ use goose_ir::Schema;
 use goose_ir::TableScanSpec;
 use goose_ir::binary;
 use goose_ir::col_ref;
+use goose_ir::count_distinct;
+use goose_ir::count_star;
 use goose_ir::lit;
 use goose_ir::sum;
 use goose_vector::MemoryTableSource;
@@ -197,6 +199,89 @@ fn inline_key_fallback_checks_arguments_before_serializing_partial_sums() {
                 ErrorCode::DivisionByZero,
                 "key={key}, primitives={enabled}"
             );
+        }
+    }
+}
+
+#[test]
+fn raw_aggregate_inputs_keep_the_filter_evaluation_domain() {
+    use ScalarValue::Boolean;
+    use ScalarValue::Int64;
+    use ScalarValue::Null;
+
+    let schema = Schema::from_fields([
+        Field::new("x", DataType::Int64, false),
+        Field::nullable("p", DataType::Boolean),
+    ])
+    .with_global_ids();
+    let x = col_ref(schema.field(0));
+    let predicate = binary(
+        col_ref(schema.field(1)),
+        BinaryOp::And,
+        (x.clone() + lit(1_i64)).gte(lit(0_i64)),
+    );
+    let filtered = |mut agg: Expr| {
+        let Expr::Aggregate { filter, .. } = &mut agg else {
+            unreachable!()
+        };
+        *filter = Some(Box::new(predicate.clone()));
+        agg
+    };
+    let aggregates = vec![
+        count_distinct(x.clone()),
+        filtered(count_star()),
+        filtered(sum(binary(lit(10_i64), BinaryOp::IntDiv, x))),
+    ];
+    let output = Schema::from_fields([
+        Field::new("n", DataType::Int64, false),
+        Field::new("kept", DataType::Int64, false),
+        Field::nullable("s", DataType::Int64),
+    ]);
+    let tables = HashMap::new();
+    let config = ExecutionConfig::default().with_num_drivers(1);
+    let dir = tempfile::tempdir().unwrap();
+    let spill = Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
+    // DISTINCT requires a replayable input when spilling is enabled. An unknown
+    // left conjunct must skip the addition, and a false predicate must skip DIV.
+    for (max, zero, expected) in [
+        (
+            Null(DataType::Boolean),
+            false,
+            Ok(vec![Int64(3), Int64(2), Int64(10)]),
+        ),
+        (Boolean(true), false, Err(ErrorCode::Overflow)),
+        (Boolean(false), true, Err(ErrorCode::DivisionByZero)),
+    ] {
+        let plan = PhysicalPlan::HashAgg {
+            input: Box::new(PhysicalPlan::Values {
+                schema: schema.clone(),
+                rows: vec![
+                    vec![Int64(2), Boolean(true)],
+                    vec![Int64(i64::MAX), max],
+                    vec![Int64(0), Boolean(zero)],
+                    vec![Int64(2), Boolean(true)],
+                ],
+            }),
+            group_exprs: vec![],
+            aggr_exprs: aggregates.clone(),
+            default_groups: vec![],
+            default_key_positions: vec![],
+            mode: HashAggMode::Single,
+            schema: output.clone(),
+        };
+        for raw in [false, true] {
+            let mut ctx = ExecutionContext::local(&config, &tables);
+            let pool = goose_exec::MemoryPool::new(1 << 20);
+            if raw {
+                ctx = ctx
+                    .with_memory_pool(pool.clone())
+                    .with_spill_runtime(spill.clone());
+            }
+            let result = execute_physical_plan(&plan, &ctx)
+                .map(|(batches, _)| batches[0].get_row(0))
+                .map_err(|e| e.code);
+            assert_eq!(result, expected, "raw={raw}");
+            assert_eq!(pool.reserved_bytes(), 0);
         }
     }
 }
