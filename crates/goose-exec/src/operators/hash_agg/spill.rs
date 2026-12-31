@@ -124,6 +124,7 @@ fn partition_batch_by_leading_keys(
 /// actual backing allocations immediately after the read.
 fn read_partial(
     reader: &dyn SpillFileReader,
+    schema: &Schema,
     index: usize,
     pool: Option<Arc<MemoryPool>>,
 ) -> exn::Result<(RowVector, MemoryReservation), ExecError> {
@@ -132,6 +133,11 @@ fn read_partial(
         decode.try_grow(bytes)?;
     }
     let batch = reader.read_batch(index).map_err(ExecError::from_io)?;
+    // Keys and accumulator words are positional in canonical partial frames.
+    // Comparing just the physical types misses a swapped key and COUNT.
+    if batch.schema.as_ref() != schema {
+        exn::bail!(ExecError::data_corruption("Invalid aggregate spill schema"));
+    }
     let charge = charge_batch(&batch, pool, "HashAggSpillInput", Some(&mut decode))?;
     Ok((batch, charge))
 }
@@ -341,7 +347,14 @@ impl AggSpillCoordinator {
         parent_cancelled: Option<&AtomicBool>,
     ) -> exn::Result<BatchStream, ExecError> {
         if self.has_spilled() {
-            return self.finalize_spilled(states, completed, pool, cancelled, parent_cancelled);
+            return self.finalize_spilled(
+                states,
+                completed,
+                pool,
+                cancelled,
+                parent_cancelled,
+                None,
+            );
         }
         let t0 = Instant::now();
         let (states, charges): (Vec<_>, Vec<_>) = states.into_iter().unzip();
@@ -398,8 +411,14 @@ impl AggSpillCoordinator {
             .metrics
             .add_wall_ns(t0.elapsed().as_nanos() as u64);
         if self.has_spilled() {
-            let external =
-                self.finalize_spilled(Vec::new(), completed, pool, cancelled, parent_cancelled)?;
+            let external = self.finalize_spilled(
+                Vec::new(),
+                completed,
+                pool,
+                cancelled,
+                parent_cancelled,
+                None,
+            )?;
             Ok(BatchStream::concat([output, external]))
         } else {
             Ok(output)
@@ -510,6 +529,7 @@ impl AggSpillCoordinator {
         memory_pool: Option<Arc<MemoryPool>>,
         cancelled: Option<&AtomicBool>,
         parent_cancelled: Option<&AtomicBool>,
+        packed: Option<&crate::primitives::pipeline::PackedReplay<'_>>,
     ) -> exn::Result<BatchStream, ExecError> {
         let t0 = Instant::now();
         for (state, mut reservation) in remaining_states {
@@ -547,6 +567,7 @@ impl AggSpillCoordinator {
                     reader,
                     SpillReplayCtx {
                         depth: 0,
+                        packed,
                         parallel,
                         memory_pool: memory_pool.clone(),
                         cancelled,
@@ -581,32 +602,53 @@ impl AggSpillCoordinator {
         ctx: SpillReplayCtx<'_>,
         emit: &mut EmitPartition<'_>,
     ) -> exn::Result<Option<Box<dyn SpillFileReader>>, ExecError> {
+        enum Partition<'a> {
+            Ordinary(Box<DriverAggState>),
+            Packed(crate::primitives::pipeline::PackedPartition<'a>),
+        }
+
         let SpillReplayCtx {
             depth,
             parallel,
-            memory_pool,
+            ref memory_pool,
             cancelled,
             parent_cancelled,
+            packed,
         } = ctx;
+        let check = || check_cancelled(cancelled, parent_cancelled);
         let attempt = || -> exn::Result<_, ExecError> {
-            let mut state = self.exec.new_spill_partition_state();
             let mut reservation =
                 MemoryReservation::new(memory_pool.clone(), "HashAggSpillPartition");
+            check()?;
+            let mut state = match packed {
+                Some(plan) => Partition::Packed(plan.start(&mut reservation)?),
+                None => Partition::Ordinary(Box::new(self.exec.new_spill_partition_state())),
+            };
             for index in 0..reader.num_batches() {
-                check_cancelled(cancelled, parent_cancelled)?;
-                let (batch, _input_charge) =
-                    read_partial(reader.as_ref(), index, memory_pool.clone())?;
-                check_cancelled(cancelled, parent_cancelled)?;
+                check()?;
+                let (batch, _input_charge) = read_partial(
+                    reader.as_ref(),
+                    &self.partial_schema,
+                    index,
+                    memory_pool.clone(),
+                )?;
+                check()?;
                 if batch.num_rows == 0 {
                     continue;
                 }
-                if parallel {
-                    reservation
-                        .try_grow(batch.num_rows.saturating_mul(self.exec.est_entry_bytes))?;
+                match &mut state {
+                    Partition::Packed(table) => table.ingest(&batch, &mut reservation, &check)?,
+                    Partition::Ordinary(state) => {
+                        if parallel {
+                            reservation.try_grow(
+                                batch.num_rows.saturating_mul(self.exec.est_entry_bytes),
+                            )?;
+                        }
+                        self.exec
+                            .ingest_partial_batch(state, &batch, Some(&mut reservation))?;
+                        state.charge_to(&mut reservation)?;
+                    }
                 }
-                self.exec
-                    .ingest_partial_batch(&mut state, &batch, Some(&mut reservation))?;
-                state.charge_to(&mut reservation)?;
             }
             Ok((state, reservation))
         };
@@ -619,10 +661,10 @@ impl AggSpillCoordinator {
                 // lease together, then repartition the original immutable partials.
                 self.repartition_and_process(
                     reader,
-                    depth + 1,
-                    memory_pool,
-                    cancelled,
-                    parent_cancelled,
+                    SpillReplayCtx {
+                        depth: depth + 1,
+                        ..ctx
+                    },
                     emit,
                 )?;
                 return Ok(None);
@@ -631,30 +673,35 @@ impl AggSpillCoordinator {
         };
 
         drop(reader);
-        if state.has_groups() {
-            let emit_mode = if self.exec.mode == HashAggMode::Partial {
-                HashAggMode::Partial
-            } else {
-                HashAggMode::Final
-            };
-            state.for_each_batch(
-                &self.exec,
-                &self.exec.output_schema,
-                &emit_mode,
-                self.batch_size,
-                &mut reservation,
-                |batch, _| {
-                    check_cancelled(cancelled, parent_cancelled)?;
-                    if crate::flow::is_active() {
-                        self.exec
-                            .metrics
-                            .add_output_bytes(batch.decoded_bytes() as u64);
-                    }
-                    self.exec.metrics.add_rows_out(batch.num_rows as u64);
-                    self.exec.metrics.add_batches_out(1);
-                    emit(batch)
-                },
-            )?;
+        let mut output = |batch: RowVector| {
+            check()?;
+            if crate::flow::is_active() {
+                self.exec
+                    .metrics
+                    .add_output_bytes(batch.decoded_bytes() as u64);
+            }
+            self.exec.metrics.add_rows_out(batch.num_rows as u64);
+            self.exec.metrics.add_batches_out(1);
+            emit(batch)
+        };
+        match state {
+            Partition::Packed(table) => table.emit(self.batch_size, &check, &mut output)?,
+            Partition::Ordinary(state) if state.has_groups() => {
+                let emit_mode = if self.exec.mode == HashAggMode::Partial {
+                    HashAggMode::Partial
+                } else {
+                    HashAggMode::Final
+                };
+                state.for_each_batch(
+                    &self.exec,
+                    &self.exec.output_schema,
+                    &emit_mode,
+                    self.batch_size,
+                    &mut reservation,
+                    |batch, _| output(batch),
+                )?;
+            }
+            Partition::Ordinary(_) => {}
         }
         drop(reservation);
         Ok(None)
@@ -663,12 +710,17 @@ impl AggSpillCoordinator {
     fn repartition_and_process(
         &self,
         reader: Box<dyn SpillFileReader>,
-        next_depth: u8,
-        memory_pool: Option<Arc<MemoryPool>>,
-        cancelled: Option<&AtomicBool>,
-        parent_cancelled: Option<&AtomicBool>,
+        ctx: SpillReplayCtx<'_>,
         emit: &mut EmitPartition<'_>,
     ) -> exn::Result<(), ExecError> {
+        let SpillReplayCtx {
+            depth: next_depth,
+            packed,
+            memory_pool,
+            cancelled,
+            parent_cancelled,
+            ..
+        } = ctx;
         let num_keys = self.exec.group_exprs.len();
         let seed = next_depth as u64;
         let mut parts = spill_partitions(
@@ -694,8 +746,13 @@ impl AggSpillCoordinator {
 
         for batch_idx in 0..reader.num_batches() {
             check_cancelled(cancelled, parent_cancelled)?;
-            let (batch, _input_charge) =
-                read_partial(reader.as_ref(), batch_idx, memory_pool.clone())?;
+            let (batch, _input_charge) = read_partial(
+                reader.as_ref(),
+                &self.partial_schema,
+                batch_idx,
+                memory_pool.clone(),
+            )?;
+            check_cancelled(cancelled, parent_cancelled)?;
             if batch.num_rows == 0 {
                 continue;
             }
@@ -753,6 +810,7 @@ impl AggSpillCoordinator {
                         sub_reader,
                         SpillReplayCtx {
                             depth: next_depth,
+                            packed,
                             parallel,
                             memory_pool: memory_pool.clone(),
                             cancelled,
@@ -779,6 +837,7 @@ impl AggSpillCoordinator {
                     sub_reader,
                     SpillReplayCtx {
                         depth: next_depth,
+                        packed,
                         parallel: false,
                         memory_pool: memory_pool.clone(),
                         cancelled,
@@ -793,6 +852,7 @@ impl AggSpillCoordinator {
 }
 
 struct SpillReplayCtx<'a> {
+    packed: Option<&'a crate::primitives::pipeline::PackedReplay<'a>>,
     depth: u8,
     parallel: bool,
     memory_pool: Option<Arc<MemoryPool>>,

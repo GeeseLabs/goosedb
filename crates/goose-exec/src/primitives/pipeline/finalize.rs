@@ -22,6 +22,14 @@ use goose_ir::Schema;
 use goose_vector::RowVector;
 use parking_lot::Mutex;
 
+use super::DriverStateKind;
+use super::FusedAggDriver;
+use super::FusedAggPlan;
+use super::GroupedOutput;
+use super::PackedReplay;
+use super::PartialChunks;
+use super::PrimitiveMode;
+use super::emit_grouped_chunks;
 use crate::engine::ExecutionContext;
 use crate::engine::grouping::standard::finalize_standard_grouping_states;
 use crate::error::ExecError;
@@ -31,7 +39,6 @@ use crate::operators::hash_agg::DriverAggState;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::spill::AggSpillCoordinator;
 use crate::pool::MorselThreadPool;
-use crate::primitives::key_pack::KeyPackLayout;
 use crate::primitives::key_pack::PackedKey;
 use crate::primitives::key_pack::PackedKeyWidth;
 use crate::primitives::lane_ir::TILE_LANES;
@@ -40,12 +47,6 @@ use crate::primitives::open_addr::OpenAddrTable;
 use crate::primitives::open_addr::ProbeInput;
 use crate::primitives::open_addr::max_groups_for_slots;
 use crate::primitives::open_addr::next_capacity;
-use crate::primitives::pipeline::DriverStateKind;
-use crate::primitives::pipeline::FusedAggDriver;
-use crate::primitives::pipeline::FusedAggPlan;
-use crate::primitives::pipeline::PartialChunks;
-use crate::primitives::pipeline::PrimitiveMode;
-use crate::primitives::pipeline::emit_grouped_partial_chunks;
 use crate::primitives::radix_scatter::LEVEL1_FANOUT;
 use crate::primitives::radix_scatter::group_partition;
 use crate::primitives::scatter_agg::PrimitiveAccTable;
@@ -264,36 +265,46 @@ fn ingest_partial_chunk_with_spill(
 
 type ChargedTable<K> = (OpenAddrTable<K>, PrimitiveAccTable, MemoryReservation);
 
+// Only packed producers have proved that every key fits this layout.
+// Mixed producers may have untagged NULLs or wider keys.
+fn finalize_packed_spill(
+    plan: &FusedAggPlan,
+    spill: &AggSpillCoordinator,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<BatchStream, ExecError> {
+    let packed = PackedReplay::try_new(plan);
+    spill.finalize_spilled(
+        Vec::new(),
+        None,
+        ctx.memory_pool.clone(),
+        ctx.effective_cancelled(),
+        ctx.parent_cancelled,
+        packed.as_ref(),
+    )
+}
+
 fn spill_grouped_tables<K: PackedKey>(
     plan: &Arc<FusedAggPlan>,
     spill: &Arc<AggSpillCoordinator>,
     tables: impl IntoIterator<Item = ChargedTable<K>>,
-    nonowner_global: bool,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<GroupedMergeResult, ExecError> {
     for (mut table, accs, mut charge) in tables {
         table.release_index(&mut charge);
         let chunks = PartialChunks::new(plan, &charge, table.num_groups())?;
         let mut hash_buf = Vec::new();
-        emit_grouped_partial_chunks(
+        emit_grouped_chunks(
             &table,
             &accs,
             plan,
-            &chunks,
+            GroupedOutput::Partial(&chunks),
             &|| ctx.check_cancelled(),
             &mut |chunk| spill.spill_partial_batch(chunk, &mut hash_buf, None),
         )?;
         drop((table, accs, charge));
     }
     spill.flush_staged()?;
-    // Every nonempty table is now on disk. No empty in-memory states are needed.
-    let stream = finalize_standard_grouping_states(
-        &plan.agg_exec,
-        Some(spill),
-        Vec::new(),
-        nonowner_global,
-        ctx,
-    )?;
+    let stream = finalize_packed_spill(plan, spill, ctx)?;
     Ok(GroupedMergeResult::FallbackStream(stream))
 }
 
@@ -356,7 +367,6 @@ fn merge_slots(mut slots: usize, groups: usize) -> exn::Result<usize, ExecError>
 fn merge_grouped_partitions<K: PackedKey>(
     tables: &[ChargedTable<K>],
     total_groups: usize,
-    layout: &KeyPackLayout,
     plan: &FusedAggPlan,
     batch_size: usize,
     ctx: &ExecutionContext<'_>,
@@ -427,7 +437,7 @@ fn merge_grouped_partitions<K: PackedKey>(
                 merge_res.bytes(),
                 merged_t.approx_memory_bytes() + merged_a.approx_memory_bytes(),
             );
-            emit_grouped_batches(&merged_t, &merged_a, layout, plan, batch_size, ctx)
+            emit_grouped_batches(&merged_t, &merged_a, plan, batch_size, ctx)
         },
     );
     // A denial in one partition must not hide a SQL error in another.
@@ -445,10 +455,8 @@ fn merge_grouped_partitions<K: PackedKey>(
 
 fn finalize_grouped_tables<K: PackedKey>(
     mut tables: Vec<ChargedTable<K>>,
-    layout: &KeyPackLayout,
     plan: &Arc<FusedAggPlan>,
     spill_coord: Option<&Arc<AggSpillCoordinator>>,
-    nonowner_global: bool,
     batch_size: usize,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<GroupedMergeResult, ExecError> {
@@ -456,13 +464,13 @@ fn finalize_grouped_tables<K: PackedKey>(
     let num_drivers = ctx.config.num_drivers.max(1);
 
     if tables.len() > 1 && num_drivers > 1 && total_groups > 8_192 {
-        match merge_grouped_partitions(&tables, total_groups, layout, plan, batch_size, ctx) {
+        match merge_grouped_partitions(&tables, total_groups, plan, batch_size, ctx) {
             Ok(batches) => return Ok(GroupedMergeResult::Batches(batches)),
             Err(err) if err.code != ErrorCode::MemoryLimitExceeded => return Err(err),
             Err(_) => {
                 ctx.check_cancelled()?;
                 if let Some(spill) = spill_coord {
-                    return spill_grouped_tables(plan, spill, tables, nonowner_global, ctx);
+                    return spill_grouped_tables(plan, spill, tables, ctx);
                 }
                 // The scratch tables and all speculative output have been dropped.
                 // Without disk, try reusing the largest input table below.
@@ -512,7 +520,7 @@ fn finalize_grouped_tables<K: PackedKey>(
                 let all = [(dst_t, dst_a, dst_res), (src_t, src_a, src_res)]
                     .into_iter()
                     .chain(remaining);
-                return spill_grouped_tables(plan, spill, all, nonowner_global, ctx);
+                return spill_grouped_tables(plan, spill, all, ctx);
             }
             return Err(err);
         }
@@ -552,7 +560,7 @@ fn finalize_grouped_tables<K: PackedKey>(
         dst_res.flush_slack();
     }
     Ok(GroupedMergeResult::Batches(emit_grouped_batches(
-        &dst_t, &dst_a, layout, plan, batch_size, ctx,
+        &dst_t, &dst_a, plan, batch_size, ctx,
     )?))
 }
 
@@ -612,6 +620,9 @@ pub(crate) fn finalize_fused_primitives(
                 }
             }
         }
+        if !any_fallback && let Some(spill) = spilled {
+            return finalize_packed_spill(plan, spill, ctx);
+        }
         return finalize_standard_grouping_states(
             &plan.agg_exec,
             spill_coord,
@@ -648,15 +659,7 @@ pub(crate) fn finalize_fused_primitives(
                         _ => None,
                     })
                     .collect();
-                finalize_grouped_tables(
-                    tables,
-                    layout,
-                    plan,
-                    spill_coord,
-                    nonowner_global,
-                    batch_size,
-                    ctx,
-                )?
+                finalize_grouped_tables(tables, plan, spill_coord, batch_size, ctx)?
             }
             PackedKeyWidth::W128 => {
                 let tables = drivers
@@ -669,15 +672,7 @@ pub(crate) fn finalize_fused_primitives(
                         _ => None,
                     })
                     .collect();
-                finalize_grouped_tables(
-                    tables,
-                    layout,
-                    plan,
-                    spill_coord,
-                    nonowner_global,
-                    batch_size,
-                    ctx,
-                )?
+                finalize_grouped_tables(tables, plan, spill_coord, batch_size, ctx)?
             }
         };
         match merged {
@@ -751,29 +746,21 @@ pub(crate) fn finalize_fused_primitives(
 fn emit_grouped_batches<K: PackedKey>(
     table: &OpenAddrTable<K>,
     accs: &PrimitiveAccTable,
-    layout: &KeyPackLayout,
     plan: &FusedAggPlan,
     batch_size: usize,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<Vec<RowVector>, ExecError> {
-    let ng = table.num_groups();
     let mut out = Vec::new();
-    let mut start = 0usize;
-    while start < ng {
-        ctx.check_cancelled()?;
-        let len = (ng - start).min(batch_size);
-        let slice_null = table
-            .null_group
-            .filter(|&g| (start..start + len).contains(&(g as usize)))
-            .map(|g| g - start as u32);
-        let mut cols = K::unpack_keys(layout, &table.keys[start..start + len], slice_null);
-        for (col, spec) in accs.cols.iter().zip(plan.agg_exec.agg_specs.iter()) {
-            cols.extend(col.emit_slice(start, len, spec, plan.agg_exec.mode.clone())?);
-        }
-        let batch = RowVector::new_with_rows(Arc::clone(&plan.agg_exec.output_schema), cols, len)
-            .map_err(ExecError::from_vector)?;
-        out.push(batch);
-        start += len;
-    }
+    emit_grouped_chunks(
+        table,
+        accs,
+        plan,
+        GroupedOutput::Final(batch_size),
+        &|| ctx.check_cancelled(),
+        &mut |batch| {
+            out.push(batch);
+            Ok(())
+        },
+    )?;
     Ok(out)
 }

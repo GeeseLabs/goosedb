@@ -25,6 +25,7 @@ use crate::operators::hash_agg::AggSpec;
 use crate::operators::hash_agg::DecimalAverage;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_agg::slot::build_validity_from_flags;
+use crate::operators::hash_agg::slot::columnar::PartialRows;
 use crate::operators::hash_agg::slot::emit::emit_count_col;
 use crate::operators::hash_agg::slot::emit::emit_int_avg_partial;
 use crate::operators::hash_agg::slot::emit::emit_integer_sum;
@@ -183,6 +184,10 @@ impl PrimitiveAccSpec {
                 | Self::MinDecimal { .. }
                 | Self::MaxDecimal { .. }
         )
+    }
+
+    pub(crate) fn supports_partial_merge(&self) -> bool {
+        matches!(self, Self::CountStar | Self::CountCol | Self::SumI64 { .. })
     }
 
     /// Byte footprint per group for memory reservation estimates.
@@ -1174,6 +1179,29 @@ impl PrimitiveAccTable {
             .iter()
             .map(PrimitiveAccCol::approx_memory_bytes)
             .sum()
+    }
+
+    /// Merge aggregate states following the key columns of a spilled partial batch.
+    pub(crate) fn merge_partials(
+        &mut self,
+        gids: &[u32],
+        selected: &[usize],
+        columns: &[Vector],
+    ) -> exn::Result<(), ExecError> {
+        let mut offset = 0;
+        for col in &mut self.cols {
+            let partials = PartialRows::new(gids, selected, &columns[offset..]);
+            offset += match col {
+                PrimitiveAccCol::Count { counts, .. } => partials.merge_count(counts)?,
+                PrimitiveAccCol::SumI64 { sums, has_val, .. } => {
+                    partials.merge_signed_sum(sums, has_val, |sum, value| {
+                        sum.checked_add(Wide128::from_i128(value))
+                    })?
+                }
+                _ => exn::bail!(ExecError::internal("Unsupported primitive partial state")),
+            };
+        }
+        Ok(())
     }
 
     #[inline]

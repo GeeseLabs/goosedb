@@ -1388,9 +1388,90 @@ fn high_cardinality_fused_groups_keep_their_packed_budget() {
 
 #[test]
 fn packed_groups_resume_after_writing_the_committed_prefix() {
+    use std::sync::OnceLock;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
     use goose_exec::MemoryPool;
     use goose_exec::test_utils::operators::hash_agg::spill::AggSpillCoordinator;
+    use goose_io::DiskSpillRuntime;
+    use goose_vector::IoError;
+    use goose_vector::SpillFileReader;
+    use goose_vector::SpillFileWriter;
     use goose_vector::SpillRuntime;
+
+    struct FirstRead {
+        pool: Arc<MemoryPool>,
+        state_bytes: OnceLock<usize>,
+        partial_rows: AtomicUsize,
+        swap_slots: bool,
+    }
+    struct Observed<T>(T, Arc<FirstRead>);
+
+    impl SpillRuntime for Observed<DiskSpillRuntime> {
+        fn create_spill_file(&self, tag: &str) -> exn::Result<Box<dyn SpillFileWriter>, IoError> {
+            Ok(Box::new(Observed(
+                self.0.create_spill_file(tag)?,
+                self.1.clone(),
+            )))
+        }
+        fn bytes_spilled(&self) -> u64 {
+            self.0.bytes_spilled()
+        }
+        fn files_created(&self) -> u64 {
+            self.0.files_created()
+        }
+    }
+
+    impl SpillFileWriter for Observed<Box<dyn SpillFileWriter>> {
+        fn retained_bytes(&self) -> usize {
+            self.0.retained_bytes()
+        }
+        fn write_batch(&mut self, batch: &RowVector) -> exn::Result<u64, IoError> {
+            self.0.write_batch(batch)
+        }
+        fn write_streaming_batch(&mut self, batch: &RowVector) -> exn::Result<u64, IoError> {
+            if self.1.state_bytes.get().is_none() {
+                self.1
+                    .partial_rows
+                    .fetch_add(batch.num_rows, Ordering::Relaxed);
+            }
+            self.0.write_streaming_batch(batch)
+        }
+        fn finish(self: Box<Self>) -> exn::Result<Box<dyn SpillFileReader>, IoError> {
+            let Self(writer, probe) = *self;
+            Ok(Box::new(Observed(writer.finish()?, probe)))
+        }
+    }
+
+    impl SpillFileReader for Observed<Box<dyn SpillFileReader>> {
+        fn num_batches(&self) -> usize {
+            self.0.num_batches()
+        }
+        fn batch_rows(&self, index: usize) -> Option<usize> {
+            self.0.batch_rows(index)
+        }
+        fn decoded_batch_bytes(&self, index: usize) -> Option<usize> {
+            self.0.decoded_batch_bytes(index)
+        }
+        fn read_working_bytes(&self, index: usize) -> Option<usize> {
+            self.0.read_working_bytes(index)
+        }
+        fn read_batch(&self, index: usize) -> exn::Result<RowVector, IoError> {
+            self.1.state_bytes.get_or_init(|| {
+                self.1.pool.reserved_bytes() - self.0.read_working_bytes(index).unwrap()
+            });
+            let mut batch = self.0.read_batch(index)?;
+            if self.1.swap_slots {
+                let [key, count] = &batch.schema.fields[..] else {
+                    unreachable!()
+                };
+                batch.schema = Arc::new(Schema::from_fields([count.clone(), key.clone()]));
+                batch.columns.swap(0, 1);
+            }
+            Ok(batch)
+        }
+    }
 
     let schema = Schema::from_fields([Field::new("k", DataType::Int64, false)]).with_global_ids();
     let agg = single_aggregate(&schema, vec![col_ref(schema.field(0))], &[count_star()]);
@@ -1420,7 +1501,13 @@ fn packed_groups_resume_after_writing_the_committed_prefix() {
     // force eviction of the entire first table.
     let config = goose_exec::ExecutionConfig::default().with_num_drivers(2);
     let catalog = Default::default();
-    for (overlap, repeats) in [(None, 1), (None, 4), (Some(0), 1), (Some(65), 1)] {
+    for (overlap, repeats, swap_slots) in [
+        (None, 1, false),
+        (None, 4, false),
+        (None, 1, true),
+        (Some(0), 1, false),
+        (Some(65), 1, false),
+    ] {
         let (inputs, groups) = match overlap {
             None => (vec![input(GROUPS * repeats)], GROUPS),
             Some(n) => (vec![first.clone(), input(n)], first.num_rows),
@@ -1428,12 +1515,35 @@ fn packed_groups_resume_after_writing_the_committed_prefix() {
         let dir = tempfile::tempdir().unwrap();
         let scratch = if repeats > 1 { initial_bytes } else { 0 };
         let pool = MemoryPool::new(limit + scratch);
-        let disk = Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
+        let probe = Arc::new(FirstRead {
+            pool: pool.clone(),
+            state_bytes: OnceLock::new(),
+            partial_rows: AtomicUsize::new(0),
+            swap_slots,
+        });
+        let disk = Arc::new(Observed(DiskSpillRuntime::new(dir.path()), probe.clone()));
         let ctx = goose_exec::ExecutionContext::local(&config, &catalog)
             .with_memory_pool(pool.clone())
             .with_spill_runtime(disk.clone());
         let op = Arc::new(agg.as_ref().clone().with_memory_pool(Some(&pool)));
-        let out = op.fused_merge(inputs, &ctx).unwrap();
+        let result = op.fused_merge(inputs, &ctx);
+        if swap_slots {
+            let error = result.expect_err("reordered spill columns");
+            assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
+            drop((op, ctx));
+            assert_eq!(pool.reserved_bytes(), 0);
+            continue;
+        }
+        let out = result.unwrap();
+        if overlap.is_none() {
+            // Serial COUNT(*) replay must admit the same key program and table
+            // as a fresh driver. Ordinary replay holds no state charge at this read.
+            assert_eq!(probe.state_bytes.get(), Some(&initial_bytes));
+        }
+        if repeats > 1 {
+            let spilled = probe.partial_rows.load(Ordering::Relaxed);
+            assert!((groups..groups * repeats).contains(&spilled), "{spilled}");
+        }
         assert!(disk.bytes_spilled() > 0);
         let mut rows = goose_test_kit::fixtures::batches_to_rows(&out);
         rows.sort_unstable();
