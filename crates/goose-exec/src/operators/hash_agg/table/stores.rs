@@ -522,10 +522,9 @@ impl Utf8AggTable {
     ) -> u32 {
         self.find_or_insert_by(
             hash,
-            |e, tbl| {
-                tbl.hashes[e] == hash
-                    && eq_stored_str_view(tbl.keys.views[e], &tbl.keys.arena, input, input_buffers)
-            },
+            // The slot tag rejects unrelated keys. Compare the descriptor
+            // directly on a tag hit to avoid loading the parallel hash array.
+            |e, tbl| eq_stored_str_view(tbl.keys.views[e], &tbl.keys.arena, input, input_buffers),
             |keys| {
                 let stored = store_str_view_with_base_paged(
                     input,
@@ -649,6 +648,12 @@ pub struct RowKeyStore {
 }
 
 impl RowKeyStore {
+    #[inline]
+    fn push_row(&mut self, readers: &[KeyColReader<'_>], row: usize) {
+        self.row_store
+            .push_from_readers(readers, row, &mut self.key_cols);
+    }
+
     fn adopt_keys(&mut self, other: &mut Self) -> (Vec<u32>, Vec<usize>) {
         let mut bases = Vec::with_capacity(self.key_cols.len());
         let mut prev_lens = Vec::with_capacity(self.key_cols.len());
@@ -1037,22 +1042,29 @@ impl GenericAggTable {
         if INSERT {
             self.ensure_row_store();
         }
+        let in_rows = self.keys.row_store.len() == self.num_groups;
         for &row in rows {
             let r = row as usize;
             let hash = hashes[r];
-            let mut slot = self.probe_slot(&readers, r, hash);
-            let entry = self.slots[slot];
-            let group = if entry != u32::MAX {
-                let (ids, _) = Self::slot_bits(self.slots.len() - 1, 0);
-                Some((entry & ids) as usize)
-            } else if INSERT {
-                if self.needs_slots(1) {
-                    self.admit_groups(1, charge)?;
-                    slot = self.probe_slot(&readers, r, hash);
+            let group = match self.probe_key(hash, |gid| {
+                if in_rows {
+                    self.keys.row_store.eq_readers(gid, &readers, r)
+                } else {
+                    self.hashes[gid] == hash && self.row_eq_readers(gid, &readers, r)
                 }
-                Some(self.insert_row_at(slot, &readers, r, hash) as usize)
-            } else {
-                None
+            }) {
+                Ok(gid) => Some(gid as usize),
+                Err(_) if !INSERT => None,
+                Err(mut slot) => {
+                    if self.needs_slots(1) {
+                        self.admit_groups(1, charge)?;
+                        slot = self.vacant_slot(hash);
+                    }
+                    Some(
+                        self.insert_group_at(slot, hash, |keys| keys.push_row(&readers, r))
+                            as usize,
+                    )
+                }
             };
             visit(row, group);
         }
@@ -1093,18 +1105,11 @@ impl GenericAggTable {
         hash: u64,
     ) -> u32 {
         self.ensure_row_store();
-        let mut slot = self.probe_slot(readers, row, hash);
-        let entry = self.slots[slot];
-        if entry != u32::MAX {
-            let mask = self.slots.len() - 1;
-            let (ids, _) = Self::slot_bits(mask, 0);
-            return entry & ids;
-        }
-        if self.needs_slots(1) {
-            self.rehash();
-            slot = self.probe_slot(readers, row, hash);
-        }
-        self.insert_row_at(slot, readers, row, hash)
+        self.find_or_insert_by(
+            hash,
+            |gid, table| table.keys.row_store.eq_readers(gid, readers, row),
+            |keys| keys.push_row(readers, row),
+        )
     }
 
     #[inline]
@@ -1114,21 +1119,16 @@ impl GenericAggTable {
         row: usize,
         hash: u64,
     ) -> u32 {
-        let mut slot = self.probe_slot(readers, row, hash);
-        let entry = self.slots[slot];
-        if entry != u32::MAX {
-            let mask = self.slots.len() - 1;
-            let (ids, _) = Self::slot_bits(mask, 0);
-            return entry & ids;
-        }
-        if self.needs_slots(1) {
-            self.rehash();
-            slot = self.probe_slot(readers, row, hash);
-        }
-        for (col, r) in self.keys.key_cols.iter_mut().zip(readers) {
-            col.push_from_reader(r, row);
-        }
-        self.insert_group_at(slot, hash)
+        debug_assert!(self.keys.row_store.is_empty());
+        self.find_or_insert_by(
+            hash,
+            |gid, table| table.hashes[gid] == hash && table.row_eq_readers(gid, readers, row),
+            |keys| {
+                for (col, reader) in keys.key_cols.iter_mut().zip(readers) {
+                    col.push_from_reader(reader, row);
+                }
+            },
+        )
     }
 
     #[inline(always)]
@@ -1138,83 +1138,10 @@ impl GenericAggTable {
         row: usize,
         hash: u64,
     ) -> u32 {
-        let mask = self.slots.len() - 1;
-        let slot_key = Self::slot_key(hash);
-        let (ids, tag) = Self::slot_bits(mask, slot_key);
-        let mut idx = (slot_key as usize) & mask;
-        loop {
-            let entry = self.slots[idx];
-            if entry == u32::MAX {
-                break;
-            }
-            if entry & !ids == tag {
-                let gid = entry & ids;
-                if self.keys.row_store.eq_prepared(gid as usize, prepared, row) {
-                    return gid;
-                }
-            }
-            idx = (idx + 1) & mask;
-        }
-        if self.needs_slots(1) {
-            self.rehash();
-            let new_mask = self.slots.len() - 1;
-            idx = (slot_key as usize) & new_mask;
-            while self.slots[idx] != u32::MAX {
-                idx = (idx + 1) & new_mask;
-            }
-        }
-        self.insert_row_at(idx, prepared.readers, row, hash)
-    }
-
-    #[inline]
-    pub(crate) fn insert_row_at(
-        &mut self,
-        slot: usize,
-        readers: &[KeyColReader<'_>],
-        row: usize,
-        hash: u64,
-    ) -> u32 {
-        self.keys
-            .row_store
-            .push_from_readers(readers, row, &mut self.keys.key_cols);
-        self.insert_group_at(slot, hash)
-    }
-
-    #[inline]
-    pub(crate) fn insert_group_at(&mut self, slot: usize, hash: u64) -> u32 {
-        let gid = next_group_id(&mut self.num_groups);
-        self.hashes.push(hash);
-        self.accs.push_group();
-        let mask = self.slots.len() - 1;
-        let (_, tag) = Self::slot_bits(mask, Self::slot_key(hash));
-        self.slots[slot] = gid | tag;
-        gid
-    }
-
-    #[inline]
-    pub(crate) fn probe_slot(&self, readers: &[KeyColReader<'_>], row: usize, hash: u64) -> usize {
-        let mask = self.slots.len() - 1;
-        let slot_key = Self::slot_key(hash);
-        let (ids, tag) = Self::slot_bits(mask, slot_key);
-        let mut idx = (slot_key as usize) & mask;
-        let in_row_store = self.keys.row_store.len() == self.num_groups && self.num_groups > 0;
-        loop {
-            let entry = self.slots[idx];
-            if entry == u32::MAX {
-                return idx;
-            }
-            if entry & !ids == tag {
-                let gid = (entry & ids) as usize;
-                let matched = if in_row_store {
-                    self.keys.row_store.eq_readers(gid, readers, row)
-                } else {
-                    self.hashes[gid] == hash && self.row_eq_readers(gid, readers, row)
-                };
-                if matched {
-                    return idx;
-                }
-            }
-            idx = (idx + 1) & mask;
-        }
+        self.find_or_insert_by(
+            hash,
+            |gid, table| table.keys.row_store.eq_prepared(gid, prepared, row),
+            |keys| keys.push_row(prepared.readers, row),
+        )
     }
 }

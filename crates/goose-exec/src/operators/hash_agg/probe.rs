@@ -47,7 +47,6 @@ pub fn batch(
         let count = BLOCK.min(n - base);
         let rows = &mut rows[..count];
         let groups = &mut candidates[..count];
-        let mask = table.slots.len() - 1;
         let mut hits = false;
         for (j, (r, g)) in rows.iter_mut().zip(groups.iter_mut()).enumerate() {
             *r = if selected.is_empty() {
@@ -55,24 +54,10 @@ pub fn batch(
             } else {
                 selected[base + j]
             };
-            let h = hashes[*r];
-            let slot_key = GenericAggTable::slot_key(h);
-            let (ids, tag) = GenericAggTable::slot_bits(mask, slot_key);
-            let home = slot_key as usize & mask;
-            *g = u32::MAX;
-            let e0 = table.slots[home];
-            if e0 != u32::MAX {
-                if e0 & !ids == tag {
-                    *g = e0 & ids;
-                    hits = true;
-                } else {
-                    let e1 = table.slots[(home + 1) & mask];
-                    if e1 != u32::MAX && e1 & !ids == tag {
-                        *g = e1 & ids;
-                        hits = true;
-                    }
-                }
-            }
+            // Take the first matching tag anywhere in the chain. The block
+            // comparison rejects false positives before any ID is reused.
+            *g = table.probe_key(hashes[*r], |_| true).unwrap_or(u32::MAX);
+            hits |= *g != u32::MAX;
         }
         if hits {
             table.keys.row_store.verify_block(groups, rows, &prepared);

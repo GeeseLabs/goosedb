@@ -56,10 +56,7 @@ impl SlotCredit {
             return Ok(());
         }
         fn bytes<K: GroupKeyStore>(state: &AdaptiveState<K>) -> usize {
-            tables(state)
-                .iter()
-                .map(|t| size_of_val(t.slots.as_slice()))
-                .sum()
+            tables(state).iter().map(|t| t.slots.bytes()).sum()
         }
         let slots = match state {
             DriverAggState::Row(s) => bytes(s),
@@ -154,7 +151,7 @@ fn admit_table<K: GroupKeyStore>(
     if peak == 0 {
         return Ok(None);
     }
-    let old_slots = tables.iter().map(|t| size_of_val(t.slots.as_slice())).sum();
+    let old_slots = tables.iter().map(|t| t.slots.bytes()).sum();
     if old_slots > charge.bytes() {
         charge.try_resize(old_slots)?;
     }
