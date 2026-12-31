@@ -53,6 +53,7 @@ use crate::goose_db::paged::PagePredicates;
 use crate::goose_db::paged::StripeDecomp;
 use crate::goose_db::paged::decode_sub_blocks;
 use crate::goose_db::paged::eval_page_predicates;
+use crate::goose_db::paged::predicates_supported_by_offsets;
 use crate::goose_db::scan::GooseFilterStage;
 use crate::goose_db::scan::GooseMorsel;
 use crate::goose_db::scan::GooseMorselLease;
@@ -193,6 +194,7 @@ pub(crate) struct DecodedColMetaBytes {
     pub(crate) dict: Option<Bytes>,
     pub(crate) fsst: Option<Bytes>,
     pub(crate) zdict: Option<Bytes>,
+    pub(crate) offsets: Option<Bytes>,
     pub(crate) page_dict_masks: Option<Bytes>,
     pub(crate) prefetched: Option<PrefetchedColData>,
 }
@@ -432,6 +434,26 @@ impl GooseMorselCursor {
             .and_then(|m| m.get(&orig_col))
     }
 
+    fn charge_col_offsets(&mut self, local_col: usize) -> Result<(), IoError> {
+        let bytes_u64 = self.cols[local_col]
+            .chunk
+            .paged
+            .offsets
+            .map_or(0, |s| u64::from(s.uncompressed_len));
+        let need = usize::try_from(bytes_u64)
+            .ok()
+            .ok_or_else(|| IoError::overflow("Goose offsets block exceeds addressable size"))?;
+        if need > self.max_window_bytes.saturating_sub(self.charged_window) {
+            exn::bail!(IoError::new(
+                goose_ir::ErrorCode::MemoryLimitExceeded,
+                "Goose stripe exceeds scan memory window"
+            ));
+        }
+        ScanByteBudget::current().charge(need)?;
+        self.charged_window += need;
+        Ok(())
+    }
+
     fn charge_col(&mut self, local_col: usize) -> Result<(), IoError> {
         let col = &self.cols[local_col];
         let eff = col.chunk.effective_bytes();
@@ -657,8 +679,106 @@ impl MorselBatchCursor for GooseMorselCursor {
                         continue;
                     }
 
-                    let ranges = if pending.is_none() {
+                    let offsets_fast_path = {
+                        let col_dt = &self.morsel.schema.field(col_idx).data_type;
+                        let stage_preds = &self.stages[stage_pos].preds;
+                        self.cols[col_idx]
+                            .meta
+                            .as_ref()
+                            .is_some_and(|m| m.shared.offsets.is_some())
+                            && predicates_supported_by_offsets(stage_preds, col_dt)
+                    };
+
+                    if pending.is_none() {
                         stage_started = Some(Instant::now());
+                    }
+
+                    if pending.is_none() && offsets_fast_path {
+                        self.charge_col_offsets(col_idx)?;
+                        let field = self.morsel.schema.field(col_idx).clone();
+                        let preds = self.stages[stage_pos].preds.clone();
+                        let active = std::mem::take(&mut self.active_pages);
+                        let mut next_active = Vec::with_capacity(active.len());
+                        let mut rows_in = 0u64;
+                        let mut rows_out = 0u64;
+                        let mut pooled = self
+                            .morsel
+                            .source_ctx
+                            .scratch_pool
+                            .lock()
+                            .pop()
+                            .unwrap_or_else(|| (PageDecodeScratch::new(), StripeDecomp::new()));
+                        {
+                            let meta = self.cols[col_idx]
+                                .meta
+                                .as_mut()
+                                .expect("filter column meta");
+                            let offsets_block =
+                                meta.shared.offsets.as_deref().expect("offsets block");
+                            for (p_idx, cur_sel, decoded_cols) in active {
+                                let entry = &meta.shared.index.pages[p_idx];
+                                let p_in = cur_sel
+                                    .as_ref()
+                                    .map_or(entry.num_rows as usize, |s| s.active_count());
+                                rows_in += p_in as u64;
+                                if page_always_true_in_index(
+                                    &meta.shared.index,
+                                    p_idx,
+                                    &field.data_type,
+                                    &preds,
+                                ) {
+                                    rows_out += p_in as u64;
+                                    next_active.push((p_idx, cur_sel, decoded_cols));
+                                    continue;
+                                }
+                                let page_offsets = match offsets_block.decode_page(
+                                    p_idx,
+                                    entry.num_rows as usize,
+                                    entry.null_count,
+                                    &mut meta.decomp,
+                                    &mut pooled.1,
+                                    &mut pooled.0.tmp_u64,
+                                ) {
+                                    Ok(po) => po,
+                                    Err(err) => {
+                                        self.morsel.source_ctx.scratch_pool.lock().push(pooled);
+                                        return Err(err);
+                                    }
+                                };
+                                let sel = page_offsets
+                                    .eval_predicates(&preds, &field.data_type, cur_sel.as_ref())
+                                    .expect("offsets-supported predicates");
+                                let p_out = sel.active_count();
+                                rows_out += p_out as u64;
+                                if p_out > 0 {
+                                    next_active.push((p_idx, Some(sel), decoded_cols));
+                                }
+                            }
+                        }
+                        self.morsel.source_ctx.scratch_pool.lock().push(pooled);
+                        if let (Some(fb), Some(t0)) =
+                            (self.morsel.filter_feedback.as_deref(), stage_started)
+                        {
+                            fb.record(
+                                orig_col,
+                                rows_in,
+                                rows_out,
+                                t0.elapsed().as_nanos() as u64,
+                                is_advisory,
+                            );
+                        }
+                        self.active_pages = next_active;
+                        self.phase = GooseCursorPhase::FilterStage {
+                            stage_pos: stage_pos + 1,
+                            read_page_indices: Vec::new(),
+                            dict_mask: None,
+                            stage_started: None,
+                            pending: None,
+                        };
+                        continue;
+                    }
+
+                    let ranges = if pending.is_none() {
                         self.cols[col_idx].evaluated = true;
                         dict_mask = self.pred_dict_masks[stage_pos].take();
                         if dict_mask.as_deref().is_some_and(|m| !m.iter().any(|&b| b)) {
@@ -815,6 +935,30 @@ impl MorselBatchCursor for GooseMorselCursor {
                                             "Invalid Goose page checksum"
                                         ));
                                     }
+                                    let page_offsets = if let Some(offsets_block) =
+                                        meta.shared.offsets.as_deref()
+                                    {
+                                        match offsets_block.decode_page(
+                                            p_idx,
+                                            entry.num_rows as usize,
+                                            entry.null_count,
+                                            &mut meta.decomp,
+                                            &mut pooled.1,
+                                            &mut pooled.0.tmp_u64,
+                                        ) {
+                                            Ok(po) => Some(po),
+                                            Err(err) => {
+                                                self.morsel
+                                                    .source_ctx
+                                                    .scratch_pool
+                                                    .lock()
+                                                    .push(pooled);
+                                                return Err(err);
+                                            }
+                                        }
+                                    } else {
+                                        None
+                                    };
                                     let (sel, opt_vec) = if entry.encoding()
                                         == PageEncoding::SubBlocks
                                     {
@@ -822,6 +966,7 @@ impl MorselBatchCursor for GooseMorselCursor {
                                             &bytes,
                                             entry,
                                             &field,
+                                            page_offsets.as_ref(),
                                             &mut meta.decomp,
                                             &mut pooled.1,
                                             &mut pooled.0,
@@ -854,6 +999,7 @@ impl MorselBatchCursor for GooseMorselCursor {
                                             emit_narrow_i64: false,
                                             dict: eff_dict,
                                             fsst: meta.shared.fsst.as_deref(),
+                                            page_offsets: page_offsets.as_ref(),
                                         };
                                         let (sel, opt_vec) = eval_page_predicates(
                                             raw,

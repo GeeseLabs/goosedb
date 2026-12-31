@@ -415,6 +415,7 @@ pub(crate) fn decode(
             emit_narrow_i64: false,
             dict: dictionary.as_ref(),
             fsst: None,
+            page_offsets: None,
         };
         let values = match active {
             Some(rows) => decode_page_selected(body, &lane, ctx, rows, scratch)?,
@@ -461,6 +462,7 @@ pub(crate) fn decode(
             emit_narrow_i64: false,
             dict: None,
             fsst: None,
+            page_offsets: None,
         };
         Some(decode_page(raw, &residual_page, residual_ctx, scratch)?)
     };

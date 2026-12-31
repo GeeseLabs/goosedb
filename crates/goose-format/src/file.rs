@@ -18,10 +18,11 @@
 //! scans, directory workspaces, S3 part datasets, and Iceberg DataFiles:
 //!
 //! ```text
-//! [0 .. 12)                     12-byte FileHeader (magic + version=1 + flags=0, never rewritten)
-//! [12 .. footer_offset)         Sequential immutable Stripes (paged column chunks + PGI1 + skip indexes)
-//! [footer_offset .. EOF - 56)   rkyv GooseFileFooter (optional LZ4 when > 64 KiB)
-//! [EOF - 56 .. EOF)             56-byte FileTrailer (offsets, lengths, CRCs, feature bits, magic)
+//! [0 .. 12)                        12-byte FileHeader (magic + version=1 + flags=0, never rewritten)
+//! [12 .. pgi_offset)               Sequential immutable Stripes (paged column chunks + streams)
+//! [pgi_offset .. footer_offset)    Contiguous PGI1 Page Index region (all columns/stripes)
+//! [footer_offset .. EOF - 56)      rkyv FooterEnvelope::V1(GooseFileFooter) (optional LZ4 > 64 KiB)
+//! [EOF - 56 .. EOF)                56-byte FileTrailer (offsets, lengths, CRCs, feature bits, magic)
 //! ```
 
 use std::collections::BTreeMap;
@@ -58,7 +59,9 @@ use crate::io_error;
 use crate::paged::PageIndex;
 #[cfg(feature = "test-utils")]
 use crate::paged::PageLayout;
+use crate::paged::write_block_span;
 use crate::schema::GooseSchema;
+use crate::stripe::BlockSpan;
 use crate::stripe::StripeMeta;
 use crate::stripe::StripeWriter;
 
@@ -332,6 +335,15 @@ fn reseal_pages(out: &mut Vec<u8>, view: &GooseFileView) -> Result<(), IoError> 
         changed |= span.crc32 != crc;
         span.crc32 = crc;
     }
+    for stream in &mut stripes.streams {
+        let off = stream.span.offset as usize;
+        let comp_len = stream.span.compressed_len as usize;
+        if let Some(slice) = out.get(off..off + comp_len) {
+            let crc = crc32fast::hash(slice);
+            changed |= stream.span.crc32 != crc;
+            stream.span.crc32 = crc;
+        }
+    }
     if changed {
         let (payload, footer_codec, footer_uncomp_len, footer_crc32) = footer.encode_payload()?;
         let trailer = FileTrailer {
@@ -358,7 +370,14 @@ pub(crate) mod footer_record {
     use crate::schema::GooseSchema;
     use crate::stripe::StripeBatch;
 
-    /// Self-contained single-table metadata serialized at `[footer_offset .. EOF - 56)`.
+    /// Versioned zero-copy envelope wrapping the serialized `.goose` file footer.
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    pub enum FooterEnvelope {
+        V1(GooseFileFooter),
+    }
+
+    /// Self-contained single-table metadata serialized inside [`FooterEnvelope`] at
+    /// `[footer_offset .. EOF - 56)`.
     #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
     pub struct GooseFileFooter {
         pub schema: GooseSchema,
@@ -374,7 +393,9 @@ pub(crate) mod footer_record {
     }
 }
 
+pub(crate) use footer_record::ArchivedFooterEnvelope;
 pub(crate) use footer_record::ArchivedGooseFileFooter;
+pub(crate) use footer_record::FooterEnvelope;
 pub(crate) use footer_record::GooseFileFooter;
 
 impl GooseFileFooter {
@@ -414,12 +435,13 @@ impl GooseFileFooter {
         })
     }
 
-    /// Serializes the uncompressed `rkyv` footer payload.
-    pub fn encode_raw(&self) -> Result<Vec<u8>, IoError> {
+    /// Serializes the uncompressed `rkyv` [`FooterEnvelope::V1`] payload.
+    pub fn encode_raw(self) -> Result<Vec<u8>, IoError> {
         if self.stripes.stripe_ids.len() > MAX_STRIPES || self.schema.fields.len() > MAX_FIELDS {
             exn::bail!(IoError::overflow("Goose footer count exceeds limit"));
         }
-        let raw = rkyv::to_bytes::<Error>(self)
+        let envelope = FooterEnvelope::V1(self);
+        let raw = rkyv::to_bytes::<Error>(&envelope)
             .map_err(|e| IoError::internal(format!("Cannot encode Goose footer: {e}")))?;
         if raw.is_empty() || raw.len() > MAX_FOOTER_BYTES {
             exn::bail!(IoError::overflow("Goose footer exceeds 64 MiB"));
@@ -427,9 +449,9 @@ impl GooseFileFooter {
         Ok(raw.into_vec())
     }
 
-    /// Serializes and optionally LZ4-compresses the footer payload.
+    /// Serializes and optionally LZ4-compresses the [`FooterEnvelope::V1`] payload.
     /// Returns `(encoded_bytes, codec, uncompressed_len, crc32)`.
-    pub fn encode_payload(&self) -> Result<(Vec<u8>, u8, u32, u32), IoError> {
+    pub fn encode_payload(self) -> Result<(Vec<u8>, u8, u32, u32), IoError> {
         let raw = self.encode_raw()?;
         let uncomp_len = u32::try_from(raw.len())
             .map_err(|_| IoError::overflow("Goose footer length exceeds u32"))?;
@@ -465,6 +487,12 @@ pub struct GooseFileView {
     pub column_summaries: Vec<MergedColumnSummary>,
     extensions: Extensions,
     ordered_skip_indexes: bool,
+    /// Bounding `[start, end)` byte range of the file's `PGI1` page indexes (contiguous right
+    /// before `footer_offset` on files written by `GooseFileWriter`).
+    page_index_region: Option<(u64, u64)>,
+    /// Optional slice of the initial tail read covering part or all of `page_index_region`
+    /// (`(file_offset, raw_bytes)`), enabling 0-extra-I/O page-index hits on small/medium files.
+    tail_page_indexes: Option<(u64, Bytes)>,
     /// Footer positions of the stripes this view exposes, or `None` for all of them.
     selected: Option<Arc<[u32]>>,
 }
@@ -556,7 +584,13 @@ impl GooseFileView {
             }
         }
 
-        Self::from_aligned_footer(aligned, trailer, file_len)
+        let tail_prefix = if trailer.footer_offset > tail_start {
+            let rel = (trailer.footer_offset - tail_start) as usize;
+            tail.get(..rel).map(|slice| (tail_start, slice))
+        } else {
+            None
+        };
+        Self::from_aligned_footer(aligned, trailer, file_len, tail_prefix)
     }
 
     /// Reconstructs a validated [`GooseFileView`] from an uncompressed `rkyv` footer payload
@@ -589,16 +623,18 @@ impl GooseFileView {
             .checked_add(u64::from(len_u32))
             .and_then(|v| v.checked_add(FILE_TRAILER_BYTES as u64))
             .ok_or_else(|| IoError::data_corruption("Goose stage file length overflow"))?;
-        Self::from_aligned_footer(aligned, trailer, file_len)
+        Self::from_aligned_footer(aligned, trailer, file_len, None)
     }
 
     fn from_aligned_footer(
         aligned: AlignedVec<16>,
         trailer: FileTrailer,
         file_len: u64,
+        tail_prefix: Option<(u64, &[u8])>,
     ) -> Result<Self, IoError> {
-        let archived =
-            rkyv::access::<ArchivedGooseFileFooter, Error>(&aligned).map_err(invalid_archive)?;
+        let envelope =
+            rkyv::access::<ArchivedFooterEnvelope, Error>(&aligned).map_err(invalid_archive)?;
+        let ArchivedFooterEnvelope::V1(archived) = envelope;
         if archived.stripes.stripe_ids.len() > MAX_STRIPES
             || archived.schema.fields.len() > MAX_FIELDS
         {
@@ -631,6 +667,19 @@ impl GooseFileView {
             .map_err(invalid_archive)?;
         let ordered_skip_indexes = batch_skip_indexes_sorted(&archived.stripes);
         let total_storage_bytes = archived.total_storage_bytes.to_native();
+        let page_index_region = compute_page_index_region(&archived.stripes, trailer.footer_offset);
+        let tail_page_indexes = page_index_region.zip(tail_prefix).and_then(
+            |((pgi_start, pgi_end), (prefix_start, prefix_bytes))| {
+                let prefix_end = prefix_start.checked_add(prefix_bytes.len() as u64)?;
+                let ov_start = pgi_start.max(prefix_start);
+                let ov_end = pgi_end.min(prefix_end);
+                (ov_start < ov_end).then(|| {
+                    let s = (ov_start - prefix_start) as usize;
+                    let e = (ov_end - prefix_start) as usize;
+                    (ov_start, Bytes::copy_from_slice(&prefix_bytes[s..e]))
+                })
+            },
+        );
 
         Ok(Self {
             bytes: Arc::new(aligned),
@@ -647,6 +696,8 @@ impl GooseFileView {
             column_summaries,
             extensions,
             ordered_skip_indexes,
+            page_index_region,
+            tail_page_indexes,
             selected: None,
         })
     }
@@ -679,6 +730,8 @@ impl GooseFileView {
             column_summaries: vec![MergedColumnSummary::default(); self.ir_schema.len()],
             extensions: self.extensions.clone(),
             ordered_skip_indexes: self.ordered_skip_indexes,
+            page_index_region: self.page_index_region,
+            tail_page_indexes: self.tail_page_indexes.clone(),
             selected: Some(selected.into()),
         };
         for idx in 0..view.total_stripes {
@@ -731,6 +784,34 @@ impl GooseFileView {
         total
     }
 
+    /// Bounding `[start, end)` byte range of all `PGI1` page indexes in this file (contiguous
+    /// right before `footer_offset`).
+    #[inline]
+    pub fn page_index_region(&self) -> Option<(u64, u64)> {
+        self.page_index_region
+    }
+
+    /// Returns verified `PGI1` bytes for `span` directly from the initial tail read buffer when
+    /// the tail read already covered `span`, avoiding an extra storage round-trip.
+    pub fn cached_page_index_bytes(&self, span: &BlockSpan) -> Result<Option<Bytes>, IoError> {
+        let Some((base, buf)) = &self.tail_page_indexes else {
+            return Ok(None);
+        };
+        let end = span
+            .offset
+            .checked_add(u64::from(span.compressed_len))
+            .ok_or_else(|| IoError::data_corruption("Goose page index span overflow"))?;
+        let buf_end = base.saturating_add(buf.len() as u64);
+        if span.offset < *base || end > buf_end {
+            return Ok(None);
+        }
+        let s = (span.offset - *base) as usize;
+        let e = s + span.compressed_len as usize;
+        let slice = buf.slice(s..e);
+        span.verify(&slice)?;
+        Ok(Some(slice))
+    }
+
     /// Raw validated uncompressed `rkyv` footer buffer backing this view.
     pub fn raw_footer_bytes(&self) -> &[u8] {
         &self.bytes
@@ -744,8 +825,10 @@ impl GooseFileView {
 
     fn archived(&self) -> &ArchivedGooseFileFooter {
         // SAFETY: `open_from_tail` validated this exact 16-byte-aligned buffer via `rkyv::access`
-        // and stores it immutably inside `Arc<AlignedVec<16>>`.
-        unsafe { rkyv::access_unchecked(&self.bytes) }
+        // as `ArchivedFooterEnvelope` and stores it immutably inside `Arc<AlignedVec<16>>`.
+        let ArchivedFooterEnvelope::V1(footer) =
+            unsafe { rkyv::access_unchecked::<ArchivedFooterEnvelope>(&self.bytes) };
+        footer
     }
 
     #[inline]
@@ -790,6 +873,28 @@ impl GooseFileView {
     pub fn assigned_field_ids(&self) -> Option<Vec<u32>> {
         self.has_assigned_field_ids().then(|| self.field_ids())
     }
+}
+
+fn compute_page_index_region(
+    stripes: &crate::stripe::ArchivedStripeBatch,
+    footer_offset: u64,
+) -> Option<(u64, u64)> {
+    let mut lo = u64::MAX;
+    let mut hi = 0u64;
+    for sp in stripes.paged_page_index.iter() {
+        let off = sp.offset.to_native();
+        let len = u64::from(sp.compressed_len.to_native());
+        if off < DATA_START || len == 0 {
+            return None;
+        }
+        let end = off.checked_add(len)?;
+        if end > footer_offset {
+            return None;
+        }
+        lo = lo.min(off);
+        hi = hi.max(end);
+    }
+    (lo < hi).then_some((lo, hi))
 }
 
 /// Receipt returned when [`GooseFileWriter::finish`] completes a single-table `.goose` file.
@@ -941,6 +1046,19 @@ impl<W: Write> GooseFileWriter<W> {
     pub fn finish(mut self) -> Result<(W, GooseFileWriteReceipt), IoError> {
         self.stripes
             .flush_to_table(&mut self.out, &mut self.table)?;
+        // Flush all chunks' `PGI1` page indexes contiguously right before the footer in
+        // column-major order so a single tail read or one contiguous Range GET hits them all.
+        let num_cols = self.table.schema.fields.len();
+        let num_stripes = self.table.stripes.len();
+        for col_idx in 0..num_cols {
+            for stripe_idx in 0..num_stripes {
+                let bytes = &self.table.pending_page_indexes[stripe_idx][col_idx];
+                let span = write_block_span(&mut self.out, bytes)?;
+                self.table.stripes[stripe_idx].columns[col_idx]
+                    .paged
+                    .page_index = span;
+            }
+        }
         let footer_offset = self.out.offset;
         let column_summaries = self.table.column_summaries;
         let schema = self.table.schema;

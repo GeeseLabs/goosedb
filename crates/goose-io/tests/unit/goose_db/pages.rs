@@ -304,7 +304,7 @@ fn shared_v2_col_metas_reject_malformed_coalesce_windows() {
     assert!(good.dict.is_some());
     assert_eq!(
         check_coalesce_whole_col(&good),
-        usize::try_from(good.storage_bytes()).ok()
+        usize::try_from(good.storage_bytes() - u64::from(good.page_index.compressed_len)).ok()
     );
     let src = db.open_table("d");
     let load = |columns: &[ColumnChunkMeta]| {
@@ -333,8 +333,8 @@ fn shared_v2_col_metas_reject_malformed_coalesce_windows() {
         load(&overlap).err().unwrap().code,
         ErrorCode::DataCorruption
     );
-    // A gap before the page index leaves bytes in the window that no span describes.
-    let (gap, window) = with(&|p| p.page_index.offset += 1);
+    // A gap before the dictionary leaves bytes in the window that no span describes.
+    let (gap, window) = with(&|p| p.dict.as_mut().unwrap().offset += 1);
     assert_eq!(window, None);
     assert_eq!(load(&gap).err().unwrap().code, ErrorCode::DataCorruption);
     // Data that runs into the next span is read span by span instead of coalesced.
@@ -346,7 +346,10 @@ fn shared_v2_col_metas_reject_malformed_coalesce_windows() {
     }
     // Spans before the data or past the end of the address space never form a window.
     assert_eq!(with(&|p| p.data_offset -= 1).1, None);
-    assert_eq!(with(&|p| p.page_index.offset = u64::MAX - 1).1, None);
+    assert_eq!(
+        with(&|p| p.dict.as_mut().unwrap().offset = u64::MAX - 1).1,
+        None
+    );
     assert_eq!(with(&|p| p.data_len = u64::MAX).1, None);
     // Slicing a window that is shorter than its spans is rejected, not a panic.
     for len in [0, 3, check_coalesce_whole_col(&good).unwrap() - 1] {
@@ -436,6 +439,7 @@ fn pgi1_forward_compat_skips_unknown_stats_and_extra_fixed_bytes() {
                 truncated_flags: 0,
             },
         }],
+        split_offsets: false,
     };
     let enc = idx.encode().unwrap();
     let dec = PageIndex::decode(&enc, 1, 10).unwrap();
@@ -480,10 +484,12 @@ fn page_index_encode_rejects_oversized_stats_block_instead_of_truncating() {
     // `u16` length, but their 67,014-byte stats block does not.
     let fits = PageIndex {
         pages: vec![page(3_000, 0)],
+        split_offsets: false,
     };
     assert!(fits.encode().is_ok());
     let oversized = PageIndex {
         pages: vec![page(3_000, 2_000)],
+        split_offsets: false,
     };
     let err = oversized.encode().unwrap_err();
     assert_eq!(err.code, goose_ir::ErrorCode::Internal);
@@ -491,6 +497,7 @@ fn page_index_encode_rejects_oversized_stats_block_instead_of_truncating() {
     // A directory whose own record exceeds the limit is rejected rather than dropped.
     let too_many = PageIndex {
         pages: vec![page(4_000, 0)],
+        split_offsets: false,
     };
     let err = too_many.encode().unwrap_err();
     assert!(err.message.contains("4000 sub-blocks"), "{}", err.message);

@@ -418,9 +418,16 @@ fn projected_remote_ranges_and_stage_pruning() {
     assert_eq!(output[0].get_row(0), vec![ScalarValue::Int64(8)]);
     let after = metrics.snapshot();
     assert_eq!(after.get_requests - before.get_requests, 1);
+    let pgi_bytes = file
+        .view()
+        .stripe(1)
+        .unwrap()
+        .column(0)
+        .unwrap()
+        .page_index_bytes();
     assert_eq!(
         after.bytes_transferred - before.bytes_transferred,
-        plan.bytes_scanned
+        plan.bytes_scanned - pgi_bytes
     );
 
     let encoded = source.encode_stage_source(&[filter]).unwrap().unwrap();
@@ -960,15 +967,14 @@ fn all_false_dictionary_mask_skips_every_data_page() {
     let dict = flag.paged.dict.expect("dictionary sidecar");
     let mask = flag.page_dict_mask.expect("page dict mask");
 
-    // No dictionary value matches, so only the dictionary, page index, and page-dict bitmap of
-    // `flag` are read (zero data pages and zero bytes from adjacent unprojected columns).
+    // No dictionary value matches, so only the dictionary and page-dict bitmap of `flag` are read
+    // (`PGI1` is already served from the initial 64 KiB tail open; zero data pages and zero bytes
+    // from adjacent unprojected columns).
     let (rows, _, fetched, pruned) = remote_dict_scan(&path, like("%X%"));
     assert_eq!((rows, pruned), (0, 4));
     assert_eq!(
         fetched,
-        u64::from(dict.compressed_len)
-            + u64::from(flag.paged.page_index.compressed_len)
-            + u64::from(mask.compressed_len)
+        u64::from(dict.compressed_len) + u64::from(mask.compressed_len)
     );
 
     // Predicates that can select NULL rows never use the mask.
@@ -1009,11 +1015,11 @@ fn all_false_dictionary_mask_keeps_non_dictionary_pages() {
     );
     assert_eq!(index.pages[2].null_count, index.pages[2].num_rows);
 
-    // The constant page is read and evaluated; the dictionary and all-NULL pages are skipped.
+    // The constant page is read and evaluated; the dictionary and all-NULL pages are skipped, and
+    // `PGI1` is served from the initial 64 KiB tail open.
     let (rows, _, fetched, pruned) = remote_dict_scan(&path, like("%X%"));
     assert_eq!((rows, pruned), (0, 3));
     let meta = u64::from(flag.paged.dict.unwrap().compressed_len)
-        + u64::from(flag.paged.page_index.compressed_len)
         + u64::from(flag.page_dict_mask.unwrap().compressed_len);
     assert_eq!(fetched, meta + u64::from(index.pages[0].compressed_len));
 

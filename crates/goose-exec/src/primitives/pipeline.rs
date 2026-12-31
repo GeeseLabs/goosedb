@@ -156,7 +156,7 @@ impl FusedAggPlan {
         let bound = if agg_exec
             .agg_specs
             .iter()
-            .all(|spec| spec.arg_expr.is_none())
+            .all(|spec| spec.arg_expr.is_none() && spec.filter_expr.is_none())
             && let Some(Some(groups)) = agg_exec.compiled_groups.get()
         {
             // The ordinary grouping program already covers every input to COUNT(*).
@@ -217,22 +217,29 @@ impl FusedAggPlan {
         let mut filtered = HashMap::new();
         let mut agg_arg_regs = Vec::with_capacity(prim_specs.len());
         for (spec, prim) in agg_exec.agg_specs.iter().zip(&prim_specs) {
-            if spec.arg_expr.is_none() {
-                agg_arg_regs.push(None);
-                continue;
-            }
-            let arg = *arguments.next()?;
-            if spec.filter_expr.is_some() {
+            let arg = if spec.arg_expr.is_some() {
+                Some(*arguments.next()?)
+            } else {
+                None
+            };
+            if let Some(filter) = &spec.filter_expr {
                 let predicate = *arguments.next()?;
                 let reg = match filtered.entry((arg, predicate)) {
                     Entry::Occupied(entry) => *entry.get(),
-                    Entry::Vacant(entry) => {
-                        *entry.insert(lowerer.lower_filtered_column(&mut region, arg, predicate)?)
-                    }
+                    Entry::Vacant(entry) => *entry.insert(lowerer.lower_filtered_argument(
+                        &mut region,
+                        arg,
+                        predicate,
+                        filter,
+                    )?),
                 };
                 agg_arg_regs.push(Some(reg));
                 continue;
             }
+            let Some(arg) = arg else {
+                agg_arg_regs.push(None);
+                continue;
+            };
             let mut val = lowerer.lower_node(&mut region, arg)?;
             if matches!(prim, PrimitiveAccSpec::AvgF64) && val.lane_ty != LaneType::F64 {
                 val = lowerer.coerce_val(&val, &DataType::Float64)?;
@@ -553,7 +560,7 @@ impl FusedAggDriver {
         if matches!(self.state, DriverStateKind::Fallback(_))
             || !self.plan.program.matches_input(&batch)
         {
-            return self.ingest_fallback(batch, flow_bytes, check);
+            return self.ingest_fallback(batch, flow_bytes, check).map(|_| ());
         }
 
         let flow_active = crate::flow::is_active();
@@ -562,7 +569,7 @@ impl FusedAggDriver {
 
         let Some(view) = HostBatchView::from_row_vector(&batch, Some(&self.plan.program.used_cols))
         else {
-            return self.ingest_fallback(batch, flow_bytes, check);
+            return self.ingest_fallback(batch, flow_bytes, check).map(|_| ());
         };
 
         let DriverStateKind::Primitive(inner) = &mut self.state else {
@@ -669,16 +676,39 @@ impl FusedAggDriver {
         } else {
             flow_bytes.unwrap_or_else(|| batch.decoded_bytes() as u64)
         };
+        self.plan
+            .agg_exec
+            .metrics
+            .add_wall_ns(global.monotonic_ns().saturating_sub(t0_ns));
+
+        let mut filter_outputs = counts.into_outputs(surviving_rows);
+        // A suffix can stop at any filter. Its ordinary operators already
+        // accounted for each batch up to that edge. Count a prefix batch
+        // only on later edges that the suffix did not reach.
+        let recorded = if base < total {
+            let remainder = if base == 0 {
+                batch
+            } else if let Some(indices) = sel {
+                batch.take(&indices[base..])
+            } else {
+                batch.slice(base, total - base)
+            };
+            self.ingest_fallback(remainder, None, check)?
+        } else {
+            0
+        };
+
         if surviving_rows > 0 {
             self.plan.agg_exec.metrics.add_rows_in(surviving_rows);
-            self.plan.agg_exec.metrics.add_batches_in(1);
+            if recorded <= self.plan.tail_steps.len() {
+                self.plan.agg_exec.metrics.add_batches_in(1);
+            }
         }
         if flow_active && base > 0 {
             self.plan.agg_exec.metrics.add_bytes_in(batch_bytes);
         }
         let mut cur_rows = base as u64;
-        let mut filter_outputs = counts.into_outputs(surviving_rows);
-        for step in &self.plan.tail_steps {
+        for (index, step) in self.plan.tail_steps.iter().enumerate() {
             if cur_rows == 0 {
                 break;
             }
@@ -686,10 +716,10 @@ impl FusedAggDriver {
                 StreamStep::Filter { op, .. } => {
                     let rows = filter_outputs.next().expect("one mask per filter");
                     op.metrics.add_rows_in(cur_rows);
-                    op.metrics.add_batches_in(1);
+                    op.metrics.add_batches_in(u64::from(recorded <= index));
                     op.metrics.add_rows_out(rows);
                     if rows > 0 {
-                        op.metrics.add_batches_out(1);
+                        op.metrics.add_batches_out(u64::from(recorded <= index + 1));
                     }
                     if flow_active {
                         op.metrics.add_bytes_in(batch_bytes);
@@ -703,9 +733,9 @@ impl FusedAggDriver {
                 }
                 StreamStep::Project { op, .. } => {
                     op.metrics.add_rows_in(cur_rows);
-                    op.metrics.add_batches_in(1);
+                    op.metrics.add_batches_in(u64::from(recorded <= index));
                     op.metrics.add_rows_out(cur_rows);
-                    op.metrics.add_batches_out(1);
+                    op.metrics.add_batches_out(u64::from(recorded <= index + 1));
                     if flow_active {
                         op.metrics.add_bytes_in(batch_bytes);
                         op.metrics.add_output_bytes(batch_bytes);
@@ -714,20 +744,8 @@ impl FusedAggDriver {
                 _ => unreachable!("only filters and projects enter a fused aggregate tail"),
             }
         }
-        self.plan
-            .agg_exec
-            .metrics
-            .add_wall_ns(global.monotonic_ns().saturating_sub(t0_ns));
-
         if base < total {
-            let remainder = if base == 0 {
-                batch
-            } else if let Some(indices) = sel {
-                batch.take(&indices[base..])
-            } else {
-                batch.slice(base, total - base)
-            };
-            return self.ingest_fallback(remainder, None, check);
+            return Ok(());
         }
 
         if let DriverStateKind::Primitive(inner) = &self.state {
@@ -736,14 +754,16 @@ impl FusedAggDriver {
         Ok(())
     }
 
+    /// Return the number of input edges with a recorded batch, including
+    /// the aggregate input when the suffix reaches the sink.
     fn ingest_fallback(
         &mut self,
         mut batch: RowVector,
         mut flow_bytes: Option<u64>,
         check: CheckCancelled<'_>,
-    ) -> exn::Result<(), ExecError> {
+    ) -> exn::Result<usize, ExecError> {
         let flow_active = crate::flow::is_active();
-        for step in &self.plan.tail_steps {
+        for (index, step) in self.plan.tail_steps.iter().enumerate() {
             let mut record_input = |metrics: &OperatorMetrics| {
                 if flow_active {
                     metrics.add_bytes_in(
@@ -757,7 +777,7 @@ impl FusedAggDriver {
                 StreamStep::Filter { op, .. } => {
                     record_input(&op.metrics);
                     let Some(filtered) = op.process(batch)? else {
-                        return Ok(());
+                        return Ok(index + 1);
                     };
                     batch = filtered;
                 }
@@ -784,7 +804,8 @@ impl FusedAggDriver {
         let DriverStateKind::Fallback(agg_sink) = &mut self.state else {
             unreachable!()
         };
-        agg_sink.ingest(&batch, flow_bytes)
+        agg_sink.ingest(&batch, flow_bytes)?;
+        Ok(self.plan.tail_steps.len() + 1)
     }
 
     /// Migrates accumulated primitive state into an unregistered `AggregateSink` in bounded

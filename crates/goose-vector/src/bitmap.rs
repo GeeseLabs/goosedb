@@ -771,6 +771,27 @@ impl SelectivityVector {
         }
     }
 
+    /// Like [`Self::into_bitmap`], but admit any new backing allocation before
+    /// materializing an all, empty or compact index selection.
+    pub fn try_into_bitmap<E>(
+        self,
+        reserve: impl FnOnce(usize) -> Result<(), E>,
+    ) -> Result<Bitmap, E> {
+        let needs_storage = match self.partial.as_deref() {
+            None => self.len > 0,
+            Some(PartialSelection::Bitmap(_)) => false,
+            Some(PartialSelection::Empty(bitmap) | PartialSelection::Indices { bitmap, .. }) => {
+                bitmap.get().is_none()
+            }
+        };
+        if needs_storage {
+            reserve(MutableBuffer::<u64>::allocation_bytes_for_capacity(
+                self.len.div_ceil(64),
+            ))?;
+        }
+        Ok(self.into_bitmap())
+    }
+
     pub fn into_bitmap(self) -> Bitmap {
         match self.partial {
             None => Bitmap::new_all_set(self.len),

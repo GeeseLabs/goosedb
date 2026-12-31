@@ -60,7 +60,7 @@ For fully active batches of at least 4,096 rows, a standalone projection can use
 
 The aggregate driver advances its input cursor only after accepting a tile. On a handoff it transfers the accumulated prefix and feeds only the unconsumed rows to the ordinary operators. Before migrating existing groups, the driver checks the pending expressions in batch order. This prevents a migration failure from hiding a SQL error even when the handoff began with a rejected input layout or a memory limit. Each physical filter keeps its own row counts.
 
-For a single-stage aggregate with a BIGINT column `x` and a boolean column `p`, `SUM(x) FILTER (WHERE p)` and `COUNT(x) FILTER (WHERE p)` can share the register for `CASE WHEN p THEN x END`. A false or NULL predicate clears the argument’s validity. The row still participates in grouping and `COUNT(*)`. A group without matches therefore returns NULL for the sum, zero for the filtered count and its full size for `COUNT(*)`. The ordinary aggregate evaluator handles filtered expressions that can fail.
+In a single-stage aggregate, `SUM(x) FILTER (WHERE p)` and `COUNT(x) FILTER (WHERE p)` can share a register for the same bound BIGINT expression and predicate. Only true rows reach a fallible argument or a later filter conjunct. A guarded value stays local to that predicate. Filtered `COUNT(*)` counts true rows even when `x` is NULL. Grouping and unfiltered aggregates still see every active row. A group with no matches returns NULL for the filtered sum and zero for both filtered counts.
 
 ### Hash Aggregation (`AggHashTable<K>`)
 

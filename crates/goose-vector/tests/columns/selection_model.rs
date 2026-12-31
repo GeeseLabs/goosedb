@@ -115,6 +115,7 @@ fn lazy_bitmaps_are_the_same_before_and_after_materialization() {
         for (selection, model) in selections(len) {
             let expected = Bitmap::from_bools(&model);
             // Shared ownership takes the cloning path, unique ownership moves.
+            let denied = selection.clone().try_into_bitmap(Err);
             let shared = selection.clone();
             assert_eq!(shared.into_bitmap(), expected);
             let before: usize = {
@@ -129,6 +130,19 @@ fn lazy_bitmaps_are_the_same_before_and_after_materialization() {
             let mut after = 0;
             selection.visit_allocations(|_, size| after += size);
             assert!(after >= before);
+            if after > before || selection.is_all_selected() {
+                assert_eq!(
+                    denied,
+                    Err(MutableBuffer::<u64>::allocation_bytes_for_capacity(
+                        len.div_ceil(64)
+                    ))
+                );
+            } else {
+                assert_eq!(denied.unwrap(), expected);
+            }
+            if !selection.is_all_selected() {
+                assert_eq!(selection.clone().try_into_bitmap(Err).unwrap(), expected);
+            }
             assert_selection(&selection, &model, "materialized");
             assert_eq!(selection.clone().into_bitmap(), expected);
             assert_eq!(selection.into_bitmap(), expected);

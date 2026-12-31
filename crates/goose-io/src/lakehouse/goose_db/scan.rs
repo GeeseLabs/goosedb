@@ -52,6 +52,7 @@ use crate::goose_db::GooseFileView;
 use crate::goose_db::catalog;
 use crate::goose_db::catalog::MergedColumnSummary;
 use crate::goose_db::fsst::FsstTable;
+use crate::goose_db::paged::OffsetsBlock;
 use crate::goose_db::paged::PageDecodeScratch;
 use crate::goose_db::paged::PageIndex;
 use crate::goose_db::paged::SharedDict;
@@ -289,6 +290,7 @@ pub struct SharedColMeta {
     pub dict: Option<SharedDict>,
     pub(crate) fsst: Option<Arc<FsstTable>>,
     pub(crate) raw_zdict: Option<Bytes>,
+    pub(crate) offsets: Option<Arc<OffsetsBlock>>,
     pub(crate) physical_type: crate::goose_db::schema::PhysicalType,
     pub(crate) narrow_decimal_i64: bool,
     /// Optional whole-column data slice prefetched once on unfiltered sub-stripe scans so all

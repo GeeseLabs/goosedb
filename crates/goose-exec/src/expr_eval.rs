@@ -576,6 +576,18 @@ impl KeyPrograms {
         Ok(())
     }
 
+    pub(crate) fn eval_on_rows(
+        &self,
+        i: usize,
+        expr: &Expr,
+        batch: &RowVector,
+        rows: &[u32],
+    ) -> exn::Result<Vector, ExecError> {
+        self.single(i, expr)?
+            .and_then(|p| p.try_eval_one_on_rows_trusted(batch, rows))
+            .unwrap_or_else(|| eval_on_rows(expr, batch, rows))
+    }
+
     pub fn eval_one(
         &self,
         i: usize,
