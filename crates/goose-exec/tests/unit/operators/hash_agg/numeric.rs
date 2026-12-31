@@ -845,6 +845,7 @@ fn fused_agg_requires_initial_reservation() {
     let batch = goose_test_kit::fixtures::row_batch(&schema, &[vec![ScalarValue::Int64(1); 65]]);
     for expr in [
         goose_ir::count_star(),
+        filtered(count_star(), x.clone().gte(goose_ir::lit(1_i64))),
         sum(x.clone()),
         sum(x + goose_ir::lit(1_i64)),
     ] {
@@ -955,13 +956,24 @@ fn aggregate_filters_share_values_without_removing_groups() {
     let x = || col_ref(schema.field(1));
     let p = || col_ref(schema.field(2));
     let q = || col_ref(schema.field(3));
+    // At row 8 the denominator is zero and p is NULL. Both a guarded
+    // argument and the right side of a FILTER conjunction must skip it.
+    let quotient = || {
+        goose_ir::binary(
+            goose_ir::lit(10_i64),
+            goose_ir::BinaryOp::IntDiv,
+            x() + goose_ir::lit(9_i64),
+        )
+    };
+    let guarded = goose_ir::binary(
+        p(),
+        goose_ir::BinaryOp::And,
+        quotient().gte(goose_ir::lit(-10_i64)),
+    );
     for unsupported in [
-        filtered(count_star(), p()),
         filtered(goose_ir::count_distinct(x()), p()),
         filtered(min(x()), p()),
         filtered(count(q()), p()),
-        filtered(sum(x() + goose_ir::lit(1_i64)), p()),
-        filtered(sum(x()), x().gte(goose_ir::lit(1_i64))),
     ] {
         let agg = single_aggregate(&schema, vec![], &[unsupported]);
         assert!(aggregate_plan(&agg, &schema).is_none());
@@ -977,23 +989,42 @@ fn aggregate_filters_share_values_without_removing_groups() {
         } else {
             vec![]
         };
+        let only_star = single_aggregate(
+            &schema,
+            groups.clone(),
+            &[filtered(count_star(), guarded.clone())],
+        );
+        assert!(aggregate_plan(&only_star, &schema).unwrap().agg_arg_regs[0].is_some());
+        let plus_one = || x() + goose_ir::lit(1_i64);
         let agg = single_aggregate(
             &schema,
             groups,
             &[
                 filtered(sum(x()), p()),
                 count_star(),
+                filtered(count_star(), p()),
                 filtered(count(x()), p()),
                 count(x()),
                 filtered(sum(x()), q()),
+                filtered(sum(quotient()), p()),
+                filtered(count(quotient()), p()),
+                filtered(count_star(), guarded.clone()),
+                filtered(sum(plus_one()), p()),
+                filtered(sum(plus_one()), q()),
+                sum(plus_one()),
+                filtered(sum(x()), x().gte(goose_ir::lit(1_i64))),
             ],
         );
         let plan = aggregate_plan(&agg, &schema).unwrap();
         let regs = &plan.agg_arg_regs;
-        assert!(
-            matches!(regs.as_slice(), [Some(a), None, Some(b), Some(c), Some(d)]
-            if a == b && a != c && a != d && c != d)
-        );
+        assert_eq!(regs[1], None);
+        assert!(regs[2].is_some());
+        assert_eq!(regs[0], regs[3]);
+        assert_ne!(regs[0], regs[4]);
+        assert_ne!(regs[0], regs[5]);
+        assert_eq!(regs[6], regs[7]);
+        assert_ne!(regs[9], regs[10]);
+        assert_ne!(regs[9], regs[11]);
         for (active, stride, replay) in [
             (63, 1, false),
             (64, 1, false),
@@ -1033,10 +1064,11 @@ fn aggregate_filters_share_values_without_removing_groups() {
                     .find(|r| r[0] == ScalarValue::Int64(1))
                     .unwrap();
                 assert_eq!(
-                    &skipped[1..4],
+                    &skipped[1..5],
                     &[
                         ScalarValue::Null(DataType::Int64),
                         ScalarValue::Int64((active / 2) as i64),
+                        ScalarValue::Int64(0),
                         ScalarValue::Int64(0)
                     ]
                 );

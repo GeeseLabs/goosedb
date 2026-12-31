@@ -62,18 +62,18 @@ impl PrimitiveAccSpec {
         if spec.distinct || !spec.order_by.is_empty() || spec.extra_arg.is_some() {
             return None;
         }
-        // The fused plan encodes a failed FILTER as a NULL argument. COUNT(*)
-        // has no argument and must still visit every active row.
+        // A filtered COUNT(*) counts a nullable predicate register. Only an
+        // unfiltered COUNT(*) consumes every active row without an argument.
         if spec.filter_expr.is_some()
-            && (spec.arg_expr.is_none()
-                || spec.input_type != DataType::Int64
+            && (spec.input_type != DataType::Int64
+                || (spec.arg_expr.is_none() && spec.func != AggFunc::Count)
                 || !matches!(spec.func, AggFunc::Sum | AggFunc::Count))
         {
             return None;
         }
         match spec.func {
             AggFunc::Count => {
-                if spec.arg_expr.is_none() {
+                if spec.arg_expr.is_none() && spec.filter_expr.is_none() {
                     Some(Self::CountStar)
                 } else {
                     Some(Self::CountCol)

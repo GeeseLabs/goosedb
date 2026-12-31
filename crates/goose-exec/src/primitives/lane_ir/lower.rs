@@ -64,6 +64,24 @@ impl<'a> LaneRegion<'a> {
             values: vec![None; block.nodes.len()],
         }
     }
+
+    // The binder puts a fallible RHS in its own block. Infallible operands
+    // share the current block, including any dominating values.
+    fn conjunction(&self, id: usize) -> Option<(usize, usize, Option<&'a DagBlock>)> {
+        let node = self.block.nodes.get(id)?;
+        match (node.op.as_ref(), node.inputs.as_slice()) {
+            (Op::Binary(entry), &[left, right]) if entry.op == BinaryOp::And => {
+                Some((left, right, None))
+            }
+            (Op::Guard(entry, rhs), &[left]) if entry.op == BinaryOp::And => {
+                let [right] = rhs.outputs[..] else {
+                    return None;
+                };
+                Some((left, right, Some(rhs)))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Lower checked expression blocks into one tile program. The environment maps
@@ -236,26 +254,15 @@ impl LaneLowerer {
     // projected AND uses the broader NotFalse mask to preserve three-valued logic.
     #[stacksafe::stacksafe]
     fn lower_conjuncts(&mut self, region: &mut LaneRegion<'_>, id: usize) -> Option<()> {
-        let node = region.block.nodes.get(id)?;
-        match (node.op.as_ref(), node.inputs.as_slice()) {
-            (Op::Binary(entry), &[left, right]) if entry.op == BinaryOp::And => {
-                self.lower_conjuncts(region, left)?;
-                return self.lower_conjuncts(region, right);
-            }
-            (Op::Guard(entry, rhs), &[left]) if entry.op == BinaryOp::And => {
-                self.lower_conjuncts(region, left)?;
-                let [right] = rhs.outputs[..] else {
-                    return None;
-                };
-                return self.lower_conjuncts(&mut LaneRegion::new(rhs), right);
-            }
-            _ => {}
+        if let Some((left, right, guard)) = region.conjunction(id) {
+            self.lower_conjuncts(region, left)?;
+            return match guard {
+                Some(rhs) => self.lower_conjuncts(&mut LaneRegion::new(rhs), right),
+                None => self.lower_conjuncts(region, right),
+            };
         }
-        let val = self.lower_node(region, id)?;
-        if val.lane_ty != LaneType::Bool {
-            return None;
-        }
-        self.emit(LaneInst::EmitMask { src: val.reg });
+        let src = self.lower_bool(region, id)?;
+        self.emit(LaneInst::EmitMask { src });
         Some(())
     }
 
@@ -442,24 +449,64 @@ impl LaneLowerer {
         })
     }
 
-    /// Lower `x FILTER (WHERE p)` as `CASE WHEN p THEN x END`. Only direct
-    /// columns can be read eagerly here. A fallible argument needs a guard.
-    pub(in crate::primitives) fn lower_filtered_column(
+    /// A FILTER can suppress errors in its argument. Reuse a dominating value,
+    /// but never publish an expression evaluated on a subset to a sibling.
+    pub(in crate::primitives) fn lower_filtered_argument(
         &mut self,
         region: &mut LaneRegion<'_>,
-        arg: usize,
+        arg: Option<usize>,
         predicate: usize,
     ) -> Option<Reg> {
-        for (id, ty) in [(arg, DataType::Int64), (predicate, DataType::Boolean)] {
+        let cond = self.lower_filter_truth(region, predicate)?;
+        let (reg, ty) = if let Some(id) = arg {
             let node = region.block.nodes.get(id)?;
-            if !matches!(node.op.as_ref(), Op::Column(_)) || node.output_type != ty {
+            if node.output_type != DataType::Int64 {
                 return None;
             }
+            let value = if node.infallible || region.values[id].is_some() {
+                self.lower_node(region, id)?
+            } else {
+                self.push_mask(cond, MaskPushMode::TrueOnly)?;
+                let value = self.lower_node(&mut LaneRegion::new(region.block), id)?;
+                self.pop_mask();
+                value
+            };
+            (value.reg, value.lane_ty)
+        } else {
+            // COUNT(*) FILTER needs a valid value only on true rows.
+            (cond, LaneType::Bool)
+        };
+        let null = self.emit_null(ty)?;
+        self.emit_select(cond, reg, null, ty)
+    }
+
+    /// At the root of FILTER, only true rows reach the next conjunct.
+    /// Nested boolean values still use the ordinary three-valued AND.
+    #[stacksafe::stacksafe]
+    fn lower_filter_truth(&mut self, region: &mut LaneRegion<'_>, id: usize) -> Option<Reg> {
+        if region.block.nodes.get(id)?.infallible || region.values[id].is_some() {
+            return self.lower_bool(region, id);
         }
-        let cond = self.lower_node(region, predicate)?.reg;
-        let value = self.lower_node(region, arg)?;
-        let null = self.emit_null(value.lane_ty)?;
-        self.emit_select(cond, value.reg, null, value.lane_ty)
+        let Some((left, right, guard)) = region.conjunction(id) else {
+            return self.lower_bool(region, id);
+        };
+        let lhs = self.lower_filter_truth(region, left)?;
+        let rhs = if let Some(block) = guard {
+            self.push_mask(lhs, MaskPushMode::TrueOnly)?;
+            let rhs = self.lower_filter_truth(&mut LaneRegion::new(block), right)?;
+            self.pop_mask();
+            rhs
+        } else {
+            self.lower_bool(region, right)?
+        };
+        let dst = self.alloc_reg(LaneType::Bool)?;
+        self.emit(LaneInst::BoolAnd { dst, lhs, rhs });
+        Some(dst)
+    }
+
+    fn lower_bool(&mut self, region: &mut LaneRegion<'_>, id: usize) -> Option<Reg> {
+        let val = self.lower_node(region, id)?;
+        (val.lane_ty == LaneType::Bool).then_some(val.reg)
     }
 
     fn emit_null(&mut self, ty: LaneType) -> Option<Reg> {
