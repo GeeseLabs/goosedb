@@ -233,18 +233,6 @@ enum DecimalDelta<const N: usize> {
 }
 
 impl<const N: usize> DecimalDelta<N> {
-    #[inline]
-    fn cached(
-        slot: &mut Option<(usize, Self)>,
-        reg: usize,
-        reduce: impl FnOnce() -> Self,
-    ) -> &Self {
-        if slot.as_ref().is_some_and(|(prior, _)| *prior != reg) {
-            *slot = None;
-        }
-        &slot.get_or_insert_with(|| (reg, reduce())).1
-    }
-
     /// A narrow SUM must observe overflow of any prefix. The narrow tile
     /// bound covers every prefix in each group, including later cancellation.
     #[inline]
@@ -280,12 +268,44 @@ impl<const N: usize> DecimalDelta<N> {
     }
 }
 
+/// Maximum cached register reductions per tile for non-adjacent shared arguments
+/// (e.g. `SUM(x)` followed later by `AVG(x)`).
+const DELTA_CACHE_SLOTS: usize = 4;
+
+#[derive(Default)]
+struct DeltaCache<const N: usize> {
+    entries: [Option<(usize, DecimalDelta<N>)>; DELTA_CACHE_SLOTS],
+    len: usize,
+}
+
+impl<const N: usize> DeltaCache<N> {
+    #[inline]
+    fn get(&self, reg: usize) -> Option<&DecimalDelta<N>> {
+        for slot in &self.entries[..self.len] {
+            if let Some((prior, delta)) = slot
+                && *prior == reg
+            {
+                return Some(delta);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn insert(&mut self, reg: usize, delta: DecimalDelta<N>) {
+        if self.len < DELTA_CACHE_SLOTS {
+            self.entries[self.len] = Some((reg, delta));
+            self.len += 1;
+        }
+    }
+}
+
 /// Scatter counts depend only on the active groups. Decimal subtotals
 /// additionally depend on which fully valid register supplied the values.
 #[derive(Default)]
 struct TileReductions {
-    single: Option<(usize, DecimalDelta<1>)>,
-    scatter: Option<(usize, DecimalDelta<SMALL_GROUP_LIMIT>)>,
+    single: DeltaCache<1>,
+    scatter: DeltaCache<SMALL_GROUP_LIMIT>,
     counts: Option<[u8; SMALL_GROUP_LIMIT]>,
 }
 
@@ -304,21 +324,29 @@ impl TileReductions {
         counts: &mut Option<[u8; SMALL_GROUP_LIMIT]>,
         mut add: impl FnMut(usize, usize, usize),
     ) {
-        let collect = counts.is_none();
-        let counts = counts.get_or_insert_default();
-        let mut step = |pos, lane, g: u32| {
-            if collect {
-                counts[g as usize] += 1;
+        if counts.is_none() {
+            let mut c = [0u8; SMALL_GROUP_LIMIT];
+            if ordered_tile(lanes) {
+                for (pos, &g) in (0..TILE_LANES).zip(gids) {
+                    let g = g as usize;
+                    c[g] += 1;
+                    add(g, pos, pos);
+                }
+            } else {
+                for (pos, (&lane, &g)) in lanes.iter().zip(gids).enumerate() {
+                    let g = g as usize;
+                    c[g] += 1;
+                    add(g, lane as usize, pos);
+                }
             }
-            add(g as usize, lane, pos);
-        };
-        if ordered_tile(lanes) {
+            *counts = Some(c);
+        } else if ordered_tile(lanes) {
             for (pos, &g) in (0..TILE_LANES).zip(gids) {
-                step(pos, pos, g);
+                add(g as usize, pos, pos);
             }
         } else {
             for (pos, (&lane, &g)) in lanes.iter().zip(gids).enumerate() {
-                step(pos, lane as usize, g);
+                add(g as usize, lane as usize, pos);
             }
         }
     }
@@ -330,6 +358,7 @@ impl TileReductions {
         groups: Groups<'_>,
         regs: &TileRegisterFile,
         reg: usize,
+        cache_for_reuse: bool,
     ) -> bool {
         let valid = regs.valid[reg];
         let lo = &regs.lo[reg];
@@ -347,10 +376,12 @@ impl TileReductions {
         let dense_small =
             || excess(0) == 0 && (0..TILE_LANES).fold(0u64, |bits, lane| bits | excess(lane)) == 0;
         if let Some(g) = groups.dense_group(valid) {
-            let delta = DecimalDelta::cached(&mut self.single, reg, || {
-                if dense_small() {
-                    return DecimalDelta::Narrow([lo.iter().map(|&v| v as i64).sum()]);
-                }
+            if let Some(delta) = self.single.get(reg) {
+                return delta.try_commit(state, g, &[TILE_LANES as u8]);
+            }
+            let delta = if dense_small() {
+                DecimalDelta::Narrow([lo.iter().map(|&v| v as i64).sum()])
+            } else {
                 // Each limb sum fits in i128. Reduce them independently and
                 // propagate the carry from the unsigned low words only once.
                 let upper = Wide128::from_i128(sum_wide_slice(hi, i128::from));
@@ -361,8 +392,12 @@ impl TileReductions {
                 };
                 total.add(sum_wide_slice(lo, i128::from));
                 DecimalDelta::Wide([total])
-            });
-            return delta.try_commit(state, g, &[TILE_LANES as u8]);
+            };
+            let committed = delta.try_commit(state, g, &[TILE_LANES as u8]);
+            if cache_for_reuse {
+                self.single.insert(reg, delta);
+            }
+            return committed;
         }
 
         let Groups::Scatter { lanes, gids, mask } = groups else {
@@ -376,34 +411,46 @@ impl TileReductions {
         if num_groups > SMALL_GROUP_LIMIT || mask & valid != mask {
             return false;
         }
-        let delta = DecimalDelta::cached(&mut self.scatter, reg, || {
-            let fits = if lanes.len() == TILE_LANES {
-                dense_small()
-            } else {
-                lanes.iter().all(|&lane| excess(lane as usize) == 0)
-            };
-            if fits {
-                let mut partials = [[0i64; SMALL_GROUP_LIMIT]; PARTIALS];
-                Self::scatter_add(lanes, gids, &mut self.counts, |g, lane, pos| {
-                    partials[pos % PARTIALS][g] += lo[lane] as i64;
+        if let Some(delta) = self.scatter.get(reg) {
+            return delta.try_commit(
+                state,
+                0,
+                &self.counts.as_ref().expect("counted scatter")[..num_groups],
+            );
+        }
+        let fits = if lanes.len() == TILE_LANES {
+            dense_small()
+        } else {
+            lanes.iter().all(|&lane| excess(lane as usize) == 0)
+        };
+        if !fits && !cache_for_reuse && matches!(state, NumericAcc::DecimalSum { .. }) {
+            return false;
+        }
+        let delta = if fits {
+            let mut partials = [[0i64; SMALL_GROUP_LIMIT]; PARTIALS];
+            Self::scatter_add(lanes, gids, &mut self.counts, |g, lane, pos| {
+                partials[pos % PARTIALS][g] += lo[lane] as i64;
+            });
+            DecimalDelta::Narrow(std::array::from_fn(|g| partials.iter().map(|p| p[g]).sum()))
+        } else {
+            let mut sums = [Wide192::ZERO; SMALL_GROUP_LIMIT];
+            Self::scatter_add(lanes, gids, &mut self.counts, |g, lane, _| {
+                sums[g].add_wide128(Wide128 {
+                    lo: lo[lane],
+                    hi: hi[lane],
                 });
-                DecimalDelta::Narrow(std::array::from_fn(|g| partials.iter().map(|p| p[g]).sum()))
-            } else {
-                let mut sums = [Wide192::ZERO; SMALL_GROUP_LIMIT];
-                Self::scatter_add(lanes, gids, &mut self.counts, |g, lane, _| {
-                    sums[g].add_wide128(Wide128 {
-                        lo: lo[lane],
-                        hi: hi[lane],
-                    });
-                });
-                DecimalDelta::Wide(sums)
-            }
-        });
-        delta.try_commit(
+            });
+            DecimalDelta::Wide(sums)
+        };
+        let committed = delta.try_commit(
             state,
             0,
             &self.counts.as_ref().expect("counted scatter")[..num_groups],
-        )
+        );
+        if cache_for_reuse {
+            self.scatter.insert(reg, delta);
+        }
+        committed
     }
 }
 
@@ -474,12 +521,11 @@ fn reduce(
             TypedAccCol::Numeric(
                 state @ (NumericAcc::DecimalSum { .. } | NumericAcc::DecimalLimbs { .. }),
             ) => {
-                // Scattered subtotals need a second array. Pay for it only
-                // when another output consumes the same register.
-                let reduce = !matches!(groups, Groups::Scatter { .. })
-                    || arg_regs.get(index + 1) == Some(&arg)
-                    || matches!(&tile.scatter, Some((reg, _)) if *reg == r);
-                if reduce && tile.try_reduce(state, groups, regs, r) {
+                // Small-group narrow tiles benefit from 4-lane i64 partials even
+                // for single-use arguments, and caching avoids repeating work for
+                // non-adjacent shared registers such as SUM(x) + AVG(x).
+                let cache_for_reuse = arg_regs[index + 1..].contains(&arg);
+                if tile.try_reduce(state, groups, regs, r, cache_for_reuse) {
                     continue;
                 }
                 match state {
