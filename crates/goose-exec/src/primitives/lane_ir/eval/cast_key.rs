@@ -215,7 +215,8 @@ pub(crate) fn eval_narrow128_to_64(
             if try_cast {
                 vmask &= !(1u64 << i);
             } else {
-                ctx.errors.record(i, vmask, KernelErrorKind::Overflow, None);
+                ctx.errors
+                    .record(i, vmask, KernelErrorKind::Overflow, Some(d));
             }
         }
     }

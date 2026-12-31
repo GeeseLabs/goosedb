@@ -854,6 +854,9 @@ fn first_lane_fault_keeps_its_own_operator_and_operands() {
         (Float64(f64::NAN), DataType::Int64),
         (Float64(f64::INFINITY), DataType::Int64),
         (Float64(9_223_372_036_854_775_808.0), DataType::Int64),
+        (Decimal128(1i128 << 63, 19, 0), DataType::Int64),
+        (Decimal128(-1, 18, 0), DataType::UInt64),
+        (Decimal128(1i128 << 64, 20, 0), DataType::UInt64),
         (Decimal128(9995, 5, 2), DataType::Decimal(3, 1)),
         (
             Decimal128(10i128.pow(38) - 1, 38, 0),
@@ -864,11 +867,14 @@ fn first_lane_fault_keeps_its_own_operator_and_operands() {
         Field::new("x", DataType::Int64, false),
         Field::new("d", DataType::Int64, false),
         Field::new("s", DataType::Utf8, false),
+        Field::new("k", DataType::Decimal(18, 0), false),
     ];
     let mut columns = vec![
         vec![Int64(i64::MIN), Int64(i64::MAX)],
         vec![Int64(-1), Int64(0)],
         vec![Utf8("long".into()), Utf8("ok".into())],
+        // Inject a physical coefficient too wide for the declared key layout.
+        vec![Decimal128(1i128 << 63, 18, 0), Decimal128(0, 18, 0)],
     ];
     let first_cast = fields.len();
     for (i, (value, _)) in casts.iter().enumerate() {
@@ -943,6 +949,20 @@ fn first_lane_fault_keeps_its_own_operator_and_operands() {
     lowerer.lower_str_key(&col(&schema, 2), &schema, 3).unwrap();
     assert!(diagnose(lowerer).is_none(), "packing must fall back");
 
+    // Both direct and composite decimal keys narrow a coefficient internally.
+    // Even an identical out-of-range value is not a SQL CAST failure here.
+    for n in [1, 2] {
+        let mut lowerer = LaneLowerer::new(&schema);
+        let keys = [col(&schema, 3), d.clone()];
+        let types = keys.each_ref().map(Expr::get_type);
+        let layout = KeyPackLayout::plan(&types[..n], &[true; 2][..n]).unwrap();
+        let values = keys.map(|key| lowerer.lower_expr(&key, &schema).unwrap());
+        lowerer
+            .emit_key_pack_and_hash(&layout, &values[..n])
+            .unwrap();
+        assert!(diagnose(lowerer).is_none(), "{layout:?}");
+    }
+
     // Integer widening can overflow on multiplication or in the subsequent
     // precision check. Neither carries the source of an explicit decimal cast.
     for expr in [
@@ -965,11 +985,49 @@ fn first_lane_fault_keeps_its_own_operator_and_operands() {
     let (out, _, _) = evaluate(lowerer);
     assert_eq!((out.active_mask, out.error_mask), (0b01, 0));
 
+    // At d = -1 both the cast and WHEN fail. Only a complete earlier
+    // output can report directly. A sibling still belongs to the CASE output.
+    let unsigned = cast(d.clone(), DataType::UInt64);
+    let guarded = Expr::Case {
+        operand: None,
+        when_then: vec![(
+            binary(lit(1_i64), BinaryOp::IntDiv, d.clone() + lit(1_i64)).gt(lit(0_i64)),
+            lit(ScalarValue::UInt64(1)),
+        )],
+        else_expr: Some(Box::new(lit(ScalarValue::UInt64(0)))),
+        data_type: DataType::UInt64,
+    };
+    let prefix = vec![unsigned.clone(), guarded.clone()];
+    for (outputs, filtered, direct) in [
+        (prefix.clone(), false, Some(goose_ir::ErrorCode::Overflow)),
+        (vec![guarded.clone(), unsigned.clone()], false, None),
+        (vec![unsigned + guarded], false, None),
+        (prefix, true, None),
+    ] {
+        let mut lowerer = LaneLowerer::new(&schema);
+        if filtered {
+            lowerer
+                .lower_filter(&d.clone().eq(lit(0_i64)), &schema)
+                .unwrap();
+        }
+        lowerer.lower_project(&outputs, &schema).unwrap();
+        let (out, error, _) = evaluate(lowerer);
+        assert_eq!(
+            (out.active_mask, out.error_mask),
+            if filtered { (0b10, 0) } else { (0b11, 0b01) }
+        );
+        assert_eq!(error.map(|e| e.code), direct);
+    }
+
     let mut lowerer = LaneLowerer::new(&schema);
-    let tolerant = lowerer
-        .lower_expr(&goose_ir::try_cast(d, DataType::UInt64), &schema)
-        .unwrap();
+    let tolerant = [d.clone(), cast(d, DataType::Decimal(18, 0))].map(|arg| {
+        lowerer
+            .lower_expr(&goose_ir::try_cast(arg, DataType::UInt64), &schema)
+            .unwrap()
+    });
     let (out, _, regs) = evaluate(lowerer);
     assert_eq!(out.error_mask, 0);
-    assert_eq!(regs.valid[usize::from(tolerant.reg.0)], 0b10);
+    for value in tolerant {
+        assert_eq!(regs.valid[usize::from(value.reg.0)], 0b10);
+    }
 }
