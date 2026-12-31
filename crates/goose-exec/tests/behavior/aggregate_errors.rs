@@ -299,6 +299,52 @@ fn raw_aggregate_inputs_keep_the_filter_evaluation_domain() {
         Err(ErrorCode::DivisionByZero),
     );
 
+    // A single WHEN uses the aggregate predicate rules unless an outer
+    // FILTER selects the rows on which to evaluate the whole CASE.
+    let conditional = |key: i64, other: Option<Expr>| {
+        sum(Expr::Case {
+            operand: None,
+            when_then: vec![(
+                predicate.clone().and(x.clone().eq(lit(key))),
+                binary(lit(10_i64), BinaryOp::IntDiv, x.clone()),
+            )],
+            else_expr: other.map(Box::new),
+            data_type: DataType::Int64,
+        })
+    };
+    let cases = |key| {
+        [
+            aggregates[0].clone(),
+            conditional(key, None),
+            conditional(key, Some(lit(0_i64))),
+        ]
+    };
+    for (key, total, with_zero) in [(0, Null(DataType::Int64), 0), (2, Int64(10), 10)] {
+        check(
+            &cases(key),
+            Null(DataType::Boolean),
+            false,
+            Ok(vec![Int64(3), total, Int64(with_zero)]),
+        );
+    }
+    check(
+        &cases(0),
+        Boolean(false),
+        true,
+        Err(ErrorCode::DivisionByZero),
+    );
+    let mut outer = conditional(0, None);
+    let Expr::Aggregate { filter, .. } = &mut outer else {
+        unreachable!()
+    };
+    *filter = Some(Box::new(x.clone().eq(lit(i64::MAX))));
+    check(
+        &[aggregates[0].clone(), outer],
+        Null(DataType::Boolean),
+        false,
+        Err(ErrorCode::Overflow),
+    );
+
     // A second argument runs before the order key, even with both faults in one batch.
     let ordered = Expr::Aggregate {
         func: goose_ir::AggFunc::StringAgg,

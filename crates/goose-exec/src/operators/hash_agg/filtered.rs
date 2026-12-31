@@ -227,12 +227,20 @@ pub fn zero(v: &ScalarValue) -> bool {
 
 impl AggSpec {
     pub(crate) fn conditional(&self) -> Option<(&Expr, &Expr, Option<&ScalarValue>)> {
-        if self.distinct
-            || !matches!(
-                self.func,
-                AggFunc::Sum | AggFunc::Count | AggFunc::Avg | AggFunc::Min | AggFunc::Max
-            )
-        {
+        if self.distinct || self.filter_expr.is_some() {
+            return None;
+        }
+        Self::conditional_arg(self.func, self.arg_expr.as_ref()?)
+    }
+
+    pub(crate) fn conditional_arg(
+        func: AggFunc,
+        expr: &Expr,
+    ) -> Option<(&Expr, &Expr, Option<&ScalarValue>)> {
+        if !matches!(
+            func,
+            AggFunc::Sum | AggFunc::Count | AggFunc::Avg | AggFunc::Min | AggFunc::Max
+        ) {
             return None;
         }
         let Expr::Case {
@@ -240,7 +248,7 @@ impl AggSpec {
             when_then,
             else_expr,
             ..
-        } = self.arg_expr.as_ref()?
+        } = expr
         else {
             return None;
         };
@@ -249,7 +257,7 @@ impl AggSpec {
         };
         let other = match else_expr.as_deref() {
             None | Some(Expr::Literal(ScalarValue::Null(_))) => None,
-            Some(Expr::Literal(v)) if self.func == AggFunc::Sum && zero(v) => Some(v),
+            Some(Expr::Literal(v)) if func == AggFunc::Sum && zero(v) => Some(v),
             _ => return None,
         };
         Some((pred, val, other))

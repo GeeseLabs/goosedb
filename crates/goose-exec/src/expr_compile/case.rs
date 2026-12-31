@@ -142,22 +142,33 @@ impl CaseTarget {
     }
 }
 
-/// Evaluate a single guarded branch, restoring NULLs to unselected rows.
-/// All rows are active when there is no index list.
+/// Scatter a guarded branch back into its original rows. An optional
+/// literal supplies the ELSE value on active misses, including SUM's zero.
 pub(crate) fn guarded_value(
     target: &DataType,
     len: usize,
     rows: Option<&[u32]>,
+    otherwise: Option<(&ScalarValue, &[u32])>,
     eval: impl FnOnce() -> exn::Result<Vector, ExecError>,
 ) -> exn::Result<Vector, ExecError> {
     let Some(rows) = rows else {
         return branch_value(eval()?, target);
     };
+    let otherwise = otherwise
+        .map(|(v, misses)| v.cast_to(target).map(|v| (v, misses)))
+        .transpose()
+        .map_err(ExecError::from)?;
     if rows.is_empty() {
-        return Ok(Vector::new_null(target.clone(), len));
+        return Ok(match otherwise {
+            Some((value, _)) => Vector::new_constant(value, len),
+            None => Vector::new_null(target.clone(), len),
+        });
     }
     let mut output = CaseTarget::try_new(target, len)?;
     output.assign(target, rows, eval)?;
+    if let Some((value, misses)) = otherwise {
+        output.scatter(misses, &Vector::new_constant(value, misses.len()))?;
+    }
     output.try_finish()
 }
 
