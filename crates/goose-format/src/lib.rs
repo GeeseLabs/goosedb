@@ -19,6 +19,7 @@ pub mod encoding;
 pub mod file;
 pub mod fsst;
 pub mod paged;
+pub mod pruning;
 pub mod schema;
 pub mod skip_index;
 pub mod stripe;

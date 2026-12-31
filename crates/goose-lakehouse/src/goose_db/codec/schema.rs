@@ -12,20 +12,34 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Engine IR (`Schema`, `Field`, `DataType`, `ScalarValue`, `ParquetEncoderProfile`) bridge to
-//! standalone `goose_format` schema, scalar, and profile types.
+//! Engine IR (`Schema`, `Field`, `DataType`, `ScalarValue`, `ColumnStats`, `IoError`) and
+//! validated [`GooseFileView`] bridge over standalone `goose-format`.
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
+use std::ops::Deref;
+use std::sync::Arc;
 
+use bytes::Bytes;
+use exn::Exn;
 use exn::Result;
 use goose_format::EncoderProfile as FormatEncoderProfile;
+use goose_format::FormatError;
+use goose_format::FormatErrorKind;
+use goose_format::catalog::ColumnChunkStats;
+use goose_format::catalog::ColumnChunkView;
+use goose_format::catalog::MergedColumnSummary;
+use goose_format::catalog::StripeView;
+use goose_format::catalog::summarize_raw_columns;
+use goose_format::file::GooseFileView as FormatFileView;
 use goose_format::paged::PagedColumnMeta;
 use goose_format::schema::FormatScalar;
 use goose_format::schema::GooseField;
 use goose_format::schema::GooseLogicalType;
 use goose_format::schema::GooseSchema;
 use goose_format::schema::PhysicalType;
+use goose_format::stripe::BlockSpan;
+use goose_function::stats::ColumnStats;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
@@ -33,11 +47,45 @@ use goose_ir::Schema;
 
 use crate::IoError;
 use crate::adaptive_encoder::EncoderProfile as IrEncoderProfile;
-use crate::goose_db::codec::error::FormatResultExt as _;
 
-/// Canonical minimal 64-bit physical type chosen for an IR `DataType` on `.goose` disk.
+// =============================================================================
+// FormatError -> IoError
+// =============================================================================
+
+pub(crate) fn format_to_io(err: FormatError) -> IoError {
+    match err.kind {
+        FormatErrorKind::DataCorruption => IoError::data_corruption(err.message),
+        FormatErrorKind::InvalidInput => IoError::invalid_sql(err.message),
+        FormatErrorKind::Overflow => IoError::overflow(err.message),
+        FormatErrorKind::NotFound => IoError::table_not_found(err.message),
+        FormatErrorKind::AccessDenied => IoError::auth_required(err.message),
+        FormatErrorKind::Transport => IoError::transport(err.message),
+        FormatErrorKind::Internal => IoError::internal(err.message),
+    }
+}
+
+pub(crate) fn format_exn_to_io(err: Exn<FormatError>) -> Exn<IoError> {
+    let detail = format_to_io((*err).clone());
+    err.raise(detail)
+}
+
+pub(crate) trait FormatResultExt<T> {
+    fn into_io(self) -> Result<T, IoError>;
+}
+
+impl<T> FormatResultExt<T> for Result<T, FormatError> {
+    #[inline]
+    fn into_io(self) -> Result<T, IoError> {
+        self.map_err(format_exn_to_io)
+    }
+}
+
+// =============================================================================
+// Schema, scalar, profile, and stats bridge
+// =============================================================================
+
 #[inline]
-pub fn physical_type_for_ir(dt: &DataType) -> PhysicalType {
+pub(crate) fn physical_type_for_ir(dt: &DataType) -> PhysicalType {
     match dt {
         DataType::Null => PhysicalType::Null,
         DataType::Boolean => PhysicalType::Boolean,
@@ -106,22 +154,19 @@ pub fn goose_field_from_ir(id: u32, f: &Field) -> GooseField {
     }
 }
 
-pub fn goose_schema_from_ir(schema: &Schema) -> GooseSchema {
-    let fields = schema
-        .fields
-        .iter()
-        .enumerate()
-        .map(|(idx, f)| goose_field_from_ir((idx + 1) as u32, f))
-        .collect();
+pub(crate) fn goose_schema_from_ir(schema: &Schema) -> GooseSchema {
     GooseSchema {
-        fields,
+        fields: schema
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(idx, f)| goose_field_from_ir((idx + 1) as u32, f))
+            .collect(),
         metadata: BTreeMap::new(),
     }
 }
 
-/// Builds the schema of `schema` with caller-assigned field IDs, such as Apache Iceberg field
-/// IDs, so readers can resolve renamed and reordered columns by ID.
-pub fn goose_schema_from_ir_with_field_ids(
+pub(crate) fn goose_schema_from_ir_with_field_ids(
     schema: &Schema,
     field_ids: &[i32],
 ) -> Result<GooseSchema, IoError> {
@@ -159,7 +204,7 @@ fn plain_physical_into_ir(pt: PhysicalType) -> Result<DataType, IoError> {
     })
 }
 
-pub fn goose_field_to_ir(field: &GooseField) -> Result<Field, IoError> {
+fn goose_field_to_ir(field: &GooseField) -> Result<Field, IoError> {
     field.validate().into_io()?;
     let dt = match &field.logical_type {
         GooseLogicalType::None | GooseLogicalType::Extension { .. } => {
@@ -216,7 +261,7 @@ pub fn goose_schema_to_ir(schema: &GooseSchema) -> Result<Schema, IoError> {
     Ok(Schema::new(fields))
 }
 
-pub fn format_scalar_to_ir(s: FormatScalar) -> ScalarValue {
+pub(crate) fn format_scalar_to_ir(s: FormatScalar) -> ScalarValue {
     match s {
         FormatScalar::Boolean(v) => ScalarValue::Boolean(v),
         FormatScalar::Int8(v) => ScalarValue::Int8(v),
@@ -238,7 +283,7 @@ pub fn format_scalar_to_ir(s: FormatScalar) -> ScalarValue {
 }
 
 #[inline]
-pub fn format_profile_from_ir(p: IrEncoderProfile) -> FormatEncoderProfile {
+pub(crate) fn format_profile_from_ir(p: IrEncoderProfile) -> FormatEncoderProfile {
     match p {
         IrEncoderProfile::FastQuery => FormatEncoderProfile::FastQuery,
         IrEncoderProfile::Balanced => FormatEncoderProfile::Balanced,
@@ -247,7 +292,7 @@ pub fn format_profile_from_ir(p: IrEncoderProfile) -> FormatEncoderProfile {
 }
 
 #[inline]
-pub fn ir_profile_from_format(p: FormatEncoderProfile) -> IrEncoderProfile {
+pub(crate) fn ir_profile_from_format(p: FormatEncoderProfile) -> IrEncoderProfile {
     match p {
         FormatEncoderProfile::FastQuery => IrEncoderProfile::FastQuery,
         FormatEncoderProfile::Balanced => IrEncoderProfile::Balanced,
@@ -255,20 +300,6 @@ pub fn ir_profile_from_format(p: FormatEncoderProfile) -> IrEncoderProfile {
     }
 }
 
-pub fn fixed_bytes(ty: &DataType, rows: usize) -> usize {
-    match ty {
-        DataType::Null => 0,
-        DataType::Boolean => rows.div_ceil(8),
-        DataType::Int32 | DataType::Date32 | DataType::Float32 => rows.saturating_mul(4),
-        DataType::Int64 | DataType::TimestampMicros | DataType::Float64 | DataType::Variant => {
-            rows.saturating_mul(8)
-        }
-        DataType::Decimal(_, _) | DataType::Utf8 | DataType::Binary => rows.saturating_mul(16),
-        _ => rows.saturating_mul(ty.nominal_byte_width()),
-    }
-}
-
-/// Extension method checking whether a paged column chunk stores an IR `Decimal` in `Int64`.
 pub trait PagedColumnMetaExt {
     fn is_narrow_decimal(&self, dt: &DataType) -> bool;
 }
@@ -277,5 +308,137 @@ impl PagedColumnMetaExt for PagedColumnMeta {
     #[inline]
     fn is_narrow_decimal(&self, dt: &DataType) -> bool {
         matches!(dt, DataType::Decimal(..)) && self.physical_type == PhysicalType::Int64
+    }
+}
+
+pub(crate) type ColumnSummaries = Vec<(u32, u64, ColumnStats)>;
+
+fn into_column_stats(raw: ColumnChunkStats) -> ColumnStats {
+    ColumnStats {
+        min: raw.min.map(format_scalar_to_ir),
+        max: raw.max.map(format_scalar_to_ir),
+        null_count: raw.null_count,
+        nan_count: raw.nan_count,
+    }
+}
+
+pub(crate) trait ColumnViewStatsExt {
+    fn stats(&self, data_type: &DataType) -> Result<ColumnStats, IoError>;
+}
+
+impl ColumnViewStatsExt for ColumnChunkView<'_> {
+    fn stats(&self, data_type: &DataType) -> Result<ColumnStats, IoError> {
+        let field = goose_field_from_ir(1, &Field::new("", data_type.clone(), true));
+        self.chunk_stats(&field).into_io().map(into_column_stats)
+    }
+}
+
+pub(crate) fn summarize_columns(
+    schema: &GooseSchema,
+    summaries: &[MergedColumnSummary],
+) -> ColumnSummaries {
+    summarize_raw_columns(schema, summaries)
+        .into_iter()
+        .map(|(id, bytes, raw)| (id, bytes, into_column_stats(raw)))
+        .collect()
+}
+
+// =============================================================================
+// Validated engine GooseFileView
+// =============================================================================
+
+#[derive(Clone, Debug)]
+pub struct GooseFileView {
+    inner: FormatFileView,
+    pub ir_schema: Arc<Schema>,
+}
+
+impl Deref for GooseFileView {
+    type Target = FormatFileView;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl GooseFileView {
+    fn from_format(inner: FormatFileView) -> Result<Self, IoError> {
+        let ir_schema = Arc::new(goose_schema_to_ir(&inner.schema)?);
+        Ok(Self { inner, ir_schema })
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn open_bytes(bytes: &[u8]) -> Result<Self, IoError> {
+        Self::from_format(FormatFileView::open_bytes(bytes).into_io()?)
+    }
+
+    pub fn open_from_tail(
+        file_len: u64,
+        tail: &[u8],
+        read_range: impl FnMut(u64, usize) -> Result<Bytes, IoError>,
+    ) -> Result<Self, IoError> {
+        Self::open_from_tail_with_reserve(file_len, tail, read_range, |_| Ok(()))
+    }
+
+    pub fn open_from_tail_with_reserve<G>(
+        file_len: u64,
+        tail: &[u8],
+        mut read_range: impl FnMut(u64, usize) -> Result<Bytes, IoError>,
+        reserve: impl FnOnce(usize) -> Result<G, IoError>,
+    ) -> Result<Self, IoError> {
+        let mut read_err: Option<Exn<IoError>> = None;
+        let mut reserve_err: Option<Exn<IoError>> = None;
+        let res = FormatFileView::open_from_tail_with_reserve(
+            file_len,
+            tail,
+            |offset, size| match read_range(offset, size) {
+                Ok(b) => Ok(b),
+                Err(e) => {
+                    let msg = e.message.clone();
+                    read_err = Some(e);
+                    Err(Exn::new(FormatError::transport(msg)))
+                }
+            },
+            |bytes| match reserve(bytes) {
+                Ok(g) => Ok(g),
+                Err(e) => {
+                    let msg = e.message.clone();
+                    reserve_err = Some(e);
+                    Err(Exn::new(FormatError::internal(msg)))
+                }
+            },
+        );
+        match res {
+            Ok(inner) => Self::from_format(inner),
+            Err(e) => Err(reserve_err
+                .or(read_err)
+                .unwrap_or_else(|| format_exn_to_io(e))),
+        }
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn from_footer_bytes(bytes: &[u8], data_end: u64) -> Result<Self, IoError> {
+        Self::from_format(FormatFileView::from_footer_bytes(bytes, data_end).into_io()?)
+    }
+
+    pub fn select_stripes(&self, ranges: &[(u32, u32)]) -> Result<Self, IoError> {
+        let inner = self.inner.select_stripes(ranges).into_io()?;
+        Ok(Self {
+            inner,
+            ir_schema: Arc::clone(&self.ir_schema),
+        })
+    }
+
+    pub fn stripe(&self, idx: usize) -> Result<StripeView<'_>, IoError> {
+        self.inner.stripe(idx).into_io()
+    }
+
+    pub fn cached_page_index_bytes(&self, span: &BlockSpan) -> Result<Option<Bytes>, IoError> {
+        self.inner.cached_page_index_bytes(span).into_io()
+    }
+
+    pub fn validate_all_stripes(&self) -> Result<(), IoError> {
+        self.inner.validate_all_stripes().into_io()
     }
 }

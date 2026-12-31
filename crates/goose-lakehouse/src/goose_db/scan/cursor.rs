@@ -48,7 +48,7 @@ use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
 use crate::IoError;
-use crate::goose_db::codec::error::FormatResultExt as _;
+use crate::goose_db::codec::schema::FormatResultExt as _;
 use crate::goose_db::codec::schema::goose_field_from_ir;
 use crate::goose_db::paged::ColumnDecodeContext;
 use crate::goose_db::paged::PageCodec;

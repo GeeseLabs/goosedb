@@ -13,6 +13,8 @@
 // limitations under the License.
 
 mod tests {
+    use goose_format::paged::encode_null_header_with;
+    use goose_format::paged::encode_pfor_body;
     use goose_format::test_utils::PforPage;
     use goose_format::test_utils::fastlanes_packed_len;
     use goose_format::test_utils::low_bits_mask;
@@ -24,8 +26,6 @@ mod tests {
     use goose_lakehouse::test_utils::goose_db::codec::IntKind;
     use goose_lakehouse::test_utils::goose_db::codec::decode_pfor_selected;
     use goose_lakehouse::test_utils::goose_db::codec::decode_pfor_to_vector;
-    use goose_lakehouse::test_utils::goose_db::codec::encode_null_header;
-    use goose_lakehouse::test_utils::goose_db::codec::encode_pfor_body;
     use goose_lakehouse::test_utils::goose_db::codec::eval_pfor_predicates;
     use goose_lakehouse::test_utils::goose_db::codec::pfor_supports_predicate;
     use goose_lakehouse::test_utils::goose_db::codec::vector_from_int_kind_i64;
@@ -38,7 +38,7 @@ mod tests {
 
     fn body(vals: &[i64], nulls: Option<&Bitmap>) -> Vec<u8> {
         let mut out = Vec::new();
-        encode_pfor_body(vals, nulls, 0, &mut out);
+        encode_pfor_body(vals, |i| nulls.is_none_or(|b| b.is_set(i)), &mut out);
         out
     }
 
@@ -327,7 +327,7 @@ mod tests {
             lit: ScalarValue::Int64(1_000),
         }];
         let mut raw = Vec::new();
-        encode_null_header(n, Some(&validity), 0, &mut raw);
+        encode_null_header_with(n, true, |i| validity.is_set(i), &mut raw);
         let header = raw.len();
         raw.extend_from_slice(&bytes);
         for at in 0..raw.len() {

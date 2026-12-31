@@ -1222,10 +1222,10 @@ fn split_varlen_offsets_roundtrip_predicates_and_zero_overhead_for_dict_const_nu
                     page_offsets: page_offsets.as_ref(),
                 };
                 if let Some(po) = page_offsets.as_ref() {
-                    let bl = po.eval_length(false, None).unwrap();
-                    let cl = po.eval_length(true, None).unwrap();
-                    let is_empty = po.eval_is_empty(false, None);
-                    let is_null = po.eval_is_null(false, None);
+                    let bl = po.eval_length_vector(false, None).unwrap();
+                    let cl = po.eval_length_vector(true, None).unwrap();
+                    let is_empty = po.eval_is_empty_vector(false, None);
+                    let is_null = po.eval_is_null_vector(false, None);
                     for r in 0..p_rows {
                         let expected = expected_col.get_scalar(row_base + r);
                         match expected {

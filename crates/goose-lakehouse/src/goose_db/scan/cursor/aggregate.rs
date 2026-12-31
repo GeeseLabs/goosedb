@@ -30,7 +30,7 @@ use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
 use crate::IoError;
-use crate::goose_db::codec::error::FormatResultExt as _;
+use crate::goose_db::codec::schema::FormatResultExt as _;
 use crate::goose_db::paged::PageDecodeScratch;
 use crate::goose_db::paged::PageEncoding;
 use crate::goose_db::paged::PageEntry;

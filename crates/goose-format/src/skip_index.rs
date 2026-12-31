@@ -275,3 +275,62 @@ pub fn build_column_bloom(input: &crate::paged::ColumnInput<'_>) -> Option<Bytes
         _ => None,
     }
 }
+
+/// Returns `true` when `.goose` builds and probes stripe Bloom filters for `field`.
+pub fn bloom_supported_field(field: &crate::schema::GooseField) -> bool {
+    use crate::schema::GooseLogicalType;
+    use crate::schema::PhysicalType;
+
+    matches!(
+        (field.physical_type, &field.logical_type),
+        (
+            PhysicalType::Int64,
+            GooseLogicalType::Int {
+                bit_width: 32 | 64,
+                is_signed: true,
+            } | GooseLogicalType::None
+                | GooseLogicalType::Date
+                | GooseLogicalType::Decimal { .. }
+        ) | (PhysicalType::UInt64, _)
+            | (PhysicalType::Int128, GooseLogicalType::Decimal { .. })
+            | (
+                PhysicalType::Binary,
+                GooseLogicalType::Utf8 | GooseLogicalType::None
+            )
+    )
+}
+
+/// Computes the canonical xxh3_64 Bloom probe hash for a portable literal scalar.
+pub fn hash_format_scalar(value: crate::pruning::FormatScalarRef<'_>) -> Option<u64> {
+    use hashcrew::xxhash::xxh3_64;
+
+    use crate::pruning::FormatScalarRef;
+
+    Some(match value {
+        FormatScalarRef::Int32(v) | FormatScalarRef::Date32(v) => {
+            xxh3_64(&i64::from(v).to_le_bytes())
+        }
+        FormatScalarRef::Int64(v) => xxh3_64(&v.to_le_bytes()),
+        FormatScalarRef::UInt64(v) => xxh3_64(&v.to_le_bytes()),
+        FormatScalarRef::Decimal128(v, ..) => xxh3_64(&v.to_le_bytes()),
+        FormatScalarRef::Utf8(s) => xxh3_64(s.as_bytes()),
+        FormatScalarRef::Binary(b) => xxh3_64(b),
+        _ => return None,
+    })
+}
+
+/// Returns `true` when `filter` decodes cleanly and at least one probe set has every probe hash
+/// absent from the Bloom filter.
+pub fn bloom_excludes_probe_sets<I, J>(filter: &[u8], probe_sets: I) -> bool
+where
+    I: IntoIterator<Item = J>,
+    J: IntoIterator<Item = Option<u64>>,
+{
+    let Some(bf) = decode_bloom(filter) else {
+        return false;
+    };
+    probe_sets.into_iter().any(|set| {
+        set.into_iter()
+            .all(|h| h.is_some_and(|h| !bf.might_contain(h)))
+    })
+}

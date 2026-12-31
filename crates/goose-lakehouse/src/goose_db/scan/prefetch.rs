@@ -28,7 +28,7 @@ use goose_ir::Schema;
 use crate::IoError;
 use crate::goose_db::catalog;
 use crate::goose_db::catalog::ColumnViewStatsExt as _;
-use crate::goose_db::codec::error::FormatResultExt as _;
+use crate::goose_db::codec::schema::FormatResultExt as _;
 #[cfg(feature = "test-utils")]
 use crate::goose_db::fsst::FsstTable;
 #[cfg(feature = "test-utils")]

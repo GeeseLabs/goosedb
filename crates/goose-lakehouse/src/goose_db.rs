@@ -22,8 +22,8 @@ pub(crate) mod write;
 pub(crate) mod catalog {
     pub(crate) use goose_format::catalog::*;
 
-    pub(crate) use crate::goose_db::codec::catalog::ColumnViewStatsExt;
-    pub(crate) use crate::goose_db::codec::catalog::summarize_columns;
+    pub(crate) use crate::goose_db::codec::schema::ColumnViewStatsExt;
+    pub(crate) use crate::goose_db::codec::schema::summarize_columns;
 }
 
 pub(crate) mod fsst {
@@ -34,32 +34,32 @@ pub(crate) mod paged {
     pub(crate) use goose_format::paged::*;
 
     pub(crate) use crate::goose_db::codec::decode::ColumnDecodeContext;
+    pub(crate) use crate::goose_db::codec::decode::DecodedPageOffsetsExt;
     pub(crate) use crate::goose_db::codec::decode::PageDecodeScratch;
+    pub(crate) use crate::goose_db::codec::decode::SharedDict;
+    pub(crate) use crate::goose_db::codec::decode::decode_dict_sub_column_page;
+    pub(crate) use crate::goose_db::codec::decode::decode_dict_vector;
+    pub(crate) use crate::goose_db::codec::decode::decode_null_header_is_valid;
     pub(crate) use crate::goose_db::codec::decode::decode_page;
     pub(crate) use crate::goose_db::codec::decode::decode_page_selected;
+    pub(crate) use crate::goose_db::codec::decode::decode_plain_bytes_owned;
     pub(crate) use crate::goose_db::codec::decode::decode_sub_block_raw;
     pub(crate) use crate::goose_db::codec::decode::decode_sub_blocks;
-    pub(crate) use crate::goose_db::codec::decode_bytes::SharedDict;
-    pub(crate) use crate::goose_db::codec::decode_bytes::decode_dict_vector;
-    pub(crate) use crate::goose_db::codec::decode_bytes::decode_plain_bytes_owned;
-    pub(crate) use crate::goose_db::codec::decode_sub_column::decode_dict_sub_column_page;
-    pub(crate) use crate::goose_db::codec::decode_sub_column::decode_null_header_is_valid;
-    pub(crate) use crate::goose_db::codec::decode_sub_column::eval_dict_sub_column_predicates;
-    pub(crate) use crate::goose_db::codec::offsets::DecodedPageOffsetsExt;
-    pub(crate) use crate::goose_db::codec::offsets::predicates_supported_by_offsets;
-    pub(crate) use crate::goose_db::codec::pruning::PagePredicates;
-    pub(crate) use crate::goose_db::codec::pruning::eval_page_predicates;
-    pub(crate) use crate::goose_db::codec::pruning::page_pruned_by_predicates;
-    pub(crate) use crate::goose_db::codec::pruning::precompute_dict_pred_mask;
+    pub(crate) use crate::goose_db::codec::predicates::PagePredicates;
+    pub(crate) use crate::goose_db::codec::predicates::eval_dict_sub_column_predicates;
+    pub(crate) use crate::goose_db::codec::predicates::eval_page_predicates;
+    pub(crate) use crate::goose_db::codec::predicates::page_pruned_by_predicates;
+    pub(crate) use crate::goose_db::codec::predicates::precompute_dict_pred_mask;
+    pub(crate) use crate::goose_db::codec::predicates::predicates_supported_by_offsets;
     pub(crate) use crate::goose_db::codec::schema::PagedColumnMetaExt;
 }
 
 pub(crate) mod skip_index {
     pub(crate) use goose_format::skip_index::*;
 
-    pub(crate) use crate::goose_db::codec::skip_index::bloom_can_prune;
-    pub(crate) use crate::goose_db::codec::skip_index::bloom_excludes;
-    pub(crate) use crate::goose_db::codec::skip_index::predicates_reject_nulls;
+    pub(crate) use crate::goose_db::codec::predicates::bloom_can_prune;
+    pub(crate) use crate::goose_db::codec::predicates::bloom_excludes;
+    pub(crate) use crate::goose_db::codec::predicates::predicates_reject_nulls;
 }
 
 use std::io;
@@ -100,7 +100,7 @@ pub use write::write_goose_file;
 use crate::IoError;
 use crate::credentials::StorageCredentials;
 use crate::decoded_cache::Key;
-pub(crate) use crate::goose_db::codec::file::GooseFileView;
+pub(crate) use crate::goose_db::codec::schema::GooseFileView;
 use crate::local_path_from_location;
 use crate::object_store::ObjectStore;
 use crate::parquet_reader::prefetch::ObjectStoreScanOptions;

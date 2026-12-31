@@ -17,7 +17,9 @@
 use exn::Result;
 
 use crate::FormatError;
+use crate::paged::IntKind;
 use crate::paged::NullHeaderRaw;
+use crate::paged::OffsetsBoolOut;
 use crate::paged::PAGE_ROWS;
 use crate::paged::PageDecompressor;
 use crate::paged::StripeDecomp;
@@ -30,6 +32,7 @@ use crate::paged::unpack_bits_with;
 use crate::paged::unpack_u64_lanes;
 use crate::paged::unpack_u64_selected;
 use crate::paged::zigzag_decode;
+use crate::schema::FormatScalar;
 use crate::schema::GooseLogicalType;
 use crate::schema::PhysicalType;
 use crate::schema::nanos_i128_to_micros;
@@ -456,18 +459,10 @@ pub fn decode_plain_bool_words(
     }
 }
 
-/// Zero-copy decoded scalar payload of a `PageEncoding::Constant` page.
-#[derive(Clone, Copy, Debug)]
+/// Decoded payload of a `PageEncoding::Constant` page.
+#[derive(Clone, Debug)]
 pub enum ConstantRaw<'a> {
-    Int64(i64),
-    UInt64(u64),
-    Int128(i128),
-    TimestampMicros(i64),
-    Float32(f32),
-    Float64(f64),
-    Boolean(bool),
-    Utf8(&'a str),
-    Binary(&'a [u8]),
+    Scalar(FormatScalar),
     Variant(&'a [u8]),
 }
 
@@ -491,13 +486,24 @@ pub fn decode_constant_raw<'a>(
     body: &'a [u8],
     physical_type: PhysicalType,
     logical_type: &GooseLogicalType,
+    int_kind: Option<IntKind>,
 ) -> Result<ConstantRaw<'a>, FormatError> {
+    if let Some(kind) = int_kind {
+        let Some((chunk, _)) = body.split_first_chunk::<8>() else {
+            exn::bail!(FormatError::data_corruption("Truncated Constant int page"));
+        };
+        return Ok(ConstantRaw::Scalar(
+            kind.to_format_scalar(i64::from_le_bytes(*chunk)),
+        ));
+    }
     match (physical_type, logical_type) {
         (PhysicalType::Int64, _) => {
             let Some((chunk, _)) = body.split_first_chunk::<8>() else {
                 exn::bail!(FormatError::data_corruption("Truncated Constant int page"));
             };
-            Ok(ConstantRaw::Int64(i64::from_le_bytes(*chunk)))
+            Ok(ConstantRaw::Scalar(FormatScalar::Int64(
+                i64::from_le_bytes(*chunk),
+            )))
         }
         (PhysicalType::UInt64, _) => {
             let Some((chunk, _)) = body.split_first_chunk::<8>() else {
@@ -505,7 +511,9 @@ pub fn decode_constant_raw<'a>(
                     "Truncated Constant UInt64 page"
                 ));
             };
-            Ok(ConstantRaw::UInt64(u64::from_le_bytes(*chunk)))
+            Ok(ConstantRaw::Scalar(FormatScalar::UInt64(
+                u64::from_le_bytes(*chunk),
+            )))
         }
         (PhysicalType::Int128, GooseLogicalType::Timestamp { .. }) => {
             let Some((chunk, _)) = body.split_first_chunk::<16>() else {
@@ -513,17 +521,21 @@ pub fn decode_constant_raw<'a>(
                     "Truncated Constant wide Timestamp page"
                 ));
             };
-            Ok(ConstantRaw::TimestampMicros(nanos_i128_to_micros(
-                i128::from_le_bytes(*chunk),
-            )?))
+            Ok(ConstantRaw::Scalar(FormatScalar::TimestampMicros(
+                nanos_i128_to_micros(i128::from_le_bytes(*chunk))?,
+            )))
         }
-        (PhysicalType::Int128, _) => {
+        (PhysicalType::Int128, GooseLogicalType::Decimal { precision, scale }) => {
             let Some((chunk, _)) = body.split_first_chunk::<16>() else {
                 exn::bail!(FormatError::data_corruption(
                     "Truncated Constant Decimal page"
                 ));
             };
-            Ok(ConstantRaw::Int128(i128::from_le_bytes(*chunk)))
+            Ok(ConstantRaw::Scalar(FormatScalar::Decimal128(
+                i128::from_le_bytes(*chunk),
+                *precision,
+                *scale,
+            )))
         }
         (PhysicalType::Float64, GooseLogicalType::Float { bit_width: 32 }) => {
             let Some((chunk, _)) = body.split_first_chunk::<4>() else {
@@ -531,8 +543,8 @@ pub fn decode_constant_raw<'a>(
                     "Truncated Constant Float32 page"
                 ));
             };
-            Ok(ConstantRaw::Float32(f32::from_bits(u32::from_le_bytes(
-                *chunk,
+            Ok(ConstantRaw::Scalar(FormatScalar::Float32(f32::from_bits(
+                u32::from_le_bytes(*chunk),
             ))))
         }
         (PhysicalType::Float64, _) => {
@@ -541,30 +553,64 @@ pub fn decode_constant_raw<'a>(
                     "Truncated Constant Float64 page"
                 ));
             };
-            Ok(ConstantRaw::Float64(f64::from_bits(u64::from_le_bytes(
-                *chunk,
+            Ok(ConstantRaw::Scalar(FormatScalar::Float64(f64::from_bits(
+                u64::from_le_bytes(*chunk),
             ))))
         }
         (PhysicalType::Boolean, _) => {
             let Some(&b) = body.first() else {
                 exn::bail!(FormatError::data_corruption("Truncated Constant Bool page"));
             };
-            Ok(ConstantRaw::Boolean(b != 0))
+            Ok(ConstantRaw::Scalar(FormatScalar::Boolean(b != 0)))
         }
         (PhysicalType::Binary, GooseLogicalType::Utf8) => {
             let raw_bytes = read_const_bytes(body, "Utf8")?;
             let s = std::str::from_utf8(raw_bytes)
                 .map_err(|_| FormatError::data_corruption("Invalid UTF-8 in Constant page"))?;
-            Ok(ConstantRaw::Utf8(s))
+            Ok(ConstantRaw::Scalar(FormatScalar::Utf8(s.to_owned())))
         }
         (PhysicalType::Binary, GooseLogicalType::Variant) => {
             Ok(ConstantRaw::Variant(read_const_bytes(body, "Variant")?))
         }
-        (PhysicalType::Binary, _) => Ok(ConstantRaw::Binary(read_const_bytes(body, "Binary")?)),
-        (PhysicalType::Null, _) => exn::bail!(FormatError::data_corruption(
+        (PhysicalType::Binary, _) => Ok(ConstantRaw::Scalar(FormatScalar::Binary(
+            read_const_bytes(body, "Binary")?.to_vec(),
+        ))),
+        _ => exn::bail!(FormatError::data_corruption(
             "Unsupported Constant page type"
         )),
     }
+}
+
+/// Decodes a non-null `Boolean` `IsValid` output directly from a standard page null-header.
+pub fn decode_null_header_is_valid_out(
+    raw: &[u8],
+    num_rows: usize,
+    active_rows: Option<&[u32]>,
+) -> Result<OffsetsBoolOut, FormatError> {
+    let out_rows = active_rows.map_or(num_rows, <[u32]>::len);
+    let (nulls, _, all_null) = match active_rows {
+        None => decode_null_header_words(raw, num_rows)?,
+        Some(rows) => decode_null_header_selected_words(raw, num_rows, rows)?,
+    };
+    if all_null {
+        return Ok(OffsetsBoolOut::Constant {
+            value: false,
+            rows: out_rows,
+            nulls: None,
+        });
+    }
+    Ok(match nulls {
+        None => OffsetsBoolOut::Constant {
+            value: true,
+            rows: out_rows,
+            nulls: None,
+        },
+        Some(words) => OffsetsBoolOut::Flat {
+            words,
+            rows: out_rows,
+            nulls: None,
+        },
+    })
 }
 
 /// Validates CRC32 and decompresses a single `SubBlocks` sub-block payload into an owned buffer.

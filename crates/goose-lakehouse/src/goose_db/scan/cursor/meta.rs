@@ -31,7 +31,7 @@ use goose_vector::Vector;
 use crate::IoError;
 use crate::decoded_cache::Cache;
 use crate::decoded_cache::Key;
-use crate::goose_db::codec::error::FormatResultExt as _;
+use crate::goose_db::codec::schema::FormatResultExt as _;
 use crate::goose_db::fsst::FsstTable;
 use crate::goose_db::paged::OffsetsBlock;
 use crate::goose_db::paged::PageDecompressor;

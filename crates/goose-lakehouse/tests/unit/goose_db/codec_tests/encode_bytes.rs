@@ -24,6 +24,9 @@ mod tests {
     use goose_format::paged::PageEntry;
     use goose_format::paged::PageIndex;
     use goose_format::paged::StripeDecomp;
+    use goose_format::paged::WriteColOpts;
+    use goose_format::paged::encode_plain_page;
+    use goose_format::paged::write_bytes_column_with_pgi;
     use goose_format::skip_index::pages_with_selected_codes;
     use goose_format::stripe::DistinctCount;
     use goose_format::test_utils::CodecChoice;
@@ -45,13 +48,10 @@ mod tests {
     use goose_lakehouse::test_utils::goose_db::codec::PagePredicates;
     use goose_lakehouse::test_utils::goose_db::codec::PagedColumnWriteResult;
     use goose_lakehouse::test_utils::goose_db::codec::SharedDict;
-    use goose_lakehouse::test_utils::goose_db::codec::WriteColOpts;
     use goose_lakehouse::test_utils::goose_db::codec::decode_dict_vector;
     use goose_lakehouse::test_utils::goose_db::codec::decode_page;
-    use goose_lakehouse::test_utils::goose_db::codec::encode_plain_page;
     use goose_lakehouse::test_utils::goose_db::codec::eval_page_predicates;
     use goose_lakehouse::test_utils::goose_db::codec::precompute_dict_pred_mask;
-    use goose_lakehouse::test_utils::goose_db::codec::write_bytes_column;
     use goose_vector::Vector;
 
     struct Written {
@@ -181,7 +181,7 @@ mod tests {
         let mut out = Cursor::new(vec![0u8; 16]);
         out.set_position(16);
         let logical_bytes = rows.iter().map(|s| s.as_ref().len() as u64 + 16).sum();
-        let result = write_bytes_column(
+        let result = write_bytes_column_with_pgi(
             &mut out,
             rows.len(),
             |i| rows[i].as_ref(),
