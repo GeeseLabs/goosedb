@@ -900,7 +900,7 @@ impl LaneLowerer {
         let target_lane = Self::lane_type_of(target_dt)?;
         match (&v.data_type, target_dt) {
             // Decimal -> Decimal rescale
-            (DataType::Decimal(_, s1), DataType::Decimal(p2, s2)) => {
+            (DataType::Decimal(p1, s1), DataType::Decimal(p2, s2)) => {
                 if (i16::from(*s2) - i16::from(*s1)).unsigned_abs() > 38 {
                     return None;
                 }
@@ -918,6 +918,7 @@ impl LaneLowerer {
                 self.emit(LaneInst::Scale128 {
                     dst,
                     src: v.reg,
+                    from_precision: Some(*p1),
                     from_scale: *s1,
                     to_scale: *s2,
                     max_precision: *p2,
@@ -947,6 +948,7 @@ impl LaneLowerer {
                     self.emit(LaneInst::Scale128 {
                         dst: checked,
                         src: dst,
+                        from_precision: None,
                         from_scale: *s2,
                         to_scale: *s2,
                         max_precision: *p2,
