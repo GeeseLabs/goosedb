@@ -129,7 +129,7 @@ impl ConstantVector {
     /// (preserving `-0.0` vs `+0.0` and distinct `NaN` payloads on floating-point values).
     #[inline]
     pub fn same_value(&self, other: &Self) -> bool {
-        self.value().structural_eq(other.value())
+        self.value().bitwise_eq(other.value())
     }
 }
 

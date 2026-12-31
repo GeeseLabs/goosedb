@@ -25,7 +25,6 @@
 //! - **Single-optimization lifetime**: a [`PlanMemo`] is instantiated per optimization call and
 //!   dropped on return, preventing cross-query state leaks.
 
-mod physical;
 mod rewrite;
 mod snapshot;
 
@@ -37,15 +36,15 @@ use std::hash::Hasher;
 use std::sync::Arc;
 
 use goose_common::hash::Xxh3_64;
-use physical::hash_shallow_op;
-pub use physical::physical_expr_eq;
-pub use physical::physical_expr_hash;
-use physical::physical_schema_eq;
-use physical::physical_schema_hash;
 use snapshot::BucketEntry;
 use snapshot::InternEntry;
 use snapshot::PlanOpSnapshot;
 use snapshot::SmallChildren;
+use snapshot::hash_shallow_op;
+pub use snapshot::physical_expr_eq;
+pub use snapshot::physical_expr_hash;
+use snapshot::physical_schema_eq;
+use snapshot::physical_schema_hash;
 use stacksafe::stacksafe;
 
 use crate::Expr;

@@ -114,3 +114,105 @@ fn scalar_float_eq_ord_and_exact_i64_f64_comparison() {
     assert_eq!(exact_p1.sql_partial_cmp(&f), Some(Ordering::Greater));
     assert_eq!(f.sql_partial_cmp(&exact_p1), Some(Ordering::Less));
 }
+
+#[test]
+fn bitwise_eq_and_hash_preserve_exact_representation_across_all_types() {
+    use std::collections::HashSet;
+    use std::hash::DefaultHasher;
+    use std::hash::Hash;
+    use std::hash::Hasher;
+
+    use goose_value::BitwiseScalar;
+
+    let variant = |json| ScalarValue::Variant(goose_variant::json::parse_json(json).unwrap());
+    let bitwise_hash = |value: &ScalarValue| {
+        let mut hasher = DefaultHasher::new();
+        value.bitwise_hash(&mut hasher);
+        hasher.finish()
+    };
+
+    // SQL-equal pairs that differ in physical representation must stay distinct bitwise.
+    let sql_equal_bitwise_distinct = [
+        (ScalarValue::Float32(0.0), ScalarValue::Float32(-0.0)),
+        (ScalarValue::Float64(0.0), ScalarValue::Float64(-0.0)),
+        (
+            ScalarValue::Float32(f32::from_bits(0x7fc0_0001)),
+            ScalarValue::Float32(f32::from_bits(0xffc0_0002)),
+        ),
+        (
+            ScalarValue::Float64(f64::from_bits(0x7ff8_0000_0000_0001)),
+            ScalarValue::Float64(f64::from_bits(0xfff8_0000_0000_0002)),
+        ),
+        (
+            ScalarValue::Decimal128(10, 5, 1),
+            ScalarValue::Decimal128(100, 5, 2),
+        ),
+        (
+            ScalarValue::Decimal128(10, 5, 1),
+            ScalarValue::Decimal128(10, 6, 1),
+        ),
+        (variant("1"), variant("1.0")),
+        (variant("[1,2]"), variant("[1.0,2]")),
+    ];
+    for (left, right) in &sql_equal_bitwise_distinct {
+        assert_eq!(
+            left, right,
+            "expected SQL equality for {left:?} vs {right:?}"
+        );
+        assert!(!left.bitwise_eq(right));
+        assert!(!right.bitwise_eq(left));
+        assert!(!left.structural_eq(right));
+        assert_ne!(BitwiseScalar(left), BitwiseScalar(right));
+    }
+
+    // All 18 ScalarValue variants plus representation-distinct edge cases are pairwise distinct.
+    let distinct = vec![
+        ScalarValue::Null(DataType::Null),
+        ScalarValue::Null(DataType::Int32),
+        ScalarValue::Null(DataType::Int64),
+        ScalarValue::Boolean(false),
+        ScalarValue::Boolean(true),
+        ScalarValue::Int8(1),
+        ScalarValue::Int16(1),
+        ScalarValue::Int32(1),
+        ScalarValue::Int64(1),
+        ScalarValue::UInt8(1),
+        ScalarValue::UInt16(1),
+        ScalarValue::UInt32(1),
+        ScalarValue::UInt64(1),
+        ScalarValue::Float32(0.0),
+        ScalarValue::Float32(-0.0),
+        ScalarValue::Float32(f32::from_bits(0x7fc0_0001)),
+        ScalarValue::Float32(f32::from_bits(0x7fc0_0002)),
+        ScalarValue::Float64(0.0),
+        ScalarValue::Float64(-0.0),
+        ScalarValue::Float64(f64::from_bits(0x7ff8_0000_0000_0001)),
+        ScalarValue::Float64(f64::from_bits(0xfff8_0000_0000_0001)),
+        ScalarValue::Decimal128(10, 5, 1),
+        ScalarValue::Decimal128(100, 5, 2),
+        ScalarValue::Decimal128(10, 6, 1),
+        ScalarValue::Utf8("1".into()),
+        ScalarValue::Binary(vec![b'1']),
+        ScalarValue::Date32(1),
+        ScalarValue::TimestampMicros(1),
+        variant("1"),
+        variant("1.0"),
+    ];
+
+    let mut set = HashSet::new();
+    for (i, a) in distinct.iter().enumerate() {
+        let cloned = a.clone();
+        assert!(a.bitwise_eq(&cloned));
+        assert_eq!(bitwise_hash(a), bitwise_hash(&cloned));
+        let mut h1 = DefaultHasher::new();
+        BitwiseScalar(a).hash(&mut h1);
+        assert_eq!(h1.finish(), bitwise_hash(a));
+        assert!(set.insert(BitwiseScalar(a)));
+        assert!(!set.insert(BitwiseScalar(a)));
+        for (j, b) in distinct.iter().enumerate() {
+            assert_eq!(a.bitwise_eq(b), i == j, "{a:?} vs {b:?}");
+            assert_eq!(a.structural_eq(b), i == j, "{a:?} vs {b:?}");
+        }
+    }
+    assert_eq!(set.len(), distinct.len());
+}

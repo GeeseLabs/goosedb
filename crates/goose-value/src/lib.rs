@@ -64,9 +64,10 @@ pub enum ScalarValue {
 }
 
 impl ScalarValue {
-    /// Whether substitution preserves the exact type and representation, including
-    /// signed zeros, NaN payloads, decimal metadata and Variant encodings.
-    pub fn structural_eq(&self, other: &Self) -> bool {
+    /// Whether two scalar values have the exact same logical type and physical representation,
+    /// preserving `-0.0` vs `+0.0`, distinct `NaN` bit patterns, decimal `(precision, scale)`,
+    /// and raw `Variant` bytes.
+    pub fn bitwise_eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Float32(a), Self::Float32(b)) => a.to_bits() == b.to_bits(),
             (Self::Float64(a), Self::Float64(b)) => a.to_bits() == b.to_bits(),
@@ -74,6 +75,42 @@ impl ScalarValue {
             (Self::Variant(a), Self::Variant(b)) => a.as_bytes() == b.as_bytes(),
             _ => self == other,
         }
+    }
+
+    /// Hashes the exact logical type and physical representation, matching [`Self::bitwise_eq`].
+    pub fn bitwise_hash<H: Hasher>(&self, state: &mut H) {
+        self.discriminant().hash(state);
+        match self {
+            Self::Null(dt) => dt.hash(state),
+            Self::Boolean(v) => v.hash(state),
+            Self::Int8(v) => v.hash(state),
+            Self::Int16(v) => v.hash(state),
+            Self::Int32(v) => v.hash(state),
+            Self::Int64(v) => v.hash(state),
+            Self::UInt8(v) => v.hash(state),
+            Self::UInt16(v) => v.hash(state),
+            Self::UInt32(v) => v.hash(state),
+            Self::UInt64(v) => v.hash(state),
+            Self::Float32(v) => v.to_bits().hash(state),
+            Self::Float64(v) => v.to_bits().hash(state),
+            Self::Decimal128(v, p, s) => {
+                v.hash(state);
+                p.hash(state);
+                s.hash(state);
+            }
+            Self::Utf8(v) => v.hash(state),
+            Self::Binary(v) => v.hash(state),
+            Self::Date32(v) => v.hash(state),
+            Self::TimestampMicros(v) => v.hash(state),
+            Self::Variant(v) => v.as_bytes().hash(state),
+        }
+    }
+
+    /// Whether substitution preserves the exact type and representation, including
+    /// signed zeros, NaN payloads, decimal metadata and Variant encodings.
+    #[inline]
+    pub fn structural_eq(&self, other: &Self) -> bool {
+        self.bitwise_eq(other)
     }
 
     pub fn data_type(&self) -> DataType {
@@ -350,6 +387,27 @@ impl ScalarValue {
                 dst
             ))),
         }
+    }
+}
+
+/// Borrowed wrapper whose [`PartialEq`], [`Eq`], and [`Hash`] implementations delegate to
+/// [`ScalarValue::bitwise_eq`] and [`ScalarValue::bitwise_hash`].
+#[derive(Clone, Copy, Debug)]
+pub struct BitwiseScalar<'a>(pub &'a ScalarValue);
+
+impl PartialEq for BitwiseScalar<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0.bitwise_eq(other.0)
+    }
+}
+
+impl Eq for BitwiseScalar<'_> {}
+
+impl Hash for BitwiseScalar<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.bitwise_hash(state);
     }
 }
 

@@ -612,3 +612,35 @@ fn vector_storage_identity_distinguishes_slices_nulls_and_constants() {
         None
     );
 }
+
+#[test]
+fn constant_vector_same_value_uses_bitwise_scalar_identity() {
+    let variant = |json| ScalarValue::Variant(goose_ir::variant::parse_json(json).unwrap());
+    let distinct = [
+        ScalarValue::Float32(0.0),
+        ScalarValue::Float32(-0.0),
+        ScalarValue::Float32(f32::from_bits(0x7fc0_0001)),
+        ScalarValue::Float32(f32::from_bits(0xffc0_0001)),
+        ScalarValue::Float64(0.0),
+        ScalarValue::Float64(-0.0),
+        ScalarValue::Float64(f64::from_bits(0x7ff8_0000_0000_0001)),
+        ScalarValue::Float64(f64::from_bits(0x7ff8_0000_0000_0002)),
+        ScalarValue::Decimal128(10, 5, 1),
+        ScalarValue::Decimal128(100, 5, 2),
+        ScalarValue::Decimal128(10, 6, 1),
+        variant("1"),
+        variant("1.0"),
+        ScalarValue::Null(DataType::Int32),
+        ScalarValue::Null(DataType::Int64),
+    ];
+    for (i, a) in distinct.iter().enumerate() {
+        let ca = ConstantVector::new(a.clone(), 1);
+        let ca_other_len = ConstantVector::new(a.clone(), 8);
+        assert!(ca.same_value(&ca_other_len));
+        for (j, b) in distinct.iter().enumerate() {
+            let cb = ConstantVector::new(b.clone(), 4);
+            assert_eq!(ca.same_value(&cb), i == j, "{a:?} vs {b:?}");
+            assert_eq!(ca.same_value(&cb), a.bitwise_eq(b));
+        }
+    }
+}
