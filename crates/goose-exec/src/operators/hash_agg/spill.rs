@@ -23,6 +23,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -42,6 +43,7 @@ use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::memory_pool::spill_partitions;
+use crate::metrics::OperatorMetrics;
 use crate::operators::distinct::SetOp;
 use crate::operators::distinct::SetOperation;
 use crate::operators::hash_agg::DriverAggState;
@@ -147,6 +149,33 @@ fn container_spill_partition_cap(host: &goose_ir::GlobalContext) -> Option<usize
         let raw = (max_writer_share / (16 << 10)).max(2);
         (1usize << raw.ilog2()).clamp(2, 64)
     })
+}
+
+/// Count producer batches before a downstream sink can consume or transform
+/// them. Keep their totals private until every partition and writer succeeds.
+#[derive(Default)]
+struct PendingOutput {
+    rows: AtomicU64,
+    batches: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl PendingOutput {
+    fn record(&self, batch: &RowVector) {
+        if crate::flow::is_active() {
+            self.bytes
+                .fetch_add(batch.decoded_bytes() as u64, Ordering::Relaxed);
+        }
+        self.rows
+            .fetch_add(batch.num_rows as u64, Ordering::Relaxed);
+        self.batches.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn publish(self, metrics: &OperatorMetrics) {
+        metrics.add_rows_out(self.rows.into_inner());
+        metrics.add_batches_out(self.batches.into_inner());
+        metrics.add_output_bytes(self.bytes.into_inner());
+    }
 }
 
 /// Shared coordinator managing radix-partitioned spill files for a single `HashAggExec`.
@@ -360,15 +389,10 @@ impl AggSpillCoordinator {
             "HashAggOutput",
         ));
         let spilling = AtomicBool::new(false);
+        let pending = PendingOutput::default();
         let emit = |batch: RowVector| {
             check_cancelled(cancelled, parent_cancelled)?;
-            if crate::flow::is_active() {
-                self.exec
-                    .metrics
-                    .add_output_bytes(batch.decoded_bytes() as u64);
-            }
-            self.exec.metrics.add_rows_out(batch.num_rows as u64);
-            self.exec.metrics.add_batches_out(1);
+            pending.record(&batch);
             let batch = match completed {
                 Some(sink) => sink(batch)?,
                 None => Some(batch),
@@ -405,7 +429,8 @@ impl AggSpillCoordinator {
         self.exec
             .metrics
             .add_wall_ns(t0.elapsed().as_nanos() as u64);
-        if self.has_spilled() {
+        check_cancelled(cancelled, parent_cancelled)?;
+        let result = if self.has_spilled() {
             let external = self.finalize_spilled(
                 Vec::new(),
                 completed,
@@ -414,10 +439,12 @@ impl AggSpillCoordinator {
                 parent_cancelled,
                 None,
             )?;
-            Ok(BatchStream::concat([output, external]))
+            BatchStream::concat([output, external])
         } else {
-            Ok(output)
-        }
+            output
+        };
+        pending.publish(&self.exec.metrics);
+        Ok(result)
     }
 
     fn open_spill_writer<'a>(
@@ -544,6 +571,7 @@ impl AggSpillCoordinator {
             }
         }
         let count = readers.len();
+        let pending = PendingOutput::default();
         let result = finish_spill_partitions(
             readers,
             self.drivers,
@@ -562,6 +590,7 @@ impl AggSpillCoordinator {
                     reader,
                     SpillReplayCtx {
                         depth: 0,
+                        pending: &pending,
                         packed,
                         parallel,
                         memory_pool: memory_pool.clone(),
@@ -585,6 +614,8 @@ impl AggSpillCoordinator {
                 Ok(PartitionResult::Complete(out.finish()?))
             },
         )?;
+        check_cancelled(cancelled, parent_cancelled)?;
+        pending.publish(&self.exec.metrics);
         self.exec
             .metrics
             .add_wall_ns(t0.elapsed().as_nanos() as u64);
@@ -603,6 +634,7 @@ impl AggSpillCoordinator {
         }
 
         let SpillReplayCtx {
+            pending,
             depth,
             parallel,
             ref memory_pool,
@@ -670,13 +702,7 @@ impl AggSpillCoordinator {
         drop(reader);
         let mut output = |batch: RowVector| {
             check()?;
-            if crate::flow::is_active() {
-                self.exec
-                    .metrics
-                    .add_output_bytes(batch.decoded_bytes() as u64);
-            }
-            self.exec.metrics.add_rows_out(batch.num_rows as u64);
-            self.exec.metrics.add_batches_out(1);
+            pending.record(&batch);
             emit(batch)
         };
         match state {
@@ -709,6 +735,7 @@ impl AggSpillCoordinator {
         emit: &mut EmitPartition<'_>,
     ) -> exn::Result<(), ExecError> {
         let SpillReplayCtx {
+            pending,
             depth: next_depth,
             packed,
             memory_pool,
@@ -805,6 +832,7 @@ impl AggSpillCoordinator {
                         sub_reader,
                         SpillReplayCtx {
                             depth: next_depth,
+                            pending,
                             packed,
                             parallel,
                             memory_pool: memory_pool.clone(),
@@ -832,6 +860,7 @@ impl AggSpillCoordinator {
                     sub_reader,
                     SpillReplayCtx {
                         depth: next_depth,
+                        pending,
                         packed,
                         parallel: false,
                         memory_pool: memory_pool.clone(),
@@ -847,6 +876,7 @@ impl AggSpillCoordinator {
 }
 
 struct SpillReplayCtx<'a> {
+    pending: &'a PendingOutput,
     packed: Option<&'a crate::primitives::pipeline::PackedReplay<'a>>,
     depth: u8,
     parallel: bool,

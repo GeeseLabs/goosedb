@@ -78,6 +78,7 @@ use crate::primitives::open_addr::MIN_TABLE_SLOTS;
 use crate::primitives::open_addr::OpenAddrTable;
 use crate::primitives::open_addr::OpenAddrTable64;
 use crate::primitives::open_addr::OpenAddrTable128;
+use crate::primitives::open_addr::PackedKeys;
 use crate::primitives::scatter_agg::PrimitiveAccSpec;
 use crate::primitives::scatter_agg::TileGroupInput;
 use crate::primitives::scatter_agg::fixed_accumulators;
@@ -569,7 +570,24 @@ struct GroupChunk<'a> {
     len: usize,
 }
 
-impl GroupChunk<'_> {
+impl<'a> GroupChunk<'a> {
+    fn read<K: PackedKey>(
+        keys: &PackedKeys<K>,
+        accs: &'a ColumnarAccs,
+        layout: &KeyPackLayout,
+        first: usize,
+        len: usize,
+    ) -> Self {
+        let nulls = null_group_bitmap(keys.null_group, first, len);
+        let keys = K::unpack_keys(layout, &keys.values[first..first + len], nulls);
+        Self {
+            keys,
+            accs,
+            first,
+            len,
+        }
+    }
+
     fn emit(
         mut self,
         schema: &Arc<Schema>,
@@ -627,14 +645,13 @@ fn visit_groups<K: PackedKey>(
         // Check before unpacking keys or serializing the next accumulator range.
         check()?;
         let len = (ng - start).min(chunk_size);
-        let nulls = null_group_bitmap(table.keys.null_group, start, len);
-        let keys = K::unpack_keys(layout, &table.keys.values[start..start + len], nulls);
-        visit(GroupChunk {
-            keys,
-            accs: &table.accs,
-            first: start,
+        visit(GroupChunk::read(
+            &table.keys,
+            &table.accs,
+            layout,
+            start,
             len,
-        })?;
+        ))?;
         start += len;
     }
     Ok(())

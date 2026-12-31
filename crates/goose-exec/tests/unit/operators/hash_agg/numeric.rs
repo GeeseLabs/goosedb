@@ -1852,6 +1852,197 @@ fn global_output_spills_only_under_pressure() {
 }
 
 #[test]
+fn packed_output_keeps_its_charge_until_the_stream_takes_ownership() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use goose_exec::test_utils::fault::FailAfterNBytes;
+    use goose_exec::test_utils::spill_buffer::SpillableBatchBuffer;
+    use goose_io::DiskSpillRuntime;
+    use goose_io::QuerySpillAccount;
+    use goose_io::SpillCapacityPolicy;
+    use goose_io::SpillFaultHook;
+    use goose_io::SpillGovernor;
+    use goose_ir::ErrorCode::Cancelled;
+    use goose_ir::ErrorCode::MemoryLimitExceeded;
+    use goose_ir::ErrorCode::Overflow;
+    use goose_ir::ErrorCode::QuotaExceeded;
+    use goose_test_kit::fixtures::batches_to_rows;
+    use goose_vector::SpillRuntime;
+
+    enum SealFault {
+        Cancel(Arc<AtomicBool>),
+        ReplayDiskFull,
+    }
+
+    impl SpillFaultHook for SealFault {
+        fn before_flush(&self, path: &std::path::Path) -> std::io::Result<()> {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            match self {
+                Self::Cancel(flag) if name.starts_with("FusedPrimitivesOutput_") => {
+                    flag.store(true, Ordering::Release);
+                }
+                Self::ReplayDiskFull if name.starts_with("HashAggSpillOutput_") => {
+                    return Err(std::io::ErrorKind::StorageFull.into());
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    let groups = 256;
+    let schema = Schema::from_fields([
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Int64, false),
+        Field::new("x", DataType::Int64, false),
+    ])
+    .with_global_ids();
+    let keys = schema.fields[..2].iter().map(col_ref).collect();
+    let mut exprs = vec![count_star(); 12];
+    exprs.push(sum(col_ref(schema.field(2))));
+    let agg = single_aggregate(&schema, keys, &exprs);
+    let input = |overflow| {
+        let mut key: Vec<_> = (0..groups).map(|i| ScalarValue::Int64(i as i64)).collect();
+        key.push(ScalarValue::Int64(0));
+        let mut x = vec![ScalarValue::Int64(1); groups + 1];
+        if overflow {
+            x[0] = ScalarValue::Int64(i64::MAX);
+        }
+        goose_test_kit::fixtures::row_batch(&schema, &[key.clone(), key, x])
+    };
+    let config = goose_exec::ExecutionConfig::default().with_batch_size(64);
+    let catalog = Default::default();
+    let ctx = goose_exec::ExecutionContext::local(&config, &catalog);
+    // Measure the stream with its real vector capacities. The packed keys have
+    // retired by the last batch, but the source accumulators are still live.
+    let probe = FailAfterNBytes::new(1 << 20);
+    let mut output = SpillableBatchBuffer::new(
+        Some(probe.pool()),
+        None,
+        OperatorMetrics::new_arc(),
+        "reference",
+    );
+    let reference = agg.fused_merge(vec![input(false)], &ctx).unwrap();
+    let mut expected = batches_to_rows(&reference);
+    expected.sort_unstable();
+    output.extend(reference).unwrap();
+    let peak = probe.reserved_bytes()
+        + aggregate_plan(&agg, &schema)
+            .unwrap()
+            .accumulator_bytes(groups);
+    drop(output);
+    probe.assert_clean();
+
+    // Group zero overflows on finalization, after another output batch has
+    // already been denied at the exact ingestion limit.
+    let tight = packed_ingest_bytes(&agg, &schema, &input(false));
+    // Deny an earlier batch while the packed keys can still be spilled.
+    let replay = tight.midpoint(peak);
+    let dir = tempfile::tempdir().unwrap();
+    let disk = Arc::new(DiskSpillRuntime::with_governor(
+        dir.path(),
+        Arc::new(SpillGovernor::with_policy(SpillCapacityPolicy::explicit(
+            None, 0,
+        ))),
+        QuerySpillAccount::anonymous(),
+    ));
+    let published = || {
+        let metrics = agg.metrics.snapshot();
+        (metrics.rows_out, metrics.batches_out, metrics.output_bytes)
+    };
+    for (limit, overflow, spill, error) in [
+        (tight, false, false, Some(MemoryLimitExceeded)),
+        (tight, true, false, Some(Overflow)),
+        (peak - 1, false, false, Some(MemoryLimitExceeded)),
+        (peak, false, false, None),
+        (peak - 1, false, true, None),
+        (peak - 1, false, true, Some(Cancelled)),
+        (replay, false, true, Some(QuotaExceeded)),
+        (replay, false, true, None),
+    ] {
+        let before = published();
+        let files = disk.files_created();
+        let budget = FailAfterNBytes::new(limit);
+        let mut ctx = ctx.clone().with_memory_pool(budget.pool());
+        if spill {
+            ctx = ctx.with_spill_runtime(disk.clone());
+        }
+        if error == Some(Cancelled) {
+            let flag = Arc::new(AtomicBool::new(false));
+            disk.governor()
+                .set_fault_hook(Some(Arc::new(SealFault::Cancel(flag.clone()))));
+            ctx = ctx.with_shared_cancelled(flag);
+        } else if error == Some(QuotaExceeded) {
+            disk.governor()
+                .set_fault_hook(Some(Arc::new(SealFault::ReplayDiskFull)));
+        }
+        let result = agg.fused_merge(vec![input(overflow)], &ctx);
+        disk.governor().set_fault_hook(None);
+        if let Some(code) = error {
+            assert_eq!(result.unwrap_err().code, code);
+            assert_eq!(published(), before);
+        } else {
+            let batches = result.unwrap();
+            if !spill {
+                assert_eq!(budget.peak_bytes(), peak);
+            }
+            assert_eq!(disk.files_created() > files, spill);
+            let mut rows = batches_to_rows(&batches);
+            if limit == replay {
+                rows.sort_unstable();
+            } else {
+                assert_eq!(batches.len(), 4);
+            }
+            assert_eq!(rows, expected);
+            let after = published();
+            assert_eq!(after.0 - before.0, groups as u64);
+            assert_eq!(after.1 - before.1, batches.len() as u64);
+        }
+        drop(ctx);
+        budget.assert_clean();
+        assert_eq!(disk.live_bytes(), 0);
+    }
+}
+
+#[test]
+fn skewed_packed_groups_preserve_floating_reduction_order() {
+    use goose_test_kit::fixtures::batches_to_rows;
+    use goose_test_kit::fixtures::row_batch;
+
+    let schema = Schema::from_fields([
+        Field::new("k", DataType::Int64, false),
+        Field::new("x", DataType::Float64, false),
+    ])
+    .with_global_ids();
+    let input = |groups: usize, value| {
+        let keys = (0..groups).map(|i| ScalarValue::Int64(i as i64)).collect();
+        row_batch(&schema, &[keys, vec![ScalarValue::Float64(value); groups]])
+    };
+    // The first two drivers cancel. Combining the positive subtotals
+    // first would overflow to infinity.
+    let inputs = vec![
+        input(1, f64::MAX),
+        input(1, -f64::MAX),
+        input(8193, f64::MAX),
+    ];
+    let config = goose_exec::ExecutionConfig::default().with_num_drivers(3);
+    let catalog = Default::default();
+    let ctx = goose_exec::ExecutionContext::local(&config, &catalog);
+    let x = col_ref(schema.field(1));
+    for (expr, expected) in [(sum(x.clone()), f64::MAX), (avg(x), f64::MAX / 3.0)] {
+        let agg = single_aggregate(&schema, vec![col_ref(schema.field(0))], &[expr]);
+        let rows = batches_to_rows(&agg.fused_merge(inputs.clone(), &ctx).unwrap());
+        assert_eq!(rows.len(), 8193);
+        let shared = rows
+            .iter()
+            .find(|row| row[0] == ScalarValue::Int64(0))
+            .unwrap();
+        assert_eq!(shared[1], ScalarValue::Float64(expected));
+    }
+}
+
+#[test]
 fn high_cardinality_fused_groups_keep_their_packed_budget() {
     use goose_vector::SpillRuntime;
 
@@ -1915,8 +2106,8 @@ fn high_cardinality_fused_groups_keep_their_packed_budget() {
             budget.assert_clean();
             budget.peak_bytes()
         };
-        // The simulator runs one partition at a time. Keep its table and gid
-        // index within a quarter of the sequential merge's peak.
+        // A second driver with only 65 groups should not require rebuilding
+        // the large input while holding every output partition in memory.
         let serial = run(1, false, 32 << 20, None);
         let packed = run(2, false, 32 << 20, None);
         assert!(
@@ -1930,7 +2121,7 @@ fn high_cardinality_fused_groups_keep_their_packed_budget() {
         let dir = tempfile::tempdir().unwrap();
         let disk = Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
         let limit = groups * (width + 1) * size_of::<i64>() * 3;
-        run(1, false, limit, Some(disk.clone()));
+        run(2, false, limit, Some(disk.clone()));
         assert_eq!(disk.files_created(), 0);
     }
 }
@@ -2481,6 +2672,72 @@ fn split_spill_tile_preserves_the_second_half_of_the_validity_bitmap() {
     }
     drop((output, spill));
     assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn packed_output_pressure_cannot_hide_a_sibling_sum_overflow() {
+    use goose_exec::test_utils::fault::FailAfterNBytes;
+    use goose_exec::test_utils::primitives::hash::DEFAULT_HASH_SEED;
+    use goose_exec::test_utils::primitives::hash::hash_mix64;
+    use goose_exec::test_utils::primitives::open_addr::OpenAddrTable64;
+    use goose_ir::ErrorCode::MemoryLimitExceeded;
+    use goose_ir::ErrorCode::Overflow;
+    use goose_test_kit::fixtures::row_batch;
+
+    let _guard = goose_ir::GlobalContext::isolated()
+        .simulation(goose_ir::runtime::SimRuntime::from_seed(7))
+        .build()
+        .enter();
+    let schema = Schema::from_fields([
+        Field::new("k", DataType::Int64, false),
+        Field::new("x", DataType::Int64, false),
+    ])
+    .with_global_ids();
+    let agg = single_aggregate(
+        &schema,
+        vec![col_ref(schema.field(0))],
+        &[count_star(), sum(col_ref(schema.field(1)))],
+    );
+    let config = goose_exec::ExecutionConfig::default()
+        .with_num_drivers(2)
+        .with_batch_size(4096);
+    let catalog = Default::default();
+    let groups = 4200;
+    // Each driver occupies a separate radix partition. Both source tables
+    // and one scratch table fit. A second partition cannot start while
+    // the first retains its output, and the combined table cannot grow.
+    let table = |capacity| {
+        OpenAddrTable64::with_accumulators(8192, &agg.agg_specs, capacity).approx_memory_bytes()
+    };
+    let limit = 2 * table(8192) + 2 * groups * size_of::<u32>() + table(groups);
+    let input = |part: u64, overflow: bool| {
+        let mut keys: Vec<_> = (0..)
+            .filter(|&k| (hash_mix64(k, DEFAULT_HASH_SEED) >> 48) & 1 == part)
+            .take(groups)
+            .map(|k| ScalarValue::Int64(k as i64))
+            .collect();
+        keys.push(keys[0].clone());
+        let mut values = vec![ScalarValue::Int64(1); groups + 1];
+        if overflow {
+            values[0] = ScalarValue::Int64(i64::MAX);
+        }
+        row_batch(&schema, &[keys, values])
+    };
+    for (bad, code) in [
+        (None, MemoryLimitExceeded),
+        (Some(0), Overflow),
+        (Some(1), Overflow),
+    ] {
+        let budget = FailAfterNBytes::new(limit);
+        let ctx =
+            goose_exec::ExecutionContext::local(&config, &catalog).with_memory_pool(budget.pool());
+        let batches = (0..2).map(|p| input(p, bad == Some(p))).collect();
+        let err = agg.fused_merge(batches, &ctx).unwrap_err();
+        assert_eq!(err.code, code, "overflow in partition {bad:?}");
+        assert_eq!(agg.metrics.snapshot().rows_out, 0);
+        drop(ctx);
+        budget.assert_clean();
+    }
 }
 
 /// The merge must admit its full storage while the source table is still live.

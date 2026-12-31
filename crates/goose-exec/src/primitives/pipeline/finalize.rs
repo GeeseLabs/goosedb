@@ -19,9 +19,11 @@ use std::sync::Arc;
 use goose_ir::ErrorCode;
 #[cfg(feature = "test-utils")]
 use goose_ir::Schema;
+#[cfg(feature = "test-utils")]
 use goose_vector::RowVector;
 
 use super::FusedAggPlan;
+use super::GroupChunk;
 use super::GroupedOutput;
 use super::PackedReplay;
 use super::PartialChunks;
@@ -53,7 +55,9 @@ use crate::primitives::open_addr::next_capacity;
 use crate::primitives::radix_scatter::LEVEL1_FANOUT;
 use crate::primitives::radix_scatter::group_partition;
 use crate::spill_buffer::BatchStream;
+use crate::spill_buffer::PrechargedBatch;
 use crate::spill_buffer::SpillableBatchBuffer;
+use crate::spill_buffer::try_precharge_batch;
 
 #[cfg(feature = "test-utils")]
 impl HashAggExec {
@@ -241,8 +245,14 @@ fn merge_groups<K: PackedKey>(
     Ok(())
 }
 
+#[derive(Default)]
+struct GroupedBatches {
+    pending: Vec<PrechargedBatch>,
+    flow_bytes: u64,
+}
+
 enum GroupedMergeResult {
-    Batches(Vec<RowVector>),
+    Batches(GroupedBatches),
     Spilled(BatchStream),
 }
 
@@ -292,7 +302,7 @@ fn merge_grouped_partitions<K: PackedKey>(
     plan: &FusedAggPlan,
     exec: &HashAggExec,
     ctx: &ExecutionContext<'_>,
-) -> exn::Result<Vec<RowVector>, ExecError> {
+) -> exn::Result<GroupedBatches, ExecError> {
     let num_drivers = ctx.config.num_drivers;
     // Aim for a local L2-sized table without subdividing below an output batch.
     let target = exec.local_spill_threshold.max(ctx.config.batch_size.max(1));
@@ -310,48 +320,65 @@ fn merge_grouped_partitions<K: PackedKey>(
         })
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
-    let part_batches = MorselThreadPool::global().map(
-        num_parts,
-        num_drivers,
-        |p| -> exn::Result<Vec<RowVector>, ExecError> {
-            ctx.check_cancelled()?;
-            let part_total: usize = per_src_buckets.iter().map(|b| b[p].len()).sum();
-            if part_total == 0 {
-                return Ok(Vec::new());
-            }
-            let est_groups = part_total.min(1 << 20);
-            let init_slots = merge_slots(MIN_TABLE_SLOTS, est_groups)?;
-            let init_bytes =
-                plan.grouped_bytes(OpenAddrTable::<K>::bytes_for_slots(init_slots), est_groups);
-            let mut merge_res =
-                MemoryReservation::new(ctx.memory_pool.clone(), "FusedPrimitivesMerge");
-            merge_res.try_resize(init_bytes)?;
-            let mut merged =
-                OpenAddrTable::<K>::with_accumulators(init_slots, &plan.agg_specs, est_groups);
-            for ((src, _), buckets) in tables.iter().zip(&per_src_buckets) {
-                merge_groups(
-                    &mut merged,
-                    src,
-                    Some(&buckets[p]),
-                    ctx,
-                    |bytes, capacity| merge_res.try_resize(plan.grouped_bytes(bytes, capacity)),
-                )?;
-            }
-            debug_assert_eq!(merge_res.bytes(), merged.approx_memory_bytes());
-            emit_grouped_batches(&merged, plan, exec, ctx)
-        },
-    );
+    let merge = |p: usize| -> exn::Result<GroupedBatches, ExecError> {
+        ctx.check_cancelled()?;
+        let part_total: usize = per_src_buckets.iter().map(|b| b[p].len()).sum();
+        if part_total == 0 {
+            return Ok(GroupedBatches::default());
+        }
+        let est_groups = part_total.min(1 << 20);
+        let init_slots = merge_slots(MIN_TABLE_SLOTS, est_groups)?;
+        let init_bytes =
+            plan.grouped_bytes(OpenAddrTable::<K>::bytes_for_slots(init_slots), est_groups);
+        let mut merge_res = MemoryReservation::new(ctx.memory_pool.clone(), "FusedPrimitivesMerge");
+        merge_res.try_resize(init_bytes)?;
+        let mut merged =
+            OpenAddrTable::<K>::with_accumulators(init_slots, &plan.agg_specs, est_groups);
+        for ((src, _), buckets) in tables.iter().zip(&per_src_buckets) {
+            merge_groups(
+                &mut merged,
+                src,
+                Some(&buckets[p]),
+                ctx,
+                |bytes, capacity| merge_res.try_resize(plan.grouped_bytes(bytes, capacity)),
+            )?;
+        }
+        debug_assert_eq!(merge_res.bytes(), merged.approx_memory_bytes());
+        emit_grouped_batches(&mut merged, &mut merge_res, plan, exec, ctx, false)
+    };
+    let part_batches = MorselThreadPool::global().map(num_parts, num_drivers, merge);
     // A denial in one partition must not hide a SQL error in another.
-    let mut out = Vec::new();
+    let mut out = GroupedBatches::default();
     let mut denied = None;
-    for part in part_batches {
+    let mut retry = Vec::new();
+    for (p, part) in part_batches.into_iter().enumerate() {
         match part {
-            Ok(batches) => out.extend(batches),
-            Err(err) if err.code == ErrorCode::MemoryLimitExceeded => denied = Some(err),
+            Ok(batches) => {
+                out.pending.extend(batches.pending);
+                out.flow_bytes += batches.flow_bytes;
+            }
+            Err(err) if err.code == ErrorCode::MemoryLimitExceeded => {
+                denied = Some(err);
+                retry.push(p);
+            }
             Err(err) => return Err(err),
         }
     }
-    denied.map_or(Ok(out), Err)
+    let Some(denial) = denied else {
+        return Ok(out);
+    };
+    // A sibling's provisional output can prevent a partition from even
+    // building its table. Check denied partitions in isolation before the
+    // caller tries a larger in-place merge or spills the original inputs.
+    drop(out);
+    for p in retry {
+        if let Err(err) = merge(p)
+            && err.code != ErrorCode::MemoryLimitExceeded
+        {
+            return Err(err);
+        }
+    }
+    Err(denial)
 }
 
 /// Admission is atomic for a whole donor. Once the first tile is merged,
@@ -390,7 +417,21 @@ fn finalize_grouped_tables<K: PackedKey>(
     let total_groups: usize = tables.iter().map(|(t, _)| t.num_groups()).sum();
     let num_drivers = ctx.config.num_drivers.max(1);
 
-    if tables.len() > 1 && num_drivers > 1 && total_groups > 8_192 {
+    // Repartitioning probes every input and holds all sources until output
+    // admission succeeds. Reuse a dominant table when its donors together
+    // have less than one batch of work. Keep the driver order for floating
+    // results since starting with the largest table can change their sum.
+    if num_drivers > 1
+        && total_groups > 8_192
+        && tables.len() > 1
+        && (tables
+            .iter()
+            .all(|(t, _)| total_groups - t.num_groups() >= ctx.config.batch_size.max(1))
+            || exec
+                .agg_specs
+                .iter()
+                .any(|spec| spec.output_type.is_float()))
+    {
         match merge_grouped_partitions(&tables, total_groups, plan, exec, ctx) {
             Ok(batches) => return Ok(GroupedMergeResult::Batches(batches)),
             Err(err) if err.code != ErrorCode::MemoryLimitExceeded => return Err(err),
@@ -408,7 +449,7 @@ fn finalize_grouped_tables<K: PackedKey>(
     // Keep the largest table and its charge through the merge.
     let Some((mut dst, mut charge)) = take_largest(&mut tables, |(table, _)| table.num_groups())
     else {
-        return Ok(GroupedMergeResult::Batches(Vec::new()));
+        return Ok(GroupedMergeResult::Batches(GroupedBatches::default()));
     };
     let mut remaining = tables.into_iter();
     while let Some((src, src_charge)) = remaining.next() {
@@ -435,9 +476,26 @@ fn finalize_grouped_tables<K: PackedKey>(
         charge.try_resize(used)?;
         charge.flush_slack();
     }
-    Ok(GroupedMergeResult::Batches(emit_grouped_batches(
-        &dst, plan, exec, ctx,
-    )?))
+    match emit_grouped_batches(
+        &mut dst,
+        &mut charge,
+        plan,
+        exec,
+        ctx,
+        spill_coord.is_some(),
+    ) {
+        Ok(batches) => Ok(GroupedMergeResult::Batches(batches)),
+        Err(err) => {
+            if err.code == ErrorCode::MemoryLimitExceeded
+                && !dst.keys.values.is_empty()
+                && let Some(spill) = spill_coord
+            {
+                ctx.check_cancelled()?;
+                return spill_grouped_tables(plan, spill, [(dst, charge)], ctx);
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Use packed finalization only for drivers that share a compiled key and state layout.
@@ -568,8 +626,8 @@ pub(crate) fn finalize_aggregate(
     exec.metrics
         .add_wall_ns(plan.host.monotonic_ns().saturating_sub(t0_ns));
 
-    // All driver tables are gone. Charge the single completed stream as
-    // a blocking boundary with headroom for downstream operators.
+    // Only the completed stream must leave headroom for downstream operators.
+    // Speculative output stays charged until this handoff or a failed merge.
     let mut buffer = SpillableBatchBuffer::new(
         ctx.memory_pool.clone(),
         ctx.spill_runtime.clone(),
@@ -579,35 +637,73 @@ pub(crate) fn finalize_aggregate(
     .boundary();
     // A failed partition can discard earlier batches and replay all the original tables.
     // Publish only the output that actually survived the merge.
-    let output_bytes = crate::flow::is_active()
-        .then(|| out_batches.iter().map(|b| b.decoded_bytes() as u64).sum());
-    buffer.extend(out_batches)?;
+    for batch in out_batches.pending {
+        ctx.check_cancelled()?;
+        buffer.push_precharged(batch)?;
+    }
     let stream = buffer.finish()?;
+    // Sealing a spill writer can block after the last push.
+    ctx.check_cancelled()?;
     let metrics = &exec.metrics;
     metrics.add_rows_out(stream.num_rows() as u64);
     metrics.add_batches_out(stream.num_batches() as u64);
-    if let Some(bytes) = output_bytes {
-        metrics.add_output_bytes(bytes);
+    if crate::flow::is_active() {
+        metrics.add_output_bytes(out_batches.flow_bytes);
     }
     Ok(stream)
 }
 
 fn emit_grouped_batches<K: PackedKey>(
-    table: &OpenAddrTable<K>,
+    table: &mut OpenAddrTable<K>,
+    charge: &mut MemoryReservation,
     plan: &FusedAggPlan,
     exec: &HashAggExec,
     ctx: &ExecutionContext<'_>,
-) -> exn::Result<Vec<RowVector>, ExecError> {
-    let mut out = Vec::new();
-    emit_grouped_chunks(
-        table,
-        plan,
-        GroupedOutput::Final(exec, ctx.config.batch_size.max(1)),
-        &|| ctx.check_cancelled(),
-        &mut |batch| {
-            out.push(batch);
-            Ok(())
-        },
-    )?;
+    allow_output_spill: bool,
+) -> exn::Result<GroupedBatches, ExecError> {
+    table.release_index(charge);
+    let layout = plan.key_layout().expect("grouped layout");
+    let size = ctx.config.batch_size.max(1);
+    let groups = table.num_groups();
+    let mut out = GroupedBatches::default();
+    // Emit the short tail first. The last full batch can reuse the packed key
+    // allocation once all keys have been decoded. Keep the columns charged.
+    for first in (0..groups).step_by(size).rev() {
+        ctx.check_cancelled()?;
+        let len = (groups - first).min(size);
+        let chunk = GroupChunk::read(&table.keys, &table.accs, layout, first, len);
+        if first == 0 {
+            table.keys.values = Vec::new();
+            charge.shrink(charge.bytes() - table.accs.approx_memory_bytes());
+            charge.flush_slack();
+        }
+        let batch = chunk.emit(&exec.output_schema, exec.mode.clone())?;
+        if crate::flow::is_active() {
+            out.flow_bytes += batch.decoded_bytes() as u64;
+        }
+        // Only the last batch of a sequential merge can go straight to the
+        // spillable boundary. Every other batch must retain its own lease.
+        match try_precharge_batch(
+            batch,
+            ctx.memory_pool.clone(),
+            "FusedPrimitivesOutput",
+            allow_output_spill && first == 0,
+            None,
+        ) {
+            Ok(batch) => out.pending.push(batch),
+            Err(err) if err.code == ErrorCode::MemoryLimitExceeded => {
+                // The result is still provisional. Check the remaining columns
+                // for SQL errors before retrying or reporting memory pressure.
+                drop(out);
+                for start in (0..first).step_by(size) {
+                    ctx.check_cancelled()?;
+                    table.accs.emit_columns(start, size, exec.mode.clone())?;
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    out.pending.reverse();
     Ok(out)
 }
