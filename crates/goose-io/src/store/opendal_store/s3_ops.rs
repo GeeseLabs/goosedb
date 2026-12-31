@@ -38,6 +38,7 @@ use crate::opendal_store::InvalidateCacheLease;
 use crate::opendal_store::ListedEntry;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::ResolvedTarget;
+use crate::opendal_store::diagnostics::StorageErrorContext;
 use crate::opendal_store::grant_prop;
 use crate::opendal_store::is_oss_endpoint;
 use crate::opendal_store::normalize_etag;
@@ -399,7 +400,7 @@ impl OpenDalObjectStore {
         action: F,
     ) -> exn::Result<T, IoError>
     where
-        F: FnOnce(Operator, ParsedLocation, bool) -> Fut,
+        F: FnOnce(Operator, ParsedLocation, StorageErrorContext) -> Fut,
         Fut: std::future::Future<Output = exn::Result<T, IoError>>,
     {
         self.check_mutation_path(key)?;

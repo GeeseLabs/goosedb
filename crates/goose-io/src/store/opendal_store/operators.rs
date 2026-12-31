@@ -42,6 +42,7 @@ use crate::opendal_store::DEFAULT_IO_TIMEOUT;
 use crate::opendal_store::DEFAULT_OP_TIMEOUT;
 use crate::opendal_store::MAX_CACHED_OPERATORS;
 use crate::opendal_store::OpenDalObjectStore;
+use crate::opendal_store::diagnostics::StorageErrorContext;
 use crate::opendal_store::transport;
 use crate::opendal_store::uri::ParsedLocation;
 use crate::opendal_store::uri::ParsedScheme;
@@ -227,7 +228,7 @@ pub(crate) enum ResolvedTarget {
         Operator,
         ParsedLocation,
         Option<Arc<std::sync::atomic::AtomicBool>>,
-        bool,
+        StorageErrorContext,
     ),
     HttpDirect(String),
 }
@@ -560,9 +561,29 @@ impl OpenDalObjectStore {
             ),
             None => (None, 0, None),
         };
-        let anonymous_s3 = matches!(parsed.scheme, ParsedScheme::S3 { .. })
-            && self.credentials.aws_workload().is_none()
-            && grant_prop(grant, &["s3.access-key-id"]).is_none();
+        let err_ctx = match &parsed.scheme {
+            ParsedScheme::S3 { .. } => {
+                let endpoint = grant_prop(grant, &["s3.endpoint"]);
+                let s3_virtual_host_style = grant_prop(grant, &["s3.path-style-access"])
+                    .map_or_else(
+                        || endpoint.is_some_and(is_oss_endpoint),
+                        |v| v.eq_ignore_ascii_case("false"),
+                    );
+                StorageErrorContext {
+                    anonymous: self.credentials.aws_workload().is_none()
+                        && grant_prop(grant, &["s3.access-key-id"]).is_none(),
+                    custom_s3_endpoint: endpoint.is_some(),
+                    s3_virtual_host_style,
+                }
+            }
+            ParsedScheme::Gcs { .. } => StorageErrorContext {
+                anonymous: grant_prop(grant, &["gcs.oauth2.token"]).is_none()
+                    && grant_prop(grant, &["gcs.credential"]).is_none(),
+                custom_s3_endpoint: false,
+                s3_virtual_host_style: false,
+            },
+            _ => StorageErrorContext::default(),
+        };
         let cache_key = OperatorCacheKey {
             scheme: parsed.scheme.clone(),
             cred_fingerprint,
@@ -573,7 +594,7 @@ impl OpenDalObjectStore {
         };
         if let Some((read_op, write_op)) = cached {
             let op = if for_write { write_op } else { read_op };
-            return Ok(self.scoped_target(op, parsed, expiry, anonymous_s3, request));
+            return Ok(self.scoped_target(op, parsed, expiry, err_ctx, request));
         }
         let pair = self.build_operators(&parsed.scheme, grant, key)?;
         let mut guard = self.operators.lock();
@@ -583,7 +604,7 @@ impl OpenDalObjectStore {
         let (read_op, write_op) = guard.entry(cache_key).or_insert(pair).clone();
         drop(guard);
         let op = if for_write { write_op } else { read_op };
-        Ok(self.scoped_target(op, parsed, expiry, anonymous_s3, request))
+        Ok(self.scoped_target(op, parsed, expiry, err_ctx, request))
     }
 
     fn scoped_target(
@@ -591,11 +612,11 @@ impl OpenDalObjectStore {
         op: Operator,
         parsed: ParsedLocation,
         expiry: Option<i64>,
-        anonymous_s3: bool,
+        err_ctx: StorageErrorContext,
         request: Arc<IoRequestContext>,
     ) -> ResolvedTarget {
         if matches!(parsed.scheme, ParsedScheme::Fs { .. }) {
-            return ResolvedTarget::OpenDal(op, parsed, None, false);
+            return ResolvedTarget::OpenDal(op, parsed, None, StorageErrorContext::default());
         }
         let probe_allowed = matches!(parsed.scheme, ParsedScheme::Http { .. })
             .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
@@ -611,7 +632,7 @@ impl OpenDalObjectStore {
             expiry,
             workload,
         );
-        ResolvedTarget::OpenDal(op, parsed, probe_allowed, anonymous_s3)
+        ResolvedTarget::OpenDal(op, parsed, probe_allowed, err_ctx)
     }
 
     pub(crate) fn scheduled_operator(
@@ -663,9 +684,9 @@ impl OpenDalObjectStore {
         key: &str,
         for_write: bool,
         http_direct_err: impl FnOnce() -> String,
-    ) -> exn::Result<(Operator, ParsedLocation, bool), IoError> {
+    ) -> exn::Result<(Operator, ParsedLocation, StorageErrorContext), IoError> {
         match self.resolve_target_async(key, for_write).await? {
-            ResolvedTarget::OpenDal(op, parsed, _, anonymous_s3) => Ok((op, parsed, anonymous_s3)),
+            ResolvedTarget::OpenDal(op, parsed, _, err_ctx) => Ok((op, parsed, err_ctx)),
             ResolvedTarget::HttpDirect(_) => exn::bail!(IoError::invalid_sql(http_direct_err())),
         }
     }

@@ -215,3 +215,158 @@ async fn oauth_401_stampede_dedup_and_large_expires_in_clamp() {
     assert_eq!(token_issuance.load(Ordering::SeqCst), 2);
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn iceberg_rest_first_run_diagnostics_guide_warehouse_and_token_fixes_without_secrets() {
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+
+    let secret_bearer = "BEARER_TOP_SECRET_99999";
+    let secret_oauth = "OAUTH_CLIENT_SECRET_88888";
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        for _ in 0..5 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+            let (status, body) = if first_line.starts_with("POST /v1/oauth/tokens ") {
+                (
+                    401,
+                    r#"{"error":"invalid_client","error_description":"bad credentials"}"#,
+                )
+            } else if first_line.starts_with("GET /v1/config?warehouse=missing_wh ") {
+                (
+                    404,
+                    r#"{"error":{"message":"Warehouse not found","type":"NoSuchWarehouseException","code":404}}"#,
+                )
+            } else if first_line.starts_with("GET /v1/config ") {
+                if req.contains("Authorization: Bearer ") {
+                    (
+                        403,
+                        r#"{"error":{"message":"Forbidden","type":"ForbiddenException","code":403}}"#,
+                    )
+                } else if req.contains("X-Test-Need-Wh") {
+                    (
+                        400,
+                        r#"{"error":{"message":"Missing warehouse","type":"BadRequestException","code":400}}"#,
+                    )
+                } else {
+                    (
+                        401,
+                        r#"{"error":{"message":"Unauthorized","type":"NotAuthorizedException","code":401}}"#,
+                    )
+                }
+            } else {
+                (404, r#"{"error":{"message":"not found"}}"#)
+            };
+            let resp = format!(
+                "HTTP/1.1 {status} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.shutdown().await.unwrap();
+        }
+    });
+
+    // 1. Unauthenticated 401 -> guides configuring `[auth.<name>]` and `auth = "<name>"`.
+    let anon = IcebergRestClient::new(format!("http://{addr}"));
+    let anon_err = anon.get_config().await.unwrap_err();
+    assert_eq!(anon_err.code, goose_ir::ErrorCode::AuthRequired);
+    assert!(
+        anon_err.message.contains("[auth.<name>]")
+            && anon_err.message.contains("type = \"bearer\"")
+            && anon_err.message.contains("auth = \"<name>\""),
+        "{}",
+        anon_err.message
+    );
+
+    // 2. Bearer 403 -> names `token` / `token_file` / `GOOSE_TOKEN` and never echoes bearer secret.
+    let bearer = IcebergRestClient::new(format!("http://{addr}")).with_bearer_token(secret_bearer);
+    let bearer_err = bearer.get_config().await.unwrap_err();
+    assert_eq!(bearer_err.code, goose_ir::ErrorCode::AuthRequired);
+    assert!(
+        bearer_err.message.contains("token_file")
+            && bearer_err.message.contains("GOOSE_TOKEN")
+            && !bearer_err.message.contains(secret_bearer),
+        "{}",
+        bearer_err.message
+    );
+
+    // 3. OAuth2 token endpoint 401 -> names `token_url` / `client_id` / `client_secret` and never
+    //    echoes secret.
+    let oauth = IcebergRestClient::new(format!("http://{addr}")).with_oauth_client_credentials(
+        "demo-client",
+        secret_oauth,
+        Some("catalog".into()),
+    );
+    let oauth_err = oauth.get_config().await.unwrap_err();
+    assert_eq!(oauth_err.code, goose_ir::ErrorCode::AuthRequired);
+    assert!(
+        oauth_err.message.contains("token_url")
+            && oauth_err.message.contains("client_id")
+            && oauth_err.message.contains("client_secret")
+            && !oauth_err.message.contains(secret_oauth),
+        "{}",
+        oauth_err.message
+    );
+
+    // 4. `/v1/config` 404 with wrong warehouse -> guides verifying `warehouse`, `uri`, `prefix`.
+    let bad_wh = IcebergRestClient::new(format!("http://{addr}")).with_warehouse("missing_wh");
+    let bad_wh_err = bad_wh.get_config().await.unwrap_err();
+    assert_eq!(bad_wh_err.code, goose_ir::ErrorCode::TableNotFound);
+    assert!(
+        bad_wh_err.message.contains("warehouse")
+            && bad_wh_err.message.contains("[catalogs.<name>]"),
+        "{}",
+        bad_wh_err.message
+    );
+
+    // 5. Missing warehouse on `/v1/config` 400 (second listener to keep request count
+    //    deterministic).
+    let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = l2.local_addr().unwrap();
+    let s2 = tokio::spawn(async move {
+        let (mut sock, _) = l2.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let _ = sock.read(&mut buf).await.unwrap();
+        let body = r#"{"error":{"message":"warehouse parameter is required","type":"BadRequestException","code":400}}"#;
+        let resp = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        sock.shutdown().await.unwrap();
+    });
+    let no_wh = IcebergRestClient::new(format!("http://{addr2}"));
+    let no_wh_err = no_wh.get_config().await.unwrap_err();
+    assert!(
+        no_wh_err.message.contains("warehouse = \"<name-or-uri>\"")
+            && no_wh_err.message.contains("[catalogs.<name>]"),
+        "{}",
+        no_wh_err.message
+    );
+    s2.await.unwrap();
+
+    // Unblock the 5th accept in `server` cleanly.
+    let _ = IcebergRestClient::new(format!("http://{addr}"))
+        .get_config()
+        .await;
+    server.await.unwrap();
+
+    // 6. Missing bearer token file -> guides checking `token_file` / `GOOSE_TOKEN_FILE`.
+    let missing_file = IcebergRestClient::new("http://127.0.0.1:1").with_auth(
+        RestCatalogAuth::BearerFile(std::path::PathBuf::from("/nonexistent/goose/catalog.token")),
+    );
+    let file_err = missing_file.get_config().await.unwrap_err();
+    assert_eq!(file_err.code, goose_ir::ErrorCode::AuthRequired);
+    assert!(
+        file_err.message.contains("token_file") && file_err.message.contains("GOOSE_TOKEN_FILE"),
+        "{}",
+        file_err.message
+    );
+}

@@ -1455,3 +1455,228 @@ fn finish_version_hash_normalizes_quoted_and_weak_etags() {
     assert_eq!(finish_version_hash(1024, Some("\"\""), None, None), None);
     assert_eq!(finish_version_hash(1024, Some("W/\"\""), None, None), None);
 }
+
+#[test]
+fn cloud_storage_first_run_diagnostics_cover_auth_redirect_path_addressing_and_gcs_without_secrets()
+{
+    use std::io::BufReader;
+    use std::io::Write;
+
+    let secret_key = "SUPER_SECRET_AWS_KEY_VALUE_DO_NOT_ECHO";
+    let gcs_secret_token = "SUPER_SECRET_GCS_TOKEN_DO_NOT_ECHO";
+
+    // 1. S3/R2 authenticated 403 SignatureDoesNotMatch + 301 PermanentRedirect +
+    //    AuthorizationHeaderMalformed (expecting 'us-west-2') via mock HTTP server.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let responses = [
+            (
+                "403 Forbidden",
+                "application/xml",
+                "<Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match.</Message><AccessKeyId>AKIA_SECRET</AccessKeyId></Error>",
+            ),
+            (
+                "301 Moved Permanently",
+                "application/xml",
+                "<Error><Code>PermanentRedirect</Code><Message>The bucket you are attempting to access must be addressed using the specified endpoint.</Message></Error>",
+            ),
+            (
+                "400 Bad Request",
+                "application/xml",
+                "<Error><Code>AuthorizationHeaderMalformed</Code><Message>The authorization header is malformed; the region 'us-east-1' is wrong; expecting 'us-west-2'</Message></Error>",
+            ),
+            (
+                "404 Not Found",
+                "application/xml",
+                "<Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message></Error>",
+            ),
+        ];
+        for (status, content_type, body) in responses {
+            let (mut socket, _) = listener.accept().unwrap();
+            let _ = read_headers(&mut BufReader::new(&socket));
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+
+    let make_s3 = |ep: &str, path_style: &str| {
+        let creds = StorageCredentials::from_properties(
+            "s3://fixture-bucket",
+            HashMap::from([
+                ("s3.endpoint".into(), ep.to_owned()),
+                ("s3.region".into(), "us-east-1".into()),
+                ("s3.access-key-id".into(), "AKIA_TEST".into()),
+                ("s3.secret-access-key".into(), secret_key.to_owned()),
+                ("s3.path-style-access".into(), path_style.to_owned()),
+            ]),
+        )
+        .unwrap();
+        OpenDalObjectStore::with_credentials(creds)
+    };
+
+    // (a) Authenticated 403 -> names Goosefile [auth.<name>] keys and AWS env vars, never echoes
+    // secret.
+    let s3_auth = make_s3(&endpoint, "true");
+    let auth_err =
+        goose_io::run_io(
+            async move { s3_auth.read_all("s3://fixture-bucket/orders.parquet").await },
+        )
+        .unwrap_err();
+    assert_eq!(auth_err.code, ErrorCode::AuthRequired);
+    assert!(
+        auth_err.message.contains("access_key_id")
+            && auth_err.message.contains("secret_access_key")
+            && auth_err.message.contains("AWS_ACCESS_KEY_ID")
+            && auth_err.message.contains("AWS_REGION")
+            && !auth_err.message.contains(secret_key)
+            && !auth_err.message.contains("AKIA_SECRET"),
+        "{}",
+        auth_err.message
+    );
+
+    // (b) 301 PermanentRedirect -> names region/endpoint keys & AWS_REGION / AWS_ENDPOINT_URL.
+    let s3_redirect = make_s3(&endpoint, "true");
+    let redirect_err = goose_io::run_io(async move {
+        s3_redirect
+            .read_all("s3://fixture-bucket/orders.parquet")
+            .await
+    })
+    .unwrap_err();
+    assert!(
+        redirect_err.message.contains("region")
+            && redirect_err.message.contains("endpoint")
+            && redirect_err.message.contains("AWS_REGION")
+            && redirect_err.message.contains("AWS_ENDPOINT_URL")
+            && !redirect_err.message.contains(secret_key),
+        "{}",
+        redirect_err.message
+    );
+
+    // (c) AuthorizationHeaderMalformed with expecting 'us-west-2' -> extracts exact expected
+    // region.
+    let s3_region = make_s3(&endpoint, "true");
+    let region_err = goose_io::run_io(async move {
+        s3_region
+            .read_all("s3://fixture-bucket/orders.parquet")
+            .await
+    })
+    .unwrap_err();
+    assert_eq!(region_err.code, ErrorCode::AuthRequired);
+    assert!(
+        region_err.message.contains("region = \"us-west-2\"")
+            && region_err.message.contains("AWS_REGION=us-west-2")
+            && !region_err.message.contains(secret_key),
+        "{}",
+        region_err.message
+    );
+
+    // (d) Custom S3 endpoint with virtual-host addressing failing -> recommends `url_style =
+    // "path"`. Use 127.0.0.1 loopback directly with path_style="false" via synthetic context
+    // test + live custom endpoint.
+    let s3_vhost = make_s3(&endpoint, "true");
+    let vhost_not_found = goose_io::run_io(async move {
+        s3_vhost
+            .read_all("s3://fixture-bucket/orders.parquet")
+            .await
+    })
+    .unwrap_err();
+    assert_eq!(vhost_not_found.code, ErrorCode::TableNotFound);
+    assert!(
+        !vhost_not_found.message.contains("url_style = \"path\""),
+        "path-addressed endpoint should not print virtual-host hint: {}",
+        vhost_not_found.message
+    );
+    server.join().unwrap();
+
+    // Custom S3 endpoint with `s3.path-style-access = "false"` triggers DNS/host failure on
+    // `fixture-bucket.127.0.0.1`, which must surface the `url_style = "path"` hint!
+    let vhost_store = make_s3("http://127.0.0.1:1", "false");
+    let vhost_err = goose_io::run_io(async move {
+        vhost_store
+            .read_all("s3://fixture-bucket/orders.parquet")
+            .await
+    })
+    .unwrap_err();
+    assert!(
+        vhost_err.message.contains("url_style = \"path\"")
+            && vhost_err.message.contains("s3.path-style-access")
+            && !vhost_err.message.contains(secret_key),
+        "{}",
+        vhost_err.message
+    );
+
+    // 2. GCS anonymous 401 and authenticated 403 via mock GCS HTTP server.
+    let gcs_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gcs_endpoint = format!("http://{}", gcs_listener.local_addr().unwrap());
+    let gcs_server = std::thread::spawn(move || {
+        let responses = [
+            (
+                "401 Unauthorized",
+                r#"{"error":{"code":401,"message":"Anonymous caller does not have storage.objects.get access"}}"#,
+            ),
+            (
+                "403 Forbidden",
+                r#"{"error":{"code":403,"message":"Caller does not have storage.objects.get access"}}"#,
+            ),
+        ];
+        for (status, body) in responses {
+            let (mut socket, _) = gcs_listener.accept().unwrap();
+            let _ = read_headers(&mut BufReader::new(&socket));
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+
+    let gcs_anon_creds = StorageCredentials::from_properties(
+        "gs://gcs-bucket",
+        HashMap::from([("gcs.service.host".into(), gcs_endpoint.clone())]),
+    )
+    .unwrap();
+    let gcs_anon = OpenDalObjectStore::with_credentials(gcs_anon_creds);
+    let gcs_anon_err =
+        goose_io::run_io(async move { gcs_anon.read_all("gs://gcs-bucket/data.parquet").await })
+            .unwrap_err();
+    assert_eq!(gcs_anon_err.code, ErrorCode::AuthRequired);
+    assert!(
+        gcs_anon_err
+            .message
+            .contains("GOOGLE_APPLICATION_CREDENTIALS")
+            && gcs_anon_err.message.contains("type = \"gcs\"")
+            && gcs_anon_err.message.contains("credential_file"),
+        "{}",
+        gcs_anon_err.message
+    );
+
+    let gcs_auth_creds = StorageCredentials::from_properties(
+        "gs://gcs-bucket",
+        HashMap::from([
+            ("gcs.service.host".into(), gcs_endpoint),
+            ("gcs.oauth2.token".into(), gcs_secret_token.to_owned()),
+        ]),
+    )
+    .unwrap();
+    let gcs_auth = OpenDalObjectStore::with_credentials(gcs_auth_creds);
+    let gcs_auth_err =
+        goose_io::run_io(async move { gcs_auth.read_all("gs://gcs-bucket/data.parquet").await })
+            .unwrap_err();
+    assert_eq!(gcs_auth_err.code, ErrorCode::AuthRequired);
+    assert!(
+        gcs_auth_err
+            .message
+            .contains("GOOGLE_APPLICATION_CREDENTIALS")
+            && gcs_auth_err.message.contains("credential_file")
+            && !gcs_auth_err.message.contains(gcs_secret_token),
+        "{}",
+        gcs_auth_err.message
+    );
+    gcs_server.join().unwrap();
+}

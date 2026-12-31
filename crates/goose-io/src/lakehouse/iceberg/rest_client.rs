@@ -248,7 +248,12 @@ impl IcebergRestClient {
             )
             .map_err(|err| {
                 let code = crate::iceberg::s3_cas_catalog::store_kind_to_error_code(err.kind());
-                exn::Exn::new(IoError::new(code, err.message()))
+                let msg = format!(
+                    "{} {}",
+                    err.message(),
+                    oauth_token_remediation_hint(resp.status)
+                );
+                exn::Exn::new(IoError::new(code, msg))
             })?;
             let expires_at = parsed
                 .effective_ttl
@@ -347,9 +352,20 @@ impl IcebergRestClient {
                     message.push_str(": ");
                     message.push_str(&redacted);
                 }
+                let error_type = iceberg_error_type(&resp.body);
+                if let Some(hint) = iceberg_rest_remediation_hint(
+                    resp.status,
+                    path,
+                    self.auth.as_ref(),
+                    self.warehouse.as_deref(),
+                    error_type.as_deref(),
+                ) {
+                    message.push(' ');
+                    message.push_str(hint);
+                }
                 let detail = RestErrorDetail {
                     status: resp.status,
-                    error_type: iceberg_error_type(&resp.body),
+                    error_type,
                 };
                 return Err(exn::Exn::new(detail).raise(IoError::new(code, message)));
             }
@@ -827,15 +843,77 @@ fn invalid_view(error: CatalogStoreError) -> IoError {
     IoError::invalid_sql(format!("Invalid Iceberg view: {error}"))
 }
 
+fn oauth_token_remediation_hint(status: u16) -> &'static str {
+    if matches!(status, 400 | 401 | 403) {
+        "Hint: verify [auth.<name>] (`type = \"oauth2\"`) `token_url`, `client_id`, `client_secret`, `scope`, and `audience` in Goosefile.toml."
+    } else {
+        "Hint: verify `token_url` in [auth.<name>] (`type = \"oauth2\"`) and catalog `uri` under [catalogs.<name>] in Goosefile.toml."
+    }
+}
+
+/// Single authoritative first-run remediation hint for Iceberg REST catalog HTTP errors.
+/// Names exact Goosefile keys and environment variables and never echoes any credential value.
+fn iceberg_rest_remediation_hint(
+    status: u16,
+    path: &str,
+    auth: &RestCatalogAuth,
+    warehouse: Option<&str>,
+    error_type: Option<&str>,
+) -> Option<&'static str> {
+    if matches!(status, 401 | 403)
+        || matches!(
+            error_type,
+            Some("NotAuthorizedException" | "ForbiddenException")
+        )
+    {
+        return Some(match auth {
+            RestCatalogAuth::None => {
+                "Hint: catalog rejected an unauthenticated request. Configure [auth.<name>] (`type = \"bearer\"` with `token`, `type = \"oauth2\"` with `client_id`/`client_secret`/`token_url`, or `type = \"aws_chain\"` with `sigv4_service`/`sigv4_region`) and set `auth = \"<name>\"` under [catalogs.<name>] in Goosefile.toml."
+            }
+            RestCatalogAuth::Bearer(_) | RestCatalogAuth::BearerFile(_) => {
+                "Hint: verify the bearer credential in [auth.<name>] (`token` or `token_file`, for example via `{ env = \"GOOSE_TOKEN\" }`) and confirm it has access to this catalog and warehouse."
+            }
+            RestCatalogAuth::OAuth2(_) => {
+                "Hint: verify [auth.<name>] (`type = \"oauth2\"`) `client_id`, `client_secret`, `token_url`, `scope`, and `audience` in Goosefile.toml, and confirm permissions on this warehouse."
+            }
+            RestCatalogAuth::SigV4(_) => {
+                "Hint: verify AWS credentials (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_REGION or IAM role) and [catalogs.<name>] `sigv4_region` / `sigv4_service` permissions."
+            }
+        });
+    }
+    let normalized_path = path.trim_start_matches('/');
+    let is_config_endpoint =
+        normalized_path == "v1/config" || normalized_path.starts_with("v1/config?");
+    let is_warehouse_error = matches!(
+        error_type,
+        Some("NoSuchWarehouseException" | "NoSuchCatalogException")
+    );
+    if is_warehouse_error || (is_config_endpoint && matches!(status, 400 | 404)) {
+        return Some(if warehouse.is_none() {
+            "Hint: this Iceberg REST catalog may require a warehouse identifier; set `warehouse = \"<name-or-uri>\"` and verify `uri` under [catalogs.<name>] in Goosefile.toml."
+        } else {
+            "Hint: verify `warehouse`, `uri`, and optional `prefix` under [catalogs.<name>] in Goosefile.toml match a warehouse registered on the Iceberg REST server."
+        });
+    }
+    None
+}
+
 fn read_bearer_file(path: &std::path::Path) -> exn::Result<String, IoError> {
-    let file = std::fs::File::open(path)
-        .map_err(|_| IoError::auth_required("Cannot open catalog token file"))?;
+    let file = std::fs::File::open(path).map_err(|_| {
+        IoError::auth_required(
+            "Cannot open catalog token file; check `token_file` in [auth.<name>] (or GOOSE_TOKEN_FILE) and ensure the file is readable",
+        )
+    })?;
     let mut token = String::new();
-    file.take((64 << 10) + 1)
-        .read_to_string(&mut token)
-        .map_err(|_| IoError::auth_required("Cannot read catalog token file"))?;
+    file.take((64 << 10) + 1).read_to_string(&mut token).map_err(|_| {
+        IoError::auth_required(
+            "Cannot read catalog token file; check `token_file` in [auth.<name>] (or GOOSE_TOKEN_FILE)",
+        )
+    })?;
     if token.len() > 64 << 10 || token.trim().is_empty() {
-        exn::bail!(IoError::auth_required("Invalid catalog token file"));
+        exn::bail!(IoError::auth_required(
+            "Invalid catalog token file; check `token_file` in [auth.<name>] (or GOOSE_TOKEN_FILE) and ensure it contains a non-empty token"
+        ));
     }
     Ok(token.trim().to_owned())
 }
