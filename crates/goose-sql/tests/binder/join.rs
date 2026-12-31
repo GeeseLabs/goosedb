@@ -385,3 +385,250 @@ fn invalid_join_constraints_report_stable_errors() {
         assert!(error.message.starts_with(message), "{sql}: {error:?}");
     }
 }
+
+#[test]
+fn lateral_and_correlated_series_table_functions_lower_via_unnest_with_bigint_outputs() {
+    for (sql, expected_cols, expect_outer_on, expect_filter_above) in [
+        (
+            "SELECT t.a, e FROM t, LATERAL generate_series(0, t.a + 1) e(e)",
+            vec![("a", DataType::Int64), ("e", DataType::Int64)],
+            false,
+            false,
+        ),
+        (
+            "SELECT t.a, e FROM t, generate_series(0, t.c + 1) e(e)",
+            vec![("a", DataType::Int64), ("e", DataType::Int64)],
+            false,
+            false,
+        ),
+        (
+            "SELECT t.a, g.v FROM t CROSS JOIN LATERAL generate_series(1, t.a) AS g(v)",
+            vec![("a", DataType::Int64), ("v", DataType::Int64)],
+            false,
+            false,
+        ),
+        (
+            "SELECT t.a, r.v FROM t JOIN LATERAL range(0, t.a) AS r(v) ON v > 0",
+            vec![("a", DataType::Int64), ("v", DataType::Int64)],
+            false,
+            true,
+        ),
+        (
+            "SELECT t.a, g.v FROM t LEFT JOIN LATERAL generate_series(1, t.a) AS g(v) ON TRUE",
+            vec![("a", DataType::Int64), ("v", DataType::Int64)],
+            true,
+            false,
+        ),
+        (
+            "SELECT t.a, g.v FROM t LEFT JOIN LATERAL range(0, t.a, 2) g(v) ON g.v < t.c",
+            vec![("a", DataType::Int64), ("v", DataType::Int64)],
+            true,
+            false,
+        ),
+        (
+            "SELECT t.a, g.v, g.ord FROM t LEFT JOIN LATERAL range(0, t.a, 2) WITH ORDINALITY g(v, ord) ON g.v < t.c",
+            vec![
+                ("a", DataType::Int64),
+                ("v", DataType::Int64),
+                ("ord", DataType::Int64),
+            ],
+            true,
+            false,
+        ),
+        (
+            "SELECT t.a, generate_series FROM t, LATERAL generate_series(t.a)",
+            vec![("a", DataType::Int64), ("generate_series", DataType::Int64)],
+            false,
+            false,
+        ),
+        (
+            "SELECT t.a, range FROM t, LATERAL range(t.a)",
+            vec![("a", DataType::Int64), ("range", DataType::Int64)],
+            false,
+            false,
+        ),
+        (
+            "SELECT t.a, g.v FROM t, LATERAL generate_series(1, 3) AS g(v)",
+            vec![("a", DataType::Int64), ("v", DataType::Int64)],
+            false,
+            false,
+        ),
+        (
+            "SELECT t.a, g.v FROM t LEFT JOIN LATERAL generate_series(1, NULL) AS g(v) ON TRUE",
+            vec![("a", DataType::Int64), ("v", DataType::Int64)],
+            true,
+            false,
+        ),
+        (
+            "SELECT t.a, e, u.k FROM t, LATERAL generate_series(0, t.a + 1) e(e), u WHERE t.a = u.k AND u.k != e",
+            vec![
+                ("a", DataType::Int64),
+                ("e", DataType::Int64),
+                ("k", DataType::Int64),
+            ],
+            false,
+            true,
+        ),
+        (
+            "SELECT w.a, e.e, u.k FROM w, LATERAL generate_series(0, w.a + 1) e(e), u WHERE w.a = u.k AND u.k != e.e",
+            vec![
+                ("a", DataType::Int32),
+                ("e", DataType::Int64),
+                ("k", DataType::Int64),
+            ],
+            false,
+            true,
+        ),
+        (
+            "SELECT * FROM LATERAL generate_series(1, 3) g(v)",
+            vec![("v", DataType::Int64)],
+            false,
+            false,
+        ),
+        (
+            "SELECT * FROM generate_series(1, 3) WITH ORDINALITY g(v, ord)",
+            vec![("v", DataType::Int64), ("ord", DataType::Int64)],
+            false,
+            false,
+        ),
+    ] {
+        let plan = bind(sql);
+        plan.verify(goose_ir::verify::Phase::Bound)
+            .unwrap_or_else(|e| panic!("{sql}: plan verify failed: {e:?}"));
+        let schema = plan.schema();
+        let actual: Vec<(&str, DataType)> = schema
+            .fields
+            .iter()
+            .map(|f| (f.name.as_str(), f.data_type.clone()))
+            .collect();
+        assert_eq!(actual, expected_cols, "{sql}");
+
+        let unnest = find_plan(&plan, &|p| matches!(p, LogicalPlan::Unnest { .. }))
+            .unwrap_or_else(|| panic!("{sql}: expected LogicalPlan::Unnest in {plan:?}"));
+        let LogicalPlan::Unnest { outer_on, .. } = unnest else {
+            unreachable!()
+        };
+        assert_eq!(outer_on.is_some(), expect_outer_on, "{sql}");
+        if expect_filter_above {
+            assert!(
+                find_plan(&plan, &|p| matches!(p, LogicalPlan::Filter { .. })).is_some(),
+                "{sql}: expected LogicalPlan::Filter"
+            );
+        }
+    }
+
+    // Correlated series table function inside a scalar subquery lowers to Unnest over outer column.
+    let sub_plan = bind("SELECT (SELECT COUNT(*) FROM generate_series(1, t.a) g(v)) AS cnt FROM t");
+    sub_plan
+        .verify(goose_ir::verify::Phase::Bound)
+        .unwrap_or_else(|e| panic!("scalar subquery plan verify failed: {e:?}"));
+    let LogicalPlan::Project { exprs, .. } = &sub_plan else {
+        panic!("expected root Project");
+    };
+    let Expr::ScalarSubquery(inner) = &exprs[0] else {
+        panic!("expected ScalarSubquery");
+    };
+    assert!(
+        find_plan(inner, &|p| matches!(p, LogicalPlan::Unnest { .. })).is_some(),
+        "expected Unnest inside scalar subquery"
+    );
+}
+
+#[test]
+fn lateral_table_function_negative_guards_report_structured_errors() {
+    for (sql, code, needle) in [
+        (
+            "SELECT * FROM t RIGHT JOIN LATERAL generate_series(0, t.a) g(v) ON TRUE",
+            ErrorCode::InvalidSql,
+            "LATERAL requires a CROSS, INNER, or LEFT join",
+        ),
+        (
+            "SELECT * FROM t FULL JOIN LATERAL generate_series(0, t.a) g(v) ON TRUE",
+            ErrorCode::InvalidSql,
+            "LATERAL requires a CROSS, INNER, or LEFT join",
+        ),
+        (
+            "SELECT * FROM t RIGHT JOIN LATERAL range(1, 3) g(v) ON TRUE",
+            ErrorCode::InvalidSql,
+            "LATERAL requires a CROSS, INNER, or LEFT join",
+        ),
+        (
+            "SELECT * FROM t RIGHT JOIN generate_series(0, t.a) g(v) ON TRUE",
+            ErrorCode::InvalidSql,
+            "LATERAL requires a CROSS, INNER, or LEFT join",
+        ),
+        (
+            "SELECT * FROM t FULL JOIN range(0, t.a) g(v) ON TRUE",
+            ErrorCode::InvalidSql,
+            "LATERAL requires a CROSS, INNER, or LEFT join",
+        ),
+        (
+            "SELECT * FROM t JOIN LATERAL generate_series(0, t.a) g(a) USING (a)",
+            ErrorCode::InvalidSql,
+            "LATERAL table functions require ON rather than USING or NATURAL",
+        ),
+        (
+            "SELECT * FROM t NATURAL JOIN LATERAL generate_series(0, t.a) g(a)",
+            ErrorCode::InvalidSql,
+            "LATERAL table functions require ON rather than USING or NATURAL",
+        ),
+        (
+            "SELECT * FROM t ASOF JOIN LATERAL generate_series(0, t.a) g(v) ON t.a >= g.v",
+            ErrorCode::InvalidSql,
+            "LATERAL requires a CROSS, INNER, or LEFT join",
+        ),
+        (
+            "SELECT * FROM t, LATERAL read_parquet('a.parquet') p",
+            ErrorCode::InvalidSql,
+            "LATERAL is not supported for table function 'read_parquet'",
+        ),
+        (
+            "SELECT * FROM t, LATERAL unknown_fn(t.a) u",
+            ErrorCode::InvalidSql,
+            "LATERAL is not supported for table function 'unknown_fn'",
+        ),
+        (
+            "SELECT * FROM read_parquet('a.parquet') WITH ORDINALITY p",
+            ErrorCode::InvalidSql,
+            "WITH ORDINALITY is not supported for table function 'read_parquet'",
+        ),
+        (
+            "SELECT * FROM t, LATERAL generate_series(1, t.a, 0) g(v)",
+            ErrorCode::InvalidSql,
+            "Range step must be nonzero",
+        ),
+        (
+            "SELECT * FROM t, LATERAL generate_series(1, t.b) g(v)",
+            ErrorCode::TypeMismatch,
+            "GENERATE_SERIES expects integer arguments",
+        ),
+        (
+            "SELECT * FROM t, LATERAL generate_series(1, t.a) AT (VERSION => 1) g(v)",
+            ErrorCode::InvalidSql,
+            "does not support time travel (AT)",
+        ),
+        (
+            "SELECT * FROM t, LATERAL generate_series(1, t.a) g(v) TABLESAMPLE (50 PERCENT)",
+            ErrorCode::InvalidSql,
+            "TABLESAMPLE is not supported on LATERAL table functions",
+        ),
+        (
+            "SELECT * FROM t, LATERAL generate_series(1, t.a) g(a, b)",
+            ErrorCode::InvalidSql,
+            "but the relation has 1",
+        ),
+        (
+            "SELECT * FROM t, LATERAL generate_series(1, MAX(t.a)) g(v)",
+            ErrorCode::InvalidSql,
+            "cannot use aggregate, window or grouping functions",
+        ),
+    ] {
+        let error = bind_error(sql);
+        assert_eq!(error.code, code, "{sql}: {error:?}");
+        assert!(
+            error.message.contains(needle),
+            "{sql}: expected `{needle}`, got `{}`",
+            error.message
+        );
+    }
+}

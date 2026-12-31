@@ -15,14 +15,17 @@
 use std::collections::HashSet;
 
 use goose_ir::DataType;
+use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
+use goose_ir::UntypedExpr;
 
 use crate::binder::InsertCsvHint;
 use crate::binder::SqlBinder;
 use crate::binder::expr::SelectAliases;
 use crate::binder::expr::bind_data_type;
+use crate::binder::query::reject_unnest;
 use crate::binder::scan::IcebergMetadataTable;
 use crate::binder::scan::ScanFileFormat;
 use crate::binder::scan::TableFunctionSpec;
@@ -32,10 +35,12 @@ use crate::binder::scan::supports_bool_file_option;
 use crate::binder::scan::validate_sample_size;
 use crate::binder::scan::validate_single_byte_option;
 use crate::binder::scope::BindScope;
+use crate::binder::scope::ident_parts;
 use crate::error::SqlError;
 use crate::syntax::ast;
 use crate::syntax::ast::Expr as SqlExpr;
 use crate::syntax::ast::ExprKind;
+use crate::syntax::ast::TableFactor;
 use crate::syntax::ast::Value;
 
 /// One built-in table function and its accepted call shapes.
@@ -122,7 +127,223 @@ pub const TABLE_FUNCTIONS: &[TableFunctionSignature] = &[
     },
 ];
 
+pub(crate) struct SeriesTableFn<'a> {
+    pub(crate) lateral: bool,
+    pub(crate) kind: &'static str,
+    pub(crate) args: &'a [ast::FunctionArg],
+    pub(crate) with_ordinality: bool,
+    pub(crate) version: Option<&'a ast::TableVersion>,
+    pub(crate) alias: Option<&'a ast::TableAlias>,
+    pub(crate) sample: Option<&'a ast::TableSample>,
+    pub(crate) span: Option<goose_parser::SourceSpan>,
+}
+
+pub(crate) enum PreparedSeries {
+    ConstantRange,
+    Unnest {
+        expr: goose_ir::Expr,
+        uses_left: bool,
+    },
+}
+
+pub(crate) fn series_table_function(factor: &TableFactor) -> Option<SeriesTableFn<'_>> {
+    let TableFactor::Table {
+        lateral,
+        name,
+        args: Some(args),
+        with_ordinality,
+        version,
+        alias,
+        sample,
+    } = factor
+    else {
+        return None;
+    };
+    let parts = ident_parts(name);
+    let [part] = parts.as_slice() else {
+        return None;
+    };
+    if part.quoted {
+        return None;
+    }
+    let kind = if part.value.eq_ignore_ascii_case("generate_series") {
+        "generate_series"
+    } else if part.value.eq_ignore_ascii_case("range") {
+        "range"
+    } else {
+        return None;
+    };
+    Some(SeriesTableFn {
+        lateral: *lateral,
+        kind,
+        args: args.as_slice(),
+        with_ordinality: *with_ordinality,
+        version: version.as_ref(),
+        alias: alias.as_ref(),
+        sample: sample.as_deref(),
+        span: name.0.last().and_then(|id| id.span),
+    })
+}
+
+fn is_interval_step(expr: &SqlExpr) -> bool {
+    matches!(expr.kind, ExprKind::Interval(_))
+        || matches!(
+            &expr.kind,
+            ExprKind::UnaryOp {
+                op: ast::UnaryOperator::Minus,
+                expr: inner,
+            } if matches!(inner.kind, ExprKind::Interval(_))
+        )
+}
+
 impl SqlBinder<'_> {
+    pub(crate) fn prepare_series(
+        &self,
+        series: &SeriesTableFn<'_>,
+        left_scope: &BindScope,
+    ) -> exn::Result<PreparedSeries, SqlError> {
+        if series.version.is_some() {
+            return Ok(PreparedSeries::ConstantRange);
+        }
+        if series.args.is_empty() || series.args.len() > 3 {
+            exn::bail!(SqlError::invalid_sql(format!(
+                "{}() requires one to three arguments",
+                series.kind
+            )));
+        }
+        let arg_exprs = series
+            .args
+            .iter()
+            .map(|arg| match arg {
+                ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(expr)) => Ok(expr),
+                _ => Err(SqlError::invalid_sql(format!(
+                    "{}() requires positional scalar arguments",
+                    series.kind
+                ))),
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let aliases = SelectAliases::new();
+        if arg_exprs.get(2).is_some_and(|e| is_interval_step(e)) {
+            let mut uses_scope = false;
+            let mut has_null = false;
+            let registry = goose_function::FuncRegistry::get();
+            let check_schema = self.schema_with_specials(&left_scope.schema());
+            for raw in &arg_exprs[..2] {
+                let lowered = self.lower_expr(raw, left_scope, &aliases)?;
+                let correlated = lowered.any_expr(&mut |e| {
+                    matches!(
+                        e,
+                        UntypedExpr::Column { .. }
+                            | UntypedExpr::OuterColumn { .. }
+                            | UntypedExpr::ScalarSubquery(_)
+                            | UntypedExpr::Exists { .. }
+                            | UntypedExpr::InSubquery { .. }
+                    )
+                });
+                uses_scope |= correlated;
+                if !correlated {
+                    let typed = goose_function::type_check(lowered, &check_schema)
+                        .map_err(SqlError::from_function)
+                        .map_err(|err| SqlError::at_span(err, raw.span))?;
+                    if matches!(
+                        registry.eval_constant_expr(&typed),
+                        Some(ScalarValue::Null(_))
+                    ) {
+                        has_null = true;
+                    }
+                }
+            }
+            if !uses_scope && !has_null && !series.with_ordinality {
+                return Ok(PreparedSeries::ConstantRange);
+            }
+            exn::bail!(SqlError::type_mismatch(
+                "GENERATE_SERIES expects integer arguments"
+            ));
+        }
+
+        let mut lowered = Vec::with_capacity(arg_exprs.len());
+        let mut uses_left = false;
+        let mut uses_outer = false;
+        let mut has_subquery = false;
+        for raw in &arg_exprs {
+            let expr = self.lower_expr(raw, left_scope, &aliases)?;
+            uses_left |= expr.any_expr(&mut |e| matches!(e, UntypedExpr::Column { .. }));
+            uses_outer |= expr.any_expr(&mut |e| matches!(e, UntypedExpr::OuterColumn { .. }));
+            has_subquery |= expr.any_expr(&mut |e| {
+                matches!(
+                    e,
+                    UntypedExpr::ScalarSubquery(_)
+                        | UntypedExpr::Exists { .. }
+                        | UntypedExpr::InSubquery { .. }
+                )
+            });
+            lowered.push(expr);
+        }
+
+        let registry = goose_function::FuncRegistry::get();
+        if !uses_left && !uses_outer && !has_subquery {
+            let empty_schema = self.schema_with_specials(&Schema::empty());
+            let mut all_const = true;
+            let mut has_null = false;
+            let mut is_temporal = false;
+            for (raw, expr) in arg_exprs.iter().zip(&lowered) {
+                let typed = goose_function::type_check(expr.clone(), &empty_schema)
+                    .map_err(SqlError::from_function)
+                    .map_err(|err| SqlError::at_span(err, raw.span))?;
+                match registry.eval_constant_expr(&typed) {
+                    Some(ScalarValue::Null(_)) => has_null = true,
+                    Some(ScalarValue::Date32(_) | ScalarValue::TimestampMicros(_)) => {
+                        is_temporal = true;
+                    }
+                    Some(_) => {}
+                    None => all_const = false,
+                }
+            }
+            if !series.with_ordinality && all_const && !has_null && (!series.lateral || is_temporal)
+            {
+                return Ok(PreparedSeries::ConstantRange);
+            }
+        }
+
+        let mut call_args = Vec::with_capacity(lowered.len().max(2));
+        if lowered.len() == 1 {
+            call_args.push(UntypedExpr::Literal(ScalarValue::Int64(0)));
+        }
+        call_args.extend(lowered);
+        let func = if series.kind == "generate_series" {
+            ScalarFunc::GenerateSeries
+        } else {
+            ScalarFunc::Range
+        };
+        let check_schema = self.schema_with_specials(&left_scope.schema());
+        let expr = goose_function::type_check(
+            UntypedExpr::ScalarFunction {
+                func,
+                args: call_args,
+            },
+            &check_schema,
+        )
+        .map_err(SqlError::from_function)?;
+        reject_unnest(&expr, &format!("{} arguments", series.kind))?;
+        if self.contains_aggregate(&expr)
+            || self.contains_window(&expr)
+            || self.contains_grouping(&expr)
+        {
+            exn::bail!(SqlError::invalid_sql(format!(
+                "{}() arguments cannot use aggregate, window or grouping functions",
+                series.kind
+            )));
+        }
+        if let goose_ir::Expr::ScalarFunction { args, .. } = &expr
+            && args.len() == 3
+            && registry.eval_constant_expr(&args[2]) == Some(ScalarValue::Int64(0))
+        {
+            exn::bail!(SqlError::invalid_sql("Range step must be nonzero"));
+        }
+        Ok(PreparedSeries::Unnest { expr, uses_left })
+    }
+
     pub(crate) fn bind_range_table_function(
         &self,
         kind: &str,

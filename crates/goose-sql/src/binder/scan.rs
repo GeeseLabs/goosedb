@@ -22,8 +22,11 @@ use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::col_ref;
 use goose_ir::next_column_id;
+pub(crate) use table_fn::PreparedSeries;
+pub(crate) use table_fn::SeriesTableFn;
 pub use table_fn::TABLE_FUNCTIONS;
 pub use table_fn::TableFunctionSignature;
+pub(crate) use table_fn::series_table_function;
 
 use crate::binder::declared_name;
 use crate::error::SqlError;

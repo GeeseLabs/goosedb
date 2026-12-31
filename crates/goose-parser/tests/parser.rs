@@ -1066,11 +1066,145 @@ fn flatten_table_factor_and_non_reserved_name() {
     assert!(matches!(
         &sel.from[0].relation,
         TableFactor::Table {
+            lateral: false,
             args: None,
+            with_ordinality: false,
             alias: Some(_),
             ..
         }
     ));
+}
+
+#[test]
+fn lateral_table_functions_parse_with_aliases_ordinality_and_joins() {
+    let parse_select = |sql: &str| {
+        let Statement::Query(q) = parse(sql).unwrap_or_else(|e| panic!("{sql}: {e}")) else {
+            panic!("{sql}: expected query")
+        };
+        let SetExpr::Select(sel) = &*q.body else {
+            panic!("{sql}: expected select")
+        };
+        sel.clone()
+    };
+
+    // Comma-joined LATERAL table function followed by a third relation.
+    let sel = parse_select(
+        "SELECT * FROM widths w, LATERAL generate_series(0, w.x + 1) e(e), input i \
+         WHERE w.y = i.y AND i.x != e",
+    );
+    assert_eq!(sel.from.len(), 3);
+    let TableFactor::Table {
+        lateral,
+        name,
+        args,
+        with_ordinality,
+        alias,
+        ..
+    } = &sel.from[1].relation
+    else {
+        panic!("expected lateral TableFactor::Table");
+    };
+    assert!(*lateral);
+    assert_eq!(name.to_string(), "generate_series");
+    assert_eq!(args.as_ref().map(Vec::len), Some(2));
+    assert!(!with_ordinality);
+    let alias = alias.as_ref().unwrap();
+    assert_eq!(alias.name.value, "e");
+    assert_eq!(alias.columns.len(), 1);
+    assert_eq!(alias.columns[0].value, "e");
+
+    // Explicit CROSS, INNER, and LEFT joins with LATERAL table functions and WITH ORDINALITY.
+    for (sql, fn_name, expected_args, expected_ord, expected_alias, expected_cols) in [
+        (
+            "SELECT * FROM t CROSS JOIN LATERAL generate_series(1, t.n) AS g(v)",
+            "generate_series",
+            2,
+            false,
+            "g",
+            1,
+        ),
+        (
+            "SELECT * FROM t JOIN LATERAL range(0, t.n) AS r(v) ON v > 0",
+            "range",
+            2,
+            false,
+            "r",
+            1,
+        ),
+        (
+            "SELECT * FROM t LEFT JOIN LATERAL generate_series(1, t.n) AS g(v) ON TRUE",
+            "generate_series",
+            2,
+            false,
+            "g",
+            1,
+        ),
+        (
+            "SELECT * FROM t LEFT JOIN LATERAL range(0, t.n, 2) WITH ORDINALITY g(v, ord) ON g.v < t.limit_val",
+            "range",
+            3,
+            true,
+            "g",
+            2,
+        ),
+    ] {
+        let sel = parse_select(sql);
+        assert_eq!(sel.from[0].joins.len(), 1, "{sql}");
+        let TableFactor::Table {
+            lateral,
+            name,
+            args,
+            with_ordinality,
+            alias,
+            ..
+        } = &sel.from[0].joins[0].relation
+        else {
+            panic!("{sql}: expected lateral TableFactor::Table");
+        };
+        assert!(*lateral, "{sql}");
+        assert_eq!(name.to_string(), fn_name, "{sql}");
+        assert_eq!(args.as_ref().map(Vec::len), Some(expected_args), "{sql}");
+        assert_eq!(*with_ordinality, expected_ord, "{sql}");
+        let alias = alias.as_ref().unwrap();
+        assert_eq!(alias.name.value, expected_alias, "{sql}");
+        assert_eq!(alias.columns.len(), expected_cols, "{sql}");
+    }
+
+    // Non-lateral table function with WITH ORDINALITY.
+    let sel = parse_select("SELECT * FROM generate_series(1, 3) WITH ORDINALITY AS g(v, ord)");
+    assert!(matches!(
+        &sel.from[0].relation,
+        TableFactor::Table {
+            lateral: false,
+            args: Some(args),
+            with_ordinality: true,
+            alias: Some(alias),
+            ..
+        } if args.len() == 2 && alias.columns.len() == 2
+    ));
+
+    // Existing LATERAL derived, UNNEST, and FLATTEN forms remain intact.
+    let sel = parse_select(
+        "SELECT * FROM t, LATERAL (SELECT t.a) s, LATERAL UNNEST([1]) WITH ORDINALITY u(v, o), LATERAL FLATTEN(t.v) f",
+    );
+    assert!(matches!(
+        &sel.from[1].relation,
+        TableFactor::Derived { lateral: true, .. }
+    ));
+    assert!(matches!(
+        &sel.from[2].relation,
+        TableFactor::Unnest {
+            with_ordinality: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &sel.from[3].relation,
+        TableFactor::Flatten { lateral: true, .. }
+    ));
+
+    // Bare table names after LATERAL are rejected.
+    assert!(parse("SELECT * FROM t, LATERAL u").is_err());
 }
 
 #[test]

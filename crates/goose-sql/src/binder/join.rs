@@ -32,6 +32,8 @@ use goose_ir::scalar_fn;
 use crate::binder::SqlBinder;
 use crate::binder::query::reject_unnest;
 use crate::binder::query::require_boolean;
+use crate::binder::scan::PreparedSeries;
+use crate::binder::scan::series_table_function;
 use crate::binder::scope::BindScope;
 use crate::binder::scope::ScopeCol;
 use crate::binder::scope::ident_parts;
@@ -87,12 +89,62 @@ impl SqlBinder<'_> {
                     ));
                 }
             }
+            if let Some(series) = series_table_function(&join.relation) {
+                let prepared = self
+                    .prepare_series(&series, &left_scope)
+                    .map_err(|err| SqlError::at_span(err, series.span))?;
+                if let PreparedSeries::Unnest { expr, uses_left } = prepared {
+                    let correlated_or_lateral = series.lateral || uses_left;
+                    let lateral_join = match &join.join_operator {
+                        JoinOperator::Cross => Some((false, None)),
+                        JoinOperator::Regular {
+                            kind: JoinKind::Inner,
+                            constraint: JoinConstraint::On(on),
+                        } => Some((false, Some(on))),
+                        JoinOperator::Regular {
+                            kind: JoinKind::LeftOuter,
+                            constraint: JoinConstraint::On(on),
+                        } => Some((true, Some(on))),
+                        _ => None,
+                    };
+                    if let Some((outer, on)) = lateral_join {
+                        (left_plan, left_scope) = self.bind_series_unnest_join(
+                            left_plan, left_scope, &series, expr, outer, on,
+                        )?;
+                        continue;
+                    }
+                    if correlated_or_lateral {
+                        match &join.join_operator {
+                            JoinOperator::Regular {
+                                kind: JoinKind::Inner | JoinKind::LeftOuter,
+                                constraint: JoinConstraint::Using(_) | JoinConstraint::Natural,
+                            } => exn::bail!(
+                                SqlError::invalid_sql(
+                                    "LATERAL table functions require ON rather than USING or NATURAL"
+                                )
+                                .with_span(series.span)
+                            ),
+                            _ => exn::bail!(
+                                SqlError::invalid_sql(
+                                    "LATERAL requires a CROSS, INNER, or LEFT join"
+                                )
+                                .with_span(series.span)
+                            ),
+                        }
+                    }
+                }
+            }
             if let JoinOperator::AsOf {
                 left,
                 match_condition,
                 on,
             } = &join.join_operator
             {
+                if is_lateral(&join.relation) {
+                    exn::bail!(SqlError::invalid_sql(
+                        "LATERAL requires a CROSS, INNER, or LEFT join"
+                    ));
+                }
                 let right = self.bind_table_factor(&join.relation)?;
                 (left_plan, left_scope) = self.bind_asof(
                     (left_plan, left_scope),
@@ -543,7 +595,9 @@ pub(crate) fn is_flatten(factor: &TableFactor) -> bool {
 
 pub(crate) fn is_lateral(factor: &TableFactor) -> bool {
     match factor {
-        TableFactor::Derived { lateral, .. } | TableFactor::Flatten { lateral, .. } => *lateral,
+        TableFactor::Derived { lateral, .. }
+        | TableFactor::Flatten { lateral, .. }
+        | TableFactor::Table { lateral, .. } => *lateral,
         TableFactor::Pivot { table, .. } | TableFactor::Unpivot { table, .. } => is_lateral(table),
         _ => false,
     }

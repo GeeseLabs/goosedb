@@ -37,6 +37,8 @@ use crate::binder::etl::align_expr_to_field;
 use crate::binder::etl::options::EtlOptionBuilder;
 use crate::binder::etl::options::normalize_partition_cols;
 use crate::binder::expr::object_name_str;
+use crate::binder::scan::PreparedSeries;
+use crate::binder::scan::series_table_function;
 use crate::binder::scope::BindScope;
 use crate::binder::scope::IdentRef;
 use crate::binder::scope::exact_relation_name;
@@ -50,7 +52,6 @@ use crate::syntax::ast::ObjectName;
 use crate::syntax::ast::OptionAtom;
 use crate::syntax::ast::OptionValue;
 use crate::syntax::ast::SqlOption;
-use crate::syntax::ast::TableFactor;
 use crate::syntax::ast::TableWithJoins;
 use crate::syntax::ast::UpdateAssignment;
 
@@ -280,7 +281,21 @@ impl SqlBinder<'_> {
                 (acc_plan, acc_scope) = self.bind_joins(acc_plan, acc_scope, &twj.joins)?;
                 continue;
             }
-            let is_lat = matches!(&twj.relation, TableFactor::Derived { lateral: true, .. });
+            if let Some(series) = series_table_function(&twj.relation) {
+                let prepared = self
+                    .prepare_series(&series, &acc_scope)
+                    .map_err(|err| SqlError::at_span(err, series.span))?;
+                if let PreparedSeries::Unnest { expr, uses_left } = prepared
+                    && (series.lateral || uses_left || twj.joins.is_empty())
+                {
+                    reject_right_or_full_join(&twj.joins)?;
+                    (acc_plan, acc_scope) = self
+                        .bind_series_unnest_join(acc_plan, acc_scope, &series, expr, false, None)?;
+                    (acc_plan, acc_scope) = self.bind_joins(acc_plan, acc_scope, &twj.joins)?;
+                    continue;
+                }
+            }
+            let is_lat = crate::binder::join::is_lateral(&twj.relation);
             let (r_plan, r_scope) = if is_lat {
                 self.outer_scopes.push(acc_scope.clone());
                 let bound = self.bind_table_with_joins(twj);
@@ -1241,12 +1256,13 @@ fn is_passthrough_select_star(query: &ast::Query) -> bool {
     if !matches!(
         &select.from[0].relation,
         ast::TableFactor::Table {
+            lateral: false,
             name,
             alias,
             args,
+            with_ordinality: false,
             sample: None,
             version: None,
-            ..
         } if alias.as_ref().is_none_or(|a| a.columns.is_empty())
             && (args.is_some()
                 || matches!(name.0.as_slice(), [part] if part.quote_style == Some('\'')))

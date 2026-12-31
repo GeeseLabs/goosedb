@@ -21,6 +21,7 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::TableScanSpec;
+use goose_ir::Transformed;
 use goose_ir::UnnestMode;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFunc;
@@ -29,6 +30,7 @@ use goose_ir::col_ref;
 use goose_ir::lit;
 use goose_ir::next_column_id;
 use goose_ir::scalar_fn;
+use goose_ir::transform_expr_up_infallible;
 
 use crate::binder::SqlBinder;
 use crate::binder::declared_name;
@@ -37,11 +39,14 @@ use crate::binder::join;
 use crate::binder::query::reject_unnest;
 use crate::binder::sample;
 use crate::binder::scan::IcebergMetadataTable;
+use crate::binder::scan::PreparedSeries;
 use crate::binder::scan::ResolvedTableSource;
 use crate::binder::scan::ScanFileFormat;
+use crate::binder::scan::SeriesTableFn;
 use crate::binder::scan::TableFunctionSpec;
 use crate::binder::scan::TimeTravel;
 use crate::binder::scan::rename_table_columns;
+use crate::binder::scan::series_table_function;
 use crate::binder::scan::table_fn::apply_insert_csv_hint;
 use crate::binder::scan::table_fn::bind_file_table_function;
 use crate::binder::scan::validate_column_aliases;
@@ -347,6 +352,185 @@ impl SqlBinder<'_> {
             plan
         };
         Ok((plan, scope))
+    }
+
+    pub(crate) fn bind_series_unnest_join(
+        &mut self,
+        plan: LogicalPlan,
+        mut scope: BindScope,
+        series: &SeriesTableFn<'_>,
+        series_expr: goose_ir::Expr,
+        outer: bool,
+        on: Option<&SqlExpr>,
+    ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {
+        if series.sample.is_some() {
+            exn::bail!(
+                SqlError::invalid_sql("TABLESAMPLE is not supported on LATERAL table functions")
+                    .with_span(series.span)
+            );
+        }
+        let columns = series
+            .alias
+            .as_ref()
+            .map_or(&[][..], |a| a.columns.as_slice());
+        let outputs = 1 + usize::from(series.with_ordinality);
+        validate_column_aliases(columns, outputs)?;
+        let qualifier = series
+            .alias
+            .as_ref()
+            .map_or_else(|| series.kind.to_owned(), |a| declared_name(&a.name));
+        let left_schema = plan.schema();
+
+        let raw_field = self.unnest_field(&left_schema);
+        let ord_field = if series.with_ordinality {
+            let mut f = self.unnest_field(&left_schema);
+            f.data_type = DataType::Int64;
+            f.nullable = outer;
+            Some(f)
+        } else {
+            None
+        };
+
+        let typed_ir_name = loop {
+            let candidate = self.next_unique_col(series.kind);
+            if left_schema.index_of(&candidate).is_none()
+                && candidate != raw_field.name
+                && ord_field.as_ref().is_none_or(|f| f.name != candidate)
+            {
+                break candidate;
+            }
+        };
+        let typed_val_id = next_column_id();
+        let typed_val_field =
+            Field::new(typed_ir_name.clone(), DataType::Int64, true).with_id(typed_val_id);
+        let val_orig_name = columns
+            .first()
+            .map(declared_name)
+            .unwrap_or_else(|| series.kind.to_owned());
+        scope.cols.push(ScopeCol {
+            id: typed_val_id,
+            qualified_only: false,
+            hidden: false,
+            qualifier_parts: vec![qualifier.clone()],
+            qualifier_suffixes: false,
+            orig_name: val_orig_name,
+            ir_name: typed_ir_name,
+            data_type: DataType::Int64,
+            nullable: true,
+        });
+        if let Some(ord) = &ord_field {
+            let ord_orig_name = columns
+                .get(1)
+                .map(declared_name)
+                .unwrap_or_else(|| "ordinality".into());
+            scope.cols.push(ScopeCol {
+                id: ord.column_id(),
+                qualified_only: false,
+                hidden: false,
+                qualifier_parts: vec![qualifier],
+                qualifier_suffixes: false,
+                orig_name: ord_orig_name,
+                ir_name: ord.name.clone(),
+                data_type: DataType::Int64,
+                nullable: ord.nullable,
+            });
+        }
+
+        let predicate = on
+            .map(|expr| {
+                self.bind_expr(expr, &scope)
+                    .map_err(|err| SqlError::at_span(err, expr.span))
+            })
+            .transpose()?;
+        if let Some(pred) = &predicate {
+            reject_unnest(pred, "JOIN ON")?;
+            if !matches!(pred.get_type(), DataType::Boolean | DataType::Null)
+                || self.contains_window(pred)
+                || self.contains_grouping(pred)
+                || self.contains_aggregate(pred)
+            {
+                exn::bail!(SqlError::invalid_sql(format!(
+                    "{} join condition requires a scalar boolean",
+                    series.kind.to_ascii_uppercase()
+                )));
+            }
+        }
+
+        let cast_expr = goose_ir::Expr::Cast {
+            expr: Box::new(col_ref(&raw_field)),
+            data_type: DataType::Int64,
+        };
+        let mut unnest_fields = Vec::with_capacity(outputs);
+        unnest_fields.push(raw_field);
+        if let Some(ord) = &ord_field {
+            unnest_fields.push(ord.clone());
+        }
+
+        let mut filter = predicate;
+        let outer_on = if outer {
+            Some(match filter.take() {
+                Some(pred) => {
+                    if pred.contains_subquery() {
+                        exn::bail!(SqlError::invalid_sql(
+                            "Subqueries are not supported in LEFT JOIN ON for LATERAL series functions"
+                        ));
+                    }
+                    transform_expr_up_infallible(pred, &mut |node| {
+                        if matches!(node, goose_ir::Expr::Column { id, .. } if id == typed_val_id) {
+                            Transformed::yes(cast_expr.clone())
+                        } else {
+                            Transformed::no(node)
+                        }
+                    })
+                    .data
+                }
+                None => goose_ir::Expr::Literal(ScalarValue::Boolean(true)),
+            })
+        } else {
+            None
+        };
+
+        let series_exprs = vec![series_expr];
+        goose_ir::plan::validate_unnest(
+            &left_schema,
+            &series_exprs,
+            &unnest_fields,
+            outer_on.as_ref(),
+            UnnestMode::Unnest,
+        )
+        .map_err(SqlError::from)?;
+
+        let unnest_plan = LogicalPlan::Unnest {
+            mode: UnnestMode::Unnest,
+            input: Box::new(plan),
+            exprs: series_exprs,
+            fields: unnest_fields,
+            outer_on,
+        };
+
+        let mut proj_exprs: Vec<goose_ir::Expr> = left_schema.fields.iter().map(col_ref).collect();
+        let mut proj_fields: Vec<Field> = left_schema.fields.to_vec();
+        proj_exprs.push(cast_expr);
+        proj_fields.push(typed_val_field);
+        if let Some(ord) = ord_field {
+            proj_exprs.push(col_ref(&ord));
+            proj_fields.push(ord);
+        }
+        let projected = LogicalPlan::Project {
+            input: Box::new(unnest_plan),
+            exprs: proj_exprs,
+            schema: Schema::new(proj_fields),
+        };
+
+        let final_plan = if let Some(pred) = filter {
+            LogicalPlan::Filter {
+                input: Box::new(projected),
+                predicate: pred,
+            }
+        } else {
+            projected
+        };
+        Ok((final_plan, scope))
     }
 
     fn bind_resolved_source_scan(
@@ -707,6 +891,7 @@ impl SqlBinder<'_> {
             alias,
             sample: None,
             version: Some(version),
+            ..
         } = factor
         {
             self.provider.validate_source_read()?;
@@ -827,14 +1012,55 @@ impl SqlBinder<'_> {
                 self.bind_table_flatten(LogicalPlan::one_row(), BindScope::default(), factor)
             }
             TableFactor::Table {
+                lateral,
                 name,
                 alias,
                 args: Some(table_args),
+                with_ordinality,
                 sample: None,
                 ..
             } => {
                 self.provider.validate_source_read()?;
+                if let Some(series) = series_table_function(factor) {
+                    if let PreparedSeries::Unnest { expr, .. } =
+                        self.prepare_series(&series, &BindScope::default())?
+                    {
+                        return self.bind_series_unnest_join(
+                            LogicalPlan::one_row(),
+                            BindScope::default(),
+                            &series,
+                            expr,
+                            false,
+                            None,
+                        );
+                    }
+                    let spec = self.bind_range_table_function(series.kind, table_args)?;
+                    let resolved =
+                        self.provider
+                            .resolve_table_function(&spec)?
+                            .ok_or_else(|| {
+                                SqlError::table_not_found(format!(
+                                    "Table function '{}' could not resolve source",
+                                    series.kind
+                                ))
+                            })?;
+                    return self.bind_resolved_source_scan(
+                        resolved,
+                        alias.as_ref(),
+                        series.kind.to_owned(),
+                    );
+                }
+                if *lateral {
+                    exn::bail!(SqlError::invalid_sql(format!(
+                        "LATERAL is not supported for table function '{name}'"
+                    )));
+                }
                 let func_name = object_name_str(name).to_ascii_lowercase();
+                if *with_ordinality {
+                    exn::bail!(SqlError::invalid_sql(format!(
+                        "WITH ORDINALITY is not supported for table function '{func_name}'"
+                    )));
+                }
                 let is_range = matches!(func_name.as_str(), "range" | "generate_series");
                 let is_sample = sample::is_sample_table_function(&func_name);
                 let mut spec = if is_range || is_sample {
