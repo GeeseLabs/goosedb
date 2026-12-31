@@ -23,7 +23,6 @@
 
 use std::sync::Arc;
 
-use goose_ir::ErrorCode;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
@@ -413,24 +412,9 @@ impl FusedFilterProjectOp {
         };
         let source = compact.as_ref().unwrap_or(&batch);
         let fb_cols = if let Some(fb) = fallback_program {
-            match fb.eval(source, None, false) {
-                Ok(cols) => cols,
-                Err(err)
-                    if matches!(
-                        err.code,
-                        ErrorCode::Cancelled | ErrorCode::MemoryLimitExceeded
-                    ) =>
-                {
-                    return Err(err);
-                }
-                Err(_) => {
-                    drop(compact);
-                    drop(mats);
-                    drop(kept_buf);
-                    drop(scratch);
-                    return self.replay_original(batch);
-                }
-            }
+            // All lane outputs succeeded. The original projection kernels now
+            // see only surviving rows, with their nested guards intact.
+            fb.eval(source, None, false)?
         } else {
             Vec::new()
         };

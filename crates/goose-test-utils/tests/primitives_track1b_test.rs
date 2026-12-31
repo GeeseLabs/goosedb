@@ -15,7 +15,7 @@
 //! End-to-end correctness and parity tests for Track 1B:
 //! 1. Late-fused `StreamStep::FusedFilterProject` (`Filter+ -> Project` single-pass evaluation,
 //!    dictionary pass-through & fast path, `NotIn -> Filter -> Project` mark-column schema
-//!    tracking, error replay, `EvalScratchGuard` OOM propagation, and `FilterExec -> ProjectExec`
+//!    tracking, error propagation, `EvalScratchGuard` OOM handling, and `FilterExec -> ProjectExec`
 //!    profile tree restoration).
 //! 2. `HashAggMode::Partial -> Final` multi-driver parity with `FusedFilterProject` upstream and
 //!    defensive empty-global partial emit coverage.
@@ -845,7 +845,7 @@ fn fused_filter_project_error_semantics_and_oom_propagation() {
     let (ok_off, _) = run_physical(Arc::clone(&source), &dead_lane_plan, 1, 64, false);
     assert_eq!(collect_sorted_rows(&ok_on), collect_sorted_rows(&ok_off));
 
-    // 2. Live-lane division by zero replays canonical error.
+    // 2. Live-lane division by zero returns the canonical error.
     let div0_plan = PhysicalPlan::Project {
         input: Box::new(PhysicalPlan::Filter {
             input: Box::new(PhysicalPlan::Scan {
@@ -875,7 +875,7 @@ fn fused_filter_project_error_semantics_and_oom_propagation() {
     };
     assert_eq!(run_err(&div0_plan), ErrorCode::DivisionByZero);
 
-    // 3. Live-lane checked overflow replays canonical Overflow error.
+    // 3. Live-lane checked overflow returns the canonical Overflow error.
     let overflow_plan = PhysicalPlan::Project {
         input: Box::new(PhysicalPlan::Filter {
             input: Box::new(PhysicalPlan::Scan {
@@ -911,6 +911,86 @@ fn fused_filter_project_error_semantics_and_oom_propagation() {
     let ctx = ExecutionContext::local(&cfg, &catalog);
     let err = execute_physical_plan(&oom_plan, &ctx).unwrap_err();
     assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+}
+
+#[test]
+fn deferred_cast_errors_survive_a_tight_projection_budget() {
+    let _guard = GlobalContext::isolated()
+        .env("GOOSE_EXEC_PRIMITIVES", "1")
+        .build()
+        .enter();
+    let n = 4096;
+    let schema = Schema::from_fields([
+        Field::new("id", DataType::Int64, false),
+        Field::new("s", DataType::Utf8, false),
+    ]);
+    let ids = Vector::Flat(FlatVector::Int64 {
+        values: AlignedBuffer::from_fn(n + 1, |i| i as i64),
+        nulls: None,
+    });
+    let dictionary = ["7", "bad"].map(|s| V::Utf8(s.into()));
+    let strings = Vector::from_dictionary(
+        AlignedBuffer::from_fn(n + 1, |i| u32::from(!(3..=6).contains(&i))),
+        Vector::from_scalars(&DataType::Utf8, &dictionary).unwrap(),
+        None,
+    )
+    .unwrap();
+    let batch = RowVector::new(Arc::new(schema.clone()), vec![ids, strings])
+        .unwrap()
+        .slice(1, n);
+    let source: Arc<dyn TableSource> =
+        Arc::new(MemoryTableSource::new("t", schema.clone(), vec![batch]));
+    let tables = HashMap::from([("t".to_owned(), source)]);
+    let config = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_batch_size(n)
+        .with_morsel_size(n);
+    let ctx = ExecutionContext::local(&config, &tables);
+    let run = |skip: i64| {
+        // The pass-through keeps a lazy selection. WHERE excludes IDs >= 7
+        // and CASE skips ID 2, leaving ID 1 as the only possible bad cast.
+        let selected = PhysicalPlan::Project {
+            input: Box::new(PhysicalPlan::Filter {
+                input: Box::new(PhysicalPlan::Scan {
+                    spec: TableScanSpec::new("t", schema.clone()),
+                }),
+                predicate: col("id").neq(lit(skip)),
+            }),
+            exprs: vec![col("id"), col("s")],
+            schema: schema.clone(),
+        };
+        let plan = PhysicalPlan::Project {
+            input: Box::new(PhysicalPlan::Filter {
+                input: Box::new(selected),
+                predicate: col("id").lt(lit(7_i64)),
+            }),
+            exprs: vec![Expr::Case {
+                operand: None,
+                when_then: vec![(
+                    col("id").neq(lit(2_i64)),
+                    goose_ir::cast(col("s"), DataType::Int64),
+                )],
+                else_expr: Some(Box::new(lit(-1_i64))),
+                data_type: DataType::Int64,
+            }],
+            schema: Schema::from_fields([Field::new("v", DataType::Int64, false)]),
+        };
+        // The selections and compact CASE fit below one full Int64 column.
+        // Replaying CASE on the original batch would mask the cast error with OOM.
+        let pool = goose_exec::MemoryPool::new(n * size_of::<i64>() - 1);
+        let scope = EvalMemoryScope::enter(pool.clone());
+        let result = execute_physical_plan(&plan, &ctx);
+        drop(scope);
+        assert_eq!(pool.reserved_bytes(), 0);
+        result
+    };
+    let (out, _) = run(1).unwrap();
+    let values: Vec<_> = collect_sorted_rows(&out)
+        .into_iter()
+        .map(|row| row[0].0.clone())
+        .collect();
+    assert_eq!(values, [-1, 7, 7, 7, 7].map(V::Int64));
+    assert_eq!(run(7).unwrap_err().code, ErrorCode::TypeMismatch);
 }
 
 #[test]
