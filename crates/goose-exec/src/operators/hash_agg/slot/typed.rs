@@ -279,6 +279,7 @@ pub enum TypedAccCol {
 pub(in crate::operators::hash_agg) enum FixedGroups<'a> {
     Push,
     Reserve(usize),
+    Width(&'a mut usize),
     Merge(&'a mut MergeBuffers),
     Resize { len: usize, capacity: usize },
 }
@@ -297,6 +298,7 @@ impl FixedGroups<'_> {
     #[inline]
     pub(in crate::operators::hash_agg) fn apply<T: Clone>(&mut self, values: &mut Vec<T>, fill: T) {
         match *self {
+            Self::Width(ref mut bytes) => **bytes += size_of::<T>(),
             Self::Push => values.push(fill),
             Self::Reserve(_) | Self::Merge(_) => self.reserve(values),
             Self::Resize { len, capacity } => {
@@ -421,6 +423,22 @@ impl TypedAccCol {
                 }
             }
             _ => Self::Fallback(FallbackSlots::new()),
+        }
+    }
+
+    /// Use the same fields for packed admission, ordinary estimates and growth.
+    /// Variable-size state still needs a planning estimate from its caller.
+    pub(in crate::operators::hash_agg) fn fixed_width(spec: &AggSpec) -> Option<usize> {
+        let mut col = Self::new(spec);
+        match col {
+            Self::ViewExtrema(_) | Self::Fallback(_) | Self::Distinct(_) | Self::DistinctSum(_) => {
+                None
+            }
+            _ => {
+                let mut bytes = 0;
+                col.update_fixed_groups(FixedGroups::Width(&mut bytes));
+                Some(bytes)
+            }
         }
     }
 

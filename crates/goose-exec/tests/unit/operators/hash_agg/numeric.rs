@@ -844,6 +844,40 @@ fn register_bytes(agg: &Arc<HashAggExec>, schema: &Schema) -> usize {
 }
 
 #[test]
+fn aggregate_admission_matches_the_fixed_buffers_for_each_register_type() {
+    for ty in [
+        DataType::Int64,
+        DataType::UInt64,
+        DataType::Float64,
+        DataType::Decimal(18, 2),
+        DataType::Decimal(38, 2),
+    ] {
+        let schema = Schema::from_fields([Field::nullable("x", ty.clone())]);
+        let x = col_ref(schema.field(0));
+        let agg = single_aggregate(
+            &schema,
+            vec![],
+            &[
+                count_star(),
+                sum(x.clone()),
+                avg(x.clone()),
+                min(x.clone()),
+                max(x),
+            ],
+        );
+        let plan = aggregate_plan(&agg, &schema).unwrap();
+        for groups in [0, 1, 65] {
+            let columns = fixed_accumulators(&agg.agg_specs, groups);
+            assert_eq!(
+                plan.accumulator_bytes(groups),
+                columns.approx_memory_bytes(),
+                "{ty:?}, {groups} groups"
+            );
+        }
+    }
+}
+
+#[test]
 fn fused_agg_requires_initial_reservation() {
     let schema = Schema::from_fields([Field::new("x", DataType::Int64, false)]);
     let x = goose_ir::col_ref(schema.field(0));
@@ -3560,7 +3594,6 @@ fn packed_decimal_partials_preserve_selected_limbs_and_narrow_overflow() {
             ],
         );
         let specs = &agg.agg_specs;
-        let plan = aggregate_plan(&agg, &schema).unwrap();
         // At precision 38 each nonempty group has a total outside i128.
         let limit = 10i128.pow(u32::from(precision)) - 1;
         let dec = |v| ScalarValue::Decimal128(v, precision, 2);
@@ -3569,7 +3602,6 @@ fn packed_decimal_partials_preserve_selected_limbs_and_narrow_overflow() {
         values[63] = limit;
         let regs = decimal_register(values, 0b1_1111);
         let mut source = fixed_accumulators(specs, 3);
-        assert_eq!(source.approx_memory_bytes(), plan.accumulator_bytes(3));
         scatter_agg(
             &mut source,
             &[Some(Reg(0)); 4],
@@ -3579,7 +3611,6 @@ fn packed_decimal_partials_preserve_selected_limbs_and_narrow_overflow() {
         );
         let states = source.emit_columns(0, 3, HashAggMode::Partial).unwrap();
         let mut packed = fixed_accumulators(specs, 2);
-        assert_eq!(packed.approx_memory_bytes(), plan.accumulator_bytes(2));
         packed
             .merge_partials(&[0, 1, 0], &[2, 1, 0], &states)
             .unwrap();

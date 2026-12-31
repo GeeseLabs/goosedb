@@ -46,12 +46,12 @@ use crate::operators::hash_agg::adaptive::AdaptiveState;
 use crate::operators::hash_agg::adaptive::DriverAggState;
 use crate::operators::hash_agg::adaptive::TARGET_LOCAL_L2_BYTES;
 use crate::operators::hash_agg::filtered;
-use crate::operators::hash_agg::numeric::wide_decimal::DECIMAL_LIMBS_BYTES;
 use crate::operators::hash_agg::shared;
 use crate::operators::hash_agg::slot::AggSlot;
 use crate::operators::hash_agg::slot::AggSpec;
 use crate::operators::hash_agg::slot::ColumnarAccs;
 use crate::operators::hash_agg::slot::HashAggMode;
+use crate::operators::hash_agg::slot::TypedAccCol;
 use crate::primitives::radix_scatter::group_partition;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
@@ -74,18 +74,11 @@ pub(crate) fn agg_entry_bytes(spec: &AggSpec) -> usize {
     if spec.distinct {
         return 64;
     }
+    if let Some(bytes) = TypedAccCol::fixed_width(spec) {
+        return bytes;
+    }
     match spec.func {
-        AggFunc::Count => 8,
-        AggFunc::Sum if spec.wide_decimal_sum => DECIMAL_LIMBS_BYTES,
-        AggFunc::Sum => match spec.output_type {
-            DataType::Float32 | DataType::Float64 => 9,
-            _ => 17,
-        },
-        AggFunc::Avg if matches!(spec.input_type, DataType::Decimal(..)) => DECIMAL_LIMBS_BYTES,
-        AggFunc::Avg if spec.has_int_avg_state() => 24,
-        AggFunc::Avg => 16,
         AggFunc::StddevSamp => 24,
-        AggFunc::StddevSampCentered if spec.has_int_centered_stddev_state() => 32,
         AggFunc::Min | AggFunc::Max => key_entry_bytes(&spec.output_type).max(8) + 1,
         AggFunc::ApproxCountDistinct => 1 << spec.hll_precision(),
         _ => 64,
