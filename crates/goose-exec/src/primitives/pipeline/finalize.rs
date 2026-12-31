@@ -21,6 +21,7 @@ use goose_ir::ErrorCode;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 use parking_lot::Mutex;
+use parking_lot::MutexGuard;
 
 use super::DriverStateKind;
 use super::FusedAggDriver;
@@ -28,6 +29,7 @@ use super::FusedAggPlan;
 use super::GroupedOutput;
 use super::PackedReplay;
 use super::PartialChunks;
+use super::PrimitiveDriverInner;
 use super::PrimitiveMode;
 use super::emit_grouped_chunks;
 use crate::engine::ExecutionContext;
@@ -87,8 +89,29 @@ impl HashAggExec {
         spill: Option<Arc<AggSpillCoordinator>>,
         pool: Arc<MemoryPool>,
     ) -> Option<FusedAggSink> {
+        self.fused_sink_with_input_filter(input, spill, pool, None)
+    }
+
+    pub fn fused_sink_with_input_filter(
+        self: &Arc<Self>,
+        input: &Schema,
+        spill: Option<Arc<AggSpillCoordinator>>,
+        pool: Arc<MemoryPool>,
+        predicate: Option<goose_ir::Expr>,
+    ) -> Option<FusedAggSink> {
+        use crate::engine::steps::StreamStep;
+        use crate::metrics::OperatorMetrics;
+        use crate::operators::filter::FilterOp;
+
+        let mut steps = Vec::new();
+        if let Some(predicate) = predicate {
+            steps.push(StreamStep::Filter {
+                op: FilterOp::new_compiled(predicate, input, 0.0, OperatorMetrics::new_arc()),
+                name: "FilterExec".into(),
+            });
+        }
         let host = MemoryPool::resolve_host(Some(&pool));
-        let plan = FusedAggPlan::try_compile(self, input, &mut Vec::new(), 0, host)?;
+        let plan = FusedAggPlan::try_compile(self, input, &mut steps, 0, host)?;
         Some(FusedAggSink::new(plan, spill, Some(pool), &|| {
             crate::operators::hash_agg::spill::check_cancelled(None, None)
         }))
@@ -172,11 +195,60 @@ impl FusedAggSink {
         flow_bytes: Option<u64>,
         check: CheckCancelled<'_>,
     ) -> exn::Result<(), ExecError> {
-        match self {
-            Self::Failed(err) => Err(err.clone().into()),
-            Self::Local(d) => d.ingest(batch, flow_bytes, check),
-            Self::Spillable(d, _) => d.lock().ingest(batch, flow_bytes, check),
+        let mut locked;
+        let mut resumed = false;
+        let (driver, lanes) = match self {
+            Self::Failed(err) => return Err(err.clone().into()),
+            Self::Local(d) => {
+                let lanes = d.lane_input(&batch)?;
+                (d.as_mut(), lanes)
+            }
+            Self::Spillable(owner, _) => {
+                locked = owner.lock();
+                let lanes = locked.lane_input(&batch)?;
+                if lanes.is_some() && matches!(locked.state, DriverStateKind::Evicted) {
+                    let pool = locked.pool.clone().expect("registered aggregate");
+                    drop(locked);
+                    locked = Self::resume(owner, &pool, check)?;
+                    resumed = true;
+                }
+                (&mut *locked, lanes)
+            }
+        };
+        driver.ingest(batch, lanes, flow_bytes, check)?;
+        // A fused predicate can reject every row after admission. The prior
+        // groups are already on disk, so release this otherwise idle table.
+        if resumed
+            && matches!(&driver.state, DriverStateKind::Primitive(inner) if !inner.mode.has_groups())
+        {
+            driver.state = DriverStateKind::Evicted;
+            driver.reservation.clear();
         }
+        Ok(())
+    }
+
+    /// Arbitration visits every registered driver, including this one. A refused
+    /// attempt releases the lock and leaves the driver evicted. Keep the successful
+    /// guard through ingestion so another driver cannot evict the new table first.
+    #[cold]
+    fn resume<'a>(
+        owner: &'a Mutex<FusedAggDriver>,
+        pool: &MemoryPool,
+        check: CheckCancelled<'_>,
+    ) -> exn::Result<MutexGuard<'a, FusedAggDriver>, ExecError> {
+        let admit = move || {
+            let mut guard = owner.lock();
+            let driver = &mut *guard;
+            debug_assert!(matches!(driver.state, DriverStateKind::Evicted));
+            let inner = PrimitiveDriverInner::admit(&driver.plan, &mut driver.reservation, None)?;
+            driver.state = DriverStateKind::Primitive(inner);
+            Ok(guard)
+        };
+        pool.spill_arbiter
+            .readmit(admit, check)
+            .inspect_err(|error| {
+                owner.lock().state = DriverStateKind::Failed((**error).clone());
+            })
     }
 
     pub fn flush_memory(&mut self, check: CheckCancelled<'_>) -> exn::Result<(), ExecError> {

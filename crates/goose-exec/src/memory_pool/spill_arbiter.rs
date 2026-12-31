@@ -149,6 +149,16 @@ impl SpillArbiter {
             Err(e) if e.code == ErrorCode::MemoryLimitExceeded => {}
             result => return result,
         }
+        self.readmit(read, check_cancelled)
+    }
+
+    /// An evicted consumer must wait for its evictor to use the released memory.
+    /// Enter without the optimistic read in `retry` and without any consumer lock.
+    pub(crate) fn readmit<T>(
+        &self,
+        mut read: impl FnMut() -> exn::Result<T, ExecError>,
+        check_cancelled: impl Fn() -> exn::Result<(), ExecError>,
+    ) -> exn::Result<T, ExecError> {
         let mut usage = self.arbitration.try_lock().unwrap_or_else(|| {
             let _wait = goose_ir::timeline::enter(|| {
                 goose_ir::timeline::Activity::Wait("memory arbitration")
