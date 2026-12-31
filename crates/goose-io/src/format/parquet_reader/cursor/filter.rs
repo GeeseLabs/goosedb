@@ -20,11 +20,8 @@ use std::sync::Arc;
 
 use goose_parquet::pruning::page_index::decode_pages;
 use goose_parquet::pruning::page_index::offset_range;
-use goose_vector::MorselPoll;
 
 use crate::IoError;
-use crate::io_channel::AsyncIoFutureSlot;
-use crate::io_channel::PollAsyncSlot;
 use crate::object_store::CoalesceOptions;
 use crate::parquet_decoder::CachedFilterCol;
 use crate::parquet_decoder::MorselWindow;
@@ -34,9 +31,8 @@ use crate::parquet_decoder::supports_native_col;
 use crate::parquet_reader::cursor::CursorBackend;
 use crate::parquet_reader::cursor::CursorPhase;
 use crate::parquet_reader::cursor::ParquetMorselCursor;
-use crate::parquet_reader::cursor::object_fetch::FetchedPayloadCol;
+use crate::parquet_reader::cursor::object_fetch::ParquetAsyncResult;
 use crate::parquet_reader::cursor::object_fetch::PayloadRequest;
-use crate::parquet_reader::cursor::object_fetch::PendingPayloadIo;
 use crate::parquet_reader::cursor::object_fetch::spawn_object_chunk_fetch;
 use crate::parquet_reader::cursor::object_fetch::spawn_object_ranges_fetch;
 use crate::parquet_reader::cursor::object_fetch::spawn_payload_fetch;
@@ -50,23 +46,8 @@ use crate::parquet_reader::page_index::PageScanPlan;
 use crate::parquet_reader::page_index::dictionary_bytes;
 use crate::parquet_reader::prefetch::ObjectStoreScanMode;
 use crate::pread::ColumnChunkSlice;
+use crate::scan_cursor::ScanDriverStep;
 use crate::table_source::ParquetMorsel;
-
-pub(crate) enum PendingFilterIo {
-    Offsets {
-        cols: Vec<usize>,
-        slot: AsyncIoFutureSlot<exn::Result<Vec<bytes::Bytes>, IoError>>,
-    },
-    Dict(AsyncIoFutureSlot<exn::Result<ColumnChunkSlice, IoError>>),
-    Sparse {
-        slot: AsyncIoFutureSlot<exn::Result<Vec<bytes::Bytes>, IoError>>,
-        rows: Vec<Range<usize>>,
-    },
-    Whole {
-        col_idx: usize,
-        slot: AsyncIoFutureSlot<exn::Result<ColumnChunkSlice, IoError>>,
-    },
-}
 
 pub(crate) struct FilterPhaseState {
     pub(crate) stage_idx: usize,
@@ -76,7 +57,6 @@ pub(crate) struct FilterPhaseState {
     pub(crate) checked_dict: bool,
     pub(crate) stage_sparse_slice: Option<ColumnChunkSlice>,
     pub(crate) stage_start: Option<fastant::Instant>,
-    pub(crate) pending_io: Option<PendingFilterIo>,
 }
 
 pub(crate) fn init_filter_phase(
@@ -108,7 +88,6 @@ pub(crate) fn init_filter_phase(
         checked_dict: false,
         stage_sparse_slice: None,
         stage_start: None,
-        pending_io: None,
     })
 }
 
@@ -141,118 +120,89 @@ impl ParquetMorselCursor {
             }
         }
     }
+    pub(crate) fn apply_filter_offsets(&mut self, cols: Vec<usize>, bytes_list: Vec<bytes::Bytes>) {
+        let CursorBackend::Object { ctx, .. } = &self.backend else {
+            unreachable!()
+        };
+        let rows = self.morsel.rg_rows;
+        let columns = cols
+            .into_iter()
+            .zip(bytes_list)
+            .filter_map(|(col, bytes)| {
+                let pages = decode_pages(self.rg_meta().column(col), &bytes, rows, ctx.file_len)?;
+                (pages.len() > 1).then_some((col, pages))
+            })
+            .collect();
+        self.pages = Some(Arc::new(PageScanPlan {
+            rows: std::iter::once(0..rows).collect(),
+            columns,
+        }));
+        self.late_offset_probed = true;
+    }
+
+    pub(crate) fn apply_filter_dict(
+        &mut self,
+        dictionary: ColumnChunkSlice,
+    ) -> exn::Result<(), IoError> {
+        let CursorPhase::FilterStages(mut fp) =
+            std::mem::replace(&mut self.phase, CursorPhase::Done)
+        else {
+            unreachable!("Dict result only arrives in FilterStages")
+        };
+        let stage = &self.stages[fp.stage_idx];
+        let idx = stage.col_idx;
+        let dt = &self.morsel.full_schema.field(idx).data_type;
+        let column = self.meta.row_group(self.morsel.row_group_idx).column(idx);
+        let matched = dictionary_may_match(column, dt, &stage.preds, dictionary.data())?;
+        if let Some(f) = self.morsel.filter_feedback.as_deref() {
+            f.record_dict_probe(idx, !matched);
+        }
+        if !matched {
+            if let (Some(f), Some(t0)) = (self.morsel.filter_feedback.as_deref(), fp.stage_start) {
+                let rows_in = fp.active.as_ref().map_or(self.morsel.num_rows, Vec::len) as u64;
+                f.record(
+                    idx,
+                    rows_in,
+                    0,
+                    t0.elapsed().as_nanos() as u64,
+                    is_unprojected_advisory_stage(stage),
+                );
+            }
+            self.record_morsel_outcome(&mut fp, 0);
+            self.finish_done();
+            return Ok(());
+        }
+        fp.checked_dict = true;
+        self.phase = CursorPhase::FilterStages(fp);
+        Ok(())
+    }
+
+    pub(crate) fn apply_filter_sparse(
+        &mut self,
+        bytes_list: Vec<bytes::Bytes>,
+        rows: Vec<Range<usize>>,
+    ) -> exn::Result<(), IoError> {
+        let data = join_page_bytes(bytes_list)?;
+        let file_len = match &self.backend {
+            CursorBackend::Object { ctx, .. } => ctx.file_len,
+            CursorBackend::Local { pread, .. } => parquet::file::reader::Length::len(pread),
+        };
+        if let CursorPhase::FilterStages(fp) = &mut self.phase {
+            fp.stage_sparse_slice =
+                Some(ColumnChunkSlice::from_bytes(data, 0, file_len).with_indexed_rows(rows));
+        }
+        Ok(())
+    }
+
     pub(crate) fn step_filter_stages(
         &mut self,
         mut fp: FilterPhaseState,
-    ) -> exn::Result<Option<MorselPoll>, IoError> {
-        if let Some(pending) = fp.pending_io.take() {
-            match pending {
-                PendingFilterIo::Offsets { cols, slot } => match slot.poll() {
-                    PollAsyncSlot::Pending { signal, observed } => {
-                        fp.pending_io = Some(PendingFilterIo::Offsets { cols, slot });
-                        self.phase = CursorPhase::FilterStages(fp);
-                        return Ok(Some(MorselPoll::PendingIo { signal, observed }));
-                    }
-                    PollAsyncSlot::Ready(res) => {
-                        let CursorBackend::Object { ctx, .. } = &self.backend else {
-                            unreachable!()
-                        };
-                        let rows = self.morsel.rg_rows;
-                        let columns = cols
-                            .into_iter()
-                            .zip(res?)
-                            .filter_map(|(col, bytes)| {
-                                let pages = decode_pages(
-                                    self.rg_meta().column(col),
-                                    &bytes,
-                                    rows,
-                                    ctx.file_len,
-                                )?;
-                                (pages.len() > 1).then_some((col, pages))
-                            })
-                            .collect();
-                        self.pages = Some(Arc::new(PageScanPlan {
-                            rows: std::iter::once(0..rows).collect(),
-                            columns,
-                        }));
-                        self.late_offset_probed = true;
-                    }
-                },
-                PendingFilterIo::Dict(slot) => match slot.poll() {
-                    PollAsyncSlot::Pending { signal, observed } => {
-                        fp.pending_io = Some(PendingFilterIo::Dict(slot));
-                        self.phase = CursorPhase::FilterStages(fp);
-                        return Ok(Some(MorselPoll::PendingIo { signal, observed }));
-                    }
-                    PollAsyncSlot::Ready(res) => {
-                        let dictionary = res?;
-                        let stage = &self.stages[fp.stage_idx];
-                        let idx = stage.col_idx;
-                        let dt = &self.morsel.full_schema.field(idx).data_type;
-                        let column = self.meta.row_group(self.morsel.row_group_idx).column(idx);
-                        let matched =
-                            dictionary_may_match(column, dt, &stage.preds, dictionary.data())?;
-                        if let Some(f) = self.morsel.filter_feedback.as_deref() {
-                            f.record_dict_probe(idx, !matched);
-                        }
-                        if !matched {
-                            if let (Some(f), Some(t0)) =
-                                (self.morsel.filter_feedback.as_deref(), fp.stage_start)
-                            {
-                                let rows_in =
-                                    fp.active.as_ref().map_or(self.morsel.num_rows, Vec::len)
-                                        as u64;
-                                f.record(
-                                    idx,
-                                    rows_in,
-                                    0,
-                                    t0.elapsed().as_nanos() as u64,
-                                    is_unprojected_advisory_stage(stage),
-                                );
-                            }
-                            self.record_morsel_outcome(&mut fp, 0);
-                            return Ok(Some(self.finish_done()));
-                        }
-                        fp.checked_dict = true;
-                    }
-                },
-                PendingFilterIo::Sparse { slot, rows } => match slot.poll() {
-                    PollAsyncSlot::Pending { signal, observed } => {
-                        fp.pending_io = Some(PendingFilterIo::Sparse { slot, rows });
-                        self.phase = CursorPhase::FilterStages(fp);
-                        return Ok(Some(MorselPoll::PendingIo { signal, observed }));
-                    }
-                    PollAsyncSlot::Ready(res) => {
-                        let data = join_page_bytes(res?)?;
-                        let file_len = match &self.backend {
-                            CursorBackend::Object { ctx, .. } => ctx.file_len,
-                            CursorBackend::Local { pread, .. } => {
-                                parquet::file::reader::Length::len(pread)
-                            }
-                        };
-                        fp.stage_sparse_slice = Some(
-                            ColumnChunkSlice::from_bytes(data, 0, file_len).with_indexed_rows(rows),
-                        );
-                    }
-                },
-                PendingFilterIo::Whole { col_idx, slot } => match slot.poll() {
-                    PollAsyncSlot::Pending { signal, observed } => {
-                        fp.pending_io = Some(PendingFilterIo::Whole { col_idx, slot });
-                        self.phase = CursorPhase::FilterStages(fp);
-                        return Ok(Some(MorselPoll::PendingIo { signal, observed }));
-                    }
-                    PollAsyncSlot::Ready(res) => {
-                        self.whole_fetched.insert(col_idx, res?);
-                    }
-                },
-            }
-        }
-
+    ) -> exn::Result<ScanDriverStep<ParquetAsyncResult>, IoError> {
         if fp.stage_idx >= self.stages.len() {
             let rows = fp.active.as_ref().map_or(self.morsel.num_rows, Vec::len);
             self.record_morsel_outcome(&mut fp, rows as u64);
             if rows == 0 {
-                return Ok(Some(self.finish_done()));
+                return Ok(self.finish_done());
             }
             // Unordered predicate pages can all overlap the literal, yet
             // exact filtering may leave only a handful of payload pages.
@@ -288,18 +238,18 @@ impl ParquetMorselCursor {
                         &self.morsel.file_key,
                         ranges,
                         ctx.opts.coalesce,
+                        move |bytes| ParquetAsyncResult::Offsets { cols, bytes },
                     )?;
-                    fp.pending_io = Some(PendingFilterIo::Offsets { cols, slot });
                     self.phase = CursorPhase::FilterStages(fp);
-                    return Ok(None);
+                    return Ok(ScanDriverStep::AwaitSlot(slot));
                 }
             }
             self.phase = CursorPhase::PrefetchPayload {
                 active: fp.active,
                 cached: fp.cached_cols,
-                pending_io: None,
+                fetched: false,
             };
-            return Ok(None);
+            return Ok(ScanDriverStep::Continue);
         }
 
         let stage = &self.stages[fp.stage_idx];
@@ -311,7 +261,7 @@ impl ParquetMorselCursor {
             {
                 fp.stage_idx += 1;
                 self.phase = CursorPhase::FilterStages(fp);
-                return Ok(None);
+                return Ok(ScanDriverStep::Continue);
             }
             if fb.is_some() {
                 fp.stage_start = Some(fastant::Instant::now());
@@ -337,10 +287,10 @@ impl ParquetMorselCursor {
                         &self.morsel.file_key,
                         range.start,
                         range.len,
+                        ParquetAsyncResult::Dict,
                     )?;
-                    fp.pending_io = Some(PendingFilterIo::Dict(slot));
                     self.phase = CursorPhase::FilterStages(fp);
-                    return Ok(None);
+                    return Ok(ScanDriverStep::AwaitSlot(slot));
                 }
                 fp.checked_dict = true;
             }
@@ -359,16 +309,22 @@ impl ParquetMorselCursor {
                     &self.morsel.file_key,
                     ranges,
                     sparse_opts,
+                    move |bytes| ParquetAsyncResult::Sparse { bytes, rows },
                 )?;
-                fp.pending_io = Some(PendingFilterIo::Sparse { slot, rows });
                 self.phase = CursorPhase::FilterStages(fp);
-                return Ok(None);
+                return Ok(ScanDriverStep::AwaitSlot(slot));
             }
             let (start, len) = self.checked_col_byte_range(idx)?;
-            let slot = spawn_object_chunk_fetch(&self.io, ctx, &self.morsel.file_key, start, len)?;
-            fp.pending_io = Some(PendingFilterIo::Whole { col_idx: idx, slot });
+            let slot = spawn_object_chunk_fetch(
+                &self.io,
+                ctx,
+                &self.morsel.file_key,
+                start,
+                len,
+                move |chunk| ParquetAsyncResult::Whole(idx, chunk),
+            )?;
             self.phase = CursorPhase::FilterStages(fp);
-            return Ok(None);
+            return Ok(ScanDriverStep::AwaitSlot(slot));
         }
 
         let rows_in = fp.active.as_ref().map_or(self.morsel.num_rows, Vec::len) as u64;
@@ -391,8 +347,8 @@ impl ParquetMorselCursor {
             |start, len| self.load_resident_or_local(idx, active_ref, start, len, sparse_ref),
         )?;
         let Some((new_active, cached_opt)) = outcome else {
-            self.phase = CursorPhase::PrepareFallback { pending_io: None };
-            return Ok(None);
+            self.phase = CursorPhase::PrepareFallback { fetched: false };
+            return Ok(ScanDriverStep::Continue);
         };
         if let (Some(f), Some(t0)) = (self.morsel.filter_feedback.as_deref(), fp.stage_start) {
             f.record(
@@ -405,7 +361,7 @@ impl ParquetMorselCursor {
         }
         if new_active.is_empty() {
             self.record_morsel_outcome(&mut fp, 0);
-            return Ok(Some(self.finish_done()));
+            return Ok(self.finish_done());
         }
         fp.active = Some(new_active);
         if let Some(pos) = output_pos {
@@ -416,39 +372,16 @@ impl ParquetMorselCursor {
         fp.stage_sparse_slice = None;
         fp.stage_start = None;
         self.phase = CursorPhase::FilterStages(fp);
-        Ok(None)
+        Ok(ScanDriverStep::Continue)
     }
 
     pub(crate) fn step_prefetch_payload(
         &mut self,
         active: Option<Vec<u32>>,
         cached: Vec<Option<CachedFilterCol>>,
-        mut pending_io: Option<PendingPayloadIo>,
-    ) -> exn::Result<Option<MorselPoll>, IoError> {
-        if let Some(slot) = pending_io.take() {
-            match slot.poll() {
-                PollAsyncSlot::Pending { signal, observed } => {
-                    self.phase = CursorPhase::PrefetchPayload {
-                        active,
-                        cached,
-                        pending_io: Some(slot),
-                    };
-                    return Ok(Some(MorselPoll::PendingIo { signal, observed }));
-                }
-                PollAsyncSlot::Ready(res) => {
-                    for fetched in res? {
-                        match fetched {
-                            FetchedPayloadCol::Whole(col, chunk) => {
-                                self.whole_fetched.insert(col, chunk);
-                            }
-                            FetchedPayloadCol::Sparse(col, chunk) => {
-                                self.sparse_payload_fetched.insert(col, chunk);
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
+        fetched: bool,
+    ) -> exn::Result<ScanDriverStep<ParquetAsyncResult>, IoError> {
+        if !fetched {
             let rows = active.as_ref().map_or(self.morsel.num_rows, Vec::len);
             let win_rows = window_rows_for_budget(
                 self.max_window_bytes,
@@ -590,9 +523,9 @@ impl ParquetMorselCursor {
                         self.phase = CursorPhase::PrefetchPayload {
                             active,
                             cached,
-                            pending_io: Some(slot),
+                            fetched: true,
                         };
-                        return Ok(None);
+                        return Ok(ScanDriverStep::AwaitSlot(slot));
                     }
                 }
             }
@@ -614,10 +547,9 @@ impl ParquetMorselCursor {
                 active,
                 cached,
                 built: vec![None; proj_len],
-                pending_whole: None,
             };
         }
-        Ok(None)
+        Ok(ScanDriverStep::Continue)
     }
 }
 

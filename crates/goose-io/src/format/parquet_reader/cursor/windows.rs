@@ -19,15 +19,12 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use goose_ir::DataType;
-use goose_vector::MorselPoll;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 use parquet::file::reader::ChunkReader;
 
 use crate::IoError;
-use crate::io_channel::AsyncIoFutureSlot;
-use crate::io_channel::PollAsyncSlot;
 use crate::parquet_decoder::CachedFilterCol;
 use crate::parquet_decoder::MorselWindow;
 use crate::parquet_decoder::eval_early_predicates;
@@ -36,8 +33,9 @@ use crate::parquet_decoder::supports_native_col;
 use crate::parquet_reader::cursor::CursorBackend;
 use crate::parquet_reader::cursor::CursorPhase;
 use crate::parquet_reader::cursor::ParquetMorselCursor;
+use crate::parquet_reader::cursor::object_fetch::ParquetAsyncResult;
+use crate::parquet_reader::cursor::object_fetch::ParquetAsyncSlot;
 use crate::parquet_reader::cursor::object_fetch::PayloadDictionary;
-use crate::parquet_reader::cursor::object_fetch::PendingIndexedWindowIo;
 use crate::parquet_reader::cursor::object_fetch::spawn_object_chunk_fetch;
 use crate::parquet_reader::morsel::ColSlot;
 use crate::parquet_reader::morsel::DecodeScratch;
@@ -52,25 +50,7 @@ use crate::parquet_reader::morsel::skip_column_records;
 use crate::parquet_reader::morsel::try_build_native_window_column;
 use crate::parquet_reader::morsel::window_rows_for_budget;
 use crate::pread::ColumnChunkSlice;
-
-pub(crate) fn take_window_rows(
-    batch: &RowVector,
-    offset: usize,
-    max_rows: usize,
-    max_bytes: usize,
-) -> usize {
-    let mut n = (batch.num_rows - offset).min(max_rows.max(1));
-    if max_bytes < usize::MAX {
-        while n > 1 {
-            let bytes = batch.decoded_bytes_in_range(offset..offset + n);
-            if bytes <= max_bytes {
-                break;
-            }
-            n = (((n as u128 * max_bytes as u128) / bytes as u128) as usize).clamp(1, n - 1);
-        }
-    }
-    n
-}
+use crate::scan_cursor::ScanDriverStep;
 
 pub(crate) struct NativeWindowState {
     pub(crate) active: Option<Vec<u32>>,
@@ -82,8 +62,6 @@ pub(crate) struct NativeWindowState {
     pub(crate) start: usize,
     pub(crate) cursor: usize,
     pub(crate) scratch: DecodeScratch,
-    pub(crate) pending_io: Option<PendingIndexedWindowIo>,
-    pub(crate) pending_batch: Option<(RowVector, usize)>,
 }
 
 pub(crate) struct FallbackState {
@@ -92,7 +70,6 @@ pub(crate) struct FallbackState {
     pub(crate) scratch: DecodeScratch,
     pub(crate) b_size: usize,
     pub(crate) read_so_far: usize,
-    pub(crate) pending_batch: Option<(RowVector, usize)>,
 }
 
 impl ParquetMorselCursor {
@@ -189,8 +166,6 @@ impl ParquetMorselCursor {
             start: 0,
             cursor: 0,
             scratch: DecodeScratch::default(),
-            pending_io: None,
-            pending_batch: None,
         })
     }
 
@@ -202,7 +177,7 @@ impl ParquetMorselCursor {
         window: Range<usize>,
         page_budget: usize,
         cached: &Option<(Range<usize>, Vector)>,
-    ) -> exn::Result<Option<PendingIndexedWindowIo>, IoError> {
+    ) -> exn::Result<Option<ParquetAsyncSlot>, IoError> {
         let CursorBackend::Object { ctx, .. } = &self.backend else {
             return Ok(None);
         };
@@ -211,10 +186,14 @@ impl ParquetMorselCursor {
         }
         let Some(pages) = self.pages.as_ref().and_then(|p| p.columns.get(&col_idx)) else {
             let (start, len) = self.checked_col_byte_range(col_idx)?;
-            return Ok(Some(PendingIndexedWindowIo::Whole {
-                col_idx,
-                slot: spawn_object_chunk_fetch(&self.io, ctx, &self.morsel.file_key, start, len)?,
-            }));
+            return Ok(Some(spawn_object_chunk_fetch(
+                &self.io,
+                ctx,
+                &self.morsel.file_key,
+                start,
+                len,
+                move |chunk| ParquetAsyncResult::Whole(col_idx, chunk),
+            )?));
         };
         let base = self.morsel.start_row_in_rg;
         let physical = |i| base + active.map_or(i, |a| a[i] as usize);
@@ -234,16 +213,14 @@ impl ParquetMorselCursor {
                 .filter(|p| p.rows.contains(&first))
             else {
                 let (start, len) = self.checked_col_byte_range(col_idx)?;
-                return Ok(Some(PendingIndexedWindowIo::Whole {
-                    col_idx,
-                    slot: spawn_object_chunk_fetch(
-                        &self.io,
-                        ctx,
-                        &self.morsel.file_key,
-                        start,
-                        len,
-                    )?,
-                }));
+                return Ok(Some(spawn_object_chunk_fetch(
+                    &self.io,
+                    ctx,
+                    &self.morsel.file_key,
+                    start,
+                    len,
+                    move |chunk| ParquetAsyncResult::Whole(col_idx, chunk),
+                )?));
             };
             let decoded = page
                 .rows
@@ -251,33 +228,33 @@ impl ParquetMorselCursor {
                 .saturating_mul(dt.nominal_byte_width().max(1) + 1);
             if decoded.saturating_add(page.bytes.len) > page_budget {
                 let (start, len) = self.checked_col_byte_range(col_idx)?;
-                return Ok(Some(PendingIndexedWindowIo::Whole {
-                    col_idx,
-                    slot: spawn_object_chunk_fetch(
-                        &self.io,
-                        ctx,
-                        &self.morsel.file_key,
-                        start,
-                        len,
-                    )?,
-                }));
+                return Ok(Some(spawn_object_chunk_fetch(
+                    &self.io,
+                    ctx,
+                    &self.morsel.file_key,
+                    start,
+                    len,
+                    move |chunk| ParquetAsyncResult::Whole(col_idx, chunk),
+                )?));
             }
             let range = page.bytes;
             if !self
                 .indexed_page_fetched
                 .contains_key(&(col_idx, range.start))
             {
-                return Ok(Some(PendingIndexedWindowIo::Page {
-                    col_idx,
-                    page_start: range.start,
-                    slot: spawn_object_chunk_fetch(
-                        &self.io,
-                        ctx,
-                        &self.morsel.file_key,
-                        range.start,
-                        range.len,
-                    )?,
-                }));
+                let page_start = range.start;
+                return Ok(Some(spawn_object_chunk_fetch(
+                    &self.io,
+                    ctx,
+                    &self.morsel.file_key,
+                    range.start,
+                    range.len,
+                    move |chunk| ParquetAsyncResult::IndexedPage {
+                        col_idx,
+                        page_start,
+                        chunk,
+                    },
+                )?));
             }
             let count = active.map_or_else(
                 || (page.rows.end - first).min(window.end - at),
@@ -445,7 +422,6 @@ impl ParquetMorselCursor {
             scratch: DecodeScratch::default(),
             b_size,
             read_so_far: 0,
-            pending_batch: None,
         })
     }
 
@@ -454,28 +430,7 @@ impl ParquetMorselCursor {
         active: Option<Vec<u32>>,
         mut cached: Vec<Option<CachedFilterCol>>,
         mut built: Vec<Option<Vector>>,
-        mut pending_whole: Option<(
-            usize,
-            AsyncIoFutureSlot<exn::Result<ColumnChunkSlice, IoError>>,
-        )>,
-    ) -> exn::Result<Option<MorselPoll>, IoError> {
-        if let Some((col_idx, slot)) = pending_whole.take() {
-            match slot.poll() {
-                PollAsyncSlot::Pending { signal, observed } => {
-                    self.phase = CursorPhase::GatherSingleWindow {
-                        active,
-                        cached,
-                        built,
-                        pending_whole: Some((col_idx, slot)),
-                    };
-                    return Ok(Some(MorselPoll::PendingIo { signal, observed }));
-                }
-                PollAsyncSlot::Ready(res) => {
-                    self.whole_fetched.insert(col_idx, res?);
-                }
-            }
-        }
-
+    ) -> exn::Result<ScanDriverStep<ParquetAsyncResult>, IoError> {
         let active_ref = active.as_deref();
         let rows = active_ref.map_or(self.morsel.num_rows, <[u32]>::len);
         let mut need_whole_fetch: Option<usize> = None;
@@ -539,14 +494,20 @@ impl ParquetMorselCursor {
                 unreachable!();
             };
             let (start, len) = self.checked_col_byte_range(missing_idx)?;
-            let slot = spawn_object_chunk_fetch(&self.io, ctx, &self.morsel.file_key, start, len)?;
+            let slot = spawn_object_chunk_fetch(
+                &self.io,
+                ctx,
+                &self.morsel.file_key,
+                start,
+                len,
+                move |chunk| ParquetAsyncResult::Whole(missing_idx, chunk),
+            )?;
             self.phase = CursorPhase::GatherSingleWindow {
                 active,
                 cached,
                 built,
-                pending_whole: Some((missing_idx, slot)),
             };
-            return Ok(None);
+            return Ok(ScanDriverStep::AwaitSlot(slot));
         }
 
         let vectors: Vec<Vector> = built
@@ -555,66 +516,21 @@ impl ParquetMorselCursor {
             .collect();
         let batch = RowVector::new_with_rows(self.proj_schema.clone(), vectors, rows)
             .map_err(IoError::from_vector)?;
-        self.phase = CursorPhase::EmitSliceWindow { batch, offset: 0 };
-        Ok(None)
+        self.phase = CursorPhase::Done;
+        Ok(ScanDriverStep::EmitBatch {
+            batch,
+            max_rows: self.b_size,
+            max_bytes: self.max_window_bytes,
+            flatten_decimals: true,
+        })
     }
 
     pub(crate) fn step_emit_native_windows(
         &mut self,
         mut ws: NativeWindowState,
-    ) -> exn::Result<Option<MorselPoll>, IoError> {
-        if let Some((batch, offset)) = ws.pending_batch.take() {
-            let n = take_window_rows(&batch, offset, ws.width_rows, self.max_window_bytes);
-            let slice = batch.slice(offset, n);
-            let next = offset + n;
-            if next < batch.num_rows {
-                ws.pending_batch = Some((batch, next));
-                self.phase = CursorPhase::EmitNativeWindows(ws);
-            } else if ws.start >= ws.total {
-                self.release.release_now();
-                self.phase = CursorPhase::Done;
-            } else {
-                self.phase = CursorPhase::EmitNativeWindows(ws);
-            }
-            return Ok(Some(MorselPoll::Batch(slice)));
-        }
-
-        if let Some(pending) = ws.pending_io.take() {
-            match pending {
-                PendingIndexedWindowIo::Page {
-                    col_idx,
-                    page_start,
-                    slot,
-                } => match slot.poll() {
-                    PollAsyncSlot::Pending { signal, observed } => {
-                        ws.pending_io = Some(PendingIndexedWindowIo::Page {
-                            col_idx,
-                            page_start,
-                            slot,
-                        });
-                        self.phase = CursorPhase::EmitNativeWindows(ws);
-                        return Ok(Some(MorselPoll::PendingIo { signal, observed }));
-                    }
-                    PollAsyncSlot::Ready(res) => {
-                        self.indexed_page_fetched
-                            .insert((col_idx, page_start), res?);
-                    }
-                },
-                PendingIndexedWindowIo::Whole { col_idx, slot } => match slot.poll() {
-                    PollAsyncSlot::Pending { signal, observed } => {
-                        ws.pending_io = Some(PendingIndexedWindowIo::Whole { col_idx, slot });
-                        self.phase = CursorPhase::EmitNativeWindows(ws);
-                        return Ok(Some(MorselPoll::PendingIo { signal, observed }));
-                    }
-                    PollAsyncSlot::Ready(res) => {
-                        self.whole_fetched.insert(col_idx, res?);
-                    }
-                },
-            }
-        }
-
+    ) -> exn::Result<ScanDriverStep<ParquetAsyncResult>, IoError> {
         if ws.start >= ws.total {
-            return Ok(Some(self.finish_done()));
+            return Ok(self.finish_done());
         }
 
         let end = ws.start.saturating_add(ws.width_rows).min(ws.total);
@@ -639,10 +555,9 @@ impl ParquetMorselCursor {
                 }
             }
         }
-        if let Some(io_req) = found_io_req {
-            ws.pending_io = Some(io_req);
+        if let Some(slot) = found_io_req {
             self.phase = CursorPhase::EmitNativeWindows(ws);
-            return Ok(None);
+            return Ok(ScanDriverStep::AwaitSlot(slot));
         }
 
         let mut need_fallback_whole: Option<usize> = None;
@@ -779,14 +694,16 @@ impl ParquetMorselCursor {
                 unreachable!();
             };
             let (c_start, c_len) = self.checked_col_byte_range(missing_col)?;
-            let slot =
-                spawn_object_chunk_fetch(&self.io, ctx, &self.morsel.file_key, c_start, c_len)?;
-            ws.pending_io = Some(PendingIndexedWindowIo::Whole {
-                col_idx: missing_col,
-                slot,
-            });
+            let slot = spawn_object_chunk_fetch(
+                &self.io,
+                ctx,
+                &self.morsel.file_key,
+                c_start,
+                c_len,
+                move |chunk| ParquetAsyncResult::Whole(missing_col, chunk),
+            )?;
             self.phase = CursorPhase::EmitNativeWindows(ws);
-            return Ok(None);
+            return Ok(ScanDriverStep::AwaitSlot(slot));
         }
 
         let vecs = ws
@@ -802,48 +719,25 @@ impl ParquetMorselCursor {
         ws.width_rows = ws.width_rows.min(
             (self.max_window_bytes / batch.decoded_bytes().div_ceil(end - start).max(1)).max(1),
         );
+        let max_rows = ws.width_rows;
         ws.start = end;
-        if self.max_window_bytes < usize::MAX
-            && batch.num_rows > 1
-            && batch.decoded_bytes() > self.max_window_bytes
-        {
-            let n = take_window_rows(&batch, 0, ws.width_rows, self.max_window_bytes);
-            if n < batch.num_rows {
-                let slice = batch.slice(0, n);
-                ws.pending_batch = Some((batch, n));
-                self.phase = CursorPhase::EmitNativeWindows(ws);
-                return Ok(Some(MorselPoll::Batch(slice)));
-            }
-        }
         if ws.start >= ws.total {
-            self.release.release_now();
             self.phase = CursorPhase::Done;
         } else {
             self.phase = CursorPhase::EmitNativeWindows(ws);
         }
-        Ok(Some(MorselPoll::Batch(batch)))
+        Ok(ScanDriverStep::EmitBatch {
+            batch,
+            max_rows,
+            max_bytes: self.max_window_bytes,
+            flatten_decimals: false,
+        })
     }
 
     pub(crate) fn step_emit_fallback(
         &mut self,
         mut fb: FallbackState,
-    ) -> exn::Result<MorselPoll, IoError> {
-        if let Some((batch, offset)) = fb.pending_batch.take() {
-            let n = take_window_rows(&batch, offset, fb.b_size, self.max_window_bytes);
-            let slice = batch.slice(offset, n);
-            let next = offset + n;
-            if next < batch.num_rows {
-                fb.pending_batch = Some((batch, next));
-                self.phase = CursorPhase::EmitFallback(fb);
-            } else if fb.read_so_far >= self.morsel.num_rows {
-                self.release.release_now();
-                self.phase = CursorPhase::Done;
-            } else {
-                self.phase = CursorPhase::EmitFallback(fb);
-            }
-            return Ok(MorselPoll::Batch(slice));
-        }
-
+    ) -> exn::Result<ScanDriverStep<ParquetAsyncResult>, IoError> {
         let out_col_count = self.proj_indices.len();
         while fb.read_so_far < self.morsel.num_rows {
             let chunk = (self.morsel.num_rows - fb.read_so_far).min(fb.b_size);
@@ -940,25 +834,22 @@ impl ParquetMorselCursor {
                 if self.max_window_bytes < usize::MAX
                     && active_rows > 1
                     && batch.decoded_bytes() > self.max_window_bytes
+                    && batch.selection.is_some()
                 {
-                    if batch.selection.is_some() {
-                        batch = batch.compact();
-                    }
-                    let n = take_window_rows(&batch, 0, fb.b_size, self.max_window_bytes);
-                    if n < batch.num_rows {
-                        let slice = batch.slice(0, n);
-                        fb.pending_batch = Some((batch, n));
-                        self.phase = CursorPhase::EmitFallback(fb);
-                        return Ok(MorselPoll::Batch(slice));
-                    }
+                    batch = batch.compact();
                 }
+                let max_rows = fb.b_size;
                 if fb.read_so_far >= self.morsel.num_rows {
-                    self.release.release_now();
                     self.phase = CursorPhase::Done;
                 } else {
                     self.phase = CursorPhase::EmitFallback(fb);
                 }
-                return Ok(MorselPoll::Batch(batch));
+                return Ok(ScanDriverStep::EmitBatch {
+                    batch,
+                    max_rows,
+                    max_bytes: self.max_window_bytes,
+                    flatten_decimals: false,
+                });
             }
         }
         Ok(self.finish_done())

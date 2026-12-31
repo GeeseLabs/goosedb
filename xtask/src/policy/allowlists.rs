@@ -29,11 +29,7 @@ pub const HOST_BOUNDARIES: &[&str] = &[
 pub const SIMD_DISPATCH_BOUNDARY: &str = "crates/goose-common/src/simd.rs";
 
 pub const NON_BLOCKING_SCAN_CURSORS: &[&str] = &[
-    "crates/goose-io/src/format/parquet_reader/cursor.rs",
-    "crates/goose-io/src/format/parquet_reader/cursor/filter.rs",
-    "crates/goose-io/src/format/parquet_reader/cursor/object_fetch.rs",
-    "crates/goose-io/src/format/parquet_reader/cursor/windows.rs",
-    "crates/goose-io/src/format/range_source.rs",
+    "crates/goose-io/src/format/scan_cursor.rs",
     "crates/goose-lakehouse/src/goose_db/scan/cursor.rs",
     "crates/goose-lakehouse/src/goose_db/scan/cursor/aggregate.rs",
     "crates/goose-lakehouse/src/goose_db/scan/cursor/decode.rs",

@@ -1203,11 +1203,11 @@ impl TableSource for IcebergTableSource {
             return Ok(goose_file::wrap_adapted_goose_cursor(goose, inner));
         }
         if let Some(adapted) = morsel.downcast_custom::<IcebergAdaptedMorsel>() {
-            return Ok(Some(Box::new(morsel::AdaptedIcebergCursor::new(
+            return Ok(Some(morsel::open_adapted_iceberg_cursor(
                 adapted,
                 batch_size,
                 max_window_bytes,
-            ))));
+            )));
         }
         crate::parquet_reader::cursor::open_parquet_or_hive_cursor(
             morsel,
