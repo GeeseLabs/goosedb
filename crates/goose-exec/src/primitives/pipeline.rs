@@ -160,14 +160,23 @@ impl FusedAggPlan {
         tail_start: usize,
         host: Arc<goose_ir::GlobalContext>,
     ) -> Option<Arc<Self>> {
-        // Keep `FusedAggPlan` restricted to `HashAggMode::Single`: `HashAggExec(Partial)`
-        // preserves its L2-bounded `Partitioned` promotion and high-cardinality protection while
-        // avoiding dead-lane `Project`/`PackKey`/`HashMix` work on low-selectivity inputs.
-        if !primitives_enabled_for_host(&host)
-            || agg_exec.mode != HashAggMode::Single
-            || agg_exec.positional_groups
-            || agg_exec.output_schema.len() != agg_exec.key_types.len() + agg_exec.agg_specs.len()
-        {
+        let schema_matches = match agg_exec.mode {
+            HashAggMode::Single => {
+                agg_exec.output_schema.len() == agg_exec.key_types.len() + agg_exec.agg_specs.len()
+            }
+            HashAggMode::Partial => {
+                let partial = agg_exec.partial_state_schema();
+                agg_exec.output_schema.len() == partial.len()
+                    && agg_exec
+                        .output_schema
+                        .fields()
+                        .iter()
+                        .zip(partial.fields())
+                        .all(|(out, exp)| out.data_type == exp.data_type)
+            }
+            _ => false,
+        };
+        if !primitives_enabled_for_host(&host) || agg_exec.positional_groups || !schema_matches {
             return None;
         }
 
