@@ -16,6 +16,7 @@
 //! filesystem URIs, with shared `reqwest` HTTP transport, timeouts, retries, and vended
 //! [`StorageCredentials`].
 
+mod diagnostics;
 mod http_range;
 mod operators;
 mod s3_ops;
