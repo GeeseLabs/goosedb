@@ -427,10 +427,7 @@ fn finalize_grouped_tables<K: PackedKey>(
         && (tables
             .iter()
             .all(|(t, _)| total_groups - t.num_groups() >= ctx.config.batch_size.max(1))
-            || exec
-                .agg_specs
-                .iter()
-                .any(|spec| spec.output_type.is_float()))
+            || plan.needs_driver_order())
     {
         match merge_grouped_partitions(&tables, total_groups, plan, exec, ctx) {
             Ok(batches) => return Ok(GroupedMergeResult::Batches(batches)),
