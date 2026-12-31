@@ -17,6 +17,7 @@
 use std::io::Seek;
 use std::io::Write;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use exn::Result;
 use goose_format::catalog::OwnedTableEntry;
@@ -51,14 +52,22 @@ const STRIPE_ALIGNMENT: usize = 4096;
 const HARD_MAX_STRIPE_BYTES: usize = 64 << 20;
 const SIZING_CHUNK_ROWS: usize = STRIPE_ALIGNMENT;
 
+enum StripeConcurrency<'a> {
+    #[cfg(feature = "test-utils")]
+    Explicit(usize),
+    Budget {
+        parallelism: usize,
+        active_threads: Option<&'a AtomicUsize>,
+    },
+}
+
 fn write_row_vector_stripe(
     out: &mut (impl Seek + Write),
     schema: &Schema,
     format_schema: &GooseSchema,
     batch: &RowVector,
     options: &StripeOptions,
-    threads: Option<usize>,
-    parallelism: usize,
+    concurrency: StripeConcurrency<'_>,
 ) -> Result<WrittenStripe, IoError> {
     if batch.columns.len() != schema.len() {
         exn::bail!(IoError::type_mismatch(
@@ -95,8 +104,9 @@ fn write_row_vector_stripe(
             )
         })
         .collect();
-    match threads {
-        Some(t) => goose_format::stripe::write_stripe_with_threads(
+    match concurrency {
+        #[cfg(feature = "test-utils")]
+        StripeConcurrency::Explicit(t) => goose_format::stripe::write_stripe_with_threads(
             out,
             format_schema,
             batch.num_rows,
@@ -105,14 +115,17 @@ fn write_row_vector_stripe(
             t,
         )
         .into_io(),
-        None => goose_format::stripe::write_stripe_columns(
+        StripeConcurrency::Budget {
+            parallelism,
+            active_threads,
+        } => goose_format::stripe::write_stripe_columns(
             out,
             format_schema,
             batch.num_rows,
             &inputs,
             options,
             parallelism,
-            None,
+            active_threads,
         )
         .into_io(),
     }
@@ -156,6 +169,7 @@ pub(crate) struct StripeWriter {
     widths: Vec<ColumnSize>,
     options: StripeOptions,
     parallelism: usize,
+    active_threads: Option<Arc<AtomicUsize>>,
 }
 
 impl StripeWriter {
@@ -169,11 +183,17 @@ impl StripeWriter {
             widths: vec![ColumnSize::default(); schema.len()],
             options,
             parallelism: 1,
+            active_threads: None,
         }
     }
 
-    pub(crate) fn set_parallelism(&mut self, parallelism: usize) {
+    pub(crate) fn set_parallelism(
+        &mut self,
+        parallelism: usize,
+        active_threads: Option<Arc<AtomicUsize>>,
+    ) {
         self.parallelism = parallelism.max(1);
+        self.active_threads = active_threads;
     }
 
     pub(crate) fn pending_bytes(&self) -> usize {
@@ -329,8 +349,10 @@ impl StripeWriter {
                 &self.format_schema,
                 &batch,
                 &self.options,
-                None,
-                self.parallelism,
+                StripeConcurrency::Budget {
+                    parallelism: self.parallelism,
+                    active_threads: self.active_threads.as_deref(),
+                },
             )?;
             table
                 .push_stripe(written.meta, &written.hlls, written.page_indexes)
@@ -369,8 +391,7 @@ pub fn write_stripe_with_threads_and_pgi(
         &format_schema,
         batch,
         options,
-        Some(threads),
-        1,
+        StripeConcurrency::Explicit(threads),
     )?;
     for (col, pgi) in written.meta.columns.iter_mut().zip(written.page_indexes) {
         col.paged.page_index = write_block_span(out, &pgi).into_io()?;

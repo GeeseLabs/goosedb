@@ -456,6 +456,7 @@ impl GooseFileWriter {
         let (file, staging) = TemporaryFile::create(&path)?;
         let admitted = crate::local_io::AdmittedFile::new(file).map_err(io_error)?;
         let parallelism = io.available_parallelism();
+        let active_threads = io.stripe_encode_threads();
         let inner = FormatFileWriter::new(
             admitted,
             schema,
@@ -463,7 +464,7 @@ impl GooseFileWriter {
             resolved_sort_keys,
             BTreeMap::new(),
         )?
-        .with_parallelism(parallelism);
+        .with_parallelism(parallelism, Some(active_threads));
         Ok(Self {
             inner,
             path,
@@ -544,6 +545,7 @@ impl<W: Write> GooseFragment<W> {
         options: &GooseWriteOptions,
     ) -> Result<Self, IoError> {
         let parallelism = io.available_parallelism();
+        let active_threads = io.stripe_encode_threads();
         let inner = FormatFileWriter::new_stream(
             out,
             schema,
@@ -551,7 +553,7 @@ impl<W: Write> GooseFragment<W> {
             Vec::new(),
             BTreeMap::new(),
         )?
-        .with_parallelism(parallelism);
+        .with_parallelism(parallelism, Some(active_threads));
         Ok(Self { inner })
     }
 
@@ -581,6 +583,7 @@ impl<W: Write> GooseFragment<W> {
         field_ids: &[i32],
     ) -> Result<Self, IoError> {
         let parallelism = io.available_parallelism();
+        let active_threads = io.stripe_encode_threads();
         let inner = FormatFileWriter::new_stream(
             out,
             schema,
@@ -588,7 +591,7 @@ impl<W: Write> GooseFragment<W> {
             Vec::new(),
             BTreeMap::new(),
         )?
-        .with_parallelism(parallelism)
+        .with_parallelism(parallelism, Some(active_threads))
         .with_assigned_field_ids(field_ids)?;
         Ok(Self { inner })
     }

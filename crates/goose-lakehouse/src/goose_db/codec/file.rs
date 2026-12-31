@@ -20,6 +20,7 @@ use std::io::Seek;
 use std::io::Write;
 use std::ops::Deref;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use bytes::Bytes;
 use exn::Exn;
@@ -170,8 +171,12 @@ impl<W> GooseFileWriter<W> {
 
     /// Sets the maximum number of threads this writer may draw from the shared stripe-encoder
     /// budget when flushing multi-column stripes (`>= 4,096` rows).
-    pub fn with_parallelism(mut self, parallelism: usize) -> Self {
-        self.stripes.set_parallelism(parallelism);
+    pub fn with_parallelism(
+        mut self,
+        parallelism: usize,
+        active_threads: Option<Arc<AtomicUsize>>,
+    ) -> Self {
+        self.stripes.set_parallelism(parallelism, active_threads);
         self
     }
 }
