@@ -2701,6 +2701,143 @@ mod spill_tests {
         drop(runtime);
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn dictionary_partition_key_folds_to_constant_and_selects_prefix_scan_at_2_mib() {
+        let input = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("day", DataType::Int32, false),
+            Field::new("region", DataType::Utf8, false),
+            Field::new("price", DataType::Decimal(12, 2), false),
+        ]));
+        let region_dict_values = Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &(0..5)
+                    .map(|i| ScalarValue::Utf8(format!("region-{i}")))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+            .to_flat(),
+        );
+        let total_rows = 20_000usize;
+        let stripe = 2_048usize;
+        let mut batches = Vec::new();
+        let mut offset = 0usize;
+        while offset < total_rows {
+            let len = stripe.min(total_rows - offset);
+            let ids = goose_vector::AlignedBuffer::from_fn(len, |i| (offset + i + 1) as i64);
+            let days = goose_vector::AlignedBuffer::from_fn(len, |i| {
+                (((offset + i + 1) * 31) % 365) as i32
+            });
+            let region_codes =
+                goose_vector::AlignedBuffer::from_fn(len, |i| ((offset + i + 1) % 5) as u32);
+            let prices = goose_vector::AlignedBuffer::from_fn(len, |i| {
+                (((offset + i + 1) * 13) % 10_007) as i128
+            });
+            batches.push(
+                RowVector::new(
+                    input.clone(),
+                    vec![
+                        Vector::Flat(goose_vector::FlatVector::Int64 {
+                            values: ids,
+                            nulls: None,
+                        }),
+                        Vector::Flat(goose_vector::FlatVector::Int32 {
+                            values: days,
+                            nulls: None,
+                        }),
+                        Vector::Dictionary(goose_vector::DictionaryVector {
+                            values: Arc::clone(&region_dict_values),
+                            indices: region_codes,
+                            nulls: None,
+                        }),
+                        Vector::Flat(goose_vector::FlatVector::Decimal128 {
+                            values: prices,
+                            precision: 12,
+                            scale: 2,
+                            nulls: None,
+                        }),
+                    ],
+                )
+                .unwrap(),
+            );
+            offset += len;
+        }
+
+        // Single-partition rows materialized from a dictionary UTF-8 key must fold to a
+        // Constant vector just like flat UTF-8 keys so spilled runs stay compact.
+        let r0_indices: Vec<u32> = (0..batches[0].num_rows as u32)
+            .filter(|&r| (r as usize + 1).is_multiple_of(5))
+            .collect();
+        let materialized = materialize_rows(&batches[0], &r0_indices).unwrap();
+        assert!(
+            matches!(
+                materialized.column(2),
+                Vector::Constant(c) if *c.value() == ScalarValue::Utf8("region-0".into())
+            ),
+            "dictionary UTF-8 partition key should fold to Constant in materialize_rows"
+        );
+
+        let exprs = [WindowExpr {
+            func: goose_ir::WindowFunc::Sum,
+            args: vec![col("price")],
+            partition_by: vec![col("region")],
+            order_by: vec![
+                SortExpr::new(col("day"), true, false),
+                SortExpr::new(col("id"), true, false),
+            ],
+            frame: None,
+            filter: None,
+            ignore_nulls: false,
+            data_type: DataType::Decimal(38, 2),
+        }];
+        let schema = Arc::new(stage_schema(&exprs, None, &input));
+        let expected = rows(
+            &execute_batches(
+                &batches,
+                &input,
+                &exprs,
+                None,
+                &schema,
+                &ExecutionConfig::default(),
+            )
+            .unwrap(),
+        );
+
+        let dir = std::env::temp_dir().join(goose_io::new_run_id());
+        let runtime = Arc::new(goose_io::DiskSpillRuntime::new(&dir));
+        let pool = MemoryPool::new(2 << 20);
+        let config = ExecutionConfig::default()
+            .with_num_drivers(2)
+            .with_memory_limit_bytes(Some(2 << 20));
+        let metrics = OperatorMetrics::new_arc();
+        let out = run_window_stage(
+            BatchStream::from_references(batches),
+            (input, schema),
+            (&exprs, None),
+            &config,
+            (Some(pool.clone()), Some(runtime.clone())),
+            (metrics, None),
+        )
+        .unwrap()
+        .into_batches()
+        .unwrap();
+        assert_eq!(rows(&out), expected);
+        assert_eq!(
+            config
+                .fast_paths
+                .selections()
+                .count(goose_exec::FastPath::WindowPrefixScan),
+            5,
+            "all 5 spilled partitions should select WindowPrefixScan within 2 MiB with headroom"
+        );
+        drop(out);
+        assert_eq!(pool.reserved_bytes(), 0);
+        assert!(pool.peak_bytes() <= pool.limit_bytes());
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 mod extrema_tests {

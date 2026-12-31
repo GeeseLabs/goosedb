@@ -5334,3 +5334,440 @@ fn multi_output_fallible_dict_preserves_row_order_error_priority() {
         "dict UPPER sibling must stay dictionary-encoded when all rows succeed"
     );
 }
+
+#[test]
+fn tight_pool_decimal_adjusted_product_nested_and_low_card_dict() {
+    let n = 50_000;
+    let one = lit(ScalarValue::Decimal128(100, 8, 2));
+    let adjusted = binary(one, BinaryOp::Sub, col("discount"));
+    let product = binary(col("price"), BinaryOp::Mul, adjusted);
+
+    // Nested dictionary price with a NULL row forcing fallback alongside low-cardinality
+    // dictionary discount fits cleanly within 1 MiB without materializing an intermediate
+    // dense adjusted column (two 50k Decimal128 buffers would exceed 1.6 MiB).
+    let inner_price = Vector::Flat(FlatVector::Decimal128 {
+        values: AlignedBuffer::from_slice(&[200, 400]),
+        precision: 8,
+        scale: 2,
+        nulls: None,
+    });
+    let mut price_nulls = MutableBitmap::new_all_set(n);
+    price_nulls.unset(1);
+    let nested_price = Vector::from_dictionary(
+        AlignedBuffer::from_fn(n, |i| (i % 4) as u32),
+        repeated(inner_price, 4),
+        Some(price_nulls.freeze()),
+    )
+    .unwrap();
+    let low_card_discount = Vector::Dictionary(DictionaryVector {
+        values: Arc::new(FlatVector::Decimal128 {
+            values: AlignedBuffer::from_slice(&[25, 50]),
+            precision: 8,
+            scale: 2,
+            nulls: None,
+        }),
+        indices: AlignedBuffer::from_fn(n, |i| (i % 2) as u32),
+        nulls: None,
+    });
+    let batch = input(vec![
+        ("price", nested_price),
+        ("discount", low_card_discount.clone()),
+    ]);
+    let program = ExprCompiler::compile_one(&product, &batch.schema, None).unwrap();
+    assert!(matches!(root(&program, 0), Op::AdjustedDecimalProduct(_)));
+    bounded(1 << 20, || {
+        let out = program.eval_one(&batch, None).unwrap();
+        assert!(matches!(
+            out.get_scalar(0),
+            ScalarValue::Decimal128(15_000, _, 4)
+        ));
+        assert!(out.is_null(1));
+        assert!(matches!(
+            out.get_scalar(2),
+            ScalarValue::Decimal128(15_000, _, 4)
+        ));
+        assert!(held_bytes() <= n * size_of::<i128>() + bitmap_allocation(n));
+    });
+
+    // Constant price with low-cardinality dictionary discount fits in O(|dict|) bytes.
+    let const_batch = input(vec![
+        (
+            "price",
+            Vector::new_constant(ScalarValue::Decimal128(200, 8, 2), n),
+        ),
+        ("discount", low_card_discount),
+    ]);
+    let const_prog = ExprCompiler::compile_one(&product, &const_batch.schema, None).unwrap();
+    let peak = bounded(1 << 20, || {
+        let out = const_prog.eval_one(&const_batch, None).unwrap();
+        assert!(matches!(
+            out.get_scalar(0),
+            ScalarValue::Decimal128(15_000, _, 4)
+        ));
+        assert!(matches!(
+            out.get_scalar(1),
+            ScalarValue::Decimal128(10_000, _, 4)
+        ));
+    });
+    assert!(peak <= n * size_of::<i128>() + bitmap_allocation(n));
+}
+
+#[test]
+fn tight_pool_masked_logical_and_boolean_nullif_fit_two_bitmaps() {
+    // At 3.5M rows, 2 bitmaps = ~875 KiB <= 1 MiB while 3 bitmaps = ~1.31 MiB > 1 MiB.
+    let n = 3_500_000;
+    let mask = every(n, 2);
+    let mut a_nulls = MutableBitmap::new_all_set(n);
+    a_nulls.unset(4);
+    let mut b_nulls = MutableBitmap::new_all_set(n);
+    b_nulls.unset(6);
+    let a = Vector::Flat(FlatVector::Boolean {
+        values: every(n, 3).into_bitmap(),
+        nulls: Some(a_nulls.freeze()),
+    });
+    let b = Vector::Flat(FlatVector::Boolean {
+        values: every(n, 5).into_bitmap(),
+        nulls: Some(b_nulls.freeze()),
+    });
+    let batch = input(vec![("a", a), ("b", b)]);
+
+    let and_prog = ExprCompiler::compile_one(
+        &binary(col("a"), BinaryOp::And, col("b")),
+        &batch.schema,
+        None,
+    )
+    .unwrap();
+    let peak_and = bounded(1 << 20, || {
+        let out = and_prog.eval_one(&batch, Some(&mask)).unwrap();
+        assert_eq!(out.get_scalar(0), ScalarValue::Boolean(true));
+        assert!(out.is_null(1));
+        assert_eq!(out.get_scalar(2), ScalarValue::Boolean(false));
+        assert_eq!(out.get_scalar(4), ScalarValue::Boolean(false));
+        assert!(out.is_null(6));
+    });
+    assert!(peak_and <= 2 * bitmap_allocation(n));
+
+    let nullif_prog = ExprCompiler::compile_one(
+        &scalar_fn(ScalarFunc::NullIf, vec![lit(true), col("b")]),
+        &batch.schema,
+        None,
+    )
+    .unwrap();
+    let peak_nullif = bounded(1 << 20, || {
+        let out = nullif_prog.eval_one(&batch, None).unwrap();
+        assert!(out.is_null(0));
+        assert_eq!(out.get_scalar(1), ScalarValue::Boolean(true));
+        assert_eq!(out.get_scalar(6), ScalarValue::Boolean(true));
+    });
+    assert!(peak_nullif <= 2 * bitmap_allocation(n));
+}
+
+#[test]
+fn tight_pool_json_extract_scalar_and_variant_field_path_admit_masked_broadcast() {
+    let n = 1_000_000;
+    let mask = every(n, 2);
+    let json = Vector::new_constant(ScalarValue::Utf8(r#"{"a":"ok"}"#.into()), n);
+    let path = Vector::new_constant(ScalarValue::Utf8("$.a".into()), n);
+    let miss_path = Vector::new_constant(ScalarValue::Utf8("$.missing".into()), n);
+    let entry = goose_function::FuncRegistry::get()
+        .scalar(ScalarFunc::JsonExtractScalar)
+        .unwrap();
+
+    // Direct kernel call with partial active mask must admit the 4 MiB broadcast code buffer.
+    bounded(1 << 20, || {
+        assert_eq!(
+            (entry.eval)(&[&json, &path], Some(&mask), &DataType::Utf8, n)
+                .unwrap_err()
+                .code,
+            ErrorCode::MemoryLimitExceeded
+        );
+        assert_eq!(held_bytes(), 0);
+    });
+    bounded(8 << 20, || {
+        let out = (entry.eval)(&[&json, &path], Some(&mask), &DataType::Utf8, n).unwrap();
+        assert_eq!(out.get_scalar(0), ScalarValue::Utf8("ok".into()));
+        assert!(out.is_null(1));
+        assert!(held_bytes() >= n * size_of::<u32>());
+    });
+
+    // Missing path evaluates to NULL and allocates zero broadcast codes.
+    bounded(1 << 20, || {
+        let out = (entry.eval)(&[&json, &miss_path], Some(&mask), &DataType::Utf8, n).unwrap();
+        assert!(out.is_null(0));
+        assert!(out.is_null(1));
+    });
+
+    // Compiled projection over constant JSON input enforces the same 4 MiB masked broadcast limit.
+    let batch = input(vec![("j", json)]);
+    let expr = scalar_fn(ScalarFunc::JsonExtractScalar, vec![col("j"), lit("$.a")]);
+    let prog = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
+    expect_projection_limit(&prog, &batch, Some(&mask));
+    bounded(8 << 20, || {
+        let out = prog.eval_one(&batch, Some(&mask)).unwrap();
+        assert_eq!(out.get_scalar(0), ScalarValue::Utf8("ok".into()));
+        assert!(out.is_null(1));
+        assert!(held_bytes() >= n * size_of::<u32>());
+    });
+
+    // `eval_variant_field_path` on a constant Variant with partial active mask admits broadcast
+    // codes and rolls back the scalar payload charge on OOM.
+    let mut vb = goose_ir::VariantBuilder::new();
+    vb.begin_object();
+    vb.add_string("a").unwrap();
+    vb.add_string("ok").unwrap();
+    vb.end_object().unwrap();
+    let vconst = Vector::new_constant(ScalarValue::Variant(vb.finish().unwrap()), n);
+    bounded(1 << 20, || {
+        assert_eq!(
+            goose_function::variant::eval_variant_field_path(&vconst, &["a"], true, Some(&mask))
+                .unwrap_err()
+                .code,
+            ErrorCode::MemoryLimitExceeded
+        );
+        assert_eq!(held_bytes(), 0);
+    });
+    bounded(8 << 20, || {
+        let out =
+            goose_function::variant::eval_variant_field_path(&vconst, &["a"], true, Some(&mask))
+                .unwrap();
+        assert_eq!(out.get_scalar(0), ScalarValue::Utf8("ok".into()));
+        assert!(out.is_null(1));
+        assert!(held_bytes() >= n * size_of::<u32>());
+    });
+}
+
+#[test]
+fn tight_pool_variant_unary_avoids_sparse_arena_repack() {
+    // 1-row dictionary pointing into a Variant column backed by a >1.5 MiB arena must inspect
+    // the referenced entry directly without repacking or cloning the arena.
+    let big = VariantValue::binary(&vec![0x5a; 1_500_000]).unwrap();
+    let mut arr_builder = goose_ir::VariantBuilder::new();
+    arr_builder.begin_array();
+    arr_builder.add_i64(1);
+    arr_builder.add_i64(2);
+    arr_builder.end_array().unwrap();
+    let arr = arr_builder.finish().unwrap();
+    let values = Vector::from_scalars(
+        &DataType::Variant,
+        &[ScalarValue::Variant(arr), ScalarValue::Variant(big)],
+    )
+    .unwrap();
+    let dict = Vector::Dictionary(DictionaryVector {
+        values: Arc::new(values.to_flat()),
+        indices: AlignedBuffer::from_slice(&[0u32]),
+        nulls: None,
+    });
+    let batch = input(vec![("v", dict.clone())]);
+
+    for (func, out_dt, expected) in [
+        (
+            ScalarFunc::VariantTypeof,
+            DataType::Utf8,
+            ScalarValue::Utf8("array".into()),
+        ),
+        (
+            ScalarFunc::ArrayLength,
+            DataType::Int64,
+            ScalarValue::Int64(2),
+        ),
+        (
+            ScalarFunc::IsNullValue,
+            DataType::Boolean,
+            ScalarValue::Boolean(false),
+        ),
+    ] {
+        let entry = goose_function::FuncRegistry::get().scalar(func).unwrap();
+        let direct_peak = bounded(1 << 20, || {
+            let out = (entry.eval)(&[&dict], None, &out_dt, 1).unwrap();
+            assert_eq!(out.get_scalar(0), expected);
+        });
+        assert!(direct_peak < 64 << 10, "{func:?} direct peak={direct_peak}");
+
+        let prog = ExprCompiler::compile_one(&scalar_fn(func, vec![col("v")]), &batch.schema, None)
+            .unwrap();
+        let compiled_peak = bounded(1 << 20, || {
+            let out = prog.eval_one(&batch, None).unwrap();
+            assert_eq!(out.get_scalar(0), expected);
+        });
+        assert!(
+            compiled_peak < 64 << 10,
+            "{func:?} compiled peak={compiled_peak}"
+        );
+    }
+}
+
+#[test]
+fn tight_pool_constant_variant_cast_and_masked_failing_try_cast() {
+    // 1. Constant Variant -> Utf8 admits display buffer (~1.2 MiB for 600 KB binary in array).
+    let mut vb = goose_ir::VariantBuilder::new();
+    vb.begin_array();
+    vb.add_binary(&vec![0xab; 600_000]).unwrap();
+    vb.end_array().unwrap();
+    let const_var = Vector::new_constant(ScalarValue::Variant(vb.finish().unwrap()), 1);
+    bounded(1 << 20, || {
+        assert_eq!(
+            goose_function::cast_vector(&const_var, &DataType::Utf8)
+                .unwrap_err()
+                .code,
+            ErrorCode::MemoryLimitExceeded
+        );
+        assert_eq!(held_bytes(), 0);
+    });
+    let var_batch = input(vec![("v", const_var)]);
+    let var_to_utf8 =
+        ExprCompiler::compile_one(&cast(col("v"), DataType::Utf8), &var_batch.schema, None)
+            .unwrap();
+    expect_projection_limit(&var_to_utf8, &var_batch, None);
+    let peak_v2s = bounded(2 << 20, || {
+        let out = var_to_utf8.eval_one(&var_batch, None).unwrap();
+        assert_eq!(
+            out.get_scalar(0),
+            ScalarValue::Utf8(format!("[\"{}\"]", "ab".repeat(600_000)))
+        );
+        assert!(held_bytes() >= 1_200_000);
+    });
+    assert!(peak_v2s >= 1_200_000);
+
+    // 2. Constant Utf8/Binary -> Variant admits VariantBuilder row workspace (~1.2 MiB).
+    for const_in in [
+        Vector::new_constant(ScalarValue::Utf8("x".repeat(300_000)), 1),
+        Vector::new_constant(ScalarValue::Binary(vec![0xcd; 300_000]), 1),
+    ] {
+        bounded(1 << 20, || {
+            assert_eq!(
+                goose_function::cast_vector(&const_in, &DataType::Variant)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::MemoryLimitExceeded
+            );
+            assert_eq!(held_bytes(), 0);
+        });
+        let b = input(vec![("v", const_in)]);
+        let p =
+            ExprCompiler::compile_one(&cast(col("v"), DataType::Variant), &b.schema, None).unwrap();
+        expect_projection_limit(&p, &b, None);
+        let peak = bounded(2 << 20, || {
+            let out = p.eval_one(&b, None).unwrap();
+            assert!(!out.is_null(0));
+            assert!(held_bytes() >= 300_000);
+        });
+        assert!(peak >= 1_200_000);
+    }
+
+    // 3. Masked failing constant TRY_CAST evaluates scalar conversion before reserving broadcast
+    //    codes and succeeds in 0 bytes within 1 MiB.
+    let n = 1_000_000;
+    let mask = every(n, 2);
+    let bad = Vector::new_constant(ScalarValue::Utf8("not-an-int".into()), n);
+    let ok = Vector::new_constant(ScalarValue::Utf8("42".into()), n);
+
+    let peak_direct = bounded(1 << 20, || {
+        let out = goose_function::eval_try_cast(&bad, Some(&mask), &DataType::Int64).unwrap();
+        assert!(matches!(out, Vector::Constant(c) if c.value().is_null()));
+        assert_eq!(held_bytes(), 0);
+    });
+    assert_eq!(peak_direct, 0);
+
+    let bad_batch = input(vec![("s", bad)]);
+    let try_prog = ExprCompiler::compile_one(
+        &goose_ir::try_cast(col("s"), DataType::Int64),
+        &bad_batch.schema,
+        None,
+    )
+    .unwrap();
+    let peak_compiled = bounded(1 << 20, || {
+        let out = try_prog.eval_one(&bad_batch, Some(&mask)).unwrap();
+        assert!(matches!(out, Vector::Constant(c) if c.value().is_null()));
+        assert_eq!(held_bytes(), 0);
+    });
+    assert!(
+        peak_compiled < 4096,
+        "unexpected broadcast allocation: {peak_compiled}"
+    );
+
+    // Succeeding masked constant TRY_CAST still admits the 4 MiB broadcast code buffer.
+    bounded(1 << 20, || {
+        assert_eq!(
+            goose_function::eval_try_cast(&ok, Some(&mask), &DataType::Int64)
+                .unwrap_err()
+                .code,
+            ErrorCode::MemoryLimitExceeded
+        );
+        assert_eq!(held_bytes(), 0);
+    });
+    let ok_batch = input(vec![("s", ok)]);
+    expect_projection_limit(&try_prog, &ok_batch, Some(&mask));
+    bounded(8 << 20, || {
+        let out = try_prog.eval_one(&ok_batch, Some(&mask)).unwrap();
+        assert_eq!(out.get_scalar(0), ScalarValue::Int64(42));
+        assert!(out.is_null(1));
+        assert!(held_bytes() >= n * size_of::<u32>());
+    });
+}
+
+#[test]
+fn tight_pool_literal_in_releases_all_used_dict_bitmap() {
+    // 3M distinct dictionary entries all referenced by 3.1M rows: `used_codes` is 375 KiB and
+    // Boolean output (values + nulls) is 2 * 375 KiB = 750 KiB. Keeping `used_codes` reserved
+    // after `all_set()` canonicalizes to AllSelected would push peak to 1,125 KiB > 1 MiB.
+    let dict_len = 3_000_000usize;
+    let rows = 3_100_000usize;
+    let entries = int64s(dict_len, |i| (i % 2) as i64);
+    let dict = Vector::Dictionary(DictionaryVector {
+        values: Arc::new(entries.to_flat()),
+        indices: AlignedBuffer::from_fn(rows, |i| (i % dict_len) as u32),
+        nulls: None,
+    });
+    let mask = every(rows, 1); // Non-AllSelected mask with all entries referenced.
+    let mut partial_bits = MutableBitmap::new_all_set(rows);
+    partial_bits.unset(rows - 1);
+    let partial_mask = SelectivityVector::from_bitmap(partial_bits.freeze());
+    let batch = input(vec![("k", dict)]);
+    let expr = membership(col("k"), vec![lit(1_i64), lit(3_i64)], false);
+    let program = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
+    assert!(matches!(root(&program, 0), Op::LiteralIn(_)));
+
+    for active in [&mask, &partial_mask] {
+        let peak = bounded(1 << 20, || {
+            let out = program.eval_one(&batch, Some(active)).unwrap();
+            assert!(matches!(out, Vector::Dictionary(_)));
+            assert_eq!(out.get_scalar(0), ScalarValue::Boolean(false));
+            assert_eq!(out.get_scalar(1), ScalarValue::Boolean(true));
+        });
+        assert!(peak <= 2 * bitmap_allocation(dict_len));
+    }
+}
+
+#[test]
+fn tight_pool_masked_constant_between_and_settled_guard_projections() {
+    // At 3.5M rows, 1 bitmap = ~437.5 KiB and 2 bitmaps = ~875 KiB <= 1 MiB.
+    let n = 3_500_000;
+    let mask = every(n, 2);
+    let flags = Vector::Flat(FlatVector::Boolean {
+        values: Bitmap::from_bools(&[false, false]),
+        nulls: None,
+    });
+    let batch = input(vec![
+        ("c", Vector::new_constant(2_i64.into(), n)),
+        ("flag", repeated(flags, n)),
+        ("d", Vector::new_constant(0_i64.into(), n)),
+    ]);
+
+    for (expr, expected, max_bitmaps) in [
+        (range(col("c"), 3, false), true, 1usize),
+        (range(col("c"), 1, false), false, 1usize),
+        (
+            col("flag").and(binary(lit(1_i64), BinaryOp::IntDiv, col("d")).gt(lit(0_i64))),
+            false,
+            2usize,
+        ),
+    ] {
+        let program = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
+        let peak = bounded(1 << 20, || {
+            let out = program.eval_one(&batch, Some(&mask)).unwrap();
+            assert_eq!(out.get_scalar(0), ScalarValue::Boolean(expected));
+            assert!(out.is_null(1));
+        });
+        assert!(peak <= max_bitmaps * bitmap_allocation(n));
+    }
+}

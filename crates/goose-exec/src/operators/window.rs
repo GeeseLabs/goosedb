@@ -346,6 +346,67 @@ fn apply_post_filter(
     })
 }
 
+/// Estimates the in-memory working-set reservation required by `execute_charged` for a window
+/// stage operating on `total_rows` rows occupying `input_bytes` of decoded input.
+pub(crate) fn window_work_bytes(
+    input_bytes: usize,
+    total_rows: usize,
+    input: &Schema,
+    first: &WindowExpr,
+    schema: &Schema,
+) -> usize {
+    let output_width = schema.fields[input.len()..]
+        .iter()
+        .fold(0usize, |total, field| {
+            // Frame state, result validity, winners and the materialized result may coexist.
+            total.saturating_add(
+                field
+                    .data_type
+                    .nominal_byte_width()
+                    .max(8)
+                    .saturating_mul(3),
+            )
+        });
+    // Row order, survivors, and peer ranges remain live while the shard
+    // computes its frames. Partitioned input retains u32 scatter indices,
+    // compact u32 collision chains while grouping the shard, and a global u64
+    // hash array unless the partition key is a single fixed-width integer
+    // (whose shard grouping looks up the integer directly without hashes).
+    let single_int_partition = first.partition_by.len() == 1
+        && first.partition_by[0].data_type(input).is_ok_and(|dt| {
+            matches!(
+                dt,
+                goose_ir::DataType::Int8
+                    | goose_ir::DataType::Int16
+                    | goose_ir::DataType::Int32
+                    | goose_ir::DataType::Date32
+                    | goose_ir::DataType::Int64
+                    | goose_ir::DataType::TimestampMicros
+                    | goose_ir::DataType::UInt8
+                    | goose_ir::DataType::UInt16
+                    | goose_ir::DataType::UInt32
+                    | goose_ir::DataType::UInt64
+            )
+        });
+    let row_scratch = size_of::<u32>() + size_of::<u32>() + 2 * size_of::<std::ops::Range<usize>>();
+    let grouping_width = if first.partition_by.is_empty() {
+        row_scratch
+    } else {
+        row_scratch
+            + if single_int_partition {
+                0
+            } else {
+                size_of::<u64>()
+            }
+            + 3 * size_of::<u32>()
+            + 2 * size_of::<(u32, u32, u32)>()
+            + 3 * (size_of::<(u64, u32)>() + 1)
+    };
+    input_bytes
+        .saturating_mul(3)
+        .saturating_add(total_rows.saturating_mul(grouping_width.saturating_add(output_width)))
+}
+
 fn execute_charged(
     (input_batches, input_bytes, drop_input_early): (&mut Vec<RowVector>, usize, bool),
     spec: &WindowBatchSpec<'_>,
@@ -460,61 +521,18 @@ fn execute_charged(
             return apply_post_filter(result, post_filter, workers, check_cancelled);
         }
     }
-    let output_width = schema.fields[input.len()..]
-        .iter()
-        .fold(0usize, |total, field| {
-            // Frame state, result validity, winners and the materialized result may coexist.
-            total.saturating_add(
-                field
-                    .data_type
-                    .nominal_byte_width()
-                    .max(8)
-                    .saturating_mul(3),
-            )
-        });
-    // Row order, survivors, and peer ranges remain live while the shard
-    // computes its frames. Partitioned input retains u32 scatter indices,
-    // compact u32 collision chains while grouping the shard, and a global u64
-    // hash array unless the partition key is a single fixed-width integer
-    // (whose shard grouping looks up the integer directly without hashes).
-    let single_int_partition = first.partition_by.len() == 1
-        && first.partition_by[0].data_type(input).is_ok_and(|dt| {
-            matches!(
-                dt,
-                goose_ir::DataType::Int8
-                    | goose_ir::DataType::Int16
-                    | goose_ir::DataType::Int32
-                    | goose_ir::DataType::Date32
-                    | goose_ir::DataType::Int64
-                    | goose_ir::DataType::TimestampMicros
-                    | goose_ir::DataType::UInt8
-                    | goose_ir::DataType::UInt16
-                    | goose_ir::DataType::UInt32
-                    | goose_ir::DataType::UInt64
-            )
-        });
-    let row_scratch = size_of::<u32>() + size_of::<u32>() + 2 * size_of::<std::ops::Range<usize>>();
-    let grouping_width = if first.partition_by.is_empty() {
-        row_scratch
-    } else {
-        row_scratch
-            + if single_int_partition {
-                0
-            } else {
-                size_of::<u64>()
-            }
-            + 3 * size_of::<u32>()
-            + 2 * size_of::<(u32, u32, u32)>()
-            + 3 * (size_of::<(u64, u32)>() + 1)
-    };
     let work_bytes = {
         let src = prefiltered
             .as_deref()
             .or(dense.as_deref())
             .unwrap_or(input_batches.as_slice());
-        estimate_batches_bytes(src)
-            .saturating_mul(3)
-            .saturating_add(total_rows.saturating_mul(grouping_width.saturating_add(output_width)))
+        window_work_bytes(
+            estimate_batches_bytes(src),
+            total_rows,
+            input,
+            first,
+            schema,
+        )
     };
     reservation.try_grow_with_headroom(work_bytes, spill_headroom)?;
     // A bounded ranking stage needs the payload only for surviving rows.

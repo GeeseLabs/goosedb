@@ -100,45 +100,46 @@ pub fn materialize_rows(slice: &RowVector, indices: &[u32]) -> exn::Result<RowVe
         .columns
         .iter()
         .map(|column| {
-            if let Vector::Flat(FlatVector::Utf8 {
-                views,
-                buffers,
-                nulls,
-                ..
-            }) = column
-            {
-                let valid = |row: usize| nulls.as_ref().is_none_or(|mask| mask.is_set(row));
-                // Hash collisions and NULLs can occur in the same bucket.
-                // Only store one value after comparing the actual selected rows.
+            let data_type = column.data_type();
+            if !matches!(column, Vector::Constant(_)) && data_type == DataType::Utf8 {
+                let str_at = |row: usize| -> Option<&str> {
+                    match column.decoded_row(row)? {
+                        goose_vector::DecodedRow::Flat(
+                            FlatVector::Utf8 { views, buffers, .. },
+                            i,
+                        ) => Some(views[i].as_str(buffers)),
+                        goose_vector::DecodedRow::Constant(ScalarValue::Utf8(s)) => {
+                            Some(s.as_str())
+                        }
+                        _ => None,
+                    }
+                };
+                // Hash collisions and NULLs can occur in the same bucket. Fold both flat and
+                // dictionary-encoded UTF-8 columns to a single constant only after comparing
+                // the actual selected rows so partition keys stay compact regardless of
+                // upstream coalescing.
                 if let Some((&first, rest)) = indices.split_first() {
-                    let first = first as usize;
-                    let first_valid = valid(first);
-                    if !rest.is_empty()
-                        && rest.iter().all(|&row| {
-                            let row = row as usize;
-                            valid(row) == first_valid
-                                && (!first_valid
-                                    || views[first].eq_view(&views[row], buffers, buffers))
-                        })
+                    let first_val = str_at(first as usize);
+                    if !rest.is_empty() && rest.iter().all(|&row| str_at(row as usize) == first_val)
                     {
-                        let scalar = if first_valid {
-                            ScalarValue::Utf8(views[first].as_str(buffers).to_owned())
-                        } else {
-                            ScalarValue::Null(DataType::Utf8)
+                        let scalar = match first_val {
+                            Some(s) => ScalarValue::Utf8(s.to_owned()),
+                            None => ScalarValue::Null(DataType::Utf8),
                         };
                         return Ok(Vector::new_constant(scalar, indices.len()));
                     }
                 }
-                if buffers.is_empty() {
+                if let Vector::Flat(FlatVector::Utf8 { buffers, .. }) = column
+                    && buffers.is_empty()
+                {
                     return Ok(column.take(indices));
                 }
                 let ool_bytes: usize = indices
                     .iter()
-                    .filter(|&&row| valid(row as usize))
-                    .map(|&row| {
-                        let len = views[row as usize].len as usize;
-                        if len > goose_vector::StringView::INLINE_MAX {
-                            len
+                    .filter_map(|&row| str_at(row as usize))
+                    .map(|s| {
+                        if s.len() > goose_vector::StringView::INLINE_MAX {
+                            s.len()
                         } else {
                             0
                         }
@@ -149,64 +150,20 @@ pub fn materialize_rows(slice: &RowVector, indices: &[u32]) -> exn::Result<RowVe
                     ool_bytes,
                 );
                 for &row in indices {
-                    let row = row as usize;
-                    if valid(row) {
-                        builder
-                            .try_append_str(views[row].as_str(buffers))
-                            .map_err(ExecError::from_vector)?;
+                    if let Some(s) = str_at(row as usize) {
+                        builder.try_append_str(s).map_err(ExecError::from_vector)?;
                     } else {
                         builder.append_null();
                     }
                 }
                 return Ok(Vector::Flat(builder.finish()));
             }
-            let data_type = column.data_type();
             // Dictionary values and variable-width views can otherwise pull
             // inaccessible payloads into an independently stored chunk.
             let needs_pack = !matches!(column, Vector::Constant(_))
-                && matches!(
-                    data_type,
-                    DataType::Utf8 | DataType::Binary | DataType::Variant
-                );
+                && matches!(data_type, DataType::Binary | DataType::Variant);
             if needs_pack {
                 match data_type {
-                    DataType::Utf8 => {
-                        let str_at = |row: usize| -> Option<&str> {
-                            match column.decoded_row(row)? {
-                                goose_vector::DecodedRow::Flat(
-                                    FlatVector::Utf8 { views, buffers, .. },
-                                    i,
-                                ) => Some(views[i].as_str(buffers)),
-                                goose_vector::DecodedRow::Constant(ScalarValue::Utf8(s)) => {
-                                    Some(s.as_str())
-                                }
-                                _ => None,
-                            }
-                        };
-                        let ool_bytes: usize = indices
-                            .iter()
-                            .filter_map(|&row| str_at(row as usize))
-                            .map(|s| {
-                                if s.len() > goose_vector::StringView::INLINE_MAX {
-                                    s.len()
-                                } else {
-                                    0
-                                }
-                            })
-                            .sum();
-                        let mut builder = goose_vector::StringViewBuilder::with_capacity_and_bytes(
-                            indices.len(),
-                            ool_bytes,
-                        );
-                        for &row in indices {
-                            if let Some(s) = str_at(row as usize) {
-                                builder.try_append_str(s).map_err(ExecError::from_vector)?;
-                            } else {
-                                builder.append_null();
-                            }
-                        }
-                        Ok(Vector::Flat(builder.finish()))
-                    }
                     DataType::Binary => {
                         let bytes_at = |row: usize| -> Option<&[u8]> {
                             match column.decoded_row(row)? {
@@ -305,7 +262,9 @@ impl SpillRun {
     }
 
     // Scratch for grouping, evaluated arguments and output scales with both
-    // the decoded input and the number of rows.
+    // the decoded input and the number of rows. Match `execute_charged` so
+    // `evaluate_run` neither over-schedules parallel retries nor skips in-memory
+    // evaluation (and `WindowPrefixScan`) when the partition fits with headroom.
     pub(crate) fn working_bytes(&self, stage: &WindowStage<'_>) -> usize {
         if stage.compact_ranking() {
             return self
@@ -313,9 +272,17 @@ impl SpillRun {
                 .saturating_mul(4)
                 .saturating_add(self.rows.saturating_mul((stage.exprs.len() + 1) * 8));
         }
+        let Some(first) = stage.exprs.first() else {
+            return self.bytes;
+        };
         self.bytes
-            .saturating_mul(5)
-            .saturating_add(self.rows.saturating_mul(200))
+            .saturating_add(crate::operators::window::window_work_bytes(
+                self.bytes,
+                self.rows,
+                &stage.input_schema,
+                first,
+                &stage.schema,
+            ))
     }
 }
 

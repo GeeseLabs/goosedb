@@ -365,8 +365,9 @@ impl CompiledInSet {
             && d.values.len() < len
         {
             let (nulls, used) = d.active_codes(active.and_then(SelectivityVector::bitmap));
+            let used_sel = (!used.all_set()).then(|| SelectivityVector::from_bitmap(used));
             let values_vec = d.values.to_vector();
-            let values = self.eval_vector(&values_vec, Some(&SelectivityVector::from_bitmap(used)));
+            let values = self.eval_vector(&values_vec, used_sel.as_ref());
             return Vector::from_dictionary(d.indices.clone(), values, nulls)
                 .expect("validated dictionary output");
         }

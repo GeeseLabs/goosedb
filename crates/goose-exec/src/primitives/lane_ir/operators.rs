@@ -796,6 +796,8 @@ impl LaneProjection {
             let one_row = constant_one_row_batch(batch)?;
             let one_scalars = self.eval_temp_scalars(&one_row)?;
             let mut lane_vecs = Vec::with_capacity(one_scalars.len());
+            let mut retained_guard = EvalScratchGuard::default();
+            let mut retained_bytes = 0usize;
             for ((spec, &inactive_val), sv) in self
                 .lane_outputs
                 .iter()
@@ -817,14 +819,12 @@ impl LaneProjection {
                                 nulls: None,
                             }));
                         } else {
-                            let mut scratch = EvalScratchGuard::default();
-                            scratch
-                                .try_reserve_total(bitmap_bytes(num_rows))
+                            retained_bytes = retained_bytes.saturating_add(bitmap_bytes(num_rows));
+                            retained_guard
+                                .try_reserve_total(retained_bytes)
                                 .map_err(ExecError::from_vector)?;
-                            let inverted = bm.bitwise_not();
-                            scratch.transfer_to_scope();
                             lane_vecs.push(Vector::Flat(FlatVector::Boolean {
-                                values: inverted,
+                                values: bm.bitwise_not(),
                                 nulls: None,
                             }));
                         }
@@ -838,12 +838,52 @@ impl LaneProjection {
                 }
                 if sv.is_null() {
                     lane_vecs.push(Vector::new_null(spec.data_type.clone(), num_rows));
-                } else if let Some(mask) = partial_mask.and_then(SelectivityVector::bitmap) {
-                    lane_vecs.push(masked_constant_vector(sv, &spec.data_type, num_rows, mask)?);
+                    continue;
+                }
+                let payload = match &sv {
+                    ScalarValue::Utf8(s) => s.len(),
+                    ScalarValue::Binary(b) => b.len(),
+                    ScalarValue::Variant(v) => v.as_bytes().len(),
+                    _ => 0,
+                };
+                if payload > 0 {
+                    retained_bytes = retained_bytes.saturating_add(payload);
+                    retained_guard
+                        .try_reserve_total(retained_bytes)
+                        .map_err(ExecError::from_vector)?;
+                }
+                if let Some(mask) = partial_mask.and_then(SelectivityVector::bitmap) {
+                    if let ScalarValue::Boolean(b) = sv {
+                        let values = if b {
+                            mask.clone()
+                        } else {
+                            retained_bytes = retained_bytes.saturating_add(bitmap_bytes(num_rows));
+                            retained_guard
+                                .try_reserve_total(retained_bytes)
+                                .map_err(ExecError::from_vector)?;
+                            Bitmap::new_all_unset(num_rows)
+                        };
+                        lane_vecs.push(Vector::Flat(FlatVector::Boolean {
+                            values,
+                            nulls: Some(mask.clone()),
+                        }));
+                    } else {
+                        let base = Vector::new_constant(sv, num_rows);
+                        retained_bytes = retained_bytes
+                            .saturating_add(base.cast_workspace(&spec.data_type, true));
+                        retained_guard
+                            .try_reserve_total(retained_bytes)
+                            .map_err(ExecError::from_vector)?;
+                        lane_vecs.push(
+                            base.with_active_rows(Some(mask))
+                                .map_err(ExecError::from_vector)?,
+                        );
+                    }
                 } else {
                     lane_vecs.push(Vector::new_constant(sv, num_rows));
                 }
             }
+            retained_guard.transfer_to_scope();
             return self.assemble_vectors(num_rows, batch, None, inactive_bm, lane_vecs);
         }
 
@@ -947,6 +987,9 @@ impl LaneProjection {
                 return Ok(Some(Vector::new_null(spec.data_type.clone(), num_rows)));
             }
             let taken = match std::mem::replace(&mut vecs.slots[slot], TileVecValue::AllNull) {
+                TileVecValue::Constant(sv) if vmask == full_mask => {
+                    Some(Vector::new_constant(sv, num_rows))
+                }
                 TileVecValue::Dense {
                     values,
                     exact_nulls: true,
@@ -975,6 +1018,15 @@ impl LaneProjection {
         one_row: &RowVector,
     ) -> exn::Result<Vec<ScalarValue>, ExecError> {
         let before = goose_vector::eval_memory::held_bytes();
+        if self.lane_outputs.len() == 1
+            && LaneLowerer::lane_type_of(&self.lane_outputs[0].data_type).is_none()
+            && let Some(res) = self.try_eval_single_tile_vec_direct(one_row)
+        {
+            let scalar = res.map(|v| vec![v.get_scalar(0)]);
+            let delta = goose_vector::eval_memory::held_bytes().saturating_sub(before);
+            goose_vector::eval_memory::release_eval_bytes(delta);
+            return scalar;
+        }
         let mats = match self.eval_tiles_mats(one_row, None, false) {
             Ok(m) => m,
             Err(err) => {
