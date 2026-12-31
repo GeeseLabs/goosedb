@@ -20,6 +20,7 @@
 //! is carried as a 64-bit validity bitmask per SSA register and runtime arithmetic/cast
 //! errors are recorded into a 64-byte-aligned `err_bits` bitmap for host inspection.
 
+pub(crate) mod dict_project;
 pub(crate) mod eval;
 pub(crate) mod filter_eval;
 pub(crate) mod host_call;
