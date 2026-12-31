@@ -3299,3 +3299,157 @@ fn packed_decimal_partials_preserve_selected_limbs_and_narrow_overflow() {
         }
     }
 }
+
+#[test]
+fn fused_partial_executes_primitive_path_and_matches_ordinary() {
+    let schema = Schema::from_fields([
+        Field::nullable("k1", DataType::Int32),
+        Field::new("k2", DataType::Int64, false),
+        Field::nullable("v_i64", DataType::Int64),
+        Field::nullable("v_dec", DataType::Decimal(15, 2)),
+        Field::nullable("flag", DataType::Boolean),
+    ])
+    .with_global_ids();
+    let k1 = goose_ir::col_ref(schema.field(0));
+    let k2 = goose_ir::col_ref(schema.field(1));
+    let v_i64 = goose_ir::col_ref(schema.field(2));
+    let v_dec = goose_ir::col_ref(schema.field(3));
+    let flag = goose_ir::col_ref(schema.field(4));
+
+    let aggs = [
+        count_star(),
+        sum(v_i64.clone()),
+        avg(v_i64.clone()),
+        sum(v_dec.clone()),
+        avg(v_dec.clone()),
+        filtered(sum(v_i64.clone()), flag.clone()),
+    ];
+
+    let make_partial = |groups: Vec<Expr>, pool: &Arc<goose_exec::MemoryPool>| {
+        let probe = single_aggregate(&schema, groups.clone(), &aggs);
+        let partial_schema = probe.partial_state_schema();
+        assert!(
+            partial_schema.len() > groups.len() + aggs.len(),
+            "AVG partial state expands to multiple columns"
+        );
+        Arc::new(
+            HashAggExec::new(
+                groups,
+                &aggs,
+                &schema,
+                HashAggMode::Partial,
+                partial_schema,
+                2,
+                OperatorMetrics::new_arc(),
+            )
+            .unwrap()
+            .with_memory_pool(Some(pool)),
+        )
+    };
+
+    let make_batch = |offset: i32, rows: usize, include_nulls: bool| {
+        let mut c0 = Vec::with_capacity(rows);
+        let mut c1 = Vec::with_capacity(rows);
+        let mut c2 = Vec::with_capacity(rows);
+        let mut c3 = Vec::with_capacity(rows);
+        let mut c4 = Vec::with_capacity(rows);
+        for i in 0..rows {
+            let n = offset + i as i32;
+            if include_nulls && i % 29 == 0 {
+                c0.push(ScalarValue::Null(DataType::Int32));
+            } else {
+                c0.push(ScalarValue::Int32(n % 17));
+            }
+            c1.push(ScalarValue::Int64(((n % 23) as i64) * 100));
+            c2.push(if i % 13 == 0 {
+                ScalarValue::Null(DataType::Int64)
+            } else {
+                ScalarValue::Int64((n as i64) * 7 - 50)
+            });
+            c3.push(ScalarValue::Decimal128((n as i128) * 125, 15, 2));
+            c4.push(ScalarValue::Boolean(i % 3 != 0));
+        }
+        goose_test_kit::fixtures::row_batch(&schema, &[c0, c1, c2, c3, c4])
+    };
+
+    let b0 = make_batch(0, 200, true);
+    let b1 = make_batch(100, 200, true);
+    let tables = Default::default();
+
+    for groups in [vec![], vec![k1.clone()], vec![k1.clone(), k2.clone()]] {
+        let pool = goose_exec::MemoryPool::new(64 << 20);
+        let partial = make_partial(groups.clone(), &pool);
+
+        // Prove FusedAggPlan compiles and stays on the Primitive path for HashAggMode::Partial.
+        let mut sink = partial.fused_sink(&schema, pool.clone()).unwrap_or_else(|| {
+            panic!(
+                "HashAggMode::Partial should compile: groups={groups:?}, out={:?}, partial={:?}, specs={:?}",
+                partial.output_schema,
+                partial.partial_state_schema(),
+                partial.agg_specs
+            )
+        });
+        sink.ingest(b0.clone(), None).unwrap();
+        assert!(matches!(
+            sink.finish().unwrap(),
+            AggregateOutcome::Primitive(..)
+        ));
+        assert_eq!(pool.reserved_bytes(), 0);
+
+        // Verify multi-driver fused_merge parity against ordinary HashAggExec::finalize_parallel.
+        let config = goose_exec::ExecutionConfig::default().with_num_drivers(2);
+        let ctx =
+            goose_exec::ExecutionContext::local(&config, &tables).with_memory_pool(pool.clone());
+        let fused_batches = partial
+            .fused_merge(vec![b0.clone(), b1.clone()], &ctx)
+            .unwrap();
+
+        let mut s0 = partial.new_driver_state();
+        let mut s1 = partial.new_driver_state();
+        partial.ingest_driver_batch(&mut s0, &b0, None).unwrap();
+        partial.ingest_driver_batch(&mut s1, &b1, None).unwrap();
+        let ordinary_batches = partial.finalize_parallel(vec![s0, s1], 2, 4096).unwrap();
+
+        let mut fused_rows = goose_test_kit::fixtures::batches_to_rows(&fused_batches);
+        let mut ordinary_rows = goose_test_kit::fixtures::batches_to_rows(&ordinary_batches);
+        fused_rows.sort_unstable();
+        ordinary_rows.sort_unstable();
+        assert_eq!(fused_rows, ordinary_rows, "groups={groups:?}");
+    }
+
+    // Tight-memory spill replay in HashAggMode::Partial must also match ordinary output.
+    let dir = tempfile::tempdir().unwrap();
+    let spill: Arc<dyn goose_vector::SpillRuntime> =
+        Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
+    let tight_pool = goose_exec::MemoryPool::new(48 * 1024);
+    let partial_spill = make_partial(vec![k1.clone(), k2.clone()], &tight_pool);
+    let big0 = make_batch(0, 600, true);
+    let big1 = make_batch(300, 600, true);
+    let config = goose_exec::ExecutionConfig::default()
+        .with_num_drivers(2)
+        .with_batch_size(128);
+    let ctx = goose_exec::ExecutionContext::local(&config, &tables)
+        .with_memory_pool(tight_pool.clone())
+        .with_spill_runtime(spill);
+    let fused_spilled = partial_spill
+        .fused_merge(vec![big0.clone(), big1.clone()], &ctx)
+        .unwrap();
+
+    let mut s0 = partial_spill.new_driver_state();
+    let mut s1 = partial_spill.new_driver_state();
+    partial_spill
+        .ingest_driver_batch(&mut s0, &big0, None)
+        .unwrap();
+    partial_spill
+        .ingest_driver_batch(&mut s1, &big1, None)
+        .unwrap();
+    let ordinary = partial_spill
+        .finalize_parallel(vec![s0, s1], 2, 4096)
+        .unwrap();
+
+    let mut got = goose_test_kit::fixtures::batches_to_rows(&fused_spilled);
+    let mut want = goose_test_kit::fixtures::batches_to_rows(&ordinary);
+    got.sort_unstable();
+    want.sort_unstable();
+    assert_eq!(got, want);
+}
