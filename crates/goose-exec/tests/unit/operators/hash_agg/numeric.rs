@@ -1387,26 +1387,117 @@ fn high_cardinality_fused_groups_keep_their_packed_budget() {
 }
 
 #[test]
+fn evicted_packed_driver_can_reclaim_a_sibling_table() {
+    use std::sync::Barrier;
+
+    use goose_exec::MemoryPool;
+    use goose_exec::MemoryReservation;
+    use goose_exec::test_utils::operators::hash_agg::spill::AggSpillCoordinator;
+    use goose_test_kit::fixtures::batches_to_rows;
+    use goose_test_kit::fixtures::row_batch;
+    use goose_vector::SpillRuntime;
+
+    let schema = Schema::from_fields([Field::new("k", DataType::Int64, false)]).with_global_ids();
+    let agg = single_aggregate(&schema, vec![col_ref(schema.field(0))], &[count_star()]);
+    let pool = MemoryPool::new(512 << 10);
+    let agg = Arc::new(agg.as_ref().clone().with_memory_pool(Some(&pool)));
+    let dir = tempfile::tempdir().unwrap();
+    let disk = Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
+    let spill = Arc::new(AggSpillCoordinator::new(
+        agg.clone(),
+        disk.clone(),
+        64,
+        Some(&pool),
+        2,
+    ));
+    let sink = || {
+        let keep = col_ref(schema.field(0)).gt(goose_ir::lit(0_i64));
+        agg.fused_sink_with_input_filter(&schema, Some(spill.clone()), pool.clone(), Some(keep))
+            .unwrap()
+    };
+    let input = |n| row_batch(&schema, &[vec![ScalarValue::Int64(1); n]]);
+
+    // Leave room for exactly one table. Starting the second driver evicts the first.
+    let mut first = sink();
+    let mut held = MemoryReservation::new(Some(pool.clone()), "OtherDriver");
+    held.try_grow(pool.available_bytes()).unwrap();
+    first.ingest(input(1), None).unwrap();
+    let mut second = sink();
+    second.ingest(input(2), None).unwrap();
+    let written = disk.bytes_spilled();
+    assert!(written > 0);
+    first
+        .ingest(RowVector::empty(Arc::new(schema.clone())), None)
+        .unwrap();
+    assert_eq!(disk.bytes_spilled(), written);
+
+    second.flush_memory(&|| Ok(())).unwrap();
+    let written = disk.bytes_spilled();
+    // A nonempty batch resumes the first driver, but WHERE rejects every row.
+    // The empty table must give the only available driver budget back.
+    first
+        .ingest(row_batch(&schema, &[vec![ScalarValue::Int64(0)]]), None)
+        .unwrap();
+    assert_eq!(pool.reserved_bytes(), held.bytes());
+    assert_eq!(disk.bytes_spilled(), written);
+
+    // Race two evicted drivers for one table. Whichever resumes second needs
+    // the other's committed groups to be reclaimable before it can proceed.
+    let start = Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            first.ingest(input(4), None).unwrap();
+        });
+        start.wait();
+        second.ingest(input(8), None).unwrap();
+    });
+    assert!(disk.bytes_spilled() > written);
+    drop(held);
+    for mut driver in [first, second] {
+        driver.flush_memory(&|| Ok(())).unwrap();
+        assert!(matches!(
+            driver.finish().unwrap(),
+            FusedDriverOutcome::Evicted
+        ));
+    }
+    let output = spill
+        .finalize(Vec::new(), None, Some(pool.clone()), None, None)
+        .unwrap();
+    let mut rows = Vec::new();
+    while let Some(batch) = output.next_batch().unwrap() {
+        rows.extend(batches_to_rows(&[batch]));
+    }
+    assert_eq!(rows, [vec![ScalarValue::Int64(1), ScalarValue::Int64(15)]]);
+    drop((output, spill));
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
 fn packed_groups_resume_after_writing_the_committed_prefix() {
     use std::sync::OnceLock;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
     use goose_exec::MemoryPool;
+    use goose_exec::MemoryReservation;
     use goose_exec::test_utils::operators::hash_agg::spill::AggSpillCoordinator;
+    use goose_exec::test_utils::primitives::open_addr::MIN_TABLE_SLOTS;
+    use goose_exec::test_utils::primitives::open_addr::max_groups_for_slots;
     use goose_io::DiskSpillRuntime;
     use goose_vector::IoError;
     use goose_vector::SpillFileReader;
     use goose_vector::SpillFileWriter;
     use goose_vector::SpillRuntime;
 
-    struct FirstRead {
+    struct SpillProbe {
         pool: Arc<MemoryPool>,
         state_bytes: OnceLock<usize>,
         partial_rows: AtomicUsize,
         swap_slots: bool,
+        rival: Option<OnceLock<MemoryReservation>>,
     }
-    struct Observed<T>(T, Arc<FirstRead>);
+    struct Observed<T>(T, Arc<SpillProbe>);
 
     impl SpillRuntime for Observed<DiskSpillRuntime> {
         fn create_spill_file(&self, tag: &str) -> exn::Result<Box<dyn SpillFileWriter>, IoError> {
@@ -1435,6 +1526,13 @@ fn packed_groups_resume_after_writing_the_committed_prefix() {
                 self.1
                     .partial_rows
                     .fetch_add(batch.num_rows, Ordering::Relaxed);
+            }
+            if let Some(rival) = &self.1.rival {
+                rival.get_or_init(|| {
+                    let mut held = MemoryReservation::new(Some(self.1.pool.clone()), "OtherDriver");
+                    held.try_grow(self.1.pool.available_bytes()).unwrap();
+                    held
+                });
             }
             self.0.write_streaming_batch(batch)
         }
@@ -1515,11 +1613,12 @@ fn packed_groups_resume_after_writing_the_committed_prefix() {
         let dir = tempfile::tempdir().unwrap();
         let scratch = if repeats > 1 { initial_bytes } else { 0 };
         let pool = MemoryPool::new(limit + scratch);
-        let probe = Arc::new(FirstRead {
+        let probe = Arc::new(SpillProbe {
             pool: pool.clone(),
             state_bytes: OnceLock::new(),
             partial_rows: AtomicUsize::new(0),
             swap_slots,
+            rival: None,
         });
         let disk = Arc::new(Observed(DiskSpillRuntime::new(dir.path()), probe.clone()));
         let ctx = goose_exec::ExecutionContext::local(&config, &catalog)
@@ -1561,9 +1660,21 @@ fn packed_groups_resume_after_writing_the_committed_prefix() {
         assert_eq!(pool.reserved_bytes(), 0);
     }
 
-    // A new batch after explicit eviction must still use the packed program.
+    // Give the register file more space than the partial batch needs.
+    // A competing driver takes every byte released during the first write.
+    let key = col_ref(schema.field(0));
+    let arg = key.clone() + goose_ir::lit(1_i64) + goose_ir::lit(2_i64);
+    let agg = single_aggregate(&schema, vec![key], &[count(arg)]);
+    let agg = Arc::new(agg.as_ref().clone().with_memory_pool(Some(&pool)));
     let dir = tempfile::tempdir().unwrap();
-    let disk = Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
+    let probe = Arc::new(SpillProbe {
+        pool: pool.clone(),
+        state_bytes: OnceLock::new(),
+        partial_rows: AtomicUsize::new(0),
+        swap_slots: false,
+        rival: Some(OnceLock::new()),
+    });
+    let disk = Arc::new(Observed(DiskSpillRuntime::new(dir.path()), probe.clone()));
     let spill = Arc::new(AggSpillCoordinator::new(
         agg.clone(),
         disk,
@@ -1574,15 +1685,27 @@ fn packed_groups_resume_after_writing_the_committed_prefix() {
     let mut sink = agg
         .fused_sink_with_spill(&schema, Some(spill.clone()), pool.clone())
         .unwrap();
-    sink.ingest(first, None).unwrap();
+    let mut pressure = MemoryReservation::new(Some(pool.clone()), "Pressure");
+    pressure.try_grow(pool.available_bytes() - 1).unwrap();
+    let full = max_groups_for_slots(MIN_TABLE_SLOTS) as usize;
+    let batch = input(full + 1);
+    sink.ingest(batch.slice(0, full), None).unwrap();
+    sink.ingest(batch.slice(full, 1), None).unwrap();
+    assert_eq!(probe.partial_rows.load(Ordering::Relaxed), full);
+    let rival = probe.rival.as_ref().unwrap().get().unwrap();
+    drop(pressure);
+
+    // Explicit eviction still releases the resumed table, including the new key.
     sink.flush_memory(&|| Ok(())).unwrap();
+    assert_eq!(probe.partial_rows.load(Ordering::Relaxed), full + 1);
+    assert_eq!(pool.reserved_bytes(), rival.bytes());
     assert!(spill.has_spilled());
     sink.ingest(input(65), None).unwrap();
     assert!(matches!(
         sink.finish().unwrap(),
         FusedDriverOutcome::Primitive(..)
     ));
-    drop(spill);
+    drop((spill, probe));
     assert_eq!(pool.reserved_bytes(), 0);
 }
 
