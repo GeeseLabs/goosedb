@@ -229,9 +229,17 @@ impl ScanWork<'_> {
         if BloomFilter::metadata_key_bytes(rows, keys) == 0 {
             return None;
         }
-        let index = match &spec.projection {
-            Some(columns) => *columns.get(filter.slot)?,
-            None => filter.slot,
+        let index = if spec.has_scan_fields() {
+            let sf = spec.scan_fields.get(filter.slot)?;
+            if sf.projection != goose_ir::ColumnProjection::Full {
+                return None;
+            }
+            sf.col
+        } else {
+            match &spec.projection {
+                Some(columns) => *columns.get(filter.slot)?,
+                None => filter.slot,
+            }
         };
         let field = spec.schema.fields.get(index)?;
         if !matches!(field.data_type, DataType::Int32 | DataType::Int64) {
@@ -299,8 +307,11 @@ fn infallible_scan(mut plan: &LogicalPlan) -> Option<&TableScanSpec> {
     loop {
         plan = match plan {
             LogicalPlan::TableScan(spec) => {
-                return (spec.limit.is_none() && total(&spec.filters, &spec.schema))
-                    .then_some(spec);
+                return (spec.limit.is_none()
+                    && spec
+                        .filter_schema()
+                        .is_ok_and(|fs| total(&spec.filters, &fs)))
+                .then_some(spec);
             }
             LogicalPlan::Filter { input, predicate }
                 if total(std::slice::from_ref(predicate), &input.schema_ref()) =>

@@ -902,4 +902,14 @@ impl StatisticsProvider for SessionContext {
             total_byte_size: ts.estimated_size_bytes(),
         })
     }
+
+    fn supports_sub_column_projection(
+        &self,
+        table: &str,
+        column_idx: usize,
+        projection: goose_ir::ColumnProjection,
+    ) -> bool {
+        self.resident_source(table)
+            .is_some_and(|s| s.supports_sub_column_projection(column_idx, projection))
+    }
 }

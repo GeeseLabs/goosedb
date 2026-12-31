@@ -313,6 +313,19 @@ impl TableSource for BloomFilteredTableSource {
         self.inner.supports_unprojected_filters()
     }
 
+    fn supports_sub_column_projection(
+        &self,
+        column_idx: usize,
+        projection: goose_ir::ColumnProjection,
+    ) -> bool {
+        self.inner
+            .supports_sub_column_projection(column_idx, projection)
+    }
+
+    fn supports_native_sub_column_scan(&self) -> bool {
+        self.inner.supports_native_sub_column_scan()
+    }
+
     fn split_scan_bytes_from_ranges(&self) -> bool {
         self.inner.split_scan_bytes_from_ranges()
     }

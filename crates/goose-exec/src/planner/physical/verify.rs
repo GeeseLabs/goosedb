@@ -376,16 +376,28 @@ fn shape(plan: &P) -> Check {
             for &i in spec.projection.iter().flatten() {
                 in_range("Scan projection", i, table.len())?;
             }
+            for sf in &spec.scan_fields {
+                in_range("Scan field", sf.col, table.len())?;
+            }
+            if spec.has_scan_fields()
+                && let Err(err) = spec.try_projected_schema()
+            {
+                return Err(VerifyErrorKind::InvalidExpr {
+                    context: "Scan field",
+                    message: err.to_string(),
+                });
+            }
             for set in &spec.key_sets {
                 in_range("Scan key set", set.slot, table.len())?;
             }
-            // Pushed filters may read unprojected columns under the table qualifier.
-            let mut qualified = table.clone();
-            for field in &mut qualified.fields {
-                field
-                    .qualifier
-                    .get_or_insert_with(|| spec.table_name.clone());
-            }
+            // Pushed filters may read unprojected columns under the table qualifier as well as
+            // derived sub-column slots declared in `spec.scan_fields`.
+            let qualified = spec
+                .filter_schema()
+                .map_err(|err| VerifyErrorKind::InvalidExpr {
+                    context: "Scan filter schema",
+                    message: err.to_string(),
+                })?;
             for filter in &spec.filters {
                 predicate("Scan filter", filter, &qualified)?;
             }

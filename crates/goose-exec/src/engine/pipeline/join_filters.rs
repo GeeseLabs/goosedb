@@ -188,9 +188,11 @@ fn stable_membership(node: &PhysicalPlan, ctx: &ExecutionContext<'_>) -> bool {
         && goose_ir::properties::equal_slots(l, r, &left.schema_ref(), &right.schema_ref())
             .is_some()
         && spec.limit.is_none()
-        && spec.filters.iter().all(|e| {
-            e.is_infallible_with(Some(&spec.schema), false, &|_| false, None)
-                && !e.any_expr(&mut |x| matches!(x, Expr::Try(_)))
+        && spec.filter_schema().is_ok_and(|fs| {
+            spec.filters.iter().all(|e| {
+                e.is_infallible_with(Some(&fs), false, &|_| false, None)
+                    && !e.any_expr(&mut |x| matches!(x, Expr::Try(_)))
+            })
         })
         && ctx
             .catalog

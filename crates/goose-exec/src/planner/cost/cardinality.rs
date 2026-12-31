@@ -103,6 +103,22 @@ impl StatisticsProvider for CatalogStatsOverlay<'_> {
     fn sampled_selectivity(&self, table: &str, filters: &[Expr]) -> Option<f64> {
         self.stats?.sampled_selectivity(table, filters)
     }
+
+    fn supports_sub_column_projection(
+        &self,
+        table: &str,
+        column_idx: usize,
+        projection: goose_ir::ColumnProjection,
+    ) -> bool {
+        self.catalog
+            .get(table)
+            .map(|s| s.supports_sub_column_projection(column_idx, projection))
+            .unwrap_or_else(|| {
+                self.stats.is_some_and(|s| {
+                    s.supports_sub_column_projection(table, column_idx, projection)
+                })
+            })
+    }
 }
 
 /// Split domains may overlap even when each split has an exact local NDV.
