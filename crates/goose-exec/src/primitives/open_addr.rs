@@ -21,15 +21,24 @@
 //! its load-factor ceiling so the outer host driver can reserve memory and grow (or
 //! spill) cleanly.
 
+use std::sync::Arc;
+
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
+use crate::operators::hash_agg::AggSpec;
+use crate::operators::hash_agg::ColumnarAccs;
+use crate::primitives::scatter_agg_acc::fixed_accumulators;
 use crate::primitives::span::Wide128;
+use crate::spill_arbiter::CheckCancelled;
 
 /// Empty slot sentinel in flat open-addressing slot arrays.
 pub const EMPTY_SLOT: u32 = u32::MAX;
 
 /// Minimum power-of-two slot table capacity.
 pub const MIN_TABLE_SLOTS: usize = 64;
+
+/// Maximum groups between cancellation checks during a merge.
+pub(super) const MERGE_CHECK_GROUPS: usize = 4096;
 
 /// Mix scalar keys once, before masking. Keep the XXH3 ordering used by distinct merges.
 /// Already hashed keys (including seeded dictionary hashes) go straight to `probe_slot`.
@@ -168,25 +177,64 @@ impl GroupIndex {
         debug_assert_eq!(self.entries[slot], EMPTY_SLOT);
         self.entries[slot] = group | tag;
     }
+}
 
-    /// Group order lets a packed table undo a suffix in reverse. The NULL
-    /// group has no slot. Key stores choose their own hash and tag.
-    pub(crate) fn rebuild(
+/// Keys, cached hashes and accumulator rows share one dense group ID space.
+/// Each key store controls its own NULL representation and hash encoding.
+pub struct GroupTable<Keys> {
+    pub slots: GroupIndex,
+    pub(crate) hashes: Vec<u64>,
+    pub num_groups: usize,
+    pub(crate) rehash_count: u64,
+    pub keys: Keys,
+    pub accs: ColumnarAccs,
+}
+
+impl<Keys> GroupTable<Keys> {
+    pub(crate) fn empty(capacity: usize, hashes: Vec<u64>, keys: Keys, accs: ColumnarAccs) -> Self {
+        Self {
+            slots: GroupIndex::new(capacity),
+            hashes,
+            num_groups: 0,
+            rehash_count: 0,
+            keys,
+            accs,
+        }
+    }
+
+    #[inline]
+    pub fn num_groups(&self) -> usize {
+        self.num_groups
+    }
+
+    #[inline]
+    pub(crate) fn index_bytes(&self) -> usize {
+        self.slots
+            .bytes()
+            .saturating_add(self.hashes.capacity().saturating_mul(size_of::<u64>()))
+    }
+
+    /// Reinsert in group order so rolling back a suffix cannot break an older
+    /// probe chain. A dedicated NULL group never occupies a slot.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn rebuild_index(
+        &mut self,
         capacity: usize,
-        groups: usize,
         null_group: Option<u32>,
-        key_and_tag: impl Fn(usize) -> (u64, u32),
-    ) -> Self {
-        let mut slots = Self::new(capacity);
-        for group in 0..groups {
+        key_and_tag: impl Fn(&Keys, &[u64], usize) -> (u64, u32),
+    ) {
+        let mut slots = GroupIndex::new(capacity);
+        for group in 0..self.num_groups {
             if null_group == Some(group as u32) {
                 continue;
             }
-            let (hash, tag) = key_and_tag(group);
+            let (hash, tag) = key_and_tag(&self.keys, &self.hashes, group);
             let pos = probe_slot(&slots, hash, |id| id == EMPTY_SLOT);
             slots.insert(pos, group as u32, tag);
         }
-        slots
+        self.slots = slots;
+        self.rehash_count = self.rehash_count.saturating_add(1);
     }
 }
 
@@ -344,14 +392,15 @@ pub fn open_addr_probe<K: Copy + Eq + Default>(
     }
 }
 
-/// Host-managed power-of-two flat open-addressing table for packed fixed-width keys.
-pub struct OpenAddrTable<K> {
-    pub slots: GroupIndex,
-    pub keys: Vec<K>,
-    pub hashes: Vec<u64>,
-    pub num_groups: u32,
+/// Packed GROUP BY preallocates every key and hash slot for bounded probes.
+pub struct PackedKeys<K> {
+    pub values: Vec<K>,
     pub null_group: Option<u32>,
+    // Only packed tables grow every fixed-width column to one admitted capacity.
+    acc_capacity: usize,
 }
+
+pub type OpenAddrTable<K> = GroupTable<PackedKeys<K>>;
 
 /// Flat open-addressing hash table for `u64` packed keys.
 pub type OpenAddrTable64 = OpenAddrTable<u64>;
@@ -360,39 +409,62 @@ pub type OpenAddrTable64 = OpenAddrTable<u64>;
 pub type OpenAddrTable128 = OpenAddrTable<Wide128>;
 
 impl<K: Copy + Eq + Default> OpenAddrTable<K> {
-    pub fn with_slot_capacity(initial_slots: usize) -> Self {
+    pub fn with_accumulators(
+        initial_slots: usize,
+        specs: &Arc<Vec<AggSpec>>,
+        group_capacity: usize,
+    ) -> Self {
+        let mut accs = fixed_accumulators(specs, 0);
+        accs.resize_fixed(0, group_capacity);
         let cap = next_capacity::<u32>(0, initial_slots.max(MIN_TABLE_SLOTS))
             .expect("slot capacity overflow");
-        let max_groups = max_groups_for_slots(cap);
-        Self {
-            slots: GroupIndex::new(cap),
-            keys: vec![K::default(); max_groups as usize],
-            hashes: vec![0u64; max_groups as usize],
-            num_groups: 0,
+        let groups = max_groups_for_slots(cap) as usize;
+        let keys = PackedKeys {
+            values: vec![K::default(); groups],
             null_group: None,
-        }
+            // A keys-only table never has to grow accumulator storage.
+            acc_capacity: if specs.is_empty() {
+                usize::MAX
+            } else {
+                group_capacity
+            },
+        };
+        Self::empty(cap, vec![0; groups], keys, accs)
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn with_slot_capacity(initial_slots: usize) -> Self {
+        Self::with_accumulators(initial_slots, &Arc::new(Vec::new()), 0)
     }
 
     #[inline]
-    pub fn num_groups(&self) -> usize {
-        self.num_groups as usize
+    fn key_storage_bytes(&self) -> usize {
+        self.index_bytes()
+            .saturating_add(self.keys.values.capacity().saturating_mul(size_of::<K>()))
     }
 
     #[inline]
     pub fn approx_memory_bytes(&self) -> usize {
-        self.slots.bytes()
-            + self.keys.capacity() * size_of::<K>()
-            + self.hashes.capacity() * size_of::<u64>()
+        self.key_storage_bytes()
+            .saturating_add(self.accs.approx_memory_bytes())
+    }
+
+    pub(super) fn acc_capacity_after(&self, groups: usize) -> usize {
+        if groups <= self.keys.acc_capacity {
+            self.keys.acc_capacity
+        } else {
+            groups.next_power_of_two()
+        }
     }
 
     /// Retire the lookup index before consuming this table in group order.
     /// The keys and NULL group remain valid for emission. No more probes,
     /// growth or rollbacks are possible once the index has been dropped.
     pub(super) fn discard_index(&mut self) -> usize {
-        let before = self.approx_memory_bytes();
+        let released = self.index_bytes();
         self.slots = GroupIndex::default();
         self.hashes = Vec::new();
-        before - self.approx_memory_bytes()
+        released
     }
 
     pub(super) fn release_index(&mut self, charge: &mut MemoryReservation) {
@@ -414,56 +486,143 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
         let Some(next_slots) = next_capacity::<u32>(self.slots.len(), MIN_TABLE_SLOTS) else {
             return usize::MAX;
         };
-        Self::bytes_for_slots(next_slots).saturating_sub(self.approx_memory_bytes())
+        Self::bytes_for_slots(next_slots).saturating_sub(self.key_storage_bytes())
     }
 
-    /// Cold path after a merge admission failure. Each source group occurs once.
-    pub(super) fn missing_groups(&self, source: &Self) -> usize {
-        (0..source.num_groups())
-            .filter(|&gid| {
-                if source.null_group == Some(gid as u32) {
-                    self.null_group.is_none()
-                } else {
-                    key_slot(
-                        &self.slots,
-                        &self.keys,
-                        source.hashes[gid],
-                        &source.keys[gid],
-                    )
-                    .is_err()
-                }
-            })
-            .count()
-    }
-
-    /// Remove a suffix of groups without shrinking the table. Inserts and rehashes populate
-    /// slots in gid order, so reverse deletion cannot break an older probe chain.
-    pub(super) fn rollback_groups(&mut self, checkpoint: u32) {
-        while self.num_groups > checkpoint {
-            self.num_groups -= 1;
-            let gid = self.num_groups;
-            if self.null_group == Some(gid) {
-                self.null_group = None;
+    /// Count exact misses only when the upper bound failed admission.
+    pub(super) fn missing_groups(
+        &self,
+        source: &Self,
+        check: CheckCancelled<'_>,
+    ) -> exn::Result<usize, ExecError> {
+        let mut missing = 0;
+        for gid in 0..source.num_groups {
+            if gid.is_multiple_of(MERGE_CHECK_GROUPS) {
+                check()?;
+            }
+            let absent = if source.keys.null_group == Some(gid as u32) {
+                self.keys.null_group.is_none()
             } else {
-                let pos = probe_slot(&self.slots, self.hashes[gid as usize], |id| id == gid);
+                key_slot(
+                    &self.slots,
+                    &self.keys.values,
+                    source.hashes[gid],
+                    &source.keys.values[gid],
+                )
+                .is_err()
+            };
+            missing += usize::from(absent);
+        }
+        Ok(missing)
+    }
+
+    /// Forget uncommitted probes or a spilled suffix. Retain all admitted
+    /// capacity, including any growth completed before a subsequent refusal.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn truncate_groups(&mut self, keep: usize) {
+        debug_assert!(keep <= self.num_groups);
+        while self.num_groups > keep {
+            self.num_groups -= 1;
+            let gid = self.num_groups as u32;
+            if self.keys.null_group == Some(gid) {
+                self.keys.null_group = None;
+            } else {
+                let pos = probe_slot(&self.slots, self.hashes[self.num_groups], |id| id == gid);
                 self.slots.entries[pos] = EMPTY_SLOT;
             }
         }
+        self.accs.resize_fixed(keep, self.keys.acc_capacity);
     }
 
-    /// Doubles slot table capacity and re-inserts existing group IDs without rehashing keys.
+    /// Double the table capacity without rehashing the stored keys.
+    #[cold]
+    #[inline(never)]
     pub fn grow(&mut self) {
         let next_slots = next_capacity::<u32>(self.slots.len(), MIN_TABLE_SLOTS)
             .expect("slot capacity overflow");
-        let next_max = max_groups_for_slots(next_slots);
-        self.slots = GroupIndex::rebuild(next_slots, self.num_groups(), self.null_group, |gid| {
-            (self.hashes[gid], 0)
+        let next_max = max_groups_for_slots(next_slots) as usize;
+        self.rebuild_index(next_slots, self.keys.null_group, |_, hashes, gid| {
+            (hashes[gid], 0)
         });
-        self.keys.resize(next_max as usize, K::default());
-        self.hashes.resize(next_max as usize, 0);
+        // At the u32 group ID ceiling, doubling the vector capacity would
+        // exceed the number of keys and hashes covered by the reservation.
+        self.keys
+            .values
+            .reserve_exact(next_max - self.keys.values.len());
+        self.hashes.reserve_exact(next_max - self.hashes.len());
+        self.keys.values.resize(next_max, K::default());
+        self.hashes.resize(next_max, 0);
     }
 
     #[inline]
+    fn probe_keys(&mut self, input: ProbeInput<'_, K>, gids: &mut [u32]) -> ProbeOutcome {
+        let mut groups = u32::try_from(self.num_groups).expect("packed group count fits u32");
+        let outcome = open_addr_probe(
+            ProbeState {
+                slots: &mut self.slots.entries,
+                max_groups: self.keys.values.len() as u32,
+                keys_store: &mut self.keys.values,
+                hashes_store: &mut self.hashes,
+                num_groups: &mut groups,
+                null_group: &mut self.keys.null_group,
+            },
+            input,
+            gids,
+        );
+        self.num_groups = groups as usize;
+        outcome
+    }
+
+    /// Admit key storage bytes and accumulator capacity separately. Only
+    /// distinct new groups need space. Refusal leaves the whole tile replayable.
+    #[inline]
+    pub(super) fn probe_groups<E>(
+        &mut self,
+        input: ProbeInput<'_, K>,
+        gids: &mut [u32],
+        mut admit: impl FnMut(usize, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let checkpoint = self.num_groups;
+        let mut offset = 0;
+        loop {
+            let out = self.probe_keys(
+                ProbeInput {
+                    keys: &input.keys[offset..],
+                    hashes: &input.hashes[offset..],
+                    valid_mask: input.valid_mask.map(|mask| mask >> offset),
+                },
+                &mut gids[offset..],
+            );
+            if !out.needs_grow {
+                break;
+            }
+            offset += out.processed;
+            let bytes = self
+                .key_storage_bytes()
+                .saturating_add(self.next_grow_delta_bytes());
+            if let Err(err) = admit(bytes, self.keys.acc_capacity) {
+                self.truncate_groups(checkpoint);
+                return Err(err);
+            }
+            self.grow();
+        }
+        if self.num_groups > checkpoint {
+            let capacity = self.acc_capacity_after(self.num_groups);
+            if capacity != self.keys.acc_capacity
+                && let Err(err) = admit(self.key_storage_bytes(), capacity)
+            {
+                self.truncate_groups(checkpoint);
+                return Err(err);
+            }
+            self.keys.acc_capacity = capacity;
+            self.accs.resize_fixed(self.num_groups, capacity);
+        }
+        Ok(())
+    }
+
+    /// Exercise the bounded probe directly on a keys-only table.
+    #[cfg(feature = "test-utils")]
     pub fn probe_bounded(
         &mut self,
         in_keys: &[K],
@@ -471,15 +630,8 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
         in_valid_mask: Option<u64>,
         out_gids: &mut [u32],
     ) -> ProbeOutcome {
-        open_addr_probe(
-            ProbeState {
-                slots: &mut self.slots.entries,
-                max_groups: self.keys.len() as u32,
-                keys_store: &mut self.keys,
-                hashes_store: &mut self.hashes,
-                num_groups: &mut self.num_groups,
-                null_group: &mut self.null_group,
-            },
+        assert!(self.accs.cols.is_empty());
+        self.probe_keys(
             ProbeInput {
                 keys: in_keys,
                 hashes: in_hashes,

@@ -20,6 +20,7 @@ use goose_exec::ExecutionConfig;
 use goose_exec::test_utils::operators::hash_agg::AggSpec;
 use goose_exec::test_utils::operators::hash_agg::HashAggMode;
 use goose_exec::test_utils::operators::hash_agg::numeric::WideDecimal;
+use goose_exec::test_utils::operators::hash_agg::slot::TypedAccCol;
 use goose_exec::test_utils::primitives::hash::DEFAULT_HASH_SEED;
 use goose_exec::test_utils::primitives::hash::hash_mix64;
 use goose_exec::test_utils::primitives::key_pack::KeyPackLayout;
@@ -32,9 +33,9 @@ use goose_exec::test_utils::primitives::lane_ir::eval_tile;
 use goose_exec::test_utils::primitives::lane_ir::run_program_batch;
 use goose_exec::test_utils::primitives::open_addr::OpenAddrTable64;
 use goose_exec::test_utils::primitives::open_addr::OpenAddrTable128;
-use goose_exec::test_utils::primitives::scatter_agg::PrimitiveAccTable;
 use goose_exec::test_utils::primitives::scatter_agg::SegmentedRun64;
 use goose_exec::test_utils::primitives::scatter_agg::TileGroupInput;
+use goose_exec::test_utils::primitives::scatter_agg::fixed_accumulators;
 use goose_exec::test_utils::primitives::scatter_agg::global_reduce;
 use goose_exec::test_utils::primitives::scatter_agg::ingest_tile_grouped_64;
 use goose_exec::test_utils::primitives::scatter_agg::segmented_reduce_64;
@@ -383,11 +384,9 @@ fn relational_primitives_open_addr_and_segmented_reduce() {
         }
     };
     for segmented in [false, true] {
-        let mut table = OpenAddrTable64::with_slot_capacity(64);
-        let mut accs = PrimitiveAccTable::new(&specs, 64);
+        let mut table = OpenAddrTable64::with_accumulators(64, &specs, 64);
         ingest_tile_grouped_64::<()>(
             &mut table,
-            &mut accs,
             TileGroupInput {
                 arg_regs: &args,
                 regs: &regs,
@@ -402,8 +401,8 @@ fn relational_primitives_open_addr_and_segmented_reduce() {
         )
         .unwrap();
         assert_eq!(table.num_groups(), num_runs);
-        let out = accs
-            .columns
+        let out = table
+            .accs
             .emit_columns(0, num_runs, HashAggMode::Single)
             .unwrap();
         for row in 0..num_runs {
@@ -411,25 +410,18 @@ fn relational_primitives_open_addr_and_segmented_reduce() {
         }
     }
 
-    let mut global = PrimitiveAccTable::new(&specs, 1);
-    global.resize_groups(1);
+    let mut global = fixed_accumulators(&specs, 1);
     global_reduce(&mut global, &args, &regs, 0xf0, TILE_LANES);
-    let out = global
-        .columns
-        .emit_columns(0, 1, HashAggMode::Single)
-        .unwrap();
+    let out = global.emit_columns(0, 1, HashAggMode::Single).unwrap();
     check(&out, 0, false);
     global_reduce(&mut global, &args, &regs, 0x20, TILE_LANES);
-    let error = global
-        .columns
-        .emit_columns(0, 1, HashAggMode::Single)
-        .unwrap_err();
+    let error = global.emit_columns(0, 1, HashAggMode::Single).unwrap_err();
     assert_eq!(error.code, goose_ir::ErrorCode::Overflow);
 }
 
 #[test]
 fn grouped_tile_retries_colliding_keys_and_null_once_after_refusal() {
-    // Every probe starts at the final slot. Leave the first group committed.
+    // Every probe starts at the final slot. NULL can precede or follow the checkpoint.
     let regs = TileRegisterFile {
         lo: vec![std::array::from_fn(|i| i as u64), [u64::MAX; TILE_LANES]],
         hi: vec![[0; TILE_LANES]; 2],
@@ -444,51 +436,73 @@ fn grouped_tile_retries_colliding_keys_and_null_once_after_refusal() {
         tile_len: TILE_LANES,
         key_valid: Some(regs.valid[0]),
     };
+    // GROUP BY without aggregates needs only the preallocated key storage.
+    let mut keys = OpenAddrTable64::with_slot_capacity(2 * TILE_LANES);
+    let reserved = keys.approx_memory_bytes();
+    let keys_only = TileGroupInput {
+        arg_regs: &[],
+        ..input
+    };
+    ingest_tile_grouped_64(&mut keys, keys_only, false, |_, _| Err(())).unwrap();
+    assert_eq!(keys.num_groups(), TILE_LANES);
+    assert_eq!(keys.approx_memory_bytes(), reserved);
+
     let spec = AggSpec::from_expr(&goose_ir::count_star(), &Schema::empty()).unwrap();
     let specs = Arc::new(vec![spec]);
-    for deny_table in [true, false] {
-        let mut table = OpenAddrTable64::with_slot_capacity(64);
-        let mut accs = PrimitiveAccTable::new(&specs, 4);
-        let deny = |_, _| Err(());
+    for (prefix, initial, deny_table) in [(1, 0, true), (2, 3, true), (1, 0, false), (2, 3, false)]
+    {
+        let mut table = OpenAddrTable64::with_accumulators(64, &specs, initial);
+        let mut admitted = initial;
         ingest_tile_grouped_64(
             &mut table,
-            &mut accs,
             TileGroupInput {
-                active_mask: 1,
+                active_mask: (1 << prefix) - 1,
                 ..input
             },
             false,
-            deny,
+            |_, groups| {
+                assert!(groups > admitted);
+                admitted = groups;
+                Ok::<_, ()>(())
+            },
         )
         .unwrap();
-        let refused = ingest_tile_grouped_64(&mut table, &mut accs, input, false, |_, groups| {
-            if deny_table || groups > 4 {
-                Err(())
+        assert_eq!(admitted, initial.max(prefix));
+        let committed = table.approx_memory_bytes();
+        let growth = table.next_grow_delta_bytes();
+        let refused = ingest_tile_grouped_64(&mut table, input, false, |_, groups| {
+            if deny_table || groups > admitted {
+                Err(groups)
             } else {
                 Ok(())
             }
         });
-        assert!(refused.is_err());
+        assert_eq!(refused, Err(if deny_table { admitted } else { TILE_LANES }));
         assert_eq!(
-            (table.num_groups(), accs.num_groups, table.null_group),
-            (1, 1, None)
+            table.approx_memory_bytes(),
+            committed + if deny_table { 0 } else { growth }
         );
-        ingest_tile_grouped_64(&mut table, &mut accs, input, false, |_, _| Ok::<_, ()>(()))
-            .unwrap();
+        assert_eq!(table.num_groups(), prefix);
+        let TypedAccCol::Count(counts) = &table.accs.cols[0] else {
+            unreachable!()
+        };
+        assert_eq!(counts.as_slice(), &[1; 2][..prefix]);
+        assert_eq!(table.keys.null_group, (prefix == 2).then_some(1));
+        ingest_tile_grouped_64(&mut table, input, false, |_, _| Ok::<_, ()>(())).unwrap();
         // Repeated keys need no further growth, even for a full tile.
-        ingest_tile_grouped_64(&mut table, &mut accs, input, false, deny).unwrap();
+        ingest_tile_grouped_64(&mut table, input, false, |_, _| Err(())).unwrap();
         assert_eq!(
-            (table.num_groups(), table.null_group),
+            (table.num_groups(), table.keys.null_group),
             (TILE_LANES, Some(1))
         );
-        let output = accs
-            .columns
+        let output = table
+            .accs
             .emit_columns(0, TILE_LANES, HashAggMode::Single)
             .unwrap();
         for i in 0..TILE_LANES {
             assert_eq!(
                 output[0].get_scalar(i),
-                ScalarValue::Int64(if i == 0 { 3 } else { 2 })
+                ScalarValue::Int64(if i < prefix { 3 } else { 2 })
             );
         }
     }

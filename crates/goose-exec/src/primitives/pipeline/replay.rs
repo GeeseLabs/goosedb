@@ -33,7 +33,6 @@ use crate::primitives::lane_ir::lower::KeyRegisters;
 use crate::primitives::lane_ir::lower::KeySource;
 use crate::primitives::lane_ir::tile_mask_for_len;
 use crate::primitives::open_addr::ProbeInput;
-use crate::primitives::scatter_agg::probe_groups;
 use crate::primitives::span::HostBatchView;
 use crate::primitives::span::Wide128;
 use crate::spill_arbiter::CheckCancelled;
@@ -118,10 +117,8 @@ impl PackedPartition<'_> {
             let gids = &mut groups[..len];
             let admit = |bytes, capacity| charge.try_resize(plan.grouped_bytes(bytes, capacity));
             let accs = match &mut self.inner.mode {
-                PrimitiveMode::Grouped64 { table, accs } => {
-                    probe_groups(
-                        table,
-                        accs,
+                PrimitiveMode::Grouped64(table) => {
+                    table.probe_groups(
                         ProbeInput {
                             keys: &regs.lo[kr][..len],
                             hashes,
@@ -130,9 +127,9 @@ impl PackedPartition<'_> {
                         gids,
                         admit,
                     )?;
-                    accs
+                    &mut table.accs
                 }
-                PrimitiveMode::Grouped128 { table, accs } => {
+                PrimitiveMode::Grouped128(table) => {
                     let mut keys = [Wide128::ZERO; TILE_LANES];
                     for (i, key) in keys[..len].iter_mut().enumerate() {
                         *key = Wide128 {
@@ -140,9 +137,7 @@ impl PackedPartition<'_> {
                             hi: regs.hi[kr][i],
                         };
                     }
-                    probe_groups(
-                        table,
-                        accs,
+                    table.probe_groups(
                         ProbeInput {
                             keys: &keys[..len],
                             hashes,
@@ -151,7 +146,7 @@ impl PackedPartition<'_> {
                         gids,
                         admit,
                     )?;
-                    accs
+                    &mut table.accs
                 }
                 PrimitiveMode::Global { .. } => unreachable!("grouped replay"),
             };
@@ -172,11 +167,11 @@ impl PackedPartition<'_> {
         let plan = self.replay.plan;
         let output = GroupedOutput::Final(self.replay.exec, batch_size);
         match self.inner.into_mode() {
-            PrimitiveMode::Grouped64 { table, accs } => {
-                emit_grouped_chunks(&table, &accs, plan, output, check, emit)
+            PrimitiveMode::Grouped64(table) => {
+                emit_grouped_chunks(&table, plan, output, check, emit)
             }
-            PrimitiveMode::Grouped128 { table, accs } => {
-                emit_grouped_chunks(&table, &accs, plan, output, check, emit)
+            PrimitiveMode::Grouped128(table) => {
+                emit_grouped_chunks(&table, plan, output, check, emit)
             }
             PrimitiveMode::Global { .. } => unreachable!("grouped replay"),
         }

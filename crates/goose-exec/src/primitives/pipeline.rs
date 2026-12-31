@@ -44,6 +44,7 @@ use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
 use crate::operators::hash_agg::AggSpec;
+use crate::operators::hash_agg::ColumnarAccs;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_agg::Ingest;
@@ -72,8 +73,8 @@ use crate::primitives::open_addr::OpenAddrTable;
 use crate::primitives::open_addr::OpenAddrTable64;
 use crate::primitives::open_addr::OpenAddrTable128;
 use crate::primitives::scatter_agg::PrimitiveAccSpec;
-use crate::primitives::scatter_agg::PrimitiveAccTable;
 use crate::primitives::scatter_agg::TileGroupInput;
+use crate::primitives::scatter_agg::fixed_accumulators;
 use crate::primitives::scatter_agg::global_reduce;
 use crate::primitives::scatter_agg::ingest_tile_grouped_64;
 use crate::primitives::scatter_agg::ingest_tile_grouped_128;
@@ -127,7 +128,7 @@ impl FusedAggPlan {
 
     /// Heap bytes for the typed column headers and their fixed-width group arrays.
     pub fn accumulator_bytes(&self, capacity: usize) -> usize {
-        PrimitiveAccTable::header_bytes(self.agg_specs.len())
+        ColumnarAccs::header_bytes(self.agg_specs.len())
             .saturating_add(capacity.saturating_mul(self.acc_bytes_per_group))
     }
 
@@ -320,18 +321,9 @@ pub(crate) fn prefix_steps_schema(
 }
 
 pub enum PrimitiveMode {
-    Global {
-        accs: PrimitiveAccTable,
-        has_rows: bool,
-    },
-    Grouped64 {
-        table: OpenAddrTable64,
-        accs: PrimitiveAccTable,
-    },
-    Grouped128 {
-        table: OpenAddrTable128,
-        accs: PrimitiveAccTable,
-    },
+    Global { accs: ColumnarAccs, has_rows: bool },
+    Grouped64(OpenAddrTable64),
+    Grouped128(OpenAddrTable128),
 }
 
 /// Admit the unpacked keys and state vectors before materializing a chunk.
@@ -401,8 +393,8 @@ impl PrimitiveMode {
     fn num_groups(&self) -> usize {
         match self {
             Self::Global { has_rows, .. } => usize::from(*has_rows),
-            Self::Grouped64 { table, .. } => table.num_groups(),
-            Self::Grouped128 { table, .. } => table.num_groups(),
+            Self::Grouped64(table) => table.num_groups(),
+            Self::Grouped128(table) => table.num_groups(),
         }
     }
 
@@ -413,12 +405,8 @@ impl PrimitiveMode {
     fn approx_memory_bytes(&self) -> usize {
         match self {
             Self::Global { accs, .. } => accs.approx_memory_bytes(),
-            Self::Grouped64 { table, accs } => {
-                table.approx_memory_bytes() + accs.approx_memory_bytes()
-            }
-            Self::Grouped128 { table, accs } => {
-                table.approx_memory_bytes() + accs.approx_memory_bytes()
-            }
+            Self::Grouped64(table) => table.approx_memory_bytes(),
+            Self::Grouped128(table) => table.approx_memory_bytes(),
         }
     }
 
@@ -433,8 +421,8 @@ impl PrimitiveMode {
     fn discard_index(&mut self) -> usize {
         match self {
             Self::Global { .. } => 0,
-            Self::Grouped64 { table, .. } => table.discard_index(),
-            Self::Grouped128 { table, .. } => table.discard_index(),
+            Self::Grouped64(table) => table.discard_index(),
+            Self::Grouped128(table) => table.discard_index(),
         }
     }
 
@@ -473,18 +461,11 @@ impl PrimitiveMode {
             spill.spill_partial_batch(chunk, &mut hashes, None)?;
             check()
         })?;
-        let accs = match self {
+        match self {
             Self::Global { .. } => unreachable!(),
-            Self::Grouped64 { table, accs } => {
-                table.rollback_groups(keep as u32);
-                accs
-            }
-            Self::Grouped128 { table, accs } => {
-                table.rollback_groups(keep as u32);
-                accs
-            }
-        };
-        accs.resize_groups(keep);
+            Self::Grouped64(table) => table.truncate_groups(keep),
+            Self::Grouped128(table) => table.truncate_groups(keep),
+        }
         Ok(true)
     }
 
@@ -504,22 +485,20 @@ impl PrimitiveMode {
                     return Ok(());
                 }
                 check()?;
-                let cols = accs.columns.emit_columns(0, 1, HashAggMode::Partial)?;
+                let cols = accs.emit_columns(0, 1, HashAggMode::Partial)?;
                 let batch = RowVector::new_with_rows(chunks.schema.clone(), cols, 1)
                     .map_err(ExecError::from_vector)?;
                 on_chunk(batch)
             }
-            Self::Grouped64 { table, accs } => emit_grouped_chunks(
+            Self::Grouped64(table) => emit_grouped_chunks(
                 table,
-                accs,
                 plan,
                 GroupedOutput::Partial(chunks),
                 check,
                 &mut on_chunk,
             ),
-            Self::Grouped128 { table, accs } => emit_grouped_chunks(
+            Self::Grouped128(table) => emit_grouped_chunks(
                 table,
-                accs,
                 plan,
                 GroupedOutput::Partial(chunks),
                 check,
@@ -536,7 +515,6 @@ pub(super) enum GroupedOutput<'a> {
 
 pub(super) fn emit_grouped_chunks<K: PackedKey>(
     table: &OpenAddrTable<K>,
-    accs: &PrimitiveAccTable,
     plan: &FusedAggPlan,
     output: GroupedOutput<'_>,
     check: CheckCancelled<'_>,
@@ -562,9 +540,9 @@ pub(super) fn emit_grouped_chunks<K: PackedKey>(
         // Check before unpacking keys or serializing the next accumulator range.
         check()?;
         let len = (ng - start).min(chunk_size);
-        let nulls = null_group_bitmap(table.null_group, start, len);
-        let mut cols = K::unpack_keys(layout, &table.keys[start..start + len], nulls);
-        cols.extend(accs.columns.emit_columns(start, len, mode.clone())?);
+        let nulls = null_group_bitmap(table.keys.null_group, start, len);
+        let mut cols = K::unpack_keys(layout, &table.keys.values[start..start + len], nulls);
+        cols.extend(table.accs.emit_columns(start, len, mode.clone())?);
         let batch = RowVector::new_with_rows(Arc::clone(schema), cols, len)
             .map_err(ExecError::from_vector)?;
         on_chunk(batch)?;
@@ -625,23 +603,25 @@ impl PrimitiveDriverInner {
 
     fn new(plan: &FusedAggPlan, program: &LaneProgram, register_charge: MemoryReservation) -> Self {
         let mode = match plan.key_layout() {
-            None => {
-                let mut accs = PrimitiveAccTable::new(&plan.agg_specs, 1);
-                accs.resize_groups(1);
-                PrimitiveMode::Global {
-                    accs,
-                    has_rows: false,
-                }
-            }
+            None => PrimitiveMode::Global {
+                accs: fixed_accumulators(&plan.agg_specs, 1),
+                has_rows: false,
+            },
             Some(layout) => match layout.width() {
-                PackedKeyWidth::U64 => PrimitiveMode::Grouped64 {
-                    table: OpenAddrTable64::with_slot_capacity(MIN_TABLE_SLOTS),
-                    accs: PrimitiveAccTable::new(&plan.agg_specs, MIN_TABLE_SLOTS),
-                },
-                PackedKeyWidth::W128 => PrimitiveMode::Grouped128 {
-                    table: OpenAddrTable128::with_slot_capacity(MIN_TABLE_SLOTS),
-                    accs: PrimitiveAccTable::new(&plan.agg_specs, MIN_TABLE_SLOTS),
-                },
+                PackedKeyWidth::U64 => {
+                    PrimitiveMode::Grouped64(OpenAddrTable64::with_accumulators(
+                        MIN_TABLE_SLOTS,
+                        &plan.agg_specs,
+                        MIN_TABLE_SLOTS,
+                    ))
+                }
+                PackedKeyWidth::W128 => {
+                    PrimitiveMode::Grouped128(OpenAddrTable128::with_accumulators(
+                        MIN_TABLE_SLOTS,
+                        &plan.agg_specs,
+                        MIN_TABLE_SLOTS,
+                    ))
+                }
             },
         };
         Self {
@@ -848,17 +828,11 @@ impl AggregateDriver {
                     }
                     // A composite key with no spare tag needs the ordinary key store.
                     (Some(group), _) if !group.keys.fits(&inner.regs, active) => break,
-                    (Some(group), PrimitiveMode::Grouped64 { table, accs }) => {
-                        ingest_tile_grouped_64(
-                            table,
-                            accs,
-                            input(group),
-                            group.allow_segmented,
-                            admit,
-                        )
+                    (Some(group), PrimitiveMode::Grouped64(table)) => {
+                        ingest_tile_grouped_64(table, input(group), group.allow_segmented, admit)
                     }
-                    (Some(group), PrimitiveMode::Grouped128 { table, accs }) => {
-                        ingest_tile_grouped_128(table, accs, input(group), admit)
+                    (Some(group), PrimitiveMode::Grouped128(table)) => {
+                        ingest_tile_grouped_128(table, input(group), admit)
                     }
                     _ => unreachable!("aggregate state does not match its grouping plan"),
                 };
