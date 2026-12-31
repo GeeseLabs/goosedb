@@ -19,7 +19,6 @@
 //! probe rows inline during the parallel probe phase, avoiding a separate global
 //! deduplicating hash aggregate and intermediate materialization.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
@@ -58,92 +57,32 @@ use crate::operators::hash_join::JoinProbeScratch;
 use crate::planner::BuildSide;
 use crate::planner::PhysicalPlan;
 use crate::planner::cardinality::plan_base_rows;
-use crate::primitives::open_addr::LoadFactor;
-use crate::primitives::open_addr::grow_slots;
+use crate::primitives::key_pack::domain_key_width;
+use crate::primitives::key_pack::i64_domain_compatible;
+use crate::primitives::key_pack::integral_group_key;
+use crate::primitives::key_pack::with_i64_int_slice;
+use crate::primitives::open_addr::OpenAddrSet64;
 use crate::primitives::open_addr::mix_key;
-use crate::primitives::open_addr::probe_slot;
 
 const OVERFLOW_SHARDS: usize = 256;
 
 fn is_exact_setop_type(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Date32
-            | DataType::TimestampMicros
-            | DataType::Boolean
-            | DataType::Utf8
-            | DataType::Binary
-            | DataType::Decimal(..)
-    )
-}
-
-fn is_existence_int_type(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Int32 | DataType::Date32 | DataType::Int64 | DataType::TimestampMicros
-    )
-}
-
-#[derive(Default)]
-struct OverflowShard {
-    slots: Vec<i64>,
-    len: usize,
-    // Zero marks a vacancy, but is also a valid EXCEPT key.
-    has_zero: bool,
-}
-
-impl OverflowShard {
-    #[inline(always)]
-    fn insert(
-        &mut self,
-        key: i64,
-        reservation: &Mutex<MemoryReservation>,
-    ) -> exn::Result<bool, ExecError> {
-        if key == 0 {
-            return Ok(!std::mem::replace(&mut self.has_zero, true));
-        }
-        let hash = mix_key(key as u64);
-        let mut pos = 0;
-        if !self.slots.is_empty() {
-            pos = probe_slot(&self.slots, hash, |v| v == 0 || v == key);
-            if self.slots[pos] == key {
-                return Ok(false);
-            }
-        }
-        if self.len >= LoadFactor::SevenEighths.limit(self.slots.len()) {
-            grow_slots(
-                &mut self.slots,
-                4,
-                0,
-                |v| v == 0,
-                |v| mix_key(v as u64),
-                Some(&mut reservation.lock()),
-            )?;
-            pos = probe_slot(&self.slots, hash, |v| v == 0);
-        }
-        self.slots[pos] = key;
-        self.len += 1;
-        Ok(true)
-    }
+    integral_group_key(dt)
+        || matches!(
+            dt,
+            DataType::Boolean | DataType::Utf8 | DataType::Binary | DataType::Decimal(..)
+        )
 }
 
 struct ShardedI64Set {
-    shards: Box<[Mutex<OverflowShard>]>,
+    shards: Box<[Mutex<OpenAddrSet64>]>,
     reservation: Mutex<MemoryReservation>,
 }
 
 impl ShardedI64Set {
     fn new(pool: Option<Arc<MemoryPool>>) -> Self {
         let shards = (0..OVERFLOW_SHARDS)
-            .map(|_| Mutex::new(OverflowShard::default()))
+            .map(|_| Mutex::new(OpenAddrSet64::default()))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Self {
@@ -170,7 +109,7 @@ impl ShardedI64Set {
             }
             let mut shard = self.shards[shard_idx].lock();
             for &(row, val) in entries {
-                if shard.insert(val, &self.reservation)? {
+                if shard.insert_shared(val as u64, &self.reservation)? {
                     out_bits.set(row as usize);
                     kept += 1;
                 }
@@ -236,14 +175,13 @@ impl<'a> MatchedPlan<'a> {
 
         let left_schema = left.schema();
         let mut out_left_slots = Vec::with_capacity(group_exprs.len());
-        let mut out_seen = HashSet::with_capacity(group_exprs.len());
         for expr in group_exprs {
             let join_slot = bare_column_index(expr, join_schema)?;
             let left_slot = match output_projection {
                 Some((l_idxs, _)) => *l_idxs.get(join_slot)?,
                 None => join_slot,
             };
-            if left_slot >= left_schema.len() || !out_seen.insert(left_slot) {
+            if left_slot >= left_schema.len() || out_left_slots.contains(&left_slot) {
                 return None;
             }
             if !is_exact_setop_type(&left_schema.field(left_slot).data_type) {
@@ -253,16 +191,15 @@ impl<'a> MatchedPlan<'a> {
         }
 
         let mut key_slots = Vec::with_capacity(on.len());
-        let mut key_seen = HashSet::with_capacity(on.len());
         for (l_key, _) in on {
             let slot = bare_column_index(l_key, &left_schema)?;
-            if !key_seen.insert(slot) {
+            if key_slots.contains(&slot) {
                 return None;
             }
             key_slots.push(slot);
         }
         if key_slots.len() != out_left_slots.len()
-            || !out_left_slots.iter().all(|slot| key_seen.contains(slot))
+            || !out_left_slots.iter().all(|slot| key_slots.contains(slot))
         {
             return None;
         }
@@ -271,17 +208,13 @@ impl<'a> MatchedPlan<'a> {
             return None;
         }
         if key_slots.len() == 1 {
-            // A single integer build key becomes an existence bitset whose layout follows the
-            // build key type; the fused probe reads the left key as the same integer domain.
+            // A single integer/temporal build key can become an existence bitset whose layout
+            // follows the build key type; the fused probe reads the left key in the same `i64`
+            // domain.
             let l_dt = &left_schema.field(key_slots[0]).data_type;
             let r_dt = on[0].1.data_type(&right.schema()).ok()?;
-            let int_key = is_existence_int_type(l_dt)
-                && (r_dt == *l_dt
-                    || matches!(
-                        (l_dt, &r_dt),
-                        (DataType::Int32, DataType::Int64) | (DataType::Int64, DataType::Int32)
-                    ));
-            if !int_key && (*join_type == JoinType::LeftAnti || is_existence_int_type(&r_dt)) {
+            let int_key = domain_key_width(l_dt).is_some() && i64_domain_compatible(l_dt, &r_dt);
+            if !int_key && (*join_type == JoinType::LeftAnti || domain_key_width(&r_dt).is_some()) {
                 return None;
             }
         }
@@ -660,27 +593,10 @@ fn scan_int_keys(
         }
     };
     let sel = batch.selection.as_ref();
-    match flat {
-        FlatVector::Int32 { values, nulls } | FlatVector::Date32 { values, nulls } => scan(
-            values.as_slice(),
-            nulls.as_ref(),
-            sel,
-            null_pending,
-            out_bits,
-            &mut claim,
-        ),
-        FlatVector::Int64 { values, nulls } | FlatVector::TimestampMicros { values, nulls } => {
-            scan(
-                values.as_slice(),
-                nulls.as_ref(),
-                sel,
-                null_pending,
-                out_bits,
-                &mut claim,
-            )
-        }
-        _ => unreachable!("match_plan admits only integer keys for the bitset domain"),
-    }
+    let nulls = flat.nulls();
+    with_i64_int_slice!(flat, |values| {
+        scan(values, nulls, sel, null_pending, out_bits, &mut claim)
+    })
 }
 
 #[inline(always)]

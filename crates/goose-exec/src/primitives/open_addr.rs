@@ -24,6 +24,8 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use parking_lot::Mutex;
+
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::operators::hash_agg::AggSpec;
@@ -276,6 +278,56 @@ pub fn grow_slots<S: Copy>(
         res.shrink(old_bytes);
     }
     Ok(())
+}
+
+/// Compact flat open-addressing hash set for `u64` keys (8 bytes per slot, 7/8 load ceiling).
+///
+/// Key `0` is tracked out-of-band so `0` can serve as the empty-slot sentinel without an
+/// auxiliary occupancy bitmap.
+#[derive(Default)]
+pub struct OpenAddrSet64 {
+    slots: Vec<u64>,
+    len: usize,
+    has_zero: bool,
+}
+
+impl OpenAddrSet64 {
+    /// Inserts `key`, returning `true` if `key` was not already present.
+    ///
+    /// Acquires `reservation` only on the cold rehash path so sharded callers do not
+    /// contend on hits or in-place inserts.
+    #[inline(always)]
+    pub fn insert_shared(
+        &mut self,
+        key: u64,
+        reservation: &Mutex<MemoryReservation>,
+    ) -> exn::Result<bool, ExecError> {
+        if key == 0 {
+            return Ok(!std::mem::replace(&mut self.has_zero, true));
+        }
+        let hash = mix_key(key);
+        let mut pos = 0;
+        if !self.slots.is_empty() {
+            pos = probe_slot(&self.slots, hash, |v| v == 0 || v == key);
+            if self.slots[pos] == key {
+                return Ok(false);
+            }
+        }
+        if self.len >= LoadFactor::SevenEighths.limit(self.slots.len()) {
+            grow_slots(
+                &mut self.slots,
+                4,
+                0,
+                |v| v == 0,
+                mix_key,
+                Some(&mut reservation.lock()),
+            )?;
+            pos = probe_slot(&self.slots, hash, |v| v == 0);
+        }
+        self.slots[pos] = key;
+        self.len += 1;
+        Ok(true)
+    }
 }
 
 /// Result of one bounded [`open_addr_probe`] call.

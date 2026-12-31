@@ -251,3 +251,113 @@ fn fused_except_overflow_matches_grouping_across_shard_resizes() {
         run(FastPathSet::default().with(FastPath::JoinSetOpDedup))
     );
 }
+
+#[test]
+fn open_addr_set64_handles_zero_duplicates_and_oom_rollback() {
+    let pool = MemoryPool::new(64);
+    let res = parking_lot::Mutex::new(MemoryReservation::new(Some(pool.clone()), "set64"));
+    let mut set = OpenAddrSet64::default();
+    // Zero is tracked out-of-band without allocating slots.
+    assert!(set.insert_shared(0, &res).unwrap());
+    assert!(!set.insert_shared(0, &res).unwrap());
+    assert_eq!(pool.reserved_bytes(), 0);
+    // First non-zero key allocates 4 slots (32 bytes), admitting 3 keys at 7/8 load.
+    assert!(set.insert_shared(11, &res).unwrap());
+    assert!(set.insert_shared(22, &res).unwrap());
+    assert!(set.insert_shared(33, &res).unwrap());
+    assert!(!set.insert_shared(22, &res).unwrap());
+    assert_eq!(pool.reserved_bytes(), 32);
+    // Growing 4 -> 8 slots needs 32 + 64 = 96 bytes peak, which exceeds the 64-byte pool.
+    let err = set.insert_shared(44, &res).unwrap_err();
+    assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+    assert_eq!(pool.reserved_bytes(), 32);
+    assert!(!set.insert_shared(0, &res).unwrap());
+    assert!(!set.insert_shared(33, &res).unwrap());
+}
+
+#[test]
+fn fused_set_op_dedup_handles_narrow_i64_domain_integers() {
+    for (dt, left_vals, right_vals, join_type, expected) in [
+        (
+            DataType::Int8,
+            vec![
+                ScalarValue::Int8(-10),
+                ScalarValue::Int8(0),
+                ScalarValue::Int8(0),
+                ScalarValue::Int8(5),
+                ScalarValue::Int8(5),
+                ScalarValue::Null(DataType::Int8),
+                ScalarValue::Null(DataType::Int8),
+            ],
+            vec![ScalarValue::Int8(0), ScalarValue::Int8(5)],
+            JoinType::LeftSemi,
+            vec![ScalarValue::Int8(0), ScalarValue::Int8(5)],
+        ),
+        (
+            DataType::UInt16,
+            vec![
+                ScalarValue::UInt16(0),
+                ScalarValue::UInt16(0),
+                ScalarValue::UInt16(7),
+                ScalarValue::UInt16(400),
+                ScalarValue::UInt16(400),
+                ScalarValue::Null(DataType::UInt16),
+                ScalarValue::Null(DataType::UInt16),
+            ],
+            vec![ScalarValue::UInt16(7), ScalarValue::UInt16(10)],
+            JoinType::LeftAnti,
+            vec![
+                ScalarValue::Null(DataType::UInt16),
+                ScalarValue::UInt16(0),
+                ScalarValue::UInt16(400),
+            ],
+        ),
+    ] {
+        let schema = Schema::new(vec![Field::new("k", dt.clone(), true)]).with_global_ids();
+        let k = goose_ir::col_ref(schema.field(0));
+        let values = |rows: Vec<ScalarValue>| PhysicalPlan::Values {
+            schema: schema.clone(),
+            rows: rows.into_iter().map(|v| vec![v]).collect(),
+        };
+        let plan = PhysicalPlan::HashAgg {
+            input: Box::new(PhysicalPlan::HashJoin {
+                build_side: Default::default(),
+                left: Box::new(values(left_vals)),
+                right: Box::new(values(right_vals)),
+                join_type,
+                on: vec![(k.clone(), k.clone())],
+                null_equals_null: vec![true],
+                filter: None,
+                schema: schema.clone(),
+                output_projection: None,
+            }),
+            group_exprs: vec![k],
+            aggr_exprs: vec![],
+            mode: HashAggMode::Single,
+            default_groups: vec![],
+            default_key_positions: vec![],
+            schema,
+        };
+        let config = ExecutionConfig::default();
+        let catalog = Default::default();
+        let ctx = ExecutionContext::local(&config, &catalog);
+        let (batches, _) = execute_node(&plan, &ctx, &mut None).unwrap();
+        assert_eq!(
+            config
+                .fast_paths
+                .selections()
+                .count(FastPath::JoinSetOpDedup),
+            1
+        );
+        let mut out = Vec::new();
+        for batch in batches {
+            for i in batch.active_indices() {
+                out.push(batch.column(0).get_scalar(i));
+            }
+        }
+        out.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        let mut exp = expected;
+        exp.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        assert_eq!(out, exp);
+    }
+}
