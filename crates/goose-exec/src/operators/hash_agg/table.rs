@@ -17,6 +17,7 @@ pub mod key_col;
 pub mod row_store;
 pub mod stores;
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::Weak;
 
@@ -61,12 +62,12 @@ pub use self::stores::Utf8KeyStore;
 pub(crate) use self::stores::Utf8ProbeCtx;
 #[cfg(feature = "test-utils")]
 pub use self::stores::integer_group_ids;
-pub(crate) use self::stores::integral_group_key;
 use crate::memory_pool::SharedSlabs;
 use crate::operators::hash_agg::packed;
 use crate::operators::hash_agg::slot::AggSpec;
 use crate::operators::hash_agg::slot::ColumnarAccs;
 use crate::operators::hash_agg::slot::HashAggMode;
+pub(crate) use crate::primitives::key_pack::integral_group_key;
 use crate::primitives::open_addr::EMPTY_SLOT;
 use crate::primitives::open_addr::GroupIndex;
 use crate::primitives::open_addr::GroupTable;
@@ -253,9 +254,15 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     }
 
     fn rehash_to(&mut self, new_cap: usize) {
-        self.rebuild_index(new_cap, self.keys.null_group(), |keys, hashes, gid| {
+        self.reset_index(new_cap);
+        self.rehash_groups(0..self.num_groups);
+    }
+
+    fn rehash_groups(&mut self, groups: Range<usize>) {
+        let mask = self.slots.len() - 1;
+        self.index_groups(groups, self.keys.null_group(), |keys, hashes, gid| {
             let key = Self::slot_key(keys.hash_at(hashes, gid));
-            (key, Self::slot_bits(new_cap - 1, key).1)
+            (key, Self::slot_bits(mask, key).1)
         });
     }
 

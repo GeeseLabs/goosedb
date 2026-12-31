@@ -181,11 +181,16 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
     }
 
     pub(crate) fn new_local(cfg: &K::Config, specs: Arc<Vec<AggSpec>>) -> Self {
+        Self::from_local(AggHashTable::with_config(cfg, specs, 64))
+    }
+
+    pub(crate) fn from_local(table: AggHashTable<K>) -> Self {
         Self::Local {
-            table: AggHashTable::with_config(cfg, specs, 64),
+            // Imported groups count as one partial row each.
+            rows_seen: table.num_groups,
+            table,
             hash_buf: Vec::new(),
             gids_buf: Vec::new(),
-            rows_seen: 0,
         }
     }
 
