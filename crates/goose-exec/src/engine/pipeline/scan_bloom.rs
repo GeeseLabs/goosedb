@@ -326,6 +326,15 @@ impl TableSource for BloomFilteredTableSource {
         self.inner.supports_native_sub_column_scan()
     }
 
+    fn supports_exact_sub_column_filter(
+        &self,
+        expr: &Expr,
+        scan_fields: &[goose_ir::ScanField],
+    ) -> bool {
+        self.inner
+            .supports_exact_sub_column_filter(expr, scan_fields)
+    }
+
     fn split_scan_bytes_from_ranges(&self) -> bool {
         self.inner.split_scan_bytes_from_ranges()
     }

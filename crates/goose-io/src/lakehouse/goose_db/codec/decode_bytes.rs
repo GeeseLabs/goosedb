@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use exn::Result;
 use goose_format::paged::DICT_ENTRIES_ZSTD;
@@ -1012,6 +1013,8 @@ pub struct SharedDict {
     vector: Vector,
     utf8_values: Option<Arc<FlatVector>>,
     alloc_bytes: usize,
+    byte_len_values: OnceLock<Option<Arc<FlatVector>>>,
+    char_len_values: OnceLock<Option<Arc<FlatVector>>>,
 }
 
 impl SharedDict {
@@ -1032,6 +1035,8 @@ impl SharedDict {
             vector,
             utf8_values,
             alloc_bytes,
+            byte_len_values: OnceLock::new(),
+            char_len_values: OnceLock::new(),
         }
     }
 
@@ -1074,16 +1079,26 @@ impl SharedDict {
         self.utf8_values.as_ref()
     }
 
+    /// Returns cached `O(|D|)` `ByteLen` (`char_length = false`) or `CharLen`
+    /// (`char_length = true`) values computed once per stripe dictionary.
+    pub fn length_values(&self, char_length: bool) -> Result<Option<Arc<FlatVector>>, IoError> {
+        let slot = if char_length {
+            &self.char_len_values
+        } else {
+            &self.byte_len_values
+        };
+        if let Some(cached) = slot.get() {
+            return Ok(cached.clone());
+        }
+        let computed = self.compute_length_values(char_length)?;
+        let _ = slot.set(computed.clone());
+        Ok(computed)
+    }
+
     /// Evaluates `ByteLen` (`char_length = false`) or `CharLen` (`char_length = true`) once over
     /// all `Utf8`/`Binary` entries of this stripe dictionary, returning a shared `Int32`
-    /// `FlatVector` ready for `Vector::Dictionary` emission without touching row payloads.
-    #[cfg_attr(
-        not(feature = "test-utils"),
-        expect(
-            dead_code,
-            reason = "Used by goose-io tests and upcoming ColumnProjection dictionary evaluation"
-        )
-    )]
+    /// `FlatVector` ready for `Vector::Dictionary` or flat `Int32` gather emission without
+    /// touching row payloads.
     pub fn compute_length_values(
         &self,
         char_length: bool,

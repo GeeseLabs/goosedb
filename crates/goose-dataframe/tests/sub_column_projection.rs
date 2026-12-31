@@ -617,3 +617,251 @@ fn native_sub_column_source_skips_full_payload_and_elides_exact_filter() {
         assert!(!plan.contains(&(2, ColumnProjection::Full)));
     }
 }
+
+#[test]
+fn goose_native_varlen_offsets_dict_and_is_valid_zero_payload_io() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("CounterID", DataType::Int32, false),
+        Field::new("URL", DataType::Utf8, true),
+        Field::new("SearchPhrase", DataType::Utf8, true),
+        Field::new("DictTag", DataType::Utf8, true),
+        Field::new("Payload", DataType::Binary, true),
+        Field::new("AllNonNull", DataType::Utf8, false),
+        Field::new("AllNull", DataType::Utf8, true),
+    ]));
+
+    let num_rows = 12_000usize;
+    let mut counter_ids = Vec::with_capacity(num_rows);
+    let mut urls = Vec::with_capacity(num_rows);
+    let mut phrases = Vec::with_capacity(num_rows);
+    let mut dict_tags = Vec::with_capacity(num_rows);
+    let mut payloads = Vec::with_capacity(num_rows);
+    let mut all_non_null = Vec::with_capacity(num_rows);
+    let mut all_null = Vec::with_capacity(num_rows);
+
+    let pad = "segment_payload_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    for i in 0..num_rows {
+        counter_ids.push(ScalarValue::Int32((i % 7) as i32));
+        // High-cardinality long UTF-8 URLs (ASCII + multi-byte UTF-8 + empty + NULL) so the
+        // column writes `StreamKind::VarlenOffsets` with payload >> offsets.
+        let url = match i % 11 {
+            0 => ScalarValue::Utf8(String::new()),
+            1 => ScalarValue::Null(DataType::Utf8),
+            2 => ScalarValue::Utf8(format!("https://example.org/路径/{i:06}/🦆🚀/{pad}/{i}")),
+            3 => ScalarValue::Utf8(format!("https://café.example/{i:06}/{pad}/{pad}")),
+            _ => ScalarValue::Utf8(format!("https://example.com/item/{i:06}/{pad}/{pad}/{i}")),
+        };
+        urls.push(url);
+
+        let phrase = match i % 9 {
+            0..=4 => ScalarValue::Utf8(String::new()),
+            5 => ScalarValue::Null(DataType::Utf8),
+            6 => ScalarValue::Utf8(format!("数据库查询-{i:06}-{pad}")),
+            _ => ScalarValue::Utf8(format!("search-term-{i:06}-{pad}")),
+        };
+        phrases.push(phrase);
+
+        // Low-cardinality dictionary-encoded UTF-8 column (ASCII, multi-byte, empty, NULL)
+        // exercising O(|D|) dictionary length evaluation and 64-row code filtering.
+        let tag = match i % 6 {
+            0 => ScalarValue::Utf8(String::new()),
+            1 => ScalarValue::Utf8("αβγ".to_owned()),
+            2 => ScalarValue::Utf8("hello".to_owned()),
+            3 => ScalarValue::Utf8("🦆🚀".to_owned()),
+            4 => ScalarValue::Null(DataType::Utf8),
+            _ => ScalarValue::Utf8("goosedb-tag".to_owned()),
+        };
+        dict_tags.push(tag);
+
+        let payload = match i % 8 {
+            0 => ScalarValue::Binary(Vec::new()),
+            1 => ScalarValue::Null(DataType::Binary),
+            _ => {
+                let mut bytes = format!("bin-{i:06}-{pad}").into_bytes();
+                bytes.push((i & 0xff) as u8);
+                ScalarValue::Binary(bytes)
+            }
+        };
+        payloads.push(payload);
+
+        all_non_null.push(ScalarValue::Utf8(format!("always-present-{i:06}-{pad}")));
+        all_null.push(ScalarValue::Null(DataType::Utf8));
+    }
+
+    let batch = RowVector::new_with_rows(
+        Arc::clone(&schema),
+        vec![
+            Vector::from_scalars(&DataType::Int32, &counter_ids).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &urls).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &phrases).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &dict_tags).unwrap(),
+            Vector::from_scalars(&DataType::Binary, &payloads).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &all_non_null).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &all_null).unwrap(),
+        ],
+        num_rows,
+    )
+    .unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let goose_path = tmp.path().join("hits_subcol.goose");
+    let opts = goose_io::GooseWriteOptions {
+        page_rows: Some(2048),
+        stripe_rows: Some(6000),
+        ..Default::default()
+    };
+    goose_io::write_goose_file(
+        &goose_path,
+        &schema,
+        std::slice::from_ref(&batch),
+        opts,
+        &[],
+        goose_io::SinkWriteMode::Overwrite,
+    )
+    .unwrap();
+
+    let open_goose = || {
+        Arc::new(
+            goose_io::GooseTableSource::open_location(
+                "hits_goose",
+                goose_path.to_str().unwrap(),
+                goose_io::credentials::StorageCredentials::default(),
+            )
+            .unwrap(),
+        )
+    };
+
+    let mem_src: Arc<dyn TableSource> = Arc::new(MemoryTableSource::new(
+        "hits_mem",
+        (*schema).clone(),
+        vec![batch],
+    ));
+
+    // Run across both 1-driver and 4-driver (sub-stripe page-range morsel split) configs.
+    for drivers in [1usize, 4usize] {
+        let config = goose_exec::ExecutionConfig {
+            num_drivers: drivers,
+            ..Default::default()
+        };
+        let mut ctx = SessionContext::with_config(config);
+        ctx.register_table("hits_mem", Arc::clone(&mem_src));
+        ctx.register_table("hits_goose", open_goose());
+
+        // 1. ClickBench Q27: single URL:CharLen, FilterExec elided, exact parity.
+        let q27_mem = "SELECT CounterID, AVG(LENGTH(URL)) AS l, COUNT(*) AS c \
+                       FROM hits_mem WHERE URL <> '' GROUP BY CounterID ORDER BY CounterID";
+        let q27_goose = "SELECT CounterID, AVG(LENGTH(URL)) AS l, COUNT(*) AS c \
+                         FROM hits_goose WHERE URL <> '' GROUP BY CounterID ORDER BY CounterID";
+        let q27_explain = explain_text(&mut ctx, q27_goose);
+        assert!(q27_explain.contains("URL:CharLen"), "{q27_explain}");
+        assert!(
+            !q27_explain.contains("FilterExec"),
+            "expected FilterExec elided for native .goose URL:CharLen > 0:\n{q27_explain}"
+        );
+        assert_eq!(eval_rows(&mut ctx, q27_goose), eval_rows(&mut ctx, q27_mem));
+
+        // 2. ClickBench Q30-style: unprojected SearchPhrase <> '' -> SearchPhrase:ByteLen,
+        //    FilterExec elided, exact parity.
+        let q30_mem = "SELECT CounterID, COUNT(*) AS c FROM hits_mem \
+                       WHERE SearchPhrase <> '' GROUP BY CounterID ORDER BY CounterID";
+        let q30_goose = "SELECT CounterID, COUNT(*) AS c FROM hits_goose \
+                         WHERE SearchPhrase <> '' GROUP BY CounterID ORDER BY CounterID";
+        let q30_explain = explain_text(&mut ctx, q30_goose);
+        assert!(
+            q30_explain.contains("SearchPhrase:ByteLen"),
+            "{q30_explain}"
+        );
+        assert!(
+            !q30_explain.contains("FilterExec"),
+            "expected FilterExec elided for native .goose SearchPhrase:ByteLen > 0:\n{q30_explain}"
+        );
+        assert_eq!(eval_rows(&mut ctx, q30_goose), eval_rows(&mut ctx, q30_mem));
+
+        // 3. Multi-byte UTF-8 CharLen vs ByteLen + Binary + DictBitPack O(|D|) + IsValid + negative
+        //    Q28 guard + mixed Full & CharLen on the same column.
+        let parity_queries = [
+            "SELECT SUM(LENGTH(URL)), SUM(OCTET_LENGTH(URL)), \
+                    COUNT(*) FILTER (WHERE URL IS NULL), \
+                    COUNT(*) FILTER (WHERE URL IS NOT NULL) \
+             FROM {t}",
+            "SELECT CounterID, SUM(LENGTH(DictTag)), SUM(OCTET_LENGTH(DictTag)), COUNT(*) \
+             FROM {t} WHERE LENGTH(DictTag) > 2 GROUP BY CounterID ORDER BY CounterID",
+            "SELECT SUM(LENGTH(DictTag)), SUM(OCTET_LENGTH(DictTag)), \
+                    COUNT(*) FILTER (WHERE DictTag IS NULL) \
+             FROM {t}",
+            "SELECT SUM(LENGTH(Payload)), SUM(OCTET_LENGTH(Payload)), COUNT(*) \
+             FROM {t} WHERE Payload <> X''",
+            "SELECT COUNT(*) FILTER (WHERE AllNonNull IS NOT NULL), \
+                    COUNT(*) FILTER (WHERE AllNonNull IS NULL), \
+                    COUNT(*) FILTER (WHERE AllNull IS NULL), \
+                    COUNT(*) FILTER (WHERE AllNull IS NOT NULL) \
+             FROM {t}",
+            "SELECT CounterID, AVG(LENGTH(URL)), MIN(URL), COUNT(*) \
+             FROM {t} WHERE URL <> '' GROUP BY CounterID ORDER BY CounterID",
+            "SELECT CounterID, COUNT(*) FROM {t} \
+             WHERE LENGTH(URL) + LENGTH(SearchPhrase) > 120 \
+             GROUP BY CounterID ORDER BY CounterID",
+            "SELECT CounterID, LENGTH(URL) AS c FROM {t} \
+             WHERE CounterID = 2 AND LENGTH(URL) > 180 \
+             ORDER BY c DESC LIMIT 10",
+        ];
+        for template in parity_queries {
+            let mem_sql = template.replace("{t}", "hits_mem");
+            let goose_sql = template.replace("{t}", "hits_goose");
+            assert_eq!(
+                eval_rows(&mut ctx, &goose_sql),
+                eval_rows(&mut ctx, &mem_sql),
+                "parity mismatch (drivers={drivers}) for `{goose_sql}`"
+            );
+        }
+    }
+
+    // 4. Hard quantitative I/O proof: URL sub-column scan reads strictly VarlenOffsets only (zero
+    //    URL payload bytes) and PageIndex-only IsValid reads zero payload/offsets bytes.
+    let sub_source = open_goose();
+    let full_source = open_goose();
+    let is_valid_source = open_goose();
+    let mut ctx = SessionContext::new();
+    ctx.register_table("hits_sub", Arc::clone(&sub_source) as Arc<dyn TableSource>);
+    ctx.register_table(
+        "hits_full",
+        Arc::clone(&full_source) as Arc<dyn TableSource>,
+    );
+    ctx.register_table(
+        "hits_valid",
+        Arc::clone(&is_valid_source) as Arc<dyn TableSource>,
+    );
+
+    let _ = eval_rows(
+        &mut ctx,
+        "SELECT AVG(LENGTH(URL)), COUNT(*) FROM hits_sub WHERE URL <> ''",
+    );
+    let sub_bytes = sub_source.scan_metrics().bytes_read;
+
+    let _ = eval_rows(
+        &mut ctx,
+        "SELECT AVG(LENGTH(URL)), MIN(URL), COUNT(*) FROM hits_full WHERE URL <> ''",
+    );
+    let full_bytes = full_source.scan_metrics().bytes_read;
+
+    let valid_sql = "SELECT COUNT(*) FILTER (WHERE AllNonNull IS NOT NULL), \
+                     COUNT(*) FILTER (WHERE AllNull IS NULL) \
+                     FROM hits_valid";
+    let valid_explain = explain_text(&mut ctx, valid_sql);
+    assert!(
+        valid_explain.contains("AllNonNull:IsValid"),
+        "{valid_explain}"
+    );
+    assert!(valid_explain.contains("AllNull:IsValid"), "{valid_explain}");
+    let _ = eval_rows(&mut ctx, valid_sql);
+    let valid_bytes = is_valid_source.scan_metrics().bytes_read;
+
+    assert!(
+        sub_bytes > 0 && full_bytes > sub_bytes * 10,
+        "expected VarlenOffsets sub-column scan ({sub_bytes} B) to skip URL payload ({full_bytes} B)"
+    );
+    assert_eq!(
+        valid_bytes, 0,
+        "expected PageIndex-only IsValid over AllNonNull/AllNull to read 0 payload/offsets bytes, got {valid_bytes}"
+    );
+}

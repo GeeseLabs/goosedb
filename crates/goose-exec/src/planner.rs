@@ -530,7 +530,11 @@ impl<'a> PhysicalPlanner<'a> {
                 if refs_derived && !ts.supports_native_sub_column_scan() {
                     return false;
                 }
-                ts.supports_exact_filter(pushed)
+                if spec.has_scan_fields() {
+                    ts.supports_exact_sub_column_filter(pushed, &spec.scan_fields)
+                } else {
+                    ts.supports_exact_filter(pushed)
+                }
             })
             .filter_map(normalize_in_scan)
             .collect();

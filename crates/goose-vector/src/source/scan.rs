@@ -785,6 +785,17 @@ pub trait TableSource: Send + Sync {
         false
     }
 
+    /// Returns true if this `TableSource` guarantees exact evaluation of `expr` against
+    /// `scan_fields` (which may include derived sub-column slots such as `ByteLen`, `CharLen`,
+    /// or `IsValid`) inside native sub-column scans.
+    fn supports_exact_sub_column_filter(
+        &self,
+        expr: &Expr,
+        _scan_fields: &[goose_ir::ScanField],
+    ) -> bool {
+        self.supports_exact_filter(expr)
+    }
+
     /// Returns true if this `TableSource` guarantees exact evaluation of an exact
     /// `RuntimeFilter` inside `read_morsel`, even when the filtered column is omitted
     /// from `projection`.

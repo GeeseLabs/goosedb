@@ -57,13 +57,6 @@ fn gather_nulls(offsets: &DecodedPageOffsets, active_rows: Option<&[u32]>) -> Op
 
 pub trait DecodedPageOffsetsExt {
     fn selected_nulls(&self, active_rows: &[u32]) -> Option<Bitmap>;
-    #[cfg_attr(
-        not(feature = "test-utils"),
-        expect(
-            dead_code,
-            reason = "Used by goose-io tests and upcoming ColumnProjection offsets evaluation"
-        )
-    )]
     fn eval_length(
         &self,
         char_length: bool,
@@ -73,17 +66,10 @@ pub trait DecodedPageOffsetsExt {
         not(feature = "test-utils"),
         expect(
             dead_code,
-            reason = "Used by goose-io tests and upcoming ColumnProjection offsets evaluation"
+            reason = "Used by goose-io tests for direct empty-string offsets evaluation"
         )
     )]
     fn eval_is_empty(&self, negated: bool, active_rows: Option<&[u32]>) -> Vector;
-    #[cfg_attr(
-        not(feature = "test-utils"),
-        expect(
-            dead_code,
-            reason = "Used by goose-io tests and upcoming ColumnProjection offsets evaluation"
-        )
-    )]
     fn eval_is_null(&self, negated: bool, active_rows: Option<&[u32]>) -> Vector;
     fn eval_predicates(
         &self,
@@ -91,13 +77,6 @@ pub trait DecodedPageOffsetsExt {
         data_type: &DataType,
         initial_active: Option<&SelectivityVector>,
     ) -> Option<SelectivityVector>;
-    #[cfg_attr(
-        not(feature = "test-utils"),
-        expect(
-            dead_code,
-            reason = "Reserved for upcoming ColumnProjection direct offsets predicate evaluation"
-        )
-    )]
     fn eval_length_predicates(
         &self,
         char_length: bool,
@@ -105,13 +84,6 @@ pub trait DecodedPageOffsetsExt {
         initial_active: Option<&SelectivityVector>,
         need_output_vector: bool,
     ) -> Result<(SelectivityVector, Option<Vector>), IoError>;
-    #[cfg_attr(
-        not(feature = "test-utils"),
-        expect(
-            dead_code,
-            reason = "Reserved for upcoming ColumnProjection direct offsets predicate evaluation"
-        )
-    )]
     fn eval_is_valid_predicates(
         &self,
         preds: &[EarlyPredicate],

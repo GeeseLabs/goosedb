@@ -38,10 +38,13 @@ pub(crate) mod paged {
     pub(crate) use crate::goose_db::codec::decode::ColumnDecodeContext;
     pub(crate) use crate::goose_db::codec::decode::PageDecodeScratch;
     pub(crate) use crate::goose_db::codec::decode::PagePredicates;
+    pub(crate) use crate::goose_db::codec::decode::decode_dict_sub_column_page;
+    pub(crate) use crate::goose_db::codec::decode::decode_null_header_is_valid;
     pub(crate) use crate::goose_db::codec::decode::decode_page;
     pub(crate) use crate::goose_db::codec::decode::decode_page_selected;
     pub(crate) use crate::goose_db::codec::decode::decode_sub_block_raw;
     pub(crate) use crate::goose_db::codec::decode::decode_sub_blocks;
+    pub(crate) use crate::goose_db::codec::decode::eval_dict_sub_column_predicates;
     pub(crate) use crate::goose_db::codec::decode::eval_page_predicates;
     pub(crate) use crate::goose_db::codec::decode::precompute_dict_pred_mask;
     pub(crate) use crate::goose_db::codec::decode_bytes::SharedDict;

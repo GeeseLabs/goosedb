@@ -401,6 +401,7 @@ impl Drop for GooseMorselLease {
 pub(crate) struct GooseFilterStage {
     pub(crate) local_col: usize,
     pub(crate) orig_col: usize,
+    pub(crate) projection: goose_ir::ColumnProjection,
     pub(crate) est_selectivity: f64,
     pub(crate) is_unprojected_advisory: bool,
     pub(crate) preds: Vec<EarlyPredicate>,
@@ -438,6 +439,8 @@ pub struct GooseMorsel {
     pub(crate) stages: Vec<GooseFilterStage>,
     pub(crate) filter_feedback: Option<Arc<crate::table_source::AdaptiveFilterFeedback>>,
     pub(crate) projection: Vec<usize>,
+    /// Per-output-slot sub-column projection. Empty when every output slot is `Full`.
+    pub(crate) output_projections: Vec<goose_ir::ColumnProjection>,
     pub(crate) output_schema: Arc<Schema>,
     /// Per-`local_col` flag opting `Decimal(1..=18, _)` output decoding into 64-bit
     /// `FlatVector::Int64`.
@@ -447,6 +450,87 @@ pub struct GooseMorsel {
 }
 
 impl GooseMorsel {
+    #[inline]
+    pub(crate) fn output_projection(&self, out_slot: usize) -> goose_ir::ColumnProjection {
+        self.output_projections
+            .get(out_slot)
+            .copied()
+            .unwrap_or(goose_ir::ColumnProjection::Full)
+    }
+
+    #[inline]
+    pub(crate) fn has_sub_columns(&self) -> bool {
+        !self.output_projections.is_empty()
+            || self
+                .stages
+                .iter()
+                .any(|st| st.projection != goose_ir::ColumnProjection::Full)
+    }
+
+    pub(crate) fn col_is_active(&self, local_col: usize) -> bool {
+        self.active_output_local_cols().contains(&local_col)
+            || self.stages.iter().any(|st| st.local_col == local_col)
+    }
+
+    /// Returns `true` when `local_col` needs full payload pages/sidecars for any projected output
+    /// slot or filter stage that cannot be answered from `VarlenOffsets` alone.
+    pub(crate) fn col_needs_payload(&self, local_col: usize, has_offsets: bool) -> bool {
+        if self.pushed_agg.is_some() {
+            return self.active_output_local_cols().contains(&local_col);
+        }
+        for (slot, &lc) in self.projection.iter().enumerate() {
+            if lc == local_col {
+                let proj = self.output_projection(slot);
+                if proj == goose_ir::ColumnProjection::Full || !has_offsets {
+                    return true;
+                }
+            }
+        }
+        for st in &self.stages {
+            if st.local_col == local_col {
+                if st.projection == goose_ir::ColumnProjection::Full {
+                    if !has_offsets
+                        || !crate::goose_db::paged::predicates_supported_by_offsets(
+                            &st.preds,
+                            &self.schema.field(local_col).data_type,
+                        )
+                    {
+                        return true;
+                    }
+                } else if !has_offsets {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns `true` when `local_col` is active and can be served purely from `VarlenOffsets`
+    /// plus `PageIndex` with zero payload, dictionary, FSST, or Zstd-dictionary I/O.
+    pub(crate) fn is_col_offsets_only(&self, local_col: usize, has_offsets: bool) -> bool {
+        has_offsets && self.col_is_active(local_col) && !self.col_needs_payload(local_col, true)
+    }
+
+    /// Returns `true` when every active output and filter reference to `local_col` requests
+    /// `ColumnProjection::IsValid` only.
+    pub(crate) fn is_col_is_valid_only(&self, local_col: usize) -> bool {
+        if self.pushed_agg.is_some() || !self.col_is_active(local_col) {
+            return false;
+        }
+        let outs_ok = self
+            .projection
+            .iter()
+            .enumerate()
+            .filter(|&(_, &lc)| lc == local_col)
+            .all(|(slot, _)| self.output_projection(slot) == goose_ir::ColumnProjection::IsValid);
+        let stages_ok = self
+            .stages
+            .iter()
+            .filter(|st| st.local_col == local_col)
+            .all(|st| st.projection == goose_ir::ColumnProjection::IsValid);
+        outs_ok && stages_ok
+    }
+
     #[inline]
     pub fn shared_meta(&self) -> Option<&Arc<SharedStripeMeta>> {
         self.lease.shared_meta.as_ref()
@@ -564,6 +648,9 @@ impl CustomMorsel for GooseMorsel {
         }
         let mut changed = false;
         for &out_slot in output_slots {
+            if self.output_projection(out_slot) != goose_ir::ColumnProjection::Full {
+                continue;
+            }
             let Some(&local_col) = self.projection.get(out_slot) else {
                 continue;
             };
@@ -591,7 +678,7 @@ impl CustomMorsel for GooseMorsel {
         aggs: &[goose_vector::ScanAggSpec],
         partial_schema: Arc<Schema>,
     ) -> Option<Arc<dyn CustomMorsel>> {
-        if aggs.is_empty() {
+        if aggs.is_empty() || self.has_sub_columns() {
             return None;
         }
         let sv = self.file.stripe(self.stripe_idx).ok()?;

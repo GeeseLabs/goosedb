@@ -117,9 +117,11 @@ pub(crate) fn wanted_page_dict_mask(
 ) -> Option<BlockSpan> {
     let p = &chunk.paged;
     let filtered = || {
-        stages
-            .iter()
-            .any(|st| st.local_col == local_col && predicates_reject_nulls(&st.preds))
+        stages.iter().any(|st| {
+            st.local_col == local_col
+                && st.projection != goose_ir::ColumnProjection::IsValid
+                && predicates_reject_nulls(&st.preds)
+        })
     };
     chunk
         .page_dict_mask

@@ -824,9 +824,6 @@ fn try_lower_consumer(
             }
         }
         let need_valid = d.is_valid && !need_byte && !need_char;
-        if need_valid && !base_field.nullable {
-            continue;
-        }
         let mut projs = Vec::with_capacity(2);
         if need_byte {
             projs.push(ColumnProjection::ByteLen);
