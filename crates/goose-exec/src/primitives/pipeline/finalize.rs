@@ -473,7 +473,7 @@ pub(crate) fn finalize_aggregate(
         for outcome in outcomes {
             match outcome {
                 AggregateOutcome::Evicted => debug_assert!(spilled().is_some()),
-                AggregateOutcome::Ordinary(st, res) => pairs.push((st, res)),
+                AggregateOutcome::Ordinary(st, res) => pairs.push((*st, res)),
                 AggregateOutcome::Primitive(mut mode, mut source) => {
                     check()?;
                     if !mode.has_groups() {

@@ -56,7 +56,7 @@ impl DriverStateKind {
 }
 
 pub enum AggregateOutcome {
-    Ordinary(DriverAggState, MemoryReservation),
+    Ordinary(Box<DriverAggState>, MemoryReservation),
     Primitive(PrimitiveMode, MemoryReservation),
     Evicted,
 }
@@ -66,7 +66,7 @@ impl AggregateOutcome {
         let Self::Ordinary(state, charge) = self else {
             unreachable!("ordinary aggregation cannot produce packed groups")
         };
-        (state, charge)
+        (*state, charge)
     }
 }
 
@@ -294,7 +294,10 @@ impl AggregateDriver {
         match self.state {
             DriverStateKind::Ordinary(mut state) => {
                 state.finish_ingest(&mut self.reservation)?;
-                Ok(AggregateOutcome::Ordinary(state, self.reservation))
+                Ok(AggregateOutcome::Ordinary(
+                    Box::new(state),
+                    self.reservation,
+                ))
             }
             DriverStateKind::Primitive(inner) => Ok(AggregateOutcome::Primitive(
                 inner.into_mode(),
