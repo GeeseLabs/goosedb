@@ -196,6 +196,24 @@ fn prefetched_packed_u64_matches_serial_for_all_join_types_nulls_and_selection()
                 batch_size: 13,
                 residual_filter: None,
             };
+            // Stop at the first chunk in a salted block, including sparse input.
+            if join_type == JoinType::Inner {
+                let delivered = std::cell::Cell::new(false);
+                table_pref
+                    .probe_with_scratch_until(
+                        probe_batch,
+                        &spec,
+                        &mut Default::default(),
+                        || delivered.get(),
+                        |batch| {
+                            assert!(!delivered.replace(true));
+                            assert_eq!(batch.active_rows(), spec.batch_size);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                assert!(delivered.get());
+            }
             let pref_batches = table_pref
                 .probe_chunks(probe_batch, &join_keys, None, &out_schema, None, 13)
                 .unwrap();

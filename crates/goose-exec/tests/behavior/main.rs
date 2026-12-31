@@ -15,6 +15,7 @@
 mod aggregate_errors;
 mod fanout;
 mod narrow_types;
+mod probe_limit;
 #[path = "../common/rows.rs"]
 mod rows;
 
