@@ -81,8 +81,7 @@ pub const MAX_SRC_FILE_LINES: usize = 1500;
 /// or above [`MAX_SRC_FILE_LINES`]. Shrinking is always permitted without error; exceeding the
 /// ceiling fails the policy. Remove an entry once the file is refactored below
 /// [`MAX_SRC_FILE_LINES`].
-pub const SRC_FILE_LINE_ALLOWLIST: &[(&str, usize)] =
-    &[("crates/goose-exec/src/primitives/lane_ir/lower.rs", 2000)];
+pub const SRC_FILE_LINE_ALLOWLIST: &[(&str, usize)] = &[];
 
 /// Foundation crates without a `parking_lot` dependency, which keep `std::sync` locks.
 pub const STD_LOCKS: &[&str] = &["goose-common", "goose-ir", "goose-vector"];
