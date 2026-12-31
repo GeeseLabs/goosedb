@@ -38,6 +38,7 @@ mod tests {
                 codec: PageCodec::None,
             },
             min_max: PageMinMax::I64(lo, hi),
+            length_range: None,
         }
     }
 

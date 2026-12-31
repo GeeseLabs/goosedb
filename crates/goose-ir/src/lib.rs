@@ -173,6 +173,7 @@ pub use plan::split_join_condition;
 pub use plan::split_join_condition_with;
 pub use plan::strip_permission_cte_bit;
 pub use plan::tag_permission_cte_id;
+pub use stats::ColumnLengthStats;
 pub use stats::ColumnStatistics;
 pub use stats::StatisticsProvider;
 pub use stats::TableStatistics;

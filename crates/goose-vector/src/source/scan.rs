@@ -765,6 +765,12 @@ pub trait TableSource: Send + Sync {
             .map(goose_ir::stats::Estimate::costing_value)
     }
 
+    /// Persisted byte/character length summary for a `Utf8` or `Binary` column when available
+    /// across all contributing files without invalidating deletes.
+    fn column_length_stats(&self, _name: &str) -> Option<goose_ir::ColumnLengthStats> {
+        None
+    }
+
     /// Returns `true` when this `TableSource` can be serialized into a distributed stage scan
     /// payload (`encode_stage_source`) and executed across remote workers.
     fn supports_distributed_scan(&self) -> bool {

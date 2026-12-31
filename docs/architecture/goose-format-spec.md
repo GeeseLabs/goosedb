@@ -54,6 +54,7 @@ The `rkyv` archive wraps `GooseFileFooter` inside a versioned zero-copy `FooterE
 
 - `SortKey` identifies a clustering column by `Field.id` along with `descending` and `nulls_first` flags.
 - `TableColumnSummary` stores `null_count`, `storage_bytes`, `logical_bytes`, encoded `min_scalar` and `max_scalar`, an exact distinct count when known across stripes, and `hll_registers` (a 1,024-register HyperLogLog sketch at `p = 10`, one byte per register, merged by element-wise maximum).
+- `extensions` carries optional versioned `(key, payload)` records ignored by older readers. Key `"goose.length_stats.v1"` persists exact `Utf8`/`Binary` length summaries without changing `FooterEnvelope::V1`: `version: u8 = 1`, `col_count: u32`, followed by `col_count` ascending entries `[col_idx: u32, global: LengthRange (17 B), stripe_count: u32, stripe_ranges: [LengthRange; stripe_count]]`. Files without this extension decode as unknown (`None`).
 - `WriteOptions` persists advisory `profile`, default `compression`, `target_stripe_bytes`, `target_column_chunk_bytes`, `stripe_rows`, `page_rows`, and per-column `column_options`. The SQL names for `target_stripe_bytes` and `stripe_rows` are `ROW_GROUP_SIZE` and `ROW_GROUP_ROWS`.
 
 ### Stripe batches
@@ -162,6 +163,7 @@ Defined TLV record kinds:
 
 - `STAT_KIND_MINMAX = 1`: bound tag (`1` `I64`, `2` `U64`, `3` `I128`, `4` `F64` bits, `5` two-byte Boolean, `6` byte strings with `truncated_flags: u8` followed by `len: u16` and up to 64 bytes per bound). Readers prune byte bounds only when neither side is flagged truncated.
 - `STAT_KIND_SUB_BLOCKS = 2`: `count: u16` followed by `count` 21-byte sub-block descriptors (`rel_offset: u32`, `compressed_len: u32`, `uncompressed_len: u32`, `crc32: u32`, `num_rows: u32`, `codec: u8`).
+- `STAT_KIND_LENGTH_RANGE = 3`: 17-byte exact/bounded length range for `Utf8` and `Binary` pages (`flags: u8` with bit `0` `HAS_NON_NULL`, bit `1` `ALL_ASCII`, bit `2` `EXACT`, reserved bits `3..=7` zero; `min_byte_len: u32`, `max_byte_len: u32`, `min_char_len: u32`, `max_char_len: u32`). For `Binary`, character lengths equal byte lengths and `ALL_ASCII` is `0`. Older files without this TLV decode to `None`.
 
 ### Sidecars
 

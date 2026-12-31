@@ -169,6 +169,7 @@ mod tests {
                 codec: PageCodec::None,
             },
             min_max: PageMinMax::None,
+            length_range: None,
         };
         let mut scratch = PageDecodeScratch::new();
         let ctx = ColumnDecodeContext {

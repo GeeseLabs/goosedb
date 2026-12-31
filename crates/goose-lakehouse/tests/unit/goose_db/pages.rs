@@ -438,6 +438,7 @@ fn pgi1_forward_compat_skips_unknown_stats_and_extra_fixed_bytes() {
                 hi: b"xyz".to_vec(),
                 truncated_flags: 0,
             },
+            length_range: None,
         }],
         split_offsets: false,
     };
@@ -479,6 +480,7 @@ fn page_index_encode_rejects_oversized_stats_block_instead_of_truncating() {
             hi: vec![b'z'; bound_len],
             truncated_flags: 0,
         },
+        length_range: None,
     };
     // The min/max record (4,009 bytes) and the sub-block directory (63,005 bytes) each fit a
     // `u16` length, but their 67,014-byte stats block does not.
@@ -702,6 +704,7 @@ fn decimal_scale_mismatch_and_int32_rf_never_unsoundly_prune_page() {
             codec: PageCodec::None,
         },
         min_max: PageMinMax::I128(100, 200),
+        length_range: None,
     };
     let dec_col = DataType::Decimal(18, 2);
     // Different scale (scale 0 vs column scale 2) must NOT prune.
@@ -722,4 +725,176 @@ fn decimal_scale_mismatch_and_int32_rf_never_unsoundly_prune_page() {
         &dec_col,
         &[EarlyPredicate::Runtime(i32_rf)]
     ));
+}
+
+#[test]
+fn multi_file_table_source_merges_exact_length_stats_and_falls_back_on_old_files() {
+    use goose_ir::ColumnLengthStats;
+
+    let dir = tempfile::tempdir().unwrap();
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("s", DataType::Utf8, true),
+        Field::new("b", DataType::Binary, true),
+        Field::new("v", DataType::Variant, true),
+    ]);
+    let v_str = |s: &str| ScalarValue::Variant(goose_ir::VariantValue::string(s).unwrap());
+
+    // File 1: pure ASCII + Binary + Variant
+    let p1 = dir.path().join("f1.goose");
+    let b1 = batch(
+        &schema,
+        &[
+            vec![ScalarValue::Int64(1), ScalarValue::Int64(2)],
+            vec![
+                ScalarValue::Utf8("hello".into()),
+                ScalarValue::Null(DataType::Utf8),
+            ],
+            vec![
+                ScalarValue::Binary(vec![0x01, 0x02]),
+                ScalarValue::Binary(vec![0x03, 0x04, 0x05, 0x06]),
+            ],
+            vec![v_str("alpha"), ScalarValue::Null(DataType::Variant)],
+        ],
+    );
+    write_single(&p1, &schema, &[b1]);
+
+    // File 2: multibyte UTF-8 + >64B string (truncating PageMinMax::Bytes) + all-null Binary
+    let p2 = dir.path().join("f2.goose");
+    let long_str = "x".repeat(90);
+    let b2 = batch(
+        &schema,
+        &[
+            vec![ScalarValue::Int64(3), ScalarValue::Int64(4)],
+            vec![ScalarValue::Utf8("中".into()), ScalarValue::Utf8(long_str)],
+            vec![
+                ScalarValue::Null(DataType::Binary),
+                ScalarValue::Null(DataType::Binary),
+            ],
+            vec![v_str("beta"), v_str("ok")],
+        ],
+    );
+    write_single(&p2, &schema, &[b2]);
+
+    // File 3: all-null `s` and `b`
+    let p3 = dir.path().join("f3.goose");
+    let b3 = batch(
+        &schema,
+        &[
+            vec![ScalarValue::Int64(5)],
+            vec![ScalarValue::Null(DataType::Utf8)],
+            vec![ScalarValue::Null(DataType::Binary)],
+            vec![ScalarValue::Null(DataType::Variant)],
+        ],
+    );
+    write_single(&p3, &schema, &[b3]);
+
+    // File 4: zero-row file
+    let p4 = dir.path().join("f4.goose");
+    write_single(&p4, &schema, &[]);
+
+    // Single-file check: Int64 and Variant return None; Utf8 and Binary return exact stats.
+    let s1 = inspect(&p1).open_table("t1");
+    assert_eq!(s1.column_length_stats("id"), None);
+    assert_eq!(s1.column_length_stats("v"), None);
+    assert_eq!(
+        s1.column_length_stats("s"),
+        Some(ColumnLengthStats {
+            min_byte_len: 5,
+            max_byte_len: 5,
+            min_char_len: 5,
+            max_char_len: 5,
+            total_rows: 2,
+            null_count: 1,
+            has_non_null: true,
+            all_ascii: true,
+            exact: true,
+        })
+    );
+
+    // Multi-file merge (f1 + f2 + f3 all-null + f4 zero-row): neutral merge keeps exact bounds!
+    let merged = GooseTableSource::open_locations(
+        "t_merged",
+        vec![
+            p1.to_string_lossy().into_owned(),
+            p2.to_string_lossy().into_owned(),
+            p3.to_string_lossy().into_owned(),
+            p4.to_string_lossy().into_owned(),
+        ],
+        StorageCredentials::default(),
+    )
+    .unwrap();
+    assert_eq!(merged.column_length_stats("id"), None);
+    assert_eq!(merged.column_length_stats("v"), None);
+    assert_eq!(
+        merged.column_length_stats("s"),
+        Some(ColumnLengthStats {
+            min_byte_len: 3, // "中" is 3 bytes
+            max_byte_len: 90,
+            min_char_len: 1, // "中" is 1 char
+            max_char_len: 90,
+            total_rows: 5,
+            null_count: 2,
+            has_non_null: true,
+            all_ascii: false,
+            exact: true,
+        })
+    );
+    assert_eq!(
+        merged.column_length_stats("b"),
+        Some(ColumnLengthStats {
+            min_byte_len: 2,
+            max_byte_len: 4,
+            min_char_len: 2,
+            max_char_len: 4,
+            total_rows: 5,
+            null_count: 3,
+            has_non_null: true,
+            all_ascii: false,
+            exact: true,
+        })
+    );
+
+    // All-null + zero-row merge stays exact with has_non_null = false.
+    let empty_merged = GooseTableSource::open_locations(
+        "t_empty",
+        vec![
+            p3.to_string_lossy().into_owned(),
+            p4.to_string_lossy().into_owned(),
+        ],
+        StorageCredentials::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        empty_merged.column_length_stats("s"),
+        Some(ColumnLengthStats {
+            min_byte_len: 0,
+            max_byte_len: 0,
+            min_char_len: 0,
+            max_char_len: 0,
+            total_rows: 1,
+            null_count: 1,
+            has_non_null: false,
+            all_ascii: true,
+            exact: true,
+        })
+    );
+
+    // Mixing with an older file lacking `goose.length_stats.v1` returns None (non-foldable).
+    let p_old = dir.path().join("f_old.goose");
+    std::fs::copy(&p1, &p_old).unwrap();
+    rewrite_v3_footer(&p_old, |_| {});
+    let old_only = inspect(&p_old).open_table("t_old");
+    assert_eq!(old_only.column_length_stats("s"), None);
+    let mixed_old = GooseTableSource::open_locations(
+        "t_mixed_old",
+        vec![
+            p1.to_string_lossy().into_owned(),
+            p_old.to_string_lossy().into_owned(),
+        ],
+        StorageCredentials::default(),
+    )
+    .unwrap();
+    assert_eq!(mixed_old.column_length_stats("s"), None);
+    assert_eq!(mixed_old.column_length_stats("b"), None);
 }

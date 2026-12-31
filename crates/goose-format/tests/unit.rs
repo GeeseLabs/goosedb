@@ -18,3 +18,5 @@ mod alp;
 mod container;
 #[path = "unit/paged/fastlanes.rs"]
 mod fastlanes;
+#[path = "unit/length_stats.rs"]
+mod length_stats;

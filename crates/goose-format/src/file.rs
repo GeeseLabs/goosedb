@@ -52,6 +52,11 @@ use crate::catalog::encode_stripes;
 use crate::catalog::invalid_archive;
 use crate::catalog::validate_stripe_batch;
 use crate::io_error;
+use crate::length_stats::LENGTH_STATS_EXTENSION_KEY;
+use crate::length_stats::LengthRange;
+use crate::length_stats::MergedLengthStats;
+use crate::length_stats::decode_length_stats_extension;
+use crate::length_stats::encode_length_stats_extension;
 #[cfg(feature = "test-utils")]
 use crate::paged::PageIndex;
 #[cfg(feature = "test-utils")]
@@ -420,6 +425,10 @@ impl GooseFileFooter {
             .map(MergedColumnSummary::encode)
             .collect::<Result<Vec<_>, _>>()?;
         let encoded_stripes = encode_stripes(schema.fields.len(), stripes)?;
+        let mut extensions = Vec::new();
+        if let Some(bytes) = encode_length_stats_extension(&schema, stripes, column_summaries) {
+            extensions.push((LENGTH_STATS_EXTENSION_KEY.to_owned(), bytes));
+        }
         Ok(Self {
             schema,
             total_rows,
@@ -429,7 +438,7 @@ impl GooseFileFooter {
             options,
             metadata,
             sort_keys,
-            extensions: Vec::new(),
+            extensions,
         })
     }
 
@@ -482,6 +491,7 @@ pub struct GooseFileView {
     pub metadata: BTreeMap<String, String>,
     pub sort_keys: Vec<SortKey>,
     pub column_summaries: Vec<MergedColumnSummary>,
+    stripe_length_ranges: Vec<Option<Vec<LengthRange>>>,
     extensions: Extensions,
     ordered_skip_indexes: bool,
     /// Bounding `[start, end)` byte range of the file's `PGI1` page indexes (contiguous right
@@ -674,9 +684,17 @@ impl GooseFileView {
                 "Goose file claims {total_rows} rows but its stripes hold {stripe_rows}"
             )));
         }
-        let column_summaries = decode_summaries(&archived.column_summaries, &schema, total_rows)?;
+        let mut column_summaries =
+            decode_summaries(&archived.column_summaries, &schema, total_rows)?;
         let extensions = rkyv::deserialize::<Extensions, Error>(&archived.extensions)
             .map_err(invalid_archive)?;
+        let stripe_length_ranges = decode_length_stats_extension(
+            &extensions,
+            &schema,
+            &archived.stripes,
+            total_rows,
+            &mut column_summaries,
+        )?;
         let ordered_skip_indexes = batch_skip_indexes_sorted(&archived.stripes);
         let total_storage_bytes = archived.total_storage_bytes.to_native();
         let page_index_region = compute_page_index_region(&archived.stripes, trailer.footer_offset);
@@ -705,6 +723,7 @@ impl GooseFileView {
             metadata,
             sort_keys,
             column_summaries,
+            stripe_length_ranges,
             extensions,
             ordered_skip_indexes,
             page_index_region,
@@ -740,6 +759,7 @@ impl GooseFileView {
             metadata: self.metadata.clone(),
             sort_keys: self.sort_keys.clone(),
             column_summaries: vec![MergedColumnSummary::default(); self.schema.len()],
+            stripe_length_ranges: self.stripe_length_ranges.clone(),
             extensions: self.extensions.clone(),
             ordered_skip_indexes: self.ordered_skip_indexes,
             page_index_region: self.page_index_region,
@@ -747,13 +767,36 @@ impl GooseFileView {
             selected: Some(selected.into()),
         };
         for idx in 0..view.total_stripes {
-            let stripe = view.stripe(idx)?.to_owned_meta(&view.schema)?;
+            let footer_pos = view.footer_position(idx);
+            let mut stripe = view.stripe(idx)?.to_owned_meta(&view.schema)?;
+            for (col_idx, column) in stripe.columns.iter_mut().enumerate() {
+                column.length_range = self
+                    .stripe_length_ranges
+                    .get(col_idx)
+                    .and_then(|v| v.as_ref())
+                    .and_then(|v| v.get(footer_pos).copied());
+            }
             view.total_rows = view.total_rows.saturating_add(stripe.num_rows);
             for (summary, column) in view.column_summaries.iter_mut().zip(&stripe.columns) {
                 summary.record_stripe_col(column, stripe.num_rows, None);
                 view.total_storage_bytes = view
                     .total_storage_bytes
                     .saturating_add(column.storage_bytes());
+            }
+        }
+        if view.total_stripes == 0 {
+            for (col_idx, summary) in view.column_summaries.iter_mut().enumerate() {
+                summary.length_range = match self.column_summaries[col_idx].length_range {
+                    MergedLengthStats::Known(r) => {
+                        let mut empty = LengthRange::all_null(
+                            self.schema.fields[col_idx].logical_type
+                                == crate::schema::GooseLogicalType::Utf8,
+                        );
+                        empty.exact = r.exact;
+                        MergedLengthStats::Known(empty)
+                    }
+                    _ => MergedLengthStats::Unknown,
+                };
             }
         }
         Ok(view)
@@ -874,6 +917,26 @@ impl GooseFileView {
         self.metadata
             .get(ASSIGNED_FIELD_IDS_KEY)
             .is_some_and(|v| v == "true")
+    }
+
+    /// Returns the persisted file-level length range for `col_idx` when present and valid.
+    #[inline]
+    pub fn column_length_range(&self, col_idx: usize) -> Option<LengthRange> {
+        self.column_summaries
+            .get(col_idx)
+            .and_then(|s| s.length_range.known())
+    }
+
+    /// Returns the persisted stripe-level length range for `(stripe_idx, col_idx)` (in view
+    /// coordinates, respecting `select_stripes`) when present.
+    #[inline]
+    pub fn stripe_length_range(&self, stripe_idx: usize, col_idx: usize) -> Option<LengthRange> {
+        let footer_pos = self.footer_position(stripe_idx);
+        self.stripe_length_ranges
+            .get(col_idx)?
+            .as_ref()?
+            .get(footer_pos)
+            .copied()
     }
 
     /// Returns the stored field ID of every column in schema order.

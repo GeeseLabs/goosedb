@@ -55,6 +55,21 @@ pub struct ColumnStatistics {
     pub distinct_count: Option<Estimate<u64>>,
 }
 
+/// Persisted byte and character length bounds for a `Utf8` or `Binary` column, separate from
+/// SQL value min/max bounds (`ColumnStatistics`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColumnLengthStats {
+    pub min_byte_len: u32,
+    pub max_byte_len: u32,
+    pub min_char_len: u32,
+    pub max_char_len: u32,
+    pub total_rows: u64,
+    pub null_count: u64,
+    pub has_non_null: bool,
+    pub all_ascii: bool,
+    pub exact: bool,
+}
+
 /// Read-only statistics provider used by cost-based optimization rules and physical planning.
 pub trait StatisticsProvider: Send + Sync {
     fn distinct_estimate(&self, table: &str, column: &str) -> Option<Estimate<u64>> {
@@ -86,6 +101,11 @@ pub trait StatisticsProvider: Send + Sync {
 
     fn table_stats(&self, table_name: &str) -> Option<TableStatistics>;
     fn column_stats(&self, _table: &str, _column: &str) -> Option<ColumnStatistics> {
+        None
+    }
+    /// Persisted byte/character length range summary for a `Utf8` or `Binary` column when
+    /// available across all contributing files without invalidating deletes.
+    fn column_length_stats(&self, _table: &str, _column: &str) -> Option<ColumnLengthStats> {
         None
     }
     /// Estimated matching rows in the unfiltered source, summed over physical splits.
