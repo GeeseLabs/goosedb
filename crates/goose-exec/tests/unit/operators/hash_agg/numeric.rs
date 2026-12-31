@@ -3453,3 +3453,65 @@ fn fused_partial_executes_primitive_path_and_matches_ordinary() {
     want.sort_unstable();
     assert_eq!(got, want);
 }
+
+#[test]
+fn small_group_decimal_scatter_caches_non_adjacent_shared_registers() {
+    let schema = Schema::from_fields([
+        Field::new("k", DataType::Int32, false),
+        Field::new("a", DataType::Decimal(15, 2), false),
+        Field::new("b", DataType::Decimal(15, 2), false),
+    ])
+    .with_global_ids();
+    let k = goose_ir::col_ref(schema.field(0));
+    let a = goose_ir::col_ref(schema.field(1));
+    let b = goose_ir::col_ref(schema.field(2));
+    // Non-adjacent shared registers: SUM(a) [0] / AVG(a) [2], SUM(b) [1] / AVG(b) [3].
+    let aggs = [sum(a.clone()), sum(b.clone()), avg(a), avg(b), count_star()];
+    let pool = goose_exec::MemoryPool::new(64 << 20);
+    let agg = Arc::new(
+        HashAggExec::new(
+            vec![k],
+            &aggs,
+            &schema,
+            HashAggMode::Single,
+            Arc::new(Schema::from_fields(
+                [Field::new("k", DataType::Int32, false)].into_iter().chain(
+                    aggs.iter()
+                        .enumerate()
+                        .map(|(i, e)| Field::nullable(format!("a{i}"), e.get_type())),
+                ),
+            )),
+            2,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap()
+        .with_memory_pool(Some(&pool)),
+    );
+    let rows = 512usize;
+    let mut ck = Vec::with_capacity(rows);
+    let mut ca = Vec::with_capacity(rows);
+    let mut cb = Vec::with_capacity(rows);
+    for i in 0..rows {
+        ck.push(ScalarValue::Int32((i % 6) as i32));
+        ca.push(ScalarValue::Decimal128(
+            ((i % 100) as i128 - 40) * 100,
+            15,
+            2,
+        ));
+        cb.push(ScalarValue::Decimal128(((i % 70) as i128 + 1) * 50, 15, 2));
+    }
+    let batch = goose_test_kit::fixtures::row_batch(&schema, &[ck, ca, cb]);
+    let tables = Default::default();
+    let cfg = goose_exec::ExecutionConfig::default().with_num_drivers(1);
+    let ctx = goose_exec::ExecutionContext::local(&cfg, &tables).with_memory_pool(pool);
+    let fused = agg.fused_merge(vec![batch.clone()], &ctx).unwrap();
+    let mut state = agg.new_driver_state();
+    agg.ingest_driver_batch(&mut state, &batch, None).unwrap();
+    let ordinary = agg.finalize_parallel(vec![state], 1, 4096).unwrap();
+
+    let mut got = goose_test_kit::fixtures::batches_to_rows(&fused);
+    let mut want = goose_test_kit::fixtures::batches_to_rows(&ordinary);
+    got.sort_unstable();
+    want.sort_unstable();
+    assert_eq!(got, want);
+}
