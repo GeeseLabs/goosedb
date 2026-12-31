@@ -31,6 +31,7 @@ use roaring::RoaringTreemap;
 
 use crate::IoError;
 use crate::goose_db::catalog::ColumnViewStatsExt as _;
+use crate::goose_db::codec::error::FormatResultExt as _;
 use crate::goose_db::paged::PAGE_ROWS;
 use crate::goose_db::paged::predicates_supported_by_offsets;
 use crate::goose_db::root::LocationReader;
@@ -522,7 +523,7 @@ impl GooseTableSource {
             let zone_pruned = self.prune(sv, &combined)?;
             if !zone_pruned {
                 for &(local_col, preds) in &bloom_cols {
-                    if let Some(span) = sv.column(needed[*local_col])?.bloom_span() {
+                    if let Some(span) = sv.column(needed[*local_col]).into_io()?.bloom_span() {
                         bloom_probes.push((
                             kept.len(),
                             file_idx,
@@ -577,7 +578,7 @@ impl GooseTableSource {
             let mut split_pages: Option<usize> = None;
             let mut all_paged_splittable = !needed.is_empty();
             for (local_i, &col_i) in needed.iter().enumerate() {
-                let col_v = sv.column(col_i)?;
+                let col_v = sv.column(col_i).into_io()?;
                 let col_bytes = if offsets_only_local[local_i]
                     && let Some(off_span) = col_v.offsets_span()
                 {
@@ -689,7 +690,8 @@ impl GooseTableSource {
                 let col_type = &self.schema.field(orig_col).data_type;
                 let is_projected = projected_local_set[*local_col];
                 if !is_projected
-                    && let Ok(st) = sv.column(orig_col).and_then(|c| c.stats(col_type))
+                    && let Ok(col) = sv.column(orig_col)
+                    && let Ok(st) = col.stats(col_type)
                     && crate::goose_db::scan::tautology::stripe_always_true_by_predicates(
                         &st,
                         s.num_rows as u64,

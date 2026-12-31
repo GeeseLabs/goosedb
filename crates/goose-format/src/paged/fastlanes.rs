@@ -36,7 +36,7 @@
 
 use exn::Result;
 
-use crate::IoError;
+use crate::FormatError;
 use crate::paged::bitpack::low_bits_mask;
 use crate::paged::bitpack::pack_u64_lanes;
 use crate::paged::bitpack::read_packed_bits;
@@ -125,15 +125,17 @@ pub struct PackedLanes<'a> {
 
 impl<'a> PackedLanes<'a> {
     /// Checks that `src` holds `n` values of width `bw`; trailing bytes are not part of the view.
-    pub fn new(src: &'a [u8], n: usize, bw: u8) -> Result<Self, IoError> {
+    pub fn new(src: &'a [u8], n: usize, bw: u8) -> Result<Self, FormatError> {
         if bw > 64 {
-            exn::bail!(IoError::data_corruption(format!(
+            exn::bail!(FormatError::data_corruption(format!(
                 "Invalid transposed bit-pack width {bw}"
             )));
         }
         let len = fastlanes_packed_len(n, bw)
             .filter(|&len| len <= src.len())
-            .ok_or_else(|| IoError::data_corruption("Truncated transposed bit-packed payload"))?;
+            .ok_or_else(|| {
+                FormatError::data_corruption("Truncated transposed bit-packed payload")
+            })?;
         Ok(Self {
             src: &src[..len],
             n,
@@ -242,9 +244,9 @@ pub fn decode_fastlanes_1024<T: Copy>(
     base: i64,
     out: &mut [T],
     conv: impl Fn(i64) -> T + Copy,
-) -> Result<(), IoError> {
+) -> Result<(), FormatError> {
     if out.len() != lanes.len() {
-        exn::bail!(IoError::internal(
+        exn::bail!(FormatError::internal(
             "Transposed bit-pack output length mismatch"
         ));
     }
@@ -266,16 +268,16 @@ pub fn unpack_fastlanes_1024_selected<T: Copy>(
     rows: &[u32],
     out: &mut [T],
     conv: impl Fn(i64) -> T,
-) -> Result<(), IoError> {
+) -> Result<(), FormatError> {
     if out.len() != rows.len() {
-        exn::bail!(IoError::internal(
+        exn::bail!(FormatError::internal(
             "Transposed bit-pack selected output length mismatch"
         ));
     }
     for (d, &row) in out.iter_mut().zip(rows) {
         let row = row as usize;
         if row >= lanes.len() {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Selected row outside bit-packed page"
             ));
         }

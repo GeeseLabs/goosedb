@@ -30,6 +30,7 @@ use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
 use crate::IoError;
+use crate::goose_db::codec::error::FormatResultExt as _;
 use crate::goose_db::paged::PageDecodeScratch;
 use crate::goose_db::paged::PageEncoding;
 use crate::goose_db::paged::PageEntry;
@@ -337,7 +338,7 @@ impl GooseMorselCursor {
                         let v = if self.morsel.schema.field(col).data_type
                             == DataType::TimestampMicros
                         {
-                            i128::from(goose_format::schema::nanos_i128_to_micros(v)?)
+                            i128::from(goose_format::schema::nanos_i128_to_micros(v).into_io()?)
                         } else {
                             v
                         };

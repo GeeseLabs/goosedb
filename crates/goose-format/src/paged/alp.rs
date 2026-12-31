@@ -43,7 +43,7 @@
 
 use exn::Result;
 
-use crate::IoError;
+use crate::FormatError;
 use crate::paged::bitpack::bit_width_u64;
 use crate::paged::bitpack::low_bits_mask;
 use crate::paged::bitpack::pack_u64_lanes;
@@ -597,11 +597,11 @@ impl ParsedBody<'_> {
     }
 }
 
-fn corrupt<T: AlpFloat>(what: &str) -> IoError {
-    IoError::data_corruption(format!("Invalid decimal-scaled {} page: {what}", T::LABEL))
+fn corrupt<T: AlpFloat>(what: &str) -> FormatError {
+    FormatError::data_corruption(format!("Invalid decimal-scaled {} page: {what}", T::LABEL))
 }
 
-fn parse_body<T: AlpFloat>(body: &[u8], num_rows: usize) -> Result<ParsedBody<'_>, IoError> {
+fn parse_body<T: AlpFloat>(body: &[u8], num_rows: usize) -> Result<ParsedBody<'_>, FormatError> {
     if num_rows > MAX_PAGE_ROWS {
         exn::bail!(corrupt::<T>("row count exceeds page limit"));
     }
@@ -651,7 +651,7 @@ fn parse_body<T: AlpFloat>(body: &[u8], num_rows: usize) -> Result<ParsedBody<'_
     })
 }
 
-fn decode_body_into<T: AlpFloat>(body: &[u8], dst: &mut [T]) -> Result<(), IoError> {
+fn decode_body_into<T: AlpFloat>(body: &[u8], dst: &mut [T]) -> Result<(), FormatError> {
     let parsed = parse_body::<T>(body, dst.len())?;
     let (fac, inv) = T::unscale_factors(parsed.e, parsed.f);
     let min_enc = parsed.min_enc;
@@ -715,7 +715,7 @@ fn decode_body_selected_into<T: AlpFloat>(
     num_rows: usize,
     active_rows: &[u32],
     dst: &mut [T],
-) -> Result<(), IoError> {
+) -> Result<(), FormatError> {
     debug_assert_eq!(dst.len(), active_rows.len());
     let parsed = parse_body::<T>(body, num_rows)?;
     if active_rows.iter().any(|&r| r as usize >= num_rows) {
@@ -753,11 +753,11 @@ fn decode_body_selected_into<T: AlpFloat>(
     Ok(())
 }
 
-pub fn decode_alp_f64_into(body: &[u8], dst: &mut [f64]) -> Result<(), IoError> {
+pub fn decode_alp_f64_into(body: &[u8], dst: &mut [f64]) -> Result<(), FormatError> {
     decode_body_into(body, dst)
 }
 
-pub fn decode_alp_f32_into(body: &[u8], dst: &mut [f32]) -> Result<(), IoError> {
+pub fn decode_alp_f32_into(body: &[u8], dst: &mut [f32]) -> Result<(), FormatError> {
     decode_body_into(body, dst)
 }
 
@@ -766,7 +766,7 @@ pub fn decode_alp_f64_selected_into(
     num_rows: usize,
     active_rows: &[u32],
     dst: &mut [f64],
-) -> Result<(), IoError> {
+) -> Result<(), FormatError> {
     decode_body_selected_into(body, num_rows, active_rows, dst)
 }
 
@@ -775,6 +775,6 @@ pub fn decode_alp_f32_selected_into(
     num_rows: usize,
     active_rows: &[u32],
     dst: &mut [f32],
-) -> Result<(), IoError> {
+) -> Result<(), FormatError> {
     decode_body_selected_into(body, num_rows, active_rows, dst)
 }

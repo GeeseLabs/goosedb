@@ -615,7 +615,7 @@ mod tests {
             )
             .err()
             .unwrap();
-        assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
+        assert_eq!(err.kind, goose_format::FormatErrorKind::DataCorruption);
     }
 
     #[test]

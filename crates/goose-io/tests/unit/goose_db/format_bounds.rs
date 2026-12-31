@@ -107,7 +107,7 @@ fn fuzz_corrupted_rkyv_footer_never_panics() {
             *b = (next_u64() & 0xFF) as u8;
         }
         if let Err(err) = GooseFileView::from_footer_bytes(&buf, data_end as u64) {
-            assert_eq!(err.code, ErrorCode::DataCorruption);
+            assert_eq!(err.kind, goose_format::FormatErrorKind::DataCorruption);
         }
     }
 
@@ -152,25 +152,33 @@ fn fuzz_corrupted_rkyv_footer_never_panics() {
         image.extend_from_slice(&mutated);
         image.extend_from_slice(&trailer.encode());
         if let Err(err) = GooseFileView::open_bytes(&image) {
-            assert_eq!(err.code, ErrorCode::DataCorruption);
+            assert_eq!(err.kind, goose_format::FormatErrorKind::DataCorruption);
         }
     }
 }
 
 #[test]
 fn long_scalar_bounds_enclose_the_original() {
+    use goose_format::schema::FormatScalar;
     use goose_io::goose_format::test_utils::decode_scalar_bound;
     use goose_io::goose_format::test_utils::encode_scalar_bound;
 
-    let check = |value: ScalarValue, expected: Option<ScalarValue>| {
+    let check = |value: FormatScalar, expected: Option<FormatScalar>| {
         let bound = |upper| {
             let encoded = encode_scalar_bound(&value, upper).unwrap();
             assert!(encoded.len() <= 65);
             decode_scalar_bound(&encoded, upper).unwrap()
         };
-        assert!(bound(false).unwrap() <= value);
+        assert!(
+            bound(false)
+                .unwrap()
+                .partial_cmp_bound(&value)
+                .is_some_and(|o| o.is_le())
+        );
         assert_eq!(bound(true), expected);
-        assert!(expected.is_none_or(|upper| upper > value));
+        assert!(
+            expected.is_none_or(|upper| upper.partial_cmp_bound(&value).is_some_and(|o| o.is_gt()))
+        );
     };
     for (prefix, end, successor) in [
         (
@@ -192,16 +200,19 @@ fn long_scalar_bounds_enclose_the_original() {
         ("\u{10ffff}".repeat(16), "", None),
     ] {
         check(
-            ScalarValue::Utf8(format!("{prefix}{end}tail")),
-            successor.map(ScalarValue::Utf8),
+            FormatScalar::Utf8(format!("{prefix}{end}tail")),
+            successor.map(FormatScalar::Utf8),
         );
     }
     let mut bytes = vec![0xff; 65];
-    check(ScalarValue::Binary(bytes.clone()), None);
+    check(FormatScalar::Binary(bytes.clone()), None);
     bytes[60] = 7;
     let mut upper = bytes[..61].to_vec();
     upper[60] = 8;
-    check(ScalarValue::Binary(bytes), Some(ScalarValue::Binary(upper)));
+    check(
+        FormatScalar::Binary(bytes),
+        Some(FormatScalar::Binary(upper)),
+    );
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("binary.goose");
     let schema = Schema::new(vec![Field::new("b", DataType::Binary, false)]);
@@ -225,6 +236,7 @@ fn long_scalar_bounds_enclose_the_original() {
 
 #[test]
 fn truncated_string_bounds_unknown_scalar_tag_and_nan_summary_completeness() {
+    use goose_format::schema::FormatScalar;
     use goose_io::goose_format::test_utils::MAX_SCALAR_BYTES_LEN;
     use goose_io::goose_format::test_utils::decode_scalar_bound;
     use goose_io::goose_format::test_utils::encode_scalar_bound;
@@ -237,16 +249,21 @@ fn truncated_string_bounds_unknown_scalar_tag_and_nan_summary_completeness() {
     //    a sound lower bound on min, and round max up.
     let long_a = "a".repeat(200);
     let long_z = "z".repeat(200);
-    let enc_min = encode_scalar_bound(&ScalarValue::Utf8(long_a.clone()), false).unwrap();
-    let enc_max = encode_scalar_bound(&ScalarValue::Utf8(long_z.clone()), true).unwrap();
+    let enc_min = encode_scalar_bound(&FormatScalar::Utf8(long_a.clone()), false).unwrap();
+    let enc_max = encode_scalar_bound(&FormatScalar::Utf8(long_z.clone()), true).unwrap();
     assert!(enc_min.len() <= 1 + MAX_SCALAR_BYTES_LEN);
     assert!(enc_max.len() <= 1 + MAX_SCALAR_BYTES_LEN);
     assert_eq!(
         decode_scalar_bound(&enc_min, false).unwrap(),
-        Some(ScalarValue::Utf8("a".repeat(MAX_SCALAR_BYTES_LEN)))
+        Some(FormatScalar::Utf8("a".repeat(MAX_SCALAR_BYTES_LEN)))
     );
-    let expected_max = Some(ScalarValue::Utf8(format!("{}{{", "z".repeat(63))));
-    assert_eq!(decode_scalar_bound(&enc_max, true).unwrap(), expected_max);
+    let expected_max_str = format!("{}{{", "z".repeat(63));
+    let expected_max_fmt = Some(FormatScalar::Utf8(expected_max_str.clone()));
+    let expected_max = Some(ScalarValue::Utf8(expected_max_str));
+    assert_eq!(
+        decode_scalar_bound(&enc_max, true).unwrap(),
+        expected_max_fmt
+    );
 
     // 3. Multi-stripe delta append with long max followed by short max must NOT overwrite max!
     let dir = tempfile::tempdir().unwrap();
@@ -270,7 +287,7 @@ fn truncated_string_bounds_unknown_scalar_tag_and_nan_summary_completeness() {
     let db = inspect(&spath);
     let summary = &db.view().column_summaries[0];
     assert!(summary.min_value().is_some());
-    assert_eq!(summary.max_value().cloned(), expected_max);
+    assert_eq!(summary.max_value().cloned(), expected_max_fmt);
     let src = db.open_table("t");
     assert_eq!(src.column_stats("s").unwrap().max_value, expected_max);
     let (_, stats) = scan_values(&src, &[goose_ir::col("s").eq(utf8_lit("zzzz~"))], 0);
@@ -449,8 +466,8 @@ fn overlapping_stripes_report_true_bounds_and_corrupt_lz4_trailer_never_overflow
     let encoded = bad_trailer.encode();
     let file_len = DATA_START + 16 + FILE_TRAILER_BYTES as u64;
     assert_eq!(
-        FileTrailer::decode(&encoded, file_len).unwrap_err().code,
-        ErrorCode::DataCorruption
+        FileTrailer::decode(&encoded, file_len).unwrap_err().kind,
+        goose_format::FormatErrorKind::DataCorruption
     );
 
     // 2. Overlapping stripes expose their true overlapping bounds so grouping/ranges detects
@@ -627,7 +644,7 @@ fn sub_blocks_reject_aliasing_duplicates_and_oom() {
         split_offsets: false,
     };
     let err = PageIndex::decode(&aliased.encode().unwrap(), 1, 32).unwrap_err();
-    assert_eq!(err.code, ErrorCode::DataCorruption);
+    assert_eq!(err.kind, goose_format::FormatErrorKind::DataCorruption);
 
     // 2. SubBlocks exceeding total uncompressed cap (> 128 MiB) must be rejected.
     let oom_bomb = PageIndex {
@@ -672,7 +689,7 @@ fn sub_blocks_reject_aliasing_duplicates_and_oom() {
         split_offsets: false,
     };
     let err = PageIndex::decode(&oom_bomb.encode().unwrap(), 1, 96).unwrap_err();
-    assert_eq!(err.code, ErrorCode::DataCorruption);
+    assert_eq!(err.kind, goose_format::FormatErrorKind::DataCorruption);
 
     // 3. Duplicate STAT_KIND_SUB_BLOCKS TLV record must be rejected.
     let valid_sb = PageIndex {
@@ -707,7 +724,7 @@ fn sub_blocks_reject_aliasing_duplicates_and_oom() {
     dup_sb.extend_from_slice(orig_tlv);
     dup_sb.extend_from_slice(orig_tlv);
     let err = PageIndex::decode(&dup_sb, 1, 16).unwrap_err();
-    assert_eq!(err.code, ErrorCode::DataCorruption);
+    assert_eq!(err.kind, goose_format::FormatErrorKind::DataCorruption);
 }
 
 #[test]

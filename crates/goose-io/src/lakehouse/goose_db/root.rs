@@ -24,7 +24,6 @@ use goose_format::file::FILE_HEADER_BYTES;
 use goose_format::file::FILE_TRAILER_BYTES;
 use goose_format::file::FileHeader;
 use goose_format::file::FileTrailer;
-use goose_format::file::GooseFileView;
 use goose_format::file::MAX_FOOTER_BYTES;
 use goose_format::file::MIN_FILE_BYTES;
 use goose_vector::eval_memory::ReadBudget;
@@ -34,6 +33,8 @@ use crate::PreadFile;
 use crate::credentials::StorageCredentials;
 use crate::decoded_cache::Cache;
 use crate::decoded_cache::Key;
+use crate::goose_db::codec::error::FormatResultExt as _;
+use crate::goose_db::codec::file::GooseFileView;
 use crate::goose_db::io_error;
 use crate::is_remote_uri;
 use crate::local_path_from_location;
@@ -72,7 +73,7 @@ pub(crate) fn read_local_file_view(
     if tail_start > 0 {
         let mut header = [0u8; FILE_HEADER_BYTES];
         file.read_exact_at(0, &mut header)?;
-        FileHeader::decode(&header)?;
+        FileHeader::decode(&header).into_io()?;
     }
     let view = GooseFileView::open_from_tail_with_reserve(
         len,
@@ -148,7 +149,7 @@ fn decode_remote_tail(
     }
     // The complete footer, including its trailer and any fetched prefix,
     // identifies this decode even when the store supplies no version token.
-    let trailer = FileTrailer::decode(&tail, len)?;
+    let trailer = FileTrailer::decode(&tail, len).into_io()?;
     let offset = trailer.footer_offset;
     let size = trailer.footer_comp_len as usize;
     let tail_start = len - tail.len() as u64;
@@ -158,7 +159,7 @@ fn decode_remote_tail(
         tail.slice((offset - tail_start) as usize..tail.len() - FILE_TRAILER_BYTES)
     };
     if tail_start == 0 {
-        FileHeader::decode(&tail)?;
+        FileHeader::decode(&tail).into_io()?;
     }
     let version = Key::new(key, len, &payload, &tail[tail.len() - FILE_TRAILER_BYTES..]);
     let cache = Cache::<Arc<GooseFileView>>::current();
@@ -281,7 +282,9 @@ impl LocationReader {
             }
             Self::Remote(store) => admitted_metadata_range(store, key, start, size)?,
         };
-        let trailer = FileTrailer::decode(&tail, len).map_err(|e| with_location(e, key))?;
+        let trailer = FileTrailer::decode(&tail, len)
+            .into_io()
+            .map_err(|e| with_location(e, key))?;
         let changed = || IoError::cas_conflict("Goose file changed after its scan was planned");
         if (trailer.footer_offset, trailer.footer_crc32) != (footer_offset, footer_crc32) {
             exn::bail!(changed());

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 mod tests {
-    use goose_format::IoError;
+    use goose_format::FormatError;
     use goose_format::test_utils::decode_alp_f32_into;
     use goose_format::test_utils::decode_alp_f32_selected_into;
     use goose_format::test_utils::decode_alp_f64_into;
@@ -61,13 +61,19 @@ mod tests {
         raw_try_encode_alp_f32_body(vals, |i| nulls.is_none_or(|b| b.is_set(start + i)), out)
     }
 
-    fn decode_alp_f64_to_buffer(body: &[u8], num_rows: usize) -> exn::Result<Vec<f64>, IoError> {
+    fn decode_alp_f64_to_buffer(
+        body: &[u8],
+        num_rows: usize,
+    ) -> exn::Result<Vec<f64>, FormatError> {
         let mut out = vec![0.0; num_rows];
         decode_alp_f64_into(body, &mut out)?;
         Ok(out)
     }
 
-    fn decode_alp_f32_to_buffer(body: &[u8], num_rows: usize) -> exn::Result<Vec<f32>, IoError> {
+    fn decode_alp_f32_to_buffer(
+        body: &[u8],
+        num_rows: usize,
+    ) -> exn::Result<Vec<f32>, FormatError> {
         let mut out = vec![0.0; num_rows];
         decode_alp_f32_into(body, &mut out)?;
         Ok(out)
@@ -77,7 +83,7 @@ mod tests {
         body: &[u8],
         num_rows: usize,
         active_rows: &[u32],
-    ) -> exn::Result<Vec<f64>, IoError> {
+    ) -> exn::Result<Vec<f64>, FormatError> {
         let mut out = vec![0.0; active_rows.len()];
         decode_alp_f64_selected_into(body, num_rows, active_rows, &mut out)?;
         Ok(out)
@@ -87,7 +93,7 @@ mod tests {
         body: &[u8],
         num_rows: usize,
         active_rows: &[u32],
-    ) -> exn::Result<Vec<f32>, IoError> {
+    ) -> exn::Result<Vec<f32>, FormatError> {
         let mut out = vec![0.0; active_rows.len()];
         decode_alp_f32_selected_into(body, num_rows, active_rows, &mut out)?;
         Ok(out)

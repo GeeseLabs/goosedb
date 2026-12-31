@@ -30,7 +30,6 @@ mod snappy;
 mod zstd_dict;
 
 use exn::Result;
-use goose_ir::DataType;
 
 pub use self::alp::decode_alp_f32_into;
 pub use self::alp::decode_alp_f32_selected_into;
@@ -99,7 +98,9 @@ pub use self::pfor::encode_pfor_body;
 pub use self::zstd_dict::ZstdDictBudget;
 pub use self::zstd_dict::ZstdDictPageCompressor;
 pub use self::zstd_dict::train_zstd_dict;
-use crate::IoError;
+use crate::FormatError;
+use crate::schema::GooseField;
+use crate::schema::GooseLogicalType;
 use crate::schema::PhysicalType;
 use crate::stripe::BlockSpan;
 
@@ -144,11 +145,12 @@ pub struct PagedColumnMeta {
 
 impl PagedColumnMeta {
     #[inline]
-    pub fn is_narrow_decimal(&self, dt: &DataType) -> bool {
-        matches!(dt, DataType::Decimal(..)) && self.physical_type == PhysicalType::Int64
+    pub fn is_narrow_decimal_field(&self, field: &GooseField) -> bool {
+        matches!(field.logical_type, GooseLogicalType::Decimal { .. })
+            && self.physical_type == PhysicalType::Int64
     }
 
-    pub fn validate_range(&self, data_start: u64, end: u64) -> Result<(), IoError> {
+    pub fn validate_range(&self, data_start: u64, end: u64) -> Result<(), FormatError> {
         if self.page_count == 0
             || self.data_offset < data_start
             || self
@@ -156,11 +158,11 @@ impl PagedColumnMeta {
                 .checked_add(self.data_len)
                 .is_none_or(|e| e > end)
         {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Invalid Goose paged column bounds"
             ));
         }
-        let check_span = |span: &BlockSpan, label: &str| -> Result<(), IoError> {
+        let check_span = |span: &BlockSpan, label: &str| -> Result<(), FormatError> {
             if span.offset < data_start
                 || span.compressed_len == 0
                 || span.uncompressed_len == 0
@@ -169,7 +171,7 @@ impl PagedColumnMeta {
                     .checked_add(u64::from(span.compressed_len))
                     .is_none_or(|e| e > end)
             {
-                exn::bail!(IoError::data_corruption(format!(
+                exn::bail!(FormatError::data_corruption(format!(
                     "Invalid Goose {label} span"
                 )));
             }
@@ -232,7 +234,7 @@ pub enum PageEncoding {
 }
 
 impl PageEncoding {
-    fn from_u8(v: u8) -> Result<Self, IoError> {
+    fn from_u8(v: u8) -> Result<Self, FormatError> {
         Ok(match v {
             0 => Self::Constant,
             1 => Self::Plain,
@@ -246,7 +248,7 @@ impl PageEncoding {
             10 => Self::PforFastLanes1024,
             11 => Self::AlpFloat,
             12 => Self::VariantShredded,
-            _ => exn::bail!(IoError::data_corruption(format!(
+            _ => exn::bail!(FormatError::data_corruption(format!(
                 "Unknown Goose page encoding {v}"
             ))),
         })
@@ -264,14 +266,14 @@ pub enum PageCodec {
 }
 
 impl PageCodec {
-    fn from_u8(v: u8) -> Result<Self, IoError> {
+    fn from_u8(v: u8) -> Result<Self, FormatError> {
         Ok(match v {
             0 => Self::None,
             1 => Self::Lz4,
             2 => Self::Zstd,
             3 => Self::ZstdDict,
             4 => Self::Snappy,
-            _ => exn::bail!(IoError::data_corruption(format!(
+            _ => exn::bail!(FormatError::data_corruption(format!(
                 "Unknown Goose page codec {v}"
             ))),
         })

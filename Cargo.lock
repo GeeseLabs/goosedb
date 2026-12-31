@@ -1618,8 +1618,6 @@ dependencies = [
  "crc32fast",
  "exn",
  "goose-format",
- "goose-ir",
- "goose-vector",
  "hashcrew",
  "lz4_flex",
  "rkyv",

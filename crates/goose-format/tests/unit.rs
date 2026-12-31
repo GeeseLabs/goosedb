@@ -14,5 +14,7 @@
 
 #[path = "unit/paged/alp.rs"]
 mod alp;
+#[path = "unit/container.rs"]
+mod container;
 #[path = "unit/paged/fastlanes.rs"]
 mod fastlanes;

@@ -26,6 +26,7 @@ use goose_vector::RowVector;
 use goose_vector::Vector;
 
 use crate::IoError;
+use crate::goose_db::codec::error::FormatResultExt as _;
 use crate::goose_db::paged::ColumnDecodeContext;
 use crate::goose_db::paged::DecodedPageOffsetsExt as _;
 use crate::goose_db::paged::PageCodec;
@@ -76,14 +77,18 @@ impl GooseMorselCursor {
                 || self.morsel.narrow_decimal_cols.get(col_idx) == Some(&true));
         let entry = &meta.shared.index.pages[p_idx];
         let page_offsets = match meta.shared.offsets.as_deref() {
-            Some(offsets_block) => Some(offsets_block.decode_page(
-                p_idx,
-                entry.num_rows as usize,
-                entry.null_count,
-                &mut meta.decomp,
-                decomp_ctx,
-                &mut scratch.tmp_u64,
-            )?),
+            Some(offsets_block) => Some(
+                offsets_block
+                    .decode_page(
+                        p_idx,
+                        entry.num_rows as usize,
+                        entry.null_count,
+                        &mut meta.decomp,
+                        decomp_ctx,
+                        &mut scratch.tmp_u64,
+                    )
+                    .into_io()?,
+            ),
             None => None,
         };
         let decode_ctx = ColumnDecodeContext {
@@ -124,23 +129,29 @@ impl GooseMorselCursor {
                         None => full,
                     }
                 } else if let Some(active_rows) = sparse_indices {
-                    let raw = meta.decomp.decompress(
-                        bytes,
-                        entry.uncompressed_len as usize,
-                        entry.codec(),
-                        decomp_ctx,
-                    )?;
+                    let raw = meta
+                        .decomp
+                        .decompress(
+                            bytes,
+                            entry.uncompressed_len as usize,
+                            entry.codec(),
+                            decomp_ctx,
+                        )
+                        .into_io()?;
                     decode_page_selected(raw, entry, decode_ctx, active_rows, scratch)?
                 } else if entry.encoding() == PageEncoding::Plain
                     && matches!(field.data_type, DataType::Utf8 | DataType::Binary)
                     && entry.codec() != PageCodec::None
                 {
-                    let owned = meta.decomp.decompress_owned(
-                        bytes,
-                        entry.uncompressed_len as usize,
-                        entry.codec(),
-                        decomp_ctx,
-                    )?;
+                    let owned = meta
+                        .decomp
+                        .decompress_owned(
+                            bytes,
+                            entry.uncompressed_len as usize,
+                            entry.codec(),
+                            decomp_ctx,
+                        )
+                        .into_io()?;
                     if let Some(po) = page_offsets.as_ref() {
                         po.decode_plain_payload_owned(owned)?
                     } else {
@@ -152,12 +163,15 @@ impl GooseMorselCursor {
                         )?
                     }
                 } else {
-                    let raw = meta.decomp.decompress(
-                        bytes,
-                        entry.uncompressed_len as usize,
-                        entry.codec(),
-                        decomp_ctx,
-                    )?;
+                    let raw = meta
+                        .decomp
+                        .decompress(
+                            bytes,
+                            entry.uncompressed_len as usize,
+                            entry.codec(),
+                            decomp_ctx,
+                        )
+                        .into_io()?;
                     decode_page(raw, entry, decode_ctx, scratch)?
                 };
                 reject_unexpected_nulls(&vec, field.nullable)?;

@@ -14,7 +14,7 @@
 
 use exn::Result;
 
-use crate::IoError;
+use crate::FormatError;
 use crate::paged::PAGE_INDEX_FIXED_ENTRY_BYTES;
 use crate::paged::PAGE_INDEX_HEADER_BYTES;
 use crate::paged::PAGE_INDEX_INCOMPAT_SPLIT_OFFSETS;
@@ -104,16 +104,16 @@ impl PageMinMax {
 
     /// Decode a min/max TLV payload slice. Unknown future tags return `PageMinMax::None`
     /// so older readers skip unrecognized bound encodings conservatively without failing.
-    fn decode_payload(src: &[u8]) -> Result<Self, IoError> {
+    fn decode_payload(src: &[u8]) -> Result<Self, FormatError> {
         let Some((&tag, rest)) = src.split_first() else {
-            exn::bail!(IoError::data_corruption("Truncated page min/max tag"));
+            exn::bail!(FormatError::data_corruption("Truncated page min/max tag"));
         };
         let mut pos = 0usize;
-        let read_exact = |pos: &mut usize, n: usize| -> Result<&[u8], IoError> {
+        let read_exact = |pos: &mut usize, n: usize| -> Result<&[u8], FormatError> {
             let end = pos
                 .checked_add(n)
                 .filter(|&e| e <= rest.len())
-                .ok_or_else(|| IoError::data_corruption("Truncated page min/max payload"))?;
+                .ok_or_else(|| FormatError::data_corruption("Truncated page min/max payload"))?;
             let slice = &rest[*pos..end];
             *pos = end;
             Ok(slice)
@@ -143,7 +143,7 @@ impl PageMinMax {
                     read_exact(&mut pos, 8)?.try_into().unwrap(),
                 ));
                 if lo.is_nan() || hi.is_nan() {
-                    exn::bail!(IoError::data_corruption("NaN in page min/max bounds"));
+                    exn::bail!(FormatError::data_corruption("NaN in page min/max bounds"));
                 }
                 Self::F64(lo, hi)
             }
@@ -170,7 +170,7 @@ impl PageMinMax {
             _ => return Ok(Self::None),
         };
         if pos != rest.len() {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Trailing bytes in page min/max TLV payload"
             ));
         }
@@ -248,7 +248,7 @@ pub struct PageIndex {
 impl PageIndex {
     /// Serializes the index. Fails instead of writing a page whose stats block, and therefore its
     /// required sub-block directory, does not fit the format's `u16` length field.
-    pub fn encode(&self) -> Result<Vec<u8>, IoError> {
+    pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
         let has_sub_blocks = self
             .pages
             .iter()
@@ -298,7 +298,7 @@ impl PageIndex {
                 let (Ok(sub_cnt), Ok(stat_len)) =
                     (u16::try_from(sub_blocks.len()), u16::try_from(payload_len))
                 else {
-                    exn::bail!(IoError::internal(format!(
+                    exn::bail!(FormatError::internal(format!(
                         "Goose page has {} sub-blocks; the page index directory holds at most {}",
                         sub_blocks.len(),
                         (usize::from(u16::MAX) - 2) / SUB_BLOCK_ENTRY_BYTES
@@ -317,7 +317,7 @@ impl PageIndex {
                 }
             }
             let Ok(stats_block_len) = u16::try_from(stats_block.len()) else {
-                exn::bail!(IoError::internal(format!(
+                exn::bail!(FormatError::internal(format!(
                     "Goose page stats block is {} bytes; the page index limit is {} bytes",
                     stats_block.len(),
                     u16::MAX
@@ -329,26 +329,28 @@ impl PageIndex {
         Ok(out)
     }
 
-    pub fn decode(src: &[u8], expected_pages: u32, data_len: u64) -> Result<Self, IoError> {
+    pub fn decode(src: &[u8], expected_pages: u32, data_len: u64) -> Result<Self, FormatError> {
         const MAX_PAGE_UNCOMPRESSED_BYTES: u32 = 64 << 20;
         if src.len() < PAGE_INDEX_HEADER_BYTES || &src[0..4] != PAGE_INDEX_MAGIC {
-            exn::bail!(IoError::data_corruption("Invalid Goose page index magic"));
+            exn::bail!(FormatError::data_corruption(
+                "Invalid Goose page index magic"
+            ));
         }
         let version = u16::from_le_bytes(src[4..6].try_into().unwrap());
         if version != PAGE_INDEX_VERSION {
-            exn::bail!(IoError::data_corruption(format!(
+            exn::bail!(FormatError::data_corruption(format!(
                 "Unsupported Goose page index version {version} (supported: {PAGE_INDEX_VERSION})"
             )));
         }
         let fixed_entry_bytes = usize::from(u16::from_le_bytes(src[6..8].try_into().unwrap()));
         if fixed_entry_bytes < usize::from(PAGE_INDEX_FIXED_ENTRY_BYTES) {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Invalid Goose page index fixed entry size"
             ));
         }
         let incompat_flags = u16::from_le_bytes(src[8..10].try_into().unwrap());
         if incompat_flags & !SUPPORTED_PAGE_INDEX_INCOMPAT_FLAGS != 0 {
-            exn::bail!(IoError::data_corruption(format!(
+            exn::bail!(FormatError::data_corruption(format!(
                 "Unsupported Goose page index incompatible flags 0x{incompat_flags:04x}"
             )));
         }
@@ -356,11 +358,13 @@ impl PageIndex {
         // Bytes 10..12 are compat_flags, safely ignored by older readers.
         let count = u32::from_le_bytes(src[12..16].try_into().unwrap());
         if count != expected_pages {
-            exn::bail!(IoError::data_corruption("Goose page index count mismatch"));
+            exn::bail!(FormatError::data_corruption(
+                "Goose page index count mismatch"
+            ));
         }
         let min_entry_bytes = fixed_entry_bytes + 2;
         if (src.len() - PAGE_INDEX_HEADER_BYTES) / min_entry_bytes < count as usize {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Truncated Goose page index payload"
             ));
         }
@@ -370,7 +374,7 @@ impl PageIndex {
             let fixed_end = pos
                 .checked_add(fixed_entry_bytes)
                 .filter(|&e| e <= src.len())
-                .ok_or_else(|| IoError::data_corruption("Truncated Goose page entry"))?;
+                .ok_or_else(|| FormatError::data_corruption("Truncated Goose page entry"))?;
             let rel_offset = u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap());
             let compressed_len = u32::from_le_bytes(src[pos + 4..pos + 8].try_into().unwrap());
             let uncompressed_len = u32::from_le_bytes(src[pos + 8..pos + 12].try_into().unwrap());
@@ -384,7 +388,7 @@ impl PageIndex {
             let stats_len_end = pos
                 .checked_add(2)
                 .filter(|&e| e <= src.len())
-                .ok_or_else(|| IoError::data_corruption("Truncated Goose page stats length"))?;
+                .ok_or_else(|| FormatError::data_corruption("Truncated Goose page stats length"))?;
             let stats_len = usize::from(u16::from_le_bytes(
                 src[pos..stats_len_end].try_into().unwrap(),
             ));
@@ -392,7 +396,7 @@ impl PageIndex {
             let stats_end = pos
                 .checked_add(stats_len)
                 .filter(|&e| e <= src.len())
-                .ok_or_else(|| IoError::data_corruption("Truncated Goose page stats block"))?;
+                .ok_or_else(|| FormatError::data_corruption("Truncated Goose page stats block"))?;
             let mut min_max = PageMinMax::None;
             let mut sub_blocks = Vec::new();
             let mut seen_minmax = false;
@@ -403,7 +407,7 @@ impl PageIndex {
                     .checked_add(3)
                     .filter(|&e| e <= stats_end)
                     .ok_or_else(|| {
-                        IoError::data_corruption("Truncated Goose page stat TLV header")
+                        FormatError::data_corruption("Truncated Goose page stat TLV header")
                     })?;
                 let stat_kind = src[spos];
                 let payload_len = usize::from(u16::from_le_bytes(
@@ -413,11 +417,11 @@ impl PageIndex {
                     .checked_add(payload_len)
                     .filter(|&e| e <= stats_end)
                     .ok_or_else(|| {
-                        IoError::data_corruption("Truncated Goose page stat TLV payload")
+                        FormatError::data_corruption("Truncated Goose page stat TLV payload")
                     })?;
                 if stat_kind == STAT_KIND_MINMAX {
                     if seen_minmax {
-                        exn::bail!(IoError::data_corruption(
+                        exn::bail!(FormatError::data_corruption(
                             "Duplicate Goose page min/max TLV record"
                         ));
                     }
@@ -425,19 +429,21 @@ impl PageIndex {
                     min_max = PageMinMax::decode_payload(&src[hdr_end..payload_end])?;
                 } else if stat_kind == STAT_KIND_SUB_BLOCKS {
                     if seen_sub_blocks {
-                        exn::bail!(IoError::data_corruption(
+                        exn::bail!(FormatError::data_corruption(
                             "Duplicate Goose page sub-blocks TLV record"
                         ));
                     }
                     seen_sub_blocks = true;
                     let sb_slice = &src[hdr_end..payload_end];
                     if sb_slice.len() < 2 {
-                        exn::bail!(IoError::data_corruption("Truncated Goose sub-blocks TLV"));
+                        exn::bail!(FormatError::data_corruption(
+                            "Truncated Goose sub-blocks TLV"
+                        ));
                     }
                     let sub_cnt =
                         usize::from(u16::from_le_bytes(sb_slice[0..2].try_into().unwrap()));
                     if sub_cnt == 0 || sb_slice.len() != 2 + sub_cnt * SUB_BLOCK_ENTRY_BYTES {
-                        exn::bail!(IoError::data_corruption(
+                        exn::bail!(FormatError::data_corruption(
                             "Invalid Goose sub-blocks TLV length"
                         ));
                     }
@@ -478,13 +484,15 @@ impl PageIndex {
                     && uncompressed_len > MAX_PAGE_UNCOMPRESSED_BYTES)
                 || null_count > num_rows
             {
-                exn::bail!(IoError::data_corruption("Invalid Goose page entry bounds"));
+                exn::bail!(FormatError::data_corruption(
+                    "Invalid Goose page entry bounds"
+                ));
             }
             if encoding == PageEncoding::SubBlocks {
                 const MAX_SUB_BLOCKS_TOTAL_UNCOMPRESSED: u64 =
                     2 * (MAX_PAGE_UNCOMPRESSED_BYTES as u64);
                 if incompat_flags & PAGE_INDEX_INCOMPAT_SUB_BLOCKS == 0 || sub_blocks.is_empty() {
-                    exn::bail!(IoError::data_corruption(
+                    exn::bail!(FormatError::data_corruption(
                         "SubBlocks page missing required incompat flag or sub-block metadata"
                     ));
                 }
@@ -498,7 +506,7 @@ impl PageIndex {
                         || sb.uncompressed_len > MAX_PAGE_UNCOMPRESSED_BYTES
                         || u64::from(sb.rel_offset) != expected_off
                     {
-                        exn::bail!(IoError::data_corruption(
+                        exn::bail!(FormatError::data_corruption(
                             "Invalid Goose sub-block entry bounds"
                         ));
                     }
@@ -506,30 +514,30 @@ impl PageIndex {
                         .checked_add(u64::from(sb.compressed_len))
                         .filter(|&e| e <= u64::from(compressed_len))
                         .ok_or_else(|| {
-                            IoError::data_corruption("Invalid Goose sub-block byte span")
+                            FormatError::data_corruption("Invalid Goose sub-block byte span")
                         })?;
                     total_sb_rows += u64::from(sb.num_rows);
                     total_sb_uncomp =
                         total_sb_uncomp.saturating_add(u64::from(sb.uncompressed_len));
                     if total_sb_uncomp > MAX_SUB_BLOCKS_TOTAL_UNCOMPRESSED {
-                        exn::bail!(IoError::data_corruption(
+                        exn::bail!(FormatError::data_corruption(
                             "Goose sub-blocks total uncompressed size exceeds limit"
                         ));
                     }
                 }
                 if expected_off != u64::from(compressed_len) || total_sb_rows != u64::from(num_rows)
                 {
-                    exn::bail!(IoError::data_corruption(
+                    exn::bail!(FormatError::data_corruption(
                         "Goose sub-block byte coverage or row sum mismatch"
                     ));
                 }
             } else if !sub_blocks.is_empty() {
-                exn::bail!(IoError::data_corruption(
+                exn::bail!(FormatError::data_corruption(
                     "Unexpected sub-blocks metadata on non-SubBlocks page"
                 ));
             }
             if split_offsets && encoding == PageEncoding::DictBitPack {
-                exn::bail!(IoError::data_corruption(
+                exn::bail!(FormatError::data_corruption(
                     "DictBitPack page cannot carry split-offsets flag"
                 ));
             }
@@ -550,7 +558,7 @@ impl PageIndex {
             });
         }
         if pos != src.len() {
-            exn::bail!(IoError::data_corruption(
+            exn::bail!(FormatError::data_corruption(
                 "Trailing bytes in Goose page index"
             ));
         }

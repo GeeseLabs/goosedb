@@ -168,7 +168,7 @@ fn rewrite_v3_footer(path: &Path, edit: impl FnOnce(&mut EditableFooter)) {
     let raw = std::fs::read(path).unwrap();
     let stripes: Vec<StripeMeta> = (0..view.num_stripes())
         .map(|i| {
-            goose_format::test_utils::stripe_to_owned_meta(view.stripe(i).unwrap(), &view.ir_schema)
+            goose_format::test_utils::stripe_to_owned_meta(view.stripe(i).unwrap(), &view.schema)
                 .unwrap()
         })
         .collect();
@@ -669,7 +669,7 @@ fn explicit_codecs_write_paged_pages_and_check_page_crc() {
     }
     for name in ["gzip", "zstd(0)", "zstd(23)", "zstd(-1)", "zstd(2.5)"] {
         let err = CodecChoice::parse(Some(name)).err().unwrap();
-        assert_eq!(err.code, goose_ir::ErrorCode::InvalidSql);
+        assert_eq!(err.kind, goose_format::FormatErrorKind::InvalidInput);
     }
 }
 
@@ -739,8 +739,8 @@ fn wide_timestamps_and_high_cardinality_hll_stats_roundtrip() {
     assert_eq!(
         chunk.min.clone().zip(chunk.max.clone()),
         Some((
-            ScalarValue::TimestampMicros(wide_lo),
-            ScalarValue::TimestampMicros(wide_hi),
+            goose_format::schema::FormatScalar::TimestampMicros(wide_lo),
+            goose_format::schema::FormatScalar::TimestampMicros(wide_hi),
         ))
     );
     let got = RowVector::concat(ts_data.schema.clone(), &scan(&db.open_table("data"))).unwrap();
@@ -1226,7 +1226,15 @@ fn native_types_round_trip_in_goose_encodings() {
             "byte_stream_split",
         ]
         .into_iter()
-        .filter(|name| EncodingChoice::parse(Some(name)).unwrap().compatible(&ty));
+        .filter(|name| {
+            let field = goose_io::test_utils::goose_db::codec::goose_field_from_ir(
+                1,
+                &Field::new("v", ty.clone(), true),
+            );
+            EncodingChoice::parse(Some(name))
+                .unwrap()
+                .compatible(&field)
+        });
         for encoding in encodings {
             let mut fragment = GooseFragment::new(
                 Cursor::new(Vec::new()),

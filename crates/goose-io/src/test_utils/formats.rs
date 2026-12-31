@@ -91,6 +91,7 @@ pub mod goose_db {
         pub use crate::goose_db::codec::encode_bytes::encode_plain_page;
         pub use crate::goose_db::codec::encode_bytes::write_bytes_column_with_pgi as write_bytes_column;
         pub use crate::goose_db::codec::encode_scalar::write_u64_column_with_pgi as write_u64_column;
+        pub use crate::goose_db::codec::file::GooseFileView;
         pub use crate::goose_db::codec::file::GooseFileWriter;
         pub use crate::goose_db::codec::fsst::FsstPageRef;
         pub use crate::goose_db::codec::fsst::decode_utf8_fsst_selected_to_vector;
@@ -107,6 +108,9 @@ pub mod goose_db {
         pub use crate::goose_db::codec::pfor::eval_pfor_predicates;
         pub use crate::goose_db::codec::pfor::pfor_supports_predicate;
         pub use crate::goose_db::codec::pruning::page_pruned_by_predicates;
+        pub use crate::goose_db::codec::schema::PagedColumnMetaExt;
+        pub use crate::goose_db::codec::schema::goose_field_from_ir;
+        pub use crate::goose_db::codec::schema::goose_schema_to_ir;
         pub use crate::goose_db::codec::skip_index::bloom_can_prune;
         pub use crate::goose_db::codec::skip_index::bloom_excludes;
         pub use crate::goose_db::codec::skip_index::build_flat_bloom;

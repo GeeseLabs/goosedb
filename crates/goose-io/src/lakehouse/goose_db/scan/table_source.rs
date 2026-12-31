@@ -30,6 +30,8 @@ use goose_vector::source::TableStorage;
 
 use crate::IoError;
 use crate::goose_db::catalog::ColumnViewStatsExt as _;
+use crate::goose_db::codec::error::FormatResultExt as _;
+use crate::goose_db::codec::schema::format_scalar_to_ir;
 use crate::goose_db::root::LocationReader;
 use crate::goose_db::scan::GooseMorsel;
 use crate::goose_db::scan::GooseMorselLease;
@@ -223,8 +225,8 @@ impl TableSource for GooseTableSource {
                 let mut stats = goose_function::stats::planning_stats(std::iter::once(Some((
                     self.total_rows,
                     goose_function::stats::ColumnStats {
-                        min: sum.min_value().cloned(),
-                        max: sum.max_value().cloned(),
+                        min: sum.min_value().cloned().map(format_scalar_to_ir),
+                        max: sum.max_value().cloned().map(format_scalar_to_ir),
                         null_count: Some(sum.null_count),
                         nan_count: None,
                     },
@@ -358,7 +360,7 @@ impl TableSource for GooseTableSource {
                 if !self.prune(sv, &zone_filters)? {
                     let mut bytes = 0u64;
                     for col in 0..sv.num_columns() {
-                        bytes = bytes.saturating_add(sv.column(col)?.storage_bytes());
+                        bytes = bytes.saturating_add(sv.column(col).into_io()?.storage_bytes());
                     }
                     names.push((format!("{}#stripe={}", f.location, sv.stripe_id()), bytes));
                     listed.push(global_s_idx);

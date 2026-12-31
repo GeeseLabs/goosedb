@@ -28,7 +28,6 @@ use bytes::Bytes;
 use exn::Result;
 use goose_format::catalog::OwnedTableEntry;
 use goose_format::encoding::EncodingChoice;
-use goose_format::encoding::fixed_bytes;
 use goose_format::paged::write_block_span;
 use goose_format::schema::TableHll;
 use goose_format::stripe::ColumnChunkMeta;
@@ -45,6 +44,9 @@ use goose_vector::Vector;
 use crate::IoError;
 use crate::goose_db::codec::encode::lane_payload;
 use crate::goose_db::codec::encode::write_paged_column;
+use crate::goose_db::codec::error::FormatResultExt as _;
+use crate::goose_db::codec::schema::fixed_bytes;
+use crate::goose_db::codec::schema::ir_scalar_to_format;
 use crate::goose_db::io_error;
 
 const STRIPE_ALIGNMENT: usize = 4096;
@@ -219,7 +221,7 @@ pub(crate) fn write_stripe_with_threads(
     // request, and only when a predicate probes them.
     for (col, bloom) in columns.iter_mut().zip(pending_blooms) {
         if let Some(bytes) = bloom {
-            col.bloom = Some(write_block_span(out, &bytes)?);
+            col.bloom = Some(write_block_span(out, &bytes).into_io()?);
         }
     }
     Ok(WrittenStripe {
@@ -267,15 +269,15 @@ fn encode_column(
     let page_dict_mask = res
         .page_dict_masks
         .as_deref()
-        .map(|bytes| write_block_span(out, bytes))
+        .map(|bytes| write_block_span(out, bytes).into_io())
         .transpose()?;
     let column = ColumnChunkMeta {
         uncompressed_len: res.uncompressed_len,
         logical_bytes: res.logical_bytes,
         null_count: res.null_count,
         distinct_count: res.distinct_count,
-        min: res.min,
-        max: res.max,
+        min: res.min.as_ref().and_then(ir_scalar_to_format),
+        max: res.max.as_ref().and_then(ir_scalar_to_format),
         paged: res.meta,
         bloom: None,
         page_dict_mask,
@@ -521,7 +523,9 @@ impl StripeWriter {
             let batch = RowVector::concat(self.schema.clone(), &self.pending)
                 .map_err(IoError::from_vector)?;
             let written = write_stripe(out, &self.schema, &batch, &self.options, self.parallelism)?;
-            table.push_stripe(written.meta, &written.hlls, written.page_indexes)?;
+            table
+                .push_stripe(written.meta, &written.hlls, written.page_indexes)
+                .into_io()?;
             self.pending.clear();
             self.pending_rows = 0;
             self.pending_bytes = 0;
@@ -551,7 +555,7 @@ pub fn write_stripe_with_threads_and_pgi(
 ) -> Result<(StripeMeta, Vec<Option<TableHll>>), IoError> {
     let mut written = write_stripe_with_threads(out, schema, batch, options, threads)?;
     for (col, pgi) in written.meta.columns.iter_mut().zip(written.page_indexes) {
-        col.paged.page_index = write_block_span(out, &pgi)?;
+        col.paged.page_index = write_block_span(out, &pgi).into_io()?;
     }
     Ok((written.meta, written.hlls))
 }

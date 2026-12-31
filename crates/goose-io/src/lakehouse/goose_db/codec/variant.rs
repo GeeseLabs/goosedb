@@ -26,7 +26,6 @@ use goose_format::paged::encode_dict_sidecar;
 use goose_format::paged::encode_utf8_plain_body;
 use goose_format::paged::page_len;
 use goose_format::schema::PhysicalType;
-use goose_format::schema::physical_type_for_ir;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::VariantBuilder;
@@ -45,6 +44,8 @@ use crate::goose_db::codec::decode::decode_page;
 use crate::goose_db::codec::decode::decode_page_selected;
 use crate::goose_db::codec::decode_bytes::SharedDict;
 use crate::goose_db::codec::decode_bytes::decode_dict_vector;
+use crate::goose_db::codec::error::FormatResultExt as _;
+use crate::goose_db::codec::schema::physical_type_for_ir;
 
 const MAX_COLUMNS: usize = 8;
 const MAX_ROWS: usize = 4096;
@@ -133,7 +134,7 @@ fn string_dictionary(
         return Ok(None);
     }
     Ok(Some(StringDictionary {
-        bytes: encode_dict_sidecar(&entries, None)?,
+        bytes: encode_dict_sidecar(&entries, None).into_io()?,
         codes,
     }))
 }
@@ -154,7 +155,7 @@ fn encode_column(
             codes,
         }) = string_dictionary(values)?
         {
-            out.extend_from_slice(&page_len(dictionary.len())?.to_le_bytes());
+            out.extend_from_slice(&page_len(dictionary.len()).into_io()?.to_le_bytes());
             out.extend_from_slice(&dictionary);
             encode_null_header(values.len(), Some(&valid), 0, out);
             encode_dict_codes_body(&codes, out);
@@ -261,7 +262,7 @@ pub(crate) fn encode(vector: &Vector) -> Result<Option<Vec<u8>>, IoError> {
         let pos = out.len();
         out.extend_from_slice(&[0; 4]);
         encode_column(tag, &values, &mut out)?;
-        let len = page_len(out.len() - pos - 4)?;
+        let len = page_len(out.len() - pos - 4).into_io()?;
         out[pos..pos + 4].copy_from_slice(&len.to_le_bytes());
     }
     if !rows.is_empty() {

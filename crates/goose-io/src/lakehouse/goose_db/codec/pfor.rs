@@ -32,6 +32,7 @@ use goose_vector::Vector;
 
 use crate::IoError;
 use crate::goose_db::codec::bitpack::eval_fastlanes_1024_cmp_bitmap;
+use crate::goose_db::codec::error::FormatResultExt as _;
 use crate::goose_db::codec::int_like::IntLikeFill;
 use crate::goose_db::codec::int_like::IntLikeKind;
 
@@ -53,7 +54,7 @@ struct PforRows<'a>(PforPage<'a>);
 impl IntLikeFill for PforRows<'_> {
     fn fill<T: Copy>(&self, out: &mut [T], conv: impl Fn(i64) -> T + Copy) -> Result<(), IoError> {
         let page = &self.0;
-        decode_fastlanes_1024(page.lanes(), page.base(), out, conv)?;
+        decode_fastlanes_1024(page.lanes(), page.base(), out, conv).into_io()?;
         for (row, delta) in page.exceptions() {
             out[row] = conv(page.value(delta));
         }
@@ -70,7 +71,8 @@ struct PforSelected<'a> {
 impl IntLikeFill for PforSelected<'_> {
     fn fill<T: Copy>(&self, out: &mut [T], conv: impl Fn(i64) -> T + Copy) -> Result<(), IoError> {
         let page = &self.page;
-        unpack_fastlanes_1024_selected(page.lanes(), page.base(), self.rows, out, conv)?;
+        unpack_fastlanes_1024_selected(page.lanes(), page.base(), self.rows, out, conv)
+            .into_io()?;
         if page.exc_count() > 0 {
             for (slot, &row) in out.iter_mut().zip(self.rows) {
                 if let Some(k) = page.find_exception(row as usize) {
@@ -89,7 +91,7 @@ pub fn decode_pfor_to_vector(
     kind: IntLikeKind,
     nulls: Option<Bitmap>,
 ) -> Result<Vector, IoError> {
-    let page = PforPage::parse(body, num_rows)?;
+    let page = PforPage::parse(body, num_rows).into_io()?;
     kind.vector_from_fill(num_rows, nulls, &PforRows(page))
 }
 
@@ -101,7 +103,7 @@ pub fn decode_pfor_selected(
     kind: IntLikeKind,
     nulls: Option<Bitmap>,
 ) -> Result<Vector, IoError> {
-    let page = PforPage::parse(body, num_rows)?;
+    let page = PforPage::parse(body, num_rows).into_io()?;
     kind.vector_from_fill(
         active_rows.len(),
         nulls,
@@ -220,7 +222,7 @@ pub fn eval_pfor_predicates(
     initial_active: Option<&SelectivityVector>,
     need_output_vector: bool,
 ) -> Result<(SelectivityVector, Option<Vector>), IoError> {
-    let page = PforPage::parse(body, num_rows)?;
+    let page = PforPage::parse(body, num_rows).into_io()?;
     let mut selected: Option<Bitmap> = initial_active.and_then(|s| s.bitmap().cloned());
     let mut residual = Vec::new();
     for pred in preds {

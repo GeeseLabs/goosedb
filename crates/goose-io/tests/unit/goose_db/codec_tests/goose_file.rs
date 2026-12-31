@@ -19,8 +19,8 @@ use std::io::SeekFrom;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use goose_format::FormatErrorKind;
 use goose_format::MAGIC;
-use goose_format::WriteOptions;
 use goose_format::catalog::SortKey;
 use goose_format::file::DEFAULT_TAIL_READ_BYTES;
 use goose_format::file::FILE_HEADER_BYTES;
@@ -28,7 +28,6 @@ use goose_format::file::FILE_TRAILER_BYTES;
 use goose_format::file::FILE_VERSION;
 use goose_format::file::FileHeader;
 use goose_format::file::FileTrailer;
-use goose_format::file::GooseFileView;
 use goose_format::file::MAX_FOOTER_BYTES;
 use goose_format::fsst::FsstTable;
 use goose_format::paged::PageDecompressor;
@@ -38,10 +37,13 @@ use goose_format::test_utils::DATA_START;
 use goose_format::test_utils::FOOTER_CODEC_LZ4;
 use goose_format::test_utils::FOOTER_CODEC_NONE;
 use goose_format::test_utils::rkyv;
+use goose_io::GooseWriteOptions as WriteOptions;
 use goose_io::test_utils::goose_db::codec::ColumnDecodeContext;
 use goose_io::test_utils::goose_db::codec::DecodedPageOffsetsExt as _;
+use goose_io::test_utils::goose_db::codec::GooseFileView;
 use goose_io::test_utils::goose_db::codec::GooseFileWriter;
 use goose_io::test_utils::goose_db::codec::PageDecodeScratch;
+use goose_io::test_utils::goose_db::codec::PagedColumnMetaExt as _;
 use goose_io::test_utils::goose_db::codec::SharedDict;
 use goose_io::test_utils::goose_db::codec::decode_dict_vector;
 use goose_io::test_utils::goose_db::codec::decode_page;
@@ -554,14 +556,14 @@ fn trailer_and_header_fail_closed_validation_matrix() {
     assert_eq!(
         FileTrailer::decode(&valid[valid.len() - FILE_TRAILER_BYTES..], 67)
             .unwrap_err()
-            .code,
-        ErrorCode::DataCorruption
+            .kind,
+        FormatErrorKind::DataCorruption
     );
     assert_eq!(
         FileTrailer::decode(&valid[valid.len() - 55..], len)
             .unwrap_err()
-            .code,
-        ErrorCode::DataCorruption
+            .kind,
+        FormatErrorKind::DataCorruption
     );
 
     // 2. Bad trailer magic.
@@ -587,7 +589,7 @@ fn trailer_and_header_fail_closed_validation_matrix() {
         buf[t_start + 22..t_start + 24].copy_from_slice(&bad_ver.to_le_bytes());
         resign_trailer(&mut buf);
         let err = FileTrailer::decode(&buf, len).unwrap_err();
-        assert_eq!(err.code, ErrorCode::DataCorruption);
+        assert_eq!(err.kind, FormatErrorKind::DataCorruption);
         assert!(
             err.to_string().contains(&format!("version {bad_ver}")),
             "expected version diagnostic for v{bad_ver}, got: {err}"
@@ -600,8 +602,8 @@ fn trailer_and_header_fail_closed_validation_matrix() {
         buf[t_start + rel] = val;
         resign_trailer(&mut buf);
         assert_eq!(
-            FileTrailer::decode(&buf, len).unwrap_err().code,
-            ErrorCode::DataCorruption
+            FileTrailer::decode(&buf, len).unwrap_err().kind,
+            FormatErrorKind::DataCorruption
         );
     }
 
@@ -625,8 +627,8 @@ fn trailer_and_header_fail_closed_validation_matrix() {
     bad_codec[t_start + 20] = 2;
     resign_trailer(&mut bad_codec);
     assert_eq!(
-        FileTrailer::decode(&bad_codec, len).unwrap_err().code,
-        ErrorCode::DataCorruption
+        FileTrailer::decode(&bad_codec, len).unwrap_err().kind,
+        FormatErrorKind::DataCorruption
     );
 
     // 8. Footer offset < 12 or not ending at file_len - 56.
@@ -634,8 +636,8 @@ fn trailer_and_header_fail_closed_validation_matrix() {
     bad_offset[t_start..t_start + 8].copy_from_slice(&8u64.to_le_bytes());
     resign_trailer(&mut bad_offset);
     assert_eq!(
-        FileTrailer::decode(&bad_offset, len).unwrap_err().code,
-        ErrorCode::DataCorruption
+        FileTrailer::decode(&bad_offset, len).unwrap_err().kind,
+        FormatErrorKind::DataCorruption
     );
 
     // 9. Zip-bomb: footer_uncomp_len > MAX_FOOTER_BYTES rejected BEFORE read_range is called.
@@ -656,8 +658,8 @@ fn trailer_and_header_fail_closed_validation_matrix() {
     huge_lz4[t_start + 12..t_start + 16].copy_from_slice(&1u32.to_le_bytes());
     resign_trailer(&mut huge_lz4);
     assert_eq!(
-        FileTrailer::decode(&huge_lz4, len).unwrap_err().code,
-        ErrorCode::DataCorruption
+        FileTrailer::decode(&huge_lz4, len).unwrap_err().kind,
+        FormatErrorKind::DataCorruption
     );
 
     // 11. Uncompressed codec with footer_comp_len != footer_uncomp_len.
@@ -665,8 +667,8 @@ fn trailer_and_header_fail_closed_validation_matrix() {
     len_mismatch[t_start + 12..t_start + 16].copy_from_slice(&1u32.to_le_bytes());
     resign_trailer(&mut len_mismatch);
     assert_eq!(
-        FileTrailer::decode(&len_mismatch, len).unwrap_err().code,
-        ErrorCode::DataCorruption
+        FileTrailer::decode(&len_mismatch, len).unwrap_err().kind,
+        FormatErrorKind::DataCorruption
     );
 
     // 12. Bad footer CRC32.
@@ -710,8 +712,8 @@ fn trailer_and_header_fail_closed_validation_matrix() {
     let mut bad_hdr_flags = valid.clone();
     bad_hdr_flags[10..12].copy_from_slice(&1u16.to_le_bytes());
     assert_eq!(
-        FileHeader::decode(&bad_hdr_flags).unwrap_err().code,
-        ErrorCode::DataCorruption
+        FileHeader::decode(&bad_hdr_flags).unwrap_err().kind,
+        FormatErrorKind::DataCorruption
     );
 
     // 15. GooseFileWriter requires output positioned at offset 0.

@@ -15,9 +15,11 @@
 //! Column payload encodings and compression options for `.goose` files.
 
 use exn::Result;
-use goose_ir::DataType;
 
-use crate::IoError;
+use crate::FormatError;
+use crate::schema::GooseField;
+use crate::schema::GooseLogicalType;
+use crate::schema::PhysicalType;
 
 /// Zstd level for `zstd` pages when the column does not request `zstd(N)`.
 pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
@@ -40,7 +42,7 @@ pub enum CodecChoice {
 }
 
 impl CodecChoice {
-    pub fn parse(option: Option<&str>) -> Result<Self, IoError> {
+    pub fn parse(option: Option<&str>) -> Result<Self, FormatError> {
         let Some(name) = option.map(|s| s.trim().to_ascii_lowercase()) else {
             return Ok(Self::Auto);
         };
@@ -58,10 +60,10 @@ impl CodecChoice {
                     .and_then(|s| s.strip_suffix(')'))
                     .and_then(|s| s.parse::<i32>().ok())
                     .ok_or_else(|| {
-                        IoError::invalid_sql(format!("Unknown Goose compression '{name}'"))
+                        FormatError::invalid_input(format!("Unknown Goose compression '{name}'"))
                     })?;
                 if !(1..=22).contains(&level) {
-                    exn::bail!(IoError::invalid_sql(
+                    exn::bail!(FormatError::invalid_input(
                         "Goose Zstd level must be between 1 and 22"
                     ));
                 }
@@ -87,7 +89,7 @@ pub enum EncodingChoice {
 }
 
 impl EncodingChoice {
-    pub fn parse(option: Option<&str>) -> Result<Self, IoError> {
+    pub fn parse(option: Option<&str>) -> Result<Self, FormatError> {
         let name = option.unwrap_or("auto").trim().to_ascii_lowercase();
         Ok(match name.as_str() {
             "auto" => Self::Auto,
@@ -97,57 +99,41 @@ impl EncodingChoice {
             "delta" => Self::DeltaBitPack,
             "rle" => Self::Rle,
             "byte_stream_split" => Self::ByteStreamSplit,
-            _ => exn::bail!(IoError::invalid_sql(format!(
+            _ => exn::bail!(FormatError::invalid_input(format!(
                 "Unknown Goose encoding '{name}'"
             ))),
         })
     }
 
-    /// Whether the paged writer encodes `ty` with this choice. The integer encodings apply to
+    /// Whether the paged writer encodes `field` with this choice. The integer encodings apply to
     /// types stored as physical `Int64`: narrow integers, dates, timestamps and narrow decimals.
     /// Frame-of-reference also covers `UInt64`. `ByteStreamSplit` applies to every fixed-width
     /// numeric type.
-    pub fn compatible(self, ty: &DataType) -> bool {
-        let int64_backed = matches!(
-            ty,
-            DataType::Int8
-                | DataType::Int16
-                | DataType::Int32
-                | DataType::Int64
-                | DataType::UInt8
-                | DataType::UInt16
-                | DataType::UInt32
-                | DataType::Date32
-                | DataType::TimestampMicros
-        ) || ty.is_narrow_decimal();
+    pub fn compatible(self, field: &GooseField) -> bool {
+        let is_plain_or_ext = matches!(
+            field.logical_type,
+            GooseLogicalType::None | GooseLogicalType::Extension { .. }
+        );
+        let is_null = is_plain_or_ext && field.physical_type == PhysicalType::Null;
+        let is_variant = matches!(field.logical_type, GooseLogicalType::Variant);
+        let is_uint64 = (is_plain_or_ext && field.physical_type == PhysicalType::UInt64)
+            || matches!(
+                field.logical_type,
+                GooseLogicalType::Int {
+                    bit_width: 64,
+                    is_signed: false
+                }
+            );
+        let is_float = matches!(field.logical_type, GooseLogicalType::Float { .. })
+            || (is_plain_or_ext && field.physical_type == PhysicalType::Float64);
+        let is_decimal = matches!(field.logical_type, GooseLogicalType::Decimal { .. });
+        let int64_backed = field.is_int64_backed();
         match self {
             Self::Auto | Self::Plain => true,
-            Self::Dictionary => !matches!(*ty, DataType::Null | DataType::Variant),
+            Self::Dictionary => !(is_null || is_variant),
             Self::DeltaBitPack | Self::Rle => int64_backed,
-            Self::ForBitPack => int64_backed || *ty == DataType::UInt64,
-            Self::ByteStreamSplit => {
-                int64_backed
-                    || matches!(
-                        ty,
-                        DataType::UInt64
-                            | DataType::Float32
-                            | DataType::Float64
-                            | DataType::Decimal(..)
-                    )
-            }
+            Self::ForBitPack => int64_backed || is_uint64,
+            Self::ByteStreamSplit => int64_backed || is_uint64 || is_float || is_decimal,
         }
-    }
-}
-
-pub fn fixed_bytes(ty: &DataType, rows: usize) -> usize {
-    match ty {
-        DataType::Null => 0,
-        DataType::Boolean => rows.div_ceil(8),
-        DataType::Int32 | DataType::Date32 | DataType::Float32 => rows.saturating_mul(4),
-        DataType::Int64 | DataType::TimestampMicros | DataType::Float64 | DataType::Variant => {
-            rows.saturating_mul(8)
-        }
-        DataType::Decimal(_, _) | DataType::Utf8 | DataType::Binary => rows.saturating_mul(16),
-        _ => rows.saturating_mul(ty.nominal_byte_width()),
     }
 }

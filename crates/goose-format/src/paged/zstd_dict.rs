@@ -16,7 +16,7 @@ use std::io::Write;
 
 use exn::Result;
 
-use crate::IoError;
+use crate::FormatError;
 use crate::io_error;
 use crate::paged::PageCodec;
 use crate::paged::encode::PagePayload;
@@ -92,16 +92,17 @@ pub struct ZstdDictPageCompressor {
 }
 
 impl ZstdDictPageCompressor {
-    pub fn new(level: i32, dictionary: &[u8]) -> Result<Self, IoError> {
-        let inner = zstd::bulk::Compressor::with_dictionary(level, dictionary)
-            .map_err(|e| IoError::internal(format!("Failed to init Zstd dict compressor: {e}")))?;
+    pub fn new(level: i32, dictionary: &[u8]) -> Result<Self, FormatError> {
+        let inner = zstd::bulk::Compressor::with_dictionary(level, dictionary).map_err(|e| {
+            FormatError::internal(format!("Failed to init Zstd dict compressor: {e}"))
+        })?;
         Ok(Self { inner })
     }
 
-    pub fn compress(&mut self, raw: &[u8]) -> Result<Vec<u8>, IoError> {
-        self.inner
-            .compress(raw)
-            .map_err(|e| IoError::internal(format!("Failed to compress ZstdDict page: {e}")).into())
+    pub fn compress(&mut self, raw: &[u8]) -> Result<Vec<u8>, FormatError> {
+        self.inner.compress(raw).map_err(|e| {
+            FormatError::internal(format!("Failed to compress ZstdDict page: {e}")).into()
+        })
     }
 
     /// Appends `payload.raw` as one `ZstdDict` page, or uncompressed when compression does not
@@ -111,7 +112,7 @@ impl ZstdDictPageCompressor {
         sink: &mut PageSink,
         out: &mut impl Write,
         payload: PagePayload<'_>,
-    ) -> Result<(), IoError> {
+    ) -> Result<(), FormatError> {
         let compressed = self.compress(payload.raw)?;
         let (bytes, codec) = if compressed.len() < payload.raw.len() {
             (compressed.as_slice(), PageCodec::ZstdDict)

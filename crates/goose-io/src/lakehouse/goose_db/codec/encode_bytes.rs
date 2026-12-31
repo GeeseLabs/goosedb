@@ -67,6 +67,7 @@ use crate::IoError;
 use crate::goose_db::codec::bitpack::encode_null_header;
 use crate::goose_db::codec::encode::PagedColumnWriteResult;
 use crate::goose_db::codec::encode::WriteColOpts;
+use crate::goose_db::codec::error::FormatResultExt as _;
 use crate::goose_db::codec::skip_index::build_page_dict_masks;
 use crate::goose_db::io_error;
 
@@ -154,7 +155,9 @@ fn choose_string_codec<'a>(
         encode_plain_payload_only(st, ln, &row, &mut buf);
         plain_total += buf.len();
         if !buf.is_empty() {
-            zstd_total += compress_page(&buf, PageCodec::Zstd, DEFAULT_ZSTD_LEVEL, None)?.len();
+            zstd_total += compress_page(&buf, PageCodec::Zstd, DEFAULT_ZSTD_LEVEL, None)
+                .into_io()?
+                .len();
         }
     }
     let plain_codec = if plain_total > 0 && zstd_total * 100 <= plain_total * 85 {
@@ -187,7 +190,8 @@ fn choose_string_codec<'a>(
                 buf.clear();
                 encode_utf8_fsst_rows(ln, |i| row(st + i), &tbl, &mut buf);
                 fsst_total += buf.len();
-                let lz4 = compress_page(&buf, PageCodec::Lz4, DEFAULT_ZSTD_LEVEL, None)?;
+                let lz4 =
+                    compress_page(&buf, PageCodec::Lz4, DEFAULT_ZSTD_LEVEL, None).into_io()?;
                 fsst_lz4_total += lz4.len().min(buf.len());
             }
             // The symbol table is stored once per chunk; charge the sampled rows their share.
@@ -246,7 +250,8 @@ fn choose_string_codec<'a>(
                 .collect();
             held_out.sort_unstable();
             held_out.dedup();
-            let mut compressor = ZstdDictPageCompressor::new(DEFAULT_ZSTD_LEVEL, &dict)?;
+            let mut compressor =
+                ZstdDictPageCompressor::new(DEFAULT_ZSTD_LEVEL, &dict).into_io()?;
             let (mut zstd_held_out, mut dict_held_out, mut held_out_rows) = (0usize, 0usize, 0);
             for page in held_out {
                 let st = page * page_rows;
@@ -255,9 +260,10 @@ fn choose_string_codec<'a>(
                 if buf.is_empty() {
                     continue;
                 }
-                let zstd = compress_page(&buf, PageCodec::Zstd, DEFAULT_ZSTD_LEVEL, None)?;
+                let zstd =
+                    compress_page(&buf, PageCodec::Zstd, DEFAULT_ZSTD_LEVEL, None).into_io()?;
                 zstd_held_out += zstd.len().min(buf.len());
-                dict_held_out += compressor.compress(&buf)?.len().min(buf.len());
+                dict_held_out += compressor.compress(&buf).into_io()?.len().min(buf.len());
                 held_out_rows += ln;
             }
             let dict_share = (dict.len() * held_out_rows).div_ceil(num_rows);
@@ -356,7 +362,7 @@ pub fn write_bytes_column<'a>(
             }
         }
         if fits && !dv.is_empty() {
-            let sidecar = encode_dict_sidecar(&dv, dict_zstd_level)?;
+            let sidecar = encode_dict_sidecar(&dv, dict_zstd_level).into_io()?;
             if !auto || dict_pays_off(dv.len(), sidecar.len(), valid_seen, num_rows, payload_bytes)
             {
                 dict_entries = Some(dv);
@@ -421,7 +427,7 @@ pub fn write_bytes_column<'a>(
             false
         });
 
-    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
+    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice)).into_io()?;
     sink.split_offsets = use_split_offsets;
     let offsets_codec = explicit_codec.unwrap_or(PageCodec::Zstd);
     let mut offsets_builder = use_split_offsets.then(|| {
@@ -434,7 +440,7 @@ pub fn write_bytes_column<'a>(
     });
     let mut zstd_dict_pages = zstd_dict
         .as_deref()
-        .map(|d| ZstdDictPageCompressor::new(sink.zstd_level, d))
+        .map(|d| ZstdDictPageCompressor::new(sink.zstd_level, d).into_io())
         .transpose()?;
     let mut stripe_min: Option<&'a [u8]> = None;
     let mut stripe_max: Option<&'a [u8]> = None;
@@ -502,7 +508,8 @@ pub fn write_bytes_column<'a>(
                     nulls.is_some(),
                     |i| nulls.is_none_or(|b| b.is_set(page_start + i)),
                     |i| get_row(page_start + i),
-                )?;
+                )
+                .into_io()?;
             }
             // Split large variable-width page into byte-capped sub-blocks (`<= 1 MiB` target)
             // while preserving cross-column row alignment of the enclosing page granule.
@@ -572,7 +579,8 @@ pub fn write_bytes_column<'a>(
                         chosen_codec
                     };
                 let compressed =
-                    compress_page(&raw, sub_codec, sink.zstd_level, zstd_dict.as_deref())?;
+                    compress_page(&raw, sub_codec, sink.zstd_level, zstd_dict.as_deref())
+                        .into_io()?;
                 let (final_bytes, final_codec) =
                     if sub_codec != PageCodec::None && compressed.len() >= raw.len() {
                         (raw.as_slice(), PageCodec::None)
@@ -609,14 +617,15 @@ pub fn write_bytes_column<'a>(
                 null_count: pnulls,
                 layout: PageLayout::SubBlocks(sub_blocks.into_boxed_slice()),
                 min_max,
-            })?;
+            })
+            .into_io()?;
             continue;
         }
 
         raw.clear();
         let (page_enc, page_codec) = if pnulls as usize == len {
             if let Some(ob) = offsets_builder.as_mut() {
-                ob.push_all_null()?;
+                ob.push_all_null().into_io()?;
             }
             let _ = encode_null_header(len, nulls, page_start, &mut raw);
             (PageEncoding::Constant, PageCodec::None)
@@ -628,7 +637,8 @@ pub fn write_bytes_column<'a>(
                     nulls.is_some(),
                     |i| nulls.is_none_or(|b| b.is_set(page_start + i)),
                     s,
-                )?;
+                )
+                .into_io()?;
             }
             let _ = encode_null_header(len, nulls, page_start, &mut raw);
             raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
@@ -643,7 +653,8 @@ pub fn write_bytes_column<'a>(
                     nulls.is_some(),
                     |i| nulls.is_none_or(|b| b.is_set(page_start + i)),
                     |i| get_row(page_start + i),
-                )?;
+                )
+                .into_io()?;
             match chosen_enc {
                 PageEncoding::Fsst => encode_utf8_fsst_rows(
                     len,
@@ -702,9 +713,9 @@ pub fn write_bytes_column<'a>(
         };
         match zstd_dict_pages.as_mut() {
             Some(pages) if page_codec == PageCodec::ZstdDict => {
-                pages.push_page(&mut sink, out, payload)?;
+                pages.push_page(&mut sink, out, payload).into_io()?;
             }
-            _ => sink.push(out, payload, page_codec)?,
+            _ => sink.push(out, payload, page_codec).into_io()?,
         }
     }
 
@@ -747,22 +758,26 @@ pub fn write_bytes_column<'a>(
         .as_ref()
         .and_then(|values| build_stripe_bloom(non_null, values.iter().map(|v| hash_bytes(v))));
     let dict_span = dict_sidecar
-        .map(|bytes| write_block_span(out, &bytes))
+        .map(|bytes| write_block_span(out, &bytes).into_io())
         .transpose()?;
     let fsst_span = if let Some(tbl) = &fsst_table {
-        Some(write_block_span(out, &tbl.serialize())?)
+        Some(write_block_span(out, &tbl.serialize()).into_io()?)
     } else {
         None
     };
     let zstd_dict_span = zstd_dict
         .as_deref()
-        .map(|d| write_block_span(out, d))
+        .map(|d| write_block_span(out, d).into_io())
         .transpose()?;
     let offsets_span = offsets_builder
-        .map(|b| b.finish().and_then(|bytes| write_block_span(out, &bytes)))
+        .map(|b| {
+            b.finish()
+                .and_then(|bytes| write_block_span(out, &bytes))
+                .into_io()
+        })
         .transpose()?;
 
-    let summary = sink.finish()?;
+    let summary = sink.finish().into_io()?;
     let to_scalar = |b: &[u8]| -> ScalarValue {
         if is_utf8 {
             ScalarValue::Utf8(String::from_utf8_lossy(b).into_owned())
@@ -802,6 +817,6 @@ pub fn write_bytes_column_with_pgi<'a>(
     opts: WriteColOpts,
 ) -> Result<PagedColumnWriteResult, IoError> {
     let mut res = write_bytes_column(out, num_rows, get_row, is_utf8, nulls, opts)?;
-    res.meta.page_index = write_block_span(out, &res.page_index_bytes)?;
+    res.meta.page_index = write_block_span(out, &res.page_index_bytes).into_io()?;
     Ok(res)
 }

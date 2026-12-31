@@ -16,7 +16,6 @@ mod tests {
     use std::sync::Arc;
 
     use exn::Result;
-    use goose_format::IoError;
     use goose_format::paged::PageCodec;
     use goose_format::paged::PageEncoding;
     use goose_format::paged::PageEntry;
@@ -25,6 +24,7 @@ mod tests {
     use goose_format::test_utils::pack_u64_lanes;
     use goose_format::test_utils::unpack_u64_lanes;
     use goose_format::test_utils::unpack_u64_selected;
+    use goose_io::IoError;
     use goose_io::test_utils::goose_db::codec::ColumnDecodeContext;
     use goose_io::test_utils::goose_db::codec::PageDecodeScratch;
     use goose_io::test_utils::goose_db::codec::SharedDict;
