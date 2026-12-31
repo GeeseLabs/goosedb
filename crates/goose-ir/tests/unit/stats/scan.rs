@@ -109,15 +109,10 @@ mod tests {
 
     #[test]
     fn samples_only_predicates_that_marginals_cannot_price() {
-        let field = |name| Field::new(name, DataType::Int64, false);
-        let spec = TableScanSpec::new("t", Schema::new(vec![field("a"), field("b")]));
-        let equals = |name| {
-            binary(
-                col_typed(None, name, DataType::Int64),
-                BinaryOp::Eq,
-                lit(3_i64),
-            )
-        };
+        let a = Field::new("a", DataType::Int64, false).with_id(next_column_id());
+        let b = Field::new("b", DataType::Int64, false).with_id(next_column_id());
+        let spec = TableScanSpec::new("t", Schema::new(vec![a.clone(), b.clone()]));
+        let equals = |field: &Field| binary(col_ref(field), BinaryOp::Eq, lit(3_i64));
         let stats = Sampled(AtomicUsize::new(0));
         let rows = |filters: &[Expr]| {
             scan_cardinality(&spec, filters, Some(&stats), None, None)
@@ -126,12 +121,12 @@ mod tests {
                 .costing_value()
         };
         assert_eq!(rows(&[]), 1_000_000.0);
-        assert_eq!(rows(&[equals("a")]), 10_000.0);
+        assert_eq!(rows(&[equals(&a)]), 10_000.0);
         assert_eq!(stats.0.load(Ordering::Relaxed), 0);
         // Independence would price the pair at 1e-4; the sample measures them together.
-        assert_eq!(rows(&[equals("a"), equals("b")]), 10_000.0);
+        assert_eq!(rows(&[equals(&a), equals(&b)]), 10_000.0);
         assert_eq!(stats.0.load(Ordering::Relaxed), 1);
-        assert_eq!(rows(&[equals("a"), equals("b")]), 10_000.0);
+        assert_eq!(rows(&[equals(&a), equals(&b)]), 10_000.0);
         assert_eq!(stats.0.load(Ordering::Relaxed), 2);
     }
 }

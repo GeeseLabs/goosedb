@@ -84,10 +84,15 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
         }
     }
 
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("k", DataType::Int64, true),
-        Field::new("v", DataType::Int64, false),
-    ]));
+    let schema = Arc::new(
+        Schema::new(vec![
+            Field::new("k", DataType::Int64, true),
+            Field::new("v", DataType::Int64, false),
+        ])
+        .with_global_ids(),
+    );
+    let k_col = goose_ir::col_ref(schema.field(0));
+    let v_col = goose_ir::col_ref(schema.field(1));
     let make_source = |bounds: Option<(i128, i128)>, batches: Vec<RowVector>| {
         let src: Arc<dyn TableSource> = Arc::new(BoundedIntSource {
             inner: goose_vector::MemoryTableSource::new("t", schema.as_ref().clone(), batches),
@@ -109,7 +114,7 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
 
     let agg_exprs = vec![Expr::Aggregate {
         func: goose_ir::AggFunc::Sum,
-        args: vec![col("v")],
+        args: vec![v_col],
         distinct: false,
         filter: None,
         order_by: vec![],
@@ -117,10 +122,13 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
         ignore_nulls: false,
         limit: None,
     }];
-    let out_schema = Arc::new(Schema::new(vec![
-        Field::new("k", DataType::Int64, true),
-        Field::new("s", DataType::Int64, true),
-    ]));
+    let out_schema = Arc::new(
+        Schema::new(vec![
+            Field::new("k", DataType::Int64, true),
+            Field::new("s", DataType::Int64, true),
+        ])
+        .with_global_ids(),
+    );
     let catalog = HashMap::new();
     let config = ExecutionConfig {
         num_drivers: 4,
@@ -161,17 +169,17 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
     // 1. Bare integer key with small certified domain (1..=204_000) skips raw Radix.
     let small_src = make_source(Some((1, 204_000)), vec![]);
     assert_eq!(
-        certified_single_int_group_domain(&small_src, &[], &schema, &[col("k")]),
+        certified_single_int_group_domain(&small_src, &[], &schema, std::slice::from_ref(&k_col)),
         Some(204_001)
     );
     assert!(
-        !check_uses_radix(&small_src, &[], &schema, vec![col("k")], None, false),
+        !check_uses_radix(&small_src, &[], &schema, vec![k_col.clone()], None, false),
         "small certified integer domain should skip raw Radix staging"
     );
 
     // 2. Cast or expression on group key must NOT trigger the gate.
     let cast_key = Expr::Cast {
-        expr: Box::new(col("k")),
+        expr: Box::new(k_col.clone()),
         data_type: DataType::Int64,
     };
     assert_eq!(
@@ -192,7 +200,7 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
         false
     ));
     let add_key = Expr::BinaryExpr {
-        left: Box::new(col("k")),
+        left: Box::new(k_col.clone()),
         op: goose_ir::BinaryOp::Add,
         right: Box::new(Expr::Literal(ScalarValue::Int64(0))),
         data_type: DataType::Int64,
@@ -213,11 +221,11 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
     // 3. Widened bounds (e.g. after write/append in a new table snapshot) fall back to Radix.
     let wide_src = make_source(Some((1, 500_000)), vec![]);
     assert_eq!(
-        certified_single_int_group_domain(&wide_src, &[], &schema, &[col("k")]),
+        certified_single_int_group_domain(&wide_src, &[], &schema, std::slice::from_ref(&k_col)),
         Some(500_001)
     );
     assert!(
-        check_uses_radix(&wide_src, &[], &schema, vec![col("k")], None, false),
+        check_uses_radix(&wide_src, &[], &schema, vec![k_col.clone()], None, false),
         "widened integer bounds past threshold must keep Radix enabled"
     );
 
@@ -226,7 +234,10 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
     let build_schema = Schema::new(vec![
         Field::new("o_orderkey", DataType::Int64, false),
         Field::new("bv", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
+    let mut b_key_field = build_schema.field(0).clone();
+    b_key_field.nullable = true;
     let build_table = build_sparse_int64_join(
         build_schema,
         &[1, 2],
@@ -237,13 +248,14 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
         .unwrap(),
     );
     let join_out = Arc::new(Schema::new(vec![
-        Field::new("k", DataType::Int64, true),
-        Field::new("v", DataType::Int64, true),
-        Field::new("o_orderkey", DataType::Int64, true),
+        schema.field(0).clone(),
+        schema.field(1).clone(),
+        b_key_field,
     ]));
+    let b_key_col = goose_ir::col_ref(join_out.field(2));
     let join_steps = vec![StreamStep::HashJoinProbe {
         table: build_table,
-        probe_keys: vec![col("k")].into(),
+        probe_keys: vec![k_col.clone()].into(),
         residual_filter: None,
         probe_schema: schema.as_ref().clone(),
         output_schema: Arc::clone(&join_out),
@@ -260,11 +272,16 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
         },
     }];
     assert_eq!(
-        certified_single_int_group_domain(&small_src, &join_steps, &join_out, &[col("k")]),
+        certified_single_int_group_domain(
+            &small_src,
+            &join_steps,
+            &join_out,
+            std::slice::from_ref(&k_col)
+        ),
         Some(204_001)
     );
     assert_eq!(
-        certified_single_int_group_domain(&small_src, &join_steps, &join_out, &[col("o_orderkey")]),
+        certified_single_int_group_domain(&small_src, &join_steps, &join_out, &[b_key_col]),
         None,
         "build-side column must not inherit probe-side TableSource bounds"
     );
@@ -276,7 +293,7 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
             &small_src,
             &[],
             &schema,
-            vec![col("k")],
+            vec![k_col.clone()],
             Some(Arc::clone(&tight_pool)),
             true,
         ),
@@ -310,7 +327,7 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
     };
     let agg_plan = PhysicalPlan::HashAgg {
         input: Box::new(scan),
-        group_exprs: vec![col("k")],
+        group_exprs: vec![k_col],
         aggr_exprs: agg_exprs.clone(),
         mode: HashAggMode::Single,
         default_groups: vec![],

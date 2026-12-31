@@ -94,7 +94,7 @@ fn record_filter_uses(
     opaque_roots: &mut HashSet<usize>,
 ) {
     if let Some((column @ Expr::Column { .. }, path, _)) = expr.exact_variant_path()
-        && let Some(root) = goose_ir::properties::column_slot(column, schema)
+        && let Some(root) = goose_ir::properties::physical_column_slot(column, schema)
     {
         if !path.is_empty() {
             extra_paths.push((root, path));
@@ -107,7 +107,7 @@ fn record_filter_uses(
         Expr::IsNull(inner) | Expr::IsNotNull(inner)
             if matches!(inner.as_ref(), Expr::Column { .. }) => {}
         Expr::Column { .. } => {
-            if let Some(root) = goose_ir::properties::column_slot(expr, schema) {
+            if let Some(root) = goose_ir::properties::physical_column_slot(expr, schema) {
                 opaque_roots.insert(root);
             }
         }
@@ -193,7 +193,7 @@ fn parse_filter(expr: &Expr, schema: &Schema, roots: &[TypePtr]) -> Option<Struc
     if cast.is_none() && !text {
         return None;
     }
-    let root = goose_ir::properties::column_slot(column, schema)?;
+    let root = goose_ir::properties::physical_column_slot(column, schema)?;
     if fields.is_empty() || !roots.get(root).is_some_and(|root| root.is_group()) {
         return None;
     }

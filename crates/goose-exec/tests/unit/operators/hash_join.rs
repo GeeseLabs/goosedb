@@ -1480,7 +1480,8 @@ mod multikey_rf_tests {
                 let schema = Schema::new(vec![
                     Field::new(int, DataType::Int32, false),
                     Field::new(date, DataType::Date32, true),
-                ]);
+                ])
+                .with_global_ids();
                 let dates = dates
                     .iter()
                     .map(|d| d.map_or(ScalarValue::Null(DataType::Date32), ScalarValue::Date32))
@@ -1521,13 +1522,22 @@ mod multikey_rf_tests {
             &[Some(11), Some(11), Some(10), None],
         );
         let schema = left.schema();
+        let right_schema = right.schema();
+        let (lk, ld) = (
+            goose_ir::col_ref(schema.field(0)),
+            goose_ir::col_ref(schema.field(1)),
+        );
+        let (rb, rz) = (
+            goose_ir::col_ref(right_schema.field(0)),
+            goose_ir::col_ref(right_schema.field(1)),
+        );
         let join = PhysicalPlan::HashJoin {
             build_side: Default::default(),
             schema: schema.clone(),
             left: Box::new(left),
             right: Box::new(right),
             join_type: JoinType::Inner,
-            on: vec![(col("k"), col("b")), (col("d"), col("z"))],
+            on: vec![(lk, rb.clone()), (ld, rz.clone())],
             filter: None,
             null_equals_null: Vec::new(),
             output_projection: Some((vec![0, 1], vec![])),
@@ -1553,7 +1563,7 @@ mod multikey_rf_tests {
             tree.contains("RuntimeFilterExec ([k, d])") && !tree.contains("elided-exact-rf"),
             "{tree}"
         );
-        let keys = [col("b"), col("z")];
+        let keys = [rb, rz.clone()];
         let ht = super::table(
             vec![build.clone()],
             build.schema.clone(),
@@ -1571,7 +1581,7 @@ mod multikey_rf_tests {
         );
         let exact = HashJoinTable::try_build_exact_rf_only(
             &[build],
-            &col("z"),
+            &rz,
             JoinType::LeftSemi,
             "d",
             &DataType::Date32,
@@ -1680,7 +1690,8 @@ mod multikey_rf_tests {
         let inv_schema = Schema::new(vec![
             Field::new("inv_item", DataType::Int64, false),
             Field::new("inv_qty", DataType::Int32, true),
-        ]);
+        ])
+        .with_global_ids();
         let inv_qty = [Some(5), Some(10), Some(500), None]
             .map(|v| v.map_or(ScalarValue::Null(DataType::Int32), ScalarValue::Int32));
         let inv_batch = scalar_batch(
@@ -1690,7 +1701,8 @@ mod multikey_rf_tests {
         let cs_schema = Schema::new(vec![
             Field::new("cs_item", DataType::Int64, false),
             Field::new("cs_qty", DataType::Int64, false),
-        ]);
+        ])
+        .with_global_ids();
         let cs_batch = scalar_batch(
             Arc::new(cs_schema.clone()),
             &[&super::ints([1, 2]), &super::ints([10, 10])],
@@ -1702,11 +1714,11 @@ mod multikey_rf_tests {
         let join_schema = inv_schema.merge(&cs_schema);
         let filter = Expr::BinaryExpr {
             left: Box::new(Expr::Cast {
-                expr: Box::new(col("inv_qty")),
+                expr: Box::new(goose_ir::col_ref(inv_schema.field(1))),
                 data_type: DataType::Int64,
             }),
             op: BinaryOp::Lt,
-            right: Box::new(col("cs_qty")),
+            right: Box::new(goose_ir::col_ref(cs_schema.field(1))),
             data_type: DataType::Boolean,
         };
         let join = PhysicalPlan::HashJoin {
@@ -1715,7 +1727,10 @@ mod multikey_rf_tests {
             left: super::scan("inv", &inv_schema),
             right: super::scan("cs", &cs_schema),
             join_type: JoinType::Inner,
-            on: vec![(col("inv_item"), col("cs_item"))],
+            on: vec![(
+                goose_ir::col_ref(inv_schema.field(0)),
+                goose_ir::col_ref(cs_schema.field(0)),
+            )],
             filter: Some(filter),
             null_equals_null: Vec::new(),
             output_projection: None,
@@ -1741,16 +1756,30 @@ mod multikey_rf_tests {
 
     #[test]
     fn right_join_advisory_rf_and_hashed_u64_probe_match_all_join_types() {
-        let l_schema = Arc::new(Schema::new(vec![
-            Field::new("lk0", DataType::Int64, true),
-            Field::new("lk1", DataType::Int64, true),
-            Field::new("lv", DataType::Int32, false),
-        ]));
-        let r_schema = Arc::new(Schema::new(vec![
-            Field::new("rk0", DataType::Int64, true),
-            Field::new("rk1", DataType::Int64, true),
-            Field::new("rv", DataType::Int32, false),
-        ]));
+        let l_schema = Arc::new(
+            Schema::new(vec![
+                Field::new("lk0", DataType::Int64, true),
+                Field::new("lk1", DataType::Int64, true),
+                Field::new("lv", DataType::Int32, false),
+            ])
+            .with_global_ids(),
+        );
+        let r_schema = Arc::new(
+            Schema::new(vec![
+                Field::new("rk0", DataType::Int64, true),
+                Field::new("rk1", DataType::Int64, true),
+                Field::new("rv", DataType::Int32, false),
+            ])
+            .with_global_ids(),
+        );
+        let (lk0, lk1) = (
+            goose_ir::col_ref(l_schema.field(0)),
+            goose_ir::col_ref(l_schema.field(1)),
+        );
+        let (rk0, rk1) = (
+            goose_ir::col_ref(r_schema.field(0)),
+            goose_ir::col_ref(r_schema.field(1)),
+        );
         // The last row of each side has a NULL first key.
         let side = |schema: &Arc<Schema>, k0: [i64; 3], k1: [i64; 4], v: [i32; 4]| {
             let mut k0 = super::ints(k0);
@@ -1785,7 +1814,7 @@ mod multikey_rf_tests {
                 left: super::scan("l", &l_schema),
                 right: super::scan("r", &r_schema),
                 join_type: jt,
-                on: vec![(col("lk0"), col("rk0")), (col("lk1"), col("rk1"))],
+                on: vec![(lk0.clone(), rk0.clone()), (lk1.clone(), rk1.clone())],
                 filter: None,
                 null_equals_null: Vec::new(),
                 output_projection: None,
@@ -1803,7 +1832,7 @@ mod multikey_rf_tests {
             }
         }
 
-        let keys = [col("rk0"), col("rk1")];
+        let keys = [rk0, rk1];
         let ht_right = super::table(vec![r_batch], r_schema, &keys, JoinType::Right);
         assert!(
             ht_right

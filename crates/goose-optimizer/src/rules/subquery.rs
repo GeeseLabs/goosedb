@@ -225,12 +225,7 @@ impl<'a> InnerColumns<'a> {
 
     pub(crate) fn slot(&self, e: &Expr) -> Option<usize> {
         match e {
-            Expr::Column {
-                id,
-                qualifier,
-                name,
-                ..
-            } => self.source.resolve_column(*id, qualifier.as_deref(), name),
+            Expr::Column { id, .. } => self.source.first_by_id(*id),
             _ => None,
         }
     }

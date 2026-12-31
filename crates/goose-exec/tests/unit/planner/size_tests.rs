@@ -132,7 +132,7 @@ fn sizing_a_shadowed_cte_restores_the_enclosing_estimate() {
 
 #[test]
 fn optional_fanout_prices_the_partial_group_domain() {
-    let key = Field::new("key", DataType::Int64, false);
+    let key = Field::new("key", DataType::Int64, false).with_id(goose_ir::next_column_id());
     let schema = Schema::new(vec![key.clone()]);
     let input = LogicalPlan::TableScan(TableScanSpec::new("fixture", schema.clone()));
     let grouped = LogicalPlan::Aggregate {
@@ -184,7 +184,9 @@ fn projected_alias_uses_the_width_of_its_source_column() {
     let schema = Schema::new(vec![
         Field::new("narrow", DataType::Utf8, false),
         Field::new("wide", DataType::Utf8, false),
-    ]);
+    ])
+    .with_global_ids();
+    let narrow = goose_ir::col_ref(schema.field(0));
     let batch = goose_vector::RowVector::new(
         Arc::new(schema.clone()),
         [3, 1000]
@@ -205,8 +207,8 @@ fn projected_alias_uses_the_width_of_its_source_column() {
     let mut sizer = PlanSizer::new(&catalog);
     let plan = LogicalPlan::Project {
         input: Box::new(LogicalPlan::TableScan(TableScanSpec::new("t", schema))),
-        exprs: vec![col("narrow")],
-        schema: Schema::new(vec![Field::new("result", DataType::Utf8, false)]),
+        exprs: vec![narrow],
+        schema: Schema::new(vec![Field::new("result", DataType::Utf8, false)]).with_global_ids(),
     };
     assert_eq!(sizer.size(&plan).broadcast_bytes, bytes);
 }
@@ -237,7 +239,7 @@ fn scan_sizes_ignore_implied_bounds_in_an_and_expression() {
 
 #[test]
 fn scan_sizes_use_the_intersection_of_pushdown_and_outer_bounds() {
-    let key = Field::new("key", DataType::Int64, true);
+    let key = Field::new("key", DataType::Int64, true).with_id(goose_ir::next_column_id());
     let field = goose_ir::col_ref(&key);
     let mut scan = TableScanSpec::new("fixture", Schema::new(vec![key]));
     scan.filters.push(field.clone().gte(goose_ir::lit(20_i64)));
@@ -261,8 +263,8 @@ fn scan_sizes_use_the_intersection_of_pushdown_and_outer_bounds() {
 
 #[test]
 fn non_scan_filter_sizes_use_resolved_column_statistics() {
-    let key = Field::new("key", DataType::Int64, true);
-    let projected = Field::new("k", DataType::Int64, true);
+    let key = Field::new("key", DataType::Int64, true).with_id(goose_ir::next_column_id());
+    let projected = Field::new("k", DataType::Int64, true).with_id(goose_ir::next_column_id());
     let scan = LogicalPlan::TableScan(TableScanSpec::new(
         "fixture",
         Schema::new(vec![key.clone()]),

@@ -116,7 +116,10 @@ fn expression_identity_uses_bound_columns_and_ignores_cached_result_types() {
     ));
     assert!(!set.contains(&col("key").eq(lit(1_i64))));
     assert!(!set.contains(&cast(original, DataType::Boolean)));
-    assert_ne!(qualified_col("a", "k"), qualified_col("b", "k"));
+    assert_ne!(
+        col_with_id(next_column_id(), Some("a".into()), "k", DataType::Int64),
+        col_with_id(next_column_id(), Some("b".into()), "k", DataType::Int64)
+    );
 }
 
 #[test]

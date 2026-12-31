@@ -268,7 +268,7 @@ fn projected_conjunction_enforcement_reuses_both_proofs_at_each_level() {
 
 #[test]
 fn large_literals_stay_enforced_through_wrappers_and_aliases() {
-    let schema = Schema::new(vec![Field::new("s", DataType::Utf8, true)]);
+    let schema = Schema::new(vec![Field::new("s", DataType::Utf8, true)]).with_global_ids();
     let s = col_ref(schema.field(0));
     let pred = s.clone().eq(lit("a".repeat(1024 * 1024)));
     let mut plan = filter(
@@ -383,7 +383,8 @@ fn inverted_date_bound_reaches_a_fixed_point() {
     let schema = Schema::new(vec![
         Field::new("d", DataType::Date32, true),
         Field::new("b", DataType::Date32, true),
-    ]);
+    ])
+    .with_global_ids();
     let d = col_ref(schema.field(0));
     let b = col_ref(schema.field(1));
     let t = LogicalPlan::TableScan(TableScanSpec::new("t", schema));
@@ -398,8 +399,10 @@ fn inverted_date_bound_reaches_a_fixed_point() {
         goose_ir::ScalarFunc::DateAdd,
         vec![lit("day"), lit(1i64), d],
     );
-    let q = project_named(bounded, vec![(x, "x"), (b.clone(), "b")]);
-    let plan = filter(q, col("x").eq(b));
+    let q = project_named(bounded, vec![(x, "x"), (b, "b")]);
+    let qx = col_ref(q.schema_ref().field(0));
+    let qb = col_ref(q.schema_ref().field(1));
+    let plan = filter(q, qx.eq(qb));
     crate::assert_converges(&plan);
     let (inferred, changed) = EquivalencePropagation.optimize(plan).unwrap();
     assert!(changed);
@@ -511,12 +514,13 @@ fn projected_group_and_union_bounds_reach_matching_keys() {
         )
     };
     let schema = arm(1i64).schema();
+    let a_col = col_ref(schema.field(0));
     let grouped = LogicalPlan::Aggregate {
         input: Box::new(LogicalPlan::Union {
             inputs: vec![arm(1), arm(5)],
             schema: schema.clone(),
         }),
-        group_exprs: vec![col("a")],
+        group_exprs: vec![a_col],
         grouping_sets: vec![],
         aggr_exprs: vec![],
         default_groups: vec![],
@@ -849,7 +853,10 @@ fn right_deep_left_semi_chain_stays_linear() {
                 id: 64,
                 schema: base_cte2_schema.clone(),
             }),
-            exprs: vec![col("k0"), col("k1")],
+            exprs: vec![
+                col_ref(base_cte2_schema.field(0)),
+                col_ref(base_cte2_schema.field(1)),
+            ],
             schema: base_cte2_schema.with_qualifier("cw"),
         }),
     };
@@ -1555,7 +1562,8 @@ fn right_deep_left_semi_chain_stays_linear() {
         Schema::new(vec![
             Field::new("k", DataType::Date32, true),
             Field::new("b", DataType::Date32, true),
-        ]),
+        ])
+        .with_global_ids(),
     ));
     let k_field = kb_scan.schema_ref().field(0).clone();
     let b_field = kb_scan.schema_ref().field(1).clone();
@@ -1566,7 +1574,7 @@ fn right_deep_left_semi_chain_stays_linear() {
             .and(col_ref(&k_field).lte(lit(ScalarValue::Date32(100)))),
     );
     let kb_schema = base_kb.schema();
-    let x_field = Field::new("x", DataType::Date32, true);
+    let x_field = Field::new("x", DataType::Date32, true).with_id(goose_ir::next_column_id());
     for id in 1..=250u64 {
         let inner_id = 10_000 + id;
         let filtered_ref = filter(

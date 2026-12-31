@@ -355,12 +355,12 @@ fn distinct_of_no_columns_keeps_an_empty_input_empty() {
         }
     ));
     assert!(!distinct.is_distinct_aggregate());
-    let input = LogicalPlan::empty(Schema::new(vec![int("a")]));
+    let input = LogicalPlan::empty(Schema::new(vec![int("a").with_id(ColumnId(1))]));
     let distinct = LogicalPlan::distinct(input.clone());
     assert_eq!(distinct.as_distinct_input(), Some(&input));
     assert!(input.is_empty_values() && !LogicalPlan::one_row().is_empty_values());
 
-    let mut scan = TableScanSpec::new("t", Schema::new(vec![int("a")]));
+    let mut scan = TableScanSpec::new("t", Schema::new(vec![int("a").with_id(ColumnId(1))]));
     assert_eq!(
         scan.projected_schema().field(0).qualifier.as_deref(),
         Some("t")
@@ -372,8 +372,11 @@ fn distinct_of_no_columns_keeps_an_empty_input_empty() {
 
 #[test]
 fn scan_bounds_hold_for_every_arm() {
-    let schema = Schema::new(vec![int("a"), Field::new("f", DataType::Float64, false)]);
-    let a = col_typed(None, "a", DataType::Int64);
+    let af = int("a").with_id(ColumnId(1));
+    let ff = Field::new("f", DataType::Float64, false).with_id(ColumnId(2));
+    let schema = Schema::new(vec![af.clone(), ff.clone()]);
+    let a = col_ref(&af);
+    let f = col_ref(&ff);
     let text = |e: Expr| -> Vec<String> {
         scan_bounds(&e, &schema)
             .iter()
@@ -385,10 +388,9 @@ fn scan_bounds_hold_for_every_arm() {
     assert_eq!(text(gt(5).or(eq(2))), ["(a >= 2)"]);
     assert_eq!(text(eq(3).or(eq(7))), ["(a >= 3)", "(a <= 7)"]);
     assert!(text(gt(5)).is_empty());
-    assert!(text(eq(1).or(col("f").eq(lit(1.0_f64)))).is_empty());
+    assert!(text(eq(1).or(f.clone().eq(lit(1.0_f64)))).is_empty());
     assert!(text(eq(1).or(is_null(a.clone()))).is_empty());
     // NaN sorts above every number, so no upper bound may be added.
-    let f = col_typed(None, "f", DataType::Float64);
     assert_eq!(
         text(f.clone().eq(lit(2.0_f64)).or(f.eq(lit(f64::NAN)))),
         ["(f >= 2)"]
@@ -397,8 +399,9 @@ fn scan_bounds_hold_for_every_arm() {
 
 #[test]
 fn certified_bounds_follow_column_lineage() {
+    let a_field = Field::new("a", DataType::Int64, true).with_id(ColumnId(1));
     let values = |rows: &[Option<i64>]| LogicalPlan::Values {
-        schema: Schema::new(vec![Field::new("a", DataType::Int64, true)]),
+        schema: Schema::new(vec![a_field.clone()]),
         rows: rows
             .iter()
             .map(|v| vec![v.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64)])
@@ -417,7 +420,7 @@ fn certified_bounds_follow_column_lineage() {
 
     let filtered = LogicalPlan::Filter {
         input: Box::new(base.clone()),
-        predicate: col("a").gte(lit(0_i64)),
+        predicate: col_ref(&a_field).gte(lit(0_i64)),
     };
     assert_eq!(bound(&filtered, 0), integer(0, 3));
 
@@ -432,12 +435,13 @@ fn certified_bounds_follow_column_lineage() {
     };
     assert_eq!(bound(&unbounded, 0), None);
 
+    let ca = col_ref(&a_field);
     let counts = LogicalPlan::Aggregate {
         default_groups: vec![],
         input: Box::new(base.clone()),
-        group_exprs: vec![col("a")],
+        group_exprs: vec![ca.clone()],
         grouping_sets: vec![],
-        aggr_exprs: vec![count_star(), min(col("a")), sum(col("a"))],
+        aggr_exprs: vec![count_star(), min(ca.clone()), sum(ca)],
         schema: Schema::new(vec![int("a"), int("n"), int("m"), int("s")]),
     };
     assert_eq!(bound(&counts, 0), integer(-2, 3));

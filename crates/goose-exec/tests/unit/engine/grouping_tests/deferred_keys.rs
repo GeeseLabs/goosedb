@@ -139,18 +139,22 @@ fn defer_build_keys_verifies_uniqueness_when_structurally_eligible() {
     let build_schema = Schema::new(vec![
         Field::new("o_orderkey", DataType::Int64, false),
         Field::new("c_name", DataType::Utf8, false),
-    ]);
+    ])
+    .with_global_ids();
 
     let make_case = |keys: &[i64]| {
         let table = build_sparse_int64_join(build_schema.clone(), keys, names.clone());
-        let probe_schema = Schema::new(vec![Field::new("l_orderkey", DataType::Int64, false)]);
+        let probe_schema =
+            Schema::new(vec![Field::new("l_orderkey", DataType::Int64, false)]).with_global_ids();
         let join_out_schema = Arc::new(Schema::new(vec![
-            Field::new("l_orderkey", DataType::Int64, false),
-            Field::new("c_name", DataType::Utf8, false),
+            probe_schema.field(0).clone(),
+            build_schema.field(1).clone(),
         ]));
+        let l_orderkey = goose_ir::col_ref(probe_schema.field(0));
+        let c_name = goose_ir::col_ref(build_schema.field(1));
         let mut steps = vec![StreamStep::HashJoinProbe {
             table: Arc::clone(&table),
-            probe_keys: vec![col("l_orderkey")].into(),
+            probe_keys: vec![l_orderkey.clone()].into(),
             residual_filter: None,
             probe_schema,
             output_schema: Arc::clone(&join_out_schema),
@@ -174,7 +178,7 @@ fn defer_build_keys_verifies_uniqueness_when_structurally_eligible() {
         let req = GroupingRequest {
             plan: None,
             input: &input_plan,
-            group_exprs: vec![col("l_orderkey"), col("c_name")],
+            group_exprs: vec![l_orderkey, c_name],
             aggr_exprs: &[],
             mode: HashAggMode::Single,
             schema: &agg_schema,

@@ -15,7 +15,6 @@
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::TableScanSpec;
-use goose_ir::col;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -36,10 +35,10 @@ fn integer_group_sums_use_the_full_source_bound() {
 #[test]
 fn grouped_decimal_projections_preserve_intermediate_overflow() {
     let ty = DataType::Decimal(38, 2);
-    let schema = Schema::new(vec![Field::new("quantity", ty.clone(), true)]);
-    let sum = goose_ir::col_typed(None, "quantity", ty.clone());
+    let schema = Schema::new(vec![Field::new("quantity", ty.clone(), true)]).with_global_ids();
+    let sum = goose_ir::col_ref(schema.field(0));
     let half = Expr::Literal(ScalarValue::Decimal128(-5, 1, 1));
-    let times_half = sum * half;
+    let times_half = sum.clone() * half;
     let bound = sum_bound(&DataType::Decimal(15, 2), &ty, 6_000_000).unwrap();
     let NumericBound::Decimal(max_abs, _) = bound else {
         unreachable!()
@@ -58,8 +57,7 @@ fn grouped_decimal_projections_preserve_intermediate_overflow() {
 
     let almost_full = sum_bound(&ty, &ty, 1).unwrap();
     assert!(sum_bound(&ty, &ty, 2).is_none());
-    let compare =
-        goose_ir::col_typed(None, "quantity", DataType::Decimal(38, 2)).gt(times_half.clone());
+    let compare = sum.gt(times_half.clone());
     let groups = |bound| GroupedColumns {
         names: HashMap::new(),
         targets: HashMap::new(),
@@ -80,12 +78,13 @@ fn grouped_decimal_projections_preserve_intermediate_overflow() {
 #[test]
 fn grouped_decimal_sum_uses_scan_bound_through_total_filters_and_projections() {
     let ty = DataType::Decimal(15, 2);
-    let key = col("k");
-    let measure = goose_ir::col_typed(None, "q", ty.clone());
     let schema = Schema::new(vec![
         Field::new("k", DataType::Int32, true),
         Field::new("q", ty.clone(), true),
-    ]);
+    ])
+    .with_global_ids();
+    let key = goose_ir::col_ref(schema.field(0));
+    let measure = goose_ir::col_ref(schema.field(1));
     let batch = RowVector::new(
         Arc::new(schema.clone()),
         vec![
@@ -129,22 +128,25 @@ fn grouped_decimal_sum_uses_scan_bound_through_total_filters_and_projections() {
             &catalog,
         )
     };
+    let grouped_schema = Schema::new(vec![
+        Field::new("bucket", DataType::Int32, true),
+        Field::new("total", DataType::Decimal(38, 2), true),
+    ])
+    .with_global_ids();
+    let bucket_col = goose_ir::col_ref(grouped_schema.field(0));
     let grouped = PhysicalPlan::HashAgg {
         input: Box::new(project(measure.clone())),
         mode: HashAggMode::Single,
         group_exprs: vec![key.clone()],
         aggr_exprs: vec![goose_ir::sum(measure.clone())],
-        schema: Schema::new(vec![
-            Field::new("bucket", DataType::Int32, true),
-            Field::new("total", DataType::Decimal(38, 2), true),
-        ]),
+        schema: grouped_schema,
         default_key_positions: vec![],
         default_groups: vec![],
     };
     let mut renamed = PhysicalPlan::Project {
-        schema: Schema::new(vec![Field::new("alias", DataType::Int32, true)]),
+        schema: Schema::new(vec![Field::new("alias", DataType::Int32, true)]).with_global_ids(),
         input: Box::new(grouped.clone()),
-        exprs: vec![col("bucket")],
+        exprs: vec![bucket_col],
     };
     assert_eq!(
         sibling_column(&renamed, 0, &catalog).as_deref(),
@@ -190,11 +192,17 @@ fn membership_target_crosses_only_equal_inner_keys_to_the_probe_spine() {
     let fact = Schema::new(vec![
         Field::new("f_key", DataType::Int64, true),
         Field::new("f_narrow", DataType::Int32, true),
-    ]);
+    ])
+    .with_global_ids();
     let dim = Schema::new(vec![
         Field::new("d_key", DataType::Int64, true),
         Field::new("d_wide", DataType::Int64, true),
-    ]);
+    ])
+    .with_global_ids();
+    let f_key = goose_ir::col_ref(fact.field(0));
+    let f_narrow = goose_ir::col_ref(fact.field(1));
+    let d_key = goose_ir::col_ref(dim.field(0));
+    let d_wide = goose_ir::col_ref(dim.field(1));
     let scan = |name: &str, schema: &Schema| {
         Box::new(PhysicalPlan::Scan {
             spec: TableScanSpec::new(name, schema.clone()),
@@ -215,28 +223,20 @@ fn membership_target_crosses_only_equal_inner_keys_to_the_probe_spine() {
     };
     let catalog = HashMap::new();
     let target = |plan: &PhysicalPlan, slot| membership_target_column(plan, slot, &catalog);
-    let keyed = join(JoinType::Inner, vec![(col("f_key"), col("d_key"))], None);
+    let keyed = join(JoinType::Inner, vec![(f_key.clone(), d_key.clone())], None);
     // A build key maps to its probe peer; another build column has no peer.
     assert_eq!(target(&keyed, 2).as_deref(), Some("f_key"));
     assert_eq!(target(&keyed, 0).as_deref(), Some("f_key"));
     assert!(target(&keyed, 3).is_none());
     // Unequal key types, a preserved build side, or a fallible residual stop the walk.
-    let widened = join(
-        JoinType::Inner,
-        vec![(col("f_narrow"), col("d_wide"))],
-        None,
-    );
+    let widened = join(JoinType::Inner, vec![(f_narrow, d_wide.clone())], None);
     assert!(target(&widened, 3).is_none());
-    let full = join(JoinType::Full, vec![(col("f_key"), col("d_key"))], None);
+    let full = join(JoinType::Full, vec![(f_key.clone(), d_key.clone())], None);
     assert!(target(&full, 0).is_none() && target(&full, 2).is_none());
     let fallible = join(
         JoinType::Inner,
-        vec![(col("f_key"), col("d_key"))],
-        Some(
-            goose_ir::col_typed(None, "f_key", DataType::Int64)
-                .div(goose_ir::col_typed(None, "d_wide", DataType::Int64))
-                .gt(goose_ir::lit(ScalarValue::Int64(0))),
-        ),
+        vec![(f_key.clone(), d_key)],
+        Some(f_key.div(d_wide).gt(goose_ir::lit(ScalarValue::Int64(0)))),
     );
     assert!(target(&fallible, 2).is_none());
     let limited = PhysicalPlan::Limit {
@@ -249,25 +249,29 @@ fn membership_target_crosses_only_equal_inner_keys_to_the_probe_spine() {
 
 #[test]
 fn union_routes_only_passthrough_keys_and_stops_at_membership_barriers() {
-    let schema = Schema::new(vec![Field::new("raw", DataType::Int32, true)]);
+    let schema = Schema::new(vec![Field::new("raw", DataType::Int32, true)]).with_global_ids();
+    let raw = goose_ir::col_ref(schema.field(0));
     let scan = PhysicalPlan::Scan {
         spec: TableScanSpec::new("t", schema.clone()),
     };
-    let output = Schema::new(vec![Field::new("alias", DataType::Int32, true)]);
+    let output = Schema::new(vec![Field::new("alias", DataType::Int32, true)]).with_global_ids();
     let project = |e| PhysicalPlan::Project {
         input: Box::new(scan.clone()),
         exprs: vec![e],
         schema: output.clone(),
     };
-    assert_eq!(destination(&project(col("raw")), 0).as_deref(), Some("raw"));
-    assert!(destination(&project(goose_ir::cast(col("raw"), DataType::Int64)), 0).is_none());
     assert_eq!(
-        equality_column(&goose_ir::cast(col("raw"), DataType::Int64), &schema),
+        destination(&project(raw.clone()), 0).as_deref(),
+        Some("raw")
+    );
+    assert!(destination(&project(goose_ir::cast(raw.clone(), DataType::Int64)), 0).is_none());
+    assert_eq!(
+        equality_column(&goose_ir::cast(raw.clone(), DataType::Int64), &schema),
         Some(0)
     );
     for ty in [DataType::Int16, DataType::UInt64, DataType::Float64] {
         assert_eq!(
-            equality_column(&goose_ir::cast(col("raw"), ty), &schema),
+            equality_column(&goose_ir::cast(raw.clone(), ty), &schema),
             None
         );
     }
@@ -276,7 +280,7 @@ fn union_routes_only_passthrough_keys_and_stops_at_membership_barriers() {
         left: Box::new(scan.clone()),
         right: Box::new(scan.clone()),
         schema: schema.clone(),
-        on: vec![(col("raw"), col("raw"))],
+        on: vec![(raw.clone(), raw.clone())],
         join_type: ty,
         filter: None,
         null_equals_null: Vec::new(),

@@ -777,8 +777,13 @@ fn stacked_interval_filters_reduce_to_the_tightest_bound_or_empty() {
 
 #[test]
 fn singleton_range_keeps_its_qualified_slot() {
-    let field = |q: &str| Field::new("x", DataType::Int64, false).with_qualifier(q);
-    let x = goose_ir::qualified_col("r", "x");
+    let left = Field::new("x", DataType::Int64, false)
+        .with_qualifier("l")
+        .with_id(goose_ir::next_column_id());
+    let right = Field::new("x", DataType::Int64, false)
+        .with_qualifier("r")
+        .with_id(goose_ir::next_column_id());
+    let x = col_ref(&right);
     let pred = x.clone().gte(lit(3i64)).and(x.clone().lte(lit(3i64)));
     let over = |fields| {
         canon_and_verify_plan(filter(
@@ -787,10 +792,10 @@ fn singleton_range_keeps_its_qualified_slot() {
         ))
     };
     assert_eq!(
-        *filter_predicate(&over(vec![field("l"), field("r")])),
+        *filter_predicate(&over(vec![left, right.clone()])),
         x.eq(lit(3i64))
     );
-    assert_eq!(*filter_predicate(&over(vec![field("r"), field("r")])), pred);
+    assert_eq!(*filter_predicate(&over(vec![right.clone(), right])), pred);
 }
 
 #[test]

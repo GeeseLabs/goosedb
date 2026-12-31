@@ -137,7 +137,7 @@ mod tests {
 
     #[test]
     fn source_frequencies_cover_distinct_in_list_members_and_null_truth() {
-        let field = Field::new("k", DataType::Int64, true);
+        let field = Field::new("k", DataType::Int64, true).with_id(next_column_id());
         let schema = Schema::new(vec![field.clone()]);
         let filter = |negated| Expr::InList {
             expr: Box::new(col_ref(&field)),
@@ -188,8 +188,11 @@ mod tests {
 
     #[test]
     fn overlapping_closed_ranges_preserve_exact_endpoints_and_column_identity() {
-        let field = Field::new("k", DataType::Decimal(16, 2), true);
-        let schema = Schema::new(vec![field.clone(), Field::new("x", DataType::Int64, true)]);
+        let field = Field::new("k", DataType::Decimal(16, 2), true).with_id(next_column_id());
+        let schema = Schema::new(vec![
+            field.clone(),
+            Field::new("x", DataType::Int64, true).with_id(next_column_id()),
+        ]);
         let k = col_ref(&field);
         let between = |key: &Expr, lo, hi| Expr::Between {
             expr: Box::new(key.clone()),
@@ -226,7 +229,7 @@ mod tests {
 
     #[test]
     fn intersects_stacked_bounds_and_unions_disjoint_ranges_with_nulls() {
-        let field = Field::new("k", DataType::Int64, true);
+        let field = Field::new("k", DataType::Int64, true).with_id(next_column_id());
         let col = col_ref(&field);
         let formats = |n| Expr::Literal(ScalarValue::Int64(n));
         let est = |filters: &[Expr]| {
@@ -271,7 +274,7 @@ mod tests {
 
     #[test]
     fn retains_discrete_point_mass_at_uint64_limit() {
-        let field = Field::new("k", DataType::UInt64, false);
+        let field = Field::new("k", DataType::UInt64, false).with_id(next_column_id());
         let col = col_ref(&field);
         let lit = |n| Expr::Literal(ScalarValue::UInt64(n));
         let pred = [col.clone().gt(lit(u64::MAX - 1)), col.lte(lit(u64::MAX))];
@@ -287,7 +290,7 @@ mod tests {
 
     #[test]
     fn float_extrema_and_long_string_prefixes_are_bounded() {
-        let floating = Field::new("f", DataType::Float64, false);
+        let floating = Field::new("f", DataType::Float64, false).with_id(next_column_id());
         let filters = [col_ref(&floating).lt(Expr::Literal(ScalarValue::Float64(0.0)))];
         for (lo, hi) in [(-f64::MAX, f64::MAX), (f64::NEG_INFINITY, f64::INFINITY)] {
             let est = estimate(
@@ -299,7 +302,7 @@ mod tests {
             );
             assert_eq!(est, 0.5);
         }
-        let text = Field::new("s", DataType::Utf8, false);
+        let text = Field::new("s", DataType::Utf8, false).with_id(next_column_id());
         let val = |tail| ScalarValue::Utf8(format!("prefix-shared-by-every-key-{tail}"));
         let filter = col_ref(&text).lt(Expr::Literal(val("m")));
         let est = estimate(&[filter], &text, val("a"), val("z"), 0);

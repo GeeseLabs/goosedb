@@ -419,12 +419,19 @@ fn distinct_evaluate_into_deduplicates_shared_string_slabs() {
 fn distinct_ordered_and_two_argument_aggregates_match_after_replay() {
     use goose_ir::SortExpr;
 
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("x", DataType::Utf8, true),
-        Field::new("y", DataType::Int64, true),
-        Field::new("z", DataType::Float64, true),
-        Field::new("w", DataType::Int64, true),
-    ]));
+    let schema = Arc::new(
+        Schema::new(vec![
+            Field::new("x", DataType::Utf8, true),
+            Field::new("y", DataType::Int64, true),
+            Field::new("z", DataType::Float64, true),
+            Field::new("w", DataType::Int64, true),
+        ])
+        .with_global_ids(),
+    );
+    let x = goose_ir::col_ref(schema.field(0));
+    let y = goose_ir::col_ref(schema.field(1));
+    let z = goose_ir::col_ref(schema.field(2));
+    let w = goose_ir::col_ref(schema.field(3));
     let xs = ["b", "a", "", "b", "c", "a", "", "c"];
     let ys = [2i64, 1, 5, 2, 3, 0, 7, 3];
     let zs = [4.0, 2.0, 10.0, 4.0, 6.5, 1.0, 14.0, 6.5];
@@ -451,7 +458,7 @@ fn distinct_ordered_and_two_argument_aggregates_match_after_replay() {
         ],
     )
     .unwrap();
-    let by_x = || vec![SortExpr::new(col("x"), true, false)];
+    let by_x = || vec![SortExpr::new(x.clone(), true, false)];
     let distinct = |func, args: Vec<Expr>, order_by, data_type| Expr::Aggregate {
         func,
         args,
@@ -464,42 +471,42 @@ fn distinct_ordered_and_two_argument_aggregates_match_after_replay() {
     };
     let separator = goose_ir::lit(ScalarValue::Utf8(" | ".into()));
     let aggs = [
-        distinct(AggFunc::ArrayAgg, vec![col("x")], by_x(), DataType::Variant),
+        distinct(
+            AggFunc::ArrayAgg,
+            vec![x.clone()],
+            by_x(),
+            DataType::Variant,
+        ),
         distinct(
             AggFunc::StringAgg,
-            vec![col("x"), separator.clone()],
+            vec![x.clone(), separator.clone()],
             by_x(),
             DataType::Utf8,
         ),
         distinct(
             AggFunc::StringAgg,
-            vec![col("x"), separator],
+            vec![x.clone(), separator],
             vec![],
             DataType::Utf8,
         ),
-        distinct(AggFunc::ArrayAgg, vec![col("x")], vec![], DataType::Variant),
+        distinct(
+            AggFunc::ArrayAgg,
+            vec![x.clone()],
+            vec![],
+            DataType::Variant,
+        ),
         distinct(
             AggFunc::ArgMin,
-            vec![col("x"), col("y")],
+            vec![x.clone(), y.clone()],
             vec![],
             DataType::Utf8,
         ),
-        distinct(
-            AggFunc::ArgMax,
-            vec![col("x"), col("y")],
-            vec![],
-            DataType::Utf8,
-        ),
-        distinct(
-            AggFunc::Corr,
-            vec![col("y"), col("z")],
-            vec![],
-            DataType::Float64,
-        ),
-        distinct(AggFunc::Median, vec![col("w")], vec![], DataType::Float64),
+        distinct(AggFunc::ArgMax, vec![x, y.clone()], vec![], DataType::Utf8),
+        distinct(AggFunc::Corr, vec![y, z], vec![], DataType::Float64),
+        distinct(AggFunc::Median, vec![w.clone()], vec![], DataType::Float64),
         distinct(
             AggFunc::PercentileCont,
-            vec![col("w"), Expr::Literal(ScalarValue::Float64(0.5))],
+            vec![w, Expr::Literal(ScalarValue::Float64(0.5))],
             vec![],
             DataType::Float64,
         ),
@@ -598,10 +605,14 @@ fn distinct_ordered_and_two_argument_aggregates_match_after_replay() {
     // An ORDER BY key outside the argument list has no single position per value.
     let ambiguous = Expr::Aggregate {
         func: AggFunc::ArrayAgg,
-        args: vec![col("x")],
+        args: vec![goose_ir::col_ref(schema.field(0))],
         distinct: true,
         filter: None,
-        order_by: vec![SortExpr::new(col("y"), true, false)],
+        order_by: vec![SortExpr::new(
+            goose_ir::col_ref(schema.field(1)),
+            true,
+            false,
+        )],
         data_type: DataType::Variant,
         ignore_nulls: false,
         limit: None,

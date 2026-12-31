@@ -386,11 +386,13 @@ fn empty_joins_preserve_errors_and_preserved_rows() {
 }
 
 #[test]
-fn union_alignment_preserves_idless_output_qualifier() {
+fn union_alignment_preserves_output_qualifier() {
     let branch = Schema::new(vec![
-        Field::new("x", DataType::Int64, true).with_qualifier("b"),
+        Field::new("x", DataType::Int64, true)
+            .with_qualifier("b")
+            .with_id(goose_ir::next_column_id()),
     ]);
-    let schema = branch.with_qualifier("u");
+    let schema = branch.with_qualifier("u").with_global_ids();
     let union = LogicalPlan::Union {
         inputs: vec![
             empty(schema.clone()),

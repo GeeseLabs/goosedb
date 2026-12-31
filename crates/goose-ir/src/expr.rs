@@ -161,37 +161,6 @@ pub enum Expr {
     },
 }
 
-fn col_identity_eq(
-    ida: ColumnId,
-    qa: &Option<String>,
-    na: &str,
-    idb: ColumnId,
-    qb: &Option<String>,
-    nb: &str,
-) -> bool {
-    if ida.is_bound() || idb.is_bound() {
-        ida == idb
-    } else {
-        qa == qb && na == nb
-    }
-}
-
-fn col_identity_hash<H: Hasher>(
-    id: ColumnId,
-    qualifier: &Option<String>,
-    name: &str,
-    state: &mut H,
-) {
-    if id.is_bound() {
-        1u8.hash(state);
-        id.hash(state);
-    } else {
-        0u8.hash(state);
-        qualifier.hash(state);
-        name.hash(state);
-    }
-}
-
 // Generate an exhaustive field-wise clone while preserving stack growth on recursive edges.
 macro_rules! impl_node_clone {
     ($ty:ident; $($tuple:ident),*; $($variant:ident { $($field:ident),+ }),*) => {
@@ -293,6 +262,31 @@ macro_rules! for_each_expr_identity_variant {
     };
 }
 
+#[inline]
+fn col_id_eq(
+    a_id: ColumnId,
+    a_qual: &Option<String>,
+    a_name: &str,
+    b_id: ColumnId,
+    b_qual: &Option<String>,
+    b_name: &str,
+) -> bool {
+    if a_id.is_bound() || b_id.is_bound() {
+        a_id == b_id
+    } else {
+        a_qual == b_qual && a_name == b_name
+    }
+}
+
+#[inline]
+fn col_id_hash<H: Hasher>(id: ColumnId, qual: &Option<String>, name: &str, state: &mut H) {
+    id.hash(state);
+    if !id.is_bound() {
+        qual.hash(state);
+        name.hash(state);
+    }
+}
+
 macro_rules! impl_expr_identity {
     ($($tuple:ident),*; $($variant:ident { $($field:ident),+ } $(ignoring $cached:ident)?),*) => {
         impl PartialEq for Expr {
@@ -300,11 +294,11 @@ macro_rules! impl_expr_identity {
             fn eq(&self, other: &Self) -> bool {
                 match self {
                     Self::Column { id, qualifier, name, .. } => matches!(other,
-                        Self::Column { id: other_id, qualifier: q, name: n, .. }
-                            if col_identity_eq(*id, qualifier, name, *other_id, q, n)),
+                        Self::Column { id: other_id, qualifier: oq, name: on, .. }
+                            if col_id_eq(*id, qualifier, name, *other_id, oq, on)),
                     Self::OuterColumn { id, qualifier, name, depth, .. } => matches!(other,
-                        Self::OuterColumn { id: other_id, qualifier: q, name: n, depth: d, .. }
-                            if depth == d && col_identity_eq(*id, qualifier, name, *other_id, q, n)),
+                        Self::OuterColumn { id: other_id, qualifier: oq, name: on, depth: d, .. }
+                            if depth == d && col_id_eq(*id, qualifier, name, *other_id, oq, on)),
                     Self::Literal(left) => matches!(other,
                         Self::Literal(right) if left.bitwise_eq(right)),
                     $(Self::$tuple(left) => matches!(other, Self::$tuple(right) if left == right),)*
@@ -322,9 +316,11 @@ macro_rules! impl_expr_identity {
             fn hash<H: Hasher>(&self, state: &mut H) {
                 std::mem::discriminant(self).hash(state);
                 match self {
-                    Self::Column { id, qualifier, name, .. } => col_identity_hash(*id, qualifier, name, state),
+                    Self::Column { id, qualifier, name, .. } => {
+                        col_id_hash(*id, qualifier, name, state);
+                    }
                     Self::OuterColumn { id, qualifier, name, depth, .. } => {
-                        col_identity_hash(*id, qualifier, name, state);
+                        col_id_hash(*id, qualifier, name, state);
                         depth.hash(state);
                     }
                     Self::Literal(value) => value.bitwise_hash(state),
@@ -840,18 +836,10 @@ impl Expr {
             self.data_type(schema)?,
             self.nullable(schema),
         );
-        if let Expr::Column {
-            id,
-            qualifier,
-            name,
-            ..
-        } = self
+        if let Expr::Column { id, .. } = self
+            && id.is_bound()
         {
-            if id.is_bound() {
-                field = field.with_id(*id);
-            } else if let Some(idx) = schema.index_of_column(qualifier.as_deref(), name) {
-                field = field.with_id(schema.field(idx).id);
-            }
+            field = field.with_id(*id);
         }
         Ok(field)
     }

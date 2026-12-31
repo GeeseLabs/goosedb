@@ -1626,7 +1626,11 @@ fn selective_side_join_reduces_a_filtered_product() {
     let a = scan("a", &["ak", "ax"]);
     let b = scan("b", &["bk"]);
     let c = scan("c", &["ct"]);
-    let predicate = col("ax").lt(col("ct"));
+    let ak = col_ref(a.schema().field(0));
+    let ax = col_ref(a.schema().field(1));
+    let bk = col_ref(b.schema().field(0));
+    let ct = col_ref(c.schema().field(0));
+    let predicate = ax.lt(ct);
     let ac = filter(
         join(a.clone(), c.clone(), JoinType::Cross, vec![], None),
         predicate.clone(),
@@ -1642,8 +1646,8 @@ fn selective_side_join_reduces_a_filtered_product() {
         cost(&ac).rows.est_rows,
         100_000_000. * estimate_predicate_selectivity(&predicate)
     );
-    assert_eq!(join_domain(&ac, &col("ak"), Some(&stats), &ctes), Some(n));
-    let on = vec![(col("ak"), col("bk"))];
+    assert_eq!(join_domain(&ac, &ak, Some(&stats), &ctes), Some(n));
+    let on = vec![(ak, bk)];
     let root = inner_join(ac, b.clone(), on.clone());
     let trace = RefCell::new(JoinTrace::default());
     let (out, changed) = JoinReorder::LOCAL

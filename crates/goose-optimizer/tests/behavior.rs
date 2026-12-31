@@ -20,7 +20,6 @@ use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_ir::col;
 use goose_ir::col_ref;
 use goose_ir::lit;
 use goose_optimizer::OptimizerRule;
@@ -31,16 +30,18 @@ fn filtered_scalar_join(rows: usize) -> LogicalPlan {
         schema: Schema::new(vec![
             Field::new("k", DataType::Int64, false),
             Field::new("m", DataType::Boolean, false),
-        ]),
+        ])
+        .with_global_ids(),
         rows: vec![vec![ScalarValue::Int64(1), ScalarValue::Boolean(false)]],
     };
     let right = LogicalPlan::Values {
-        schema: Schema::new(vec![Field::new("v", DataType::Boolean, false)]),
+        schema: Schema::new(vec![Field::new("v", DataType::Boolean, false)]).with_global_ids(),
         rows: vec![vec![ScalarValue::Boolean(true)]; rows],
     };
     let result = Field::new("m", DataType::Boolean, true).with_id(ColumnId(17));
     let mut schema = left.schema();
     schema.fields.push(result.clone());
+    let left_k = col_ref(left.schema().field(0));
     let join = LogicalPlan::Join {
         left: Box::new(left),
         right: Box::new(LogicalPlan::CteRef {
@@ -59,7 +60,7 @@ fn filtered_scalar_join(rows: usize) -> LogicalPlan {
         }],
         body: Box::new(LogicalPlan::Filter {
             input: Box::new(join),
-            predicate: col("k").eq(lit(1i64)).and(col_ref(&result)),
+            predicate: left_k.eq(lit(1i64)).and(col_ref(&result)),
         }),
     }
 }
@@ -80,7 +81,7 @@ fn one_row_cte_allows_only_the_probe_filter_below_a_scalar_join() {
     };
     assert!(
         matches!(left.as_ref(), LogicalPlan::Filter { predicate, .. }
-        if *predicate == col("k").eq(lit(1i64)))
+        if *predicate == col_ref(left.schema().field(0)).eq(lit(1i64)))
     );
 }
 

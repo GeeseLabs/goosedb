@@ -28,7 +28,9 @@ use goose_optimizer::rules::LimitPushdown;
 fn scan(name: &str) -> LogicalPlan {
     LogicalPlan::TableScan(TableScanSpec::new(
         name,
-        Schema::new(vec![Field::new(name, DataType::Utf8, true)]),
+        Schema::new(vec![
+            Field::new(name, DataType::Utf8, true).with_id(goose_ir::next_column_id()),
+        ]),
     ))
 }
 
@@ -62,8 +64,8 @@ fn union_order_is_positional_saturating_and_stable() {
         schema: scan("v").schema(),
     };
     let sort = LogicalPlan::Sort {
-        input: Box::new(union),
-        exprs: vec![SortExpr::new(col("v"), false, true)],
+        input: Box::new(union.clone()),
+        exprs: vec![SortExpr::new(col_ref(union.schema().field(0)), false, true)],
     };
     let (plan, changed) = LimitPushdown.optimize(page(sort, usize::MAX)).unwrap();
     assert!(changed);
@@ -116,10 +118,15 @@ fn distinct_unions_and_unresolved_sort_keys_stay_global() {
         if !all {
             assert!(!LimitPushdown.optimize(page(union.clone(), 0)).unwrap().1);
         }
+        let key_expr = if key == "v" {
+            col_ref(union.schema().field(0))
+        } else {
+            col(key)
+        };
         let plan = page(
             LogicalPlan::Sort {
                 input: Box::new(union),
-                exprs: vec![SortExpr::new(col(key), true, false)],
+                exprs: vec![SortExpr::new(key_expr, true, false)],
             },
             0,
         );
@@ -149,8 +156,8 @@ fn nested_union_bounds_reach_every_leaf_in_one_pass() {
     for ordered in [false, true] {
         let input = if ordered {
             LogicalPlan::Sort {
+                exprs: vec![SortExpr::new(col_ref(tree.schema().field(0)), true, false)],
                 input: Box::new(tree.clone()),
-                exprs: vec![SortExpr::new(col("v"), true, false)],
             }
         } else {
             tree.clone()

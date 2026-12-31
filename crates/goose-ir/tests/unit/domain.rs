@@ -332,8 +332,23 @@ mod tests {
             )
         };
 
-        // Unbound and bound CAST(day AS Int64) BETWEEN 58 AND 73 resolve to exact Int32 [58, 73].
-        for day_expr in [col("day"), col_ref(&day)] {
+        // Unbound column refs do not resolve; bound CAST(day AS Int64) BETWEEN 58 AND 73
+        // resolves to exact Int32 [58, 73].
+        let unbound_between = Expr::Between {
+            expr: Box::new(Expr::Cast {
+                expr: Box::new(col("day")),
+                data_type: DataType::Int64,
+            }),
+            low: Box::new(lit(58_i64)),
+            high: Box::new(lit(73_i64)),
+            negated: false,
+        };
+        assert_eq!(
+            ProvenDomain::from_predicate(&unbound_between, &schema),
+            None
+        );
+        {
+            let day_expr = col_ref(&day);
             let widened = Expr::Cast {
                 expr: Box::new(day_expr),
                 data_type: DataType::Int64,

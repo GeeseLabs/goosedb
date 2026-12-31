@@ -18,7 +18,6 @@ use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
-use goose_ir::qualified_col;
 use goose_optimizer::OptimizerRule;
 use goose_optimizer::rules::CommonSubplans;
 use goose_optimizer::test_utils::bindings::canonical;
@@ -79,16 +78,21 @@ fn self_join_qualifiers_cannot_share_the_wrong_side() {
     let scan = |name: &str| {
         LogicalPlan::TableScan(TableScanSpec::new(
             name,
-            Schema::new(vec![Field::new("id", DataType::Int64, true)]),
+            Schema::new(vec![
+                Field::new("id", DataType::Int64, true).with_id(goose_ir::next_column_id()),
+            ]),
         ))
     };
     let (left, right) = (scan("d1"), scan("d2"));
     let schema = left.schema().merge(&right.schema());
     let p = LogicalPlan::Join {
-        left: Box::new(left),
-        right: Box::new(right),
+        left: Box::new(left.clone()),
+        right: Box::new(right.clone()),
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        condition: Some(qualified_col("d1", "id").eq(qualified_col("d2", "id"))),
+        condition: Some(
+            goose_ir::col_ref(left.schema().field(0))
+                .eq(goose_ir::col_ref(right.schema().field(0))),
+        ),
         schema,
     };
     assert!(canonical(&p).is_some());

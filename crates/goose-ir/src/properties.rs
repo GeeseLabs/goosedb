@@ -63,6 +63,7 @@ pub use slot::equal_key_slots;
 pub use slot::equal_slots;
 pub use slot::expression_constant;
 pub use slot::is_substitutable_eq_type;
+pub use slot::physical_column_slot;
 pub use slot::physical_cte_replay_slots;
 pub use slot::projected_slots;
 pub use slot::resolved_col_ref;
@@ -599,17 +600,11 @@ pub mod test_utils {
     use crate::properties::LogicalProperties;
     use crate::properties::NumericBound;
     use crate::properties::Schema;
-    use crate::properties::SchemaSlotIndex;
     use crate::properties::bounds;
 
     std::thread_local! {
         pub static TEST_EQUIVALENCE_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub static TEST_DERIVE_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-
-    pub fn index_sizes(index: &SchemaSlotIndex<'_>) -> (usize, usize) {
-        let names = index.name_index();
-        (names.by_name.len(), names.by_qualified.len())
     }
 
     pub fn project(

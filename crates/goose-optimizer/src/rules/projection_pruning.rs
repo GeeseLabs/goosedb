@@ -327,34 +327,13 @@ fn add_required_keys<'a>(
     keys: &mut HashSet<ColumnId>,
     expressions: impl IntoIterator<Item = &'a Expr>,
 ) {
-    let mut all_bound: Option<bool> = None;
-    let mut index = None;
     for expr in expressions {
         expr.any_expr(&mut |node| {
             match node {
-                Expr::Column {
-                    id,
-                    qualifier,
-                    name,
-                    ..
-                } => {
-                    if id.is_bound()
-                        && *all_bound.get_or_insert_with(|| {
-                            count_fields(schema.len());
-                            schema.fields.iter().all(|f| f.column_id().is_bound())
-                        })
-                    {
-                        count_fields(1);
+                Expr::Column { id, .. } => {
+                    count_fields(1);
+                    if id.is_bound() {
                         keys.insert(*id);
-                    } else {
-                        let index = index.get_or_insert_with(|| slot_index(schema));
-                        count_fields(1);
-                        let resolved = index
-                            .resolve_column(*id, qualifier.as_deref(), name)
-                            .map_or(*id, |i| schema.field(i).column_id());
-                        if resolved.is_bound() {
-                            keys.insert(resolved);
-                        }
                     }
                 }
                 Expr::ScalarSubquery(p)

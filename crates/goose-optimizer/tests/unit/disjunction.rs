@@ -22,6 +22,7 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
 use goose_ir::col;
+use goose_ir::col_ref;
 use goose_ir::lit;
 use goose_ir::stats::disjunction_arms;
 use goose_ir::stats::scan_bounds;
@@ -101,13 +102,14 @@ fn projected_or_is_idempotent_and_respects_outer_joins() {
 
 #[test]
 fn bounding_boxes_require_every_arm_and_lossless_coercions() {
-    let schema = Schema::new(vec![
-        Field::new("v", DataType::Decimal(7, 2), true),
-        Field::new("i", DataType::Int32, true),
-    ]);
+    let vf = Field::new("v", DataType::Decimal(7, 2), true).with_id(goose_ir::next_column_id());
+    let ifield = Field::new("i", DataType::Int32, true).with_id(goose_ir::next_column_id());
+    let schema = Schema::new(vec![vf.clone(), ifield.clone()]);
+    let cv = col_ref(&vf);
+    let ci = col_ref(&ifield);
     let dec = |v, p, s| Expr::Literal(ScalarValue::Decimal128(v, p, s));
     let in_list = |values| Expr::InList {
-        expr: Box::new(col("v")),
+        expr: Box::new(cv.clone()),
         list: values,
         negated: false,
     };
@@ -120,22 +122,25 @@ fn bounding_boxes_require_every_arm_and_lossless_coercions() {
     assert_eq!(
         bounds,
         vec![
-            col("v").gte(dec(10000, 7, 2)),
-            col("v").lte(dec(15000, 7, 2))
+            cv.clone().gte(dec(10000, 7, 2)),
+            cv.clone().lte(dec(15000, 7, 2))
         ]
     );
     assert!(scan_bounds(&in_list(vec![dec(10001, 6, 3), lit(8i64)]), &schema).is_empty());
-    assert!(scan_bounds(&col("i").lt(lit(4i64)).or(col("v").gt(lit(3i64))), &schema).is_empty());
+    assert!(scan_bounds(&ci.clone().lt(lit(4i64)).or(cv.gt(lit(3i64))), &schema).is_empty());
     assert!(
         scan_bounds(
-            &col("i").lt(lit(i64::MAX)).or(col("i").lt(lit(3i64))),
+            &ci.clone().lt(lit(i64::MAX)).or(ci.clone().lt(lit(3i64))),
             &schema
         )
         .is_empty()
     );
     assert_eq!(
-        scan_bounds(&col("i").lt(lit(4i64)).or(lit(7i64).gt(col("i"))), &schema),
-        vec![col("i").lte(lit(7i32))]
+        scan_bounds(
+            &ci.clone().lt(lit(4i64)).or(lit(7i64).gt(ci.clone())),
+            &schema
+        ),
+        vec![ci.lte(lit(7i32))]
     );
 }
 
@@ -146,19 +151,18 @@ fn fold_chain(left: &Expr, right: &Expr, schema: &Schema) -> Option<Expr> {
 
 #[test]
 fn equality_folding_visits_each_qualified_arm_once() {
-    let schema = Schema::new(
-        ["l", "r"]
-            .map(|q| Field::new("x", DataType::Int64, false).with_qualifier(q))
-            .to_vec(),
-    );
-    let term = |q: &str, v: i64| {
-        goose_ir::col_with_id(goose_ir::ColumnId(17), Some(q.into()), "x", DataType::Int64)
-            .eq(lit(v))
-    };
-    let pred = term("l", 1)
-        .or(term("r", 2))
-        .or(term("l", 3))
-        .or(term("r", 4));
+    let left = Field::new("x", DataType::Int64, false)
+        .with_qualifier("l")
+        .with_id(goose_ir::next_column_id());
+    let right = Field::new("x", DataType::Int64, false)
+        .with_qualifier("r")
+        .with_id(goose_ir::next_column_id());
+    let schema = Schema::new(vec![left.clone(), right.clone()]);
+    let term = |field: &Field, v: i64| col_ref(field).eq(lit(v));
+    let pred = term(&left, 1)
+        .or(term(&right, 2))
+        .or(term(&left, 3))
+        .or(term(&right, 4));
     TEST_EQUALITY_KEYS.with(|c| c.set(0));
     let folded = fold_equalities(pred, &schema);
     assert!(folded.transformed);
@@ -172,8 +176,8 @@ fn equality_folding_visits_each_qualified_arm_once() {
         assert_eq!(slot(expr, &schema), Some(i));
         assert_eq!(list, &[lit(i as i64 + 1), lit(i as i64 + 3)]);
     }
-    let ambiguous = Schema::new(vec![schema.field(0).clone(); 2]);
-    assert!(fold_chain(&term("l", 1), &term("l", 2), &ambiguous).is_none());
+    let ambiguous = Schema::new(vec![left.clone(); 2]);
+    assert!(fold_chain(&term(&left, 1), &term(&left, 2), &ambiguous).is_none());
 }
 
 #[test]

@@ -305,7 +305,6 @@ fn preceding_build_key_fires_with_spill_runtime_and_retains_one_shot_producer_on
     use goose_io::spill::DiskSpillRuntime;
     use goose_ir::BinaryOp;
     use goose_ir::TableScanSpec;
-    use goose_ir::col;
     use goose_vector::IoError;
     use goose_vector::IoMorsel;
     use goose_vector::ScanPlanStats;
@@ -359,20 +358,23 @@ fn preceding_build_key_fires_with_spill_runtime_and_retains_one_shot_producer_on
 
     // Fact (lineitem) -> big_dim (orders, 20K rows with wide pad) -> small_dim (customer, 1K rows
     // filtered to 100).
-    let fact_schema = Arc::new(Schema::new(vec![Field::new(
-        "f_ok",
-        DataType::Int64,
-        false,
-    )]));
-    let orders_schema = Arc::new(Schema::new(vec![
-        Field::new("o_ok", DataType::Int64, false),
-        Field::new("o_ck", DataType::Int64, false),
-        Field::new("o_pad", DataType::Utf8, false),
-    ]));
-    let cust_schema = Arc::new(Schema::new(vec![
-        Field::new("c_ck", DataType::Int64, false),
-        Field::new("c_tag", DataType::Int64, false),
-    ]));
+    let fact_schema =
+        Arc::new(Schema::new(vec![Field::new("f_ok", DataType::Int64, false)]).with_global_ids());
+    let orders_schema = Arc::new(
+        Schema::new(vec![
+            Field::new("o_ok", DataType::Int64, false),
+            Field::new("o_ck", DataType::Int64, false),
+            Field::new("o_pad", DataType::Utf8, false),
+        ])
+        .with_global_ids(),
+    );
+    let cust_schema = Arc::new(
+        Schema::new(vec![
+            Field::new("c_ck", DataType::Int64, false),
+            Field::new("c_tag", DataType::Int64, false),
+        ])
+        .with_global_ids(),
+    );
 
     let fact_rows = 2_000i64;
     let orders_rows = 20_000i64;
@@ -440,23 +442,11 @@ fn preceding_build_key_fires_with_spill_runtime_and_retains_one_shot_producer_on
     )
     .unwrap();
 
-    let join1_schema = Schema::new(vec![
-        Field::new("f_ok", DataType::Int64, false),
-        Field::new("o_ok", DataType::Int64, false),
-        Field::new("o_ck", DataType::Int64, false),
-        Field::new("o_pad", DataType::Utf8, false),
-    ]);
-    let join2_schema = Schema::new(vec![
-        Field::new("f_ok", DataType::Int64, false),
-        Field::new("o_ok", DataType::Int64, false),
-        Field::new("o_ck", DataType::Int64, false),
-        Field::new("o_pad", DataType::Utf8, false),
-        Field::new("c_ck", DataType::Int64, false),
-        Field::new("c_tag", DataType::Int64, false),
-    ]);
+    let join1_schema = fact_schema.merge(&orders_schema);
+    let join2_schema = join1_schema.merge(&cust_schema);
 
     let cust_filter = Expr::BinaryExpr {
-        left: Box::new(col("c_tag")),
+        left: Box::new(goose_ir::col_ref(cust_schema.field(1))),
         op: BinaryOp::Eq,
         right: Box::new(Expr::Literal(ScalarValue::Int64(0))),
         data_type: DataType::Boolean,
@@ -475,7 +465,10 @@ fn preceding_build_key_fires_with_spill_runtime_and_retains_one_shot_producer_on
                 spec: TableScanSpec::new("orders", (*orders_schema).clone()),
             }),
             join_type: JoinType::Inner,
-            on: vec![(col("f_ok"), col("o_ok"))],
+            on: vec![(
+                goose_ir::col_ref(fact_schema.field(0)),
+                goose_ir::col_ref(orders_schema.field(0)),
+            )],
             null_equals_null: vec![false],
             filter: None,
             schema: join1_schema,
@@ -486,7 +479,10 @@ fn preceding_build_key_fires_with_spill_runtime_and_retains_one_shot_producer_on
             predicate: cust_filter,
         }),
         join_type: JoinType::Inner,
-        on: vec![(col("o_ck"), col("c_ck"))],
+        on: vec![(
+            goose_ir::col_ref(orders_schema.field(1)),
+            goose_ir::col_ref(cust_schema.field(0)),
+        )],
         null_equals_null: vec![false],
         filter: None,
         schema: join2_schema,
@@ -575,7 +571,6 @@ fn grace_spill_propagates_preceding_rf_retention_across_multi_hop_join_chain() {
     use goose_io::spill::DiskSpillRuntime;
     use goose_ir::BinaryOp;
     use goose_ir::TableScanSpec;
-    use goose_ir::col;
     use goose_vector::IoError;
     use goose_vector::IoMorsel;
     use goose_vector::ScanPlanStats;
@@ -628,22 +623,34 @@ fn grace_spill_propagates_preceding_rf_retention_across_multi_hop_join_chain() {
     //   producing a selective RF onto fact so J1 is retained in tail_joins[0].
     // - J2 (rev_idx=2): 200-row filtered one-shot table (filters.is_empty() on fact because its key
     //   comes from J1, not fact) -> MUST be retained via multi-hop propagation!
-    let fact_schema = Arc::new(Schema::new(vec![
-        Field::new("f_k0", DataType::Int64, false),
-        Field::new("f_k1", DataType::Int64, false),
-    ]));
-    let j0_schema = Arc::new(Schema::new(vec![
-        Field::new("b0_k", DataType::Int64, false),
-        Field::new("b0_pad", DataType::Utf8, false),
-    ]));
-    let j1_schema = Arc::new(Schema::new(vec![
-        Field::new("b1_k", DataType::Int64, false),
-        Field::new("b1_k2", DataType::Int64, false),
-    ]));
-    let j2_schema = Arc::new(Schema::new(vec![
-        Field::new("b2_k", DataType::Int64, false),
-        Field::new("b2_tag", DataType::Int64, false),
-    ]));
+    let fact_schema = Arc::new(
+        Schema::new(vec![
+            Field::new("f_k0", DataType::Int64, false),
+            Field::new("f_k1", DataType::Int64, false),
+        ])
+        .with_global_ids(),
+    );
+    let j0_schema = Arc::new(
+        Schema::new(vec![
+            Field::new("b0_k", DataType::Int64, false),
+            Field::new("b0_pad", DataType::Utf8, false),
+        ])
+        .with_global_ids(),
+    );
+    let j1_schema = Arc::new(
+        Schema::new(vec![
+            Field::new("b1_k", DataType::Int64, false),
+            Field::new("b1_k2", DataType::Int64, false),
+        ])
+        .with_global_ids(),
+    );
+    let j2_schema = Arc::new(
+        Schema::new(vec![
+            Field::new("b2_k", DataType::Int64, false),
+            Field::new("b2_tag", DataType::Int64, false),
+        ])
+        .with_global_ids(),
+    );
 
     let fact_batch = RowVector::new(
         fact_schema.clone(),
@@ -727,7 +734,7 @@ fn grace_spill_propagates_preceding_rf_retention_across_multi_hop_join_chain() {
     let s1 = s0.merge(&j1_schema);
     let s2 = s1.merge(&j2_schema);
     let j1_filter = Expr::BinaryExpr {
-        left: Box::new(col("b1_k")),
+        left: Box::new(goose_ir::col_ref(j1_schema.field(0))),
         op: BinaryOp::Lt,
         right: Box::new(Expr::Literal(ScalarValue::Int64(1_000))),
         data_type: DataType::Boolean,
@@ -735,7 +742,7 @@ fn grace_spill_propagates_preceding_rf_retention_across_multi_hop_join_chain() {
     let mut j1_spec = TableScanSpec::new("j1", (*j1_schema).clone());
     j1_spec.filters.push(j1_filter.clone());
     let j2_filter = Expr::BinaryExpr {
-        left: Box::new(col("b2_tag")),
+        left: Box::new(goose_ir::col_ref(j2_schema.field(1))),
         op: BinaryOp::Eq,
         right: Box::new(Expr::Literal(ScalarValue::Int64(0))),
         data_type: DataType::Boolean,
@@ -756,7 +763,10 @@ fn grace_spill_propagates_preceding_rf_retention_across_multi_hop_join_chain() {
                     spec: TableScanSpec::new("j0", (*j0_schema).clone()),
                 }),
                 join_type: JoinType::Inner,
-                on: vec![(col("f_k0"), col("b0_k"))],
+                on: vec![(
+                    goose_ir::col_ref(fact_schema.field(0)),
+                    goose_ir::col_ref(j0_schema.field(0)),
+                )],
                 null_equals_null: vec![false],
                 filter: None,
                 schema: s0,
@@ -764,7 +774,10 @@ fn grace_spill_propagates_preceding_rf_retention_across_multi_hop_join_chain() {
             }),
             right: Box::new(PhysicalPlan::Scan { spec: j1_spec }),
             join_type: JoinType::Inner,
-            on: vec![(col("f_k1"), col("b1_k"))],
+            on: vec![(
+                goose_ir::col_ref(fact_schema.field(1)),
+                goose_ir::col_ref(j1_schema.field(0)),
+            )],
             null_equals_null: vec![false],
             filter: None,
             schema: s1,
@@ -775,7 +788,10 @@ fn grace_spill_propagates_preceding_rf_retention_across_multi_hop_join_chain() {
             predicate: j2_filter,
         }),
         join_type: JoinType::Inner,
-        on: vec![(col("b1_k2"), col("b2_k"))],
+        on: vec![(
+            goose_ir::col_ref(j1_schema.field(1)),
+            goose_ir::col_ref(j2_schema.field(0)),
+        )],
         null_equals_null: vec![false],
         filter: None,
         schema: s2,
@@ -851,8 +867,6 @@ fn grace_spill_propagates_preceding_rf_retention_across_multi_hop_join_chain() {
 fn preserved_membership_crosses_flipped_inner_join_into_grouped_probe() {
     use goose_io::MemoryTableSource;
     use goose_ir::TableScanSpec;
-    use goose_ir::col;
-    use goose_ir::col_typed;
     use goose_vector::IoError;
     use goose_vector::IoMorsel;
     use goose_vector::RuntimeFilter;
@@ -914,7 +928,9 @@ fn preserved_membership_crosses_flipped_inner_join_into_grouped_probe() {
         .unwrap()
     };
     let qty = DataType::Decimal(15, 2);
-    let field = |name: &str, ty: &DataType| Field::new(name, ty.clone(), false);
+    let field = |name: &str, ty: &DataType| {
+        Field::new(name, ty.clone(), false).with_id(goose_ir::next_column_id())
+    };
 
     // 1,000 suppliers in 25 nations; nation 3 keeps 40 (4%).
     let supplier = Schema::new(vec![
@@ -1006,39 +1022,52 @@ fn preserved_membership_crosses_flipped_inner_join_into_grouped_probe() {
             spec: TableScanSpec::new(name, schema.clone()),
         })
     };
-    let eq = |l: &str, r: i64| col(l).eq(Expr::Literal(ScalarValue::Int64(r)));
+    let eq = |schema: &Schema, idx: usize, r: i64| {
+        goose_ir::col_ref(schema.field(idx)).eq(Expr::Literal(ScalarValue::Int64(r)))
+    };
 
     // Grouped probe: SUM(l_quantity) per (part, supplier), scaled by one half.
     let sum_ty = DataType::Decimal(38, 2);
     let grouped = Schema::new(vec![
         field("g_partkey", &DataType::Int64),
         field("g_suppkey", &DataType::Int64),
-        Field::new("sum_qty", sum_ty.clone(), true),
+        Field::new("sum_qty", sum_ty.clone(), true).with_id(goose_ir::next_column_id()),
     ]);
-    let half = col_typed(None, "sum_qty", sum_ty.clone())
-        * Expr::Literal(ScalarValue::Decimal128(5, 1, 1));
+    let half =
+        goose_ir::col_ref(grouped.field(2)) * Expr::Literal(ScalarValue::Decimal128(5, 1, 1));
     let half_ty = half.data_type(&grouped).unwrap();
     let scaled = Schema::new(vec![
         field("p_partkey", &DataType::Int64),
         field("p_suppkey", &DataType::Int64),
-        Field::new("half_qty", half_ty.clone(), true),
+        Field::new("half_qty", half_ty.clone(), true).with_id(goose_ir::next_column_id()),
     ]);
     let renamed = Schema::new(vec![
         field("sq6", &DataType::Int64),
         field("sq7", &DataType::Int64),
-        Field::new("half_qty", half_ty.clone(), true),
+        Field::new("half_qty", half_ty, true).with_id(goose_ir::next_column_id()),
     ]);
     let probe = PhysicalPlan::Project {
-        exprs: vec![col("p_partkey"), col("p_suppkey"), col("half_qty")],
+        exprs: vec![
+            goose_ir::col_ref(scaled.field(0)),
+            goose_ir::col_ref(scaled.field(1)),
+            goose_ir::col_ref(scaled.field(2)),
+        ],
         schema: renamed.clone(),
         input: Box::new(PhysicalPlan::Project {
-            exprs: vec![col("g_partkey"), col("g_suppkey"), half],
+            exprs: vec![
+                goose_ir::col_ref(grouped.field(0)),
+                goose_ir::col_ref(grouped.field(1)),
+                half,
+            ],
             schema: scaled,
             input: Box::new(PhysicalPlan::HashAgg {
                 input: scan("lineitem", &lineitem),
                 mode: HashAggMode::Single,
-                group_exprs: vec![col("l_partkey"), col("l_suppkey")],
-                aggr_exprs: vec![goose_ir::sum(col_typed(None, "l_quantity", qty.clone()))],
+                group_exprs: vec![
+                    goose_ir::col_ref(lineitem.field(0)),
+                    goose_ir::col_ref(lineitem.field(1)),
+                ],
+                aggr_exprs: vec![goose_ir::sum(goose_ir::col_ref(lineitem.field(2)))],
                 schema: grouped,
                 default_key_positions: vec![],
                 default_groups: vec![],
@@ -1051,10 +1080,13 @@ fn preserved_membership_crosses_flipped_inner_join_into_grouped_probe() {
         left: scan("partsupp", &partsupp),
         right: Box::new(PhysicalPlan::Filter {
             input: scan("part", &part),
-            predicate: eq("p_flag", 0),
+            predicate: eq(&part, 1, 0),
         }),
         join_type: JoinType::LeftSemi,
-        on: vec![(col("ps_partkey"), col("p_partkey"))],
+        on: vec![(
+            goose_ir::col_ref(partsupp.field(0)),
+            goose_ir::col_ref(part.field(0)),
+        )],
         filter: None,
         null_equals_null: vec![false],
         output_projection: None,
@@ -1062,21 +1094,27 @@ fn preserved_membership_crosses_flipped_inner_join_into_grouped_probe() {
     };
     let mut joined = renamed.fields.clone();
     joined.extend(partsupp.fields.iter().cloned());
+    let sq9_schema = Schema::new(vec![field("sq9", &DataType::Int64)]);
     let excess = PhysicalPlan::Project {
-        exprs: vec![col("ps_suppkey")],
-        schema: Schema::new(vec![field("sq9", &DataType::Int64)]),
+        exprs: vec![goose_ir::col_ref(partsupp.field(1))],
+        schema: sq9_schema.clone(),
         input: Box::new(PhysicalPlan::HashJoin {
             build_side: Default::default(),
             left: Box::new(probe),
             right: Box::new(stocked),
             join_type: JoinType::Inner,
             on: vec![
-                (col("sq6"), col("ps_partkey")),
-                (col("sq7"), col("ps_suppkey")),
+                (
+                    goose_ir::col_ref(renamed.field(0)),
+                    goose_ir::col_ref(partsupp.field(0)),
+                ),
+                (
+                    goose_ir::col_ref(renamed.field(1)),
+                    goose_ir::col_ref(partsupp.field(1)),
+                ),
             ],
             filter: Some(
-                col_typed(None, "ps_availqty", DataType::Int32)
-                    .gt(col_typed(None, "half_qty", half_ty)),
+                goose_ir::col_ref(partsupp.field(2)).gt(goose_ir::col_ref(renamed.field(2))),
             ),
             null_equals_null: vec![false, false],
             output_projection: None,
@@ -1087,11 +1125,14 @@ fn preserved_membership_crosses_flipped_inner_join_into_grouped_probe() {
         build_side: Default::default(),
         left: Box::new(PhysicalPlan::Filter {
             input: scan("supplier", &supplier),
-            predicate: eq("s_nationkey", 3),
+            predicate: eq(&supplier, 1, 3),
         }),
         right: Box::new(excess),
         join_type: JoinType::LeftSemi,
-        on: vec![(col("s_suppkey"), col("sq9"))],
+        on: vec![(
+            goose_ir::col_ref(supplier.field(0)),
+            goose_ir::col_ref(sq9_schema.field(0)),
+        )],
         filter: None,
         null_equals_null: vec![false],
         output_projection: None,

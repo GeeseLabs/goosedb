@@ -204,21 +204,9 @@ impl LogicalPlan {
         out: &mut HashSet<ColumnId>,
     ) {
         self.any_expr(&mut |e| {
-            if let Expr::OuterColumn {
-                id,
-                qualifier,
-                name,
-                depth: d,
-                ..
-            } = e
-            {
-                if *d == depth {
-                    let resolved = schema
-                        .resolve_column(*id, qualifier.as_deref(), name)
-                        .map_or(*id, |idx| schema.field(idx).column_id());
-                    if resolved.is_bound() {
-                        out.insert(resolved);
-                    }
+            if let Expr::OuterColumn { id, depth: d, .. } = e {
+                if *d == depth && id.is_bound() {
+                    out.insert(*id);
                 }
             } else if let Some(p) = e.subquery_plan() {
                 p.outer_reference_ids_in(depth + 1, schema, out);

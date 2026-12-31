@@ -231,7 +231,6 @@ fn union_passes_filters_through_nested_membership_joins() {
     use goose_ir::Field;
     use goose_ir::ScalarValue;
     use goose_ir::TableScanSpec;
-    use goose_ir::col;
     use goose_vector::MemoryTableSource;
     use goose_vector::RowVector;
     use goose_vector::RuntimeFilter;
@@ -241,7 +240,10 @@ fn union_passes_filters_through_nested_membership_joins() {
     let schema = Schema::new(vec![
         Field::new("text", DataType::Utf8, true),
         Field::new("ts", DataType::TimestampMicros, true),
-    ]);
+    ])
+    .with_global_ids();
+    let text_col = goose_ir::col_ref(schema.field(0));
+    let ts_col = goose_ir::col_ref(schema.field(1));
     let mut catalog = HashMap::<String, Arc<dyn TableSource>>::new();
     let mut scan = |name: &str, n: usize| {
         let flat = |ty: &DataType, make: &dyn Fn(usize) -> ScalarValue| {
@@ -273,7 +275,10 @@ fn union_passes_filters_through_nested_membership_joins() {
         left: Box::new(small.clone()),
         right: Box::new(big.clone()),
         join_type: ty,
-        on: vec![(col("text"), col("text")), (col("ts"), col("ts"))],
+        on: vec![
+            (text_col.clone(), text_col.clone()),
+            (ts_col.clone(), ts_col.clone()),
+        ],
         filter: None,
         null_equals_null: Vec::new(),
         output_projection: Some((vec![1, 0], vec![])),

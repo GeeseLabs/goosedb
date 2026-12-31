@@ -28,9 +28,13 @@ mod tests {
         Schema::new(
             names
                 .iter()
-                .map(|&n| Field::new(n, DataType::Int64, true))
+                .map(|&n| Field::new(n, DataType::Int64, true).with_id(next_column_id()))
                 .collect(),
         )
+    }
+
+    fn c(schema: &Schema, name: &str) -> Expr {
+        col_ref(schema.field(schema.index_of(name).expect("column in schema")))
     }
 
     fn bounds(p: &LogicalProperties, i: usize, lo: i128, hi: i128) {
@@ -52,13 +56,10 @@ mod tests {
         schema.fields[6].id = ColumnId(8);
         let index = SchemaSlotIndex::new(&schema);
         for id in [ColumnId::UNBOUND, ColumnId(7), ColumnId(8), ColumnId(99)] {
+            assert_eq!(index.first_by_id(id), schema.index_of_id(id));
             for q in [None, Some("a"), Some("b"), Some("a.b")] {
                 for name in ["x", "b.x", "a.x", "y", "z", "missing"] {
                     let e = goose_ir::col_with_id(id, q.map(str::to_owned), name, DataType::Int64);
-                    assert_eq!(
-                        index.resolve_column(id, q, name),
-                        schema.resolve_column(id, q, name)
-                    );
                     assert_eq!(index.unique_slot(&e), column_slot(&e, &schema), "{e:?}");
                 }
             }
@@ -69,36 +70,15 @@ mod tests {
     }
 
     #[test]
-    fn dotted_names_have_one_index_entry_and_never_match_a_qualified_reference() {
-        let name = "x.".repeat(8192);
-        let (q, suffix) = name.split_once('.').unwrap();
-        let reference = goose_ir::qualified_col(q, suffix);
-        let literal = integers(&[&name]);
-        let index = SchemaSlotIndex::new(&literal);
-        assert_eq!(index_sizes(&index), (1, 0));
-        assert_eq!(index.unique_slot(&col(&name)), Some(0));
-        assert_eq!(index.unique_slot(&reference), None);
-        let qualified = Field::new(suffix, DataType::Int64, false).with_qualifier(q);
-        let mut schema = literal.merge(&Schema::new(vec![qualified]));
-        for slot in [1, 0] {
-            let index = SchemaSlotIndex::new(&schema);
-            assert_eq!(index_sizes(&index).1, 1);
-            assert_eq!(
-                index.resolve_column(goose_ir::ColumnId::UNBOUND, Some(q), suffix),
-                Some(slot)
-            );
-            assert_eq!(index.unique_slot(&reference), Some(slot));
-            schema.fields.swap(0, 1);
-        }
-    }
-
-    #[test]
     fn consecutive_wide_projections_index_equivalence_classes_once() {
         const CLASSES: usize = 2048;
         let schema = |width| {
             Schema::new(
                 (0..width)
-                    .map(|i| Field::new(format!("v{i}"), DataType::Int64, false))
+                    .map(|i| {
+                        Field::new(format!("v{i}"), DataType::Int64, false)
+                            .with_id(next_column_id())
+                    })
                     .collect(),
             )
         };
@@ -129,7 +109,9 @@ mod tests {
         const WIDTH: usize = 4096;
         let input = Schema::new(
             (0..WIDTH)
-                .map(|i| Field::new(format!("v{i}"), DataType::Int64, false))
+                .map(|i| {
+                    Field::new(format!("v{i}"), DataType::Int64, false).with_id(next_column_id())
+                })
                 .collect(),
         );
         let schema = input
@@ -172,7 +154,6 @@ mod tests {
             nulls_first: false,
         }];
         let mut consumer = producer.project(&[2, 0, 1]).unwrap();
-        consumer.fields[0].id = goose_ir::ColumnId(17);
         let p = facts.for_cte_consumer(&consumer);
         assert!(p.infallible && p.ordering.is_empty());
         assert_eq!(p.constants.get(&1), Some(&ScalarValue::Int64(7)));
@@ -181,17 +162,24 @@ mod tests {
         assert!(p.unique_on(&[2]) && !p.unique_on(&[1]));
         bounds(&p, 0, 1, 2);
         assert_eq!(p.schema.as_deref(), Some(&consumer));
+        // An unrecognized fresh ID on a reordered consumer drops that slot's facts.
+        consumer.fields[0].id = next_column_id();
+        assert!(facts.for_cte_consumer(&consumer).domain(0).is_none());
 
-        for invalid in [
-            integers(&["n", "n"]),
-            integers(&["missing"]),
-            Schema::new(vec![Field::new("n", DataType::Utf8, false)]),
-        ] {
+        let dup_id = producer.project(&[1, 1]).unwrap();
+        let mut wrong_type = producer.project(&[1]).unwrap();
+        wrong_type.fields[0].data_type = DataType::Utf8;
+        for invalid in [dup_id, integers(&["missing"]), wrong_type] {
             let p = facts.for_cte_consumer(&invalid);
             assert!(!p.infallible && p.domains.is_empty() && !p.unique_on(&[0, 1]));
         }
-        facts.schema = Some(Arc::new(integers(&["k", "n", "n"])));
-        assert!(!facts.for_cte_consumer(&integers(&["n"])).infallible);
+        let dup_producer = producer.project(&[0, 1, 1]).unwrap();
+        facts.schema = Some(Arc::new(dup_producer));
+        assert!(
+            !facts
+                .for_cte_consumer(&producer.project(&[1]).unwrap())
+                .infallible
+        );
         facts.schema = None;
         let unknown = facts.for_cte_consumer(&consumer);
         assert_eq!((unknown.min_rows, unknown.max_rows), (2, Some(2)));
@@ -204,12 +192,13 @@ mod tests {
     fn scan_and_filter_intersect_equal_columns() {
         let mut schema = integers(&["a", "b", "c"]);
         schema.fields[2].nullable = false;
+        let (ca, cb, cc) = (c(&schema, "a"), c(&schema, "b"), c(&schema, "c"));
         let mut scan = TableScanSpec::new("t", schema);
-        let eq = col("a").eq(col("b"));
+        let eq = ca.clone().eq(cb.clone());
         let range = eq
             .clone()
-            .and(col("a").gte(lit(5_i64)))
-            .and(col("b").lte(lit(10_i64)));
+            .and(ca.clone().gte(lit(5_i64)))
+            .and(cb.clone().lte(lit(10_i64)));
         let filter = |predicate| {
             LogicalProperties::derive(&LogicalPlan::Filter {
                 input: Box::new(LogicalPlan::TableScan(scan.clone())),
@@ -221,8 +210,8 @@ mod tests {
         assert_eq!(p.domain(0), p.domain(1));
         assert!(
             filter(
-                eq.and(col("a").gt(lit(10_i64)))
-                    .and(col("b").lt(lit(5_i64)))
+                eq.and(ca.clone().gt(lit(10_i64)))
+                    .and(cb.clone().lt(lit(5_i64)))
             )
             .is_contradictory()
         );
@@ -237,11 +226,11 @@ mod tests {
         // Enforcing Filter establishes proofs that propagate into Aggregate.
         let enforced = LogicalPlan::Filter {
             input: Box::new(LogicalPlan::TableScan(scan.clone())),
-            predicate: range.and(goose_ir::is_not_null(col("c"))),
+            predicate: range.and(goose_ir::is_not_null(cc.clone())),
         };
         let grouped = LogicalProperties::derive(&LogicalPlan::Aggregate {
             input: Box::new(enforced.clone()),
-            group_exprs: vec![col("b"), col("c"), col("a")],
+            group_exprs: vec![cb.clone(), cc, ca.clone()],
             grouping_sets: vec![],
             aggr_exprs: vec![goose_ir::count_star()],
             default_groups: vec![],
@@ -262,13 +251,13 @@ mod tests {
 
         let const_filter = LogicalPlan::Filter {
             input: Box::new(enforced),
-            predicate: col("b").eq(lit(7_i64)),
+            predicate: cb.eq(lit(7_i64)),
         };
         let p = LogicalProperties::derive(&const_filter);
         assert_eq!(p.constants[&0], ScalarValue::Int64(7));
         let impossible = LogicalPlan::Filter {
             input: Box::new(const_filter),
-            predicate: goose_ir::is_null(col("a")),
+            predicate: goose_ir::is_null(ca),
         };
         assert!(LogicalProperties::derive(&impossible).is_contradictory());
     }
@@ -276,6 +265,7 @@ mod tests {
     #[test]
     fn doubling_cte_union_widens_ranges_within_budget_and_preserves_null_nan() {
         let schema = integers(&["x"]);
+        let cx = c(&schema, "x");
         let mut ctes = vec![goose_ir::CteDef {
             materialized: false,
             id: 0,
@@ -291,7 +281,7 @@ mod tests {
             };
             let shifted = LogicalPlan::Project {
                 input: Box::new(prev.clone()),
-                exprs: vec![col("x") + lit(1_i64 << k)],
+                exprs: vec![cx.clone() + lit(1_i64 << k)],
                 schema: schema.clone(),
             };
             ctes.push(goose_ir::CteDef {
@@ -351,16 +341,17 @@ mod tests {
     fn float_equality_never_substitutes_representations() {
         let schema = Schema::new(
             ["a", "b"]
-                .map(|n| Field::new(n, DataType::Float64, true))
+                .map(|n| Field::new(n, DataType::Float64, true).with_id(next_column_id()))
                 .into(),
         );
+        let (ca, cb) = (c(&schema, "a"), c(&schema, "b"));
         for (a, b) in [(-0.0, 0.0), (f64::NAN, f64::NAN)] {
             let p = LogicalProperties::derive(&LogicalPlan::Filter {
                 input: Box::new(LogicalPlan::Values {
                     schema: schema.clone(),
                     rows: vec![vec![a.into(), b.into()]],
                 }),
-                predicate: col("a").eq(col("b")).and(col("a").eq(lit(a))),
+                predicate: ca.clone().eq(cb.clone()).and(ca.clone().eq(lit(a))),
             });
             assert!(!p.is_contradictory());
             assert!(p.is_non_null(1));
@@ -373,6 +364,12 @@ mod tests {
     fn projected_domains_preserve_gaps_and_check_each_endpoint() {
         let mut schema = integers(&["x", "big", "small", "missing"]);
         schema.fields[2].data_type = DataType::Int32;
+        let (cx, cbig, csmall, cmissing) = (
+            c(&schema, "x"),
+            c(&schema, "big"),
+            c(&schema, "small"),
+            c(&schema, "missing"),
+        );
         let input = LogicalPlan::Values {
             schema,
             rows: [1_i32, 4]
@@ -386,7 +383,7 @@ mod tests {
                 })
                 .into(),
         };
-        let shift = col("x") + lit(5_i64);
+        let shift = cx.clone() + lit(5_i64);
         assert_eq!(
             expr_proven_numeric_bound(
                 &shift,
@@ -399,24 +396,24 @@ mod tests {
         let p = LogicalProperties::derive(&LogicalPlan::Project {
             input: Box::new(input),
             exprs: vec![
-                col("x"),
-                col("x"),
+                cx.clone(),
+                cx.clone(),
                 lit(3_i64),
                 shift,
-                col("big") + lit(5_i64),
-                goose_ir::cast(col("small"), DataType::Int64),
+                cbig + lit(5_i64),
+                goose_ir::cast(csmall, DataType::Int64),
                 Expr::Case {
                     operand: None,
-                    when_then: vec![(col("x").gt(lit(2_i64)), lit(8_i64))],
+                    when_then: vec![(cx.gt(lit(2_i64)), lit(8_i64))],
                     else_expr: Some(Box::new(lit(2_i64))),
                     data_type: DataType::Int64,
                 },
                 goose_ir::scalar_fn(
                     goose_ir::ScalarFunc::Coalesce,
-                    vec![col("missing"), lit(6_i64), lit(9_i64)],
+                    vec![cmissing.clone(), lit(6_i64), lit(9_i64)],
                 ),
-                col("missing"),
-                col("missing"),
+                cmissing.clone(),
+                cmissing,
             ],
             schema: integers(&[
                 "x", "y", "lit", "shift", "overflow", "wide", "case", "coalesce", "m", "n",
@@ -437,8 +434,10 @@ mod tests {
 
     #[test]
     fn aggregate_and_window_domains_use_input_cardinality() {
+        let in_schema = integers(&["x"]);
+        let cx = c(&in_schema, "x");
         let input = LogicalPlan::Values {
-            schema: integers(&["x"]),
+            schema: in_schema,
             rows: vec![vec![3_i64.into()], vec![8_i64.into()]],
         };
         let aggregate = |input| {
@@ -449,8 +448,8 @@ mod tests {
                 default_groups: vec![],
                 aggr_exprs: vec![
                     goose_ir::count_star(),
-                    goose_ir::min(col("x")),
-                    goose_ir::max(col("x")),
+                    goose_ir::min(cx.clone()),
+                    goose_ir::max(cx.clone()),
                 ],
                 schema: integers(&["n", "lo", "hi"]),
             })
@@ -462,7 +461,7 @@ mod tests {
         bounds(&p, 1, 3, 8);
         let p = aggregate(LogicalPlan::Filter {
             input: Box::new(input.clone()),
-            predicate: col("x").gt(lit(0_i64)),
+            predicate: cx.clone().gt(lit(0_i64)),
         });
         bounds(&p, 2, 3, 8);
         assert!(!p.is_non_null(1) && !p.is_non_null(2));
@@ -496,7 +495,10 @@ mod tests {
 
     #[test]
     fn bounds_keys_and_null_order_survive_only_proven_operators() {
-        let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
+        let schema = Schema::new(vec![
+            Field::new("k", DataType::Int64, true).with_id(next_column_id()),
+        ]);
+        let ck = c(&schema, "k");
         let mut scan = TableScanSpec::new("t", schema.clone());
         scan.limit = Some(1);
         assert!(!LogicalProperties::derive(&LogicalPlan::TableScan(scan)).unique_on(&[]));
@@ -514,24 +516,27 @@ mod tests {
         let distinct = LogicalPlan::distinct(values);
         let sort = LogicalPlan::Sort {
             input: Box::new(distinct),
-            exprs: vec![SortExpr::new(col("k"), false, true)],
+            exprs: vec![SortExpr::new(ck.clone(), false, true)],
         };
-        let name = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
+        let name = Schema::new(vec![
+            Field::new("v", DataType::Int64, true).with_id(next_column_id()),
+        ]);
+        let cv = c(&name, "v");
         let copy = LogicalPlan::Project {
             input: Box::new(sort.clone()),
-            exprs: vec![col("k")],
+            exprs: vec![ck.clone()],
             schema: name.clone(),
         };
         let p = LogicalProperties::derive(&copy);
         assert!(p.unique_on(&[0]));
-        assert!(p.ordered_on(&[SortExpr::new(col("v"), false, true)], &name));
-        assert!(!p.ordered_on(&[SortExpr::new(col("v"), false, false)], &name));
+        assert!(p.ordered_on(&[SortExpr::new(cv.clone(), false, true)], &name));
+        assert!(!p.ordered_on(&[SortExpr::new(cv, false, false)], &name));
         let duplicate = LogicalPlan::Project {
             input: Box::new(sort.clone()),
-            exprs: vec![lit(3_i64), col("k"), col("k")],
+            exprs: vec![lit(3_i64), ck.clone(), ck],
             schema: Schema::new(
                 ["literal", "first", "second"]
-                    .map(|name| Field::new(name, DataType::Int64, true))
+                    .map(|name| Field::new(name, DataType::Int64, true).with_id(next_column_id()))
                     .into(),
             ),
         };
@@ -557,8 +562,9 @@ mod tests {
         use BinaryOp::Mul;
         use NumericBound::Integer;
         let schema = integers(&["x", "y"]);
+        let (cx, cy) = (c(&schema, "x"), c(&schema, "y"));
         let bound = |a, op, b| {
-            let expr = goose_ir::binary(col("x"), op, col("y"));
+            let expr = goose_ir::binary(cx.clone(), op, cy.clone());
             expr_numeric_bound(&expr, &schema, false, &|i| Some([a, b][i]))
         };
         let pos = Integer(3, 8);
@@ -595,7 +601,7 @@ mod tests {
         }
         let negate = |a| {
             expr_numeric_bound(
-                &goose_ir::unary(UnaryOp::Neg, col("x")),
+                &goose_ir::unary(UnaryOp::Neg, cx.clone()),
                 &schema,
                 false,
                 &|_| Some(a),
@@ -619,12 +625,18 @@ mod tests {
     #[test]
     fn unsupported_arithmetic_skips_operand_domains() {
         let schema = Schema::new(vec![
-            Field::new("x", DataType::Int64, false),
-            Field::new("y", DataType::Int32, false),
-            Field::new("d", DataType::Decimal(12, 2), false),
-            Field::new("f", DataType::Float32, false),
+            Field::new("x", DataType::Int64, false).with_id(next_column_id()),
+            Field::new("y", DataType::Int32, false).with_id(next_column_id()),
+            Field::new("d", DataType::Decimal(12, 2), false).with_id(next_column_id()),
+            Field::new("f", DataType::Float32, false).with_id(next_column_id()),
         ]);
-        let widened = col("d") * col("d");
+        let (cx, cy, cd, cf) = (
+            c(&schema, "x"),
+            c(&schema, "y"),
+            c(&schema, "d"),
+            c(&schema, "f"),
+        );
+        let widened = cd.clone() * cd.clone();
         assert_eq!(
             expr_numeric_bound(&widened, &schema, false, &|_| panic!("unexpected lookup")),
             None
@@ -634,17 +646,17 @@ mod tests {
             Some(NumericBound::Decimal((10_i128.pow(12) - 1).pow(2), 4))
         );
         for expr in [
-            goose_ir::binary(col("x"), BinaryOp::Div, col("x")),
-            col("x")
+            goose_ir::binary(cx.clone(), BinaryOp::Div, cx.clone()),
+            cx.clone()
                 + goose_ir::cast(
-                    goose_ir::binary(col("x"), BinaryOp::Div, col("x")),
+                    goose_ir::binary(cx.clone(), BinaryOp::Div, cx.clone()),
                     DataType::Int64,
                 ),
-            col("x") + col("y"),
-            col("f") * col("f"),
-            goose_ir::unary(UnaryOp::Neg, col("f")),
-            goose_ir::binary(col("d"), BinaryOp::Mod, col("d")),
-            col("d") + col("x"),
+            cx.clone() + cy,
+            cf.clone() * cf.clone(),
+            goose_ir::unary(UnaryOp::Neg, cf),
+            goose_ir::binary(cd.clone(), BinaryOp::Mod, cd.clone()),
+            cd + cx,
         ] {
             assert_eq!(
                 expr_numeric_bound(&expr, &schema, true, &|_| panic!(
@@ -668,8 +680,10 @@ mod tests {
             DataType::Int64,
         ] {
             let min = -(1_i128 << (ty.integer_bits().unwrap() - 1));
-            let schema = Schema::new(vec![Field::new("a", ty.clone(), true)]);
-            let neg = goose_ir::unary(UnaryOp::Neg, col("a"));
+            let schema = Schema::new(vec![
+                Field::new("a", ty.clone(), true).with_id(next_column_id()),
+            ]);
+            let neg = goose_ir::unary(UnaryOp::Neg, c(&schema, "a"));
             for lo in [min - 1, min] {
                 assert_eq!(
                     expr_numeric_bound(&neg, &schema, false, &|_| Some(Integer(lo, 0))),
@@ -714,8 +728,10 @@ mod tests {
         use BinaryOp::Mod;
         use BinaryOp::Mul;
         use NumericBound::Integer;
-        let schema = Schema::new(vec![Field::new("a", DataType::Int8, true)]);
-        let neg = goose_ir::unary(UnaryOp::Neg, col("a"));
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int8, true).with_id(next_column_id()),
+        ]);
+        let neg = goose_ir::unary(UnaryOp::Neg, c(&schema, "a"));
         // Cover every scalar pair and every pair inside blocks spanning both signs,
         // zero and the signed endpoints.
         let intervals = (i8::MIN..=i8::MAX)
@@ -767,13 +783,13 @@ mod tests {
     #[test]
     fn numeric_bounds_prove_fitting_and_reject_overflow() {
         let schema = Schema::new(vec![
-            Field::new("a", DataType::Int32, false),
-            Field::new("u", DataType::UInt16, false),
-            Field::new("d", DataType::Decimal(38, 2), true),
+            Field::new("a", DataType::Int32, false).with_id(next_column_id()),
+            Field::new("u", DataType::UInt16, false).with_id(next_column_id()),
+            Field::new("d", DataType::Decimal(38, 2), true).with_id(next_column_id()),
         ]);
-        let a = goose_ir::col_typed(None, "a", DataType::Int32);
-        let u = goose_ir::col_typed(None, "u", DataType::UInt16);
-        let d = goose_ir::col_typed(None, "d", DataType::Decimal(38, 2));
+        let a = c(&schema, "a");
+        let u = c(&schema, "u");
+        let d = c(&schema, "d");
         let bound_a = |lo, hi| move |slot| (slot == 0).then_some(NumericBound::Integer(lo, hi));
 
         let expr = (a.clone() + Expr::Literal(ScalarValue::Int32(10)))
@@ -915,17 +931,17 @@ mod tests {
     #[test]
     fn project_functional_deps_respect_determinism_and_substitutable_types() {
         let base_schema = Schema::new(vec![
-            Field::new("x", DataType::Int64, true),
-            Field::new("f", DataType::Float64, true),
+            Field::new("x", DataType::Int64, true).with_id(next_column_id()),
+            Field::new("f", DataType::Float64, true).with_id(next_column_id()),
         ]);
         let scan = LogicalPlan::TableScan(TableScanSpec::new("t", base_schema.clone()));
         let proj_schema = Schema::new(vec![
-            Field::new("x", DataType::Int64, true),
-            Field::new("x_plus_1", DataType::Int64, true),
-            Field::new("x_copy", DataType::Int64, true),
-            Field::new("f", DataType::Float64, true),
-            Field::new("f_text", DataType::Utf8, true),
-            Field::new("sampled", DataType::Int64, true),
+            Field::new("x", DataType::Int64, true).with_id(next_column_id()),
+            Field::new("x_plus_1", DataType::Int64, true).with_id(next_column_id()),
+            Field::new("x_copy", DataType::Int64, true).with_id(next_column_id()),
+            Field::new("f", DataType::Float64, true).with_id(next_column_id()),
+            Field::new("f_text", DataType::Utf8, true).with_id(next_column_id()),
+            Field::new("sampled", DataType::Int64, true).with_id(next_column_id()),
         ]);
         let proj = LogicalPlan::Project {
             input: Box::new(scan),
@@ -1149,14 +1165,13 @@ mod tests {
         assert!(eq_props.functionally_determines(&[1], 0));
 
         // 4. Single live branch (second branch contradictory) preserves FDs verbatim.
+        let k_schema = integers(&["k"]);
+        let ck = c(&k_schema, "k");
         let single_live = LogicalPlan::Union {
             inputs: vec![
                 LogicalPlan::Project {
-                    input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
-                        "t1",
-                        integers(&["k"]),
-                    ))),
-                    exprs: vec![col("k"), col("k").add(lit(5i64))],
+                    input: Box::new(LogicalPlan::TableScan(TableScanSpec::new("t1", k_schema))),
+                    exprs: vec![ck.clone(), ck.add(lit(5i64))],
                     schema: schema.clone(),
                 },
                 LogicalPlan::empty(schema.clone()),
@@ -1231,54 +1246,75 @@ mod tests {
 
     #[test]
     fn filters_imply_weaker_domains_and_the_same_multi_column_predicates() {
-        let ordered = col("x").lt(col("y"));
+        let base = scan("t", &["x", "y"]);
+        let s = base.schema();
+        let (cx, cy) = (c(&s, "x"), c(&s, "y"));
+        let ordered = cx.clone().lt(cy.clone());
         let evens = |n: i64| Expr::InList {
-            expr: Box::new(col("x")),
+            expr: Box::new(cx.clone()),
             list: (0..n).map(|v| lit(2 * v)).collect(),
             negated: false,
         };
         let plan = filter(
-            scan("t", &["x", "y"]),
-            ordered.clone().and(evens(200)).and(col("y").lt(lit(9_i64))),
+            base.clone(),
+            ordered
+                .clone()
+                .and(evens(200))
+                .and(cy.clone().lt(lit(9_i64))),
         );
         assert!(implies(&plan, &ordered));
-        assert!(implies(&plan, &col("y").gt(col("x"))));
-        assert!(implies(&plan, &col("y").lt(lit(10_i64)).and(evens(201))));
-        assert!(implies(&plan, &col("x").eq(lit(1_i64)).or(ordered.clone())));
+        assert!(implies(&plan, &cy.clone().gt(cx.clone())));
+        assert!(implies(&plan, &cy.clone().lt(lit(10_i64)).and(evens(201))));
+        assert!(implies(
+            &plan,
+            &cx.clone().eq(lit(1_i64)).or(ordered.clone())
+        ));
         // More values than `domains` keeps apart, so only the exact set can refuse this.
         assert!(!implies(&plan, &evens(199)));
         assert!(!implies(
             &plan,
-            &col("x").lte(col("y")).and(col("x").eq(lit(2_i64)))
+            &cx.clone().lte(cy.clone()).and(cx.eq(lit(2_i64)))
         ));
-        assert!(!implies(&plan, &col("y").lt(lit(8_i64))));
+        assert!(!implies(&plan, &cy.lt(lit(8_i64))));
         // A scan filter is advisory until a Filter enforces it.
-        assert!(!implies(&scan("t", &["x", "y"]), &ordered));
+        assert!(!implies(&base, &ordered));
     }
 
     #[test]
     fn unions_keep_only_the_predicates_of_every_live_branch() {
-        let ordered = col("x").lt(col("y"));
+        let a_scan = scan("a", &["x", "y"]);
+        let b_scan = scan("b", &["x", "y"]);
+        let out_schema = integers(&["x", "y"]);
+        let (ax, ay) = (c(&a_scan.schema(), "x"), c(&a_scan.schema(), "y"));
+        let (bx, by) = (c(&b_scan.schema(), "x"), c(&b_scan.schema(), "y"));
+        let (ox, oy) = (c(&out_schema, "x"), c(&out_schema, "y"));
+        let ordered_a = ax.lt(ay);
+        let ordered_b = bx.clone().lt(by);
+        let ordered_out = ox.lt(oy);
         let union = |second: Expr| LogicalPlan::Union {
             inputs: vec![
-                filter(scan("a", &["x", "y"]), ordered.clone()),
-                filter(scan("b", &["x", "y"]), second),
+                filter(a_scan.clone(), ordered_a.clone()),
+                filter(b_scan.clone(), second),
             ],
-            schema: integers(&["x", "y"]),
+            schema: out_schema.clone(),
         };
         assert!(implies(
-            &union(ordered.clone().and(col("x").gt(lit(3_i64)))),
-            &ordered
+            &union(ordered_b.and(bx.clone().gt(lit(3_i64)))),
+            &ordered_out
         ));
-        assert!(!implies(&union(col("x").gt(lit(3_i64))), &ordered));
-        let empty = col("x").eq(lit(1_i64)).and(col("x").eq(lit(2_i64)));
-        assert!(implies(&union(empty), &ordered));
+        assert!(!implies(&union(bx.clone().gt(lit(3_i64))), &ordered_out));
+        let empty = bx.clone().eq(lit(1_i64)).and(bx.eq(lit(2_i64)));
+        assert!(implies(&union(empty), &ordered_out));
     }
 
     #[test]
     fn computed_flags_keep_facts_about_dropped_inputs() {
-        let flag = Schema::new(vec![Field::new("flag", DataType::Boolean, true)]);
-        let weaker = col("x").lt(lit(10_i64));
+        let flag = Schema::new(vec![
+            Field::new("flag", DataType::Boolean, true).with_id(next_column_id()),
+        ]);
+        let base = scan("t", &["x"]);
+        let cx = c(&base.schema(), "x");
+        let weaker = cx.clone().lt(lit(10_i64));
         let project = |input: LogicalPlan| LogicalPlan::Project {
             input: Box::new(input),
             exprs: vec![weaker.clone()],
@@ -1287,18 +1323,18 @@ mod tests {
         let enforced = |plan: &LogicalPlan| {
             let p = LogicalProperties::derive(plan);
             let (e, inputs) = p
-                .expand(&col("flag"), &SchemaSlotIndex::new(&flag))
+                .expand(&c(&flag, "flag"), &SchemaSlotIndex::new(&flag))
                 .expect("the flag has a definition");
             p.implies_expanded(&e, &inputs)
         };
         assert!(enforced(&project(filter(
-            scan("t", &["x"]),
-            col("x").lt(lit(5_i64))
+            base.clone(),
+            cx.clone().lt(lit(5_i64))
         ))));
         assert!(!enforced(&project(filter(
-            scan("t", &["x"]),
-            col("x").lt(lit(50_i64))
+            base.clone(),
+            cx.lt(lit(50_i64))
         ))));
-        assert!(!enforced(&project(scan("t", &["x"]))));
+        assert!(!enforced(&project(base)));
     }
 }

@@ -119,12 +119,7 @@ fn resolve_projected_expr<'a>(
     ctes: &HashMap<u64, &'a LogicalPlan>,
 ) -> Option<(&'a LogicalPlan, &'a Expr, HashMap<u64, &'a LogicalPlan>)> {
     match expr {
-        Expr::Column {
-            id,
-            qualifier,
-            name,
-            ..
-        } => resolve_projected_col_id(p, *id, qualifier.as_deref(), name, ctes),
+        Expr::Column { id, .. } => resolve_projected_col_id(p, *id, ctes),
         _ => Some((p, expr, ctes.clone())),
     }
 }
@@ -133,8 +128,6 @@ fn resolve_projected_expr<'a>(
 fn resolve_projected_col_id<'a>(
     p: &'a LogicalPlan,
     id: ColumnId,
-    qualifier: Option<&str>,
-    name: &str,
     ctes: &HashMap<u64, &'a LogicalPlan>,
 ) -> Option<(&'a LogicalPlan, &'a Expr, HashMap<u64, &'a LogicalPlan>)> {
     match p {
@@ -143,35 +136,27 @@ fn resolve_projected_col_id<'a>(
             exprs,
             schema,
         } => {
-            let i = schema.resolve_column(id, qualifier, name)?;
+            let i = schema.index_of_id(id)?;
             let inner = exprs.get(i)?;
             resolve_projected_expr(input, inner, ctes)
         }
         LogicalPlan::Filter { input, .. }
         | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. } => {
-            resolve_projected_col_id(input, id, qualifier, name, ctes)
-        }
+        | LogicalPlan::Limit { input, .. } => resolve_projected_col_id(input, id, ctes),
         LogicalPlan::WithCtes { ctes: defs, body } => {
             let mut scoped = ctes.clone();
             for def in defs {
                 scoped.insert(def.id, &def.plan);
             }
-            resolve_projected_col_id(body, id, qualifier, name, &scoped)
+            resolve_projected_col_id(body, id, &scoped)
         }
         LogicalPlan::CteRef { id: cte_id, schema } => {
             let mut scope = ctes.clone();
             let def = scope.remove(cte_id)?;
-            let pos = schema.resolve_column(id, qualifier, name)?;
+            let pos = schema.index_of_id(id)?;
             let def_schema = def.schema_ref();
             let field = def_schema.fields.get(pos)?;
-            resolve_projected_col_id(
-                def,
-                field.column_id(),
-                field.qualifier.as_deref(),
-                &field.name,
-                &scope,
-            )
+            resolve_projected_col_id(def, field.column_id(), &scope)
         }
         _ => None,
     }
@@ -396,21 +381,10 @@ fn classify_single_column_expr(expr: &Expr) -> SingleColumnExpr<'_> {
     let mut found: Option<&Expr> = None;
     let mut multiple = false;
     expr.any_expr(&mut |node| {
-        if let Expr::Column {
-            id,
-            qualifier,
-            name,
-            ..
-        } = node
-        {
+        if let Expr::Column { id, .. } = node {
             match found {
                 None => found = Some(node),
-                Some(Expr::Column {
-                    id: prev_id,
-                    qualifier: prev_q,
-                    name: prev_name,
-                    ..
-                }) if prev_id == id && prev_q == qualifier && prev_name == name => {}
+                Some(Expr::Column { id: prev_id, .. }) if prev_id == id => {}
                 _ => {
                     multiple = true;
                     return true;
@@ -449,16 +423,10 @@ fn group_expression_origin<'a>(
             }
             // Trace through Projections that produce a single-column deterministic expression
             // (e.g. `SELECT DATE_TRUNC('month', d) AS m ... GROUP BY m`).
-            let Expr::Column {
-                id,
-                qualifier,
-                name,
-                ..
-            } = col
-            else {
+            let Expr::Column { id, .. } = col else {
                 return GroupKeyOrigin::Unknown;
             };
-            resolve_group_column_origin(p, *id, qualifier.as_deref(), name, ctes)
+            resolve_group_column_origin(p, *id, ctes)
         }
         SingleColumnExpr::Derived(col) => match group_expression_origin(p, col, ctes) {
             GroupKeyOrigin::Constant => GroupKeyOrigin::Constant,
@@ -475,8 +443,6 @@ fn group_expression_origin<'a>(
 fn resolve_group_column_origin<'a>(
     p: &'a LogicalPlan,
     id: ColumnId,
-    qualifier: Option<&str>,
-    name: &str,
     ctes: &HashMap<u64, &'a LogicalPlan>,
 ) -> GroupKeyOrigin<'a> {
     match p {
@@ -485,7 +451,7 @@ fn resolve_group_column_origin<'a>(
             exprs,
             schema,
         } => {
-            let Some(i) = schema.resolve_column(id, qualifier, name) else {
+            let Some(i) = schema.index_of_id(id) else {
                 return GroupKeyOrigin::Unknown;
             };
             let Some(expr) = exprs.get(i) else {
@@ -495,37 +461,29 @@ fn resolve_group_column_origin<'a>(
         }
         LogicalPlan::Filter { input, .. }
         | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. } => {
-            resolve_group_column_origin(input, id, qualifier, name, ctes)
-        }
+        | LogicalPlan::Limit { input, .. } => resolve_group_column_origin(input, id, ctes),
         LogicalPlan::WithCtes { ctes: defs, body } => {
             let mut scoped = ctes.clone();
             for def in defs {
                 scoped.insert(def.id, &def.plan);
             }
-            resolve_group_column_origin(body, id, qualifier, name, &scoped)
+            resolve_group_column_origin(body, id, &scoped)
         }
         LogicalPlan::CteRef { id: cte_id, schema } => {
             let mut scope = ctes.clone();
             let Some(def) = scope.remove(cte_id) else {
                 return GroupKeyOrigin::Unknown;
             };
-            let Some(pos) = schema.resolve_column(id, qualifier, name) else {
+            let Some(pos) = schema.index_of_id(id) else {
                 return GroupKeyOrigin::Unknown;
             };
             let def_schema = def.schema_ref();
             let Some(field) = def_schema.fields.get(pos) else {
                 return GroupKeyOrigin::Unknown;
             };
-            resolve_group_column_origin(
-                def,
-                field.column_id(),
-                field.qualifier.as_deref(),
-                &field.name,
-                &scope,
-            )
+            resolve_group_column_origin(def, field.column_id(), &scope)
         }
-        _ => resolve_column_origin(p, id, qualifier, name, ctes)
+        _ => resolve_column_origin(p, id, ctes)
             .map_or(GroupKeyOrigin::Unknown, GroupKeyOrigin::Direct),
     }
 }
@@ -535,16 +493,10 @@ pub(crate) fn expression_origin<'a>(
     expr: &Expr,
     ctes: &HashMap<u64, &'a LogicalPlan>,
 ) -> Option<ColumnOrigin<'a>> {
-    let Expr::Column {
-        id,
-        qualifier,
-        name,
-        ..
-    } = expr
-    else {
+    let Expr::Column { id, .. } = expr else {
         return None;
     };
-    resolve_column_origin(p, *id, qualifier.as_deref(), name, ctes)
+    resolve_column_origin(p, *id, ctes)
 }
 
 pub(crate) struct ColumnOrigin<'a> {
@@ -690,28 +642,20 @@ impl ColumnOrigin<'_> {
 pub(crate) fn resolve_column_origin<'a>(
     p: &'a LogicalPlan,
     id: ColumnId,
-    qualifier: Option<&str>,
-    name: &str,
     ctes: &HashMap<u64, &'a LogicalPlan>,
 ) -> Option<ColumnOrigin<'a>> {
     match p {
         LogicalPlan::TableScan(spec) => {
             let proj = spec.projected_schema();
-            let resolved_idx = proj.resolve_column(id, qualifier, name);
-            let col_name = resolved_idx
-                .map(|i| proj.field(i).name.as_str())
-                .unwrap_or(name);
-            let target_id = resolved_idx.map(|i| proj.field(i).column_id());
+            let resolved_idx = proj.index_of_id(id)?;
+            let col_name = proj.field(resolved_idx).name.as_str();
+            let target_id = proj.field(resolved_idx).column_id();
             let mut col_filters = Vec::new();
             for f in &spec.filters {
                 for conjunct in split_conjunction_ref(f) {
                     let mut refs = HashSet::new();
                     conjunct.referenced_ids_in(&spec.schema, &mut refs);
-                    let mut names = HashSet::new();
-                    conjunct.referenced_columns(&mut names);
-                    if target_id.is_some_and(|tid| tid.is_bound() && refs.contains(&tid))
-                        || names.contains(col_name)
-                    {
+                    if target_id.is_bound() && refs.contains(&target_id) {
                         col_filters.push((conjunct, spec.schema.clone()));
                     }
                 }
@@ -736,7 +680,7 @@ pub(crate) fn resolve_column_origin<'a>(
             exprs,
             schema,
         } => {
-            let i = schema.resolve_column(id, qualifier, name)?;
+            let i = schema.index_of_id(id)?;
             expression_origin(input, exprs.get(i)?, ctes)
         }
         LogicalPlan::Aggregate {
@@ -747,7 +691,7 @@ pub(crate) fn resolve_column_origin<'a>(
             default_groups,
             ..
         } if default_groups.is_empty() => {
-            let i = schema.resolve_column(id, qualifier, name)?;
+            let i = schema.index_of_id(id)?;
             let mut origin = expression_origin(input, group_exprs.get(i)?, ctes)?;
             if !grouping_sets.is_empty() {
                 // Grouping sets can independently null individual keys of the same tuple.
@@ -758,21 +702,21 @@ pub(crate) fn resolve_column_origin<'a>(
         }
         LogicalPlan::Unnest { input, .. } => {
             // Appended element and ordinality columns have no base-table domain.
-            let pos = p.schema_ref().resolve_column(id, qualifier, name)?;
+            let pos = p.schema_ref().index_of_id(id)?;
             join_column_origin(input, pos, false, ctes)
         }
         LogicalPlan::Limit { input, .. } | LogicalPlan::Sort { input, .. } => {
-            let i = input.schema().resolve_column(id, qualifier, name)?;
+            let i = input.schema().index_of_id(id)?;
             join_column_origin(input, i, !matches!(p, LogicalPlan::Sort { .. }), ctes)
         }
         LogicalPlan::Filter { input, predicate } => {
             let schema = input.schema_ref();
-            let key = schema
-                .field(schema.resolve_column(id, qualifier, name)?)
-                .column_id();
+            let slot = schema.index_of_id(id)?;
+            let field = schema.field(slot);
+            let key = field.column_id();
             let mut referenced = HashSet::new();
             predicate.referenced_ids_in(&schema, &mut referenced);
-            let mut origin = resolve_column_origin(input, id, qualifier, name, ctes)?;
+            let mut origin = resolve_column_origin(input, id, ctes)?;
             if referenced.contains(&key) {
                 origin.filtered = true;
                 for conjunct in split_conjunction_ref(predicate) {
@@ -785,7 +729,7 @@ pub(crate) fn resolve_column_origin<'a>(
                 origin.domain = origin
                     .domain
                     .into_iter()
-                    .chain(crate::stats::literal_domain(predicate, name))
+                    .chain(crate::stats::literal_domain(predicate, &field.name))
                     .min();
             }
             Some(origin)
@@ -795,21 +739,15 @@ pub(crate) fn resolve_column_origin<'a>(
             for def in defs {
                 scoped.insert(def.id, &def.plan);
             }
-            resolve_column_origin(body, id, qualifier, name, &scoped)
+            resolve_column_origin(body, id, &scoped)
         }
         LogicalPlan::CteRef { id: cte_id, schema } => {
             let mut scope = ctes.clone();
             let def = scope.remove(cte_id)?;
-            let pos = schema.resolve_column(id, qualifier, name)?;
+            let pos = schema.index_of_id(id)?;
             let def_schema = def.schema_ref();
             let field = def_schema.fields.get(pos)?;
-            let mut origin = resolve_column_origin(
-                def,
-                field.column_id(),
-                field.qualifier.as_deref(),
-                &field.name,
-                &scope,
-            )?;
+            let mut origin = resolve_column_origin(def, field.column_id(), &scope)?;
             // Multiple references can read independent rows of the same CTE.
             origin.tuple_scan = None;
             Some(origin)
@@ -822,7 +760,7 @@ pub(crate) fn resolve_column_origin<'a>(
             ..
         } => {
             let join_type = kind.schema_join_type();
-            let pos = schema.resolve_column(id, qualifier, name)?;
+            let pos = schema.index_of_id(id)?;
             let left_len = left.schema_ref().len();
             let (input, pos, padded) = if join_type == JoinType::RightSemi {
                 (right, pos, false)
@@ -863,13 +801,7 @@ fn join_column_origin<'a>(
 ) -> Option<ColumnOrigin<'a>> {
     let schema = input.schema_ref();
     let field = schema.fields.get(index)?;
-    let mut origin = resolve_column_origin(
-        input,
-        field.column_id(),
-        field.qualifier.as_deref(),
-        &field.name,
-        ctes,
-    )?;
+    let mut origin = resolve_column_origin(input, field.column_id(), ctes)?;
     origin.null_padded |= null_padded;
     Some(origin)
 }

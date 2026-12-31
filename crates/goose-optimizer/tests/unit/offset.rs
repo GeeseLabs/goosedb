@@ -42,7 +42,9 @@ use goose_optimizer::test_utils::scan;
 
 fn values(lo: i64, hi: i64) -> LogicalPlan {
     LogicalPlan::Values {
-        schema: Schema::new(vec![Field::new("x", DataType::Int64, true)]),
+        schema: Schema::new(vec![
+            Field::new("x", DataType::Int64, true).with_id(goose_ir::next_column_id()),
+        ]),
         rows: vec![
             vec![ScalarValue::Int64(lo)],
             vec![ScalarValue::Null(DataType::Int64)],
@@ -85,12 +87,16 @@ fn follows_only_the_requested_non_null_join_values() {
     assert_eq!(range(&semi, 0), Some((-3, 8)));
 
     let mut spec = TableScanSpec::new("t", values(1, 2).schema());
-    spec.filters.push(col("x").lte(lit(1i64)));
+    let x = col_ref(spec.schema.field(0));
+    spec.filters.push(x.clone().lte(lit(1i64)));
     let scan = LogicalPlan::TableScan(spec);
     assert_eq!(range(&scan, 0), None);
-    let restricted = filter(scan, col("x").gte(lit(-3i64)).and(col("x").lte(lit(8i64))));
+    let restricted = filter(
+        scan,
+        x.clone().gte(lit(-3i64)).and(x.clone().lte(lit(8i64))),
+    );
     let projected =
-        goose_optimizer::test_utils::project_named(restricted, vec![(col("x") + lit(1i64), "y")]);
+        goose_optimizer::test_utils::project_named(restricted, vec![(x + lit(1i64), "y")]);
     assert_eq!(range(&projected, 0), Some((-2, 9)));
 }
 
@@ -99,7 +105,7 @@ fn reordered_cte_offset_uses_the_replayed_column_before_adding_a_join_key() {
     let pair = |names: [&str; 2], values: [i64; 2]| LogicalPlan::Values {
         schema: Schema::new(
             names
-                .map(|n| Field::new(n, DataType::Int64, false))
+                .map(|n| Field::new(n, DataType::Int64, false).with_id(goose_ir::next_column_id()))
                 .to_vec(),
         ),
         rows: vec![values.map(ScalarValue::Int64).to_vec()],
@@ -183,9 +189,9 @@ fn set_and_cte_bounds_preserve_input_ownership() {
             right: Box::new(inputs[1].clone()),
             kind: goose_ir::JoinKind::Regular(join_type),
             condition: Some(goose_ir::binary(
-                col_ref(schema.field(0)),
+                col_ref(inputs[0].schema().field(0)),
                 BinaryOp::IsNotDistinctFrom,
-                col_ref(schema.field(0)),
+                col_ref(inputs[1].schema().field(0)),
             )),
             schema: schema.clone(),
         };
@@ -267,16 +273,19 @@ fn wide_index_requires_the_same_unique_slot_for_every_reference() {
 fn wide_filter_and_many_exclusions_index_each_conjunct_once() {
     let n = 64usize;
     let fields: Vec<Field> = (0..n)
-        .map(|i| Field::new(format!("x{i}"), DataType::Int64, false))
-        .collect();
-    let base = LogicalPlan::TableScan(TableScanSpec::new("t", Schema::new(fields)));
-    let pred = (0..n)
         .map(|i| {
-            let c = goose_ir::col_typed(None, format!("x{i}"), DataType::Int64);
+            Field::new(format!("x{i}"), DataType::Int64, false).with_id(goose_ir::next_column_id())
+        })
+        .collect();
+    let pred = fields
+        .iter()
+        .map(|f| {
+            let c = col_ref(f);
             c.clone().gte(lit(0i64)).and(c.lte(lit(10i64)))
         })
         .reduce(Expr::and)
         .unwrap();
+    let base = LogicalPlan::TableScan(TableScanSpec::new("t", Schema::new(fields)));
     let filtered = filter(base, pred);
     let mut cache = BoundsCache::default();
     reset_test_counters();
@@ -294,11 +303,14 @@ fn wide_filter_and_many_exclusions_index_each_conjunct_once() {
     // Repeated exclusions on one slot stay O(M) with compact integer hulls.
     let single = LogicalPlan::TableScan(TableScanSpec::new(
         "u",
-        Schema::new(vec![Field::new("x", DataType::Int64, false)]),
+        Schema::new(vec![
+            Field::new("x", DataType::Int64, false).with_id(goose_ir::next_column_id()),
+        ]),
     ));
-    let mut excl_pred = col("x").gte(lit(0i64)).and(col("x").lte(lit(1000i64)));
+    let sx = col_ref(single.schema().field(0));
+    let mut excl_pred = sx.clone().gte(lit(0i64)).and(sx.clone().lte(lit(1000i64)));
     for k in (2..=512i64).step_by(2) {
-        excl_pred = excl_pred.and(col("x").neq(lit(k)));
+        excl_pred = excl_pred.and(sx.clone().neq(lit(k)));
     }
     let excl_filter = filter(single, excl_pred);
     let mut excl_cache = BoundsCache::default();

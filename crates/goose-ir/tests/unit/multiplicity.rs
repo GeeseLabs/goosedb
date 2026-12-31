@@ -21,7 +21,9 @@ mod tests {
 
     fn values(name: &str, keys: &[Option<i64>], distinct: bool) -> LogicalPlan {
         let input = LogicalPlan::Values {
-            schema: Schema::new(vec![Field::new(name, DataType::Int64, true)]),
+            schema: Schema::new(vec![
+                Field::new(name, DataType::Int64, true).with_id(next_column_id()),
+            ]),
             rows: keys
                 .iter()
                 .map(|key| vec![key.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64)])
@@ -40,17 +42,19 @@ mod tests {
         let left = values("l", &[Some(1), Some(2)], false);
         let join = |join_type, keys: &[Option<i64>], on: bool| {
             let right = values("r", keys, false);
+            let ls = left.schema();
+            let rs = right.schema();
             let schema = match join_type {
-                LeftSemi | LeftAnti => left.schema(),
-                RightSemi => right.schema(),
-                _ => left.schema().merge(&right.schema()),
+                LeftSemi | LeftAnti => ls.clone(),
+                RightSemi => rs.clone(),
+                _ => ls.merge(&rs),
             };
             Facts::derive(&LogicalPlan::Join {
                 left: Box::new(left.clone()),
                 right: Box::new(right),
                 kind: join_type.into(),
                 schema,
-                condition: on.then(|| col("l").eq(col("r"))),
+                condition: on.then(|| col_ref(ls.field(0)).eq(col_ref(rs.field(0)))),
             })
         };
         let keys = &[Some(2), Some(3)];
@@ -169,7 +173,10 @@ mod tests {
                             left: Box::new(left.clone()),
                             right: Box::new(right.clone()),
                             kind: kind.into(),
-                            condition: Some(col("l").eq(col("r"))),
+                            condition: Some(
+                                col_ref(left.schema().field(0))
+                                    .eq(col_ref(right.schema().field(0))),
+                            ),
                             schema: schema.clone(),
                         };
                         let mut rows = vec![];
@@ -233,14 +240,16 @@ mod tests {
             ),
             (1, Some(4), true)
         );
+        let v_col = col_ref(v.schema().field(0));
+        let u_col = col_ref(u.schema().field(0));
         let null_safe_semi = LogicalPlan::Join {
             left: Box::new(v.clone()),
             right: Box::new(u.clone()),
             kind: JoinType::LeftSemi.into(),
             condition: Some(goose_ir::binary(
-                col("v"),
+                v_col.clone(),
                 BinaryOp::IsNotDistinctFrom,
-                col("v"),
+                u_col.clone(),
             )),
             schema: schema.clone(),
         };
@@ -253,11 +262,7 @@ mod tests {
             left: Box::new(v.clone()),
             right: Box::new(u),
             kind: JoinType::LeftAnti.into(),
-            condition: Some(goose_ir::binary(
-                col("v"),
-                BinaryOp::IsNotDistinctFrom,
-                col("v"),
-            )),
+            condition: Some(goose_ir::binary(v_col, BinaryOp::IsNotDistinctFrom, u_col)),
             schema: schema.clone(),
         }));
         assert_eq!(

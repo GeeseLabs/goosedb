@@ -69,17 +69,20 @@ fn id_substitution_is_simultaneous_and_local_to_the_query() {
 
 fn scalar(p: LogicalPlan, name: &str) -> LogicalPlan {
     let agg = count_star();
-    let schema = Schema::new(vec![agg.to_field(&p.schema()).unwrap()]);
+    let schema = Schema::new(vec![
+        agg.to_field(&p.schema()).unwrap().with_id(next_column_id()),
+    ]);
+    let agg_ref = col_ref(schema.field(0));
     project_named(
         LogicalPlan::Aggregate {
             input: Box::new(p),
             group_exprs: vec![],
             grouping_sets: vec![],
-            aggr_exprs: vec![agg.clone()],
+            aggr_exprs: vec![agg],
             default_groups: vec![],
             schema,
         },
-        vec![(col(agg.output_name()), name)],
+        vec![(agg_ref, name)],
     )
 }
 #[test]
@@ -331,33 +334,41 @@ fn shared_windows_and_sets_bind_self_join_columns_by_position() {
             func: WindowFunc::Rank,
             args: vec![],
             partition_by: vec![],
-            order_by: vec![SortExpr::new(col("k"), true, false)],
+            order_by: vec![SortExpr::new(
+                col_ref(projection.schema_ref().field(0)),
+                true,
+                false,
+            )],
             frame: None,
             filter: None,
             data_type: DataType::Int64,
             ignore_nulls: false,
         };
-        let schema = WindowExpr::stage_schema(
+        let mut schema = WindowExpr::stage_schema(
             std::slice::from_ref(&win),
             &["rank"],
             None,
             &projection.schema(),
         )
         .unwrap();
+        schema.fields[1].id = next_column_id();
         let w = LogicalPlan::Window {
             input: Box::new(projection),
             window_exprs: vec![win],
             schema,
             partition_limit: None,
         };
+        let w_k = col_ref(w.schema_ref().field(0));
+        let w_rank = col_ref(w.schema_ref().field(1));
         let schema = Schema::new(vec![
             Field::new("k", DataType::Int64, true),
             Field::new("rank", DataType::Int64, true),
             Field::new("gid", DataType::Int64, false),
-        ]);
+        ])
+        .with_global_ids();
         let expanded = LogicalPlan::Aggregate {
             input: Box::new(w),
-            group_exprs: vec![col("k"), col("rank")],
+            group_exprs: vec![w_k, w_rank],
             grouping_sets: vec![
                 goose_ir::GroupingSet {
                     id: 0,
@@ -602,12 +613,13 @@ fn bounded_multiwindow_accepts_rank_aliases_and_rejects_future_frames() {
 #[test]
 fn deterministic_truncation_can_be_shared_without_merging_tied_payloads() {
     let base = scan("history", &["day", "value"]);
+    let base_schema = base.schema();
     let top = |names: &[&str]| LogicalPlan::Limit {
         input: Box::new(LogicalPlan::Sort {
             input: Box::new(base.clone()),
             exprs: names
                 .iter()
-                .map(|n| SortExpr::new(col(*n), true, false))
+                .map(|n| SortExpr::new(col_ref(base_schema.field_by_name(n).unwrap()), true, false))
                 .collect(),
         }),
         skip: 0,

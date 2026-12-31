@@ -217,7 +217,8 @@ pub(crate) fn build_direct_parquet_plan(
     for expr in filters {
         let unresolved = expr.any_expr(&mut |node| {
             if let Expr::Column { id, .. } = node {
-                let Some(slot) = goose_ir::properties::column_slot(node, table_schema) else {
+                let Some(slot) = goose_ir::properties::physical_column_slot(node, table_schema)
+                else {
                     return true;
                 };
                 let binding = needed.entry(slot).or_insert(*id);
