@@ -333,8 +333,7 @@ impl Rewrite {
                             .all(|(i, ((expr, out_f), in_f))| {
                                 matches!(
                                     expr,
-                                    Expr::Column { id, name, qualifier, .. }
-                                        if visible.resolve_column(*id, qualifier.as_deref(), name) == Some(i)
+                                    Expr::Column { id, .. } if visible.index_of_id(*id) == Some(i)
                                 ) && out_f == in_f
                                     && out_f.qualifier == in_f.qualifier
                             });

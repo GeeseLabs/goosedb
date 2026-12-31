@@ -160,16 +160,10 @@ fn unwrap_passthrough_project(
     {
         let in_schema = input.schema();
         let all_passthrough = exprs.iter().zip(&schema.fields).all(|(e, out_f)| {
-            let Expr::Column {
-                id,
-                qualifier,
-                name,
-                ..
-            } = e
-            else {
+            let Expr::Column { id, .. } = e else {
                 return false;
             };
-            let Some(src_idx) = in_schema.resolve_column(*id, qualifier.as_deref(), name) else {
+            let Some(src_idx) = in_schema.index_of_id(*id) else {
                 return false;
             };
             let src_f = in_schema.field(src_idx);
@@ -182,14 +176,6 @@ fn unwrap_passthrough_project(
     None
 }
 
-fn has_unique_column_resolution(schema: &Schema) -> bool {
-    schema
-        .fields
-        .iter()
-        .enumerate()
-        .all(|(idx, f)| schema.resolve_column(f.id, f.qualifier.as_deref(), &f.name) == Some(idx))
-}
-
 /// Pre-evaluates pure, infallible single-side disjuncts of a `Filter` over an `Inner` join
 /// (optionally separated by a pure non-renaming pass-through `Project`) as a single `Boolean`
 /// flag on that join input, avoiding re-evaluating multi-arm or expensive predicates on every
@@ -200,7 +186,7 @@ fn narrow_filter_disjunction(node: &mut LogicalPlan) -> bool {
         return false;
     };
     let orig_filter_schema = input.schema();
-    if !has_unique_column_resolution(&orig_filter_schema) {
+    if !crate::support::bindings::has_unique_bound_ids(&orig_filter_schema) {
         return false;
     }
     let Some((join_node, mut mid_proj)) = unwrap_passthrough_project(input.as_mut()) else {
@@ -219,10 +205,11 @@ fn narrow_filter_disjunction(node: &mut LogicalPlan) -> bool {
 
     let left_schema = left.schema();
     let right_schema = right.schema();
-    let can_push_right = has_unique_column_resolution(&right_schema);
+    let can_push_right = crate::support::bindings::has_unique_bound_ids(&right_schema);
     // Avoid pushing expensive disjuncts onto the probe side (`left`) when `right` is a filtered
     // input or sub-join, since unmatched probe rows would otherwise pay the pre-evaluation cost.
-    let can_push_left = is_unfiltered_scan(right) && has_unique_column_resolution(&left_schema);
+    let can_push_left =
+        is_unfiltered_scan(right) && crate::support::bindings::has_unique_bound_ids(&left_schema);
     if !can_push_right && !can_push_left {
         return false;
     }
@@ -392,19 +379,11 @@ fn collect_right_only_slots(
     out: &mut HashSet<usize>,
 ) -> bool {
     !expr.any_expr(&mut |node| match node {
-        Expr::Column {
-            id,
-            qualifier,
-            name,
-            ..
-        } => {
-            if left_schema
-                .resolve_column(*id, qualifier.as_deref(), name)
-                .is_some()
-            {
+        Expr::Column { id, .. } => {
+            if left_schema.index_of_id(*id).is_some() {
                 return true;
             }
-            let Some(slot) = right_schema.resolve_column(*id, qualifier.as_deref(), name) else {
+            let Some(slot) = right_schema.index_of_id(*id) else {
                 return true;
             };
             out.insert(slot);
@@ -417,22 +396,10 @@ fn collect_right_only_slots(
 
 fn collect_referenced_right_slots(expr: &Expr, right_schema: &Schema, out: &mut HashSet<usize>) {
     let _ = expr.any_expr(&mut |node| {
-        if let Expr::Column {
-            id,
-            qualifier,
-            name,
-            ..
-        } = node
+        if let Expr::Column { id, .. } = node
+            && let Some(slot) = right_schema.index_of_id(*id)
         {
-            if let Some(slot) = right_schema.resolve_column(*id, qualifier.as_deref(), name) {
-                out.insert(slot);
-            } else if !id.is_bound() {
-                for (slot, field) in right_schema.fields.iter().enumerate() {
-                    if field.name == *name {
-                        out.insert(slot);
-                    }
-                }
-            }
+            out.insert(slot);
         }
         false
     });

@@ -281,41 +281,6 @@ pub(crate) fn existing_filter_nodes(mut plan: &LogicalPlan) -> usize {
     }
 }
 
-/// Returns whether every field's `ColumnId` (or name when unbound) resolves back
-/// to its own slot in O(W) time, including mixed-identity collisions (`x#17`
-/// followed by ID-less `x`).
-pub(crate) fn schema_has_unique_legacy_keys(schema: &Schema) -> bool {
-    let mut seen_ids = HashSet::with_capacity(schema.len());
-    let mut seen_names = HashSet::with_capacity(schema.len());
-    for field in &schema.fields {
-        if field.id.is_bound() {
-            if !seen_ids.insert(field.id) {
-                return false;
-            }
-        } else if seen_names.contains(field.name.as_str()) {
-            return false;
-        }
-        seen_names.insert(field.name.as_str());
-    }
-    true
-}
-
-pub(crate) fn conjuncts_need_new_key_proof<E: std::borrow::Borrow<Expr>>(
-    conjuncts: &[E],
-    schema: &Schema,
-    collisions: &HashSet<usize>,
-) -> bool {
-    conjuncts.iter().any(|c| {
-        c.borrow().any_expr(&mut |e| {
-            matches!(e, Expr::Column { .. })
-                && slot(e, schema).is_some_and(|i| {
-                    let fid = schema.field(i).column_id();
-                    !fid.is_bound() || column_id(e) != Some(fid) || collisions.contains(&i)
-                })
-        })
-    })
-}
-
 pub(crate) struct MappedConjunctOptions<'a> {
     pub(crate) coarse: Option<&'a [bool]>,
     pub(crate) existing_nodes: usize,
@@ -706,12 +671,9 @@ impl PartitionKeys {
         let mut result = Self::default();
         for raw in keys {
             let e = raw;
-            if let Some(key) = column_id(e) {
+            if column_id(e).is_some() {
                 if let Some(i) = slot(e, schema) {
-                    let legacy = result.columns.entry(i).or_default();
-                    if matches!(raw, Expr::Column { .. }) {
-                        legacy.insert(key);
-                    }
+                    result.columns.insert(i);
                 }
             } else if let Some(key) = ExprKey::new(e, schema) {
                 let mut nodes = 0;
@@ -784,15 +746,9 @@ pub(crate) fn partition_filter(
         cursor += 1;
         #[cfg(feature = "test-utils")]
         TEST_PARTITION_PROBES.set(TEST_PARTITION_PROBES.get() + 1);
-        let matched = if let Some(key) = column_id(&e) {
-            slot(&e, child_schema).is_some_and(|i| {
-                partitions.iter().all(|keys| {
-                    keys.columns.get(&i).is_some_and(|legacy| {
-                        needs_proof |= !legacy.contains(&key);
-                        true
-                    })
-                })
-            })
+        let matched = if column_id(&e).is_some() {
+            slot(&e, child_schema)
+                .is_some_and(|i| partitions.iter().all(|keys| keys.columns.contains(&i)))
         } else if !sizes.is_empty() && !matches!(&e, Expr::Literal(_)) {
             let nodes = size;
             let shape = (std::mem::discriminant(&e), nodes);

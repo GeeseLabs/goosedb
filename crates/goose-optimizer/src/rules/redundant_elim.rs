@@ -184,25 +184,6 @@ fn rebase_scan(
     true
 }
 
-/// Exposing `src.qualifier` on an unqualified output field only affects lookups for
-/// `(src.qualifier, dst.name)`. That is safe iff no other output field matches that key.
-fn qualifier_compatible(
-    src: &goose_ir::Field,
-    dst: &goose_ir::Field,
-    output: &Schema,
-    idx: usize,
-) -> bool {
-    if dst.qualifier == src.qualifier {
-        return true;
-    }
-    let (None, Some(q)) = (&dst.qualifier, &src.qualifier) else {
-        return false;
-    };
-    !output.fields.iter().enumerate().any(|(j, other)| {
-        j != idx && other.qualifier.as_deref() == Some(q.as_str()) && other.name == dst.name
-    })
-}
-
 /// Keep a narrowing project until physical pruning knows which predicates
 /// the scan can evaluate without returning their columns.
 fn rebase_project(
@@ -219,7 +200,7 @@ fn rebase_project(
     }
     let mut bindings = HashMap::new();
     let mut next = 0;
-    for (out_idx, (expr, field)) in exprs.iter().zip(&output.fields).enumerate() {
+    for (expr, field) in exprs.iter().zip(&output.fields) {
         let Some(i) = column_slot(expr, source) else {
             return false;
         };
@@ -228,7 +209,7 @@ fn rebase_project(
             || src.name != field.name
             || src.data_type != field.data_type
             || src.nullable != field.nullable
-            || !qualifier_compatible(src, field, output, out_idx)
+            || (field.qualifier.is_some() && field.qualifier != src.qualifier)
         {
             return false;
         }
@@ -386,9 +367,13 @@ fn sort_may_be_covered_or_redundant(
 // An aggregate with every input column in order implements row distinctness.
 fn identity_group(input: &LogicalPlan, groups: &[Expr], schema: &goose_ir::Schema) -> bool {
     let src = input.schema();
-    !groups.is_empty() && schemas_type_compatible(&src, schema) && groups.len() == src.len() && groups.iter().enumerate().all(|(i,e)| {
-        matches!(e, Expr::Column { id, name, qualifier, .. } if src.resolve_column(*id, qualifier.as_deref(), name) == Some(i))
-    })
+    !groups.is_empty()
+        && schemas_type_compatible(&src, schema)
+        && groups.len() == src.len()
+        && groups
+            .iter()
+            .enumerate()
+            .all(|(i, e)| matches!(e, Expr::Column { id, .. } if src.index_of_id(*id) == Some(i)))
 }
 
 pub(crate) fn is_empty(plan: &LogicalPlan) -> bool {
@@ -504,10 +489,7 @@ fn flatten_union(
                 inputs,
                 schema: child_schema,
             } if schemas_type_compatible(child_schema, &schema)
-                && (can_prune
-                    || crate::rules::predicate_pushdown::schema_has_unique_legacy_keys(
-                        child_schema,
-                    )) =>
+                && (can_prune || crate::support::bindings::has_unique_bound_ids(child_schema)) =>
             {
                 changed = true;
                 pending.extend(std::mem::take(inputs).into_iter().rev());
@@ -727,7 +709,8 @@ impl OptimizerRule for RedundantElimination {
                     if exprs.len() == final_schema.len()
                         && *schema == *final_schema
                         && exprs.iter().enumerate().all(|(i, e)| {
-                            qualifier_compatible(final_schema.field(i), schema.field(i), schema, i)
+                            let dst_q = &schema.field(i).qualifier;
+                            (dst_q.is_none() || *dst_q == final_schema.field(i).qualifier)
                                 && column_slot(e, final_schema) == Some(i)
                         })
                     {

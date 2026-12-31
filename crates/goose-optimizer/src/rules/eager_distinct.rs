@@ -226,16 +226,9 @@ fn total_on_schema(expr: &Expr, schema: &Schema) -> bool {
 fn only_uses_schema(expr: &Expr, schema: &Schema, require_column: bool) -> bool {
     let mut has_column = false;
     let invalid = expr.any_expr(&mut |node| match node {
-        Expr::Column {
-            id,
-            qualifier,
-            name,
-            ..
-        } => {
+        Expr::Column { id, .. } => {
             has_column = true;
-            schema
-                .resolve_column(*id, qualifier.as_deref(), name)
-                .is_none()
+            schema.index_of_id(*id).is_none()
         }
         Expr::OuterColumn { .. }
         | Expr::Aggregate { .. }

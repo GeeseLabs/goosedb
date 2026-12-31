@@ -304,13 +304,12 @@ pub(crate) fn bind_outer_in(expr: Expr, outer: Option<&Schema>) -> Result<Expr, 
         } => {
             let column = if let Some(schema) = outer {
                 schema
-                    .resolve_column(*id, qualifier.as_deref(), name)
+                    .index_of_id(*id)
                     .and_then(|i| resolved_col_ref(schema, i))
                     .ok_or_else(|| {
                         IrError::invalid_plan("Missing or ambiguous outer subquery column")
                     })?
             } else {
-                // Even a bound ID may need qualified fallback on an ID-less input.
                 col_with_id(
                     *id,
                     qualifier.take(),
