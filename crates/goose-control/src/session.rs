@@ -129,6 +129,7 @@ impl ControlPlane {
             remote_spill_uri: cfg.remote_spill_uri,
             slow_query_threshold_ms: cfg.slow_query_threshold_ms,
             pg_port: cfg.pg_port,
+            ui_focus: cfg.ui_focus,
             default_storage_credentials: cfg.default_storage_credentials,
             shuffle_credentials: cfg.shuffle_credentials,
             state_credentials: cfg.state_credentials,

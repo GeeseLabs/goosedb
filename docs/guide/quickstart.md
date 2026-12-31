@@ -128,31 +128,28 @@ Then run the same Parquet and Iceberg workflow from a fresh directory:
 mkdir goose-demo && cd goose-demo
 
 # 1. Query built-in sample catalogs and auto-sniffed CSV on stdin (`_` or `stdin`)
-goose "CALL sample_query('tpch', 6)"
-printf 'id,amount\n1,125\n2,340\n' | goose "SELECT id, amount FROM _ WHERE amount > 200" --format jsonl
+goose -c "CALL sample_query('tpch', 6)"
+printf 'id,amount\n1,125\n2,340\n' | goose -c "SELECT id, amount FROM _ WHERE amount > 200" --format jsonl
 
-# 2. Materialize, preview, inspect, copy/convert, and query a local Parquet file
-goose "COPY (SELECT * FROM sample.tpch.orders) TO './orders.parquet'"
-goose ./orders.parquet | head
-goose inspect ./orders.parquet
-goose "SELECT o_orderstatus, COUNT(*) AS orders FROM './orders.parquet' GROUP BY o_orderstatus ORDER BY o_orderstatus"
-goose copy ./orders.parquet ./orders_top.jsonl --where "o_totalprice > 250000" --limit 20 --overwrite
-goose diff ./orders.parquet ./orders.parquet --key o_orderkey
+# 2. Materialize, summarize, convert with `-o`, and query a local Parquet file
+goose -c "SELECT * FROM sample.tpch.orders" -o ./orders.parquet
+goose -c "SUMMARIZE './orders.parquet'"
+goose -c "SELECT o_orderstatus, COUNT(*) AS orders FROM './orders.parquet' GROUP BY o_orderstatus ORDER BY o_orderstatus"
+goose -c "SELECT * FROM './orders.parquet' WHERE o_totalprice > 250000 LIMIT 20" -o ./orders_top.jsonl
 
 # 3. Materialize and query a local Apache Iceberg v3 table
-goose "CREATE TABLE cli_orders USING iceberg LOCATION './cli_orders_iceberg' AS SELECT * FROM './orders.parquet'"
-goose "SELECT o_orderpriority, COUNT(*) AS orders FROM read_iceberg('./cli_orders_iceberg') GROUP BY 1 ORDER BY 1"
+goose -c "CREATE TABLE cli_orders USING iceberg LOCATION './cli_orders_iceberg' AS SELECT * FROM './orders.parquet'"
+goose -c "SELECT o_orderpriority, COUNT(*) AS orders FROM read_iceberg('./cli_orders_iceberg') GROUP BY 1 ORDER BY 1"
 ```
 
-Unquoted names (`FROM orders`) resolve mounted catalog tables; wrap file paths or globs in single quotes (`'./orders.parquet'`) or call `read_parquet` and `read_iceberg`.
+Unquoted names (`FROM orders`) resolve mounted catalog tables; wrap file paths or globs in single quotes (`'./orders.parquet'`) or call `read_parquet` and `read_iceberg`. When `stdout` is piped or redirected without an explicit `--format`, `goose` emits headerless, borderless pure TSV so `n=$(goose -c "SELECT COUNT(*) FROM './orders.parquet'")`, `| awk`, and `| cut` work cleanly.
 
-Start the interactive REPL with `goose sql`:
+Start the interactive inline REPL with `goose` (or launch the local Web Console on a file with `goose ui ./orders.parquet`):
 
 ```sql
-goose (local:memory/default)> SHOW TABLES FROM sample.tpch;
-goose (local:memory/default)> .timer on
-goose (local:memory/default)> CALL sample_query('tpch', 6);
-goose (local:memory/default)> .quit
+local ❯ SHOW TABLES FROM sample.tpch
+local ❯ CALL sample_query('tpch', 6);
+local ❯ .quit
 ```
 
 ## 3. Connect to a local cluster
@@ -177,7 +174,7 @@ with pygoose.connect("http://127.0.0.1:8080", token="goose-dev-token") as cluste
 ```
 
 ```sh
-goose sql --connect http://127.0.0.1:8080 --token goose-dev-token "CALL sample_query('tpch', 6)"
+goose -C http://127.0.0.1:8080 --token goose-dev-token -c "CALL sample_query('tpch', 6)"
 ```
 
 The coordinator may handle a small query itself. Compose starts a static pool of two workers up front. [Check whether a query used both](./cluster/operations-runbook.md), or resize the pool and configure worker routing in [Coordinator & Workers](./cluster/coordinator-and-workers.md).

@@ -38,6 +38,8 @@ struct ClusterResponse {
     cache: serde_json::Value,
     sandbox: SandboxPosture,
     local_engine: LocalEngineStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ui_focus: Option<crate::UiFocusTarget>,
 }
 
 #[derive(Serialize)]
@@ -148,6 +150,7 @@ pub(crate) fn cluster_status(control: &ControlPlane) -> HttpOut {
             cache: control.cache_stats(),
             sandbox: SandboxPosture::from_control(control),
             local_engine: LocalEngineStatus { threads },
+            ui_focus: control.ui_focus.clone(),
         },
     )
 }

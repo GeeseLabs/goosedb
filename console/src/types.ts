@@ -25,6 +25,13 @@ export interface LocalEngineStatus {
   threads: number;
 }
 
+export interface UiFocusTarget {
+  label: string;
+  catalog?: string;
+  table?: string;
+  sql?: string;
+}
+
 export interface CacheStats {
   l1_hits: number;
   l2_hits: number;
@@ -80,6 +87,7 @@ export interface ClusterResponse {
   cache: CacheStatsResponse;
   sandbox: SandboxPosture;
   local_engine?: LocalEngineStatus | null;
+  ui_focus?: UiFocusTarget | null;
 }
 
 export interface ClusterReloadResponse {

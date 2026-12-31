@@ -34,7 +34,7 @@
 
 > [!NOTE]
 > **v1.0 Release Candidate — Interface Stability Contract Active**
-> GooseDB follows the [v1.0 Stability Policy](docs/reference/stability.md) across analytical SQL, the CLI, HTTP `/api/v1/*`, `Goosefile.toml`, C11 ABI, and `pygoose`. Core Tier 1 interfaces are stabilizing for `1.0`, while the native `.goose` file format remains experimental. Review the [Operations Runbook](docs/guide/cluster/operations-runbook.md) before production rollout.
+> GooseDB follows the [v1.0 Stability Policy](docs/reference/stability.md) across analytical SQL, the CLI, HTTP `/api/v1/*`, `Goosefile.toml`, the `.goose` v1.0 file format, C11 ABI, and `pygoose`. Review the [Operations Runbook](docs/guide/cluster/operations-runbook.md) before production rollout.
 
 **GooseDB by GeeseLabs** is an open-source analytical SQL engine written in Rust. Query Parquet, Apache Iceberg, JSONL, and CSV from a single binary or embedded inside Python, C11, or Rust — or run the exact same SQL across a stateless static worker pool (a Flock).
 
@@ -48,38 +48,43 @@ Install `goose` on Linux (`x86_64`/`aarch64`, `glibc >= 2.28` or static `musl`) 
 # Install the latest release candidate (omit `--pre` once v1.0.0 stable ships)
 curl -fsSL https://goosedb.org/install.sh | sh -s -- --pre
 
-# Materialize sample orders, then preview or query the file directly with zero boilerplate
-goose "COPY (SELECT * FROM sample.tpch.orders) TO './orders.parquet' WITH (FORMAT PARQUET)"
-goose ./orders.parquet                                      # TTY: TUI explorer; piped: tabular preview
-goose ./orders.parquet "SELECT o_orderkey, o_orderstatus, o_totalprice FROM _ WHERE o_totalprice > 250000 ORDER BY o_totalprice DESC LIMIT 5"
+# Materialize sample orders, then query or convert directly with `-c` and `-o`
+goose -c "SELECT * FROM sample.tpch.orders" -o ./orders.parquet
+goose -c "SELECT o_orderkey, o_orderstatus, o_totalprice
+          FROM './orders.parquet'
+          WHERE o_totalprice > 250000
+          ORDER BY o_totalprice DESC LIMIT 5"
 
-# Auto-sniff piped JSONL, CSV, TSV, or Parquet on stdin as `_` (or `stdin`)
-printf '{"svc":"api","ms":45}\n{"svc":"auth","ms":12}\n' | goose "SELECT svc, ms FROM _ WHERE ms > 20"
+# Auto-sniff piped JSONL, CSV, TSV, Parquet, or .goose on stdin as `_` (or `stdin`),
+# and emit headerless, borderless pure TSV when piped to other Unix tools
+printf '{"svc":"api","ms":45}\n{"svc":"auth","ms":12}\n' \
+  | goose -c "SELECT svc, ms FROM _ WHERE ms > 20"
 
 # Standard analytical SQL directly over local files, globs, or object storage
-goose "SELECT o_orderstatus,
-              COUNT(*) AS orders,
-              COUNT(DISTINCT o_custkey) AS customers,
-              SUM(o_totalprice) AS revenue
-       FROM './orders.parquet'
-       WHERE o_orderdate >= DATE '1995-01-01'
-       GROUP BY o_orderstatus
-       ORDER BY revenue DESC"
+goose -c "SELECT o_orderstatus,
+                 COUNT(*) AS orders,
+                 COUNT(DISTINCT o_custkey) AS customers,
+                 SUM(o_totalprice) AS revenue
+          FROM './orders.parquet'
+          WHERE o_orderdate >= DATE '1995-01-01'
+          GROUP BY o_orderstatus
+          ORDER BY revenue DESC"
 
-# Zero-SQL verbs: profile, convert/copy, and diff datasets
-goose inspect ./orders.parquet                              # schema, cardinality, top values & percentiles
-goose copy ./orders.parquet ./orders_sample.jsonl --where "o_orderstatus = 'F'" --limit 100 --overwrite
-goose diff ./orders.parquet ./orders.parquet --key o_orderkey
+# Schema & distribution summaries, format conversion, and Unix diff
+goose -c "SUMMARIZE './orders.parquet'"
+goose -c "SELECT * FROM './orders.parquet' WHERE o_orderstatus = 'F' LIMIT 100" -o ./orders_sample.jsonl
+diff <(goose -c "SELECT o_orderkey, o_totalprice FROM './orders.parquet' ORDER BY 1") \
+     <(goose -c "SELECT o_orderkey, o_totalprice FROM './orders.parquet' ORDER BY 1")
 
 # Apache Iceberg v3 tables with row-level DML and zero-copy CLONE
-goose "CREATE TABLE orders_ice USING iceberg LOCATION './ice' AS SELECT * FROM './orders.parquet';
-       DELETE FROM orders_ice WHERE o_orderstatus = 'P';
-       CREATE TABLE orders_clone CLONE orders_ice LOCATION './ice_clone';
-       SELECT COUNT(*) FROM orders_clone"
+goose -c "CREATE TABLE orders_ice USING iceberg LOCATION './ice' AS SELECT * FROM './orders.parquet';
+          DELETE FROM orders_ice WHERE o_orderstatus = 'P';
+          CREATE TABLE orders_clone CLONE orders_ice LOCATION './ice_clone';
+          SELECT COUNT(*) FROM orders_clone"
 
-# Interactive TUI REPL, compact Agent Mode, MCP server, and embedded Web Console
-goose sql                                                   # TUI REPL (Ctrl+O explorer, `? <question>` AI hook)
-goose sql --agent "SELECT * FROM sample.market.trades LIMIT 5"
+# Interactive inline TUI REPL, local Web Console, MCP server, and HTTP coordinator
+goose                                                       # inline TUI REPL (native scrollback, Ctrl+O inspector)
+goose ui ./orders.parquet                                   # local loopback Web Console focused on orders.parquet
 goose mcp --max-scan-bytes 64MiB                            # stdio MCP 2025-03-26 server for AI clients
 goose serve --http 127.0.0.1:8080                           # HTTP API + embedded Web Console
 ```
@@ -136,7 +141,7 @@ Explore per-query charts and reproduction harnesses at [goosedb.org/benchmarks](
 ## Why GooseDB
 
 - **One engine, zero client sizing.** Write SQL or `pygoose.Relation` chains once. Clients connect to an embedded session or a logical Flock (`--connect`, `pygoose.connect(...)`) without passing cluster shapes or node counts.
-- **Analytical SQL, zero-SQL CLI & built-in MCP.** Run standard analytical SQL (`QUALIFY`, `ASOF JOIN`, `PIVOT`/`UNPIVOT`, `GROUP BY ALL`, recursive CTEs, and `system.*` catalog views), inspect/copy/diff files from the shell, explore results interactively in the inline TUI Data Explorer (`Ctrl+O`), or expose bounded catalog and SQL tools to AI agents with `goose mcp`.
+- **Analytical SQL, Unix-first CLI & built-in MCP.** Run standard analytical SQL (`QUALIFY`, `ASOF JOIN`, `PIVOT`/`UNPIVOT`, `GROUP BY ALL`, recursive CTEs, `DESCRIBE`/`SUMMARIZE`, and `system.*` catalog views), compose pure-TSV shell pipelines and `-o` exports from the root `goose` command, inspect results interactively in the inline TUI REPL (`Ctrl+O`) or `goose ui [PATH]`, or expose bounded catalog and SQL tools to AI agents with `goose mcp`.
 - **Open formats & Iceberg v2/v3 DML.** Read and write Parquet, Apache Iceberg (v1–v3 read, v2–v3 write), JSONL, Avro (read), and CSV/TSV on local NVMe or object storage (`s3://`, `gs://`, `az://`), with row-level `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `OPTIMIZE`, zero-copy `CLONE`, `AT (...)` time travel, `iceberg_*` metadata/diff functions, and catalog-free `iceberg` warehouses.
 - **Stateless, topology-aware execution.** One lightweight zero-external-database coordinator schedules queries across a static worker pool with credit-based backpressure and automatic Direct TCP or object-storage shuffle.
 - **Hard resource & security boundaries.** Enforce per-query memory limits, scan budgets, deadlines, deterministic disk spill to `--scratch-dir`, `Goosefile` scoped credentials (`internal = true` operator secrets), and RBAC/OIDC auth.
@@ -164,8 +169,10 @@ Submit interactive or detached jobs from the CLI or Python (the Docker Compose s
 export GOOSE_CONNECT=http://127.0.0.1:8080
 # Required for the Docker Compose stack (omit for unauthenticated loopback `goose serve`):
 export GOOSE_TOKEN="${GOOSE_CLIENT_TOKEN:-goose-dev-token}"
-job_id=$(goose sql --detach "SELECT l_returnflag, COUNT(*) FROM sample.tpch.lineitem GROUP BY 1")
+job_id=$(goose --detach -c "SELECT l_returnflag, COUNT(*) FROM sample.tpch.lineitem GROUP BY 1")
 goose job result "$job_id" --format jsonl
+goose flock status
+goose flock workers
 ```
 
 ```python
@@ -189,7 +196,7 @@ with pygoose.Flock("analytics", threads=4, memory_limit="4GiB"):
 
 ## Workspaces (`Goosefile`) & Open Tables
 
-Save the following workspace as `Goosefile.toml`. Auto-discovered project workspaces downgrade writable mounts (`read_only = false`) to read-only with a warning so read-only queries (`goose "SELECT 1"`) still run cleanly in the same directory; pass `-w Goosefile.toml` explicitly when you want writes enabled.
+Save the following workspace as `Goosefile.toml`. Auto-discovered project workspaces downgrade writable mounts (`read_only = false`) to read-only with a warning so read-only queries (`goose -c "SELECT 1"`) still run cleanly in the same directory; pass `-w Goosefile.toml` explicitly when you want writes enabled.
 
 ```toml
 [defaults]
@@ -204,7 +211,7 @@ uri = "./warehouse"
 read_only = false
 ```
 
-Run `goose workspace check`, then start SQL with `-w Goosefile.toml` to enable writes (`goose sql -w Goosefile.toml`). To serve the same mounts, use `goose serve -w Goosefile.toml`.
+Run `goose workspace check`, then start SQL with `-w Goosefile.toml` to enable writes (`goose -w Goosefile.toml`). To serve the same mounts, use `goose serve -w Goosefile.toml`.
 
 ```sql
 CREATE TABLE lake.sales.clicks (id BIGINT, kind VARCHAR);
@@ -219,8 +226,8 @@ Create a starter with `goose workspace init`. Check it with `goose workspace che
 Inspect query plans with `EXPLAIN` / `EXPLAIN ANALYZE`, print terminal operator summaries with `--perf`, or export a self-contained JSON/HTML/SVG profile artifact with `--perf-out`:
 
 ```sh
-goose --perf "CALL sample_query('tpch', 9)"
-goose --perf-out report.html "CALL sample_query('tpch', 9)"
+goose --perf -c "CALL sample_query('tpch', 9)"
+goose --perf-out report.html -c "CALL sample_query('tpch', 9)"
 ```
 
 ## Build From Source & Ecosystem

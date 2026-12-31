@@ -334,6 +334,49 @@ pub(crate) fn try_open_browser(ctx: &goose_ir::GlobalContext, url: &str) -> Opti
     .ok()
 }
 
+fn build_ui_focus(args: &UiArgs, mount: &ResolvedMount) -> Option<goose_control::UiFocusTarget> {
+    if let Some(file) = &mount.focused_file {
+        let label = file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| file.display().to_string());
+        let stem = sanitized_file_stem(file);
+        let escaped = file.to_string_lossy().replace('\'', "''");
+        return Some(goose_control::UiFocusTarget {
+            label,
+            catalog: Some("local".into()),
+            table: stem,
+            sql: Some(format!("SELECT *\nFROM '{escaped}'\nLIMIT 100;")),
+        });
+    }
+    if args.path.is_some() {
+        let label = mount
+            .root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| mount.root.display().to_string());
+        return Some(goose_control::UiFocusTarget {
+            label,
+            catalog: Some("local".into()),
+            table: None,
+            sql: None,
+        });
+    }
+    if let Some(cat) = args.catalog.as_deref() {
+        let label = Path::new(cat)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| cat.to_owned());
+        return Some(goose_control::UiFocusTarget {
+            label,
+            catalog: Some("main".into()),
+            table: None,
+            sql: None,
+        });
+    }
+    None
+}
+
 pub(crate) async fn run(
     ctx: &Arc<goose_ir::GlobalContext>,
     args: UiArgs,
@@ -372,11 +415,28 @@ pub(crate) async fn run(
     let threads = resolved.threads;
     let memory_limit_bytes = resolved.memory_limit_bytes;
     let warehouse_dir = prepare_local_warehouse(mount.warehouse_location.as_deref(), true)?;
-    let spill_dir = resolved.scratch_dir.as_ref().map(|d| d.join("spill"));
+    let temp_scratch = if resolved.scratch_dir.is_none() {
+        Some(
+            tempfile::Builder::new()
+                .prefix("goose-ui-scratch-")
+                .tempdir()
+                .map_err(|e| {
+                    CliError::invalid_arg(format!("Cannot create temporary scratch directory: {e}"))
+                })?,
+        )
+    } else {
+        None
+    };
+    let effective_scratch = resolved
+        .scratch_dir
+        .clone()
+        .or_else(|| temp_scratch.as_ref().map(|d| d.path().to_path_buf()));
+    let spill_dir = effective_scratch.as_ref().map(|d| d.join("spill"));
     if let Some(dir) = &spill_dir {
         goose_io::DiskSpillRuntime::reclaim_orphans(dir)
             .map_err(|e| CliError::invalid_arg(format!("Cannot recover scratch directory: {e}")))?;
     }
+    let ui_focus = build_ui_focus(&args, &mount);
 
     let config = ControlPlaneConfig {
         mode: "ui".into(),
@@ -387,6 +447,7 @@ pub(crate) async fn run(
         warehouse_dir,
         warehouse_location: mount.warehouse_location.clone(),
         spill_dir,
+        ui_focus,
         ..Default::default()
     };
     let control = binding.attach(ControlPlane::new(config));
@@ -401,7 +462,7 @@ pub(crate) async fn run(
         read_only: resolved.read_only,
         max_input_rows: goose_control::DEFAULT_MAX_INPUT_ROWS,
         max_input_bytes: goose_control::DEFAULT_MAX_INPUT_BYTES,
-        scratch_dir: resolved.scratch_dir.clone(),
+        scratch_dir: effective_scratch,
         ..Default::default()
     };
     let control = control
@@ -470,7 +531,7 @@ pub(crate) async fn run(
     let spill_note = if resolved.scratch_dir.is_some() {
         "disk spill enabled"
     } else {
-        "in-memory"
+        "temp disk spill enabled"
     };
     let memory_label = memory_limit_bytes
         .map(|b| ByteSize(b as u64).to_string())
@@ -540,7 +601,9 @@ pub(crate) async fn run(
         }
     };
     let _ = h_reload.await;
+    drop(control);
     reconcile_shutdown(ctx);
+    drop(temp_scratch);
     if let Some(mut child) = browser_child.take() {
         let _ = child.try_wait();
     }

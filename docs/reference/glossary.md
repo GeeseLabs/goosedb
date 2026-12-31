@@ -18,7 +18,7 @@ Database / Flock  ──▶  Session  ──▶  Workspace (Catalog)  +  Job
 | **Database / Flock** | Execution host | `Database` is an in-process embedded engine owning shared caches and a morsel thread pool; `Flock` is one zero-external-database coordinator plus a static worker pool executing over a shared workspace. | [C11 ABI](./clients/c-abi.md), [Flock Control Plane](../architecture/compute-control-plane.md) |
 | **Session** | Execution context | An isolated Copy-on-Write SQL session opened on a `Database`, remote coordinator, or `Flock`, holding temporary tables, workspace overlays, monotonic sandbox settings, and tenant identity. | [Python (`pygoose`)](./clients/python.md) |
 | **Workspace (`Catalog`)** | Data & policy spec | A declarative [`Goosefile.toml`](./workspace-dsl.md) binding named **Catalog**s (`cas` / `iceberg`, `iceberg_rest`, `directory`, `sample`, `remote`), tables, views, scoped credentials, limits, and profile overlays. | [`Goosefile.toml`](./workspace-dsl.md) |
-| **Job** | Tracked execution | A submitted SQL execution (`submit()` / `POST /api/v1/jobs` / `goose sql --detach`) with `wait()`, `result()`, `progress()`, and `cancel()`, resource limits, idempotency keys, and streaming or materialized results. | [HTTP API & Web Console](./api/protocols-and-console.md) |
+| **Job** | Tracked execution | A submitted SQL execution (`submit()` / `POST /api/v1/jobs` / `goose --detach -c ...`) with `wait()`, `result()`, `progress()`, and `cancel()`, resource limits, idempotency keys, and streaming or materialized results. | [HTTP API & Web Console](./api/protocols-and-console.md) |
 | **Table & View** | Data relations | A persisted or temporary relation inside a **Catalog**. CAS and Iceberg tables support atomic versioned commits and `goose.managed_by` writer fencing; persisted views execute as `SECURITY INVOKER`. | [DDL, DML & OPTIMIZE](./sql/dml-and-ddl.md) |
 
 ## Disambiguated Public Terms
@@ -27,8 +27,8 @@ Database / Flock  ──▶  Session  ──▶  Workspace (Catalog)  +  Job
 | --- | --- | --- |
 | **`Catalog`** | Public name for any attached namespace tree in SQL (`SHOW CATALOGS`, `system.catalogs`), `Goosefile.toml` (`[catalogs.<name>]`), and CLI (`--catalog`). | Internal storage runtime attachments (*mount* is internal to `goose-io`). |
 | **`profile`** | Named environment overlay inside `Goosefile.toml` (`[profiles.<name>]`, selected via `--profile` / `GOOSE_PROFILE`). | Execution performance captures (use **`perf`**) or physical hardware presets (use **`node-size`**). |
-| **`node-size`** | Physical per-node compute preset (`threads` and `memory_limit`, listed by `goose flock profiles`). | Workspace `profile` overlays or query performance captures. |
-| **`perf`** | Execution performance profiling (`--perf`, `--perf-out`, REPL `.perf`) producing [`goose-profile-v1`](./profile-format.md) captures. | Workspace overlays (`.profile` is never a CLI or REPL command). |
+| **`node-size`** | Physical per-node compute preset (`threads` and `memory_limit`, configured at startup or via `pygoose.Flock`). | Workspace `profile` overlays or query performance captures. |
+| **`perf`** | Execution performance profiling (`--perf`, `--perf-out`, SQL `EXPLAIN ANALYZE`) producing [`goose-profile-v1`](./profile-format.md) captures. | Workspace overlays (`.profile` is never a CLI or REPL command). |
 
 ## Architecture & Engine Terms
 

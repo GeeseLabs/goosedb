@@ -14,8 +14,7 @@ import { WidthHandle } from "../WidthHandle";
 import { useEffect, useRef, useState } from "react";
 import { fmtBytes, fmtNum, quoteSingleIdent, statePillTone } from "../../lib/format";
 import {
-  buildReadParquetSql,
-  isParquetPath,
+  buildReadPathSql,
   quoteRelation,
   type TableSummaryTarget,
 } from "../../lib/tableSummary";
@@ -375,11 +374,7 @@ export function CatalogSidebar({
                                             className="catalog-path-btn"
                                             title={`Click to insert query for ${item.location}`}
                                             onClick={() => {
-                                              const q =
-                                                item.kind === "parquet" && item.location
-                                                  ? buildReadParquetSql(item.location)
-                                                  : previewSql;
-                                              onLoadSql(q);
+                                              onLoadSql(buildReadPathSql(item.location!, previewSql));
                                             }}
                                           >
                                             {item.location}
@@ -393,11 +388,7 @@ export function CatalogSidebar({
                                               key={p}
                                               className="catalog-path-btn"
                                               title={`Click to query ${p}`}
-                                              onClick={() =>
-                                                onLoadSql(
-                                                  isParquetPath(p) ? buildReadParquetSql(p) : previewSql,
-                                                )
-                                              }
+                                              onClick={() => onLoadSql(buildReadPathSql(p, previewSql))}
                                             >
                                               {p}
                                             </button>
