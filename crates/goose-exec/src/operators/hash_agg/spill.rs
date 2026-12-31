@@ -601,7 +601,7 @@ impl AggSpillCoordinator {
         emit: &mut EmitPartition<'_>,
     ) -> exn::Result<Option<Box<dyn SpillFileReader>>, ExecError> {
         enum Partition<'a> {
-            Ordinary(DriverAggState),
+            Ordinary(Box<DriverAggState>),
             Packed(PackedPartition<'a>),
         }
 
@@ -620,7 +620,7 @@ impl AggSpillCoordinator {
             check()?;
             let mut state = match packed {
                 Some(plan) => Partition::Packed(plan.start(&mut reservation)?),
-                None => Partition::Ordinary(self.exec.new_spill_partition_state()),
+                None => Partition::Ordinary(Box::new(self.exec.new_spill_partition_state())),
             };
             for index in 0..reader.num_batches() {
                 check()?;
