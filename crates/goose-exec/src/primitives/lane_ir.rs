@@ -31,15 +31,19 @@ pub use eval::eval_tile;
 pub(crate) use eval::eval_tile_masked;
 #[cfg(feature = "test-utils")]
 pub use eval::run_program_batch;
+use goose_function::FuncRegistry;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
+use goose_ir::ErrorCode;
+use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::UnaryOp;
 use goose_vector::RowVector;
+use goose_vector::Vector;
 pub use lower::LaneLowerer;
 pub(crate) use operators::LaneFilterEval;
 pub(crate) use operators::LaneProjectEval;
 
-#[cfg(feature = "test-utils")]
 use crate::error::ExecError;
 use crate::expr_compile::prepare::BoundSlot;
 use crate::expr_compile::prepare::decimal_column_within_precision;
@@ -378,6 +382,7 @@ pub struct LaneProgram {
     input_bindings: Vec<Arc<[BoundSlot]>>,
     checked_slots: Vec<usize>,
     intermediate_filters: Vec<Box<[Reg]>>,
+    recheck_case: bool,
 }
 
 impl LaneProgram {
@@ -504,6 +509,79 @@ pub struct TileOutcome {
     pub error_mask: u64,
     /// First error kind encountered in this tile (if `error_mask != 0`).
     pub error_kind: KernelErrorKind,
+    // SSA destination and lane, only if the first fault came from 64-bit arithmetic.
+    first_arithmetic: Option<(Reg, u8)>,
+}
+
+impl TileOutcome {
+    /// Recover the ordinary diagnostic for the first live arithmetic fault.
+    /// Call before reusing the registers, with the same checked program. The
+    /// caller must rule out speculative work and earlier fallible fallback slots.
+    #[cold]
+    pub fn sql_error(
+        &self,
+        program: &LaneProgram,
+        regs: &TileRegisterFile,
+    ) -> Option<exn::Exn<ExecError>> {
+        if program.recheck_case {
+            return None;
+        }
+        let (failed, lane) = self.first_arithmetic?;
+        let expected = match self.error_kind {
+            KernelErrorKind::DivisionByZero => ErrorCode::DivisionByZero,
+            KernelErrorKind::Overflow => ErrorCode::Overflow,
+            _ => return None,
+        };
+
+        // A lowered register has a single definition. Masked branches cannot
+        // overwrite its operands, even if the tile exits at a later EmitMask.
+        let operand = |reg: Reg| {
+            let i = usize::from(reg.0);
+            if regs.valid.get(i)? & (1_u64 << lane) == 0 {
+                return None;
+            }
+            let bits = regs.lo.get(i)?[usize::from(lane)];
+            let value = match program.reg_types.get(i)? {
+                LaneType::I64 => ScalarValue::Int64(bits as i64),
+                LaneType::U64 => ScalarValue::UInt64(bits),
+                _ => return None,
+            };
+            Some(Vector::new_constant(value, 1))
+        };
+        let registry = FuncRegistry::get();
+        for inst in &program.insts {
+            let (op, lhs, rhs) = match *inst {
+                LaneInst::Add64 { dst, lhs, rhs, .. } if dst == failed => (BinaryOp::Add, lhs, rhs),
+                LaneInst::Sub64 { dst, lhs, rhs, .. } if dst == failed => (BinaryOp::Sub, lhs, rhs),
+                LaneInst::Mul64 { dst, lhs, rhs, .. } if dst == failed => (BinaryOp::Mul, lhs, rhs),
+                LaneInst::Div64 { dst, lhs, rhs, .. } if dst == failed => {
+                    (BinaryOp::IntDiv, lhs, rhs)
+                }
+                LaneInst::Rem64 { dst, lhs, rhs, .. } if dst == failed => (BinaryOp::Mod, lhs, rhs),
+                LaneInst::IntegerRatio { dst, lhs, rhs } if dst == failed => {
+                    (BinaryOp::Div, lhs, rhs)
+                }
+                LaneInst::Neg64 { dst, src, .. } if dst == failed => {
+                    let err = registry
+                        .eval_unary(UnaryOp::Neg, &operand(src)?, None, &DataType::Int64)
+                        .err()?;
+                    return (err.code == expected).then(|| ExecError::from_function(err));
+                }
+                _ => continue,
+            };
+            let left = operand(lhs)?;
+            let ty = if op == BinaryOp::Div {
+                DataType::Float64
+            } else {
+                left.data_type()
+            };
+            let err = registry
+                .eval_binary(op, &left, &operand(rhs)?, None, &ty)
+                .err()?;
+            return (err.code == expected).then(|| ExecError::from_function(err));
+        }
+        None
+    }
 }
 
 #[inline(always)]

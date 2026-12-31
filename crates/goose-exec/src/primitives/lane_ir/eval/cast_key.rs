@@ -24,7 +24,6 @@ use crate::primitives::lane_ir::Reg;
 use crate::primitives::lane_ir::eval::TileStepCtx;
 use crate::primitives::lane_ir::eval::decimal128::pow10_u128;
 use crate::primitives::lane_ir::eval::decimal128::rescale_i128;
-use crate::primitives::lane_ir::eval::record_err;
 use crate::primitives::span::Wide128;
 
 #[inline(always)]
@@ -109,13 +108,8 @@ pub(crate) fn eval_cast64(
             if try_cast {
                 vmask &= !(1u64 << i);
             } else {
-                record_err(
-                    ctx.err_mask,
-                    ctx.err_kind,
-                    i,
-                    vmask,
-                    KernelErrorKind::InvalidCast,
-                );
+                ctx.errors
+                    .record(i, vmask, KernelErrorKind::InvalidCast, None);
             }
         }
     }
@@ -162,13 +156,8 @@ pub(crate) fn eval_widen64_to_128(
                 _ => {
                     ctx.regs.lo[d][i] = 0;
                     ctx.regs.hi[d][i] = 0;
-                    record_err(
-                        ctx.err_mask,
-                        ctx.err_kind,
-                        i,
-                        vmask,
-                        KernelErrorKind::DecimalOverflow,
-                    );
+                    ctx.errors
+                        .record(i, vmask, KernelErrorKind::DecimalOverflow, None);
                 }
             }
         }
@@ -226,13 +215,7 @@ pub(crate) fn eval_narrow128_to_64(
             if try_cast {
                 vmask &= !(1u64 << i);
             } else {
-                record_err(
-                    ctx.err_mask,
-                    ctx.err_kind,
-                    i,
-                    vmask,
-                    KernelErrorKind::Overflow,
-                );
+                ctx.errors.record(i, vmask, KernelErrorKind::Overflow, None);
             }
         }
     }

@@ -21,7 +21,6 @@ use crate::primitives::lane_ir::LaneType;
 use crate::primitives::lane_ir::Reg;
 use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::lane_ir::eval::TileStepCtx;
-use crate::primitives::lane_ir::eval::record_err;
 use crate::primitives::lane_ir::eval::reg_bin_refs;
 use crate::primitives::lane_ir::eval::reg_un_refs;
 
@@ -57,13 +56,8 @@ pub(crate) fn eval_add64(
                 if (ov_sign as i64) < 0 {
                     for i in 0..ctx.tile_len {
                         if (al[i] as i64).overflowing_add(ar[i] as i64).1 {
-                            record_err(
-                                ctx.err_mask,
-                                ctx.err_kind,
-                                i,
-                                vmask,
-                                KernelErrorKind::Overflow,
-                            );
+                            ctx.errors
+                                .record(i, vmask, KernelErrorKind::Overflow, Some(d));
                         }
                     }
                 }
@@ -86,13 +80,8 @@ pub(crate) fn eval_add64(
                 if (ov_carry as i64) < 0 {
                     for i in 0..ctx.tile_len {
                         if al[i].overflowing_add(ar[i]).1 {
-                            record_err(
-                                ctx.err_mask,
-                                ctx.err_kind,
-                                i,
-                                vmask,
-                                KernelErrorKind::Overflow,
-                            );
+                            ctx.errors
+                                .record(i, vmask, KernelErrorKind::Overflow, Some(d));
                         }
                     }
                 }
@@ -139,13 +128,8 @@ pub(crate) fn eval_sub64(
                 if (ov_sign as i64) < 0 {
                     for i in 0..ctx.tile_len {
                         if (al[i] as i64).overflowing_sub(ar[i] as i64).1 {
-                            record_err(
-                                ctx.err_mask,
-                                ctx.err_kind,
-                                i,
-                                vmask,
-                                KernelErrorKind::Overflow,
-                            );
+                            ctx.errors
+                                .record(i, vmask, KernelErrorKind::Overflow, Some(d));
                         }
                     }
                 }
@@ -168,13 +152,8 @@ pub(crate) fn eval_sub64(
                 if (ov_borrow as i64) < 0 {
                     for i in 0..ctx.tile_len {
                         if al[i].overflowing_sub(ar[i]).1 {
-                            record_err(
-                                ctx.err_mask,
-                                ctx.err_kind,
-                                i,
-                                vmask,
-                                KernelErrorKind::Overflow,
-                            );
+                            ctx.errors
+                                .record(i, vmask, KernelErrorKind::Overflow, Some(d));
                         }
                     }
                 }
@@ -219,13 +198,8 @@ pub(crate) fn eval_mul64(
                 if any_ov != 0 {
                     for i in 0..ctx.tile_len {
                         if (al[i] as i64).overflowing_mul(ar[i] as i64).1 {
-                            record_err(
-                                ctx.err_mask,
-                                ctx.err_kind,
-                                i,
-                                vmask,
-                                KernelErrorKind::Overflow,
-                            );
+                            ctx.errors
+                                .record(i, vmask, KernelErrorKind::Overflow, Some(d));
                         }
                     }
                 }
@@ -246,13 +220,8 @@ pub(crate) fn eval_mul64(
                 if any_ov != 0 {
                     for i in 0..ctx.tile_len {
                         if al[i].overflowing_mul(ar[i]).1 {
-                            record_err(
-                                ctx.err_mask,
-                                ctx.err_kind,
-                                i,
-                                vmask,
-                                KernelErrorKind::Overflow,
-                            );
+                            ctx.errors
+                                .record(i, vmask, KernelErrorKind::Overflow, Some(d));
                         }
                     }
                 }
@@ -288,23 +257,13 @@ pub(crate) fn eval_div64(
                 if b == 0 {
                     ctx.regs.lo[d][i] = 0;
                     if check_div_zero {
-                        record_err(
-                            ctx.err_mask,
-                            ctx.err_kind,
-                            i,
-                            vmask,
-                            KernelErrorKind::DivisionByZero,
-                        );
+                        ctx.errors
+                            .record(i, vmask, KernelErrorKind::DivisionByZero, Some(d));
                     }
                 } else if a == i64::MIN && b == -1 {
                     ctx.regs.lo[d][i] = 0;
-                    record_err(
-                        ctx.err_mask,
-                        ctx.err_kind,
-                        i,
-                        vmask,
-                        KernelErrorKind::Overflow,
-                    );
+                    ctx.errors
+                        .record(i, vmask, KernelErrorKind::Overflow, Some(d));
                 } else {
                     ctx.regs.lo[d][i] = (a / b) as u64;
                 }
@@ -317,13 +276,8 @@ pub(crate) fn eval_div64(
                     None => {
                         ctx.regs.lo[d][i] = 0;
                         if check_div_zero {
-                            record_err(
-                                ctx.err_mask,
-                                ctx.err_kind,
-                                i,
-                                vmask,
-                                KernelErrorKind::DivisionByZero,
-                            );
+                            ctx.errors
+                                .record(i, vmask, KernelErrorKind::DivisionByZero, Some(d));
                         }
                     }
                 }
@@ -346,13 +300,9 @@ pub(crate) fn eval_div64(
                 if any_dz != 0 {
                     for (i, &bits) in ar.iter().enumerate().take(ctx.tile_len) {
                         if f64::from_bits(bits) == 0.0 {
-                            record_err(
-                                ctx.err_mask,
-                                ctx.err_kind,
-                                i,
-                                vmask,
-                                KernelErrorKind::DivisionByZero,
-                            );
+                            // After conversion the original integer operands are unavailable.
+                            ctx.errors
+                                .record(i, vmask, KernelErrorKind::DivisionByZero, None);
                         }
                     }
                 }
@@ -392,13 +342,8 @@ pub(crate) fn eval_integer_ratio(
             out[i] = 0;
         } else if b[i] == 0 {
             out[i] = 0;
-            record_err(
-                ctx.err_mask,
-                ctx.err_kind,
-                i,
-                live,
-                KernelErrorKind::DivisionByZero,
-            );
+            ctx.errors
+                .record(i, live, KernelErrorKind::DivisionByZero, Some(d));
         } else {
             out[i] = goose_ir::decimal::integer_division(
                 integer(a[i], types[l]),
@@ -422,13 +367,8 @@ pub(crate) fn eval_rem64(ctx: &mut TileStepCtx<'_>, dst: Reg, lhs: Reg, rhs: Reg
                 let b = ctx.regs.lo[r][i] as i64;
                 if b == 0 {
                     ctx.regs.lo[d][i] = 0;
-                    record_err(
-                        ctx.err_mask,
-                        ctx.err_kind,
-                        i,
-                        vmask,
-                        KernelErrorKind::DivisionByZero,
-                    );
+                    ctx.errors
+                        .record(i, vmask, KernelErrorKind::DivisionByZero, Some(d));
                 } else {
                     ctx.regs.lo[d][i] = a.wrapping_rem(b) as u64;
                 }
@@ -439,13 +379,8 @@ pub(crate) fn eval_rem64(ctx: &mut TileStepCtx<'_>, dst: Reg, lhs: Reg, rhs: Reg
                 let b = ctx.regs.lo[r][i];
                 if b == 0 {
                     ctx.regs.lo[d][i] = 0;
-                    record_err(
-                        ctx.err_mask,
-                        ctx.err_kind,
-                        i,
-                        vmask,
-                        KernelErrorKind::DivisionByZero,
-                    );
+                    ctx.errors
+                        .record(i, vmask, KernelErrorKind::DivisionByZero, Some(d));
                 } else {
                     ctx.regs.lo[d][i] = ctx.regs.lo[l][i] % b;
                 }
@@ -483,13 +418,8 @@ pub(crate) fn eval_neg64(
                 if any_ov != 0 {
                     for (i, &bits) in src_lo.iter().enumerate().take(ctx.tile_len) {
                         if bits == (i64::MIN as u64) {
-                            record_err(
-                                ctx.err_mask,
-                                ctx.err_kind,
-                                i,
-                                vmask,
-                                KernelErrorKind::Overflow,
-                            );
+                            ctx.errors
+                                .record(i, vmask, KernelErrorKind::Overflow, Some(d));
                         }
                     }
                 }

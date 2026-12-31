@@ -103,6 +103,7 @@ pub struct LaneLowerer {
     const128_cache: HashMap<Wide128, Reg>,
     last_filter: Option<usize>,
     intermediate_filters: Vec<Box<[Reg]>>,
+    recheck_case: bool,
     /// Current `PushMask` nesting depth (caches are read-only while `mask_depth > 0`).
     mask_depth: usize,
 }
@@ -131,6 +132,7 @@ impl LaneLowerer {
             const128_cache: HashMap::new(),
             last_filter: None,
             intermediate_filters: Vec::new(),
+            recheck_case: false,
             mask_depth: 0,
         }
     }
@@ -366,6 +368,7 @@ impl LaneLowerer {
         let insts = self.insts.len();
         let regs = self.reg_types.len();
         let depth = self.mask_depth;
+        let recheck_case = self.recheck_case;
         if let Some(value) = self.lower_node(region, id)
             && value.data_type == *output
         {
@@ -374,6 +377,7 @@ impl LaneLowerer {
 
         self.insts.truncate(insts);
         self.mask_depth = depth;
+        self.recheck_case = recheck_case;
         if self.reg_types.len() != regs {
             self.reg_types.truncate(regs);
             self.col_cache.retain(|_, reg| usize::from(reg.0) < regs);
@@ -713,10 +717,14 @@ impl LaneLowerer {
                 let mut pushed_not_true = 0usize;
                 for (cond_expr, then_expr) in when_then {
                     // Only the specialized CASE evaluates WHEN as a CompiledFilter.
+                    let [id] = cond_expr.outputs[..] else {
+                        return None;
+                    };
+                    // Searched CASE can retry as a scalar. Conditional aggregate
+                    // arguments can also run WHEN through predicate_mask even
+                    // when general expression evaluation uses a scalar condition.
+                    self.recheck_case |= !cond_expr.nodes[id].infallible;
                     let cond = if simple.is_some() {
-                        let [id] = cond_expr.outputs[..] else {
-                            return None;
-                        };
                         self.lower_filter_truth(&mut LaneRegion::new(cond_expr), id, None)?
                     } else {
                         self.lower_single(cond_expr)?
@@ -1517,6 +1525,7 @@ impl LaneLowerer {
             reg_types: self.reg_types,
             used_cols,
             intermediate_filters: self.intermediate_filters,
+            recheck_case: self.recheck_case,
         }
     }
 }

@@ -20,6 +20,7 @@ use goose_exec::ExecutionContext;
 use goose_exec::HashAggMode;
 use goose_exec::PhysicalPlan;
 use goose_exec::execute_physical_plan;
+use goose_exec::test_utils::primitives::lane_ir::TILE_LANES;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
@@ -45,7 +46,7 @@ use goose_vector::TableSource;
 use crate::rows::make_batch;
 
 #[test]
-fn fused_aggregate_preserves_batch_error_order() {
+fn fused_aggregate_reports_live_errors_in_tile_order() {
     let schema = Schema::from_fields([
         Field::new("x", DataType::Int64, false),
         Field::nullable("keep", DataType::Boolean),
@@ -88,23 +89,35 @@ fn fused_aggregate_preserves_batch_error_order() {
                 mode: HashAggMode::Single,
                 schema: output,
             };
-            for enabled in ["0", "1"] {
+            let run = |enabled: &str, size| {
                 let _guard = GlobalContext::isolated()
                     .env("GOOSE_EXEC_PRIMITIVES", enabled)
                     .build()
                     .enter();
                 let config = ExecutionConfig::default()
                     .with_num_drivers(1)
-                    .with_batch_size(batch_size);
+                    .with_batch_size(size);
                 let ctx = ExecutionContext::local(&config, &tables);
-                let result = execute_physical_plan(&plan, &ctx)
+                execute_physical_plan(&plan, &ctx)
                     .map(|(batches, _)| batches[0].get_row(0)[0].clone())
-                    .map_err(|err| err.code);
-                assert_eq!(
-                    result, expected,
-                    "zero={zero} max={max} batch_size={batch_size} primitives={enabled}"
-                );
-            }
+                    .map_err(|err| err.code)
+            };
+            assert_eq!(run("0", batch_size), expected);
+            // Only a fault on a different live row can change the result.
+            // An ordinary driver fed a tile at a time is an independent
+            // witness for the error, including the same filters and guards.
+            let reference = if expected.is_err() && batch_size > TILE_LANES {
+                let tiled = run("0", TILE_LANES);
+                assert!(tiled.is_err());
+                tiled
+            } else {
+                expected
+            };
+            assert_eq!(
+                run("1", batch_size),
+                reference,
+                "zero={zero} max={max} batch_size={batch_size}"
+            );
         };
 
     let check = |agg: &Expr, zero, max, batch_size, filter, expected| {
@@ -118,7 +131,8 @@ fn fused_aggregate_preserves_batch_error_order() {
         );
     };
 
-    // The addition in SUM((x + 1) DIV x) runs over the whole batch before division.
+    // The ordinary batch evaluates the addition before division. On
+    // separate tiles division on row 0 can win before a later overflow.
     check(&quotient, 0, 63, 129, None, Err(ErrorCode::Overflow));
     check(&quotient, 0, 64, 64, None, Err(ErrorCode::DivisionByZero));
     check(&quotient, 0, 64, 129, None, Err(ErrorCode::Overflow));
@@ -170,6 +184,21 @@ fn fused_aggregate_preserves_batch_error_order() {
     check_plan(&pair, 0, 64, 64, None, Err(ErrorCode::DivisionByZero));
     pair.reverse();
     check_plan(&pair, 0, 64, 129, None, Err(ErrorCode::DivisionByZero));
+
+    // A conditional aggregate runs WHEN as a filter. Even a non-simple
+    // condition must not divide by zero on a NULL left conjunct.
+    let conditional = sum(Expr::Case {
+        operand: None,
+        when_then: vec![(
+            col_ref(schema.field(1))
+                .and(binary(lit(1_i64), BinaryOp::IntDiv, x.clone()).gt(lit(0_i64))),
+            lit(1_i64),
+        )],
+        else_expr: Some(Box::new(lit(0_i64))),
+        data_type: DataType::Int64,
+    });
+    check(&conditional, 0, 1, 129, None, Ok(ScalarValue::Int64(0)));
+    check(&conditional, 0, 64, 129, None, Ok(ScalarValue::Int64(63)));
 
     // Aggregate FILTER must hide both faults, including a NULL predicate at zero.
     for (mut agg, expected) in [(sum(x), 63), (quotient, 126)] {
