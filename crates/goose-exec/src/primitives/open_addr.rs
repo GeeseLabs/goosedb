@@ -21,6 +21,7 @@
 //! its load-factor ceiling so the outer host driver can reserve memory and grow (or
 //! spill) cleanly.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::error::ExecError;
@@ -38,7 +39,7 @@ pub const EMPTY_SLOT: u32 = u32::MAX;
 pub const MIN_TABLE_SLOTS: usize = 64;
 
 /// Maximum groups between cancellation checks during a merge.
-pub(super) const MERGE_CHECK_GROUPS: usize = 4096;
+pub(crate) const MERGE_CHECK_GROUPS: usize = 4096;
 
 /// Mix scalar keys once, before masking. Keep the XXH3 ordering used by distinct merges.
 /// Already hashed keys (including seeded dictionary hashes) go straight to `probe_slot`.
@@ -214,27 +215,36 @@ impl<Keys> GroupTable<Keys> {
             .saturating_add(self.hashes.capacity().saturating_mul(size_of::<u64>()))
     }
 
+    /// Changing the hash function can reuse the same admitted slot array.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn reset_index(&mut self, capacity: usize) {
+        if capacity == self.slots.len() {
+            self.slots.entries.fill(EMPTY_SLOT);
+        } else {
+            self.slots = GroupIndex::new(capacity);
+        }
+        self.rehash_count = self.rehash_count.saturating_add(1);
+    }
+
     /// Reinsert in group order so rolling back a suffix cannot break an older
     /// probe chain. A dedicated NULL group never occupies a slot.
     #[cold]
     #[inline(never)]
-    pub(crate) fn rebuild_index(
+    pub(crate) fn index_groups(
         &mut self,
-        capacity: usize,
+        groups: Range<usize>,
         null_group: Option<u32>,
         key_and_tag: impl Fn(&Keys, &[u64], usize) -> (u64, u32),
     ) {
-        let mut slots = GroupIndex::new(capacity);
-        for group in 0..self.num_groups {
+        for group in groups {
             if null_group == Some(group as u32) {
                 continue;
             }
             let (hash, tag) = key_and_tag(&self.keys, &self.hashes, group);
-            let pos = probe_slot(&slots, hash, |id| id == EMPTY_SLOT);
-            slots.insert(pos, group as u32, tag);
+            let pos = probe_slot(&self.slots, hash, |id| id == EMPTY_SLOT);
+            self.slots.insert(pos, group as u32, tag);
         }
-        self.slots = slots;
-        self.rehash_count = self.rehash_count.saturating_add(1);
     }
 }
 
@@ -542,9 +552,12 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
         let next_slots = next_capacity::<u32>(self.slots.len(), MIN_TABLE_SLOTS)
             .expect("slot capacity overflow");
         let next_max = max_groups_for_slots(next_slots) as usize;
-        self.rebuild_index(next_slots, self.keys.null_group, |_, hashes, gid| {
-            (hashes[gid], 0)
-        });
+        self.reset_index(next_slots);
+        self.index_groups(
+            0..self.num_groups,
+            self.keys.null_group,
+            |_, hashes, gid| (hashes[gid], 0),
+        );
         // At the u32 group ID ceiling, doubling the vector capacity would
         // exceed the number of keys and hashes covered by the reservation.
         self.keys

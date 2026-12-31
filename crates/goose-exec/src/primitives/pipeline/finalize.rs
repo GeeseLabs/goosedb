@@ -37,7 +37,6 @@ use crate::error::ExecError;
 #[cfg(feature = "test-utils")]
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
-use crate::operators::hash_agg::ColumnarAccs;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::adaptive::take_largest;
 use crate::operators::hash_agg::spill::AggSpillCoordinator;
@@ -53,7 +52,6 @@ use crate::primitives::open_addr::max_groups_for_slots;
 use crate::primitives::open_addr::next_capacity;
 use crate::primitives::radix_scatter::LEVEL1_FANOUT;
 use crate::primitives::radix_scatter::group_partition;
-use crate::primitives::scatter_agg::fixed_accumulators;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
 
@@ -451,27 +449,32 @@ pub(crate) fn finalize_aggregate(
     nonowner_global: bool,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<BatchStream, ExecError> {
-    let Some(plan) = lanes else {
-        return finalize_standard_grouping_states(
-            exec,
-            spill_coord,
-            outcomes
-                .into_iter()
-                .map(AggregateOutcome::into_ordinary)
-                .collect(),
-            nonowner_global,
-            ctx,
-        );
+    let spilled = || spill_coord.filter(|spill| spill.has_spilled());
+    // A global lane driver already owns the same single row of typed columns
+    // as an ordinary driver. Keep their order, including floating-point sums.
+    let Some((plan, width)) = lanes.and_then(|plan| Some((plan, plan.key_layout()?.width())))
+    else {
+        ctx.check_cancelled()?;
+        let pairs = outcomes
+            .into_iter()
+            .filter_map(|outcome| match outcome {
+                AggregateOutcome::Evicted => {
+                    debug_assert!(spilled().is_some());
+                    None
+                }
+                resident => Some(resident.into_ordinary()),
+            })
+            .collect();
+        return finalize_standard_grouping_states(exec, spill_coord, pairs, nonowner_global, ctx);
     };
     let any_ordinary = outcomes
         .iter()
         .any(|o| matches!(o, AggregateOutcome::Ordinary(..)));
     // An evicted driver may have resumed and finished in packed state.
     // Finalize its committed prefix even when no table remains in memory.
-    let spilled = || spill_coord.filter(|spill| spill.has_spilled());
     if any_ordinary || spilled().is_some() {
         let mut pairs = Vec::with_capacity(outcomes.len());
-        let combine = plan.key_layout().is_some() && !plan.needs_driver_order();
+        let combine = !plan.needs_driver_order();
         let mut grouped = None;
         let check = || ctx.check_cancelled();
         for outcome in outcomes {
@@ -481,6 +484,13 @@ pub(crate) fn finalize_aggregate(
                 AggregateOutcome::Primitive(mut mode, mut source) => {
                     check()?;
                     if !mode.has_groups() {
+                        continue;
+                    }
+                    if spilled().is_none()
+                        && let Some(key_type) = plan.direct_integral_key()
+                    {
+                        let state = mode.into_integral(key_type, &mut source, &check)?;
+                        pairs.push((state, source));
                         continue;
                     }
                     let chunks = mode.drain_chunks(exec, &mut source)?;
@@ -523,69 +533,36 @@ pub(crate) fn finalize_aggregate(
     }
 
     let t0_ns = plan.host.monotonic_ns();
-    let driver_count = outcomes.len();
     let drivers = outcomes.into_iter().filter_map(|outcome| match outcome {
         AggregateOutcome::Primitive(mode, charge) => Some((mode, charge)),
         AggregateOutcome::Evicted | AggregateOutcome::Ordinary(..) => None,
     });
-    let mut out_batches: Vec<RowVector> = Vec::new();
-
-    if let Some(layout) = plan.key_layout() {
-        let merged = match layout.width() {
-            PackedKeyWidth::U64 => {
-                let tables = drivers
-                    .filter_map(|(mode, res)| match mode {
-                        PrimitiveMode::Grouped64(table) if table.num_groups() > 0 => {
-                            Some((table, res))
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                finalize_grouped_tables(tables, plan, exec, spill_coord, ctx)?
-            }
-            PackedKeyWidth::W128 => {
-                let tables = drivers
-                    .filter_map(|(mode, res)| match mode {
-                        PrimitiveMode::Grouped128(table) if table.num_groups() > 0 => {
-                            Some((table, res))
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                finalize_grouped_tables(tables, plan, exec, spill_coord, ctx)?
-            }
-        };
-        match merged {
-            GroupedMergeResult::Batches(batches) => out_batches = batches,
-            GroupedMergeResult::Spilled(stream) => return Ok(stream),
+    let merged = match width {
+        PackedKeyWidth::U64 => {
+            let tables = drivers
+                .filter_map(|(mode, res)| match mode {
+                    PrimitiveMode::Grouped64(table) if table.num_groups() > 0 => Some((table, res)),
+                    _ => None,
+                })
+                .collect();
+            finalize_grouped_tables(tables, plan, exec, spill_coord, ctx)?
         }
-    } else {
-        // Global output still owns the merged accumulators until emission.
-        let mut reservations = Vec::with_capacity(driver_count);
-        let mut merged_accs: Option<ColumnarAccs> = None;
-        for (mode, charge) in drivers {
-            reservations.push(charge);
-            if let PrimitiveMode::Global { accs, has_rows } = mode
-                && has_rows
-            {
-                match &mut merged_accs {
-                    None => merged_accs = Some(accs),
-                    Some(dst) => dst.merge_group_from(0, &accs, 0),
-                }
-            }
+        PackedKeyWidth::W128 => {
+            let tables = drivers
+                .filter_map(|(mode, res)| match mode {
+                    PrimitiveMode::Grouped128(table) if table.num_groups() > 0 => {
+                        Some((table, res))
+                    }
+                    _ => None,
+                })
+                .collect();
+            finalize_grouped_tables(tables, plan, exec, spill_coord, ctx)?
         }
-        ctx.check_cancelled()?;
-        if merged_accs.is_none() && !nonowner_global {
-            merged_accs = Some(fixed_accumulators(&plan.agg_specs, 1));
-        }
-        if let Some(accs) = merged_accs {
-            let cols = accs.emit_columns(0, 1, exec.mode.clone())?;
-            let batch = RowVector::new_with_rows(Arc::clone(&exec.output_schema), cols, 1)
-                .map_err(ExecError::from_vector)?;
-            out_batches.push(batch);
-        }
-        drop(reservations);
-    }
+    };
+    let out_batches = match merged {
+        GroupedMergeResult::Batches(batches) => batches,
+        GroupedMergeResult::Spilled(stream) => return Ok(stream),
+    };
 
     exec.metrics
         .add_wall_ns(plan.host.monotonic_ns().saturating_sub(t0_ns));

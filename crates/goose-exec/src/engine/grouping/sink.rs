@@ -63,10 +63,11 @@ pub enum AggregateOutcome {
 
 impl AggregateOutcome {
     pub(crate) fn into_ordinary(self) -> (DriverAggState, MemoryReservation) {
-        let Self::Ordinary(state, charge) = self else {
-            unreachable!("ordinary aggregation cannot produce packed groups")
-        };
-        (*state, charge)
+        match self {
+            Self::Ordinary(state, charge) => (*state, charge),
+            Self::Primitive(mode, charge) => (mode.into_global(), charge),
+            Self::Evicted => unreachable!("evicted driver has no resident state"),
+        }
     }
 }
 
