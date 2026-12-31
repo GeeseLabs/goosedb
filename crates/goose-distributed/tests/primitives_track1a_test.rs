@@ -486,8 +486,11 @@ fn fused_group_growth_replays_only_unconsumed_rows() {
         assert_eq!(root.metrics.rows_in, kept);
         assert_eq!((project.rows_in, project.rows_out), (kept, kept));
         assert_eq!((filter.rows_in, filter.rows_out), (input, kept));
-        assert_eq!(filter.batches_in, project.batches_in);
-        assert_eq!(project.batches_in, root.metrics.batches_in);
+        // Admission can split the batch at a tile boundary. No step received
+        // a second input batch from its producer.
+        assert_eq!((filter.batches_in, filter.batches_out), (1, 1));
+        assert_eq!((project.batches_in, project.batches_out), (1, 1));
+        assert_eq!(root.metrics.batches_in, 1);
         assert_eq!(
             (filter.bytes_in, filter.output_bytes),
             (input * 8, kept * 8)
