@@ -215,7 +215,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     // factor. String keys use its remaining bits to reject a probe before
     // touching the out-of-line group hash or string descriptor.
     #[inline]
-    pub(super) fn slot_bits(mask: usize, key: u64) -> (u32, u32) {
+    fn slot_bits(mask: usize, key: u64) -> (u32, u32) {
         let ids = if K::TAG_SLOTS { mask as u32 } else { u32::MAX };
         (ids, (key >> 32) as u32 & !ids)
     }

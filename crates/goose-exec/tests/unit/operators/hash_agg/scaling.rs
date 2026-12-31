@@ -60,32 +60,34 @@ fn string_group_tags_survive_rehash_and_full_hash_collisions() {
 }
 
 #[test]
-fn batch_probe_checks_keys_at_wrapped_neighbor_before_reusing_a_group() {
+fn batch_probe_checks_keys_along_a_wrapped_chain_before_reusing_a_group() {
     let mut table = GenericAggTable::new(vec![DataType::Int32], Arc::new(vec![]), 16);
     let col =
-        Vector::from_scalars(&DataType::Int32, &[10, 20, 30].map(ScalarValue::Int32)).unwrap();
+        Vector::from_scalars(&DataType::Int32, &[10, 20, 30, 40].map(ScalarValue::Int32)).unwrap();
     let resolved = ResolvedKeyVec::from_vector(&col);
     let readers = [resolved.as_reader()];
     let mask = table.slots.len() - 1;
-    let [home, other]: [u64; 2] = (0u64..)
+    let [home, other, deep]: [u64; 3] = (0u64..)
         .filter(|&h| {
             goose_exec::test_utils::operators::hash_agg::table::slot_hash(h) as usize & mask == mask
         })
-        .take(2)
+        .take(3)
         .collect::<Vec<_>>()
         .try_into()
         .unwrap();
-    let hashes = [home, other, other];
+    let hashes = [home, other, deep, deep];
     let mut groups = Vec::new();
 
-    table.probe_batch(None, &readers, &hashes, &[0, 1], &mut groups);
-    assert_eq!(groups, [0, 1]);
+    table.probe_batch(None, &readers, &hashes, &[0, 1, 2], &mut groups);
+    assert_eq!(groups, [0, 1, 2]);
     assert_eq!(table.slots[0] & mask as u32, 1);
+    assert_eq!(table.slots[1] & mask as u32, 2);
 
+    // The last two keys share a tag and hash, and the new one repeats within the block.
     groups.clear();
-    table.probe_batch(None, &readers, &hashes, &[2, 1, 2, 0], &mut groups);
-    assert_eq!(groups, [2, 1, 2, 0]);
-    assert_eq!(table.num_groups, 3);
+    table.probe_batch(None, &readers, &hashes, &[3, 2, 3, 1, 0], &mut groups);
+    assert_eq!(groups, [3, 2, 3, 1, 0]);
+    assert_eq!(table.num_groups, 4);
 }
 
 #[test]
