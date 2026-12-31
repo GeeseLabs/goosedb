@@ -184,10 +184,10 @@ pub mod goose_db {
         pub use crate::goose_db::codec::decode_bytes::decode_plain_bytes_owned;
         pub use crate::goose_db::codec::encode::PagedColumnWriteResult;
         pub use crate::goose_db::codec::encode::WriteColOpts;
+        pub use crate::goose_db::codec::encode::encode_plain_page;
+        pub use crate::goose_db::codec::encode::write_bytes_column_with_pgi as write_bytes_column;
         pub use crate::goose_db::codec::encode::write_paged_column_with_pgi as write_paged_column;
-        pub use crate::goose_db::codec::encode_bytes::encode_plain_page;
-        pub use crate::goose_db::codec::encode_bytes::write_bytes_column_with_pgi as write_bytes_column;
-        pub use crate::goose_db::codec::encode_scalar::write_u64_column_with_pgi as write_u64_column;
+        pub use crate::goose_db::codec::encode::write_u64_column_with_pgi as write_u64_column;
         pub use crate::goose_db::codec::file::GooseFileView;
         pub use crate::goose_db::codec::file::GooseFileWriter;
         pub use crate::goose_db::codec::fsst::FsstPageRef;

@@ -19,8 +19,10 @@
 
 mod alp;
 mod bitpack;
+mod column_input;
 mod encode;
 mod encode_bytes;
+mod encode_scalar;
 mod fastlanes;
 mod index;
 mod int_like;
@@ -54,23 +56,43 @@ pub use self::bitpack::unpack_bits_with;
 pub use self::bitpack::unpack_u64_lanes;
 pub use self::bitpack::unpack_u64_selected;
 pub use self::bitpack::zigzag_decode;
+pub use self::column_input::BitSlice;
+pub use self::column_input::ByteSliceAccessor;
+pub use self::column_input::ColumnInput;
+pub use self::column_input::IntKind;
+pub use self::column_input::VariantPageShredder;
+pub use self::column_input::WideI128Kind;
+pub use self::column_input::compute_logical_bytes;
 pub use self::encode::PagePayload;
 pub use self::encode::PageSink;
 pub use self::encode::PageSinkSummary;
+pub use self::encode::PagedColumnWriteResult;
 pub use self::encode::StoredPage;
+pub use self::encode::WriteColOpts;
 pub use self::encode::codec_choice_to_page_codec;
 pub use self::encode::encode_byte_stream_split_body;
 pub use self::encode::page_len;
 pub use self::encode::sample_page_ranges;
 pub use self::encode::write_block_span;
+pub use self::encode::write_paged_column;
+#[cfg(feature = "test-utils")]
+pub use self::encode::write_paged_column_with_pgi;
 pub use self::encode::zstd_level;
 pub use self::encode_bytes::SPREAD_SAMPLE_MIN_ROWS;
 pub use self::encode_bytes::dict_pays_off;
 pub use self::encode_bytes::dict_prefix_too_distinct;
 pub use self::encode_bytes::encode_dict_codes_body;
 pub use self::encode_bytes::encode_dict_sidecar;
+#[cfg(feature = "test-utils")]
+pub use self::encode_bytes::encode_plain_page;
 pub use self::encode_bytes::encode_utf8_plain_body;
 pub use self::encode_bytes::spread_sample_too_distinct;
+pub use self::encode_bytes::write_bytes_column;
+#[cfg(feature = "test-utils")]
+pub use self::encode_bytes::write_bytes_column_with_pgi;
+pub use self::encode_scalar::write_u64_column;
+#[cfg(feature = "test-utils")]
+pub use self::encode_scalar::write_u64_column_with_pgi;
 pub use self::fastlanes::FL_BLOCK;
 pub use self::fastlanes::FlCmp;
 pub use self::fastlanes::FlPredicate;

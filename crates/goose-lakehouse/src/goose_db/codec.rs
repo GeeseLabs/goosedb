@@ -21,8 +21,6 @@ pub(crate) mod decode;
 pub(crate) mod decode_bytes;
 pub(crate) mod decode_sub_column;
 pub(crate) mod encode;
-pub(crate) mod encode_bytes;
-pub(crate) mod encode_scalar;
 pub(crate) mod error;
 pub(crate) mod file;
 pub(crate) mod fsst;

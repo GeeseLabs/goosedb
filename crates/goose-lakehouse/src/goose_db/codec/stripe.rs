@@ -12,27 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Parallel `.goose` stripe writer buffering `RowVector` batches and encoding column chunks.
+//! Engine `RowVector` stripe buffering adapter over `goose_format::stripe`.
 
-use std::collections::BTreeMap;
-use std::io::Cursor;
 use std::io::Seek;
 use std::io::Write;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
-use std::sync::mpsc;
 
-use bytes::Bytes;
 use exn::Result;
 use goose_format::catalog::OwnedTableEntry;
-use goose_format::encoding::EncodingChoice;
+#[cfg(feature = "test-utils")]
 use goose_format::paged::write_block_span;
+use goose_format::schema::GooseSchema;
+#[cfg(feature = "test-utils")]
 use goose_format::schema::TableHll;
-use goose_format::stripe::ColumnChunkMeta;
+#[cfg(feature = "test-utils")]
+pub use goose_format::stripe::EncodeThreads;
+#[cfg(feature = "test-utils")]
 use goose_format::stripe::StripeMeta;
 use goose_format::stripe::StripeOptions;
+use goose_format::stripe::WrittenStripe;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::Schema;
@@ -42,276 +41,96 @@ use goose_vector::RowVector;
 use goose_vector::Vector;
 
 use crate::IoError;
+use crate::goose_db::codec::encode::build_column_input;
+use crate::goose_db::codec::encode::flat_column_closures;
 use crate::goose_db::codec::encode::lane_payload;
-use crate::goose_db::codec::encode::write_paged_column;
 use crate::goose_db::codec::error::FormatResultExt as _;
 use crate::goose_db::codec::schema::fixed_bytes;
-use crate::goose_db::codec::schema::ir_scalar_to_format;
-use crate::goose_db::io_error;
+use crate::goose_db::codec::schema::goose_schema_from_ir;
 
 const STRIPE_ALIGNMENT: usize = 4096;
 const HARD_MAX_STRIPE_BYTES: usize = 64 << 20;
 const SIZING_CHUNK_ROWS: usize = STRIPE_ALIGNMENT;
-const MIN_PARALLEL_ENCODE_ROWS: usize = 4096;
 
-/// Threads encoding stripe columns across the process. Concurrent writers, such as the drivers
-/// of one sink, share the host's parallelism instead of each spawning a thread per core.
-static ACTIVE_STRIPE_ENCODE_THREADS: AtomicUsize = AtomicUsize::new(0);
-
-/// Encoder threads a stripe write holds from a shared count until it is dropped, including
-/// during a panic.
-pub struct EncodeThreads<'a> {
-    active: &'a AtomicUsize,
-    count: usize,
+enum StripeConcurrency<'a> {
+    #[cfg(feature = "test-utils")]
+    Explicit(usize),
+    Budget {
+        parallelism: usize,
+        active_threads: Option<&'a AtomicUsize>,
+    },
 }
 
-impl<'a> EncodeThreads<'a> {
-    /// Takes up to `want` threads while at most `budget` are active. A writer that would get
-    /// fewer than two takes none and encodes on its own thread.
-    pub fn acquire(active: &'a AtomicUsize, budget: usize, want: usize) -> Self {
-        let mut current = active.load(Ordering::Acquire);
-        loop {
-            let count = want.min(budget.saturating_sub(current));
-            if count < 2 {
-                return Self { active, count: 0 };
-            }
-            match active.compare_exchange_weak(
-                current,
-                current + count,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Self { active, count },
-                Err(actual) => current = actual,
-            }
-        }
-    }
-
-    #[cfg_attr(
-        not(feature = "test-utils"),
-        expect(dead_code, reason = "Queried by stripe encoder unit tests")
-    )]
-    pub fn count(&self) -> usize {
-        self.count
-    }
-}
-
-impl Drop for EncodeThreads<'_> {
-    fn drop(&mut self) {
-        if self.count > 0 {
-            self.active.fetch_sub(self.count, Ordering::AcqRel);
-        }
-    }
-}
-
-pub(crate) struct WrittenStripe {
-    pub(crate) meta: StripeMeta,
-    pub(crate) hlls: Vec<Option<TableHll>>,
-    pub(crate) page_indexes: Vec<Bytes>,
-}
-
-pub(crate) fn write_stripe(
+fn write_row_vector_stripe(
     out: &mut (impl Seek + Write),
     schema: &Schema,
+    format_schema: &GooseSchema,
     batch: &RowVector,
     options: &StripeOptions,
-    parallelism: usize,
+    concurrency: StripeConcurrency<'_>,
 ) -> Result<WrittenStripe, IoError> {
-    let budget = parallelism.max(1);
-    let want = if batch.num_rows >= MIN_PARALLEL_ENCODE_ROWS && schema.len() >= 2 {
-        budget.min(schema.len())
-    } else {
-        0
-    };
-    let threads = EncodeThreads::acquire(&ACTIVE_STRIPE_ENCODE_THREADS, budget, want);
-    write_stripe_with_threads(out, schema, batch, options, threads.count.max(1))
-}
-
-/// Writes one stripe: its column chunks in column order, then a region holding the chunks'
-/// Bloom filters. Encoded `PGI1` page indexes are returned so
-/// [`crate::goose_db::codec::file::GooseFileWriter`] flushes them contiguously right before the
-/// footer. With `threads > 1` the chunks encode concurrently into memory and each is written once
-/// it and every earlier chunk are ready, so the bytes match a sequential write and the first
-/// failing column, in column order, determines the error.
-pub(crate) fn write_stripe_with_threads(
-    out: &mut (impl Seek + Write),
-    schema: &Schema,
-    batch: &RowVector,
-    options: &StripeOptions,
-    threads: usize,
-) -> Result<WrittenStripe, IoError> {
-    let num_cols = schema.len();
-    if batch.columns.len() != num_cols {
+    if batch.columns.len() != schema.len() {
         exn::bail!(IoError::type_mismatch(
             "Batch schema does not match Goose table"
         ));
     }
-    let mut columns = Vec::with_capacity(num_cols);
-    let mut hlls = Vec::with_capacity(num_cols);
-    let mut pending_blooms: Vec<Option<Bytes>> = Vec::with_capacity(num_cols);
-    let mut page_indexes: Vec<Bytes> = Vec::with_capacity(num_cols);
-    if threads <= 1 || num_cols <= 1 {
-        for (field, vector) in schema.fields.iter().zip(&batch.columns) {
-            let (column, hll, bloom, pgi) = encode_column(out, field, vector, options)?;
-            columns.push(column);
-            hlls.push(hll);
-            pending_blooms.push(bloom);
-            page_indexes.push(pgi);
-        }
-    } else {
-        let next = AtomicUsize::new(0);
-        let failed = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            let (tx, rx) = mpsc::channel();
-            for _ in 0..threads.min(num_cols) {
-                let tx = tx.clone();
-                let (next, failed) = (&next, &failed);
-                scope.spawn(move || {
-                    loop {
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        if idx >= num_cols || failed.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let mut buf = Cursor::new(Vec::new());
-                        let res = encode_column(
-                            &mut buf,
-                            &schema.fields[idx],
-                            &batch.columns[idx],
-                            options,
-                        );
-                        if res.is_err() {
-                            failed.store(true, Ordering::Relaxed);
-                        }
-                        if tx.send((idx, res.map(|r| (buf.into_inner(), r)))).is_err() {
-                            break;
-                        }
-                    }
-                });
-            }
-            drop(tx);
-            let mut ready: Vec<Option<_>> = (0..num_cols).map(|_| None).collect();
-            let mut written = 0;
-            let outcome = (|| -> Result<(), IoError> {
-                for (idx, res) in &rx {
-                    ready[idx] = Some(res);
-                    while let Some(res) = ready.get_mut(written).and_then(Option::take) {
-                        let (bytes, (mut column, hll, bloom, pgi)) = res?;
-                        let base = out.stream_position().map_err(io_error)?;
-                        out.write_all(&bytes).map_err(io_error)?;
-                        relocate(&mut column, base);
-                        columns.push(column);
-                        hlls.push(hll);
-                        pending_blooms.push(bloom);
-                        page_indexes.push(pgi);
-                        written += 1;
-                    }
-                }
-                if written != num_cols {
-                    exn::bail!(IoError::internal("A Goose column encoder stopped early"));
-                }
-                Ok(())
-            })();
-            if outcome.is_err() {
-                failed.store(true, Ordering::Relaxed);
-            }
-            outcome
-        })?;
-    }
-    // The stripe's Bloom filters follow its column chunks so planning can read them with one
-    // request, and only when a predicate probes them.
-    for (col, bloom) in columns.iter_mut().zip(pending_blooms) {
-        if let Some(bytes) = bloom {
-            col.bloom = Some(write_block_span(out, &bytes).into_io()?);
+    for (field, vector) in schema.fields.iter().zip(&batch.columns) {
+        if vector.data_type() != field.data_type {
+            exn::bail!(IoError::type_mismatch(format!(
+                "Invalid type for Goose column '{}'",
+                field.name
+            )));
         }
     }
-    Ok(WrittenStripe {
-        meta: StripeMeta {
-            stripe_id: 0,
-            num_rows: batch.num_rows as u64,
-            columns,
-        },
-        hlls,
-        page_indexes,
-    })
-}
-
-/// Encodes one column chunk at the current position of `out`. Any page-level dictionary bitmap
-/// is written immediately after the column's required sidecars (outside the unfiltered
-/// whole-column window, yet adjacent for filtered scans). The chunk's Bloom filter and encoded
-/// `PGI1` page index bytes are returned so the stripe writes Bloom filters together and the file
-/// writer flushes all `PGI1` blocks contiguously right before the footer.
-fn encode_column(
-    out: &mut (impl Seek + Write),
-    field: &Field,
-    vector: &Vector,
-    options: &StripeOptions,
-) -> Result<(ColumnChunkMeta, Option<TableHll>, Option<Bytes>, Bytes), IoError> {
-    if vector.data_type() != field.data_type {
-        exn::bail!(IoError::type_mismatch(format!(
-            "Invalid type for Goose column '{}'",
-            field.name
-        )));
+    let flats: Vec<FlatVector> = batch.columns.iter().map(Vector::to_flat).collect();
+    let mut getters = Vec::with_capacity(flats.len());
+    let mut shredders = Vec::with_capacity(flats.len());
+    for (flat, vector) in flats.iter().zip(&batch.columns) {
+        let (g, s) = flat_column_closures(flat, Some(vector));
+        getters.push(g);
+        shredders.push(s);
     }
-    let (encoding_choice, codec_choice) = options
-        .column_options
-        .get(&field.name)
-        .copied()
-        .unwrap_or((EncodingChoice::Auto, options.codec));
-    let res = write_paged_column(
-        out,
-        field,
-        vector,
-        encoding_choice,
-        codec_choice,
-        options.profile,
-        options.page_rows,
-    )?;
-    let page_dict_mask = res
-        .page_dict_masks
-        .as_deref()
-        .map(|bytes| write_block_span(out, bytes).into_io())
-        .transpose()?;
-    let column = ColumnChunkMeta {
-        uncompressed_len: res.uncompressed_len,
-        logical_bytes: res.logical_bytes,
-        null_count: res.null_count,
-        distinct_count: res.distinct_count,
-        min: res.min.as_ref().and_then(ir_scalar_to_format),
-        max: res.max.as_ref().and_then(ir_scalar_to_format),
-        paged: res.meta,
-        bloom: None,
-        page_dict_mask,
-        metadata: BTreeMap::new(),
-    };
-    Ok((
-        column,
-        res.hll,
-        res.bloom_filter,
-        Bytes::from(res.page_index_bytes),
-    ))
-}
-
-/// Moves the in-stripe spans of a chunk encoded at offset zero to start at `base`.
-/// `page_index` is deferred to the file's trailing contiguous `PGI1` region and keeps offset 0.
-fn relocate(col: &mut ColumnChunkMeta, base: u64) {
-    let meta = &mut col.paged;
-    meta.data_offset += base;
-    for span in [
-        &mut meta.dict,
-        &mut meta.fsst,
-        &mut meta.zstd_dict,
-        &mut meta.offsets,
-        &mut col.page_dict_mask,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        span.offset += base;
+    let inputs: Vec<_> = flats
+        .iter()
+        .enumerate()
+        .map(|(i, flat)| {
+            build_column_input(
+                flat,
+                &schema.fields[i].data_type,
+                getters[i]
+                    .as_ref()
+                    .map(|g| g as &dyn goose_format::paged::ByteSliceAccessor),
+                shredders[i].as_deref(),
+            )
+        })
+        .collect();
+    match concurrency {
+        #[cfg(feature = "test-utils")]
+        StripeConcurrency::Explicit(t) => goose_format::stripe::write_stripe_with_threads(
+            out,
+            format_schema,
+            batch.num_rows,
+            &inputs,
+            options,
+            t,
+        )
+        .into_io(),
+        StripeConcurrency::Budget {
+            parallelism,
+            active_threads,
+        } => goose_format::stripe::write_stripe_columns(
+            out,
+            format_schema,
+            batch.num_rows,
+            &inputs,
+            options,
+            parallelism,
+            active_threads,
+        )
+        .into_io(),
     }
 }
 
-/// Payload bytes of rows `start..end` of `vector` and whether any of them is NULL. Only
-/// variable-width values carry payload beyond their fixed lane.
 fn range_size(vector: &Vector, start: usize, end: usize) -> (usize, bool) {
     let payload = if matches!(
         vector.data_type(),
@@ -343,18 +162,20 @@ pub fn column_type_compatible(actual: &DataType, dst: &Field) -> bool {
 
 pub(crate) struct StripeWriter {
     schema: Arc<Schema>,
+    format_schema: GooseSchema,
     pending: Vec<RowVector>,
     pending_rows: usize,
-    /// Estimated encoded-input size of the buffered rows, as compared with the size targets.
     pending_bytes: usize,
     widths: Vec<ColumnSize>,
     options: StripeOptions,
     parallelism: usize,
+    active_threads: Option<Arc<AtomicUsize>>,
 }
 
 impl StripeWriter {
     pub(crate) fn new(schema: &Schema, options: StripeOptions) -> Self {
         Self {
+            format_schema: goose_schema_from_ir(schema),
             schema: Arc::new(schema.clone()),
             pending: Vec::new(),
             pending_rows: 0,
@@ -362,14 +183,19 @@ impl StripeWriter {
             widths: vec![ColumnSize::default(); schema.len()],
             options,
             parallelism: 1,
+            active_threads: None,
         }
     }
 
-    pub(crate) fn set_parallelism(&mut self, parallelism: usize) {
+    pub(crate) fn set_parallelism(
+        &mut self,
+        parallelism: usize,
+        active_threads: Option<Arc<AtomicUsize>>,
+    ) {
         self.parallelism = parallelism.max(1);
+        self.active_threads = active_threads;
     }
 
-    /// Estimated size of the rows buffered for the next stripe.
     pub(crate) fn pending_bytes(&self) -> usize {
         self.pending_bytes
     }
@@ -392,7 +218,6 @@ impl StripeWriter {
             ));
         }
         let mut batch = batch.compact();
-        // Normalize columns before slicing: concat can return a single input unchanged.
         for (column, field) in batch.columns.iter_mut().zip(&self.schema.fields) {
             if column.data_type() == DataType::Null && field.data_type != DataType::Null {
                 *column = Vector::new_null(field.data_type.clone(), column.len());
@@ -422,7 +247,6 @@ impl StripeWriter {
         let mut row = 0;
         let mut next_widths = vec![ColumnSize::default(); self.widths.len()];
         while row < batch.num_rows {
-            // Buffer a chunk of rows at once when no stripe boundary can fall inside it.
             let chunk_end = row.saturating_add(SIZING_CHUNK_ROWS).min(batch.num_rows);
             let rows = self.pending_rows + (chunk_end - row);
             let (total, largest_column) = self.measure(&batch, row, chunk_end, &mut next_widths);
@@ -437,7 +261,6 @@ impl StripeWriter {
                 row = chunk_end;
                 continue;
             }
-            // Otherwise find the boundary row by row.
             while row < chunk_end {
                 let rows = self.pending_rows + 1;
                 let (total, largest_column) = self.measure(&batch, row, row + 1, &mut next_widths);
@@ -481,8 +304,6 @@ impl StripeWriter {
         Ok(())
     }
 
-    /// Sizes of the buffered rows plus rows `start..end` of `batch`: writes each column's size to
-    /// `next` and returns the estimated stripe size and its largest column.
     fn measure(
         &self,
         batch: &RowVector,
@@ -522,7 +343,17 @@ impl StripeWriter {
         if self.pending_rows > 0 {
             let batch = RowVector::concat(self.schema.clone(), &self.pending)
                 .map_err(IoError::from_vector)?;
-            let written = write_stripe(out, &self.schema, &batch, &self.options, self.parallelism)?;
+            let written = write_row_vector_stripe(
+                out,
+                &self.schema,
+                &self.format_schema,
+                &batch,
+                &self.options,
+                StripeConcurrency::Budget {
+                    parallelism: self.parallelism,
+                    active_threads: self.active_threads.as_deref(),
+                },
+            )?;
             table
                 .push_stripe(written.meta, &written.hlls, written.page_indexes)
                 .into_io()?;
@@ -553,7 +384,15 @@ pub fn write_stripe_with_threads_and_pgi(
     options: &StripeOptions,
     threads: usize,
 ) -> Result<(StripeMeta, Vec<Option<TableHll>>), IoError> {
-    let mut written = write_stripe_with_threads(out, schema, batch, options, threads)?;
+    let format_schema = goose_schema_from_ir(schema);
+    let mut written = write_row_vector_stripe(
+        out,
+        schema,
+        &format_schema,
+        batch,
+        options,
+        StripeConcurrency::Explicit(threads),
+    )?;
     for (col, pgi) in written.meta.columns.iter_mut().zip(written.page_indexes) {
         col.paged.page_index = write_block_span(out, &pgi).into_io()?;
     }

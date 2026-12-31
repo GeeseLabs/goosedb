@@ -219,3 +219,59 @@ pub fn decode_bloom(filter: &[u8]) -> Option<Sbbf256<&[u8]>> {
     }
     Sbbf256::new(body)
 }
+
+/// Builds a stripe Bloom filter for a non-dictionary [`crate::paged::ColumnInput`] of a
+/// Bloom-supported type (`Int32`, `Date32`, `Int64`, `UInt64`, `Decimal128`, `Utf8`, `Binary`).
+pub fn build_column_bloom(input: &crate::paged::ColumnInput<'_>) -> Option<Bytes> {
+    use std::collections::HashSet;
+
+    use hashcrew::xxhash::xxh3_64;
+
+    use crate::paged::ColumnInput;
+
+    fn collect_bloom(
+        rows: usize,
+        nulls: Option<crate::paged::BitSlice<'_>>,
+        non_null: usize,
+        mut hash_at: impl FnMut(usize) -> u64,
+    ) -> Option<Bytes> {
+        let mut hashes = HashSet::with_capacity(non_null.min(MAX_BLOOM_KEYS + 1));
+        for row in 0..rows {
+            if nulls.is_some_and(|b| !b.is_set(row)) {
+                continue;
+            }
+            hashes.insert(hash_at(row));
+            if hashes.len() > MAX_BLOOM_KEYS {
+                return None;
+            }
+        }
+        (hashes.len() >= 2).then(|| encode_bloom(hashes.into_iter()))
+    }
+
+    let nulls = input.nulls();
+    let rows = input.len();
+    let non_null = nulls.map_or(rows, |b| b.count_ones());
+    if non_null < MIN_BLOOM_VALUES {
+        return None;
+    }
+    match input {
+        ColumnInput::Int32 { values, .. } | ColumnInput::Date32 { values, .. } => {
+            collect_bloom(rows, nulls, non_null, |r| {
+                xxh3_64(&i64::from(values[r]).to_le_bytes())
+            })
+        }
+        ColumnInput::Int64 { values, .. } => {
+            collect_bloom(rows, nulls, non_null, |r| xxh3_64(&values[r].to_le_bytes()))
+        }
+        ColumnInput::UInt64 { values, .. } => {
+            collect_bloom(rows, nulls, non_null, |r| xxh3_64(&values[r].to_le_bytes()))
+        }
+        ColumnInput::Decimal128 { values, .. } => {
+            collect_bloom(rows, nulls, non_null, |r| xxh3_64(&values[r].to_le_bytes()))
+        }
+        ColumnInput::Utf8 { get, .. } | ColumnInput::Binary { get, .. } => {
+            collect_bloom(rows, nulls, non_null, |r| xxh3_64(get.get(r)))
+        }
+        _ => None,
+    }
+}

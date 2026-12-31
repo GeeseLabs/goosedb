@@ -15,7 +15,6 @@
 //! Engine `DataType` / `FlatVector` dispatch for `Int64`-backed `.goose` physical columns.
 
 use exn::Result;
-use goose_format::schema::PhysicalType;
 use goose_format::schema::nanos_to_micros;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
@@ -73,10 +72,6 @@ impl IntLikeKind {
             DataType::TimestampMicros => Some(Self::TimestampMicros),
             _ => None,
         }
-    }
-
-    pub(crate) fn physical_type(self) -> PhysicalType {
-        PhysicalType::Int64
     }
 
     pub fn to_scalar(self, v: i64) -> ScalarValue {

@@ -13,14 +13,30 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::io::Cursor;
+use std::io::Seek;
+use std::io::Write;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 
+use bytes::Bytes;
 use exn::Result;
 
 use crate::EncoderProfile;
 use crate::FormatError;
 use crate::encoding::CodecChoice;
+use crate::encoding::EncodingChoice;
+use crate::io_error;
+use crate::paged::ColumnInput;
 use crate::paged::PagedColumnMeta;
+use crate::paged::write_block_span;
+use crate::paged::write_paged_column;
 use crate::schema::FormatScalar;
+use crate::schema::GooseField;
+use crate::schema::GooseSchema;
+use crate::schema::TableHll;
 
 pub(crate) mod internal_types {
     use std::collections::BTreeMap;
@@ -306,5 +322,257 @@ impl BlockSpan {
             ));
         }
         Ok(())
+    }
+}
+
+const MIN_PARALLEL_ENCODE_ROWS: usize = 4096;
+
+/// Encoder threads a stripe write holds from a caller-provided shared counter until it is
+/// dropped, including during a panic.
+pub struct EncodeThreads<'a> {
+    active: &'a AtomicUsize,
+    count: usize,
+}
+
+impl<'a> EncodeThreads<'a> {
+    /// Takes up to `want` threads while at most `budget` are active. A writer that would get
+    /// fewer than two takes none and encodes on its own thread.
+    pub fn acquire(active: &'a AtomicUsize, budget: usize, want: usize) -> Self {
+        let mut current = active.load(Ordering::Acquire);
+        loop {
+            let count = want.min(budget.saturating_sub(current));
+            if count < 2 {
+                return Self { active, count: 0 };
+            }
+            match active.compare_exchange_weak(
+                current,
+                current + count,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Self { active, count },
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        self.count
+    }
+}
+
+impl Drop for EncodeThreads<'_> {
+    fn drop(&mut self) {
+        if self.count > 0 {
+            self.active.fetch_sub(self.count, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Encoded metadata, HLL sketches, and deferred `PGI1` page indexes for one written stripe.
+pub struct WrittenStripe {
+    pub meta: StripeMeta,
+    pub hlls: Vec<Option<TableHll>>,
+    pub page_indexes: Vec<Bytes>,
+}
+
+/// Writes one stripe using an optional caller-owned `active_threads` budget counter.
+pub fn write_stripe_columns(
+    out: &mut (impl Seek + Write),
+    schema: &GooseSchema,
+    num_rows: usize,
+    columns: &[ColumnInput<'_>],
+    options: &StripeOptions,
+    parallelism: usize,
+    active_threads: Option<&AtomicUsize>,
+) -> Result<WrittenStripe, FormatError> {
+    let budget = parallelism.max(1);
+    let want = if num_rows >= MIN_PARALLEL_ENCODE_ROWS && schema.fields.len() >= 2 {
+        budget.min(schema.fields.len())
+    } else {
+        0
+    };
+    let (threads, _guard) = match active_threads {
+        Some(active) => {
+            let guard = EncodeThreads::acquire(active, budget, want);
+            let n = guard.count().max(1);
+            (n, Some(guard))
+        }
+        None => (want.max(1), None),
+    };
+    write_stripe_with_threads(out, schema, num_rows, columns, options, threads)
+}
+
+/// Writes one stripe: its column chunks in column order, then a trailing region holding the
+/// chunks' Bloom filters. Encoded `PGI1` page indexes are returned so the container writer
+/// flushes them contiguously right before the footer.
+pub fn write_stripe_with_threads(
+    out: &mut (impl Seek + Write),
+    schema: &GooseSchema,
+    num_rows: usize,
+    col_inputs: &[ColumnInput<'_>],
+    options: &StripeOptions,
+    threads: usize,
+) -> Result<WrittenStripe, FormatError> {
+    let num_cols = schema.fields.len();
+    if col_inputs.len() != num_cols {
+        exn::bail!(FormatError::invalid_input(
+            "Batch schema does not match Goose table"
+        ));
+    }
+    let mut columns = Vec::with_capacity(num_cols);
+    let mut hlls = Vec::with_capacity(num_cols);
+    let mut pending_blooms: Vec<Option<Bytes>> = Vec::with_capacity(num_cols);
+    let mut page_indexes: Vec<Bytes> = Vec::with_capacity(num_cols);
+    if threads <= 1 || num_cols <= 1 {
+        for (field, input) in schema.fields.iter().zip(col_inputs) {
+            let (column, hll, bloom, pgi) = encode_column_chunk(out, field, input, options)?;
+            columns.push(column);
+            hlls.push(hll);
+            pending_blooms.push(bloom);
+            page_indexes.push(pgi);
+        }
+    } else {
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            for _ in 0..threads.min(num_cols) {
+                let tx = tx.clone();
+                let (next, failed) = (&next, &failed);
+                scope.spawn(move || {
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= num_cols || failed.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let mut buf = Cursor::new(Vec::new());
+                        let res = encode_column_chunk(
+                            &mut buf,
+                            &schema.fields[idx],
+                            &col_inputs[idx],
+                            options,
+                        );
+                        if res.is_err() {
+                            failed.store(true, Ordering::Relaxed);
+                        }
+                        if tx.send((idx, res.map(|r| (buf.into_inner(), r)))).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(tx);
+            let mut ready: Vec<Option<_>> = (0..num_cols).map(|_| None).collect();
+            let mut written = 0;
+            let outcome = (|| -> Result<(), FormatError> {
+                for (idx, res) in &rx {
+                    ready[idx] = Some(res);
+                    while let Some(res) = ready.get_mut(written).and_then(Option::take) {
+                        let (bytes, (mut column, hll, bloom, pgi)) = res?;
+                        let base = out.stream_position().map_err(io_error)?;
+                        out.write_all(&bytes).map_err(io_error)?;
+                        relocate(&mut column, base);
+                        columns.push(column);
+                        hlls.push(hll);
+                        pending_blooms.push(bloom);
+                        page_indexes.push(pgi);
+                        written += 1;
+                    }
+                }
+                if written != num_cols {
+                    exn::bail!(FormatError::internal(
+                        "A Goose column encoder stopped early"
+                    ));
+                }
+                Ok(())
+            })();
+            if outcome.is_err() {
+                failed.store(true, Ordering::Relaxed);
+            }
+            outcome
+        })?;
+    }
+    for (col, bloom) in columns.iter_mut().zip(pending_blooms) {
+        if let Some(bytes) = bloom {
+            col.bloom = Some(write_block_span(out, &bytes)?);
+        }
+    }
+    Ok(WrittenStripe {
+        meta: StripeMeta {
+            stripe_id: 0,
+            num_rows: num_rows as u64,
+            columns,
+        },
+        hlls,
+        page_indexes,
+    })
+}
+
+fn encode_column_chunk(
+    out: &mut (impl Seek + Write),
+    field: &GooseField,
+    input: &ColumnInput<'_>,
+    options: &StripeOptions,
+) -> Result<(ColumnChunkMeta, Option<TableHll>, Option<Bytes>, Bytes), FormatError> {
+    if !input.matches_field(field) {
+        exn::bail!(FormatError::invalid_input(format!(
+            "Invalid type for Goose column '{}'",
+            field.name
+        )));
+    }
+    let (encoding_choice, codec_choice) = options
+        .column_options
+        .get(&field.name)
+        .copied()
+        .unwrap_or((EncodingChoice::Auto, options.codec));
+    let res = write_paged_column(
+        out,
+        field,
+        input,
+        encoding_choice,
+        codec_choice,
+        options.profile,
+        options.page_rows,
+    )?;
+    let page_dict_mask = res
+        .page_dict_masks
+        .as_deref()
+        .map(|bytes| write_block_span(out, bytes))
+        .transpose()?;
+    let column = ColumnChunkMeta {
+        uncompressed_len: res.uncompressed_len,
+        logical_bytes: res.logical_bytes,
+        null_count: res.null_count,
+        distinct_count: res.distinct_count,
+        min: res.min,
+        max: res.max,
+        paged: res.meta,
+        bloom: None,
+        page_dict_mask,
+        metadata: BTreeMap::new(),
+    };
+    Ok((
+        column,
+        res.hll,
+        res.bloom_filter,
+        Bytes::from(res.page_index_bytes),
+    ))
+}
+
+fn relocate(col: &mut ColumnChunkMeta, base: u64) {
+    let meta = &mut col.paged;
+    meta.data_offset += base;
+    for span in [
+        &mut meta.dict,
+        &mut meta.fsst,
+        &mut meta.zstd_dict,
+        &mut meta.offsets,
+        &mut col.page_dict_mask,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        span.offset += base;
     }
 }

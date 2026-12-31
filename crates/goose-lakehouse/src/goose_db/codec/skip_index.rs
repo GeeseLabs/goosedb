@@ -12,25 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Engine build and predicate evaluation over `.goose` advisory skip indexes.
+//! Engine predicate evaluation and test shims over `.goose` advisory skip indexes.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
 
+#[cfg(feature = "test-utils")]
 use bytes::Bytes;
-use goose_format::skip_index::MAX_BLOOM_KEYS;
-use goose_format::skip_index::MIN_BLOOM_VALUES;
+#[cfg(feature = "test-utils")]
+use goose_format::skip_index::build_column_bloom;
+#[cfg(feature = "test-utils")]
 use goose_format::skip_index::build_page_dict_masks_with;
 use goose_format::skip_index::decode_bloom;
-use goose_format::skip_index::encode_bloom;
 use goose_function::predicate::EarlyPredicate;
 use goose_function::predicate::MAX_BLOOM_PROBES;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::hash::hash_bytes;
+#[cfg(feature = "test-utils")]
 use goose_vector::Bitmap;
+#[cfg(feature = "test-utils")]
 use goose_vector::FlatVector;
 
+#[cfg(feature = "test-utils")]
 pub fn build_page_dict_masks(
     codes: &[u32],
     nulls: Option<&Bitmap>,
@@ -58,59 +61,26 @@ pub(crate) fn bloom_supported(data_type: &DataType) -> bool {
     )
 }
 
-fn hash_row(data_type: &DataType, flat: &FlatVector, row: usize) -> Option<u64> {
-    Some(match (data_type, flat) {
-        (DataType::Int32, FlatVector::Int32 { values, .. })
-        | (DataType::Date32, FlatVector::Date32 { values, .. }) => {
-            hash_bytes(&i64::from(values.as_slice()[row]).to_le_bytes())
-        }
-        (DataType::Int64, FlatVector::Int64 { values, .. }) => {
-            hash_bytes(&values.as_slice()[row].to_le_bytes())
-        }
-        (DataType::UInt64, FlatVector::UInt64 { values, .. }) => {
-            hash_bytes(&values.as_slice()[row].to_le_bytes())
-        }
-        (DataType::Decimal(..), FlatVector::Decimal128 { values, .. }) => {
-            hash_bytes(&values.as_slice()[row].to_le_bytes())
-        }
-        (DataType::Utf8, FlatVector::Utf8 { views, buffers, .. }) => {
-            hash_bytes(views.as_slice()[row].as_bytes(buffers))
-        }
-        (DataType::Binary, FlatVector::Binary { views, buffers, .. }) => {
-            hash_bytes(views.as_slice()[row].0.as_bytes(buffers))
-        }
-        _ => return None,
-    })
-}
-
-/// Builds a stripe Bloom filter for a non-dictionary column chunk of a supported type.
+#[cfg(feature = "test-utils")]
 pub fn build_flat_bloom(
     data_type: &DataType,
     flat: &FlatVector,
     nulls: Option<&Bitmap>,
 ) -> Option<Bytes> {
-    if !bloom_supported(data_type) {
+    if !bloom_supported(data_type) || flat.data_type() != *data_type {
         return None;
     }
-    let rows = flat.len();
-    let non_null = nulls.map_or(rows, Bitmap::count_ones);
-    if non_null < MIN_BLOOM_VALUES {
-        return None;
-    }
-    let mut hashes = HashSet::with_capacity(non_null.min(MAX_BLOOM_KEYS + 1));
-    for row in 0..rows {
-        if nulls.is_some_and(|b| !b.is_set(row)) {
-            continue;
-        }
-        hashes.insert(hash_row(data_type, flat, row)?);
-        if hashes.len() > MAX_BLOOM_KEYS {
-            return None;
-        }
-    }
-    if hashes.len() < 2 {
-        return None;
-    }
-    Some(encode_bloom(hashes.into_iter()))
+    let (getter, _) = crate::goose_db::codec::encode::flat_column_closures(flat, None);
+    let input = crate::goose_db::codec::encode::build_column_input_with_nulls(
+        flat,
+        data_type,
+        nulls.or_else(|| flat.nulls()),
+        getter
+            .as_ref()
+            .map(|g| g as &dyn goose_format::paged::ByteSliceAccessor),
+        None,
+    );
+    build_column_bloom(&input)
 }
 
 /// True when every predicate is false for a NULL value, so a NULL row can never be selected.

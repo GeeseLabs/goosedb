@@ -16,6 +16,7 @@ mod tests {
     use std::io::Cursor;
 
     use goose_format::EncoderProfile;
+    use goose_format::schema::FormatScalar;
     use goose_format::test_utils::CodecChoice;
     use goose_format::test_utils::EncodingChoice;
     use goose_ir::DataType;
@@ -24,6 +25,27 @@ mod tests {
     use goose_lakehouse::test_utils::goose_db::codec::write_paged_column;
     use goose_vector::AlignedBuffer;
     use goose_vector::Vector;
+
+    fn to_scalar(v: FormatScalar) -> ScalarValue {
+        match v {
+            FormatScalar::Boolean(b) => ScalarValue::Boolean(b),
+            FormatScalar::Int8(n) => ScalarValue::Int8(n),
+            FormatScalar::Int16(n) => ScalarValue::Int16(n),
+            FormatScalar::Int32(n) => ScalarValue::Int32(n),
+            FormatScalar::Int64(n) => ScalarValue::Int64(n),
+            FormatScalar::UInt8(n) => ScalarValue::UInt8(n),
+            FormatScalar::UInt16(n) => ScalarValue::UInt16(n),
+            FormatScalar::UInt32(n) => ScalarValue::UInt32(n),
+            FormatScalar::UInt64(n) => ScalarValue::UInt64(n),
+            FormatScalar::Float32(f) => ScalarValue::Float32(f),
+            FormatScalar::Float64(f) => ScalarValue::Float64(f),
+            FormatScalar::Date32(d) => ScalarValue::Date32(d),
+            FormatScalar::TimestampMicros(t) => ScalarValue::TimestampMicros(t),
+            FormatScalar::Decimal128(v, p, s) => ScalarValue::Decimal128(v, p, s),
+            FormatScalar::Utf8(s) => ScalarValue::Utf8(s),
+            FormatScalar::Binary(b) => ScalarValue::Binary(b),
+        }
+    }
 
     fn bounds(vector: &Vector, encoding: EncodingChoice) -> Option<(ScalarValue, ScalarValue)> {
         let written = write_paged_column(
@@ -37,7 +59,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(written.min.is_some(), written.max.is_some());
-        written.min.zip(written.max)
+        written.min.map(to_scalar).zip(written.max.map(to_scalar))
     }
 
     #[test]

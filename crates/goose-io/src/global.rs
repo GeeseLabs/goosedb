@@ -18,6 +18,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -227,6 +228,7 @@ pub struct IoGlobalContext {
     reconcile_aborts_in_flight: AtomicBool,
     spill_governor: Arc<crate::spill::governor::SpillGovernor>,
     spill_upload_slots: Arc<crate::spill::object::WorkerUploadSlots>,
+    stripe_encode_threads: Arc<AtomicUsize>,
 }
 
 impl Default for IoGlobalContext {
@@ -282,6 +284,7 @@ impl IoGlobalContext {
             spill_upload_slots: Arc::new(crate::spill::object::WorkerUploadSlots::new(
                 crate::spill::object::SpillUploadPolicy::for_host(host).max_worker_uploads,
             )),
+            stripe_encode_threads: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -342,6 +345,12 @@ impl IoGlobalContext {
 
     pub fn available_parallelism(&self) -> usize {
         self.services.cores
+    }
+
+    /// Instance-scoped counter tracking active `.goose` stripe column-encoder threads so
+    /// concurrent sink writers share one `<= available_parallelism()` thread budget.
+    pub fn stripe_encode_threads(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.stripe_encode_threads)
     }
 
     async fn admit_read(
