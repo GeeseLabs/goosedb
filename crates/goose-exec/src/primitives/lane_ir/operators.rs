@@ -815,10 +815,10 @@ enum ProjectSlot {
     Fallback,
 }
 
-/// When each arithmetic node is a distinct output, whole-column kernels can
-/// write directly to the final buffers. There is no temporary vector to fuse away.
-fn projects_all_integer_arithmetic(block: &DagBlock, outputs: usize) -> bool {
-    let mut computed = 0;
+/// Keep reused arithmetic temporaries in registers. Published values already
+/// need a buffer, even when another expression reads them.
+fn unshared_integer_arithmetic(block: &DagBlock, slots: &[ProjectSlot]) -> bool {
+    let mut shared = 0;
     for node in &block.nodes {
         if node.output_type != DataType::Int64 {
             return false;
@@ -826,12 +826,22 @@ fn projects_all_integer_arithmetic(block: &DagBlock, outputs: usize) -> bool {
         match node.op.as_ref() {
             Op::Column(_) | Op::Literal(_) => {}
             Op::Binary(b) if matches!(b.op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) => {
-                computed += 1;
+                shared += usize::from(node.uses > 1);
             }
             _ => return false,
         }
     }
-    computed == outputs
+    if shared == 0 {
+        return true;
+    }
+    // DAG uses include every output alias. Only the first occurrence gets
+    // a LaneOut slot, so each exported definition counts once.
+    let exported = slots
+        .iter()
+        .zip(&block.outputs)
+        .filter(|&(slot, &id)| matches!(slot, ProjectSlot::LaneOut) && block.nodes[id].uses > 1)
+        .count();
+    shared == exported
 }
 
 /// Output bindings for a projection with optional leading filters. The caller materializes
@@ -839,7 +849,7 @@ fn projects_all_integer_arithmetic(block: &DagBlock, outputs: usize) -> bool {
 #[derive(Clone, Debug)]
 pub(in crate::primitives) struct LaneProjection {
     dictionary_inputs: Option<Vec<usize>>,
-    direct_arithmetic: bool,
+    unshared_arithmetic: bool,
     pub(in crate::primitives) program: LaneProgram,
     pub(in crate::primitives) lane_outputs: Vec<LaneOutSpec>,
     slots: Vec<ProjectSlot>,
@@ -929,13 +939,13 @@ impl LaneProjection {
         });
         Some(Self {
             dictionary_inputs,
-            direct_arithmetic: !has_filters
+            unshared_arithmetic: !has_filters
                 && fallback_program.is_none()
                 && output_schema
                     .fields
                     .iter()
                     .all(|f| f.data_type == DataType::Int64)
-                && projects_all_integer_arithmetic(block, lane_outputs.len()),
+                && unshared_integer_arithmetic(block, &slots),
             program,
             lane_outputs,
             slots,
@@ -1024,7 +1034,7 @@ impl LaneProjectEval {
         // Small batches amortize the column kernel setup poorly. Compare
         // lane_ir/{materialize,whole_batch}/AllOutputs in the operator benchmarks.
         const MIN_ROWS: usize = 4096;
-        self.0.direct_arithmetic
+        self.0.unshared_arithmetic
             && batch.num_rows >= MIN_ROWS
             && batch.selection.is_none()
             && self

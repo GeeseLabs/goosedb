@@ -640,6 +640,15 @@ pub mod operators {
     pub mod project {
         pub use crate::operators::project::*;
 
+        /// Report the installed projection's first choice before any memory retry.
+        pub fn prefers_whole_columns(
+            project: &ProjectOp,
+            batch: &goose_vector::RowVector,
+        ) -> Option<bool> {
+            let lane = project.lane_project.get()?.as_ref()?;
+            Some(lane.prefers_whole_columns(batch))
+        }
+
         /// Exercise the installed projection without retrying the whole compiled program.
         pub fn eval_lane_outputs(
             project: &ProjectOp,
