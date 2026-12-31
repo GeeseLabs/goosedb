@@ -178,7 +178,9 @@ pub(crate) fn canonicalize_plan_node_lazy(
             return Ok((Transformed::no(node), Some(node_id)));
         }
         let owned_schema;
-        let schema: &Schema = if spec.schema.fields.iter().all(|f| f.qualifier.is_some()) {
+        let schema: &Schema = if !spec.has_sub_columns()
+            && spec.schema.fields.iter().all(|f| f.qualifier.is_some())
+        {
             &spec.schema
         } else {
             owned_schema = scan_schema(spec);

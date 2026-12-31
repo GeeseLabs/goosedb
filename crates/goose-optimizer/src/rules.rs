@@ -30,6 +30,7 @@ pub(crate) mod predicate_pushdown;
 pub(crate) mod projection_pruning;
 pub(crate) mod redundant_elim;
 pub(crate) mod reorder_windows;
+pub(crate) mod sub_column_projection;
 pub(crate) mod subquery;
 pub(crate) mod window_topn;
 
@@ -49,5 +50,6 @@ pub use predicate_pushdown::PredicatePushdown;
 pub use projection_pruning::ProjectionPruning;
 pub use redundant_elim::RedundantElimination;
 pub use reorder_windows::ReorderWindows;
+pub use sub_column_projection::SubColumnProjection;
 pub use subquery::SubqueryDecorrelation;
 pub use window_topn::WindowTopNPushdown;

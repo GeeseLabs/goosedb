@@ -688,6 +688,7 @@ pub(crate) fn format_logical_properties(
 
 #[derive(Default)]
 struct PlanInventory {
+    scans: usize,
     filters: usize,
     adjacent_filters: usize,
     joins: usize,
@@ -725,6 +726,7 @@ fn inspect_plan(
 ) -> LogicalProperties {
     let (props, ()) = walk_plan_with_props(plan, scoped, &mut |node, props, _: Vec<()>| {
         match node {
+            LogicalPlan::TableScan(_) => inv.scans += 1,
             LogicalPlan::Filter { input, predicate } => {
                 inv.filters += 1;
                 if matches!(input.as_ref(), LogicalPlan::Filter { .. }) {
@@ -971,6 +973,16 @@ pub(crate) fn diagnose_why_not(
                 "requires both a DISTINCT Aggregate and an Inner Join".to_owned()
             } else {
                 "no eligible DISTINCT-over-Inner-Join pattern satisfied cost and safety preconditions"
+                    .to_owned()
+            }
+        }
+        Some(BuiltinRuleId::SubColumnProjection) => {
+            if !has_stats {
+                "no catalog statistics provided (sub-column storage capability unknown)".to_owned()
+            } else if inv.scans == 0 {
+                "no TableScan nodes in plan".to_owned()
+            } else {
+                "no TableScan column had storage-supported strictly sub-column demand (full payload required or storage opted out)"
                     .to_owned()
             }
         }

@@ -508,6 +508,16 @@ impl StatisticsProvider for PricingStats<'_> {
     fn ignored_statistics(&self, table: &str) -> Vec<&'static str> {
         self.source.ignored_statistics(table)
     }
+
+    fn supports_sub_column_projection(
+        &self,
+        table: &str,
+        column_idx: usize,
+        projection: goose_ir::ColumnProjection,
+    ) -> bool {
+        self.source
+            .supports_sub_column_projection(table, column_idx, projection)
+    }
 }
 
 impl JoinReorder {

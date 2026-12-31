@@ -1,0 +1,17 @@
+---
+source: crates/goose-optimizer/tests/sub_column_projection.rs
+expression: result.render_trace(&snap_opts)
+---
+== Initial Logical Plan == [verify: ok]
+Aggregate: groupBy=[[LOWER(Referer) AS ref_low]], aggr=[[AVG(LENGTH(Referer)) AS avg_len]]
+└─ TableScan: hits projection=[*]
+
+== Optimization Passes ==
+[main iter 0] ProjectionPruning (APPLIED) [verify: ok]
+Aggregate: groupBy=[[LOWER(Referer) AS ref_low]], aggr=[[AVG(LENGTH(Referer)) AS avg_len]]
+└─ TableScan: hits projection=[Referer]
+[post-layout iter 3] SubColumnProjection (unchanged) -- why-not: no TableScan column had storage-supported strictly sub-column demand (full payload required or storage opted out)
+
+== Final Logical Plan == [verify: ok]
+Aggregate: groupBy=[[LOWER(Referer) AS ref_low]], aggr=[[AVG(LENGTH(Referer)) AS avg_len]]
+└─ TableScan: hits projection=[Referer]

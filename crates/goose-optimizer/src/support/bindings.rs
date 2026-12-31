@@ -657,8 +657,11 @@ fn orders_full_rows(keys: &[SortExpr], input: &Schema) -> bool {
     false
 }
 
-/// Scan filters bind to the full input before projection.
+/// Scan filters bind to the full input before projection, plus any derived sub-column slots.
 pub(crate) fn scan_schema(s: &goose_ir::TableScanSpec) -> Schema {
+    if let Ok(full) = s.filter_schema() {
+        return full;
+    }
     let mut full = s.schema.clone();
     for f in &mut full.fields {
         if f.qualifier.is_none() {
