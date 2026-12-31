@@ -179,17 +179,32 @@ fn aggregate_flush_releases_staging_and_latches_failed_fallback_writes() {
         Arc::new(AggSpillCoordinator::new(
             exec.clone(),
             runtime.clone(),
-            256,
+            1,
             Some(&pool),
             1,
         ))
     };
     let mut sink = AggregateSink::ordinary(exec.clone(), Some(coordinator()), Some(pool.clone()));
-    let key = Vector::new_constant(ScalarValue::Int64(42), 1);
-    let input = RowVector::new(schema.clone(), vec![key.clone(), key]).unwrap();
+    let keys = (0..64).map(ScalarValue::Int64).collect::<Vec<_>>();
+    let input = goose_test_kit::fixtures::row_batch(&schema, &[keys.clone(), keys]);
     sink.ingest_ordinary(&input, None).unwrap();
     assert!(pool.reserved_bytes() > 0);
-    sink.flush_memory(&|| Ok(())).unwrap();
+    // Poll after each physical write without forcing one frame per group.
+    let last = std::cell::Cell::new(0);
+    let frames = std::cell::Cell::new(0);
+    sink.flush_memory(&|| {
+        let bytes = runtime.bytes_spilled();
+        if last.replace(bytes) != bytes {
+            frames.set(frames.get() + 1);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        (1..input.num_rows).contains(&frames.get()),
+        "writes={}",
+        frames.get()
+    );
     assert!(runtime.files_created() > 0);
     assert_eq!(pool.reserved_bytes(), 0);
     drop(sink);

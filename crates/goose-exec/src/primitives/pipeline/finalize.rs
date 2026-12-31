@@ -468,6 +468,7 @@ pub(crate) fn finalize_aggregate(
     let spilled = || spill_coord.filter(|spill| spill.has_spilled());
     if any_ordinary || spilled().is_some() {
         let mut pairs = Vec::with_capacity(outcomes.len());
+        let combine = plan.key_layout().is_some() && !plan.needs_driver_order();
         let mut grouped = None;
         let check = || ctx.check_cancelled();
         for outcome in outcomes {
@@ -501,10 +502,9 @@ pub(crate) fn finalize_aggregate(
                     });
                     driver.migrate_packed(plan, &mode, &chunks, &check)?;
                     drop((chunks, mode, source));
-                    if plan.key_layout().is_some() {
+                    if combine {
                         grouped = Some(driver);
                     } else {
-                        // Preserve driver order for global floating-point sums.
                         pairs.push(driver.finish()?.into_ordinary());
                     }
                 }

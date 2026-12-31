@@ -274,7 +274,7 @@ impl AggregateDriver {
                     self.fail(&error);
                     return Err(error);
                 }
-                let mut work = SpillWork::new(u64::MAX, check);
+                let mut work = SpillWork::explicit_flush(check);
                 if state.has_groups() {
                     return self.spill_groups(Some(&mut work));
                 }
@@ -285,7 +285,12 @@ impl AggregateDriver {
                 }
                 Ok(())
             }
-            DriverStateKind::Primitive(inner) if inner.mode.has_groups() => self.evict(check, None),
+            // Only a driver registered with a pool can readmit an evicted table.
+            DriverStateKind::Primitive(inner)
+                if self.reservation.pool().is_some() && inner.mode.has_groups() =>
+            {
+                self.evict(check, None)
+            }
             _ => Ok(()),
         }
     }

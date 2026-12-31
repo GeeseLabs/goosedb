@@ -117,6 +117,14 @@ impl FusedAggPlan {
         self.grouping.as_ref().map(|g| &g.layout)
     }
 
+    // Combining two packed siblings ahead of an intervening ordinary driver
+    // can overflow a floating subtotal even when the final sum is finite.
+    fn needs_driver_order(&self) -> bool {
+        self.agg_specs
+            .iter()
+            .any(|spec| spec.output_type.is_float() && !spec.has_int_avg_state())
+    }
+
     /// Heap bytes for the typed column headers and their fixed-width group arrays.
     pub fn accumulator_bytes(&self, capacity: usize) -> usize {
         PrimitiveAccTable::header_bytes(self.agg_specs.len())

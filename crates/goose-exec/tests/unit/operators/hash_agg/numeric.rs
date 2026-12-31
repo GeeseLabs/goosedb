@@ -1256,6 +1256,79 @@ fn fused_groups_distinguish_late_nulls_from_zero_across_key_widths() {
 }
 
 #[test]
+fn mixed_group_drivers_keep_cancelling_float_subtotals_in_order() {
+    use goose_test_kit::fixtures::batches_to_rows;
+    use goose_test_kit::fixtures::row_batch;
+
+    let schema = Schema::from_fields([
+        Field::new("k", DataType::Utf8, false),
+        Field::new("v", DataType::Float64, false),
+    ])
+    .with_global_ids();
+    let key = ScalarValue::Utf8("k".into());
+    let packed = row_batch(
+        &schema,
+        &[vec![key.clone()], vec![ScalarValue::Float64(f64::MAX)]],
+    );
+    // The long key switches just the middle driver to ordinary grouping.
+    let ordinary = row_batch(
+        &schema,
+        &[
+            vec![key.clone(), ScalarValue::Utf8("long key".into())],
+            vec![ScalarValue::Float64(-f64::MAX), ScalarValue::Float64(0.)],
+        ],
+    );
+    let inputs = vec![packed.clone(), ordinary, packed];
+    let config = goose_exec::ExecutionConfig::default().with_num_drivers(inputs.len());
+    let catalog = Default::default();
+    let ctx = goose_exec::ExecutionContext::local(&config, &catalog);
+    let v = col_ref(schema.field(1));
+    for (expr, expected) in [(sum(v.clone()), f64::MAX), (avg(v), f64::MAX / 3.)] {
+        let agg = single_aggregate(&schema, vec![col_ref(schema.field(0))], &[expr]);
+        let rows = batches_to_rows(&agg.fused_merge(inputs.clone(), &ctx).unwrap());
+        assert_eq!(rows.len(), 2);
+        let row = rows.iter().find(|row| row[0] == key).unwrap();
+        assert_eq!(row[1], ScalarValue::Float64(expected));
+    }
+}
+
+#[test]
+fn untracked_lane_driver_survives_explicit_flush() {
+    use goose_exec::test_utils::engine::pipeline::PipelineSinkKind;
+    use goose_exec::test_utils::engine::pipeline::sink::build_driver_sink;
+    use goose_exec::test_utils::engine::steps::DriverSink;
+    use goose_exec::test_utils::operators::hash_agg::spill::AggSpillCoordinator;
+    use goose_test_kit::fixtures::row_batch;
+
+    let schema = Schema::from_fields([Field::new("k", DataType::Int64, false)]).with_global_ids();
+    let exec = single_aggregate(&schema, vec![col_ref(schema.field(0))], &[count_star()]);
+    let runtime = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
+    let spill = Arc::new(AggSpillCoordinator::new(exec.clone(), runtime, 64, None, 1));
+    let kind = PipelineSinkKind::HashAgg {
+        lanes: Some(aggregate_plan(&exec, &schema).unwrap()),
+        spill: Some(spill.clone()),
+        exec,
+    };
+    let config = goose_exec::ExecutionConfig::default();
+    let catalog = Default::default();
+    let ctx = goose_exec::ExecutionContext::local(&config, &catalog);
+    let DriverSink::HashAgg(mut sink) =
+        build_driver_sink(&kind, 0, 1, &ctx, &OperatorMetrics::new_arc()).unwrap()
+    else {
+        unreachable!()
+    };
+    let batch = row_batch(&schema, &[vec![ScalarValue::Int64(42)]]);
+    sink.ingest(batch.clone(), None).unwrap();
+    sink.flush_memory(&|| Ok(())).unwrap();
+    sink.ingest(batch, None).unwrap();
+    assert!(matches!(
+        sink.finish().unwrap(),
+        AggregateOutcome::Primitive(..)
+    ));
+    assert!(!spill.has_spilled());
+}
+
+#[test]
 fn mixed_group_merge_reuses_the_table_for_duplicate_packed_keys() {
     use goose_exec::test_utils::fault::FailAfterNBytes;
     use goose_test_kit::fixtures::batches_to_rows;
