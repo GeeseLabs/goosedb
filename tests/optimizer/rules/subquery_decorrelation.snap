@@ -188,33 +188,24 @@ WithCtes
 │  └─ Window: [ROW_NUMBER() OVER () AS __subquery_0], partition_limit=None
 │     └─ TableScan: dim projection=[id]
 ├─ CTE 2:
-│  └─ Project: [id, __subquery_0, k, qty]
-│     └─ Join (Inner): on=[k = id]
-│        ├─ TableScan: fact projection=[k, qty]
-│        └─ CteRef 1
-├─ CTE 3:
 │  └─ Project: [id, __subquery_0, qty]
-│     └─ Filter: __subquery_7
-│        └─ Join (LeftMark): on=[], filter=(k IS NOT DISTINCT FROM __subquery_6)
-│           ├─ CteRef 2
-│           └─ Project: [__subquery_1 AS __subquery_6]
-│              └─ Join (Inner): on=[__subquery_1 = grp]
-│                 ├─ Aggregate: groupBy=[[__subquery_1]], aggr=[[]]
-│                 │  └─ Project: [k AS __subquery_1]
-│                 │     └─ CteRef 2
-│                 └─ Project: [grp]
-│                    └─ Filter: (flag = 1)
-│                       └─ TableScan: metrics projection=[grp, flag], filters=[(flag = 1)]
+│     └─ Join (Inner): on=[id = k]
+│        ├─ CteRef 1
+│        └─ Join (LeftSemi): on=[k = __subquery_2]
+│           ├─ TableScan: fact projection=[k, qty]
+│           └─ Project: [grp AS __subquery_2]
+│              └─ Filter: (flag = 1)
+│                 └─ TableScan: metrics projection=[grp, flag], filters=[(flag = 1)]
 └─ Body:
    └─ Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
       └─ UnionAll
          ├─ Project: [id, qty]
-         │  └─ CteRef 3
+         │  └─ CteRef 2
          └─ Project: [id, NULL AS qty]
-            └─ Join (LeftAnti): on=[__subquery_0 = __subquery_8]
+            └─ Join (LeftAnti): on=[__subquery_0 = __subquery_5]
                ├─ CteRef 1
-               └─ Project: [__subquery_0 AS __subquery_8]
-                  └─ CteRef 3
+               └─ Project: [__subquery_0 AS __subquery_5]
+                  └─ CteRef 2
 
 
 == positive_correlated_subquery_inside_case_guard
@@ -226,23 +217,13 @@ SELECT m.id,
 FROM metrics m
 ORDER BY m.id
 ---- optimized
-WithCtes
-├─ CTE 1:
-│  └─ Project: [id, grp, CASE WHEN (flag = 1) THEN true ELSE false END AS __subquery_0]
-│     └─ TableScan: metrics projection=[id, grp, flag]
-└─ Body:
-   └─ Sort: [id ASC NULLS LAST]
-      └─ Project: [id, CASE WHEN __subquery_0 THEN CASE WHEN (__subquery_6 IS NULL) THEN NULL ELSE __subquery_4 END ELSE -1 END AS guarded_max]
-         └─ Join (Left): on=[], filter=(__subquery_0 AND (grp IS NOT DISTINCT FROM __subquery_5))
-            ├─ CteRef 1
-            └─ Project: [__outer_state_0 AS __subquery_4, __subquery_1 AS __subquery_5, true AS __subquery_6]
-               └─ Join (Inner): on=[k = __subquery_1]
-                  ├─ Aggregate: groupBy=[[k]], aggr=[[MAX(qty) AS __outer_state_0]]
-                  │  └─ TableScan: fact projection=[k, qty]
-                  └─ Aggregate: groupBy=[[__subquery_1]], aggr=[[]]
-                     └─ Project: [grp AS __subquery_1]
-                        └─ Filter: __subquery_0
-                           └─ CteRef 1
+Sort: [id ASC NULLS LAST]
+└─ Project: [id, CASE WHEN (flag = 1) THEN CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END ELSE -1 END AS guarded_max]
+   └─ Join (Left): on=[grp = __subquery_3]
+      ├─ TableScan: metrics projection=[id, grp, flag]
+      └─ Project: [MAX(qty) AS __subquery_2, __subquery_0 AS __subquery_3, true AS __subquery_4]
+         └─ Aggregate: groupBy=[[k AS __subquery_0]], aggr=[[MAX(qty)]]
+            └─ TableScan: fact projection=[k, qty]
 
 
 == positive_subquery_referencing_outer_cte

@@ -32,7 +32,6 @@ use crate::rules::subquery::Rewrite;
 use crate::rules::subquery::is_subquery;
 use crate::rules::subquery::refers_to_left;
 use crate::rules::subquery::restore;
-use crate::support::bindings::wrap_filter;
 
 impl Rewrite {
     pub(crate) fn identify_join_rows(&mut self, plan: &mut LogicalPlan) -> Result<Field, IrError> {
@@ -149,29 +148,8 @@ impl Rewrite {
         if refers_to_left(right, left) {
             pairs = self.lateral(pairs)?;
         }
-        let mut iter = staged.into_iter();
-        while let Some(predicate) = iter.next() {
-            let cur_schema = pairs.schema();
-            let rest_has_fallible = iter.as_slice().iter().any(|e| {
-                !crate::algebra::expr_with_subqueries_infallible(
-                    e,
-                    &cur_schema,
-                    &mut self.safe_ctes,
-                )
-            });
-            if rest_has_fallible && predicate.nullable(&cur_schema) {
-                let mut remaining = vec![predicate];
-                remaining.extend(iter);
-                let guarded = self.guarded_expr(
-                    combine_conjunction(remaining).unwrap(),
-                    &mut pairs,
-                    Some(&lit(true)),
-                )?;
-                pairs = wrap_filter(pairs, vec![guarded]);
-                break;
-            }
-            let predicate = self.guarded_expr(predicate, &mut pairs, Some(&lit(true)))?;
-            pairs = wrap_filter(pairs, vec![predicate]);
+        for predicate in staged {
+            pairs = self.lift_filter_conjunct(pairs, predicate)?;
         }
         if left_id.is_none() && right_id.is_none() {
             return Ok(restore(pairs, schema.clone()));

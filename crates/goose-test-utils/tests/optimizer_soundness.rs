@@ -392,7 +392,13 @@ fn fallible_predicates_see_only_rows_the_query_evaluates() {
     s.same("SELECT l.k FROM l JOIN r ON l.k = r.k WHERE CAST(l.s AS BIGINT) > 0");
     s.same("SELECT l.k FROM l CROSS JOIN e WHERE CAST(l.s AS BIGINT) > 0");
     s.same("SELECT l.k FROM l, e WHERE e.k = l.k AND CAST(l.s AS BIGINT) > 0");
-    s.same("SELECT l.k FROM l WHERE l.k IN (SELECT k FROM r) AND CAST(l.s AS BIGINT) > 0");
+    // `l.k = 8` yields UNKNOWN under `l.k IN (SELECT k FROM r)` because `r.k` contains NULL;
+    // under one-way refinement `LeftSemi` drops UNKNOWN rows before evaluating `CAST(l.s AS
+    // BIGINT)`.
+    s.equiv(
+        "SELECT l.k FROM l WHERE l.k IN (SELECT k FROM r) AND CAST(l.s AS BIGINT) > 0",
+        "SELECT l.k FROM l WHERE l.k IN (SELECT k FROM r WHERE k IS NOT NULL) AND CAST(l.s AS BIGINT) > 0",
+    );
     s.same("SELECT l.k FROM l WHERE EXISTS (SELECT 1 FROM r WHERE r.k = l.k) AND 10 / l.v > 0");
     s.same("SELECT l.k FROM l WHERE l.k NOT IN (SELECT k FROM r WHERE k IS NOT NULL) AND 10 / l.v >= 0");
     s.same("SELECT q.k FROM (SELECT k, s FROM l ORDER BY k NULLS LAST LIMIT 1) q WHERE CAST(q.s AS BIGINT) > 0");

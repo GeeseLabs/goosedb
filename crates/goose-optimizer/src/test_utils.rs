@@ -754,19 +754,10 @@ pub mod subquery {
 
     pub use crate::rules::subquery::SubqueryDecorrelation;
     pub use crate::rules::subquery::domain::reserve_cte_ids;
-    pub use crate::rules::subquery::guard_tree::UncorrelatedConjunctKind;
-    pub use crate::rules::subquery::guard_tree::checked_expr_error_predicate;
-    pub use crate::rules::subquery::lift::SubqueryGuardPolicy;
     pub use crate::rules::subquery::lift::TEST_IDENTITY_FIELDS;
     pub use crate::rules::subquery::lift::TEST_IDENTITY_PLANS;
     pub use crate::rules::subquery::lift::TEST_IDENTITY_SCHEMAS;
     pub use crate::rules::subquery::lift::subquery_key;
-
-    /// The guard policy of `expr` in an operator whose expressions are `siblings`.
-    pub fn guard_policy(expr: &goose_ir::Expr, siblings: &[goose_ir::Expr]) -> SubqueryGuardPolicy {
-        let shared = crate::rules::subquery::lift::collect_shared_scalar_agg_sources(siblings);
-        SubqueryGuardPolicy::classify(expr, &shared)
-    }
 
     pub fn eliminate_dependent_join(
         source: LogicalPlan,

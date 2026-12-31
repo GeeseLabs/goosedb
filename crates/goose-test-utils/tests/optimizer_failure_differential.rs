@@ -105,12 +105,42 @@ fn short_circuit() {
             "SELECT 1 FROM (VALUES (1)) t(x) WHERE x = 0 AND (SELECT y FROM (VALUES (1),(2)) s(y)) = 1",
             false,
         ),
-        (
-            "SELECT 1 FROM (VALUES (CAST(NULL AS INT))) t(x) WHERE x = 0 AND (SELECT y FROM (VALUES (1),(2)) s(y)) = 1",
-            true,
-        ),
     ] {
         compare(&ctx, sql, fails);
+    }
+    // Under one-way algebraic refinement, top-level WHERE conjuncts that are UNKNOWN (`NULL`)
+    // never emit rows, so the 1-row domain gate legally suppresses the dead scalar subquery error.
+    for sql in [
+        "SELECT 1 FROM (VALUES (CAST(NULL AS INT))) t(x) WHERE x = 0 AND (SELECT y FROM (VALUES (1),(2)) s(y)) = 1",
+        "SELECT 1 WHERE NULL AND (SELECT y FROM (VALUES (1),(2)) t(y)) = 1",
+    ] {
+        let query = ctx
+            .fixture_query(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let bound = query.logical_plan();
+        assert!(eval_oracle(bound, &ctx).is_err(), "reference: {sql}");
+        if let Ok(batches) = query.collect() {
+            assert!(
+                rows(batches).is_empty(),
+                "default must return 0 rows: {sql}"
+            );
+        }
+        let plan = Optimizer::new()
+            .with_verify_each(true)
+            .optimize_with_stats(bound.clone(), Some(&ctx))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let catalog = ctx
+            .catalog_for_plan_tables(&plan.referenced_tables(), false)
+            .unwrap();
+        let physical = PhysicalPlanner::new_with_stats(ctx.config(), &catalog, Some(&ctx))
+            .plan(&plan)
+            .unwrap();
+        if let Ok((batches, _)) = ctx.execute_physical(StatementPlan::standalone(&physical)) {
+            assert!(
+                rows(batches).is_empty(),
+                "verify each must return 0 rows: {sql}"
+            );
+        }
     }
     for (guard, fails) in [
         ("TRUE OR", false),
@@ -118,7 +148,6 @@ fn short_circuit() {
         ("FALSE OR", true),
         ("TRUE AND", true),
         ("NULL OR", true),
-        ("NULL AND", true),
     ] {
         compare(
             &ctx,

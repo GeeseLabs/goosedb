@@ -1,0 +1,762 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: pos_result.render_trace(&options)
+---
+== Initial Logical Plan == [verify: ok]
+Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
+│ facts: rows=1..=1, fallible, not_null=[cnt]
+└─ Filter: ((((fk = dk) AND dseq IN (Project: [tsval]
+└─ Join (Inner): on=[tsval = v]
+   ├─ TableScan: sub_zero projection=[*]
+   └─ Project: [CAST(CAST(sval AS Int32) AS Int64) AS v]
+      └─ TableScan: sub_two projection=[*])) AND NOT EXISTS(Project: [1 AS one]
+└─ Filter: (CAST(eval AS Int32) = 5)
+   └─ TableScan: sub_err projection=[*])) AND (CAST(CAST(dseq AS Int32) AS Int64) <= scalar(TableScan: one_row projection=[*])))
+   │ facts: fallible, not_null=[fk, dk], equiv=[[fk, dk]]
+   └─ Join (Cross): on=[]
+      ├─ TableScan: fact projection=[*]
+      └─ TableScan: dim projection=[*]
+
+== Optimization Passes ==
+[normalize iter 0] SubqueryDecorrelation (APPLIED) [verify: ok]
+WithCtes
+│ facts: rows=1..=1, not_null=[cnt]
+├─ CTE 1:
+│  └─ Filter: (fk = dk)
+│     │ facts: not_null=[fk, dk], equiv=[[fk, dk]]
+│     └─ Join (Cross): on=[]
+│        ├─ TableScan: fact projection=[*]
+│        └─ TableScan: dim projection=[*]
+├─ CTE 2:
+│  └─ Limit: skip=0, fetch=Some(1)
+│     │ facts: rows=0..=1
+│     └─ Project: []
+│        └─ CteRef 1
+│             facts: not_null=[fk, dk], equiv=[[fk, dk]]
+├─ CTE 3:
+│  └─ Limit: skip=0, fetch=Some(2)
+│     │ facts: rows=0..=2
+│     └─ Project: [rval AS __subquery_2]
+│        └─ TableScan: one_row projection=[*]
+├─ CTE 4:
+│  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_3]]
+│     │ facts: rows=1..=1, not_null=[__subquery_3], bounds={__subquery_3: [0, 2]}
+│     └─ CteRef 3
+│          facts: rows=0..=2
+└─ Body:
+   └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
+      │ facts: rows=1..=1, fallible, not_null=[cnt]
+      └─ Project: [fk, dk, dseq]
+         │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+         └─ Filter: (CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_2)
+            │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+            └─ Join (Left): on=[]
+               │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+               ├─ Join (LeftAnti): on=[]
+               │  │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+               │  ├─ Join (LeftSemi): on=[dseq = __subquery_0]
+               │  │  │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+               │  │  ├─ CteRef 1
+               │  │  │    facts: not_null=[fk, dk], equiv=[[fk, dk]]
+               │  │  └─ Project: [tsval AS __subquery_0]
+               │  │     │ facts: fallible, not_null=[__subquery_0]
+               │  │     └─ Join (LeftSemi): on=[]
+               │  │        │ facts: fallible, not_null=[tsval]
+               │  │        ├─ Project: [tsval]
+               │  │        │  │ facts: fallible, not_null=[tsval]
+               │  │        │  └─ Join (Inner): on=[tsval = v]
+               │  │        │     │ facts: fallible, not_null=[tsval, v], equiv=[[tsval, v]]
+               │  │        │     ├─ Join (LeftSemi): on=[]
+               │  │        │     │  │ facts: fallible
+               │  │        │     │  ├─ TableScan: sub_zero projection=[*]
+               │  │        │     │  └─ CteRef 2
+               │  │        │     │       facts: rows=0..=1
+               │  │        │     └─ Project: [CAST(CAST(sval AS Int32) AS Int64) AS v]
+               │  │        │        │ facts: fallible
+               │  │        │        └─ Join (LeftSemi): on=[]
+               │  │        │           │ facts: fallible
+               │  │        │           ├─ TableScan: sub_two projection=[*]
+               │  │        │           └─ CteRef 2
+               │  │        │                facts: rows=0..=1
+               │  │        └─ CteRef 2
+               │  │             facts: rows=0..=1
+               │  └─ Project: [true]
+               │     │ facts: rows=0..=1, fallible, const={true=true}, not_null=[true]
+               │     └─ Limit: skip=0, fetch=Some(1)
+               │        │ facts: rows=0..=1
+               │        └─ Filter: (CAST(eval AS Int32) = 5)
+               │           │ facts: fallible
+               │           └─ TableScan: sub_err projection=[*]
+               └─ Project: [__subquery_2]
+                  │ facts: rows=0..=1, fallible
+                  └─ Join (Single): on=[]
+                     │ facts: rows=0..=1, fallible, const={__subquery_6=true}, not_null=[__subquery_6]
+                     ├─ Limit: skip=0, fetch=Some(1)
+                     │  │ facts: rows=0..=1, const={__subquery_6=true}, not_null=[__subquery_6]
+                     │  └─ UnionAll
+                     │     │ facts: rows=0..=2, const={__subquery_6=true}, not_null=[__subquery_6]
+                     │     ├─ Project: [true AS __subquery_4]
+                     │     │  │ facts: rows=0..=1, const={__subquery_4=true}, not_null=[__subquery_4]
+                     │     │  └─ Filter: (__subquery_3 <= 1)
+                     │     │     │ facts: rows=0..=1, not_null=[__subquery_3], bounds={__subquery_3: [0, 1]}
+                     │     │     └─ CteRef 4
+                     │     │          facts: rows=1..=1, not_null=[__subquery_3], bounds={__subquery_3: [0, 2]}
+                     │     └─ Limit: skip=0, fetch=Some(1)
+                     │        │ facts: rows=0..=1, const={__subquery_5=true}, not_null=[__subquery_5]
+                     │        └─ Project: [true AS __subquery_5]
+                     │           │ facts: fallible, const={__subquery_5=true}, not_null=[__subquery_5]
+                     │           └─ Join (LeftSemi): on=[]
+                     │              │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+                     │              ├─ Join (LeftAnti): on=[]
+                     │              │  │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+                     │              │  ├─ Join (LeftSemi): on=[dseq = __subquery_0]
+                     │              │  │  │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+                     │              │  │  ├─ CteRef 1
+                     │              │  │  │    facts: not_null=[fk, dk], equiv=[[fk, dk]]
+                     │              │  │  └─ Project: [tsval AS __subquery_0]
+                     │              │  │     │ facts: fallible, not_null=[__subquery_0]
+                     │              │  │     └─ Join (LeftSemi): on=[]
+                     │              │  │        │ facts: fallible, not_null=[tsval]
+                     │              │  │        ├─ Project: [tsval]
+                     │              │  │        │  │ facts: fallible, not_null=[tsval]
+                     │              │  │        │  └─ Join (Inner): on=[tsval = v]
+                     │              │  │        │     │ facts: fallible, not_null=[tsval, v], equiv=[[tsval, v]]
+                     │              │  │        │     ├─ Join (LeftSemi): on=[]
+                     │              │  │        │     │  │ facts: fallible
+                     │              │  │        │     │  ├─ TableScan: sub_zero projection=[*]
+                     │              │  │        │     │  └─ CteRef 2
+                     │              │  │        │     │       facts: rows=0..=1
+                     │              │  │        │     └─ Project: [CAST(CAST(sval AS Int32) AS Int64) AS v]
+                     │              │  │        │        │ facts: fallible
+                     │              │  │        │        └─ Join (LeftSemi): on=[]
+                     │              │  │        │           │ facts: fallible
+                     │              │  │        │           ├─ TableScan: sub_two projection=[*]
+                     │              │  │        │           └─ CteRef 2
+                     │              │  │        │                facts: rows=0..=1
+                     │              │  │        └─ CteRef 2
+                     │              │  │             facts: rows=0..=1
+                     │              │  └─ Project: [true]
+                     │              │     │ facts: rows=0..=1, fallible, const={true=true}, not_null=[true]
+                     │              │     └─ Limit: skip=0, fetch=Some(1)
+                     │              │        │ facts: rows=0..=1
+                     │              │        └─ Filter: (CAST(eval AS Int32) = 5)
+                     │              │           │ facts: fallible
+                     │              │           └─ TableScan: sub_err projection=[*]
+                     │              └─ Filter: (__subquery_3 > 1)
+                     │                 │ facts: rows=0..=1, const={__subquery_3=2}, not_null=[__subquery_3]
+                     │                 └─ CteRef 4
+                     │                      facts: rows=1..=1, not_null=[__subquery_3], bounds={__subquery_3: [0, 2]}
+                     └─ CteRef 3
+                          facts: rows=0..=2
+[main iter 0] PredicatePushdown (APPLIED) [verify: ok]
+WithCtes
+│ facts: rows=1..=1, not_null=[cnt]
+├─ CTE 1:
+│  └─ Join (Inner): on=[fk = dk]
+│     │ facts: not_null=[fk, dk], equiv=[[fk, dk]]
+│     ├─ TableScan: fact projection=[*]
+│     └─ TableScan: dim projection=[*]
+├─ CTE 2:
+│  └─ Limit: skip=0, fetch=Some(1)
+│     │ facts: rows=0..=1
+│     └─ Project: []
+│        └─ CteRef 1
+│             facts: not_null=[fk, dk], equiv=[[fk, dk]]
+├─ CTE 3:
+│  └─ Limit: skip=0, fetch=Some(2)
+│     │ facts: rows=0..=2
+│     └─ Project: [rval AS __subquery_2]
+│        └─ TableScan: one_row projection=[*]
+├─ CTE 4:
+│  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_3]]
+│     │ facts: rows=1..=1, not_null=[__subquery_3], bounds={__subquery_3: [0, 2]}
+│     └─ CteRef 3
+│          facts: rows=0..=2
+└─ Body:
+   └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
+      │ facts: rows=1..=1, fallible, not_null=[cnt]
+      └─ Project: [fk, dk, dseq]
+         │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+         └─ Filter: (CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_2)
+            │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+            └─ Join (Left): on=[]
+               │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+               ├─ Join (LeftAnti): on=[]
+               │  │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+               │  ├─ Join (LeftSemi): on=[dseq = __subquery_0]
+               │  │  │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+               │  │  ├─ CteRef 1
+               │  │  │    facts: not_null=[fk, dk], equiv=[[fk, dk]]
+               │  │  └─ Project: [tsval AS __subquery_0]
+               │  │     │ facts: fallible, not_null=[__subquery_0]
+               │  │     └─ Join (LeftSemi): on=[]
+               │  │        │ facts: fallible, not_null=[tsval]
+               │  │        ├─ Project: [tsval]
+               │  │        │  │ facts: fallible, not_null=[tsval]
+               │  │        │  └─ Join (Inner): on=[tsval = v]
+               │  │        │     │ facts: fallible, not_null=[tsval, v], equiv=[[tsval, v]]
+               │  │        │     ├─ Join (LeftSemi): on=[]
+               │  │        │     │  │ facts: fallible
+               │  │        │     │  ├─ TableScan: sub_zero projection=[*]
+               │  │        │     │  └─ CteRef 2
+               │  │        │     │       facts: rows=0..=1
+               │  │        │     └─ Project: [CAST(CAST(sval AS Int32) AS Int64) AS v]
+               │  │        │        │ facts: fallible
+               │  │        │        └─ Join (LeftSemi): on=[]
+               │  │        │           │ facts: fallible
+               │  │        │           ├─ TableScan: sub_two projection=[*]
+               │  │        │           └─ CteRef 2
+               │  │        │                facts: rows=0..=1
+               │  │        └─ CteRef 2
+               │  │             facts: rows=0..=1
+               │  └─ Project: [true]
+               │     │ facts: rows=0..=1, fallible, const={true=true}, not_null=[true]
+               │     └─ Limit: skip=0, fetch=Some(1)
+               │        │ facts: rows=0..=1
+               │        └─ Filter: (CAST(eval AS Int32) = 5)
+               │           │ facts: fallible
+               │           └─ TableScan: sub_err projection=[*], filters=[(CAST(eval AS Int32) = 5)]
+               └─ Project: [__subquery_2]
+                  │ facts: rows=0..=1, fallible
+                  └─ Join (Single): on=[]
+                     │ facts: rows=0..=1, fallible, const={__subquery_6=true}, not_null=[__subquery_6]
+                     ├─ Limit: skip=0, fetch=Some(1)
+                     │  │ facts: rows=0..=1, const={__subquery_6=true}, not_null=[__subquery_6]
+                     │  └─ UnionAll
+                     │     │ facts: rows=0..=2, const={__subquery_6=true}, not_null=[__subquery_6]
+                     │     ├─ Project: [true AS __subquery_4]
+                     │     │  │ facts: rows=0..=1, const={__subquery_4=true}, not_null=[__subquery_4]
+                     │     │  └─ Filter: (__subquery_3 <= 1)
+                     │     │     │ facts: rows=0..=1, not_null=[__subquery_3], bounds={__subquery_3: [0, 1]}
+                     │     │     └─ CteRef 4
+                     │     │          facts: rows=1..=1, not_null=[__subquery_3], bounds={__subquery_3: [0, 2]}
+                     │     └─ Limit: skip=0, fetch=Some(1)
+                     │        │ facts: rows=0..=1, const={__subquery_5=true}, not_null=[__subquery_5]
+                     │        └─ Project: [true AS __subquery_5]
+                     │           │ facts: fallible, const={__subquery_5=true}, not_null=[__subquery_5]
+                     │           └─ Join (LeftSemi): on=[]
+                     │              │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+                     │              ├─ Join (LeftAnti): on=[]
+                     │              │  │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+                     │              │  ├─ Join (LeftSemi): on=[dseq = __subquery_0]
+                     │              │  │  │ facts: fallible, not_null=[fk, dk, dseq], equiv=[[fk, dk]]
+                     │              │  │  ├─ CteRef 1
+                     │              │  │  │    facts: not_null=[fk, dk], equiv=[[fk, dk]]
+                     │              │  │  └─ Project: [tsval AS __subquery_0]
+                     │              │  │     │ facts: fallible, not_null=[__subquery_0]
+                     │              │  │     └─ Join (LeftSemi): on=[]
+                     │              │  │        │ facts: fallible, not_null=[tsval]
+                     │              │  │        ├─ Project: [tsval]
+                     │              │  │        │  │ facts: fallible, not_null=[tsval]
+                     │              │  │        │  └─ Join (Inner): on=[tsval = v]
+                     │              │  │        │     │ facts: fallible, not_null=[tsval, v], equiv=[[tsval, v]]
+                     │              │  │        │     ├─ Join (LeftSemi): on=[]
+                     │              │  │        │     │  │ facts: fallible
+                     │              │  │        │     │  ├─ TableScan: sub_zero projection=[*]
+                     │              │  │        │     │  └─ CteRef 2
+                     │              │  │        │     │       facts: rows=0..=1
+                     │              │  │        │     └─ Project: [CAST(CAST(sval AS Int32) AS Int64) AS v]
+                     │              │  │        │        │ facts: fallible
+                     │              │  │        │        └─ Join (LeftSemi): on=[]
+                     │              │  │        │           │ facts: fallible
+                     │              │  │        │           ├─ TableScan: sub_two projection=[*]
+                     │              │  │        │           └─ CteRef 2
+                     │              │  │        │                facts: rows=0..=1
+                     │              │  │        └─ CteRef 2
+                     │              │  │             facts: rows=0..=1
+                     │              │  └─ Project: [true]
+                     │              │     │ facts: rows=0..=1, fallible, const={true=true}, not_null=[true]
+                     │              │     └─ Limit: skip=0, fetch=Some(1)
+                     │              │        │ facts: rows=0..=1
+                     │              │        └─ Filter: (CAST(eval AS Int32) = 5)
+                     │              │           │ facts: fallible
+                     │              │           └─ TableScan: sub_err projection=[*], filters=[(CAST(eval AS Int32) = 5)]
+                     │              └─ Filter: (__subquery_3 > 1)
+                     │                 │ facts: rows=0..=1, const={__subquery_3=2}, not_null=[__subquery_3]
+                     │                 └─ CteRef 4
+                     │                      facts: rows=1..=1, not_null=[__subquery_3], bounds={__subquery_3: [0, 2]}
+                     └─ CteRef 3
+                          facts: rows=0..=2
+[main iter 0] ProjectionPruning (APPLIED) [verify: ok]
+WithCtes
+│ facts: rows=1..=1, not_null=[cnt]
+├─ CTE 1:
+│  └─ Project: [dseq]
+│     └─ Join (Inner): on=[fk = dk]
+│        │ facts: not_null=[fk, dk], equiv=[[fk, dk]]
+│        ├─ TableScan: fact projection=[*]
+│        └─ TableScan: dim projection=[*]
+├─ CTE 2:
+│  └─ Limit: skip=0, fetch=Some(1)
+│     │ facts: rows=0..=1
+│     └─ Project: []
+│        └─ CteRef 1
+├─ CTE 3:
+│  └─ Limit: skip=0, fetch=Some(2)
+│     │ facts: rows=0..=2
+│     └─ Project: [rval AS __subquery_2]
+│        └─ TableScan: one_row projection=[*]
+├─ CTE 4:
+│  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_3]]
+│     │ facts: rows=1..=1, not_null=[__subquery_3], bounds={__subquery_3: [0, 2]}
+│     └─ CteRef 3
+│          facts: rows=0..=2
+└─ Body:
+   └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
+      │ facts: rows=1..=1, fallible, not_null=[cnt]
+      └─ Project: [true AS __const]
+         │ facts: fallible, const={__const=true}, not_null=[__const]
+         └─ Filter: (CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_2)
+            │ facts: fallible, not_null=[dseq]
+            └─ Join (Left): on=[]
+               │ facts: fallible, not_null=[dseq]
+               ├─ Join (LeftAnti): on=[]
+               │  │ facts: fallible, not_null=[dseq]
+               │  ├─ Join (LeftSemi): on=[dseq = __subquery_0]
+               │  │  │ facts: fallible, not_null=[dseq]
+               │  │  ├─ CteRef 1
+               │  │  └─ Project: [tsval AS __subquery_0]
+               │  │     │ facts: fallible, not_null=[__subquery_0]
+               │  │     └─ Join (LeftSemi): on=[]
+               │  │        │ facts: fallible, not_null=[tsval]
+               │  │        ├─ Project: [tsval]
+               │  │        │  │ facts: fallible, not_null=[tsval]
+               │  │        │  └─ Join (Inner): on=[tsval = v]
+               │  │        │     │ facts: fallible, not_null=[tsval, v], equiv=[[tsval, v]]
+               │  │        │     ├─ Join (LeftSemi): on=[]
+               │  │        │     │  │ facts: fallible
+               │  │        │     │  ├─ TableScan: sub_zero projection=[*]
+               │  │        │     │  └─ CteRef 2
+               │  │        │     │       facts: rows=0..=1
+               │  │        │     └─ Project: [CAST(CAST(sval AS Int32) AS Int64) AS v]
+               │  │        │        │ facts: fallible
+               │  │        │        └─ Join (LeftSemi): on=[]
+               │  │        │           │ facts: fallible
+               │  │        │           ├─ TableScan: sub_two projection=[*]
+               │  │        │           └─ CteRef 2
+               │  │        │                facts: rows=0..=1
+               │  │        └─ CteRef 2
+               │  │             facts: rows=0..=1
+               │  └─ Project: [true AS __const]
+               │     │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
+               │     └─ Limit: skip=0, fetch=Some(1)
+               │        │ facts: rows=0..=1
+               │        └─ Filter: (CAST(eval AS Int32) = 5)
+               │           │ facts: fallible
+               │           └─ TableScan: sub_err projection=[*], filters=[(CAST(eval AS Int32) = 5)]
+               └─ Project: [__subquery_2]
+                  │ facts: rows=0..=1, fallible
+                  └─ Join (Single): on=[]
+                     │ facts: rows=0..=1, fallible, const={__subquery_6=true}, not_null=[__subquery_6]
+                     ├─ Limit: skip=0, fetch=Some(1)
+                     │  │ facts: rows=0..=1, const={__subquery_6=true}, not_null=[__subquery_6]
+                     │  └─ UnionAll
+                     │     │ facts: rows=0..=2, const={__subquery_6=true}, not_null=[__subquery_6]
+                     │     ├─ Project: [true AS __subquery_4]
+                     │     │  │ facts: rows=0..=1, const={__subquery_4=true}, not_null=[__subquery_4]
+                     │     │  └─ Filter: (__subquery_3 <= 1)
+                     │     │     │ facts: rows=0..=1, not_null=[__subquery_3], bounds={__subquery_3: [0, 1]}
+                     │     │     └─ CteRef 4
+                     │     │          facts: rows=1..=1, not_null=[__subquery_3], bounds={__subquery_3: [0, 2]}
+                     │     └─ Limit: skip=0, fetch=Some(1)
+                     │        │ facts: rows=0..=1, const={__subquery_5=true}, not_null=[__subquery_5]
+                     │        └─ Project: [true AS __subquery_5]
+                     │           │ facts: fallible, const={__subquery_5=true}, not_null=[__subquery_5]
+                     │           └─ Join (LeftSemi): on=[]
+                     │              │ facts: fallible, not_null=[dseq]
+                     │              ├─ Join (LeftAnti): on=[]
+                     │              │  │ facts: fallible, not_null=[dseq]
+                     │              │  ├─ Join (LeftSemi): on=[dseq = __subquery_0]
+                     │              │  │  │ facts: fallible, not_null=[dseq]
+                     │              │  │  ├─ CteRef 1
+                     │              │  │  └─ Project: [tsval AS __subquery_0]
+                     │              │  │     │ facts: fallible, not_null=[__subquery_0]
+                     │              │  │     └─ Join (LeftSemi): on=[]
+                     │              │  │        │ facts: fallible, not_null=[tsval]
+                     │              │  │        ├─ Project: [tsval]
+                     │              │  │        │  │ facts: fallible, not_null=[tsval]
+                     │              │  │        │  └─ Join (Inner): on=[tsval = v]
+                     │              │  │        │     │ facts: fallible, not_null=[tsval, v], equiv=[[tsval, v]]
+                     │              │  │        │     ├─ Join (LeftSemi): on=[]
+                     │              │  │        │     │  │ facts: fallible
+                     │              │  │        │     │  ├─ TableScan: sub_zero projection=[*]
+                     │              │  │        │     │  └─ CteRef 2
+                     │              │  │        │     │       facts: rows=0..=1
+                     │              │  │        │     └─ Project: [CAST(CAST(sval AS Int32) AS Int64) AS v]
+                     │              │  │        │        │ facts: fallible
+                     │              │  │        │        └─ Join (LeftSemi): on=[]
+                     │              │  │        │           │ facts: fallible
+                     │              │  │        │           ├─ TableScan: sub_two projection=[*]
+                     │              │  │        │           └─ CteRef 2
+                     │              │  │        │                facts: rows=0..=1
+                     │              │  │        └─ CteRef 2
+                     │              │  │             facts: rows=0..=1
+                     │              │  └─ Project: [true AS __const]
+                     │              │     │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
+                     │              │     └─ Limit: skip=0, fetch=Some(1)
+                     │              │        │ facts: rows=0..=1
+                     │              │        └─ Filter: (CAST(eval AS Int32) = 5)
+                     │              │           │ facts: fallible
+                     │              │           └─ TableScan: sub_err projection=[*], filters=[(CAST(eval AS Int32) = 5)]
+                     │              └─ Filter: (__subquery_3 > 1)
+                     │                 │ facts: rows=0..=1, const={__subquery_3=2}, not_null=[__subquery_3]
+                     │                 └─ CteRef 4
+                     │                      facts: rows=1..=1, not_null=[__subquery_3], bounds={__subquery_3: [0, 2]}
+                     └─ CteRef 3
+                          facts: rows=0..=2
+[main iter 0] LimitPushdown (APPLIED) [verify: ok]
+WithCtes
+│ facts: rows=1..=1, not_null=[cnt]
+├─ CTE 1:
+│  └─ Project: [dseq]
+│     └─ Join (Inner): on=[fk = dk]
+│        │ facts: not_null=[fk, dk], equiv=[[fk, dk]]
+│        ├─ TableScan: fact projection=[*]
+│        └─ TableScan: dim projection=[*]
+├─ CTE 2:
+│  └─ Limit: skip=0, fetch=Some(1)
+│     │ facts: rows=0..=1
+│     └─ Project: []
+│        └─ CteRef 1
+├─ CTE 3:
+│  └─ Limit: skip=0, fetch=Some(2)
+│     │ facts: rows=0..=2
+│     └─ Project: [rval AS __subquery_2]
+│        └─ TableScan: one_row projection=[*], limit=2
+├─ CTE 4:
+│  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_3]]
+│     │ facts: rows=1..=1, not_null=[__subquery_3], bounds={__subquery_3: [0, 2]}
+│     └─ CteRef 3
+│          facts: rows=0..=2
+└─ Body:
+   └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
+      │ facts: rows=1..=1, fallible, not_null=[cnt]
+      └─ Project: [true AS __const]
+         │ facts: fallible, const={__const=true}, not_null=[__const]
+         └─ Filter: (CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_2)
+            │ facts: fallible, not_null=[dseq]
+            └─ Join (Left): on=[]
+               │ facts: fallible, not_null=[dseq]
+               ├─ Join (LeftAnti): on=[]
+               │  │ facts: fallible, not_null=[dseq]
+               │  ├─ Join (LeftSemi): on=[dseq = __subquery_0]
+               │  │  │ facts: fallible, not_null=[dseq]
+               │  │  ├─ CteRef 1
+               │  │  └─ Project: [tsval AS __subquery_0]
+               │  │     │ facts: fallible, not_null=[__subquery_0]
+               │  │     └─ Join (LeftSemi): on=[]
+               │  │        │ facts: fallible, not_null=[tsval]
+               │  │        ├─ Project: [tsval]
+               │  │        │  │ facts: fallible, not_null=[tsval]
+               │  │        │  └─ Join (Inner): on=[tsval = v]
+               │  │        │     │ facts: fallible, not_null=[tsval, v], equiv=[[tsval, v]]
+               │  │        │     ├─ Join (LeftSemi): on=[]
+               │  │        │     │  │ facts: fallible
+               │  │        │     │  ├─ TableScan: sub_zero projection=[*]
+               │  │        │     │  └─ CteRef 2
+               │  │        │     │       facts: rows=0..=1
+               │  │        │     └─ Project: [CAST(CAST(sval AS Int32) AS Int64) AS v]
+               │  │        │        │ facts: fallible
+               │  │        │        └─ Join (LeftSemi): on=[]
+               │  │        │           │ facts: fallible
+               │  │        │           ├─ TableScan: sub_two projection=[*]
+               │  │        │           └─ CteRef 2
+               │  │        │                facts: rows=0..=1
+               │  │        └─ CteRef 2
+               │  │             facts: rows=0..=1
+               │  └─ Project: [true AS __const]
+               │     │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
+               │     └─ Limit: skip=0, fetch=Some(1)
+               │        │ facts: rows=0..=1
+               │        └─ Filter: (CAST(eval AS Int32) = 5)
+               │           │ facts: fallible
+               │           └─ TableScan: sub_err projection=[*], filters=[(CAST(eval AS Int32) = 5)]
+               └─ Project: [__subquery_2]
+                  │ facts: rows=0..=1, fallible
+                  └─ Join (Single): on=[]
+                     │ facts: rows=0..=1, fallible, const={__subquery_6=true}, not_null=[__subquery_6]
+                     ├─ Limit: skip=0, fetch=Some(1)
+                     │  │ facts: rows=0..=1, const={__subquery_6=true}, not_null=[__subquery_6]
+                     │  └─ UnionAll
+                     │     │ facts: rows=0..=2, const={__subquery_6=true}, not_null=[__subquery_6]
+                     │     ├─ Project: [true AS __subquery_4]
+                     │     │  │ facts: rows=0..=1, const={__subquery_4=true}, not_null=[__subquery_4]
+                     │     │  └─ Filter: (__subquery_3 <= 1)
+                     │     │     │ facts: rows=0..=1, not_null=[__subquery_3], bounds={__subquery_3: [0, 1]}
+                     │     │     └─ CteRef 4
+                     │     │          facts: rows=1..=1, not_null=[__subquery_3], bounds={__subquery_3: [0, 2]}
+                     │     └─ Limit: skip=0, fetch=Some(1)
+                     │        │ facts: rows=0..=1, const={__subquery_5=true}, not_null=[__subquery_5]
+                     │        └─ Project: [true AS __subquery_5]
+                     │           │ facts: fallible, const={__subquery_5=true}, not_null=[__subquery_5]
+                     │           └─ Join (LeftSemi): on=[]
+                     │              │ facts: fallible, not_null=[dseq]
+                     │              ├─ Join (LeftAnti): on=[]
+                     │              │  │ facts: fallible, not_null=[dseq]
+                     │              │  ├─ Join (LeftSemi): on=[dseq = __subquery_0]
+                     │              │  │  │ facts: fallible, not_null=[dseq]
+                     │              │  │  ├─ CteRef 1
+                     │              │  │  └─ Project: [tsval AS __subquery_0]
+                     │              │  │     │ facts: fallible, not_null=[__subquery_0]
+                     │              │  │     └─ Join (LeftSemi): on=[]
+                     │              │  │        │ facts: fallible, not_null=[tsval]
+                     │              │  │        ├─ Project: [tsval]
+                     │              │  │        │  │ facts: fallible, not_null=[tsval]
+                     │              │  │        │  └─ Join (Inner): on=[tsval = v]
+                     │              │  │        │     │ facts: fallible, not_null=[tsval, v], equiv=[[tsval, v]]
+                     │              │  │        │     ├─ Join (LeftSemi): on=[]
+                     │              │  │        │     │  │ facts: fallible
+                     │              │  │        │     │  ├─ TableScan: sub_zero projection=[*]
+                     │              │  │        │     │  └─ CteRef 2
+                     │              │  │        │     │       facts: rows=0..=1
+                     │              │  │        │     └─ Project: [CAST(CAST(sval AS Int32) AS Int64) AS v]
+                     │              │  │        │        │ facts: fallible
+                     │              │  │        │        └─ Join (LeftSemi): on=[]
+                     │              │  │        │           │ facts: fallible
+                     │              │  │        │           ├─ TableScan: sub_two projection=[*]
+                     │              │  │        │           └─ CteRef 2
+                     │              │  │        │                facts: rows=0..=1
+                     │              │  │        └─ CteRef 2
+                     │              │  │             facts: rows=0..=1
+                     │              │  └─ Project: [true AS __const]
+                     │              │     │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
+                     │              │     └─ Limit: skip=0, fetch=Some(1)
+                     │              │        │ facts: rows=0..=1
+                     │              │        └─ Filter: (CAST(eval AS Int32) = 5)
+                     │              │           │ facts: fallible
+                     │              │           └─ TableScan: sub_err projection=[*], filters=[(CAST(eval AS Int32) = 5)]
+                     │              └─ Filter: (__subquery_3 > 1)
+                     │                 │ facts: rows=0..=1, const={__subquery_3=2}, not_null=[__subquery_3]
+                     │                 └─ CteRef 4
+                     │                      facts: rows=1..=1, not_null=[__subquery_3], bounds={__subquery_3: [0, 2]}
+                     └─ CteRef 3
+                          facts: rows=0..=2
+[pre-reorder iter 2] CommonSubplans (APPLIED) [verify: ok]
+WithCtes
+│ facts: rows=1..=1, not_null=[cnt]
+├─ CTE 1:
+│  └─ Project: [dseq]
+│     └─ Join (Inner): on=[fk = dk]
+│        │ facts: not_null=[fk, dk], equiv=[[fk, dk]]
+│        ├─ TableScan: fact projection=[*]
+│        └─ TableScan: dim projection=[*]
+├─ CTE 2:
+│  └─ Limit: skip=0, fetch=Some(1)
+│     │ facts: rows=0..=1
+│     └─ Project: []
+│        └─ CteRef 1
+├─ CTE 3:
+│  └─ Limit: skip=0, fetch=Some(2)
+│     │ facts: rows=0..=2
+│     └─ Project: [rval AS __subquery_2]
+│        └─ TableScan: one_row projection=[*], limit=2
+├─ CTE 4:
+│  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_3]]
+│     │ facts: rows=1..=1, not_null=[__subquery_3], bounds={__subquery_3: [0, 2]}
+│     └─ CteRef 3
+│          facts: rows=0..=2
+├─ CTE 5:
+│  └─ Join (LeftSemi): on=[dseq = __subquery_0]
+│     │ facts: fallible, not_null=[dseq]
+│     ├─ CteRef 1
+│     └─ Project: [tsval AS __subquery_0]
+│        │ facts: fallible, not_null=[__subquery_0]
+│        └─ Join (LeftSemi): on=[]
+│           │ facts: fallible, not_null=[tsval]
+│           ├─ Project: [tsval]
+│           │  │ facts: fallible, not_null=[tsval]
+│           │  └─ Join (Inner): on=[tsval = v]
+│           │     │ facts: fallible, not_null=[tsval, v], equiv=[[tsval, v]]
+│           │     ├─ Join (LeftSemi): on=[]
+│           │     │  │ facts: fallible
+│           │     │  ├─ TableScan: sub_zero projection=[*]
+│           │     │  └─ CteRef 2
+│           │     │       facts: rows=0..=1
+│           │     └─ Project: [CAST(CAST(sval AS Int32) AS Int64) AS v]
+│           │        │ facts: fallible
+│           │        └─ Join (LeftSemi): on=[]
+│           │           │ facts: fallible
+│           │           ├─ TableScan: sub_two projection=[*]
+│           │           └─ CteRef 2
+│           │                facts: rows=0..=1
+│           └─ CteRef 2
+│                facts: rows=0..=1
+└─ Body:
+   └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
+      │ facts: rows=1..=1, fallible, not_null=[cnt]
+      └─ Project: [true AS __const]
+         │ facts: fallible, const={__const=true}, not_null=[__const]
+         └─ Filter: (CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_2)
+            │ facts: fallible, not_null=[dseq]
+            └─ Join (Left): on=[]
+               │ facts: fallible, not_null=[dseq]
+               ├─ Join (LeftAnti): on=[]
+               │  │ facts: fallible, not_null=[dseq]
+               │  ├─ CteRef 5
+               │  │    facts: not_null=[dseq]
+               │  └─ Project: [true AS __const]
+               │     │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
+               │     └─ Limit: skip=0, fetch=Some(1)
+               │        │ facts: rows=0..=1
+               │        └─ Filter: (CAST(eval AS Int32) = 5)
+               │           │ facts: fallible
+               │           └─ TableScan: sub_err projection=[*], filters=[(CAST(eval AS Int32) = 5)]
+               └─ Project: [__subquery_2]
+                  │ facts: rows=0..=1, fallible
+                  └─ Join (Single): on=[]
+                     │ facts: rows=0..=1, fallible, const={__subquery_6=true}, not_null=[__subquery_6]
+                     ├─ Limit: skip=0, fetch=Some(1)
+                     │  │ facts: rows=0..=1, const={__subquery_6=true}, not_null=[__subquery_6]
+                     │  └─ UnionAll
+                     │     │ facts: rows=0..=2, const={__subquery_6=true}, not_null=[__subquery_6]
+                     │     ├─ Project: [true AS __subquery_4]
+                     │     │  │ facts: rows=0..=1, const={__subquery_4=true}, not_null=[__subquery_4]
+                     │     │  └─ Filter: (__subquery_3 <= 1)
+                     │     │     │ facts: rows=0..=1, not_null=[__subquery_3], bounds={__subquery_3: [0, 1]}
+                     │     │     └─ CteRef 4
+                     │     │          facts: rows=1..=1, not_null=[__subquery_3], bounds={__subquery_3: [0, 2]}
+                     │     └─ Limit: skip=0, fetch=Some(1)
+                     │        │ facts: rows=0..=1, const={__subquery_5=true}, not_null=[__subquery_5]
+                     │        └─ Project: [true AS __subquery_5]
+                     │           │ facts: fallible, const={__subquery_5=true}, not_null=[__subquery_5]
+                     │           └─ Join (LeftSemi): on=[]
+                     │              │ facts: fallible, not_null=[dseq]
+                     │              ├─ Join (LeftAnti): on=[]
+                     │              │  │ facts: fallible, not_null=[dseq]
+                     │              │  ├─ CteRef 5
+                     │              │  │    facts: not_null=[dseq]
+                     │              │  └─ Project: [true AS __const]
+                     │              │     │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
+                     │              │     └─ Limit: skip=0, fetch=Some(1)
+                     │              │        │ facts: rows=0..=1
+                     │              │        └─ Filter: (CAST(eval AS Int32) = 5)
+                     │              │           │ facts: fallible
+                     │              │           └─ TableScan: sub_err projection=[*], filters=[(CAST(eval AS Int32) = 5)]
+                     │              └─ Filter: (__subquery_3 > 1)
+                     │                 │ facts: rows=0..=1, const={__subquery_3=2}, not_null=[__subquery_3]
+                     │                 └─ CteRef 4
+                     │                      facts: rows=1..=1, not_null=[__subquery_3], bounds={__subquery_3: [0, 2]}
+                     └─ CteRef 3
+                          facts: rows=0..=2
+
+== Join Search Trace ==
+join component=0 path=two-table leaves=2
+leaf id=0 table=fact base=10000 rows=10000 base_evidence=stats(default:base-rows):point=10000 rows_evidence=stats(default:base-rows):point=10000
+leaf id=1 table=dim base=10000 rows=10000 base_evidence=stats(default:base-rows):point=10000 rows_evidence=stats(default:base-rows):point=10000
+edge left=0 right=1 keys=fk=dk
+join estimate basis=0 mask=3 assumed_domain=10000 capped_floor=10000 floor_source=default:max-base-selectivity risk=97876.06036044384 risk_source=risk:unknown-key-multiplicity upper=unknown
+chosen tree=(0,1)
+join component=1 path=two-table leaves=2
+leaf id=0 table=<subplan> base=10000 rows=99.50166250831947 base_evidence=stats(mixed:statistics-and-default):point=10000 rows_evidence=stats(mixed:statistics-and-default):point=99.50166250831947
+leaf id=1 table=<subplan> base=10000 rows=99.50166250831947 base_evidence=stats(mixed:statistics-and-default):point=10000 rows_evidence=stats(mixed:statistics-and-default):point=99.50166250831947
+edge left=0 right=1 keys=tsval=v
+join estimate basis=0 mask=3 assumed_domain=10000 capped_floor=0.990058084191951 floor_source=default:max-base-selectivity risk=9.690298480871677 risk_source=risk:unknown-key-multiplicity upper=unknown
+chosen tree=(0,1)
+
+== Final Logical Plan == [verify: ok]
+WithCtes
+│ facts: rows=1..=1, not_null=[cnt]
+├─ CTE 1:
+│  └─ Project: [dseq]
+│     └─ Join (Inner): on=[fk = dk]
+│        │ facts: not_null=[fk, dk], equiv=[[fk, dk]]
+│        ├─ TableScan: fact projection=[*]
+│        └─ TableScan: dim projection=[*]
+├─ CTE 2:
+│  └─ Limit: skip=0, fetch=Some(1)
+│     │ facts: rows=0..=1
+│     └─ Project: []
+│        └─ CteRef 1
+├─ CTE 3:
+│  └─ Limit: skip=0, fetch=Some(2)
+│     │ facts: rows=0..=2
+│     └─ Project: [rval AS __subquery_2]
+│        └─ TableScan: one_row projection=[*], limit=2
+├─ CTE 4:
+│  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_3]]
+│     │ facts: rows=1..=1, not_null=[__subquery_3], bounds={__subquery_3: [0, 2]}
+│     └─ CteRef 3
+│          facts: rows=0..=2
+├─ CTE 5:
+│  └─ Join (LeftSemi): on=[dseq = __subquery_0]
+│     │ facts: fallible, not_null=[dseq]
+│     ├─ CteRef 1
+│     └─ Project: [tsval AS __subquery_0]
+│        │ facts: fallible, not_null=[__subquery_0]
+│        └─ Join (LeftSemi): on=[]
+│           │ facts: fallible, not_null=[tsval]
+│           ├─ Project: [tsval]
+│           │  │ facts: fallible, not_null=[tsval]
+│           │  └─ Join (Inner): on=[tsval = v]
+│           │     │ facts: fallible, not_null=[tsval, v], equiv=[[tsval, v]]
+│           │     ├─ Join (LeftSemi): on=[]
+│           │     │  │ facts: fallible
+│           │     │  ├─ TableScan: sub_zero projection=[*]
+│           │     │  └─ CteRef 2
+│           │     │       facts: rows=0..=1
+│           │     └─ Project: [CAST(CAST(sval AS Int32) AS Int64) AS v]
+│           │        │ facts: fallible
+│           │        └─ Join (LeftSemi): on=[]
+│           │           │ facts: fallible
+│           │           ├─ TableScan: sub_two projection=[*]
+│           │           └─ CteRef 2
+│           │                facts: rows=0..=1
+│           └─ CteRef 2
+│                facts: rows=0..=1
+└─ Body:
+   └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
+      │ facts: rows=1..=1, fallible, not_null=[cnt]
+      └─ Project: [true AS __const]
+         │ facts: fallible, const={__const=true}, not_null=[__const]
+         └─ Filter: (CAST(CAST(dseq AS Int32) AS Int64) <= __subquery_2)
+            │ facts: fallible, not_null=[dseq]
+            └─ Join (Left): on=[]
+               │ facts: fallible, not_null=[dseq]
+               ├─ Join (LeftAnti): on=[]
+               │  │ facts: fallible, not_null=[dseq]
+               │  ├─ CteRef 5
+               │  │    facts: not_null=[dseq]
+               │  └─ Project: [true AS __const]
+               │     │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
+               │     └─ Limit: skip=0, fetch=Some(1)
+               │        │ facts: rows=0..=1
+               │        └─ Filter: (CAST(eval AS Int32) = 5)
+               │           │ facts: fallible
+               │           └─ TableScan: sub_err projection=[*], filters=[(CAST(eval AS Int32) = 5)]
+               └─ Project: [__subquery_2]
+                  │ facts: rows=0..=1, fallible
+                  └─ Join (Single): on=[]
+                     │ facts: rows=0..=1, fallible, const={__subquery_6=true}, not_null=[__subquery_6]
+                     ├─ Limit: skip=0, fetch=Some(1)
+                     │  │ facts: rows=0..=1, const={__subquery_6=true}, not_null=[__subquery_6]
+                     │  └─ UnionAll
+                     │     │ facts: rows=0..=2, const={__subquery_6=true}, not_null=[__subquery_6]
+                     │     ├─ Project: [true AS __subquery_4]
+                     │     │  │ facts: rows=0..=1, const={__subquery_4=true}, not_null=[__subquery_4]
+                     │     │  └─ Filter: (__subquery_3 <= 1)
+                     │     │     │ facts: rows=0..=1, not_null=[__subquery_3], bounds={__subquery_3: [0, 1]}
+                     │     │     └─ CteRef 4
+                     │     │          facts: rows=1..=1, not_null=[__subquery_3], bounds={__subquery_3: [0, 2]}
+                     │     └─ Limit: skip=0, fetch=Some(1)
+                     │        │ facts: rows=0..=1, const={__subquery_5=true}, not_null=[__subquery_5]
+                     │        └─ Project: [true AS __subquery_5]
+                     │           │ facts: fallible, const={__subquery_5=true}, not_null=[__subquery_5]
+                     │           └─ Join (LeftSemi): on=[]
+                     │              │ facts: fallible, not_null=[dseq]
+                     │              ├─ Join (LeftAnti): on=[]
+                     │              │  │ facts: fallible, not_null=[dseq]
+                     │              │  ├─ CteRef 5
+                     │              │  │    facts: not_null=[dseq]
+                     │              │  └─ Project: [true AS __const]
+                     │              │     │ facts: rows=0..=1, fallible, const={__const=true}, not_null=[__const]
+                     │              │     └─ Limit: skip=0, fetch=Some(1)
+                     │              │        │ facts: rows=0..=1
+                     │              │        └─ Filter: (CAST(eval AS Int32) = 5)
+                     │              │           │ facts: fallible
+                     │              │           └─ TableScan: sub_err projection=[*], filters=[(CAST(eval AS Int32) = 5)]
+                     │              └─ Filter: (__subquery_3 > 1)
+                     │                 │ facts: rows=0..=1, const={__subquery_3=2}, not_null=[__subquery_3]
+                     │                 └─ CteRef 4
+                     │                      facts: rows=1..=1, not_null=[__subquery_3], bounds={__subquery_3: [0, 2]}
+                     └─ CteRef 3
+                          facts: rows=0..=2

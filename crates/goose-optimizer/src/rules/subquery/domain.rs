@@ -22,6 +22,7 @@ use goose_ir::BinaryOp;
 use goose_ir::CteDef;
 use goose_ir::DataType;
 use goose_ir::Expr;
+use goose_ir::Field;
 use goose_ir::IrError;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
@@ -35,17 +36,154 @@ use goose_ir::lit;
 use goose_ir::next_column_id;
 use goose_ir::split_conjunction;
 use goose_ir::transform_expr_up;
-use goose_ir::transform_plan_up;
+use goose_ir::transform_plan_up_infallible;
 
+use crate::algebra::is_guaranteed_single_row;
+use crate::algebra::plan_is_infallible_subquery_mut;
+use crate::rules::subquery::Kind;
 use crate::rules::subquery::Pulled;
 use crate::rules::subquery::Rewrite;
-use crate::rules::subquery::conditional;
 use crate::rules::subquery::correlation_key;
 use crate::rules::subquery::dependent::DependentJoin;
 use crate::rules::subquery::has_outer;
 use crate::rules::subquery::has_parent_reference;
-use crate::rules::subquery::restore;
 use crate::support::bindings::wrap_filter;
+
+/// Returns `true` when `plan` is statically guaranteed to emit at most one row, using known
+/// CTE row bounds in `scope` when available.
+#[stacksafe::stacksafe]
+pub(crate) fn is_at_most_one_row_in_scope(
+    plan: &LogicalPlan,
+    scope: &crate::algebra::Scope,
+) -> bool {
+    if is_guaranteed_single_row(plan) {
+        return true;
+    }
+    match plan {
+        LogicalPlan::Values { rows, .. } => rows.len() <= 1,
+        LogicalPlan::CteRef { id, .. } => scope
+            .get(id)
+            .is_some_and(|props| props.max_rows.is_some_and(|m| m <= 1)),
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Project { input, .. }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::WithCtes { body: input, .. } => is_at_most_one_row_in_scope(input, scope),
+        LogicalPlan::Limit { fetch: Some(n), .. } => *n <= 1,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `plan` is statically guaranteed to emit at most one row.
+#[stacksafe::stacksafe]
+pub(crate) fn is_at_most_one_row(plan: &LogicalPlan) -> bool {
+    is_at_most_one_row_in_scope(plan, &crate::algebra::Scope::default())
+}
+
+/// Returns `true` when `plan` contains any join operator.
+pub(crate) fn contains_join(plan: &LogicalPlan) -> bool {
+    let mut found = false;
+    let _ = plan.try_visit(&mut |p| {
+        if matches!(p, LogicalPlan::Join { .. }) {
+            found = true;
+            return Err(());
+        }
+        Ok(())
+    });
+    found
+}
+
+/// Returns `true` when `plan` is statically guaranteed to produce at least one row.
+#[stacksafe::stacksafe]
+pub(crate) fn is_guaranteed_non_empty(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Values { rows, .. } => !rows.is_empty(),
+        LogicalPlan::Aggregate {
+            group_exprs,
+            grouping_sets,
+            ..
+        } => group_exprs.is_empty() && grouping_sets.is_empty(),
+        LogicalPlan::Project { input, .. }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::WithCtes { body: input, .. } => is_guaranteed_non_empty(input),
+        LogicalPlan::Limit {
+            input,
+            skip: 0,
+            fetch,
+        } => fetch.is_none_or(|n| n >= 1) && is_guaranteed_non_empty(input),
+        LogicalPlan::Join {
+            left,
+            kind:
+                goose_ir::JoinKind::Regular(
+                    JoinType::Left | JoinType::Single | JoinType::LeftMark | JoinType::LeftMarkIn,
+                ),
+            ..
+        } => is_guaranteed_non_empty(left),
+        _ => false,
+    }
+}
+
+/// Returns `true` when `plan` contains an embedded `WithCtes` block.
+pub(crate) fn contains_with_ctes(plan: &LogicalPlan) -> bool {
+    let mut found = false;
+    let _ = plan.try_visit(&mut |p| {
+        if matches!(p, LogicalPlan::WithCtes { .. }) {
+            found = true;
+            return Err(());
+        }
+        Ok(())
+    });
+    found
+}
+
+/// Returns `true` when an uncorrelated `IN` subquery is a single-table grouped aggregate whose
+/// expressions are infallible except for potential `SUM` accumulation overflow, so bare `JOIN`
+/// inputs stay unwrapped for `GroupedMembership` fusion.
+pub(crate) fn is_plain_grouped_sum_in_subquery(mut plan: &LogicalPlan) -> bool {
+    while let LogicalPlan::Project { input, exprs, .. } = plan {
+        if exprs.iter().any(|e| !e.is_infallible()) {
+            return false;
+        }
+        plan = input;
+    }
+    while let LogicalPlan::Filter { input, predicate } = plan {
+        if !predicate.is_infallible() {
+            return false;
+        }
+        plan = input;
+    }
+    let LogicalPlan::Aggregate {
+        input,
+        group_exprs,
+        aggr_exprs,
+        ..
+    } = plan
+    else {
+        return false;
+    };
+    if group_exprs.is_empty() || group_exprs.iter().any(|e| !e.is_infallible()) {
+        return false;
+    }
+    let aggs_ok = aggr_exprs.iter().all(|agg| match agg {
+        Expr::Aggregate {
+            func: AggFunc::Sum, ..
+        } => !agg.any_child(|c| !c.is_infallible()),
+        _ => agg.is_infallible(),
+    });
+    if !aggs_ok {
+        return false;
+    }
+    let mut src = input.as_ref();
+    while let LogicalPlan::Filter { input, predicate } = src {
+        if !predicate.is_infallible() {
+            return false;
+        }
+        src = input;
+    }
+    matches!(
+        src,
+        LogicalPlan::TableScan(scan) if scan.filters.iter().all(Expr::is_infallible)
+    )
+}
 
 #[stacksafe::stacksafe]
 pub fn reserve_cte_ids(plan: &LogicalPlan, ids: &mut HashSet<u64>) {
@@ -424,6 +562,14 @@ fn needs_domain(plan: &LogicalPlan, per_binding: bool) -> bool {
 }
 
 impl Rewrite {
+    pub(crate) fn alloc_cte_id(&mut self) -> u64 {
+        let mut id = self.cte_ids.len() as u64;
+        while !self.cte_ids.insert(id) {
+            id += 1;
+        }
+        id
+    }
+
     pub(crate) fn share_outer(&mut self, outer: &mut LogicalPlan) {
         if let LogicalPlan::CteRef { id, .. } = outer
             && self
@@ -434,40 +580,7 @@ impl Rewrite {
             return;
         }
         // Both consumers read the same outer rows, including any non-deterministic outputs.
-        let mut id = self.cte_ids.len() as u64;
-        while !self.cte_ids.insert(id) {
-            id += 1;
-        }
-        let schema = outer.schema();
-        self.lifted_ctes.push(CteDef {
-            materialized: true,
-            id,
-            plan: outer.take(),
-        });
-        *outer = LogicalPlan::CteRef { id, schema };
-    }
-
-    /// Share an optimizer-synthesized 3VL permission-guard CTE with explicit
-    /// [`goose_ir::PERMISSION_CTE_ID_BIT`] provenance so execution short-circuiting never relies
-    /// on user-forgeable column names or structural heuristics.
-    pub(crate) fn share_permission_outer(&mut self, outer: &mut LogicalPlan) {
-        if let LogicalPlan::CteRef { id, .. } = outer
-            && goose_ir::is_permission_cte_id(*id)
-            && self
-                .lifted_ctes
-                .iter()
-                .any(|cte| cte.id == *id && cte.materialized)
-        {
-            return;
-        }
-        let mut raw = self.cte_ids.len() as u64;
-        let id = loop {
-            let candidate = goose_ir::tag_permission_cte_id(raw);
-            if self.cte_ids.insert(candidate) {
-                break candidate;
-            }
-            raw += 1;
-        };
+        let id = self.alloc_cte_id();
         let schema = outer.schema();
         self.lifted_ctes.push(CteDef {
             materialized: true,
@@ -505,189 +618,212 @@ impl Rewrite {
         result
     }
 
-    /// A guarded uncorrelated subquery is shared across selected outer rows.
-    /// Route fallible operators through the one-row permission relation before
-    /// they read their inputs. An empty permission relation supplies zero rows.
-    pub(crate) fn guard_evaluation(
+    /// Returns `true` when an uncorrelated subquery of `kind` is infallible and cannot raise a
+    /// scalar-subquery cardinality error, so it may be lifted without a domain gate.
+    pub(crate) fn uncorrelated_subquery_is_safe(
         &mut self,
-        inner: LogicalPlan,
-        outer: &mut LogicalPlan,
-        guard: &Expr,
-    ) -> Result<LogicalPlan, IrError> {
-        if !Self::plan_needs_evaluation_guard(&inner) {
-            return Ok(inner);
-        }
-        self.share_outer(outer);
-        let active = wrap_filter(outer.clone(), vec![guard.clone()]);
-        let field = guard
-            .to_named_field(&active.schema(), self.fresh())?
-            .with_id(next_column_id());
-        let permission = LogicalPlan::Limit {
+        inner: &LogicalPlan,
+        kind: Kind,
+    ) -> bool {
+        let cardinality_safe =
+            kind != Kind::Scalar || is_at_most_one_row_in_scope(inner, &self.safe_ctes);
+        cardinality_safe && plan_is_infallible_subquery_mut(inner, &mut self.safe_ctes)
+    }
+
+    /// Optimistically gates an infallible uncorrelated scalar subquery whose only possible error
+    /// is `MaxOneRow` cardinality (`COUNT(*) > 1`), without materializing `left` into a CTE so
+    /// join reordering, eager partial aggregation, and exact runtime filter pushdown remain intact.
+    ///
+    /// When `|S| <= 1` (the common case), the `cnt > 1` branch has an empty build side so
+    /// `EmptyBuildShortCircuit` skips `active_outer` completely with zero extra fact scans. When
+    /// `|S| == 2`, the error branch probes at most one row of `active_outer` to raise the
+    /// cardinality error iff an active outer row exists.
+    pub(crate) fn build_optimistic_scalar_gate(
+        &mut self,
+        left: &LogicalPlan,
+        right: LogicalPlan,
+        guard: Option<&Expr>,
+    ) -> (LogicalPlan, Field) {
+        let right_field = right.schema().field(0).clone();
+        let s_id = self.alloc_cte_id();
+        let s_plan = LogicalPlan::Limit {
+            input: Box::new(right),
+            skip: 0,
+            fetch: Some(2),
+        };
+        let s_schema = s_plan.schema();
+        self.lifted_ctes.push(CteDef {
+            materialized: true,
+            id: s_id,
+            plan: s_plan,
+        });
+        let s_ref = LogicalPlan::CteRef {
+            id: s_id,
+            schema: s_schema,
+        };
+
+        let cnt_field = Field::new(self.fresh(), DataType::Int64, false).with_id(next_column_id());
+        let c_id = self.alloc_cte_id();
+        let c_plan = LogicalPlan::Aggregate {
+            input: Box::new(s_ref.clone()),
+            group_exprs: Vec::new(),
+            aggr_exprs: vec![goose_ir::count_star()],
+            grouping_sets: Vec::new(),
+            default_groups: Vec::new(),
+            schema: Schema::new(vec![cnt_field.clone()]),
+        };
+        let c_schema = c_plan.schema();
+        self.lifted_ctes.push(CteDef {
+            materialized: true,
+            id: c_id,
+            plan: c_plan,
+        });
+        let c_ref = LogicalPlan::CteRef {
+            id: c_id,
+            schema: c_schema,
+        };
+
+        let ok_flag = Field::new(self.fresh(), DataType::Boolean, false).with_id(next_column_id());
+        let ok_gate = LogicalPlan::Project {
+            input: Box::new(wrap_filter(
+                c_ref.clone(),
+                vec![binary(col_ref(&cnt_field), BinaryOp::LtEq, lit(1_i64))],
+            )),
+            exprs: vec![lit(true)],
+            schema: Schema::new(vec![ok_flag]),
+        };
+
+        let over = wrap_filter(
+            c_ref,
+            vec![binary(col_ref(&cnt_field), BinaryOp::Gt, lit(1_i64))],
+        );
+        let active_outer = match guard {
+            Some(mask) => wrap_filter(left.clone(), vec![mask.clone()]),
+            None => left.clone(),
+        };
+        let outer_schema = active_outer.schema();
+        let err_flag = Field::new(self.fresh(), DataType::Boolean, false).with_id(next_column_id());
+        let err_gate = LogicalPlan::Limit {
             input: Box::new(LogicalPlan::Project {
-                input: Box::new(active),
-                exprs: vec![guard.clone()],
-                schema: Schema::new(vec![field]),
+                input: Box::new(LogicalPlan::Join {
+                    left: Box::new(active_outer),
+                    right: Box::new(over),
+                    kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
+                    condition: None,
+                    schema: outer_schema,
+                }),
+                exprs: vec![lit(true)],
+                schema: Schema::new(vec![err_flag]),
             }),
             skip: 0,
             fetch: Some(1),
         };
-        self.guard_evaluation_with_permission(inner, permission)
+
+        let union_flag =
+            Field::new(self.fresh(), DataType::Boolean, false).with_id(next_column_id());
+        let gate = LogicalPlan::Limit {
+            input: Box::new(LogicalPlan::Union {
+                inputs: vec![ok_gate, err_gate],
+                schema: Schema::new(vec![union_flag.clone()]),
+            }),
+            skip: 0,
+            fetch: Some(1),
+        };
+
+        let out_field = right_field.with_nullable(true);
+        let single = LogicalPlan::Join {
+            left: Box::new(gate),
+            right: Box::new(s_ref),
+            kind: goose_ir::JoinKind::Regular(JoinType::Single),
+            condition: None,
+            schema: Schema::new(vec![union_flag, out_field.clone()]),
+        };
+        let gated_scalar = LogicalPlan::Project {
+            input: Box::new(single),
+            exprs: vec![col_ref(&out_field)],
+            schema: Schema::new(vec![out_field.clone()]),
+        };
+        (gated_scalar, out_field)
     }
 
-    pub(crate) fn plan_needs_evaluation_guard(inner: &LogicalPlan) -> bool {
-        #[stacksafe::stacksafe]
-        fn has_cardinality_check(plan: &LogicalPlan) -> bool {
-            matches!(
-                plan,
-                LogicalPlan::Join {
-                    kind: goose_ir::JoinKind::Regular(JoinType::Single),
-                    ..
-                }
-            ) || plan.children().into_iter().any(has_cardinality_check)
-        }
-        inner.any_expr(&mut |e| !e.is_infallible()) || has_cardinality_check(inner)
-    }
-
-    /// Whether `inner` contains an internal join (or `CteRef`) whose empty-side error
-    /// short-circuiting would be suppressed if leaf/operator gates inside `inner` carried
-    /// `PERMISSION_CTE_ID_BIT`.
+    /// Builds the 0-column, at-most-1-row Domain Gate:
+    /// `Limit(1, Project([], Filter(guard, outer)))` (or `Limit(1, Project([], outer))`).
     ///
-    /// Two shapes do not need an extra untagged wrapper CTE:
-    /// 1. Join-free / `CteRef`-free single-table plans (`SELECT 1 / (x - 1) FROM one_row`), where
-    ///    there is no internal join between two input relations.
-    /// 2. A join-free, `CteRef`-free, expression-infallible `JoinType::Single` filtered by a strict
-    ///    comparison that `join_reductions::reduce` hoists into `InnerJoin(left, Single(one_row,
-    ///    right))` (such as `d_date IN (SELECT d_date FROM date_dim WHERE d_week_seq = (SELECT
-    ///    ...))`), because execution unconditionally short-circuits a hoisted `Single(one_row,
-    ///    ...)` when `left` is empty regardless of `PERMISSION_CTE_ID_BIT`.
-    fn inner_needs_untagged_permission_gate(inner: &LogicalPlan) -> bool {
-        #[stacksafe::stacksafe]
-        fn has_join_or_cte_ref(plan: &LogicalPlan) -> bool {
-            matches!(plan, LogicalPlan::Join { .. } | LogicalPlan::CteRef { .. })
-                || plan
-                    .try_for_each_child(|child| {
-                        if has_join_or_cte_ref(child) {
-                            Err(())
-                        } else {
-                            Ok(())
-                        }
-                    })
-                    .is_err()
+    /// Emits 1 empty row when at least one active outer row satisfies `guard` (or `outer` is
+    /// non-empty), and 0 rows otherwise.
+    pub(crate) fn build_domain_gate(
+        &mut self,
+        outer: &mut LogicalPlan,
+        guard: Option<&Expr>,
+    ) -> LogicalPlan {
+        if !outer.any_expr(&mut has_outer) {
+            self.share_outer(outer);
         }
-
-        fn is_reducible_infallible_single_join(mut plan: &LogicalPlan) -> bool {
-            loop {
-                match plan {
-                    LogicalPlan::Project { input, exprs, .. }
-                        if exprs.iter().all(Expr::is_infallible) =>
-                    {
-                        plan = input;
-                    }
-                    LogicalPlan::Limit { input, .. } => {
-                        plan = input;
-                    }
-                    LogicalPlan::Filter { input, predicate } if predicate.is_infallible() => {
-                        let Some((
-                            LogicalPlan::Join {
-                                left,
-                                right,
-                                kind: goose_ir::JoinKind::Regular(JoinType::Single),
-                                ..
-                            },
-                            _,
-                        )) = crate::support::outer::projected_join(input)
-                        else {
-                            return false;
-                        };
-                        return !has_join_or_cte_ref(left)
-                            && !has_join_or_cte_ref(right)
-                            && !Rewrite::plan_needs_evaluation_guard(left)
-                            && !Rewrite::plan_needs_evaluation_guard(right)
-                            && crate::rules::join_reductions::reduce(input, predicate).is_some();
-                    }
-                    _ => return false,
-                }
-            }
+        let active = match guard {
+            Some(mask) => wrap_filter(outer.clone(), vec![mask.clone()]),
+            None => outer.clone(),
+        };
+        LogicalPlan::Limit {
+            input: Box::new(LogicalPlan::Project {
+                input: Box::new(active),
+                exprs: Vec::new(),
+                schema: Schema::empty(),
+            }),
+            skip: 0,
+            fetch: Some(1),
         }
-
-        has_join_or_cte_ref(inner) && !is_reducible_infallible_single_join(inner)
     }
 
-    pub(crate) fn guard_evaluation_with_permission(
+    /// Gates an uncorrelated multi-row subquery plan (`IN`, quantified comparison, or volatile
+    /// shared source) by a 0-column 1-row Domain Gate via keyless `LeftSemi(_, gate)`.
+    ///
+    /// When `gate` produces 0 rows, execution short-circuits before evaluating `inner`; when
+    /// `gate` produces 1 row, `inner` runs normally and keeps its own empty-join short-circuiting.
+    pub(crate) fn gate_plan_with_domain(
         &mut self,
         inner: LogicalPlan,
-        mut permission: LogicalPlan,
-    ) -> Result<LogicalPlan, IrError> {
-        if !Self::plan_needs_evaluation_guard(&inner) {
-            return Ok(inner);
-        }
-        // Keep `PERMISSION_CTE_ID_BIT` strictly at the outer 3VL boundary of the lifted subquery
-        // RHS whenever `inner` contains an internal join whose empty-side error short-circuiting
-        // depends on untagged leaf/operator gates (e.g. `sub_zero JOIN fallible_u` or an
-        // unhoisted `Single(sub_zero, two_rows)`).
-        if matches!(&permission, LogicalPlan::CteRef { id, .. } if goose_ir::is_permission_cte_id(*id))
-            && Self::inner_needs_untagged_permission_gate(&inner)
-        {
-            let orig = permission.schema().field(0).clone();
-            let (mut gate, _) = self.project_fresh_cols(permission, std::slice::from_ref(&orig));
-            self.share_outer(&mut gate);
-            permission = gate;
-        }
-        let flag = col_ref(permission.schema().field(0));
-        Ok(transform_plan_up(inner, &mut |mut node| {
-            let original = node.schema();
-            // Empty every leaf, including the probe of a nested scalar join.
-            // This also prevents eager computation of fallible build-side join keys.
-            if matches!(
-                node,
-                LogicalPlan::TableScan(_) | LogicalPlan::CteRef { .. } | LogicalPlan::Values { .. }
-            ) {
-                return Ok(Transformed::yes(LogicalPlan::Join {
-                    left: Box::new(node),
-                    right: Box::new(permission.clone()),
-                    kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
-                    condition: None,
-                    schema: original,
-                }));
-            }
-            let needs_flag = matches!(node, LogicalPlan::Filter { .. });
-            let input = match &mut node {
-                LogicalPlan::Filter { predicate, input } if !predicate.is_infallible() => input,
-                LogicalPlan::Project { exprs, input, .. }
-                    if exprs.iter().any(|e| !e.is_infallible()) =>
-                {
-                    input
-                }
-                LogicalPlan::Aggregate { input, .. }
-                | LogicalPlan::Window { input, .. }
-                | LogicalPlan::Unnest { input, .. } => input,
-                LogicalPlan::Sort { exprs, input }
-                    if exprs.iter().any(|s| !s.expr.is_infallible()) =>
-                {
-                    input
-                }
-                _ => return Ok(Transformed::no(node)),
-            };
-            let (join_type, schema) = if needs_flag {
-                (JoinType::Cross, input.schema().merge(&permission.schema()))
-            } else {
-                (JoinType::LeftSemi, input.schema())
-            };
-            **input = LogicalPlan::Join {
-                left: Box::new(input.take()),
-                right: Box::new(permission.clone()),
-                kind: goose_ir::JoinKind::Regular(join_type),
+        mut gate: LogicalPlan,
+    ) -> LogicalPlan {
+        let semi = |node: LogicalPlan, g: LogicalPlan| {
+            let schema = node.schema();
+            LogicalPlan::Join {
+                left: Box::new(node),
+                right: Box::new(g),
+                kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
                 condition: None,
                 schema,
-            };
-            if let LogicalPlan::Filter { predicate, .. } = &mut node {
-                // Both inputs are referenced, preventing the optimizer from
-                // pushing the fallible predicate below the permission check.
-                *predicate = conditional(flag.clone(), predicate.take(), lit(false));
             }
-            Ok(Transformed::yes(restore(node, original)))
-        })?
-        .data)
+        };
+        let mut has_internal_join = false;
+        let _ = inner.try_visit(&mut |p| {
+            if matches!(p, LogicalPlan::Join { .. }) {
+                has_internal_join = true;
+                return Err(());
+            }
+            Ok(())
+        });
+        if !has_internal_join {
+            return semi(inner, gate);
+        }
+        if !gate.any_expr(&mut has_outer) {
+            self.share_outer(&mut gate);
+        }
+        let gated = transform_plan_up_infallible(inner, &mut |node| {
+            if matches!(
+                node,
+                LogicalPlan::TableScan(_)
+                    | LogicalPlan::CteRef { .. }
+                    | LogicalPlan::Values { .. }
+                    | LogicalPlan::Aggregate { .. }
+                    | LogicalPlan::Window { .. }
+                    | LogicalPlan::Unnest { .. }
+            ) {
+                return Transformed::yes(semi(node, gate.clone()));
+            }
+            Transformed::no(node)
+        })
+        .data;
+        semi(gated, gate)
     }
 
     pub(crate) fn ensure_binding_keys(&mut self, pulled: &mut Pulled) -> Result<(), IrError> {
