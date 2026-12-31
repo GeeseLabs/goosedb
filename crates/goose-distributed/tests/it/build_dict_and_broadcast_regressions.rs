@@ -49,7 +49,6 @@ use goose_ir::Partitioning;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
-use goose_ir::col;
 use goose_ir::count_star;
 use goose_ir::lit;
 use goose_vector::AlignedBuffer;
@@ -115,11 +114,13 @@ fn tuple_store_build_side_dictionary_encoding_recovers_and_matches_oracle() {
         Field::new("p_brand", DataType::Utf8, false),
         Field::new("p_type", DataType::Utf8, false),
         Field::new("p_size", DataType::Int32, false),
-    ]);
+    ])
+    .with_global_ids();
     let ps_schema = Schema::new(vec![
         Field::new("ps_partkey", DataType::Int64, false),
         Field::new("ps_suppkey", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
 
     let brands: Vec<String> = (1..=25).map(|i| format!("Brand#{i:02}")).collect();
     let types: Vec<String> = (0..50)
@@ -196,11 +197,16 @@ fn tuple_store_build_side_dictionary_encoding_recovers_and_matches_oracle() {
 
     let join_schema = ps_schema.merge(&part_schema);
     let agg_schema = Schema::new(vec![
-        Field::new("p_brand", DataType::Utf8, false),
-        Field::new("p_type", DataType::Utf8, false),
-        Field::new("p_size", DataType::Int32, false),
-        Field::new("cnt", DataType::Int64, false),
+        part_schema.field(1).clone(),
+        part_schema.field(2).clone(),
+        part_schema.field(3).clone(),
+        Field::new("cnt", DataType::Int64, false).with_id(goose_ir::next_column_id()),
     ]);
+    let ps_partkey = goose_ir::col_ref(ps_schema.field(0));
+    let p_partkey = goose_ir::col_ref(part_schema.field(0));
+    let p_brand = goose_ir::col_ref(part_schema.field(1));
+    let p_type = goose_ir::col_ref(part_schema.field(2));
+    let p_size = goose_ir::col_ref(part_schema.field(3));
     let plan = PhysicalPlan::HashAgg {
         input: Box::new(PhysicalPlan::HashJoin {
             left: Box::new(PhysicalPlan::Scan {
@@ -210,14 +216,14 @@ fn tuple_store_build_side_dictionary_encoding_recovers_and_matches_oracle() {
                 spec: TableScanSpec::new("part", part_schema),
             }),
             join_type: JoinType::Inner,
-            on: vec![(col("ps_partkey"), col("p_partkey"))],
+            on: vec![(ps_partkey, p_partkey)],
             null_equals_null: vec![false],
             filter: None,
             schema: join_schema,
             build_side: BuildSide::Right,
             output_projection: None,
         }),
-        group_exprs: vec![col("p_brand"), col("p_type"), col("p_size")],
+        group_exprs: vec![p_brand, p_type, p_size],
         aggr_exprs: vec![count_star()],
         default_groups: Vec::new(),
         default_key_positions: Vec::new(),
@@ -459,15 +465,18 @@ fn native_goose_small_dim_join_preserves_static_broadcast_and_rejects_skewed_bui
     let nat_schema = Schema::new(vec![
         Field::new("n_nationkey", DataType::Int64, false),
         Field::new("n_name", DataType::Utf8, false),
-    ]);
+    ])
+    .with_global_ids();
     let cust_schema = Schema::new(vec![
         Field::new("c_custkey", DataType::Int64, false),
         Field::new("c_nationkey", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
     let ord_schema = Schema::new(vec![
         Field::new("o_orderkey", DataType::Int64, false),
         Field::new("o_custkey", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
 
     let nat_rows: Vec<Vec<ScalarValue>> = (0..25i64)
         .map(|i| {
@@ -530,13 +539,21 @@ fn native_goose_small_dim_join_preserves_static_broadcast_and_rejects_skewed_bui
     );
     cat.insert("orders".into(), Arc::new(ord_file.open_table("orders")));
 
+    let n_nationkey = goose_ir::col_ref(nat_schema.field(0));
+    let c_custkey = goose_ir::col_ref(cust_schema.field(0));
+    let c_nationkey = goose_ir::col_ref(cust_schema.field(1));
+    let o_custkey = goose_ir::col_ref(ord_schema.field(1));
     let cust_nat_schema = cust_schema.merge(&nat_schema);
     let out_schema = ord_schema.merge(&cust_nat_schema);
     let nat_filtered = PhysicalPlan::Filter {
         input: Box::new(PhysicalPlan::Scan {
             spec: TableScanSpec::new("nation", nat_schema),
         }),
-        predicate: binary(col("n_nationkey"), BinaryOp::Lt, lit(ScalarValue::Int64(2))),
+        predicate: binary(
+            n_nationkey.clone(),
+            BinaryOp::Lt,
+            lit(ScalarValue::Int64(2)),
+        ),
     };
     let local_plan = PhysicalPlan::HashJoin {
         left: Box::new(PhysicalPlan::Scan {
@@ -548,7 +565,7 @@ fn native_goose_small_dim_join_preserves_static_broadcast_and_rejects_skewed_bui
             }),
             right: Box::new(nat_filtered.clone()),
             join_type: JoinType::Inner,
-            on: vec![(col("c_nationkey"), col("n_nationkey"))],
+            on: vec![(c_nationkey.clone(), n_nationkey.clone())],
             null_equals_null: vec![false],
             filter: None,
             schema: cust_nat_schema.clone(),
@@ -556,7 +573,7 @@ fn native_goose_small_dim_join_preserves_static_broadcast_and_rejects_skewed_bui
             output_projection: None,
         }),
         join_type: JoinType::Inner,
-        on: vec![(col("o_custkey"), col("c_custkey"))],
+        on: vec![(o_custkey.clone(), c_custkey.clone())],
         null_equals_null: vec![false],
         filter: None,
         schema: out_schema.clone(),
@@ -577,7 +594,7 @@ fn native_goose_small_dim_join_preserves_static_broadcast_and_rejects_skewed_bui
                     partitioning: Partitioning::Broadcast,
                 }),
                 join_type: JoinType::Inner,
-                on: vec![(col("c_nationkey"), col("n_nationkey"))],
+                on: vec![(c_nationkey, n_nationkey)],
                 null_equals_null: vec![false],
                 filter: None,
                 schema: cust_nat_schema,
@@ -587,7 +604,7 @@ fn native_goose_small_dim_join_preserves_static_broadcast_and_rejects_skewed_bui
             partitioning: Partitioning::Broadcast,
         }),
         join_type: JoinType::Inner,
-        on: vec![(col("o_custkey"), col("c_custkey"))],
+        on: vec![(o_custkey, c_custkey)],
         null_equals_null: vec![false],
         filter: None,
         schema: out_schema.clone(),
@@ -628,7 +645,8 @@ fn native_goose_small_dim_join_preserves_static_broadcast_and_rejects_skewed_bui
     let skewed_schema = Schema::new(vec![
         Field::new("sk", DataType::Int64, false),
         Field::new("spad", DataType::Utf8, false),
-    ]);
+    ])
+    .with_global_ids();
     let skewed_rows: Vec<Vec<ScalarValue>> = (0..2_000i64)
         .map(|i| {
             vec![
@@ -656,7 +674,8 @@ fn native_goose_small_dim_join_preserves_static_broadcast_and_rejects_skewed_bui
     let dim_schema = Schema::new(vec![
         Field::new("dk", DataType::Int64, false),
         Field::new("dv", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
     let dim_rows: Vec<Vec<ScalarValue>> = (0..20i64)
         .map(|i| vec![ScalarValue::Int64(i), ScalarValue::Int64(i)])
         .collect();
@@ -674,7 +693,8 @@ fn native_goose_small_dim_join_preserves_static_broadcast_and_rejects_skewed_bui
             .unwrap();
     cat.insert("dim".into(), Arc::new(dim_file.open_table("dim")));
 
-    let probe_schema = Schema::new(vec![Field::new("pk", DataType::Int64, false)]);
+    let probe_schema =
+        Schema::new(vec![Field::new("pk", DataType::Int64, false)]).with_global_ids();
     let probe_rows: Vec<Vec<ScalarValue>> = (0..40i64)
         .map(|i| vec![ScalarValue::Int64(i % 20)])
         .collect();
@@ -687,13 +707,16 @@ fn native_goose_small_dim_join_preserves_static_broadcast_and_rejects_skewed_bui
         )),
     );
 
+    let pk_col = goose_ir::col_ref(probe_schema.field(0));
+    let dk_col = goose_ir::col_ref(dim_schema.field(0));
+    let sk_col = goose_ir::col_ref(skewed_schema.field(0));
     let sub_schema = dim_schema.merge(&skewed_schema);
     let skewed_out_schema = probe_schema.merge(&sub_schema);
     let skewed_filter = PhysicalPlan::Filter {
         input: Box::new(PhysicalPlan::Scan {
             spec: TableScanSpec::new("skewed", skewed_schema),
         }),
-        predicate: binary(col("sk"), BinaryOp::GtEq, lit(ScalarValue::Int64(0))),
+        predicate: binary(sk_col.clone(), BinaryOp::GtEq, lit(ScalarValue::Int64(0))),
     };
     let skewed_local = PhysicalPlan::HashJoin {
         left: Box::new(PhysicalPlan::Scan {
@@ -705,7 +728,7 @@ fn native_goose_small_dim_join_preserves_static_broadcast_and_rejects_skewed_bui
             }),
             right: Box::new(skewed_filter.clone()),
             join_type: JoinType::Inner,
-            on: vec![(col("dk"), col("sk"))],
+            on: vec![(dk_col.clone(), sk_col.clone())],
             null_equals_null: vec![false],
             filter: None,
             schema: sub_schema.clone(),
@@ -713,7 +736,7 @@ fn native_goose_small_dim_join_preserves_static_broadcast_and_rejects_skewed_bui
             output_projection: None,
         }),
         join_type: JoinType::Inner,
-        on: vec![(col("pk"), col("dk"))],
+        on: vec![(pk_col.clone(), dk_col.clone())],
         null_equals_null: vec![false],
         filter: None,
         schema: skewed_out_schema.clone(),
@@ -730,14 +753,14 @@ fn native_goose_small_dim_join_preserves_static_broadcast_and_rejects_skewed_bui
                     input: Box::new(PhysicalPlan::Scan {
                         spec: TableScanSpec::new("dim", dim_schema),
                     }),
-                    partitioning: Partitioning::Hash(vec![col("dk")], addrs.len()),
+                    partitioning: Partitioning::Hash(vec![dk_col.clone()], addrs.len()),
                 }),
                 right: Box::new(PhysicalPlan::Exchange {
                     input: Box::new(skewed_filter),
-                    partitioning: Partitioning::Hash(vec![col("sk")], addrs.len()),
+                    partitioning: Partitioning::Hash(vec![sk_col.clone()], addrs.len()),
                 }),
                 join_type: JoinType::Inner,
-                on: vec![(col("dk"), col("sk"))],
+                on: vec![(dk_col.clone(), sk_col)],
                 null_equals_null: vec![false],
                 filter: None,
                 schema: sub_schema,
@@ -747,7 +770,7 @@ fn native_goose_small_dim_join_preserves_static_broadcast_and_rejects_skewed_bui
             partitioning: Partitioning::Broadcast,
         }),
         join_type: JoinType::Inner,
-        on: vec![(col("pk"), col("dk"))],
+        on: vec![(pk_col, dk_col)],
         null_equals_null: vec![false],
         filter: None,
         schema: skewed_out_schema.clone(),

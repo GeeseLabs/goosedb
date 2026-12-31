@@ -902,9 +902,15 @@ fn spilled_inner_join_preserves_nulls_and_late_duplicates() {
 fn ranked_unique_join_payload_is_recovered_for_the_winning_group() {
     use goose_ir::SortExpr;
     let _host = goose_ir::GlobalContext::isolated().build().enter();
-    let key = |name| Field::new(name, DataType::Int64, false);
+    let key = |name| Field::new(name, DataType::Int64, false).with_id(goose_ir::next_column_id());
     let fs = Schema::new(vec![key("fk")]);
-    let ds = Schema::new(vec![key("id"), Field::new("label", DataType::Utf8, true)]);
+    let ds = Schema::new(vec![
+        key("id"),
+        Field::new("label", DataType::Utf8, true).with_id(goose_ir::next_column_id()),
+    ]);
+    let fk_col = goose_ir::col_ref(fs.field(0));
+    let id_col = goose_ir::col_ref(ds.field(0));
+    let label_col = goose_ir::col_ref(ds.field(1));
     let joined = fs.merge(&ds);
     let fact = PhysicalPlan::Values {
         schema: fs,
@@ -928,29 +934,34 @@ fn ranked_unique_join_payload_is_recovered_for_the_winning_group() {
         left: Box::new(fact),
         right: Box::new(build),
         join_type: JoinType::Inner,
-        on: vec![(col("fk"), col("id"))],
+        on: vec![(fk_col.clone(), id_col.clone())],
         filter: None,
         null_equals_null: vec![],
         output_projection: None,
         build_side: Default::default(),
         schema: joined,
     };
-    let ranked = |input| PhysicalPlan::TopN {
-        fetch: 1,
-        exprs: vec![SortExpr::new(col("n"), false, false)],
-        input: Box::new(PhysicalPlan::HashAgg {
-            input: Box::new(input),
-            mode: HashAggMode::Single,
-            group_exprs: vec![col("fk"), col("label")],
-            aggr_exprs: vec![count_star()],
-            default_key_positions: vec![],
-            default_groups: vec![],
-            schema: Schema::new(vec![
-                key("fk"),
-                Field::new("label", DataType::Utf8, true),
-                key("n"),
-            ]),
-        }),
+    let ranked = |input: PhysicalPlan| {
+        let in_schema = input.schema();
+        let in_fk = in_schema.field(in_schema.index_of("fk").unwrap()).clone();
+        let in_label = in_schema
+            .field(in_schema.index_of("label").unwrap())
+            .clone();
+        let n_field = key("n");
+        let n_col = goose_ir::col_ref(&n_field);
+        PhysicalPlan::TopN {
+            fetch: 1,
+            exprs: vec![SortExpr::new(n_col, false, false)],
+            input: Box::new(PhysicalPlan::HashAgg {
+                input: Box::new(input),
+                mode: HashAggMode::Single,
+                group_exprs: vec![goose_ir::col_ref(&in_fk), goose_ir::col_ref(&in_label)],
+                aggr_exprs: vec![count_star()],
+                default_key_positions: vec![],
+                default_groups: vec![],
+                schema: Schema::new(vec![in_fk, in_label, n_field]),
+            }),
+        }
     };
     let second = |ids: &[i64]| {
         let schema = first.schema();
@@ -962,7 +973,7 @@ fn ranked_unique_join_payload_is_recovered_for_the_winning_group() {
                 rows: ids.iter().map(|&id| vec![ScalarValue::Int64(id)]).collect(),
             }),
             join_type: JoinType::Inner,
-            on: vec![(col("id"), col("member"))],
+            on: vec![(id_col.clone(), goose_ir::col_ref(rhs.field(0)))],
             filter: None,
             null_equals_null: vec![],
             output_projection: None,
@@ -971,7 +982,7 @@ fn ranked_unique_join_payload_is_recovered_for_the_winning_group() {
         };
         PhysicalPlan::Project {
             input: Box::new(join),
-            exprs: vec![col("label"), col("fk")],
+            exprs: vec![label_col.clone(), fk_col.clone()],
             schema: Schema::new(vec![schema.field(2).clone(), schema.field(0).clone()]),
         }
     };

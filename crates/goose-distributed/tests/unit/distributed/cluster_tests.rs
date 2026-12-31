@@ -585,7 +585,7 @@ fn hash_cte_consumers_colocate_keys_after_stage_width_changes() {
     use goose_ir::JoinType;
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
-    use goose_ir::col;
+    use goose_ir::col_ref;
 
     use super::StageMembership;
     use crate::planner::PhysicalCteDef;
@@ -636,7 +636,7 @@ fn hash_cte_consumers_colocate_keys_after_stage_width_changes() {
     }
 
     let int = ScalarValue::Int64;
-    let field = |name| Field::new(name, DataType::Int64, false);
+    let field = |name| Field::new(name, DataType::Int64, false).with_id(goose_ir::next_column_id());
     let schema = Schema::new(vec![field("k"), field("v")]);
     let table = |value, keys: Vec<i64>| PhysicalPlan::Values {
         schema: Schema::new(vec![field("k"), field(value)]),
@@ -646,30 +646,41 @@ fn hash_cte_consumers_colocate_keys_after_stage_width_changes() {
             .collect(),
     };
     let plan = |width| {
-        let hash = |input| PhysicalPlan::Exchange {
-            input: Box::new(input),
-            partitioning: Partitioning::Hash(vec![col("k")], width),
+        let hash = |input: PhysicalPlan| {
+            let key = col_ref(input.schema().field(0));
+            PhysicalPlan::Exchange {
+                input: Box::new(input),
+                partitioning: Partitioning::Hash(vec![key], width),
+            }
         };
         // Hash-distributed without a root exchange, so the CTE stage keeps its layout.
+        let cte_input = hash(table("v", (0..200).collect()));
+        let cte_in_schema = cte_input.schema();
         let definition = PhysicalPlan::Project {
-            input: Box::new(hash(table("v", (0..200).collect()))),
-            exprs: vec![col("k"), col("v")],
+            input: Box::new(cte_input),
+            exprs: vec![
+                col_ref(cte_in_schema.field(0)),
+                col_ref(cte_in_schema.field(1)),
+            ],
             schema: schema.clone(),
         };
-        let join = |right, join_type, output_projection| PhysicalPlan::HashJoin {
-            left: Box::new(PhysicalPlan::CteRef {
-                id: 1,
+        let join = |right: PhysicalPlan, join_type, output_projection| {
+            let right_key = col_ref(right.schema().field(0));
+            PhysicalPlan::HashJoin {
+                left: Box::new(PhysicalPlan::CteRef {
+                    id: 1,
+                    schema: schema.clone(),
+                    partitioning: None,
+                }),
+                right: Box::new(hash(right)),
+                join_type,
+                on: vec![(col_ref(schema.field(0)), right_key)],
+                filter: None,
+                null_equals_null: vec![],
+                build_side: Default::default(),
                 schema: schema.clone(),
-                partitioning: None,
-            }),
-            right: Box::new(hash(right)),
-            join_type,
-            on: vec![(col("k"), col("k"))],
-            filter: None,
-            null_equals_null: vec![],
-            build_side: Default::default(),
-            schema: schema.clone(),
-            output_projection,
+                output_projection,
+            }
         };
         let matches = (0..200)
             .filter(|k| k % 3 == 0)
@@ -1758,7 +1769,6 @@ fn tight_worker_budget_spills_high_cardinality_final_aggregation() {
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
     use goose_ir::binary;
-    use goose_ir::col;
     use goose_ir::col_ref;
     use goose_ir::lit;
 
@@ -1767,8 +1777,8 @@ fn tight_worker_budget_spills_high_cardinality_final_aggregation() {
 
     const KEYS: i64 = 60_000;
 
-    let k = Field::new("k", DataType::Int64, false);
-    let q = Field::new("q", DataType::Int64, false);
+    let k = Field::new("k", DataType::Int64, false).with_id(goose_ir::next_column_id());
+    let q = Field::new("q", DataType::Int64, false).with_id(goose_ir::next_column_id());
     let input = Schema::new(vec![k.clone(), q.clone()]);
     let total = Expr::Aggregate {
         func: AggFunc::Sum,
@@ -1782,8 +1792,12 @@ fn tight_worker_budget_spills_high_cardinality_final_aggregation() {
     };
     let spec = AggSpec::from_expr(&total, &input).unwrap();
     let mut partial_fields = vec![k.clone()];
-    partial_fields.extend(spec.partial_fields(0));
-    let s = Field::new("s", spec.output_type.clone(), true);
+    partial_fields.extend(
+        spec.partial_fields(0)
+            .into_iter()
+            .map(|f| f.with_id(goose_ir::next_column_id())),
+    );
+    let s = Field::new("s", spec.output_type.clone(), true).with_id(goose_ir::next_column_id());
     // Each key appears twice; its sum exceeds 40 only for 13 of every 50 keys.
     let rows = (0..KEYS)
         .flat_map(|key| {
@@ -1808,7 +1822,7 @@ fn tight_worker_budget_spills_high_cardinality_final_aggregation() {
                     mode: HashAggMode::Partial,
                     schema: Schema::new(partial_fields),
                 }),
-                partitioning: Partitioning::Hash(vec![col("k")], 2),
+                partitioning: Partitioning::Hash(vec![col_ref(&k)], 2),
             }),
             group_exprs: vec![col_ref(&k)],
             aggr_exprs: vec![total],

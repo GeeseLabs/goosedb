@@ -21,7 +21,6 @@ fn grouped_filter_uses_secondary_semijoin_key_only_through_safe_measures() {
     use PhysicalPlan as P;
     use goose_ir::Field;
     use goose_ir::Schema;
-    use goose_ir::col;
     use goose_vector::MemoryTableSource;
     use goose_vector::RowVector;
     use goose_vector::Vector;
@@ -32,12 +31,14 @@ fn grouped_filter_uses_secondary_semijoin_key_only_through_safe_measures() {
                 .map(|name| Field::new(*name, DataType::Int64, false))
                 .collect(),
         )
+        .with_global_ids()
     };
     let raw = Schema::new(vec![
         Field::new("a", DataType::Int64, false),
         Field::new("b", DataType::Int64, false),
         Field::new("m", DataType::Decimal(8, 2), false),
-    ]);
+    ])
+    .with_global_ids();
     let cols = [
         ScalarValue::Int64(1),
         ScalarValue::Int64(2),
@@ -50,38 +51,47 @@ fn grouped_filter_uses_secondary_semijoin_key_only_through_safe_measures() {
         "fact".to_owned(),
         Arc::new(MemoryTableSource::new("fact", raw.clone(), vec![batch])) as Arc<dyn TableSource>,
     )]);
-    let exchange = |input: P| P::Exchange {
+    let exchange = |input: P, key: Expr| P::Exchange {
         input: Box::new(input),
-        partitioning: Partitioning::Hash(vec![col("b")], 2),
+        partitioning: Partitioning::Hash(vec![key], 2),
     };
-    let values = |names: &[&str]| {
+    let values = |schema: Schema| {
+        let len = schema.len();
         Box::new(P::Values {
-            schema: ints(names),
-            rows: vec![vec![ScalarValue::Int64(1); names.len()]],
+            schema,
+            rows: vec![vec![ScalarValue::Int64(1); len]],
         })
     };
-    let mut left = exchange(P::HashJoin {
-        build_side: Default::default(),
-        left: values(&["u", "v"]),
-        right: values(&["id"]),
-        join_type: goose_ir::JoinType::LeftSemi,
-        on: vec![(col("v"), col("id"))],
-        null_equals_null: vec![],
-        filter: None,
-        schema: ints(&["u", "v"]),
-        output_projection: None,
-    });
+    let left_schema = ints(&["u", "v"]);
+    let right_id_schema = ints(&["id"]);
+    let mut left = exchange(
+        P::HashJoin {
+            build_side: Default::default(),
+            left: values(left_schema.clone()),
+            right: values(right_id_schema.clone()),
+            join_type: goose_ir::JoinType::LeftSemi,
+            on: vec![(
+                col_ref(left_schema.field(1)),
+                col_ref(right_id_schema.field(0)),
+            )],
+            null_equals_null: vec![],
+            filter: None,
+            schema: left_schema.clone(),
+            output_projection: None,
+        },
+        col_ref(left_schema.field(1)),
+    );
     let agg = goose_ir::sum(col_ref(raw.field(2)));
     let schema = Schema::new(vec![
         raw.field(0).clone(),
         raw.field(1).clone(),
-        Field::new("total", agg.data_type(&raw).unwrap(), true),
+        Field::new("total", agg.data_type(&raw).unwrap(), true).with_id(goose_ir::next_column_id()),
     ]);
     let group = |input: P, mode| P::HashAgg {
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(input),
-        group_exprs: vec![col("a"), col("b")],
+        group_exprs: vec![col_ref(raw.field(0)), col_ref(raw.field(1))],
         aggr_exprs: vec![agg.clone()],
         mode,
         schema: schema.clone(),
@@ -92,12 +102,15 @@ fn grouped_filter_uses_secondary_semijoin_key_only_through_safe_measures() {
         },
         goose_exec::HashAggMode::Partial,
     );
-    let final_group = group(exchange(partial), goose_exec::HashAggMode::Final);
+    let final_group = group(
+        exchange(partial, col_ref(raw.field(1))),
+        goose_exec::HashAggMode::Final,
+    );
     let projected = |precision| P::Project {
         input: Box::new(final_group.clone()),
         exprs: vec![
-            col("a"),
-            col("b"),
+            col_ref(raw.field(0)),
+            col_ref(raw.field(1)),
             Expr::BinaryExpr {
                 left: Box::new(col_ref(schema.field(2))),
                 op: BinaryOp::Mul,
@@ -108,10 +121,14 @@ fn grouped_filter_uses_secondary_semijoin_key_only_through_safe_measures() {
         schema: Schema::new(vec![
             raw.field(0).clone(),
             raw.field(1).clone(),
-            Field::new("doubled", DataType::Decimal(precision, 2), true),
+            Field::new("doubled", DataType::Decimal(precision, 2), true)
+                .with_id(goose_ir::next_column_id()),
         ]),
     };
-    let keys = [(col("u"), col("a")), (col("v"), col("b"))];
+    let keys = [
+        (col_ref(left_schema.field(0)), col_ref(raw.field(0))),
+        (col_ref(left_schema.field(1)), col_ref(raw.field(1))),
+    ];
     let mut safe = projected(20);
     let target = probe_columns(&mut safe, 1, true, true, &catalog);
     assert_eq!(target.len(), 1);
@@ -127,9 +144,12 @@ fn grouped_filter_uses_secondary_semijoin_key_only_through_safe_measures() {
     let PhysicalPlan::HashJoin { right, .. } = input.as_mut() else {
         unreachable!()
     };
-    let mut spec = TableScanSpec::new("dim", ints(&["id"]));
-    spec.filters
-        .push(binary(col("id"), BinaryOp::Gt, lit(ScalarValue::Int64(0))));
+    let mut spec = TableScanSpec::new("dim", right_id_schema.clone());
+    spec.filters.push(binary(
+        col_ref(right_id_schema.field(0)),
+        BinaryOp::Gt,
+        lit(ScalarValue::Int64(0)),
+    ));
     **right = PhysicalPlan::Exchange {
         partitioning: Partitioning::Broadcast,
         input: Box::new(PhysicalPlan::Scan { spec }),
@@ -146,7 +166,6 @@ fn membership_follows_projected_build_keys_to_their_completed_source() {
     use goose_ir::Field;
     use goose_ir::JoinType;
     use goose_ir::Schema;
-    use goose_ir::col;
     use goose_ir::lit;
     let schema = |names: &[&str]| {
         Schema::new(
@@ -155,41 +174,50 @@ fn membership_follows_projected_build_keys_to_their_completed_source() {
                 .map(|name| Field::new(*name, DataType::Int64, false))
                 .collect(),
         )
+        .with_global_ids()
     };
-    let source = |id, names: &[&str]| {
+    let source = |id, s: Schema| {
         Box::new(PhysicalPlan::ExchangeSource {
             exchange_id: id,
-            schema: schema(names),
+            schema: s,
             estimated_base_rows: None,
             has_filter_or_reduction: false,
         })
     };
+    let ls = schema(&["probe_join", "probe_key"]);
+    let rs = schema(&["build_key", "build_join"]);
+    let join_schema = Schema::new(vec![ls.field(1).clone(), rs.field(0).clone()]);
     let join = PhysicalPlan::HashJoin {
         build_side: Default::default(),
-        left: source(10, &["probe_join", "probe_key"]),
-        right: source(20, &["build_key", "build_join"]),
+        left: source(10, ls.clone()),
+        right: source(20, rs.clone()),
         join_type: JoinType::Inner,
-        on: vec![(col("probe_join"), col("build_join"))],
+        on: vec![(col_ref(ls.field(0)), col_ref(rs.field(1)))],
         null_equals_null: vec![],
         filter: None,
         output_projection: Some((vec![1], vec![0])),
-        schema: schema(&["probe_key", "build_key"]),
+        schema: join_schema.clone(),
     };
     let projected = PhysicalPlan::Project {
         input: Box::new(PhysicalPlan::Filter {
             input: Box::new(join),
             predicate: lit(true),
         }),
-        exprs: vec![col("build_key"), col("probe_key"), lit(42i64)],
+        exprs: vec![
+            col_ref(join_schema.field(1)),
+            col_ref(join_schema.field(0)),
+            lit(42i64),
+        ],
         schema: schema(&["published", "probe_key", "computed"]),
     };
     assert_eq!(key_source_exchange(&projected, 0), Some(20));
     assert_eq!(key_source_exchange(&projected, 1), Some(10));
     assert_eq!(key_source_exchange(&projected, 2), None);
+    let raw_schema = schema(&["raw"]);
     let grouped = PhysicalPlan::HashAgg {
-        input: source(30, &["raw"]),
-        group_exprs: vec![col("raw")],
-        aggr_exprs: vec![goose_ir::count(col("raw"))],
+        input: source(30, raw_schema.clone()),
+        group_exprs: vec![col_ref(raw_schema.field(0))],
+        aggr_exprs: vec![goose_ir::count(col_ref(raw_schema.field(0)))],
         default_groups: vec![],
         default_key_positions: vec![],
         mode: goose_exec::HashAggMode::Final,
@@ -483,19 +511,32 @@ fn committed_domains_merge_exact_windows_and_hash_wide_keys_within_budget() {
 fn all_slots_and_residual_bounds_extract_multi_key_and_cast_inequality() {
     use goose_ir::Field;
     use goose_ir::Schema;
-    use goose_ir::col;
+    let shared_id = goose_ir::next_column_id();
     let left_schema = Schema::new(vec![
-        Field::new("inv_item_sk", DataType::Int32, false),
-        Field::new("inv_date_sk", DataType::Int32, false),
-        Field::new("inv_qty", DataType::Int32, true),
-        Field::new("shared_col", DataType::Int32, false),
+        Field::new("inv_item_sk", DataType::Int32, false).with_id(goose_ir::next_column_id()),
+        Field::new("inv_date_sk", DataType::Int32, false).with_id(goose_ir::next_column_id()),
+        Field::new("inv_qty", DataType::Int32, true).with_id(goose_ir::next_column_id()),
+        Field::new("shared_col", DataType::Int32, false).with_id(shared_id),
     ]);
     let right_schema = Schema::new(vec![
-        Field::new("cs_item_sk", DataType::Int32, false),
-        Field::new("d_date_sk", DataType::Int32, false),
-        Field::new("cs_qty", DataType::Int64, true),
-        Field::new("shared_col", DataType::Int32, false),
+        Field::new("cs_item_sk", DataType::Int32, false).with_id(goose_ir::next_column_id()),
+        Field::new("d_date_sk", DataType::Int32, false).with_id(goose_ir::next_column_id()),
+        Field::new("cs_qty", DataType::Int64, true).with_id(goose_ir::next_column_id()),
+        Field::new("shared_col", DataType::Int32, false).with_id(shared_id),
     ]);
+    let on = vec![
+        (
+            col_ref(left_schema.field(0)),
+            col_ref(right_schema.field(0)),
+        ),
+        (
+            col_ref(left_schema.field(1)),
+            col_ref(right_schema.field(1)),
+        ),
+    ];
+    let inv_qty = col_ref(left_schema.field(2));
+    let cs_qty = col_ref(right_schema.field(2));
+    let shared_col = col_ref(left_schema.field(3));
     let left = PhysicalPlan::EmptyRelation {
         produce_one_row: false,
         schema: left_schema,
@@ -504,75 +545,79 @@ fn all_slots_and_residual_bounds_extract_multi_key_and_cast_inequality() {
         produce_one_row: false,
         schema: right_schema,
     };
-    let on = vec![
-        (col("inv_item_sk"), col("cs_item_sk")),
-        (col("inv_date_sk"), col("d_date_sk")),
-    ];
     assert_eq!(all_slots(&left, &right, &on, &[]), vec![(0, 0), (1, 1)]);
 
     // `CAST(inv_qty AS Int64) < cs_qty` and flipped `cs_qty >= CAST(inv_qty AS Int64)`
     let cast_inv = Expr::Cast {
-        expr: Box::new(col("inv_qty")),
+        expr: Box::new(inv_qty),
         data_type: DataType::Int64,
     };
     let filter = binary(
-        binary(cast_inv.clone(), BinaryOp::Lt, col("cs_qty")),
+        binary(cast_inv.clone(), BinaryOp::Lt, cs_qty.clone()),
         BinaryOp::And,
-        binary(col("cs_qty"), BinaryOp::GtEq, cast_inv.clone()),
+        binary(cs_qty.clone(), BinaryOp::GtEq, cast_inv.clone()),
     );
     assert_eq!(
         residual_bounds(&left, &right, &on, Some(&filter)),
         vec![(2, 2, BinaryOp::Lt), (2, 2, BinaryOp::LtEq)]
     );
 
-    // Ambiguous column name present on both sides is skipped.
-    let ambiguous = binary(col("shared_col"), BinaryOp::Lt, col("cs_qty"));
+    // Ambiguous ColumnId present on both sides is skipped.
+    let ambiguous = binary(shared_col, BinaryOp::Lt, cs_qty.clone());
     assert!(residual_bounds(&left, &right, &on, Some(&ambiguous)).is_empty());
 
     // Cross-side shadowing by a non-whitelisted type (Int16 on left shadows Int32 on right)
     // must NOT misbind `x` to the right side.
-    let shadow_left = PhysicalPlan::EmptyRelation {
-        produce_one_row: false,
-        schema: Schema::new(vec![
-            Field::new("a", DataType::Int32, false),
-            Field::new("x", DataType::Int16, false),
-        ]),
-    };
-    let shadow_right = PhysicalPlan::EmptyRelation {
-        produce_one_row: false,
-        schema: Schema::new(vec![
-            Field::new("x", DataType::Int32, false),
-            Field::new("k", DataType::Int32, false),
-        ]),
-    };
+    let shadow_x_id = goose_ir::next_column_id();
+    let shadow_left_schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, false).with_id(goose_ir::next_column_id()),
+        Field::new("x", DataType::Int16, false).with_id(shadow_x_id),
+    ]);
+    let shadow_right_schema = Schema::new(vec![
+        Field::new("x", DataType::Int32, false).with_id(shadow_x_id),
+        Field::new("k", DataType::Int32, false).with_id(goose_ir::next_column_id()),
+    ]);
     let shadow_filter = binary(
-        col("a"),
+        col_ref(shadow_left_schema.field(0)),
         BinaryOp::Lt,
         Expr::Cast {
-            expr: Box::new(col("x")),
+            expr: Box::new(col_ref(shadow_right_schema.field(0))),
             data_type: DataType::Int32,
         },
     );
+    let shadow_left = PhysicalPlan::EmptyRelation {
+        produce_one_row: false,
+        schema: shadow_left_schema,
+    };
+    let shadow_right = PhysicalPlan::EmptyRelation {
+        produce_one_row: false,
+        schema: shadow_right_schema,
+    };
     assert!(residual_bounds(&shadow_left, &shadow_right, &[], Some(&shadow_filter)).is_empty());
 
-    // Duplicate column name on left shadowing a single right column must also be skipped.
+    // Duplicate ColumnId on left shadowing a single right column must also be skipped.
+    let dup_left_schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, false).with_id(goose_ir::next_column_id()),
+        Field::new("x", DataType::Int32, false).with_id(shadow_x_id),
+        Field::new("x", DataType::Int32, false).with_id(shadow_x_id),
+    ]);
+    let dup_filter = binary(
+        col_ref(dup_left_schema.field(0)),
+        BinaryOp::Lt,
+        col_ref(dup_left_schema.field(1)),
+    );
     let dup_left = PhysicalPlan::EmptyRelation {
         produce_one_row: false,
-        schema: Schema::new(vec![
-            Field::new("a", DataType::Int32, false),
-            Field::new("x", DataType::Int32, false),
-            Field::new("x", DataType::Int32, false),
-        ]),
+        schema: dup_left_schema,
     };
-    let dup_filter = binary(col("a"), BinaryOp::Lt, col("x"));
     assert!(residual_bounds(&dup_left, &shadow_right, &[], Some(&dup_filter)).is_empty());
 
     // Fallible residual filter (division) disables residual bound extraction.
     let fallible = binary(
-        binary(cast_inv, BinaryOp::Lt, col("cs_qty")),
+        binary(cast_inv, BinaryOp::Lt, cs_qty.clone()),
         BinaryOp::And,
         binary(
-            binary(lit(ScalarValue::Int64(10)), BinaryOp::Div, col("cs_qty")),
+            binary(lit(ScalarValue::Int64(10)), BinaryOp::Div, cs_qty),
             BinaryOp::Gt,
             lit(ScalarValue::Int64(0)),
         ),

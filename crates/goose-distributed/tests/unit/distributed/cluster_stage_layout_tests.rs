@@ -15,7 +15,7 @@
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::Schema;
-use goose_ir::col;
+use goose_ir::col_ref;
 
 use super::*;
 
@@ -23,7 +23,8 @@ use super::*;
 fn window_distinct_and_set_require_colocated_rows() {
     use goose_ir::WindowExpr;
     use goose_ir::WindowFunc;
-    let schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]);
+    let schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]).with_global_ids();
+    let k = col_ref(schema.field(0));
     let source = P::ExchangeSource {
         exchange_id: 1,
         schema: schema.clone(),
@@ -37,7 +38,7 @@ fn window_distinct_and_set_require_colocated_rows() {
         window_exprs: vec![WindowExpr {
             func: WindowFunc::RowNumber,
             args: vec![],
-            partition_by: vec![col("k")],
+            partition_by: vec![k.clone()],
             order_by: vec![],
             frame: None,
             filter: None,
@@ -60,7 +61,7 @@ fn window_distinct_and_set_require_colocated_rows() {
             .check_fragment(&mut plan, 4, &state, &mut run)
             .unwrap_err();
         assert!(error.message.starts_with(operator), "{}", error.message);
-        layouts.publish(1, &Partitioning::Hash(vec![col("k")], 4), &source);
+        layouts.publish(1, &Partitioning::Hash(vec![k.clone()], 4), &source);
         layouts
             .check_fragment(&mut plan, 4, &state, &mut run)
             .unwrap();
@@ -69,28 +70,32 @@ fn window_distinct_and_set_require_colocated_rows() {
 
 #[test]
 fn missing_probe_exchange_needs_the_build_key_position() {
-    let schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]);
-    let source = |exchange_id| P::ExchangeSource {
+    let left_schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]).with_global_ids();
+    let right_schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]).with_global_ids();
+    let lk = col_ref(left_schema.field(0));
+    let rk = col_ref(right_schema.field(0));
+    let source = |exchange_id, schema: &Schema| P::ExchangeSource {
         exchange_id,
         schema: schema.clone(),
         has_filter_or_reduction: false,
         estimated_base_rows: None,
     };
     let mut join = P::HashJoin {
-        left: Box::new(source(1)),
-        right: Box::new(source(2)),
-        on: vec![(col("k"), col("k"))],
+        left: Box::new(source(1, &left_schema)),
+        right: Box::new(source(2, &right_schema)),
+        on: vec![(lk.clone(), rk.clone())],
         join_type: JoinType::Inner,
         null_equals_null: vec![],
         output_projection: None,
         filter: None,
         build_side: Default::default(),
-        schema: schema.merge(&schema),
+        schema: left_schema.merge(&right_schema),
     };
     let layouts = Layouts::strict(None, 0);
-    let part = Partitioning::Hash(vec![col("k")], 4);
-    layouts.publish(1, &Partitioning::RoundRobin(4), &source(1));
-    layouts.publish(2, &part, &source(2));
+    let left_part = Partitioning::Hash(vec![lk], 4);
+    let right_part = Partitioning::Hash(vec![rk], 4);
+    layouts.publish(1, &Partitioning::RoundRobin(4), &source(1, &left_schema));
+    layouts.publish(2, &right_part, &source(2, &right_schema));
     let catalog = HashMap::new();
     let state = StageExchanges::new(&catalog, None);
     let mut run =
@@ -103,7 +108,7 @@ fn missing_probe_exchange_needs_the_build_key_position() {
             .message
             .contains("Join requires an additional distributed exchange Hash")
     );
-    layouts.publish(1, &part, &source(1));
+    layouts.publish(1, &left_part, &source(1, &left_schema));
     layouts
         .check_fragment(&mut join, 4, &state, &mut run)
         .unwrap();
@@ -126,7 +131,12 @@ fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
         Field::new("k1", DataType::Int64, true),
         Field::new("k2", DataType::Int64, true),
         Field::new("v", DataType::Int64, true),
-    ]);
+    ])
+    .with_global_ids();
+    let k0 = col_ref(schema.field(0));
+    let k1 = col_ref(schema.field(1));
+    let k2 = col_ref(schema.field(2));
+    let v = col_ref(schema.field(3));
     let source = P::ExchangeSource {
         exchange_id: 1,
         schema: schema.clone(),
@@ -143,8 +153,8 @@ fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
     let win_expr = WindowExpr {
         func: WindowFunc::Rank,
         args: vec![],
-        partition_by: vec![col("k0")],
-        order_by: vec![SortExpr::new(col("v"), false, false)],
+        partition_by: vec![k0.clone()],
+        order_by: vec![SortExpr::new(v.clone(), false, false)],
         frame: None,
         filter: None,
         data_type: DataType::Int64,
@@ -155,7 +165,9 @@ fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
         window_exprs: vec![win_expr],
         partition_limit: Some(5),
         partial: true,
-        schema: schema.merge(&Schema::new(vec![Field::new("rk", DataType::Int64, false)])),
+        schema: schema.merge(&Schema::new(vec![
+            Field::new("rk", DataType::Int64, false).with_id(goose_ir::next_column_id()),
+        ])),
     };
     layouts
         .check_fragment(&mut partial_win, 4, &state, &mut run)
@@ -163,35 +175,36 @@ fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
 
     // 2. Prefix-colocated Rollup passes when Expand retains [k0, k1] and input is Hash([k0, k1]).
     let expand_schema = Schema::new(vec![
-        Field::new("k0", DataType::Int64, true),
-        Field::new("k1", DataType::Int64, true),
-        Field::new("k2", DataType::Int64, true),
-        Field::new("gid", DataType::Int64, false),
-        Field::new("v", DataType::Int64, true),
+        schema.field(0).clone(),
+        schema.field(1).clone(),
+        schema.field(2).clone(),
+        Field::new("gid", DataType::Int64, false).with_id(goose_ir::next_column_id()),
+        schema.field(3).clone(),
     ]);
+    let gid = col_ref(expand_schema.field(3));
     let lower_expand = P::Expand {
         input: Box::new(source.clone()),
         projections: vec![
             vec![
-                col("k0"),
-                col("k1"),
-                col("k2"),
+                k0.clone(),
+                k1.clone(),
+                k2.clone(),
                 goose_ir::lit(0i64),
-                col("v"),
+                v.clone(),
             ],
             vec![
-                col("k0"),
-                col("k1"),
+                k0.clone(),
+                k1.clone(),
                 goose_ir::Expr::Literal(ScalarValue::Null(DataType::Int64)),
                 goose_ir::lit(1i64),
-                col("v"),
+                v.clone(),
             ],
         ],
         schema: expand_schema.clone(),
     };
     let agg_expr = goose_ir::Expr::Aggregate {
         func: AggFunc::Sum,
-        args: vec![col("v")],
+        args: vec![v.clone()],
         distinct: false,
         filter: None,
         order_by: vec![],
@@ -201,7 +214,7 @@ fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
     };
     let mut lower_rollup = P::HashAgg {
         input: Box::new(lower_expand),
-        group_exprs: vec![col("k0"), col("k1"), col("k2"), col("gid")],
+        group_exprs: vec![k0.clone(), k1.clone(), k2.clone(), gid.clone()],
         aggr_exprs: vec![agg_expr.clone()],
         mode: HashAggMode::Rollup,
         default_groups: vec![],
@@ -215,7 +228,7 @@ fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
     assert!(err.message.starts_with("Rollup"), "{}", err.message);
     layouts.publish(
         1,
-        &Partitioning::Hash(vec![col("k0"), col("k1")], 4),
+        &Partitioning::Hash(vec![k0.clone(), k1.clone()], 4),
         &source,
     );
     layouts
@@ -227,25 +240,25 @@ fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
         input: Box::new(source),
         projections: vec![
             vec![
-                col("k0"),
-                col("k1"),
-                col("k2"),
+                k0.clone(),
+                k1.clone(),
+                k2.clone(),
                 goose_ir::lit(0i64),
-                col("v"),
+                v.clone(),
             ],
             vec![
                 goose_ir::Expr::Literal(ScalarValue::Null(DataType::Int64)),
                 goose_ir::Expr::Literal(ScalarValue::Null(DataType::Int64)),
                 goose_ir::Expr::Literal(ScalarValue::Null(DataType::Int64)),
                 goose_ir::lit(1i64),
-                col("v"),
+                v.clone(),
             ],
         ],
         schema: expand_schema.clone(),
     };
     let mut full_rollup = P::HashAgg {
         input: Box::new(full_expand),
-        group_exprs: vec![col("k0"), col("k1"), col("k2"), col("gid")],
+        group_exprs: vec![k0.clone(), k1.clone(), k2.clone(), gid.clone()],
         aggr_exprs: vec![agg_expr],
         mode: HashAggMode::Rollup,
         default_groups: vec![],
@@ -267,35 +280,35 @@ fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
         }),
         projections: vec![
             vec![
-                col("k0"),
-                col("k1"),
-                col("k2"),
+                k0.clone(),
+                k1.clone(),
+                k2.clone(),
                 goose_ir::lit(0i64),
-                col("v"),
+                v.clone(),
             ],
             vec![
-                col("k0"),
-                col("k1"),
+                k0.clone(),
+                k1.clone(),
                 goose_ir::Expr::Literal(ScalarValue::Null(DataType::Int64)),
                 goose_ir::lit(1i64),
-                col("v"),
+                v.clone(),
             ],
             vec![
                 goose_ir::Expr::Literal(ScalarValue::Null(DataType::Int64)),
                 goose_ir::Expr::Literal(ScalarValue::Null(DataType::Int64)),
                 goose_ir::Expr::Literal(ScalarValue::Null(DataType::Int64)),
                 goose_ir::lit(2i64),
-                col("v"),
+                v.clone(),
             ],
         ],
         schema: expand_schema.clone(),
     };
     let mut pruned_rollup = P::HashAgg {
         input: Box::new(pruned_expand),
-        group_exprs: vec![col("k0"), col("k1"), col("k2"), col("gid")],
+        group_exprs: vec![k0.clone(), k1, k2, gid],
         aggr_exprs: vec![goose_ir::Expr::Aggregate {
             func: AggFunc::Sum,
-            args: vec![col("v")],
+            args: vec![v.clone()],
             distinct: false,
             filter: None,
             order_by: vec![],
@@ -310,8 +323,8 @@ fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
                 window_exprs: vec![WindowExpr {
                     func: WindowFunc::Rank,
                     args: vec![],
-                    partition_by: vec![col("k0")],
-                    order_by: vec![SortExpr::new(col("v"), false, false)],
+                    partition_by: vec![k0],
+                    order_by: vec![SortExpr::new(v, false, false)],
                     frame: None,
                     filter: None,
                     data_type: DataType::Int64,

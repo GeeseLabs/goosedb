@@ -665,27 +665,30 @@ fn general_topn_row_number_matches_exact_across_funcs_types_and_adversarial_orde
 
     // The last field tells whether batches hold enough rows per partition for the prefix to drop
     // a quarter of them. About three rows per `uid` and batch do not.
+    let (c_uid, c_dept, c_ts, c_amount, c_tag) = (
+        goose_ir::col_ref(schema.field(0)),
+        goose_ir::col_ref(schema.field(1)),
+        goose_ir::col_ref(schema.field(2)),
+        goose_ir::col_ref(schema.field(3)),
+        goose_ir::col_ref(schema.field(4)),
+    );
     let specs = vec![
         // Single Int64 partition, TimestampMicros DESC (U128 tier), ROW_NUMBER / RANK / DENSE_RANK
         (
-            vec![col("uid")],
-            vec![SortExpr::new(col("ts"), false, false)],
+            vec![c_uid.clone()],
+            vec![SortExpr::new(c_ts.clone(), false, false)],
             false,
         ),
         // Multi-column partition (Int64 + long Utf8), Decimal128 ASC NULLS FIRST (Fixed24 tier)
         (
-            vec![col("uid"), col("dept")],
-            vec![SortExpr::new(col("amount"), true, true)],
+            vec![c_uid, c_dept.clone()],
+            vec![SortExpr::new(c_amount, true, true)],
             false,
         ),
         // Long Utf8 order key (Scalar fallback tier)
-        (
-            vec![col("dept")],
-            vec![SortExpr::new(col("tag"), false, true)],
-            true,
-        ),
+        (vec![c_dept], vec![SortExpr::new(c_tag, false, true)], true),
         // Unpartitioned
-        (vec![], vec![SortExpr::new(col("ts"), false, false)], true),
+        (vec![], vec![SortExpr::new(c_ts, false, false)], true),
     ];
 
     let config = ExecutionConfig::default().with_num_drivers(2);
@@ -750,8 +753,12 @@ fn general_topn_row_number_matches_exact_across_funcs_types_and_adversarial_orde
     let expr = WindowExpr {
         func: WindowFunc::Rank,
         args: vec![],
-        partition_by: vec![col("uid")],
-        order_by: vec![SortExpr::new(col("ts"), false, false)],
+        partition_by: vec![goose_ir::col_ref(schema.field(0))],
+        order_by: vec![SortExpr::new(
+            goose_ir::col_ref(schema.field(2)),
+            false,
+            false,
+        )],
         frame: None,
         filter: None,
         data_type: DataType::Int64,
@@ -2154,28 +2161,35 @@ fn streaming_rank_cutoff_fast_equiv_slow_randomized_ties_nulls_and_ds67_shape() 
         );
     }
 
+    let (c_cat, c_sub, c_amt, c_tie, c_id) = (
+        goose_ir::col_ref(schema.field(0)),
+        goose_ir::col_ref(schema.field(1)),
+        goose_ir::col_ref(schema.field(2)),
+        goose_ir::col_ref(schema.field(3)),
+        goose_ir::col_ref(schema.field(4)),
+    );
     let cases = [
         // DS67 shape: Utf8 nullable partition, Decimal128 DESC NULLS LAST, RANK() <= 5
         (
             WindowFunc::Rank,
-            vec![col("cat")],
-            vec![SortExpr::new(col("amt"), false, false)],
+            vec![c_cat.clone()],
+            vec![SortExpr::new(c_amt.clone(), false, false)],
             5usize,
         ),
         // DENSE_RANK() <= 3 with NULLS FIRST ASC and heavy ties
         (
             WindowFunc::DenseRank,
-            vec![col("cat")],
-            vec![SortExpr::new(col("amt"), true, true)],
+            vec![c_cat.clone()],
+            vec![SortExpr::new(c_amt.clone(), true, true)],
             3usize,
         ),
         // Multi-column PARTITION BY + multi-column ORDER BY with RANK() <= 4
         (
             WindowFunc::Rank,
-            vec![col("cat"), col("sub")],
+            vec![c_cat.clone(), c_sub],
             vec![
-                SortExpr::new(col("amt"), false, false),
-                SortExpr::new(col("tie"), true, true),
+                SortExpr::new(c_amt.clone(), false, false),
+                SortExpr::new(c_tie, true, true),
             ],
             4usize,
         ),
@@ -2183,24 +2197,24 @@ fn streaming_rank_cutoff_fast_equiv_slow_randomized_ties_nulls_and_ds67_shape() 
         (
             WindowFunc::DenseRank,
             vec![],
-            vec![SortExpr::new(col("amt"), false, true)],
+            vec![SortExpr::new(c_amt.clone(), false, true)],
             4usize,
         ),
         // ROW_NUMBER() <= 5 with unique deterministic tie-breaker (multi-col order)
         (
             WindowFunc::RowNumber,
-            vec![col("cat")],
+            vec![c_cat.clone()],
             vec![
-                SortExpr::new(col("amt"), false, false),
-                SortExpr::new(col("id"), true, false),
+                SortExpr::new(c_amt, false, false),
+                SortExpr::new(c_id.clone(), true, false),
             ],
             5usize,
         ),
         // Single-column ROW_NUMBER() <= 4 over unique order key `id` DESC
         (
             WindowFunc::RowNumber,
-            vec![col("cat")],
-            vec![SortExpr::new(col("id"), false, false)],
+            vec![c_cat],
+            vec![SortExpr::new(c_id, false, false)],
             4usize,
         ),
     ];
@@ -2299,8 +2313,12 @@ fn streaming_rank_cutoff_fast_equiv_slow_randomized_ties_nulls_and_ds67_shape() 
         let expr = WindowExpr {
             func: WindowFunc::RowNumber,
             args: vec![],
-            partition_by: vec![col("cat")],
-            order_by: vec![SortExpr::new(col("amt"), false, false)],
+            partition_by: vec![goose_ir::col_ref(schema.field(0))],
+            order_by: vec![SortExpr::new(
+                goose_ir::col_ref(schema.field(2)),
+                false,
+                false,
+            )],
             frame: None,
             filter: None,
             data_type: DataType::Int64,
@@ -2370,8 +2388,12 @@ fn streaming_rank_cutoff_fast_equiv_slow_randomized_ties_nulls_and_ds67_shape() 
         let expr = WindowExpr {
             func: WindowFunc::Rank,
             args: vec![],
-            partition_by: vec![col("p")],
-            order_by: vec![SortExpr::new(col("v"), false, false)],
+            partition_by: vec![goose_ir::col_ref(adv_schema.field(0))],
+            order_by: vec![SortExpr::new(
+                goose_ir::col_ref(adv_schema.field(1)),
+                false,
+                false,
+            )],
             frame: None,
             filter: None,
             data_type: DataType::Int64,
@@ -2481,9 +2503,16 @@ fn streaming_rank_cutoff_fast_equiv_slow_randomized_ties_nulls_and_ds67_shape() 
         let fallible_expr = WindowExpr {
             func: WindowFunc::Rank,
             args: vec![],
-            partition_by: vec![goose_ir::cast(col("a"), DataType::Int64)],
+            partition_by: vec![goose_ir::cast(
+                goose_ir::col_ref(fallible_schema.field(0)),
+                DataType::Int64,
+            )],
             order_by: vec![SortExpr::new(
-                goose_ir::binary(goose_ir::lit(1_i64), goose_ir::BinaryOp::IntDiv, col("b")),
+                goose_ir::binary(
+                    goose_ir::lit(1_i64),
+                    goose_ir::BinaryOp::IntDiv,
+                    goose_ir::col_ref(fallible_schema.field(1)),
+                ),
                 true,
                 false,
             )],

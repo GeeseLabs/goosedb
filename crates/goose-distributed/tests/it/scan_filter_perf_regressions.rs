@@ -47,7 +47,6 @@ use goose_ir::Partitioning;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
-use goose_ir::col;
 use goose_ir::col_ref;
 use goose_ir::lit;
 use goose_ir::stats::Estimate;
@@ -129,7 +128,8 @@ fn q04_right_semi_pushes_cross_stage_rf_from_smaller_right_to_large_left_tcp() {
         Field::new("l_orderkey", DataType::Int64, false),
         Field::new("l_commitdate", DataType::Int64, false),
         Field::new("l_receiptdate", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
     let li_batches: Vec<RowVector> = (0..10i64)
         .map(|rg| {
             let base = rg * 1_024;
@@ -156,7 +156,8 @@ fn q04_right_semi_pushes_cross_stage_rf_from_smaller_right_to_large_left_tcp() {
     let ord_schema = Schema::new(vec![
         Field::new("o_orderkey", DataType::Int64, false),
         Field::new("o_orderpriority", DataType::Utf8, false),
-    ]);
+    ])
+    .with_global_ids();
     let ord_rows: Vec<Vec<ScalarValue>> = (0..2_000i64)
         .map(|k| {
             vec![
@@ -175,18 +176,22 @@ fn q04_right_semi_pushes_cross_stage_rf_from_smaller_right_to_large_left_tcp() {
     catalog.insert("lineitem".into(), li_src);
     catalog.insert("orders".into(), ord_src);
 
+    let l_orderkey = goose_ir::col_ref(li_schema.field(0));
+    let l_commitdate = goose_ir::col_ref(li_schema.field(1));
+    let l_receiptdate = goose_ir::col_ref(li_schema.field(2));
+    let o_orderkey = goose_ir::col_ref(ord_schema.field(0));
     let left_filtered = PhysicalPlan::Filter {
         input: Box::new(PhysicalPlan::Scan {
             spec: TableScanSpec::new("lineitem", li_schema),
         }),
-        predicate: binary(col("l_commitdate"), BinaryOp::Lt, col("l_receiptdate")),
+        predicate: binary(l_commitdate, BinaryOp::Lt, l_receiptdate),
     };
     let right_filtered = PhysicalPlan::Filter {
         input: Box::new(PhysicalPlan::Scan {
             spec: TableScanSpec::new("orders", ord_schema.clone()),
         }),
         predicate: binary(
-            col("o_orderkey"),
+            o_orderkey.clone(),
             BinaryOp::Lt,
             lit(ScalarValue::Int64(200)),
         ),
@@ -196,7 +201,7 @@ fn q04_right_semi_pushes_cross_stage_rf_from_smaller_right_to_large_left_tcp() {
         left: Box::new(left_filtered.clone()),
         right: Box::new(right_filtered.clone()),
         join_type: JoinType::RightSemi,
-        on: vec![(col("l_orderkey"), col("o_orderkey"))],
+        on: vec![(l_orderkey.clone(), o_orderkey.clone())],
         null_equals_null: vec![false],
         filter: None,
         schema: ord_schema.clone(),
@@ -206,14 +211,14 @@ fn q04_right_semi_pushes_cross_stage_rf_from_smaller_right_to_large_left_tcp() {
     let dist_plan = PhysicalPlan::HashJoin {
         left: Box::new(PhysicalPlan::Exchange {
             input: Box::new(left_filtered),
-            partitioning: Partitioning::Hash(vec![col("l_orderkey")], addrs.len()),
+            partitioning: Partitioning::Hash(vec![l_orderkey.clone()], addrs.len()),
         }),
         right: Box::new(PhysicalPlan::Exchange {
             input: Box::new(right_filtered),
-            partitioning: Partitioning::Hash(vec![col("o_orderkey")], addrs.len()),
+            partitioning: Partitioning::Hash(vec![o_orderkey.clone()], addrs.len()),
         }),
         join_type: JoinType::RightSemi,
-        on: vec![(col("l_orderkey"), col("o_orderkey"))],
+        on: vec![(l_orderkey, o_orderkey)],
         null_equals_null: vec![false],
         filter: None,
         schema: ord_schema.clone(),
@@ -270,15 +275,22 @@ fn small_join_subtree_broadcast_preserved_and_unknown_probe_aqe_promotes() {
     let fact_schema = Schema::new(vec![
         Field::new("fk", DataType::Int64, false),
         Field::new("fv", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
     let supp_schema = Schema::new(vec![
         Field::new("sk", DataType::Int64, false),
         Field::new("snk", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
     let nat_schema = Schema::new(vec![
         Field::new("nk", DataType::Int64, false),
         Field::new("nname", DataType::Utf8, false),
-    ]);
+    ])
+    .with_global_ids();
+    let fk_col = goose_ir::col_ref(fact_schema.field(0));
+    let sk_col = goose_ir::col_ref(supp_schema.field(0));
+    let snk_col = goose_ir::col_ref(supp_schema.field(1));
+    let nk_col = goose_ir::col_ref(nat_schema.field(0));
     let fact_rows: Vec<Vec<ScalarValue>> = (0..4_000i64)
         .map(|i| vec![ScalarValue::Int64(i % 200), ScalarValue::Int64(i)])
         .collect();
@@ -324,7 +336,7 @@ fn small_join_subtree_broadcast_preserved_and_unknown_probe_aqe_promotes() {
             spec: TableScanSpec::new("nation", nat_schema.clone()),
         }),
         join_type: JoinType::Inner,
-        on: vec![(col("snk"), col("nk"))],
+        on: vec![(snk_col.clone(), nk_col.clone())],
         null_equals_null: vec![false],
         filter: None,
         schema: sub_join_schema.clone(),
@@ -342,7 +354,7 @@ fn small_join_subtree_broadcast_preserved_and_unknown_probe_aqe_promotes() {
             partitioning: Partitioning::Broadcast,
         }),
         join_type: JoinType::Inner,
-        on: vec![(col("snk"), col("nk"))],
+        on: vec![(snk_col, nk_col)],
         null_equals_null: vec![false],
         filter: None,
         schema: sub_join_schema.clone(),
@@ -356,7 +368,7 @@ fn small_join_subtree_broadcast_preserved_and_unknown_probe_aqe_promotes() {
         }),
         right: Box::new(small_join_subtree),
         join_type: JoinType::Inner,
-        on: vec![(col("fk"), col("sk"))],
+        on: vec![(fk_col.clone(), sk_col.clone())],
         null_equals_null: vec![false],
         filter: None,
         schema: out_schema.clone(),
@@ -372,7 +384,7 @@ fn small_join_subtree_broadcast_preserved_and_unknown_probe_aqe_promotes() {
             partitioning: Partitioning::Broadcast,
         }),
         join_type: JoinType::Inner,
-        on: vec![(col("fk"), col("sk"))],
+        on: vec![(fk_col.clone(), sk_col)],
         null_equals_null: vec![false],
         filter: None,
         schema: out_schema.clone(),
@@ -412,7 +424,8 @@ fn small_join_subtree_broadcast_preserved_and_unknown_probe_aqe_promotes() {
     let fact2_schema = Schema::new(vec![
         Field::new("f2k", DataType::Int64, false),
         Field::new("f2v", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
     let fact2_rows: Vec<Vec<ScalarValue>> = (0..400i64)
         .map(|i| vec![ScalarValue::Int64(i % 200), ScalarValue::Int64(i)])
         .collect();
@@ -427,7 +440,10 @@ fn small_join_subtree_broadcast_preserved_and_unknown_probe_aqe_promotes() {
     let mid_build_schema = Schema::new(vec![
         Field::new("mk", DataType::Int64, false),
         Field::new("mpad", DataType::Utf8, false),
-    ]);
+    ])
+    .with_global_ids();
+    let f2k_col = goose_ir::col_ref(fact2_schema.field(0));
+    let mk_col = goose_ir::col_ref(mid_build_schema.field(0));
     // 120 rows * ~64 B ~= 8 KiB: strictly > `32 KiB / 8` (4 KiB) and <= `32 KiB / 2` (16 KiB).
     let mid_build_rows: Vec<Vec<ScalarValue>> = (0..120i64)
         .map(|i| {
@@ -454,7 +470,7 @@ fn small_join_subtree_broadcast_preserved_and_unknown_probe_aqe_promotes() {
             spec: TableScanSpec::new("fact2", fact2_schema.clone()),
         }),
         join_type: JoinType::Inner,
-        on: vec![(col("fk"), col("f2k"))],
+        on: vec![(fk_col.clone(), f2k_col.clone())],
         null_equals_null: vec![false],
         filter: None,
         schema: probe_join_schema.clone(),
@@ -472,7 +488,7 @@ fn small_join_subtree_broadcast_preserved_and_unknown_probe_aqe_promotes() {
             partitioning: Partitioning::Broadcast,
         }),
         join_type: JoinType::Inner,
-        on: vec![(col("fk"), col("f2k"))],
+        on: vec![(fk_col.clone(), f2k_col)],
         null_equals_null: vec![false],
         filter: None,
         schema: probe_join_schema.clone(),
@@ -486,7 +502,7 @@ fn small_join_subtree_broadcast_preserved_and_unknown_probe_aqe_promotes() {
             spec: TableScanSpec::new("mid_build", mid_build_schema.clone()),
         }),
         join_type: JoinType::Inner,
-        on: vec![(col("fk"), col("mk"))],
+        on: vec![(fk_col.clone(), mk_col.clone())],
         null_equals_null: vec![false],
         filter: None,
         schema: mid_out_schema.clone(),
@@ -496,16 +512,16 @@ fn small_join_subtree_broadcast_preserved_and_unknown_probe_aqe_promotes() {
     let mid_dist = PhysicalPlan::HashJoin {
         left: Box::new(PhysicalPlan::Exchange {
             input: Box::new(dist_multi_join_probe),
-            partitioning: Partitioning::Hash(vec![col("fk")], addrs.len()),
+            partitioning: Partitioning::Hash(vec![fk_col.clone()], addrs.len()),
         }),
         right: Box::new(PhysicalPlan::Exchange {
             input: Box::new(PhysicalPlan::Scan {
                 spec: TableScanSpec::new("mid_build", mid_build_schema),
             }),
-            partitioning: Partitioning::Hash(vec![col("mk")], addrs.len()),
+            partitioning: Partitioning::Hash(vec![mk_col.clone()], addrs.len()),
         }),
         join_type: JoinType::Inner,
-        on: vec![(col("fk"), col("mk"))],
+        on: vec![(fk_col, mk_col)],
         null_equals_null: vec![false],
         filter: None,
         schema: mid_out_schema.clone(),
@@ -541,12 +557,17 @@ fn small_join_subtree_broadcast_preserved_and_unknown_probe_aqe_promotes() {
     let small_dim_schema = Schema::new(vec![
         Field::new("sdk", DataType::Int64, false),
         Field::new("sdv", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
     let big_right_schema = Schema::new(vec![
         Field::new("brk", DataType::Int64, false),
         Field::new("brv", DataType::Int64, false),
         Field::new("brpad", DataType::Utf8, false),
-    ]);
+    ])
+    .with_global_ids();
+    let sdk_col = goose_ir::col_ref(small_dim_schema.field(0));
+    let brk_col = goose_ir::col_ref(big_right_schema.field(0));
+    let brv_col = goose_ir::col_ref(big_right_schema.field(1));
     let small_dim_rows: Vec<Vec<ScalarValue>> = (0..20i64)
         .map(|i| vec![ScalarValue::Int64(i), ScalarValue::Int64(i * 10)])
         .collect();
@@ -582,7 +603,7 @@ fn small_join_subtree_broadcast_preserved_and_unknown_probe_aqe_promotes() {
         input: Box::new(PhysicalPlan::Scan {
             spec: TableScanSpec::new("big_right", big_right_schema),
         }),
-        predicate: binary(col("brv"), BinaryOp::GtEq, lit(ScalarValue::Int64(0))),
+        predicate: binary(brv_col, BinaryOp::GtEq, lit(ScalarValue::Int64(0))),
     };
     let oom_build_local = PhysicalPlan::HashJoin {
         left: Box::new(PhysicalPlan::Scan {
@@ -590,7 +611,7 @@ fn small_join_subtree_broadcast_preserved_and_unknown_probe_aqe_promotes() {
         }),
         right: Box::new(filtered_big_right.clone()),
         join_type: JoinType::Inner,
-        on: vec![(col("sdk"), col("brk"))],
+        on: vec![(sdk_col.clone(), brk_col.clone())],
         null_equals_null: vec![false],
         filter: None,
         schema: oom_sub_schema.clone(),
@@ -602,14 +623,14 @@ fn small_join_subtree_broadcast_preserved_and_unknown_probe_aqe_promotes() {
             input: Box::new(PhysicalPlan::Scan {
                 spec: TableScanSpec::new("small_dim", small_dim_schema),
             }),
-            partitioning: Partitioning::Hash(vec![col("sdk")], addrs.len()),
+            partitioning: Partitioning::Hash(vec![sdk_col.clone()], addrs.len()),
         }),
         right: Box::new(PhysicalPlan::Exchange {
             input: Box::new(filtered_big_right),
-            partitioning: Partitioning::Hash(vec![col("brk")], addrs.len()),
+            partitioning: Partitioning::Hash(vec![brk_col.clone()], addrs.len()),
         }),
         join_type: JoinType::Inner,
-        on: vec![(col("sdk"), col("brk"))],
+        on: vec![(sdk_col.clone(), brk_col)],
         null_equals_null: vec![false],
         filter: None,
         schema: oom_sub_schema.clone(),
@@ -619,7 +640,9 @@ fn small_join_subtree_broadcast_preserved_and_unknown_probe_aqe_promotes() {
     let probe_schema = Schema::new(vec![
         Field::new("pk", DataType::Int64, false),
         Field::new("pv", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
+    let pk_col = goose_ir::col_ref(probe_schema.field(0));
     let probe_rows: Vec<Vec<ScalarValue>> = (0..100i64)
         .map(|i| vec![ScalarValue::Int64(i % 20), ScalarValue::Int64(i)])
         .collect();
@@ -638,7 +661,7 @@ fn small_join_subtree_broadcast_preserved_and_unknown_probe_aqe_promotes() {
         }),
         right: Box::new(oom_build_local),
         join_type: JoinType::Inner,
-        on: vec![(col("pk"), col("sdk"))],
+        on: vec![(pk_col.clone(), sdk_col.clone())],
         null_equals_null: vec![false],
         filter: None,
         schema: oom_out_schema.clone(),
@@ -654,7 +677,7 @@ fn small_join_subtree_broadcast_preserved_and_unknown_probe_aqe_promotes() {
             partitioning: Partitioning::Broadcast,
         }),
         join_type: JoinType::Inner,
-        on: vec![(col("pk"), col("sdk"))],
+        on: vec![(pk_col, sdk_col)],
         null_equals_null: vec![false],
         filter: None,
         schema: oom_out_schema.clone(),

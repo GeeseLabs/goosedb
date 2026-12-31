@@ -275,11 +275,16 @@ fn all_scalar_types_and_composite_key_cross_node_runtime_filters_tcp() {
             let p_schema = Schema::new(vec![
                 Field::new("pk", dt.clone(), true),
                 Field::new("pv", DataType::Int64, false),
-            ]);
+            ])
+            .with_global_ids();
             let b_schema = Schema::new(vec![
                 Field::new("bk", dt.clone(), true),
                 Field::new("bv", DataType::Int64, false),
-            ]);
+            ])
+            .with_global_ids();
+            let pk_col = goose_ir::col_ref(p_schema.field(0));
+            let bk_col = goose_ir::col_ref(b_schema.field(0));
+            let bv_col = goose_ir::col_ref(b_schema.field(1));
             let p_rows: Vec<Vec<ScalarValue>> = probe_keys
                 .into_iter()
                 .enumerate()
@@ -304,19 +309,14 @@ fn all_scalar_types_and_composite_key_cross_node_runtime_filters_tcp() {
             cat.insert("probe".into(), p_src);
             cat.insert("build".into(), b_src);
 
-            let join_schema = Schema::new(vec![
-                Field::new("pk", dt.clone(), true),
-                Field::new("pv", DataType::Int64, false),
-                Field::new("bk", dt.clone(), true),
-                Field::new("bv", DataType::Int64, false),
-            ]);
+            let join_schema = p_schema.merge(&b_schema);
             // Force both inputs through Hash exchanges with a selective filter on build so the
             // distributed DAG emits cross-node Runtime Filter summaries (typed bounds + Bloom).
             let build_filtered = PhysicalPlan::Filter {
                 input: Box::new(PhysicalPlan::Scan {
                     spec: TableScanSpec::new("build", b_schema.clone()),
                 }),
-                predicate: binary(col("bv"), BinaryOp::Lt, lit(ScalarValue::Int64(10))),
+                predicate: binary(bv_col, BinaryOp::Lt, lit(ScalarValue::Int64(10))),
             };
             let local_plan = PhysicalPlan::HashJoin {
                 left: Box::new(PhysicalPlan::Scan {
@@ -324,7 +324,7 @@ fn all_scalar_types_and_composite_key_cross_node_runtime_filters_tcp() {
                 }),
                 right: Box::new(build_filtered.clone()),
                 join_type: JoinType::Inner,
-                on: vec![(col("pk"), col("bk"))],
+                on: vec![(pk_col.clone(), bk_col.clone())],
                 null_equals_null: vec![false],
                 filter: None,
                 schema: join_schema.clone(),
@@ -336,14 +336,14 @@ fn all_scalar_types_and_composite_key_cross_node_runtime_filters_tcp() {
                     input: Box::new(PhysicalPlan::Scan {
                         spec: TableScanSpec::new("probe", p_schema.clone()),
                     }),
-                    partitioning: Partitioning::Hash(vec![col("pk")], addrs.len()),
+                    partitioning: Partitioning::Hash(vec![pk_col.clone()], addrs.len()),
                 }),
                 right: Box::new(PhysicalPlan::Exchange {
                     input: Box::new(build_filtered),
-                    partitioning: Partitioning::Hash(vec![col("bk")], addrs.len()),
+                    partitioning: Partitioning::Hash(vec![bk_col.clone()], addrs.len()),
                 }),
                 join_type: JoinType::Inner,
-                on: vec![(col("pk"), col("bk"))],
+                on: vec![(pk_col, bk_col)],
                 null_equals_null: vec![false],
                 filter: None,
                 schema: join_schema.clone(),
@@ -459,12 +459,14 @@ fn all_scalar_types_and_composite_key_cross_node_runtime_filters_tcp() {
         Field::new("k1", DataType::Int64, true),
         Field::new("k2", DataType::Utf8, true),
         Field::new("pv", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
     let cb_schema = Schema::new(vec![
         Field::new("bk1", DataType::Int64, true),
         Field::new("bk2", DataType::Utf8, true),
         Field::new("bv", DataType::Int64, false),
-    ]);
+    ])
+    .with_global_ids();
     let mut cp_rows = Vec::new();
     for a in 0..40i64 {
         for b in 0..40i64 {
@@ -514,19 +516,21 @@ fn all_scalar_types_and_composite_key_cross_node_runtime_filters_tcp() {
             vec![batch_from_rows(&cb_schema, &cb_rows)],
         )),
     );
-    let c_join_schema = Schema::new(vec![
-        Field::new("k1", DataType::Int64, true),
-        Field::new("k2", DataType::Utf8, true),
-        Field::new("pv", DataType::Int64, false),
-        Field::new("bk1", DataType::Int64, true),
-        Field::new("bk2", DataType::Utf8, true),
-        Field::new("bv", DataType::Int64, false),
-    ]);
+    let c_join_schema = cp_schema.merge(&cb_schema);
+    let (ck1, ck2) = (
+        goose_ir::col_ref(cp_schema.field(0)),
+        goose_ir::col_ref(cp_schema.field(1)),
+    );
+    let (cbk1, cbk2, cbv) = (
+        goose_ir::col_ref(cb_schema.field(0)),
+        goose_ir::col_ref(cb_schema.field(1)),
+        goose_ir::col_ref(cb_schema.field(2)),
+    );
     let c_build_filtered = PhysicalPlan::Filter {
         input: Box::new(PhysicalPlan::Scan {
             spec: TableScanSpec::new("c_build", cb_schema.clone()),
         }),
-        predicate: binary(col("bv"), BinaryOp::Lt, lit(ScalarValue::Int64(20))),
+        predicate: binary(cbv, BinaryOp::Lt, lit(ScalarValue::Int64(20))),
     };
     let c_local = PhysicalPlan::HashJoin {
         left: Box::new(PhysicalPlan::Scan {
@@ -534,7 +538,7 @@ fn all_scalar_types_and_composite_key_cross_node_runtime_filters_tcp() {
         }),
         right: Box::new(c_build_filtered.clone()),
         join_type: JoinType::Inner,
-        on: vec![(col("k1"), col("bk1")), (col("k2"), col("bk2"))],
+        on: vec![(ck1.clone(), cbk1.clone()), (ck2.clone(), cbk2.clone())],
         null_equals_null: vec![false, false],
         filter: None,
         schema: c_join_schema.clone(),
@@ -546,14 +550,14 @@ fn all_scalar_types_and_composite_key_cross_node_runtime_filters_tcp() {
             input: Box::new(PhysicalPlan::Scan {
                 spec: TableScanSpec::new("c_probe", cp_schema),
             }),
-            partitioning: Partitioning::Hash(vec![col("k1"), col("k2")], addrs.len()),
+            partitioning: Partitioning::Hash(vec![ck1.clone(), ck2.clone()], addrs.len()),
         }),
         right: Box::new(PhysicalPlan::Exchange {
             input: Box::new(c_build_filtered),
-            partitioning: Partitioning::Hash(vec![col("bk1"), col("bk2")], addrs.len()),
+            partitioning: Partitioning::Hash(vec![cbk1.clone(), cbk2.clone()], addrs.len()),
         }),
         join_type: JoinType::Inner,
-        on: vec![(col("k1"), col("bk1")), (col("k2"), col("bk2"))],
+        on: vec![(ck1, cbk1), (ck2, cbk2)],
         null_equals_null: vec![false, false],
         filter: None,
         schema: c_join_schema.clone(),
@@ -590,11 +594,15 @@ fn aqe_symmetric_left_broadcast_and_low_confidence_broadcast_fallback_tcp() {
     let l_schema = Schema::new(vec![
         Field::new("lk", DataType::Int64, true),
         Field::new("lv", DataType::Utf8, false),
-    ]);
+    ])
+    .with_global_ids();
     let r_schema = Schema::new(vec![
         Field::new("rk", DataType::Int64, true),
         Field::new("rv", DataType::Utf8, false),
-    ]);
+    ])
+    .with_global_ids();
+    let lk_col = goose_ir::col_ref(l_schema.field(0));
+    let rk_col = goose_ir::col_ref(r_schema.field(0));
     let l_rows: Vec<Vec<ScalarValue>> = (0..1000i64)
         .map(|i| {
             let k = if i == 0 {
@@ -641,23 +649,18 @@ fn aqe_symmetric_left_broadcast_and_low_confidence_broadcast_fallback_tcp() {
         let join_schema = match join_type {
             JoinType::RightSemi => r_schema.clone(),
             JoinType::Right => Schema::new(vec![
-                Field::new("lk", DataType::Int64, true),
-                Field::new("lv", DataType::Utf8, true),
-                Field::new("rk", DataType::Int64, true),
-                Field::new("rv", DataType::Utf8, false),
+                l_schema.field(0).clone().with_nullable(true),
+                l_schema.field(1).clone().with_nullable(true),
+                r_schema.field(0).clone(),
+                r_schema.field(1).clone(),
             ]),
-            _ => Schema::new(vec![
-                Field::new("lk", DataType::Int64, true),
-                Field::new("lv", DataType::Utf8, false),
-                Field::new("rk", DataType::Int64, true),
-                Field::new("rv", DataType::Utf8, false),
-            ]),
+            _ => l_schema.merge(&r_schema),
         };
         let left_filtered = PhysicalPlan::Filter {
             input: Box::new(PhysicalPlan::Scan {
                 spec: TableScanSpec::new("left_t", l_schema.clone()),
             }),
-            predicate: binary(col("lk"), BinaryOp::Lt, lit(ScalarValue::Int64(8))),
+            predicate: binary(lk_col.clone(), BinaryOp::Lt, lit(ScalarValue::Int64(8))),
         };
         let local_plan = PhysicalPlan::HashJoin {
             left: Box::new(left_filtered.clone()),
@@ -665,7 +668,7 @@ fn aqe_symmetric_left_broadcast_and_low_confidence_broadcast_fallback_tcp() {
                 spec: TableScanSpec::new("right_t", r_schema.clone()),
             }),
             join_type,
-            on: vec![(col("lk"), col("rk"))],
+            on: vec![(lk_col.clone(), rk_col.clone())],
             null_equals_null: vec![false],
             filter: None,
             schema: join_schema.clone(),
@@ -675,16 +678,16 @@ fn aqe_symmetric_left_broadcast_and_low_confidence_broadcast_fallback_tcp() {
         let dist_plan = PhysicalPlan::HashJoin {
             left: Box::new(PhysicalPlan::Exchange {
                 input: Box::new(left_filtered),
-                partitioning: Partitioning::Hash(vec![col("lk")], addrs.len()),
+                partitioning: Partitioning::Hash(vec![lk_col.clone()], addrs.len()),
             }),
             right: Box::new(PhysicalPlan::Exchange {
                 input: Box::new(PhysicalPlan::Scan {
                     spec: TableScanSpec::new("right_t", r_schema.clone()),
                 }),
-                partitioning: Partitioning::Hash(vec![col("rk")], addrs.len()),
+                partitioning: Partitioning::Hash(vec![rk_col.clone()], addrs.len()),
             }),
             join_type,
-            on: vec![(col("lk"), col("rk"))],
+            on: vec![(lk_col.clone(), rk_col.clone())],
             null_equals_null: vec![false],
             filter: None,
             schema: join_schema.clone(),
@@ -715,18 +718,13 @@ fn aqe_symmetric_left_broadcast_and_low_confidence_broadcast_fallback_tcp() {
 
     // 2. Low-confidence static Broadcast fallback -> in-place Hash Shuffle when runtime build
     //    exceeds the broadcast threshold, and re-promotion when runtime build is tiny.
-    let join_schema = Schema::new(vec![
-        Field::new("lk", DataType::Int64, true),
-        Field::new("lv", DataType::Utf8, false),
-        Field::new("rk", DataType::Int64, true),
-        Field::new("rv", DataType::Utf8, false),
-    ]);
+    let join_schema = l_schema.merge(&r_schema);
     // Low-confidence filtered build returning ~2000 rows (~60 KiB) against a 2 KiB broadcast cap.
     let big_filtered_build = PhysicalPlan::Filter {
         input: Box::new(PhysicalPlan::Scan {
             spec: TableScanSpec::new("right_t", r_schema.clone()),
         }),
-        predicate: binary(col("rk"), BinaryOp::GtEq, lit(ScalarValue::Int64(0))),
+        predicate: binary(rk_col.clone(), BinaryOp::GtEq, lit(ScalarValue::Int64(0))),
     };
     let static_bcast_big = PhysicalPlan::HashJoin {
         left: Box::new(PhysicalPlan::Scan {
@@ -737,7 +735,7 @@ fn aqe_symmetric_left_broadcast_and_low_confidence_broadcast_fallback_tcp() {
             partitioning: Partitioning::Broadcast,
         }),
         join_type: JoinType::Inner,
-        on: vec![(col("lk"), col("rk"))],
+        on: vec![(lk_col.clone(), rk_col.clone())],
         null_equals_null: vec![false],
         filter: None,
         schema: join_schema.clone(),
@@ -750,7 +748,7 @@ fn aqe_symmetric_left_broadcast_and_low_confidence_broadcast_fallback_tcp() {
         }),
         right: Box::new(big_filtered_build),
         join_type: JoinType::Inner,
-        on: vec![(col("lk"), col("rk"))],
+        on: vec![(lk_col.clone(), rk_col.clone())],
         null_equals_null: vec![false],
         filter: None,
         schema: join_schema.clone(),
@@ -786,7 +784,7 @@ fn aqe_symmetric_left_broadcast_and_low_confidence_broadcast_fallback_tcp() {
         input: Box::new(PhysicalPlan::Scan {
             spec: TableScanSpec::new("right_t", r_schema),
         }),
-        predicate: binary(col("rk"), BinaryOp::Lt, lit(ScalarValue::Int64(3))),
+        predicate: binary(rk_col.clone(), BinaryOp::Lt, lit(ScalarValue::Int64(3))),
     };
     let static_bcast_tiny = PhysicalPlan::HashJoin {
         left: Box::new(PhysicalPlan::Scan {
@@ -797,7 +795,7 @@ fn aqe_symmetric_left_broadcast_and_low_confidence_broadcast_fallback_tcp() {
             partitioning: Partitioning::Broadcast,
         }),
         join_type: JoinType::Inner,
-        on: vec![(col("lk"), col("rk"))],
+        on: vec![(lk_col.clone(), rk_col.clone())],
         null_equals_null: vec![false],
         filter: None,
         schema: join_schema.clone(),
@@ -810,7 +808,7 @@ fn aqe_symmetric_left_broadcast_and_low_confidence_broadcast_fallback_tcp() {
         }),
         right: Box::new(tiny_filtered_build),
         join_type: JoinType::Inner,
-        on: vec![(col("lk"), col("rk"))],
+        on: vec![(lk_col, rk_col)],
         null_equals_null: vec![false],
         filter: None,
         schema: join_schema.clone(),
@@ -1072,8 +1070,10 @@ fn typed_exchange_filters_prune_parquet_before_the_join() {
         [-limit, 1 - limit, 0, limit - 1, limit].map(|n| Decimal128(n, 38, 2)),
     ] {
         let ty = keys[0].data_type();
-        let probe = Schema::new(vec![Field::nullable("pk", ty.clone())]);
-        let build = Schema::new(vec![Field::nullable("bk", ty.clone())]);
+        let probe = Schema::new(vec![Field::nullable("pk", ty.clone())]).with_global_ids();
+        let build = Schema::new(vec![Field::nullable("bk", ty.clone())]).with_global_ids();
+        let pk_col = goose_ir::col_ref(probe.field(0));
+        let bk_col = goose_ir::col_ref(build.field(0));
         let null = ScalarValue::Null(ty.clone());
         // Two disjoint groups, one gap inside the build range, and one group with both hits.
         let dir = tempfile::tempdir().unwrap();
@@ -1089,12 +1089,12 @@ fn typed_exchange_filters_prune_parquet_before_the_join() {
             "probe".into(),
             Arc::new(goose_io::ParquetTableSource::open("probe", vec![path]).unwrap()),
         );
-        let exchange = |table, schema, key| {
+        let exchange = |table, schema: Schema, key: goose_ir::Expr| {
             Box::new(PhysicalPlan::Exchange {
                 input: Box::new(PhysicalPlan::Scan {
                     spec: TableScanSpec::new(table, schema),
                 }),
-                partitioning: Partitioning::Hash(vec![col(key)], 2),
+                partitioning: Partitioning::Hash(vec![key], 2),
             })
         };
         let mut run = |join_type, null_safe, values: Vec<ScalarValue>| {
@@ -1108,10 +1108,10 @@ fn typed_exchange_filters_prune_parquet_before_the_join() {
                 Arc::new(MemoryTableSource::new("build", build.clone(), batches)),
             );
             let plan = PhysicalPlan::HashJoin {
-                left: exchange("probe", probe.clone(), "pk"),
-                right: exchange("build", build.clone(), "bk"),
+                left: exchange("probe", probe.clone(), pk_col.clone()),
+                right: exchange("build", build.clone(), bk_col.clone()),
                 join_type,
-                on: vec![(col("pk"), col("bk"))],
+                on: vec![(pk_col.clone(), bk_col.clone())],
                 null_equals_null: vec![null_safe],
                 filter: None,
                 schema: probe.merge(&build),

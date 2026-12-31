@@ -19,11 +19,12 @@ use crate::distributed::verify_plan_layouts;
 
 #[test]
 fn bounded_union_inputs_preserve_local_and_distributed_layouts() {
-    let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+    let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]).with_global_ids();
+    let k = goose_ir::col_ref(schema.field(0));
     let top = |input| LogicalPlan::Limit {
         input: Box::new(LogicalPlan::Sort {
             input: Box::new(input),
-            exprs: vec![SortExpr::new(col("k"), true, false)],
+            exprs: vec![SortExpr::new(k.clone(), true, false)],
         }),
         skip: 0,
         fetch: Some(5),

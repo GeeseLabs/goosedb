@@ -48,7 +48,7 @@ use crate::planner::PhysicalPlanner;
 
 #[test]
 fn layout_property_moving_per_worker_distinct_rows_can_reintroduce_duplicates() {
-    let schema = Schema::new(vec![Field::new("k", DataType::Int32, true)]);
+    let schema = Schema::new(vec![Field::new("k", DataType::Int32, true)]).with_global_ids();
     let scan = P::Scan {
         spec: TableScanSpec::new("input", schema.clone()),
     };
@@ -103,7 +103,7 @@ proptest! {
         let mut demand = OutputLayout::partition(part,case.workers,subset);
         demand.distinct = distinct;
         if order {
-            demand.order = vec![SortExpr::new(col(&case.schema.field(0).name), true, false)];
+            demand.order = vec![SortExpr::new(goose_ir::col_ref(case.schema.field(0)), true, false)];
         }
         let once = demand.enforce(input);
         let twice = demand.enforce(once.clone());
@@ -141,9 +141,9 @@ proptest! {
         let filtered = P::Filter{input:Box::new(base),predicate:goose_ir::lit(true)};
         prop_assert!(delivered_distribution(&filtered).satisfies(&schema,&part,false));
         let projected_schema = Schema::new(schema.fields.iter().rev().enumerate()
-            .map(|(i,f)|Field::new(format!("p{i}"),f.data_type.clone(),f.nullable)).collect());
+            .map(|(i,f)|Field::new(format!("p{i}"),f.data_type.clone(),f.nullable).with_id(goose_ir::next_column_id())).collect());
         let project = P::Project{exprs:schema.fields.iter().rev()
-            .map(|f| col(&f.name)).collect(),input:Box::new(filtered),schema:projected_schema.clone()};
+            .map(goose_ir::col_ref).collect(),input:Box::new(filtered),schema:projected_schema.clone()};
         let indices:Vec<_>=keys.iter().map(|k|schema.len()-1-k).collect();
         let exprs = columns(&projected_schema,&indices);
         prop_assert!(delivered_distribution(&project).satisfies(&projected_schema,
