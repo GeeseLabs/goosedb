@@ -267,26 +267,6 @@ pub(crate) fn radix_stage_needs_hashes(key_types: &[DataType]) -> bool {
             .any(|dt| matches!(dt, DataType::Utf8 | DataType::Binary | DataType::Variant))
 }
 
-pub(crate) fn fill_row_hashes(
-    part: &mut StagePart,
-    packed: Option<&packed::Packed>,
-    has_static_layout: bool,
-    key_vecs: &[Vector],
-) -> Vec<u64> {
-    let mut hashes = std::mem::take(&mut part.hashes);
-    if hashes.is_empty() && part.num_rows > 0 {
-        if has_static_layout && let Some(p) = packed {
-            p.fill_hashes(&mut hashes);
-            return hashes;
-        }
-        hashes.resize(part.num_rows, 0);
-        for (ki, kv) in key_vecs.iter().enumerate() {
-            goose_function::hash_key_column(kv, &mut hashes, ki, key_vecs.len());
-        }
-    }
-    hashes
-}
-
 pub struct StagePart {
     pub(crate) charge: Option<MemoryReservation>,
     pub(crate) num_rows: usize,

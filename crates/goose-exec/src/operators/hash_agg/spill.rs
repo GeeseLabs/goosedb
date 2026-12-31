@@ -47,6 +47,7 @@ use crate::operators::distinct::SetOperation;
 use crate::operators::hash_agg::DriverAggState;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::HashAggMode;
+use crate::operators::hash_agg::packed;
 use crate::operators::hash_join::spill::StagedSpillPartition;
 use crate::operators::sort::FinishSortParams;
 use crate::operators::sort::LocalSortState;
@@ -94,16 +95,10 @@ fn partition_batch_by_leading_keys(
     parts: usize,
 ) -> Vec<Vec<u32>> {
     let n = batch.num_rows;
-    let num_keys = key_types.len();
-    if !crate::operators::hash_agg::packed::fill_static_hashes(
-        key_types,
-        &batch.columns[..num_keys],
-        hash_buf,
-    ) {
+    let keys = &batch.columns[..key_types.len()];
+    if !packed::fill_static_hashes(key_types, keys, hash_buf) {
         hash_buf.resize(n, 0);
-        for (ki, col) in batch.columns[..num_keys].iter().enumerate() {
-            goose_function::hash_key_column(col, hash_buf, ki, num_keys);
-        }
+        packed::hash_columns(keys, hash_buf);
     }
     let mut buckets: Vec<Vec<u32>> = (0..parts).map(|_| Vec::new()).collect();
     for (row, &h) in hash_buf.iter().enumerate() {
@@ -1038,9 +1033,7 @@ impl DistinctAggregation<'_> {
             }
             let keys = self.exec.eval_group_exprs(&batch)?;
             let mut hash = vec![0; batch.num_rows];
-            for (i, key) in keys.iter().enumerate() {
-                goose_function::hash_key_column(key, &mut hash, i, keys.len());
-            }
+            packed::hash_columns(&keys, &mut hash);
             let mut rows = vec![Vec::new(); fan];
             for (r, h) in hash.into_iter().enumerate() {
                 if single_group {

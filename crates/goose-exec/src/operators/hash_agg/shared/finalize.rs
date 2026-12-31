@@ -38,7 +38,6 @@ use crate::operators::hash_agg::shared::SharedSlabs;
 use crate::operators::hash_agg::shared::StageCol;
 use crate::operators::hash_agg::shared::StagePart;
 use crate::operators::hash_agg::shared::StringBuffer;
-use crate::operators::hash_agg::shared::fill_row_hashes;
 use crate::operators::hash_agg::shared::pre_adopt_partition_utf8_slabs;
 use crate::operators::hash_agg::table::AggHashTable;
 use crate::operators::hash_agg::table::GroupKeyStore;
@@ -680,21 +679,15 @@ pub(crate) fn finalize_radix(
                     gids.reserve(num_rows);
                     tbl.keys.prepare_batch_readers(&readers, headroom());
                     let reuse = tbl.keys.batch_scratch.take();
-                    let packed = if let Some(layout) = static_layout.as_ref() {
-                        Some(packed::Packed::batch_static(
-                            layout.clone(),
-                            &readers,
-                            num_rows,
-                            reuse,
-                        ))
-                    } else {
-                        packed::Packed::batch(std::slice::from_ref(tbl), &readers, num_rows, reuse)
-                    };
-                    let hashes = fill_row_hashes(
-                        &mut piece.part,
-                        packed.as_ref(),
-                        static_layout.is_some(),
-                        &key_vecs,
+                    let mut hashes = std::mem::take(&mut piece.part.hashes);
+                    let recompute = hashes.is_empty() && num_rows > 0;
+                    let packed = packed::Packed::prepare(
+                        std::slice::from_ref(tbl),
+                        &readers,
+                        num_rows,
+                        reuse,
+                        static_layout.clone(),
+                        recompute.then_some((key_vecs.as_slice(), &mut hashes)),
                     );
                     tbl.probe_batch(packed.as_ref(), &readers, &hashes, &[], gids);
                     tbl.keys.batch_scratch = packed;
