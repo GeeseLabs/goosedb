@@ -396,7 +396,15 @@ fn column_domain<P: ReductionInput>(
     match plan.node() {
         InputNode::Scan(spec) => {
             let slot = spec.schema.index_of_id(id)?;
-            if spec.projection.as_ref().is_some_and(|p| !p.contains(&slot)) {
+            if !spec.scan_fields.is_empty() {
+                if !spec
+                    .scan_fields
+                    .iter()
+                    .any(|sf| sf.projection == crate::ColumnProjection::Full && sf.col == slot)
+                {
+                    return None;
+                }
+            } else if spec.projection.as_ref().is_some_and(|p| !p.contains(&slot)) {
                 return None;
             }
             stats

@@ -23,6 +23,7 @@ use std::hash::Hasher;
 use std::sync::Arc;
 
 use goose_common::error::IrError;
+use goose_types::ColumnId;
 use goose_types::DataType;
 use goose_types::Field;
 use goose_types::Schema;
@@ -44,12 +45,125 @@ pub struct ScanKeySet {
     pub words: Arc<Vec<u64>>,
 }
 
+/// Closed physical sub-stream projection for one column in a [`TableScanSpec`].
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+pub enum ColumnProjection {
+    /// Full base column payload.
+    #[default]
+    Full,
+    /// Byte length (`Int32`, `NULL -> NULL`) of a `Utf8` or `Binary` column.
+    ByteLen,
+    /// Unicode character length (`Int32`, `NULL -> NULL`) of a `Utf8` column (or byte length for
+    /// `Binary`).
+    CharLen,
+    /// Non-null validity flag (`Boolean`, `nullable = false`, `true` iff non-null).
+    IsValid,
+}
+
+impl ColumnProjection {
+    /// Output [`DataType`] for projecting this sub-stream from a base column of type `base`, or
+    /// `None` if this sub-stream is invalid for `base`.
+    pub fn output_type(self, base: &DataType) -> Option<DataType> {
+        match self {
+            Self::Full => Some(base.clone()),
+            Self::ByteLen | Self::CharLen => {
+                matches!(base, DataType::Utf8 | DataType::Binary).then_some(DataType::Int32)
+            }
+            Self::IsValid => Some(DataType::Boolean),
+        }
+    }
+
+    /// Output nullability for projecting this sub-stream from a base column with nullability
+    /// `base_nullable`.
+    #[inline]
+    pub const fn output_nullable(self, base_nullable: bool) -> bool {
+        match self {
+            Self::Full | Self::ByteLen | Self::CharLen => base_nullable,
+            Self::IsValid => false,
+        }
+    }
+
+    /// Human-readable display suffix used in `EXPLAIN` projection lists.
+    #[inline]
+    pub const fn display_suffix(self) -> &'static str {
+        match self {
+            Self::Full => "",
+            Self::ByteLen => "ByteLen",
+            Self::CharLen => "CharLen",
+            Self::IsValid => "IsValid",
+        }
+    }
+
+    /// Builds the output [`Field`] for this sub-stream from `base`, binding it to `id`.
+    pub fn field_for(self, base: &Field, table_name: &str, id: ColumnId) -> Result<Field, IrError> {
+        let data_type = self.output_type(&base.data_type).ok_or_else(|| {
+            IrError::type_mismatch(format!(
+                "Invalid sub-column projection {:?} for column '{}' of type {}",
+                self, base.name, base.data_type
+            ))
+        })?;
+        let qualifier = base
+            .qualifier
+            .clone()
+            .or_else(|| Some(table_name.to_owned()));
+        match self {
+            Self::Full => Ok(Field {
+                id: if id.is_bound() { id } else { base.id },
+                qualifier,
+                name: base.name.clone(),
+                data_type,
+                nullable: base.nullable,
+            }),
+            Self::ByteLen | Self::CharLen | Self::IsValid => {
+                if !id.is_bound() {
+                    return Err(IrError::invalid_sql(format!(
+                        "Derived sub-column projection {:?} on '{}' requires a bound ColumnId",
+                        self, base.name
+                    )));
+                }
+                Ok(Field {
+                    id,
+                    qualifier,
+                    name: format!("{}:{}", base.name, self.display_suffix()),
+                    data_type,
+                    nullable: self.output_nullable(base.nullable),
+                })
+            }
+        }
+    }
+}
+
+/// One projected physical column or sub-stream slot emitted by a [`TableScanSpec`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct ScanField {
+    #[rkyv(with = crate::rkyv_ext::UsizeAsU64)]
+    pub col: usize,
+    pub projection: ColumnProjection,
+    pub id: ColumnId,
+}
+
 /// Pure IR table scan specification independent of any storage or I/O runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct TableScanSpec {
     pub table_name: String,
     pub schema: Schema,
     pub projection: Option<Vec<usize>>,
+    /// Optional closed sub-column projection list. Empty when all outputs are base `Full`
+    /// columns selected by [`Self::projection`]; when non-empty, defines the exact ordered output
+    /// fields of this scan (and may include `ByteLen`, `CharLen`, or `IsValid` slots bound to
+    /// fresh formal [`ColumnId`]s).
+    pub scan_fields: Vec<ScanField>,
     pub filters: Vec<Expr>,
     /// At most one conjunctive membership per scan column slot.
     pub key_sets: Vec<ScanKeySet>,
@@ -63,9 +177,53 @@ impl TableScanSpec {
             table_name: table_name.into(),
             schema,
             projection: None,
+            scan_fields: Vec::new(),
             filters: Vec::new(),
             key_sets: Vec::new(),
             limit: None,
+        }
+    }
+
+    #[inline]
+    pub fn has_scan_fields(&self) -> bool {
+        !self.scan_fields.is_empty()
+    }
+
+    #[inline]
+    pub fn has_sub_columns(&self) -> bool {
+        self.scan_fields
+            .iter()
+            .any(|sf| sf.projection != ColumnProjection::Full)
+    }
+
+    /// Returns the effective ordered [`ScanField`] list for this scan, expanding
+    /// [`Self::projection`] into `Full` fields when [`Self::scan_fields`] is empty.
+    pub fn effective_scan_fields(&self) -> Vec<ScanField> {
+        if !self.scan_fields.is_empty() {
+            return self.scan_fields.clone();
+        }
+        match &self.projection {
+            Some(indices) => indices
+                .iter()
+                .filter_map(|&col| {
+                    self.schema.fields.get(col).map(|f| ScanField {
+                        col,
+                        projection: ColumnProjection::Full,
+                        id: f.id,
+                    })
+                })
+                .collect(),
+            None => self
+                .schema
+                .fields
+                .iter()
+                .enumerate()
+                .map(|(col, f)| ScanField {
+                    col,
+                    projection: ColumnProjection::Full,
+                    id: f.id,
+                })
+                .collect(),
         }
     }
 
@@ -75,6 +233,27 @@ impl TableScanSpec {
     }
 
     pub fn try_projected_schema(&self) -> Result<Schema, IrError> {
+        if !self.scan_fields.is_empty() {
+            let mut fields = Vec::with_capacity(self.scan_fields.len());
+            let mut seen_derived_ids = HashSet::new();
+            for sf in &self.scan_fields {
+                let base = self.schema.fields.get(sf.col).ok_or_else(|| {
+                    IrError::invalid_sql(format!(
+                        "ScanField column index {} out of bounds for schema of len {}",
+                        sf.col,
+                        self.schema.len()
+                    ))
+                })?;
+                if sf.projection != ColumnProjection::Full && !seen_derived_ids.insert(sf.id) {
+                    return Err(IrError::invalid_sql(format!(
+                        "Duplicate derived ScanField ColumnId {:?}",
+                        sf.id
+                    )));
+                }
+                fields.push(sf.projection.field_for(base, &self.table_name, sf.id)?);
+            }
+            return Ok(Schema::new(fields));
+        }
         let mut schema = match &self.projection {
             Some(indices) => self.schema.project(indices)?,
             None => self.schema.clone(),
@@ -85,6 +264,31 @@ impl TableScanSpec {
             }
         }
         Ok(schema)
+    }
+
+    /// Schema against which [`Self::filters`] resolve: all base table columns (qualified with
+    /// [`Self::table_name`]) plus any derived sub-column slots declared in [`Self::scan_fields`].
+    pub fn filter_schema(&self) -> Result<Schema, IrError> {
+        let mut fields = self.schema.fields.to_vec();
+        for field in &mut fields {
+            if field.qualifier.is_none() {
+                field.qualifier = Some(self.table_name.clone());
+            }
+        }
+        for sf in &self.scan_fields {
+            if sf.projection == ColumnProjection::Full {
+                continue;
+            }
+            let base = self.schema.fields.get(sf.col).ok_or_else(|| {
+                IrError::invalid_sql(format!(
+                    "ScanField column index {} out of bounds for schema of len {}",
+                    sf.col,
+                    self.schema.len()
+                ))
+            })?;
+            fields.push(sf.projection.field_for(base, &self.table_name, sf.id)?);
+        }
+        Ok(Schema::new(fields))
     }
 }
 

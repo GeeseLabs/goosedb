@@ -108,6 +108,17 @@ pub trait StatisticsProvider: Send + Sync {
     fn sampled_selectivity(&self, _table: &str, _filters: &[Expr]) -> Option<f64> {
         None
     }
+
+    /// Returns `true` when storage can physically project `projection` of base column `col` on
+    /// `table` without decoding full column payloads.
+    fn supports_sub_column_projection(
+        &self,
+        _table: &str,
+        _col: usize,
+        _projection: crate::ColumnProjection,
+    ) -> bool {
+        false
+    }
 }
 
 /// The column and literal of `filters` when every entry repeats one equality.

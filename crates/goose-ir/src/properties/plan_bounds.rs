@@ -327,9 +327,17 @@ fn exact_column_bound(
         LogicalPlan::TableScan(spec) => {
             // Scan filters are advisory. Only the source can certify a bound.
             let stats = stats?;
-            let i = match &spec.projection {
-                Some(indices) => *indices.get(index)?,
-                None => index,
+            let i = if !spec.scan_fields.is_empty() {
+                let sf = spec.scan_fields.get(index)?;
+                if sf.projection != crate::ColumnProjection::Full {
+                    return None;
+                }
+                sf.col
+            } else {
+                match &spec.projection {
+                    Some(indices) => *indices.get(index)?,
+                    None => index,
+                }
             };
             let field = spec.schema.fields.get(i)?;
             if spec
