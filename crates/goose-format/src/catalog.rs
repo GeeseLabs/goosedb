@@ -17,7 +17,6 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use exn::Result;
-use goose_function::stats::ColumnStats;
 use goose_ir::DataType;
 pub use goose_ir::ParquetEncoderProfile as EncoderProfile;
 use goose_ir::ScalarValue;
@@ -715,16 +714,16 @@ impl<'a> ColumnChunkView<'a> {
 
     /// Zone-map bounds for a column of `data_type`. Bounds of another type, NaN bounds and
     /// `min > max` are rejected so pruning never compares a literal with a misread bound.
-    pub fn stats(&self, data_type: &DataType) -> Result<ColumnStats, IoError> {
+    pub fn chunk_stats(&self, data_type: &DataType) -> Result<ColumnChunkStats, IoError> {
         let stats = self.decode_stats()?;
         validate_minmax_bounds(stats.min.as_ref(), stats.max.as_ref(), data_type)?;
         Ok(stats)
     }
 
-    fn decode_stats(&self) -> Result<ColumnStats, IoError> {
+    fn decode_stats(&self) -> Result<ColumnChunkStats, IoError> {
         let min = decode_bound(pool_slice(&self.batch.min_scalars, self.chunk_idx)?, false)?;
         let max = decode_bound(pool_slice(&self.batch.max_scalars, self.chunk_idx)?, true)?;
-        Ok(ColumnStats {
+        Ok(ColumnChunkStats {
             min,
             max,
             null_count: Some(self.null_count()),
@@ -867,7 +866,7 @@ impl<'a> ColumnChunkView<'a> {
                 "Invalid Goose logical column length"
             ));
         }
-        self.stats(&field.data_type)?;
+        self.chunk_stats(&field.data_type)?;
         let p = self.paged_meta()?;
         if !physical_type_compatible_with_ir(p.physical_type, &field.data_type) {
             exn::bail!(IoError::data_corruption(format!(
@@ -1272,8 +1271,17 @@ pub(crate) fn encode_stripes(
 /// Apache Iceberg table's) rather than by column position.
 pub(crate) const ASSIGNED_FIELD_IDS_KEY: &str = "goose.assigned-field-ids";
 
+/// Format-native column zone-map bounds and null count for a stripe chunk or merged file summary.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColumnChunkStats {
+    pub min: Option<ScalarValue>,
+    pub max: Option<ScalarValue>,
+    pub null_count: Option<u64>,
+    pub nan_count: Option<u64>,
+}
+
 /// `(field_id, storage_bytes, bounds and null count)` of each column of a table.
-pub type ColumnSummaries = Vec<(u32, u64, ColumnStats)>;
+pub type RawColumnSummaries = Vec<(u32, u64, ColumnChunkStats)>;
 
 /// File-level statistics of each column, keyed by the field ID the writer stored:
 /// `(field_id, storage_bytes, bounds and null count)`. A bound some stripe could not
@@ -1300,16 +1308,16 @@ fn normalize_summary_bound(bound: &ScalarValue, is_upper: bool) -> Option<Scalar
     }
 }
 
-pub fn summarize_columns(
+pub fn summarize_raw_columns(
     schema: &GooseSchema,
     summaries: &[MergedColumnSummary],
-) -> ColumnSummaries {
+) -> RawColumnSummaries {
     schema
         .fields
         .iter()
         .zip(summaries)
         .map(|(field, summary)| {
-            let stats = ColumnStats {
+            let stats = ColumnChunkStats {
                 min: summary
                     .min
                     .known()

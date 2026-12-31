@@ -39,7 +39,38 @@ pub struct AggregateDriver {
 }
 
 impl AggregateDriver {
-    fn ingest(&mut self, batch: &RowVector, flow_bytes: Option<u64>) -> exn::Result<(), ExecError> {
+    pub(crate) fn new(
+        exec: Arc<HashAggExec>,
+        spill: Option<Arc<AggSpillCoordinator>>,
+        pool: Option<Arc<MemoryPool>>,
+    ) -> Self {
+        Self {
+            state: Ok(exec.new_driver_state()),
+            exec,
+            spill,
+            reservation: MemoryReservation::new(pool, "HashAggExec"),
+        }
+    }
+
+    /// A failed transfer can leave only a prefix on disk. Retire the
+    /// remaining groups and preserve the error for all later driver calls.
+    pub(crate) fn fail(&mut self, error: &ExecError) {
+        self.state = Err(error.clone());
+        self.reservation.clear();
+    }
+
+    pub(crate) fn check_poison(&self) -> exn::Result<(), ExecError> {
+        self.state
+            .as_ref()
+            .map(|_| ())
+            .map_err(|e| exn::Exn::new(e.clone()))
+    }
+
+    pub(crate) fn ingest(
+        &mut self,
+        batch: &RowVector,
+        flow_bytes: Option<u64>,
+    ) -> exn::Result<(), ExecError> {
         let _span = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
             operator: "HashAggregate",
             instance: Some(self.exec.metrics.profile_id()),
@@ -81,6 +112,18 @@ impl AggregateDriver {
             self.ingest_slice(&batch.slice(0, mid), false)?;
             return self.ingest_slice(&batch.slice(mid, batch.num_rows - mid), false);
         }
+        self.charge_after_ingest()
+    }
+
+    pub(crate) fn ingest_partial(&mut self, batch: &RowVector) -> exn::Result<(), ExecError> {
+        let state = self.state.as_mut().map_err(|e| exn::Exn::new(e.clone()))?;
+        self.exec
+            .ingest_partial_batch(state, batch, Some(&mut self.reservation))?;
+        self.charge_after_ingest()
+    }
+
+    fn charge_after_ingest(&mut self) -> exn::Result<(), ExecError> {
+        let state = self.state.as_mut().map_err(|e| exn::Exn::new(e.clone()))?;
         match state.charge_to(&mut self.reservation) {
             Err(err)
                 if err.code == ErrorCode::MemoryLimitExceeded
@@ -92,13 +135,8 @@ impl AggregateDriver {
             Err(err) => return Err(err),
             Ok(()) => {}
         }
-        self.maybe_early_spill_radix()
-    }
 
-    /// Proactively spills buffered `DriverRadixStage` chunks when the shared memory pool
-    /// drops below 25% headroom, preventing raw unstaged radix buffers from saturating host
-    /// RAM before hitting the hard pool ceiling.
-    fn maybe_early_spill_radix(&mut self) -> exn::Result<(), ExecError> {
+        // Flush sealed radix chunks below a quarter of pool headroom.
         let Some(spill) = self.spill.as_ref() else {
             return Ok(());
         };
@@ -109,13 +147,12 @@ impl AggregateDriver {
         if pool.available_bytes() >= limit / 4 {
             return Ok(());
         }
-        let state = self.state.as_mut().map_err(|e| exn::Exn::new(e.clone()))?;
         let DriverAggState::Radix(stage) = state else {
             return Ok(());
         };
         if stage.sealed_bytes() > 0 {
             if let Err(error) = spill.spill_radix_sealed(stage) {
-                self.state = Err((*error).clone());
+                self.fail(&error);
                 return Err(error);
             }
             match state.charge_to(&mut self.reservation) {
@@ -140,60 +177,63 @@ impl AggregateDriver {
         Ok(())
     }
 
-    fn ingest_partial_batch(&mut self, batch: &RowVector) -> exn::Result<(), ExecError> {
-        let state = self.state.as_mut().map_err(|e| exn::Exn::new(e.clone()))?;
-        self.exec
-            .ingest_partial_batch(state, batch, Some(&mut self.reservation))?;
-        match state.charge_to(&mut self.reservation) {
-            Err(err)
-                if err.code == ErrorCode::MemoryLimitExceeded
-                    && self.spill.is_some()
-                    && state.has_groups() =>
-            {
-                return self.spill_groups(None);
-            }
-            Err(err) => return Err(err),
-            Ok(()) => {}
-        }
-        self.maybe_early_spill_radix()
-    }
-
-    fn spill_groups(&mut self, work: Option<&mut SpillWork>) -> exn::Result<(), ExecError> {
-        let spill = self.spill.as_ref().expect("registered aggregate can spill");
-        let current = self.state.as_mut().map_err(|e| exn::Exn::new(e.clone()))?;
-        let state = std::mem::replace(current, self.exec.new_driver_state());
-        if let Err(error) = spill.spill_driver_state(state, &mut self.reservation, work) {
-            self.state = Err((*error).clone());
-            return Err(error);
-        }
-        self.reservation.clear();
-        Ok(())
-    }
-}
-
-impl SpillConsumer for Mutex<AggregateDriver> {
-    fn reclaimable_bytes(&self) -> usize {
-        let driver = self.lock();
-        if driver.state.as_ref().is_ok_and(DriverAggState::has_groups) {
-            driver.reservation.releasable_charge()
+    pub(crate) fn reclaimable_bytes(&self) -> usize {
+        if self.spill.is_some() && self.state.as_ref().is_ok_and(DriverAggState::has_groups) {
+            self.reservation.releasable_charge()
         } else {
             0
         }
     }
 
-    fn spill(&self, work: &mut SpillWork) -> exn::Result<usize, ExecError> {
-        let mut driver = self.lock();
-        if !driver
-            .state
-            .as_ref()
-            .map_err(|e| exn::Exn::new(e.clone()))?
-            .has_groups()
-        {
-            return Ok(0);
+    fn spill_groups(&mut self, work: Option<&mut SpillWork>) -> exn::Result<(), ExecError> {
+        let Some(spill) = &self.spill else {
+            return Ok(());
+        };
+        let current = self.state.as_mut().map_err(|e| exn::Exn::new(e.clone()))?;
+        if !current.has_groups() {
+            return Ok(());
         }
-        let freed = driver.reservation.releasable_charge();
-        driver.spill_groups(Some(work))?;
+        let state = std::mem::replace(current, self.exec.new_driver_state());
+        if let Err(error) = spill.spill_driver_state(state, &mut self.reservation, work) {
+            self.fail(&error);
+            return Err(error);
+        }
+        self.reservation.clear();
+        Ok(())
+    }
+
+    pub(crate) fn spill(&mut self, work: &mut SpillWork) -> exn::Result<usize, ExecError> {
+        let freed = self.reclaimable_bytes();
+        self.spill_groups(Some(work))?;
         Ok(freed)
+    }
+
+    pub(crate) fn flush_memory(&mut self) -> exn::Result<(), ExecError> {
+        self.spill_groups(None)?;
+        // A failed staged write may have consumed the last copy of a group.
+        if let Some(spill) = &self.spill
+            && let Err(error) = spill.flush_staged()
+        {
+            self.fail(&error);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> exn::Result<(DriverAggState, MemoryReservation), ExecError> {
+        let mut state = self.state?;
+        state.finish_ingest(&mut self.reservation)?;
+        Ok((state, self.reservation))
+    }
+}
+
+impl SpillConsumer for Mutex<AggregateDriver> {
+    fn reclaimable_bytes(&self) -> usize {
+        self.lock().reclaimable_bytes()
+    }
+
+    fn spill(&self, work: &mut SpillWork) -> exn::Result<usize, ExecError> {
+        self.lock().spill(work)
     }
 }
 
@@ -212,12 +252,7 @@ impl AggregateSink {
             .as_ref()
             .and(pool.as_ref())
             .map(|pool| &pool.spill_arbiter);
-        let driver = AggregateDriver {
-            state: Ok(exec.new_driver_state()),
-            exec,
-            spill,
-            reservation: MemoryReservation::new(pool.clone(), "HashAggExec"),
-        };
+        let driver = AggregateDriver::new(exec, spill, pool.clone());
         match arbiter {
             Some(arbiter) => {
                 let state = Arc::new(Mutex::new(driver));
@@ -225,80 +260,6 @@ impl AggregateSink {
                 Self::Spillable(state, registration)
             }
             None => Self::Local(Box::new(driver)),
-        }
-    }
-
-    /// Creates a local `AggregateSink` without registering a `SpillRegistration` with
-    /// `SpillArbiter` (used when owned inside an outer `SpillConsumer` such as `FusedAggDriver`
-    /// to avoid nested `arbitration.lock()` re-entrancy).
-    pub(crate) fn new_unregistered(
-        exec: Arc<HashAggExec>,
-        spill: Option<Arc<AggSpillCoordinator>>,
-        pool: Option<Arc<MemoryPool>>,
-    ) -> Self {
-        let driver = AggregateDriver {
-            state: Ok(exec.new_driver_state()),
-            exec,
-            spill,
-            reservation: MemoryReservation::new(pool, "HashAggExec"),
-        };
-        Self::Local(Box::new(driver))
-    }
-
-    pub(crate) fn reclaimable_bytes(&self) -> usize {
-        match self {
-            Self::Local(driver) => {
-                if driver.state.as_ref().is_ok_and(DriverAggState::has_groups) {
-                    driver.reservation.releasable_charge()
-                } else {
-                    0
-                }
-            }
-            Self::Spillable(state, _) => {
-                let driver = state.lock();
-                if driver.state.as_ref().is_ok_and(DriverAggState::has_groups) {
-                    driver.reservation.releasable_charge()
-                } else {
-                    0
-                }
-            }
-        }
-    }
-
-    pub(crate) fn spill_with_work(
-        &mut self,
-        work: &mut SpillWork,
-    ) -> exn::Result<usize, ExecError> {
-        match self {
-            Self::Local(driver) => {
-                if driver.spill.is_none()
-                    || !driver
-                        .state
-                        .as_ref()
-                        .map_err(|e| exn::Exn::new(e.clone()))?
-                        .has_groups()
-                {
-                    return Ok(0);
-                }
-                let freed = driver.reservation.releasable_charge();
-                driver.spill_groups(Some(work))?;
-                Ok(freed)
-            }
-            Self::Spillable(state, _) => {
-                let mut driver = state.lock();
-                if driver.spill.is_none()
-                    || !driver
-                        .state
-                        .as_ref()
-                        .map_err(|e| exn::Exn::new(e.clone()))?
-                        .has_groups()
-                {
-                    return Ok(0);
-                }
-                let freed = driver.reservation.releasable_charge();
-                driver.spill_groups(Some(work))?;
-                Ok(freed)
-            }
         }
     }
 
@@ -313,52 +274,15 @@ impl AggregateSink {
         }
     }
 
-    pub fn ingest_partial(&mut self, batch: &RowVector) -> exn::Result<(), ExecError> {
-        match self {
-            Self::Local(state) => state.ingest_partial_batch(batch),
-            Self::Spillable(state, _) => state.lock().ingest_partial_batch(batch),
-        }
-    }
-
     pub fn flush_memory(&mut self) -> exn::Result<(), ExecError> {
         match self {
-            Self::Local(driver) => {
-                if driver.spill.is_none() {
-                    return Ok(());
-                }
-                if driver
-                    .state
-                    .as_ref()
-                    .map_err(|e| exn::Exn::new(e.clone()))?
-                    .has_groups()
-                {
-                    driver.spill_groups(None)?;
-                }
-                match &driver.spill {
-                    Some(spill) => spill.flush_staged(),
-                    None => Ok(()),
-                }
-            }
-            Self::Spillable(state, _) => {
-                let mut driver = state.lock();
-                if driver
-                    .state
-                    .as_ref()
-                    .map_err(|e| exn::Exn::new(e.clone()))?
-                    .has_groups()
-                {
-                    driver.spill_groups(None)?;
-                }
-                match &driver.spill {
-                    Some(spill) => spill.flush_staged(),
-                    None => Ok(()),
-                }
-            }
+            Self::Local(driver) => driver.flush_memory(),
+            Self::Spillable(state, _) => state.lock().flush_memory(),
         }
     }
 
     pub fn finish(self) -> exn::Result<(DriverAggState, MemoryReservation), ExecError> {
-        let mut driver = match self {
+        let driver = match self {
             Self::Local(state) => *state,
             Self::Spillable(state, registration) => {
                 drop(registration);
@@ -369,8 +293,6 @@ impl AggregateSink {
                     .into_inner()
             }
         };
-        let mut state = driver.state?;
-        state.finish_ingest(&mut driver.reservation)?;
-        Ok((state, driver.reservation))
+        driver.finish()
     }
 }

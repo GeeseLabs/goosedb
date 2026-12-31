@@ -588,6 +588,8 @@ pub struct SqlArgs {
     #[arg(long, value_name = "KEY", help_heading = "Connection")]
     pub idempotency_key: Option<String>,
     #[arg(skip)]
+    pub bare_invocation: bool,
+    #[arg(skip)]
     pub shorthand_directory: bool,
     #[arg(skip)]
     pub shorthand_file: Option<PathBuf>,

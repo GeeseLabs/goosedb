@@ -839,7 +839,9 @@ finally:
         proc.wait(timeout=5)
     os.close(master)
 "#;
-    let out = Command::new("python3")
+    let mut py_cmd = Command::new("python3");
+    crate::common::clear_agent_env(&mut py_cmd);
+    let out = py_cmd
         .args(["-c", py, env!("CARGO_BIN_EXE_goose")])
         .current_dir(&home.0)
         .env("HOME", &home.0)

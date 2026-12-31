@@ -151,7 +151,7 @@ fn saturated_grace_drain_avoids_single_row_slicing_and_coalesces_frames() {
 }
 
 #[test]
-fn aggregate_sink_flush_releases_partition_staging() {
+fn aggregate_flush_releases_staging_and_latches_failed_fallback_writes() {
     let pool = MemoryPool::new(16 << 20);
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
     let output = Arc::new(Schema::new(vec![
@@ -179,12 +179,38 @@ fn aggregate_sink_flush_releases_partition_staging() {
         Some(&pool),
         1,
     ));
-    let mut sink = AggregateSink::new(exec, Some(spill), Some(pool.clone()));
+    let mut sink = AggregateSink::new(exec.clone(), Some(spill.clone()), Some(pool.clone()));
     let key = Vector::new_constant(ScalarValue::Int64(42), 1);
-    sink.ingest(&RowVector::new(schema, vec![key]).unwrap(), None)
-        .unwrap();
+    let input = RowVector::new(schema.clone(), vec![key]).unwrap();
+    sink.ingest(&input, None).unwrap();
     assert!(pool.reserved_bytes() > 0);
     sink.flush_memory().unwrap();
     assert!(runtime.files_created() > 0);
+    assert_eq!(pool.reserved_bytes(), 0);
+    drop(sink);
+
+    // A NULL that cannot fit the packed key switches to ordinary aggregation.
+    // Reject its staged write after the ordinary table has been consumed.
+    let mut fallback = exec
+        .fused_sink_with_spill(&schema, Some(spill), pool.clone())
+        .unwrap();
+    let nullable = Schema::from_fields([schema.field(0).clone().with_nullable(true)]);
+    let null =
+        goose_test_kit::fixtures::row_batch(&nullable, &[vec![ScalarValue::Null(DataType::Int64)]]);
+    fallback.ingest(null, None).unwrap();
+    runtime.account().mark_finished();
+    let error = fallback.flush_memory(&|| Ok(())).unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+    for next in [
+        fallback.ingest(input.slice(0, 0), None).unwrap_err(),
+        fallback.flush_memory(&|| Ok(())).unwrap_err(),
+        fallback
+            .finish()
+            .err()
+            .expect("failed groups cannot be published"),
+    ] {
+        assert_eq!(next.code, error.code);
+        assert_eq!(next.message, error.message);
+    }
     assert_eq!(pool.reserved_bytes(), 0);
 }

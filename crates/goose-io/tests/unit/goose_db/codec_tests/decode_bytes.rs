@@ -17,20 +17,20 @@ mod tests {
 
     use exn::Result;
     use goose_format::IoError;
-    use goose_format::paged::ColumnDecodeContext;
     use goose_format::paged::PageCodec;
-    use goose_format::paged::PageDecodeScratch;
     use goose_format::paged::PageEncoding;
     use goose_format::paged::PageEntry;
     use goose_format::paged::PageLayout;
     use goose_format::paged::PageMinMax;
-    use goose_format::paged::SharedDict;
-    use goose_format::paged::decode_page;
-    use goose_format::test_utils::decode_dict_codes;
-    use goose_format::test_utils::decode_dict_codes_selected;
     use goose_format::test_utils::pack_u64_lanes;
     use goose_format::test_utils::unpack_u64_lanes;
     use goose_format::test_utils::unpack_u64_selected;
+    use goose_io::test_utils::goose_db::codec::ColumnDecodeContext;
+    use goose_io::test_utils::goose_db::codec::PageDecodeScratch;
+    use goose_io::test_utils::goose_db::codec::SharedDict;
+    use goose_io::test_utils::goose_db::codec::decode_dict_codes;
+    use goose_io::test_utils::goose_db::codec::decode_dict_codes_selected;
+    use goose_io::test_utils::goose_db::codec::decode_page;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::ScalarValue;

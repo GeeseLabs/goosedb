@@ -845,12 +845,31 @@ fn unshared_integer_arithmetic(block: &DagBlock, slots: &[ProjectSlot]) -> bool 
     shared == exported
 }
 
+/// A standalone comparison of direct BIGINT inputs can write its result
+/// bitmap in one pass. Computed operands can still benefit from register fusion.
+fn direct_integer_comparison(block: &DagBlock) -> bool {
+    let [id] = block.outputs[..] else {
+        return false;
+    };
+    let result = &block.nodes[id];
+    matches!(result.op.as_ref(), Op::Binary(b) if b.op.is_comparison())
+        && !block.used_slots.is_empty()
+        && result.inputs.iter().all(|&id| {
+            let input = &block.nodes[id];
+            input.output_type == DataType::Int64
+                && matches!(
+                    input.op.as_ref(),
+                    Op::Column(_) | Op::Literal(ScalarValue::Int64(_))
+                )
+        })
+}
+
 /// Output bindings for a projection with optional leading filters. The caller materializes
 /// these slots at the original row positions or packs the surviving rows into a dense batch.
 #[derive(Clone, Debug)]
 pub(in crate::primitives) struct LaneProjection {
     dictionary_inputs: Option<Vec<usize>>,
-    unshared_arithmetic: bool,
+    prefer_dense_columns: bool,
     pub(in crate::primitives) program: LaneProgram,
     pub(in crate::primitives) lane_outputs: Vec<LaneOutSpec>,
     slots: Vec<ProjectSlot>,
@@ -953,13 +972,14 @@ impl LaneProjection {
         });
         Some(Self {
             dictionary_inputs,
-            unshared_arithmetic: !has_filters
+            prefer_dense_columns: !has_filters
                 && fallback_program.is_none()
-                && output_schema
-                    .fields
-                    .iter()
-                    .all(|f| f.data_type == DataType::Int64)
-                && unshared_integer_arithmetic(block, &slots),
+                && (direct_integer_comparison(block)
+                    || (output_schema
+                        .fields
+                        .iter()
+                        .all(|f| f.data_type == DataType::Int64)
+                        && unshared_integer_arithmetic(block, &slots))),
             program,
             lane_outputs,
             slots,
@@ -1048,7 +1068,7 @@ impl LaneProjectEval {
         // Small batches amortize the column kernel setup poorly. Compare
         // lane_ir/{materialize,whole_batch}/AllOutputs in the operator benchmarks.
         const MIN_ROWS: usize = 4096;
-        self.0.unshared_arithmetic
+        self.0.prefer_dense_columns
             && batch.num_rows >= MIN_ROWS
             && batch.selection.is_none()
             && self

@@ -9,7 +9,7 @@ description: goose 命令行工具的子命令概览、管道与输出格式、g
 
 ## 子命令与位置简写
 
-直接运行 `goose` 可在终端中直接进入交互式 SQL REPL（或执行管道传入的 SQL）；运行 `goose --help` 可查看全部子命令概览与示例，所有子命令均支持 `-h`/`--help` 与 `-V`/`--version`（`serve`/`worker`/`ui` 默认在 `-h` 折叠底层调优参数，在 `--help` 中完整展示）。
+直接运行 `goose` 可在交互终端中进入 SQL REPL（有管道输入时直接执行管道 SQL 或自动嗅探数据，非 TTY 且空输入时输出简洁用法并正常退出 `0`）；拼错子命令（如 `goose serv`）会直接给出拼写建议而不会误当作 SQL 执行；运行 `goose --help` 可查看全部子命令概览与示例，所有子命令均支持 `-h`/`--help` 与 `-V`/`--version`（`serve`/`worker`/`ui` 默认在 `-h` 折叠底层调优参数，在 `--help` 中完整展示）。
 
 | 子命令 | 作用 |
 | --- | --- |
@@ -26,10 +26,11 @@ description: goose 命令行工具的子命令概览、管道与输出格式、g
 | `goose flock` | 管理本地共享 Flock 集群（`profiles`、`up`、`ls`、`status`、`down`） |
 | `goose workspace` | 管理 `Goosefile`：`init`、`check`（含 `--show` 与 `--schema`）、`diff` 与 `reload` |
 
-当第一个参数不是子命令时，`goose` 会自动补入 `sql` 子命令并识别本地单表数据文件（自动绑定为 `_`）、目录 Catalog、`sample://` 或远端对象存储 URI 简写：
+当第一个参数不是子命令时，`goose` 会自动补入 `sql` 子命令并识别本地单表数据文件（自动绑定为 `_`）、目录 Catalog（传入不存在的新目录加 SQL 时自动建库；传入不存在的 `.goose` 路径会提示仓库必须是目录而非单表文件）、`sample://` 或远端对象存储 URI 简写。触发 `--grant` 或 `Goosefile.toml` 沙箱越界拒绝时，CLI 会直接附带一行可复制修复命令：
 
 ```sh
 goose "CALL sample_query('tpch', 6)"                                                  # 进程内执行单条 SQL
+goose ./warehouse "CREATE TABLE t AS SELECT 1 AS id"                                  # 首次运行自动创建本地目录仓库
 goose ./events.goose "SELECT COUNT(*) FROM _"                                         # 直接查询本地单表数据文件
 goose copy ./orders.parquet ./orders.jsonl --where "o_orderstatus = 'F'" --limit 100 --overwrite
 goose -C http://127.0.0.1:8080 --token "$TOKEN" "CALL sample_query('tpch', 6)"        # 提交至远程 Coordinator
@@ -67,7 +68,7 @@ goose sql -w ./Goosefile.toml -c "SELECT * FROM job('@daily') JOIN targets USING
 
 ## 管道输入、输出格式与退出码
 
-`--format` 仅包含 6 种正交数据格式：`table`（默认；交互终端自动渲染带列类型的 Unicode 表格，管道输出或传入 `--ascii` 时渲染 ASCII 表格）、`markdown`（别名 `md`）、`csv`、`tsv`、`json` 与 `jsonl`（别名 `ndjson`）。垂直键值卡片通过独立开关 `-x` / `--expanded` 控制，`--agent` 作为行为开关（省略 `--format` 时默认输出紧凑 Markdown 表格，在 `stderr` 输出成本摘要，并可与 `--agent --format jsonl` 自由组合）：
+`--format` 仅包含 6 种正交数据格式：`table`（默认；交互终端自动渲染带列类型与执行位置 `· local` / `· flock <name> (coordinator|N workers)` 页脚的 Unicode 表格，管道输出或传入 `--ascii` 时渲染 ASCII 表格）、`markdown`（别名 `md`）、`csv`、`tsv`、`json` 与 `jsonl`（别名 `ndjson`）。垂直键值卡片通过独立开关 `-x` / `--expanded` 控制，`--agent` 作为行为开关（省略 `--format` 时默认输出紧凑 Markdown 表格，在 `stderr` 输出含 `placement=...` 的成本摘要，并可与 `--agent --format jsonl` 自由组合）：
 
 ```sh
 # 从 stdin 流式读取 CSV（最多缓冲 64 MiB，自动识别 .gz/.zst）并输出 JSON Lines

@@ -740,3 +740,136 @@ fn tag_option_value_with_goose_suffix_is_not_promoted_to_catalog() {
         assert_eq!(sql.sql.as_deref(), Some("SELECT 1"), "{args:?}");
     }
 }
+
+#[test]
+fn first_run_shorthand_handles_typos_new_warehouses_and_flock_thresholds() {
+    // 1. Mistyped subcommands surface clap's spelling suggestion rather than running as SQL.
+    for (argv, expected) in [
+        (&["goose", "serv"][..], "'serve'"),
+        (&["goose", "flok", "up", "dev"][..], "'flock'"),
+        (&["goose", "--log-level", "debug", "serv"][..], "'serve'"),
+    ] {
+        let err = parse_cli_from(argv.iter().copied())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(expected),
+            "expected suggestion {expected} for {argv:?}, got:\n{err}"
+        );
+    }
+
+    // 2. New (not-yet-existing) warehouse directory shorthands promote to `--catalog` when SQL is
+    //    provided via a second positional, `-c`, or `-f`.
+    for (argv, expected_sql, expected_cmd, expected_file) in [
+        (
+            &["goose", "./brand_new_warehouse", "SELECT 1"][..],
+            Some("SELECT 1"),
+            None,
+            None,
+        ),
+        (
+            &["goose", "sql", "./brand_new_warehouse", "-c", "SELECT 1"][..],
+            None,
+            Some("SELECT 1"),
+            None,
+        ),
+        (
+            &["goose", "sql", "./brand_new_warehouse", "-f", "init.sql"][..],
+            None,
+            None,
+            Some("init.sql"),
+        ),
+    ] {
+        let Command::Sql(sql) = parse_cli_from(argv.iter().copied()).unwrap().command else {
+            panic!("expected Sql for {argv:?}");
+        };
+        assert_eq!(
+            sql.options.catalog.as_deref(),
+            Some("./brand_new_warehouse"),
+            "{argv:?}"
+        );
+        assert_eq!(sql.sql.as_deref(), expected_sql, "{argv:?}");
+        assert_eq!(sql.command.as_deref(), expected_cmd, "{argv:?}");
+        assert_eq!(
+            sql.file.as_deref(),
+            expected_file.map(std::path::Path::new),
+            "{argv:?}"
+        );
+    }
+
+    // Two SQL statements in a row must NOT treat the first as a warehouse directory.
+    assert!(parse_cli_from(["goose", "SELECT 1", "SELECT 2"]).is_err());
+
+    // 3. `goose flock up` parses `--scale-out-threshold` and `--max-local-scan`.
+    let Command::Flock(FlockCommand::Up {
+        name,
+        scale_out_threshold,
+        max_local_scan,
+        ..
+    }) = parse_cli_from([
+        "goose",
+        "flock",
+        "up",
+        "dev",
+        "--workers",
+        "2",
+        "--scale-out-threshold",
+        "32MiB",
+        "--max-local-scan",
+        "128MiB",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!("expected Flock Up");
+    };
+    assert_eq!(name, "dev");
+    assert_eq!(scale_out_threshold, Some(ByteSize(32 << 20)));
+    assert_eq!(max_local_scan, Some(ByteSize(128 << 20)));
+
+    // 4. Every value-taking flag on `goose sql` must be recognized by shorthand rewriting so its
+    //    argument value (even if named like `x.goose`) is never promoted to `--catalog`.
+    use clap::CommandFactory as _;
+    let cmd = Cli::command();
+    let sql_cmd = cmd.find_subcommand("sql").expect("sql subcommand");
+    for arg in sql_cmd.get_arguments() {
+        if arg.is_positional() || !arg.get_action().takes_values() {
+            continue;
+        }
+        let Some(long) = arg.get_long() else {
+            continue;
+        };
+        if long == "catalog" {
+            continue;
+        }
+        let flag = format!("--{long}");
+        let sample = match long {
+            "format" => "json",
+            "input-format" => "csv",
+            "log-level" => "info",
+            "log-format" => "text",
+            "max-rows" | "threads" => "4",
+            "memory-limit" | "cache-disk" | "cache-memory" => "64MiB",
+            "write-origin" => "adhoc",
+            "input" => "a=foo.goose",
+            "param" => "p=foo.goose",
+            _ => "foo.goose",
+        };
+        let mut argv = vec!["goose", "sql", &flag, sample];
+        if long == "tag" {
+            argv.push("--detach");
+        }
+        if !matches!(long, "command" | "file") {
+            argv.push("SELECT 1");
+        }
+        let parsed = parse_cli_from(argv.iter().copied())
+            .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+        let Command::Sql(sql) = parsed.command else {
+            panic!("expected Sql for {argv:?}");
+        };
+        assert!(
+            sql.options.catalog.is_none(),
+            "value of {flag} was mistakenly promoted to --catalog"
+        );
+    }
+}

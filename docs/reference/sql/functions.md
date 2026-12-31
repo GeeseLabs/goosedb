@@ -75,6 +75,7 @@ Character offsets in `SUBSTR`, `LEFT`, `RIGHT`, `LENGTH`, and `STRPOS` count Uni
 | `a \|\| b` | `Utf8` | Strict `Utf8` concatenation propagating `NULL`. |
 | `CONCAT_WS(sep, a, ...)` | `Utf8` | Joins non-`NULL` arguments with `sep` (`NULL` `sep` returns `NULL`). |
 | `REPLACE(s, from, to)` | `Utf8` | Replaces all non-overlapping occurrences of `from` with `to`. |
+| `TRANSLATE(s, from, to)` | `Utf8` | Maps each character in `from` to the corresponding character in `to` (deleting unmatched characters in `from`; first occurrence wins). |
 | `SPLIT_PART(s, delim, index)` | `Utf8` | 1-based token from splitting `s` on `delim` (negative indices count from the end). |
 | `STRING_SPLIT(s, delim)` | `Variant` | Splits `s` on `delim` into a `Variant` string array. |
 | `STARTS_WITH(s, prefix)` / `ENDS_WITH(s, suffix)` / `CONTAINS(s, needle)` | `Boolean` | Prefix, suffix, or substring membership test. |

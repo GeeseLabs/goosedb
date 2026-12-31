@@ -27,7 +27,6 @@ use std::io;
 
 pub use catalog::EncoderProfile;
 pub use catalog::WriteOptions;
-pub use goose_function::stats::ColumnStats;
 pub use goose_vector::IoError;
 
 pub const MAGIC: &[u8; 8] = b"GOOSEDB1";
@@ -52,8 +51,7 @@ pub mod test_utils {
     use goose_ir::Schema;
     use goose_vector::Bitmap;
     use goose_vector::FlatVector;
-    use goose_vector::SelectivityVector;
-    use goose_vector::Vector;
+    pub use rkyv;
 
     pub use crate::encoding::CodecChoice;
     pub use crate::encoding::ColumnCodec;
@@ -81,12 +79,7 @@ pub mod test_utils {
     pub use crate::paged::test_utils::decode_alp_f32_to_buffer;
     pub use crate::paged::test_utils::decode_alp_f64_selected;
     pub use crate::paged::test_utils::decode_alp_f64_to_buffer;
-    pub use crate::paged::test_utils::decode_byte_stream_split;
-    pub use crate::paged::test_utils::decode_dict_codes;
-    pub use crate::paged::test_utils::decode_dict_codes_selected;
     pub use crate::paged::test_utils::decode_fastlanes_1024;
-    pub use crate::paged::test_utils::decode_pfor_selected;
-    pub use crate::paged::test_utils::decode_pfor_to_vector;
     pub use crate::paged::test_utils::dict_pays_off;
     pub use crate::paged::test_utils::dict_prefix_too_distinct;
     pub use crate::paged::test_utils::encode_dict_sidecar;
@@ -95,12 +88,10 @@ pub mod test_utils {
     pub use crate::paged::test_utils::encode_plain_page;
     pub use crate::paged::test_utils::encode_utf8_plain_body;
     pub use crate::paged::test_utils::eval_fastlanes_1024_cmp_bitmap;
-    pub use crate::paged::test_utils::eval_pfor_predicates;
     pub use crate::paged::test_utils::fastlanes_packed_len;
     pub use crate::paged::test_utils::low_bits_mask;
     pub use crate::paged::test_utils::pack_fastlanes_1024;
     pub use crate::paged::test_utils::pack_u64_lanes;
-    pub use crate::paged::test_utils::pfor_supports_predicate;
     pub use crate::paged::test_utils::sample_page_ranges;
     pub use crate::paged::test_utils::spread_sample_too_distinct;
     pub use crate::paged::test_utils::try_encode_alp_f32_body;
@@ -130,27 +121,6 @@ pub mod test_utils {
     pub const MAX_BLOOM_KEYS: usize = crate::skip_index::MAX_BLOOM_KEYS;
     pub const MAX_PAGE_DICT_MASK_CODES: usize = crate::skip_index::MAX_PAGE_DICT_MASK_CODES;
 
-    #[derive(Clone, Copy)]
-    pub struct FsstPageRef<'a> {
-        pub body: &'a [u8],
-        pub num_rows: usize,
-        pub nulls: Option<&'a Bitmap>,
-        pub initial_active: Option<&'a SelectivityVector>,
-        pub fsst: &'a crate::fsst::FsstTable,
-    }
-
-    impl<'a> From<FsstPageRef<'a>> for crate::fsst::FsstPageRef<'a> {
-        fn from(page: FsstPageRef<'a>) -> Self {
-            Self {
-                body: page.body,
-                num_rows: page.num_rows,
-                nulls: page.nulls,
-                initial_active: page.initial_active,
-                fsst: page.fsst,
-            }
-        }
-    }
-
     pub fn decode_fsst(
         table: &crate::fsst::FsstTable,
         encoded: &[u8],
@@ -166,59 +136,6 @@ pub mod test_utils {
         out: &mut Vec<u8>,
     ) {
         crate::fsst::encode_utf8_fsst_rows(num_rows, get_row, fsst, out);
-    }
-
-    pub fn decode_utf8_fsst_to_vector(
-        body: &[u8],
-        num_rows: usize,
-        nulls: Option<Bitmap>,
-        fsst: &crate::fsst::FsstTable,
-        tmp_u64: &mut Vec<u64>,
-    ) -> Result<Vector, crate::IoError> {
-        crate::fsst::decode_utf8_fsst_to_vector(body, num_rows, nulls, fsst, tmp_u64)
-    }
-
-    pub fn decode_utf8_fsst_selected_to_vector(
-        body: &[u8],
-        num_rows: usize,
-        selected_nulls: Option<Bitmap>,
-        active_rows: &[u32],
-        fsst: &crate::fsst::FsstTable,
-        tmp_u64: &mut Vec<u64>,
-    ) -> Result<Vector, crate::IoError> {
-        crate::fsst::decode_utf8_fsst_selected_to_vector(
-            body,
-            num_rows,
-            selected_nulls,
-            active_rows,
-            fsst,
-            tmp_u64,
-        )
-    }
-
-    pub fn eval_fsst_like_page(
-        page: FsstPageRef<'_>,
-        pattern: &str,
-        negated: bool,
-        scratch: &mut crate::paged::PageDecodeScratch,
-    ) -> Result<SelectivityVector, crate::IoError> {
-        crate::fsst::eval_fsst_like_page(page.into(), pattern, negated, scratch)
-    }
-
-    pub fn eval_fsst_eq_page(
-        page: FsstPageRef<'_>,
-        target: &[u8],
-        tmp_u64: &mut Vec<u64>,
-    ) -> Result<SelectivityVector, crate::IoError> {
-        crate::fsst::eval_fsst_eq_page(page.into(), target, tmp_u64)
-    }
-
-    pub fn eval_fsst_prefix_page(
-        page: FsstPageRef<'_>,
-        prefix: &[u8],
-        tmp_u64: &mut Vec<u64>,
-    ) -> Result<SelectivityVector, crate::IoError> {
-        crate::fsst::eval_fsst_prefix_page(page.into(), prefix, tmp_u64)
     }
 
     pub fn encode_scalar_bound(

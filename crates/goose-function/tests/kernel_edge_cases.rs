@@ -1802,6 +1802,15 @@ fn kernels_agree_across_layouts_and_skip_unselected_rows() {
             ],
         ),
         (
+            ScalarFunc::Translate,
+            text.clone(),
+            vec![
+                (text.clone(), words),
+                (text.clone(), words),
+                (text.clone(), words),
+            ],
+        ),
+        (
             ScalarFunc::Like,
             DataType::Boolean,
             vec![(text.clone(), words), (text.clone(), patterns)],

@@ -656,6 +656,14 @@ pub(crate) async fn run_sql_with_upload(
     } else if !stdin_is_tty && args.explore_target.is_none() && stdin_inputs == 0 {
         match stdin_sniff::sniff_bare_stdin(args.input_format, settings.memory_limit)? {
             stdin_sniff::BareStdinOutcome::Sql { prefix } => {
+                if args.bare_invocation && prefix.is_empty() && args.input_format.is_none() {
+                    use clap::CommandFactory as _;
+                    let usage = crate::cli::Cli::command().render_usage();
+                    crate::output::stderr_line(format_args!(
+                        "{usage}\nRun 'goose --help' for commands, or run 'goose' in an interactive terminal for the SQL REPL."
+                    ))?;
+                    return Ok(());
+                }
                 piped_sql_prefix = Some(prefix);
             }
             stdin_sniff::BareStdinOutcome::Data(staged) => {

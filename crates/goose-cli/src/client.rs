@@ -1123,6 +1123,13 @@ impl Remote {
         Ok(RemoteStructuredOutcome::Output(Box::new(result)))
     }
 
+    /// Names the coordinator in result footers: `flock <name>` for a live local Flock,
+    /// otherwise the endpoint host.
+    pub(crate) fn display_name(&self) -> String {
+        crate::flock::name_for_endpoint(&self.ctx, &self.base)
+            .map_or_else(|| self.label().to_owned(), |name| format!("flock {name}"))
+    }
+
     pub(crate) fn label(&self) -> &str {
         self.base
             .split_once("://")

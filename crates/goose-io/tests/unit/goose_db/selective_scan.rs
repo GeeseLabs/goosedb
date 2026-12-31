@@ -512,8 +512,8 @@ fn fsst_zero_alloc_deserialize_and_direct_like_not_like_pushdown() {
         &mut body,
     );
     let mut tmp = Vec::new();
-    let eq_sel = goose_format::test_utils::eval_fsst_eq_page(
-        goose_format::test_utils::FsstPageRef {
+    let eq_sel = goose_io::test_utils::goose_db::codec::eval_fsst_eq_page(
+        goose_io::test_utils::goose_db::codec::FsstPageRef {
             body: &body,
             num_rows: rows_in.len(),
             nulls: None,
@@ -536,13 +536,14 @@ fn fsst_zero_alloc_deserialize_and_direct_like_not_like_pushdown() {
         &trained,
         &mut bad_body,
     );
-    let err =
-        goose_format::test_utils::decode_utf8_fsst_to_vector(&bad_body, 1, None, &deser, &mut tmp)
-            .expect_err("invalid UTF-8 must error");
+    let err = goose_io::test_utils::goose_db::codec::decode_utf8_fsst_to_vector(
+        &bad_body, 1, None, &deser, &mut tmp,
+    )
+    .expect_err("invalid UTF-8 must error");
     assert_eq!(err.code, ErrorCode::DataCorruption);
     let mut scratch = PageDecodeScratch::new();
-    let like_err = goose_format::test_utils::eval_fsst_like_page(
-        goose_format::test_utils::FsstPageRef {
+    let like_err = goose_io::test_utils::goose_db::codec::eval_fsst_like_page(
+        goose_io::test_utils::goose_db::codec::FsstPageRef {
             body: &bad_body,
             num_rows: 1,
             nulls: None,

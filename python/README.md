@@ -14,14 +14,27 @@ python3 -m venv .venv
 python3 -m pip install --pre pygoose
 ```
 
+## Quick Start
+
+Query the built-in sample dataset directly with zero runtime dependencies, or convert results in one call to PyArrow (`.to_arrow()`), Polars (`.pl()`), or Pandas (`.df()`):
+
 ```python
 import pygoose
 
-query = "SELECT r_name FROM sample.tpch.region ORDER BY r_name"
-pygoose.sql(query).show()
+pygoose.sql("SELECT r_name FROM sample.tpch.region ORDER BY r_name").show()
 ```
 
-You should see five regions. No server, data files or optional packages are needed.
+Zero-copy DataFrame interoperability works identically on `QueryResult` and lazy `Relation` objects (optional packages are loaded on demand):
+
+```python
+import pygoose
+
+arrow_table = pygoose.sql("SELECT r_regionkey, r_name FROM sample.tpch.region").to_arrow()
+polars_df = pygoose.sql("SELECT r_regionkey, r_name FROM sample.tpch.region").pl()
+pandas_df = pygoose.table("sample.tpch.region").select("r_regionkey", "r_name").df()
+```
+
+No server, data files, or mandatory third-party packages are needed. If `pyarrow`, `polars`, or `pandas` is not installed, `.to_arrow()`, `.pl()`, and `.df()` raise `ImportError` with the exact `pip install ...` command.
 
 ### Build from a checkout
 
@@ -38,7 +51,7 @@ The library lookup order is `GOOSE_LIB_PATH` → bundled `pygoose/_lib/libgoose_
 
 ## Lazy Relation Builder
 
-Build composable queries in pure Python without third-party dependencies. `Relation` transforms (`select`, `filter`/`where`, `with_columns`, `drop`, `rename`, `group_by(...).agg(...)`, `join`, `order_by`, `distinct`, `limit`, `summarize`) are immutable and execute only when an action (`show`, `fetchall`, `to_pylist`, `to_arrow`, `to_polars`, `to_pandas`, `__arrow_c_stream__`) or writer (`write`) is called:
+Build composable queries in pure Python without third-party dependencies. `Relation` transforms (`select`, `filter`/`where`, `with_columns`, `drop`, `rename`, `group_by(...).agg(...)`, `join`, `order_by`, `distinct`, `limit`, `summarize`) are immutable and execute only when an action (`show`, `fetchall`, `to_pylist`, `to_arrow`, `pl`/`to_polars`, `df`/`to_pandas`, `__arrow_c_stream__`) or writer (`write`) is called:
 
 ```python
 import pygoose
@@ -126,9 +139,9 @@ with pygoose.connect(
 - `workspace` accepts a `Goosefile.toml` path, inline TOML text, or a Python `dict`; `scratch_dir` isolates spill and disk cache per `connect()` call; `.tenant_id` (`1..=128` ASCII `[A-Za-z0-9-_.:@/]`, default `"default"`) is immutable from SQL.
 - `read_only=True` blocks writes (`CREATE TABLE`, `INSERT`, `COPY`, `DROP`, `CALL load_sample`) while permitting `register` and `sample.*` reads.
 
-## Results & Arrow / Polars Interop
+## Results & Arrow / Polars / Pandas Interop
 
-`show(max_rows=20, *, file=None)`, `format_table(max_rows=20)`, and `_repr_html_()` retain their displayed preview batches so `.fetchone()`, `.fetchmany(n)`, `.fetchall()`, `.to_arrow()`, `.to_polars()`, `.to_pandas()`, `.to_pylist()`, and `.to_pydict()` still read the complete stream; `session.cursor()` provides PEP 249 `execute()` / `executemany()` / `fetchone()` / `fetchmany()` / `fetchall()` compatibility alongside `pygoose.dbapi`. Local reads can also resolve a Python dataframe variable by name for a single query.
+`show(max_rows=20, *, file=None)`, `format_table(max_rows=20)`, and `_repr_html_()` retain their displayed preview batches so `.fetchone()`, `.fetchmany(n)`, `.fetchall()`, `.to_arrow()`, `.pl()` / `.to_polars()`, `.df()` / `.to_pandas()`, `.to_pylist()`, and `.to_pydict()` still read the complete stream; `session.cursor()` provides PEP 249 `execute()` / `executemany()` / `fetchone()` / `fetchmany()` / `fetchall()` compatibility alongside `pygoose.dbapi`. Local reads can also resolve a Python dataframe variable by name for a single query.
 
 ```python
 import polars as pl
@@ -174,8 +187,8 @@ Exports (`dir(pygoose) == sorted(pygoose.__all__)`): `Flock`, `GooseError`, `Job
 | `sql(sql, params=None)` / `submit(...)` / `cursor()` | Run SQL scripts (`QueryResult`), submit async `Job` (`.job_id`, `.state`, `.progress()`, `.wait()`, `.result()`, `.cancel()`), or open PEP 249 `Cursor` |
 | `apply_workspace(ws)` / `cancel()` / `progress()` / `close()` | Update workspace (`Goosefile.toml` path, TOML text, or `dict`), cancel lock-free, read progress, or close |
 | `register(name, obj)` | Register Arrow stream/array, `Relation`, `LazyFrame`, or `__dataframe__` producer on a `Session` |
-| `Relation` | `.select`, `.filter`/`.where`, `.with_columns`, `.drop`, `.rename`, `.group_by(...).agg(...)`, `.join`, `.order_by`, `.distinct`, `.limit`, `.summarize`/`.describe`, `.sql()`, `.explain()`, `.schema`, `.columns`, `.execute()`, `.show()`, `.__arrow_c_stream__()`, `.to_arrow()`, `.to_polars()`, `.to_pandas()`, `.write(target, *, format=None, overwrite=True, **options)` |
-| `QueryResult` | `.schema`, `.columns`, `repr()`, `.format_table()`, `.show()`, `._repr_html_()`, `.__arrow_c_stream__()`, `.to_arrow()`, `.to_polars()`, `.to_pandas()`, `.fetchone()`, `.fetchmany()`, `.fetchall()`, `.to_pylist()`, `.to_pydict()` |
+| `Relation` | `.select`, `.filter`/`.where`, `.with_columns`, `.drop`, `.rename`, `.group_by(...).agg(...)`, `.join`, `.order_by`, `.distinct`, `.limit`, `.summarize`/`.describe`, `.sql()`, `.explain()`, `.schema`, `.columns`, `.execute()`, `.show()`, `.__arrow_c_stream__()`, `.to_arrow()`, `.pl()` / `.to_polars()`, `.df()` / `.to_pandas()`, `.write(target, *, format=None, overwrite=True, **options)` |
+| `QueryResult` | `.schema`, `.columns`, `repr()`, `.format_table()`, `.show()`, `._repr_html_()`, `.__arrow_c_stream__()`, `.to_arrow()`, `.pl()` / `.to_polars()`, `.df()` / `.to_pandas()`, `.fetchone()`, `.fetchmany()`, `.fetchall()`, `.to_pylist()`, `.to_pydict()` |
 | `GooseError` | `pygoose.dbapi.DatabaseError` / `RuntimeError` subclass raised on engine, stream, closed-handle, HTTP (`status`, `code`, `retryable`), or library errors |
 | `pygoose.dbapi` | PEP 249 DB-API 2.0 module (`apilevel`, `threadsafety`, `paramstyle`, `connect`, `Cursor`, `Warning`, `Error`, `InterfaceError`, `DatabaseError`, `DataError`, `OperationalError`, `IntegrityError`, `InternalError`, `ProgrammingError`, `NotSupportedError`, `GooseError`) |
 

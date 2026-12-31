@@ -14,9 +14,51 @@
 
 //! Self-describing, strictly immutable single-table `.goose` v3 columnar files.
 
+pub(crate) mod codec;
 pub(crate) mod root;
 pub(crate) mod scan;
 pub(crate) mod write;
+
+pub(crate) mod catalog {
+    pub(crate) use goose_format::catalog::*;
+
+    pub(crate) use crate::goose_db::codec::catalog::ColumnViewStatsExt;
+    pub(crate) use crate::goose_db::codec::catalog::summarize_columns;
+}
+
+pub(crate) mod fsst {
+    pub(crate) use goose_format::fsst::*;
+
+    pub(crate) use crate::goose_db::codec::fsst::literal_like_prefix;
+}
+
+pub(crate) mod paged {
+    pub(crate) use goose_format::paged::*;
+
+    pub(crate) use crate::goose_db::codec::decode::ColumnDecodeContext;
+    pub(crate) use crate::goose_db::codec::decode::PageDecodeScratch;
+    pub(crate) use crate::goose_db::codec::decode::PagePredicates;
+    pub(crate) use crate::goose_db::codec::decode::decode_page;
+    pub(crate) use crate::goose_db::codec::decode::decode_page_selected;
+    pub(crate) use crate::goose_db::codec::decode::decode_sub_block_raw;
+    pub(crate) use crate::goose_db::codec::decode::decode_sub_blocks;
+    pub(crate) use crate::goose_db::codec::decode::eval_page_predicates;
+    pub(crate) use crate::goose_db::codec::decode::precompute_dict_pred_mask;
+    pub(crate) use crate::goose_db::codec::decode_bytes::SharedDict;
+    pub(crate) use crate::goose_db::codec::decode_bytes::decode_dict_vector;
+    pub(crate) use crate::goose_db::codec::decode_bytes::decode_plain_bytes_owned;
+    pub(crate) use crate::goose_db::codec::offsets::DecodedPageOffsetsExt;
+    pub(crate) use crate::goose_db::codec::offsets::predicates_supported_by_offsets;
+    pub(crate) use crate::goose_db::codec::pruning::page_pruned_by_predicates;
+}
+
+pub(crate) mod skip_index {
+    pub(crate) use goose_format::skip_index::*;
+
+    pub(crate) use crate::goose_db::codec::skip_index::bloom_can_prune;
+    pub(crate) use crate::goose_db::codec::skip_index::bloom_excludes;
+    pub(crate) use crate::goose_db::codec::skip_index::predicates_reject_nulls;
+}
 
 use std::io;
 use std::path::Path;
@@ -24,15 +66,12 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use bytes::Bytes;
+use catalog::ColumnViewStatsExt as _;
 use exn::Result;
-pub(crate) use goose_format::catalog;
 pub(crate) use goose_format::file::FILE_TRAILER_BYTES;
 pub(crate) use goose_format::file::GooseFileView;
 pub(crate) use goose_format::file::MIN_FILE_BYTES;
-pub(crate) use goose_format::fsst;
-pub(crate) use goose_format::paged;
 pub(crate) use goose_format::schema;
-pub(crate) use goose_format::skip_index;
 pub(crate) use goose_format::stripe;
 use goose_ir::Schema;
 use goose_vector::RowVector;

@@ -39,6 +39,12 @@ pub fn clear_agent_env(cmd: &mut Command) {
     }
 }
 
+pub fn goose_bin() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_goose"));
+    clear_agent_env(&mut cmd);
+    cmd
+}
+
 pub struct CliFixture(pub PathBuf);
 impl CliFixture {
     pub fn new() -> Self {

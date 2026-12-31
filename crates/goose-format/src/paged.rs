@@ -19,8 +19,6 @@
 
 mod alp;
 mod bitpack;
-mod decode;
-mod decode_bytes;
 mod encode;
 mod encode_bytes;
 mod fastlanes;
@@ -28,7 +26,6 @@ mod index;
 mod int_like;
 mod offsets;
 mod pfor;
-mod pruning;
 mod snappy;
 mod variant;
 mod zstd_dict;
@@ -36,35 +33,50 @@ mod zstd_dict;
 use exn::Result;
 use goose_ir::DataType;
 
+pub use self::alp::decode_alp_f32_selected;
+pub use self::alp::decode_alp_f32_to_buffer;
+pub use self::alp::decode_alp_f64_selected;
+pub use self::alp::decode_alp_f64_to_buffer;
 pub use self::bitpack::PageDecompressor;
 pub use self::bitpack::StripeDecomp;
-pub(crate) use self::bitpack::bit_width_u64;
-pub(crate) use self::bitpack::pack_u64_lanes;
-pub(crate) use self::bitpack::unpack_u64_lanes;
-pub use self::decode::ColumnDecodeContext;
-pub use self::decode::PageDecodeScratch;
-pub use self::decode::PagePredicates;
-pub use self::decode::decode_page;
-pub use self::decode::decode_page_selected;
-pub use self::decode::decode_sub_block_raw;
-pub use self::decode::decode_sub_blocks;
-pub use self::decode::eval_page_predicates;
-pub use self::decode::precompute_dict_pred_mask;
-pub use self::decode_bytes::SharedDict;
-pub use self::decode_bytes::decode_dict_vector;
-pub use self::decode_bytes::decode_plain_bytes_owned;
+pub use self::bitpack::bit_width_u64;
+pub use self::bitpack::bitmap_from_le_bytes;
+pub use self::bitpack::decode_null_header;
+pub use self::bitpack::decode_null_header_selected;
+pub use self::bitpack::low_bits_mask;
+pub use self::bitpack::pack_u64_lanes;
+pub use self::bitpack::read_packed_bits;
+pub use self::bitpack::read_varint_u32;
+pub use self::bitpack::unpack_bits_with;
+pub use self::bitpack::unpack_u64_lanes;
+pub use self::bitpack::unpack_u64_selected;
+pub use self::bitpack::zigzag_decode;
 pub(crate) use self::encode::write_block_span;
 pub(crate) use self::encode::write_paged_column;
+pub use self::fastlanes::FlCmp;
+pub use self::fastlanes::FlPredicate;
+pub use self::fastlanes::decode_fastlanes_1024;
+pub use self::fastlanes::eval_fastlanes_1024_cmp_bitmap;
+pub use self::fastlanes::unpack_fastlanes_1024_selected;
 pub use self::index::PageEntry;
 pub use self::index::PageIndex;
 pub use self::index::PageLayout;
 pub use self::index::PageMinMax;
 pub use self::index::SubBlockEntry;
+pub use self::int_like::IntLikeFill;
+pub use self::int_like::IntLikeKind;
 pub use self::offsets::DecodedPageOffsets;
 pub use self::offsets::OffsetsBlock;
 pub use self::offsets::OffsetsPageKind;
-pub use self::offsets::predicates_supported_by_offsets;
-pub use self::pruning::page_pruned_by_predicates;
+pub use self::pfor::PforPage;
+pub use self::variant::BOOL as VARIANT_SHREDDED_BOOL;
+pub use self::variant::DECIMAL as VARIANT_SHREDDED_DECIMAL;
+pub use self::variant::FLOAT as VARIANT_SHREDDED_FLOAT;
+pub use self::variant::INT as VARIANT_SHREDDED_INT;
+pub use self::variant::MAX_COLUMNS as VARIANT_SHREDDED_MAX_COLUMNS;
+pub use self::variant::MAX_ROWS as VARIANT_SHREDDED_MAX_ROWS;
+pub use self::variant::STRING as VARIANT_SHREDDED_STRING;
+pub use self::variant::UINT as VARIANT_SHREDDED_UINT;
 use crate::IoError;
 use crate::schema::PhysicalType;
 use crate::stripe::BlockSpan;
@@ -72,14 +84,14 @@ use crate::stripe::BlockSpan;
 pub const PAGE_ROWS: usize = 4_096;
 /// Maximum uncompressed byte target per physical sub-block inside a large variable-width page.
 pub(crate) const MAX_PAGE_SUB_BLOCK_BYTES: usize = 1 << 20;
-const MAX_DICT_CARD: usize = 65_536;
+pub const MAX_DICT_CARD: usize = 65_536;
 /// Set in the leading entry count of a dictionary sidecar whose entries follow as
 /// `[raw_len: u32][Zstd frame]` instead of inline. `MAX_DICT_CARD` leaves the bit free, and readers
 /// that predate it reject such a sidecar for exceeding the cardinality limit.
-const DICT_ENTRIES_ZSTD: u32 = 1 << 31;
+pub const DICT_ENTRIES_ZSTD: u32 = 1 << 31;
 /// Largest raw entry payload a dictionary sidecar is compressed from, and so the largest a reader
 /// inflates one to.
-const MAX_ZSTD_DICT_ENTRY_BYTES: usize = 64 << 20;
+pub const MAX_ZSTD_DICT_ENTRY_BYTES: usize = 64 << 20;
 pub(crate) const PAGE_INDEX_MAGIC: &[u8; 4] = b"PGI1";
 pub(crate) const PAGE_INDEX_VERSION: u16 = 1;
 const PAGE_INDEX_HEADER_BYTES: usize = 16;
@@ -97,7 +109,7 @@ const SUB_BLOCK_ENTRY_BYTES: usize = 21;
 const MAX_MINMAX_BYTES: usize = 64;
 const MINMAX_BYTES_TRUNC_LO: u8 = 1 << 0;
 const MINMAX_BYTES_TRUNC_HI: u8 = 1 << 1;
-const MAX_ZSTD_WINDOW_LOG: u32 = 22;
+pub const MAX_ZSTD_WINDOW_LOG: u32 = 22;
 
 #[derive(Clone, Debug)]
 pub struct PagedColumnMeta {
@@ -266,9 +278,6 @@ pub(crate) mod test_utils {
     pub use crate::paged::bitpack::pack_u64_lanes;
     pub use crate::paged::bitpack::unpack_u64_lanes;
     pub use crate::paged::bitpack::unpack_u64_selected;
-    pub use crate::paged::decode::decode_byte_stream_split;
-    pub use crate::paged::decode_bytes::decode_dict_codes;
-    pub use crate::paged::decode_bytes::decode_dict_codes_selected;
     pub use crate::paged::encode::PagedColumnWriteResult;
     pub use crate::paged::encode::WriteColOpts;
     pub use crate::paged::encode::sample_page_ranges;
@@ -343,9 +352,5 @@ pub(crate) mod test_utils {
     pub use crate::paged::fastlanes::unpack_fastlanes_1024_selected;
     pub use crate::paged::int_like::IntLikeKind;
     pub use crate::paged::pfor::PforPage;
-    pub use crate::paged::pfor::decode_pfor_selected;
-    pub use crate::paged::pfor::decode_pfor_to_vector;
     pub use crate::paged::pfor::encode_pfor_body;
-    pub use crate::paged::pfor::eval_pfor_predicates;
-    pub use crate::paged::pfor::pfor_supports_predicate;
 }

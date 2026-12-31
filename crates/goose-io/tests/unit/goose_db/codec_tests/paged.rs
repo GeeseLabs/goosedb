@@ -12,46 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[path = "paged/alp.rs"]
-mod alp;
-#[path = "paged/decode_bytes.rs"]
-mod decode_bytes;
-#[path = "paged/encode_bytes.rs"]
-mod encode_bytes;
-#[path = "paged/fastlanes.rs"]
-mod fastlanes;
-#[path = "paged/pfor.rs"]
-mod pfor;
-#[path = "paged/pruning.rs"]
-mod pruning;
-#[path = "paged/zone_maps.rs"]
-mod zone_maps;
-
 mod tests {
     use std::io::Cursor;
 
     use goose_format::EncoderProfile;
-    use goose_format::paged::ColumnDecodeContext;
     use goose_format::paged::PAGE_ROWS;
     use goose_format::paged::PageCodec;
-    use goose_format::paged::PageDecodeScratch;
     use goose_format::paged::PageDecompressor;
     use goose_format::paged::PageEncoding;
     use goose_format::paged::PageEntry;
     use goose_format::paged::PageIndex;
     use goose_format::paged::PageLayout;
     use goose_format::paged::PageMinMax;
-    use goose_format::paged::PagePredicates;
     use goose_format::paged::PagedColumnMeta;
-    use goose_format::paged::SharedDict;
     use goose_format::paged::StripeDecomp;
     use goose_format::paged::SubBlockEntry;
-    use goose_format::paged::decode_page;
-    use goose_format::paged::decode_page_selected;
-    use goose_format::paged::decode_sub_blocks;
-    use goose_format::paged::eval_page_predicates;
-    use goose_format::paged::page_pruned_by_predicates;
-    use goose_format::paged::precompute_dict_pred_mask;
     use goose_format::schema::PhysicalType;
     use goose_format::test_utils::CodecChoice;
     use goose_format::test_utils::ColumnCodec;
@@ -60,7 +35,6 @@ mod tests {
     use goose_format::test_utils::IntLikeKind;
     use goose_format::test_utils::WriteColOpts;
     use goose_format::test_utils::compress_page;
-    use goose_format::test_utils::decode_byte_stream_split;
     use goose_format::test_utils::encode_null_header;
     use goose_format::test_utils::encode_utf8_plain_body;
     use goose_format::test_utils::pack_u64_lanes;
@@ -68,6 +42,17 @@ mod tests {
     use goose_format::test_utils::write_u64_column;
     use goose_function::predicate::EarlyPredicate;
     use goose_function::predicate::eval_early_predicates;
+    use goose_io::test_utils::goose_db::codec::ColumnDecodeContext;
+    use goose_io::test_utils::goose_db::codec::PageDecodeScratch;
+    use goose_io::test_utils::goose_db::codec::PagePredicates;
+    use goose_io::test_utils::goose_db::codec::SharedDict;
+    use goose_io::test_utils::goose_db::codec::decode_byte_stream_split;
+    use goose_io::test_utils::goose_db::codec::decode_page;
+    use goose_io::test_utils::goose_db::codec::decode_page_selected;
+    use goose_io::test_utils::goose_db::codec::decode_sub_blocks;
+    use goose_io::test_utils::goose_db::codec::eval_page_predicates;
+    use goose_io::test_utils::goose_db::codec::page_pruned_by_predicates;
+    use goose_io::test_utils::goose_db::codec::precompute_dict_pred_mask;
     use goose_ir::BinaryOp;
     use goose_ir::DataType;
     use goose_ir::Field;

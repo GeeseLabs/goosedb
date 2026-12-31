@@ -224,3 +224,76 @@ fn unaliased_window_expressions_format_display_names_from_ast() {
     let named = bind("SELECT ROW_NUMBER() OVER win FROM w WINDOW win AS (ORDER BY a)");
     assert_eq!(named.schema().field(0).name, "ROW_NUMBER() OVER win");
 }
+
+#[test]
+fn translate_binds_with_utf8_coercion_and_arity_checks() {
+    let plan = bind("SELECT TRANSLATE(b, 'a4', 'A'), translate(a, '1', '9') FROM t");
+    assert_eq!(plan.schema().field(0).data_type, DataType::Utf8);
+    assert_eq!(plan.schema().field(1).data_type, DataType::Utf8);
+    let LogicalPlan::Project { exprs, .. } = &plan else {
+        panic!("expected projection");
+    };
+    assert!(matches!(
+        &exprs[0],
+        Expr::ScalarFunction {
+            func: goose_ir::ScalarFunc::Translate,
+            args,
+            data_type: DataType::Utf8,
+        } if args.len() == 3
+    ));
+    assert!(matches!(
+        &exprs[1],
+        Expr::ScalarFunction {
+            func: goose_ir::ScalarFunc::Translate,
+            args,
+            data_type: DataType::Utf8,
+        } if args.len() == 3 && matches!(args[0], Expr::Cast { data_type: DataType::Utf8, .. })
+    ));
+
+    for bad_sql in [
+        "SELECT translate()",
+        "SELECT translate('abc')",
+        "SELECT translate('abc', 'a')",
+        "SELECT translate('abc', 'a', 'b', 'c')",
+    ] {
+        let error = bind_error(bad_sql);
+        assert_eq!(error.code, ErrorCode::InvalidSql, "{bad_sql}: {error}");
+    }
+}
+
+#[test]
+fn version_binds_to_non_empty_utf8_literal_and_rejects_arguments() {
+    for sql in [
+        "SELECT version()",
+        "SELECT VERSION()",
+        "SELECT pg_catalog.version()",
+        "SELECT version() AS v",
+    ] {
+        let plan = bind(sql);
+        assert_eq!(plan.schema().field(0).data_type, DataType::Utf8, "{sql}");
+        let LogicalPlan::Project { exprs, .. } = &plan else {
+            panic!("expected projection for {sql}");
+        };
+        let Expr::Literal(goose_ir::ScalarValue::Utf8(ver)) = &exprs[0] else {
+            panic!("expected Utf8 literal for {sql}, got {:?}", exprs[0]);
+        };
+        assert!(!ver.is_empty(), "{sql}");
+        assert!(
+            ver.contains(goose_function::PG_COMPAT_SERVER_VERSION),
+            "{sql}: version literal {ver:?} missing server version constant"
+        );
+        assert!(
+            ver.contains("GooseDB"),
+            "{sql}: version literal {ver:?} missing engine name"
+        );
+    }
+
+    let expr_plan = bind("SELECT LENGTH(version()) > 0, version() IS NOT NULL, version() AS v");
+    assert_eq!(expr_plan.schema().field(0).data_type, DataType::Boolean);
+    assert_eq!(expr_plan.schema().field(1).data_type, DataType::Boolean);
+    assert_eq!(expr_plan.schema().field(2).data_type, DataType::Utf8);
+    assert_eq!(expr_plan.schema().field(2).name, "v");
+
+    let err = bind_error("SELECT version(1)");
+    assert_eq!(err.code, ErrorCode::InvalidSql, "{err}");
+}

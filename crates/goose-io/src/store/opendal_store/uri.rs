@@ -23,6 +23,11 @@ use reqwest::Url;
 use crate::IoError;
 use crate::credentials::decode_safe_uri_segment;
 use crate::error_detail::StorageErrorDetail;
+use crate::opendal_store::diagnostics::StorageErrorContext;
+use crate::opendal_store::diagnostics::format_anonymous_s3_forbidden;
+use crate::opendal_store::diagnostics::is_s3_region_or_endpoint_mismatch;
+use crate::opendal_store::diagnostics::looks_like_auth_failure;
+use crate::opendal_store::diagnostics::storage_remediation_hint;
 use crate::percent;
 use crate::percent::PercentDecodeError;
 
@@ -87,6 +92,11 @@ pub(crate) fn is_http_uri(location: &str) -> bool {
 /// Returns true when `location` uses an S3 URI scheme (`s3://`, `s3a://`, `s3n://`).
 pub(crate) fn is_s3_uri(location: &str) -> bool {
     strip_any_scheme(location, &["s3://", "s3a://", "s3n://"]).is_some()
+}
+
+/// Returns true when `location` uses a GCS URI scheme (`gs://`, `gcs://`).
+pub(crate) fn is_gcs_uri(location: &str) -> bool {
+    strip_any_scheme(location, &["gs://", "gcs://"]).is_some()
 }
 
 /// Returns true when `location` is a `file://` URI or local filesystem path.
@@ -720,19 +730,19 @@ fn format_opendal_detail(raw: &str) -> (String, Option<String>) {
 
 /// Maps an [`opendal::Error`] to a typed [`IoError`].
 pub fn map_opendal_error(err: opendal::Error, op: &str, key: &str) -> exn::Exn<IoError> {
-    map_opendal_error_with_context(err, op, key, false)
+    map_opendal_error_with_context(err, op, key, StorageErrorContext::default())
 }
 
 pub(crate) fn map_opendal_error_with_context(
     err: opendal::Error,
     op: &str,
     key: &str,
-    anonymous_s3: bool,
+    ctx: StorageErrorContext,
 ) -> exn::Exn<IoError> {
     let safe_key = redact_uri(key);
     let raw_detail = redact_request_queries(&redact_uri_in_text(&err.to_string()));
     let (detail, service_code) = format_opendal_detail(&raw_detail);
-    let msg = format!("OpenDAL {op} failed for '{safe_key}': {detail}");
+    let mut msg = format!("OpenDAL {op} failed for '{safe_key}': {detail}");
     let mut source = std::error::Error::source(&err);
     while let Some(cause) = source {
         if let Some(storage) = cause.downcast_ref::<IoError>() {
@@ -741,10 +751,19 @@ pub(crate) fn map_opendal_error_with_context(
         source = cause.source();
     }
     let code_str = service_code.as_deref().unwrap_or("");
-    let is_anon_s3_auth_deny = anonymous_s3
+    let is_anon_s3_auth_deny = ctx.anonymous
         && is_s3_uri(key)
+        && !is_s3_region_or_endpoint_mismatch(code_str, &detail)
         && (err.kind() == ErrorKind::PermissionDenied
             || matches!(code_str, "AccessDenied" | "AllAccessDisabled"));
+    if !is_anon_s3_auth_deny
+        && !detail.contains("blocked by the location policy")
+        && let Some(hint) =
+            storage_remediation_hint(key, service_code.as_deref(), &detail, err.kind(), ctx)
+    {
+        msg.push(' ');
+        msg.push_str(&hint);
+    }
     let io_err = if detail.contains("blocked by the location policy") {
         IoError::access_denied(msg)
     } else if matches!(
@@ -755,9 +774,7 @@ pub(crate) fn map_opendal_error_with_context(
     {
         IoError::new(ErrorCode::Expired, msg)
     } else if is_anon_s3_auth_deny {
-        IoError::auth_required(format!(
-            "S3 {op} failed for '{safe_key}': HTTP 403 Forbidden on an anonymous request. GooseDB does not read ambient AWS environment credentials by default; configure an [auth.<name>] block in Goosefile.toml (for example `type = \"aws_chain\"`) and pass -w <path>."
-        ))
+        IoError::auth_required(format_anonymous_s3_forbidden(op, &safe_key))
     } else if matches!(
         code_str,
         "NoSuchBucket"
@@ -782,6 +799,13 @@ pub(crate) fn map_opendal_error_with_context(
             | "AuthorizationFailure"
             | "AuthorizationPermissionMismatch"
     ) {
+        IoError::auth_required(msg)
+    } else if matches!(
+        code_str,
+        "PermanentRedirect" | "IllegalLocationConstraintException"
+    ) {
+        IoError::new(ErrorCode::InvalidRequest, msg)
+    } else if looks_like_auth_failure(code_str, &detail, err.kind()) {
         IoError::auth_required(msg)
     } else {
         match err.kind() {

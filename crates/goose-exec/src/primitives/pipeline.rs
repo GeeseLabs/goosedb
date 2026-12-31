@@ -26,7 +26,7 @@ use goose_ir::Schema;
 use goose_vector::RowVector;
 use parking_lot::Mutex;
 
-use crate::engine::grouping::sink::AggregateSink;
+use crate::engine::grouping::sink::AggregateDriver;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
 use crate::engine::steps::step_profile_node;
@@ -631,7 +631,7 @@ pub(crate) enum DriverStateKind {
     Primitive(PrimitiveDriverInner),
     /// The coordinator owns every committed group. No live table or registers remain.
     Evicted,
-    Fallback(Box<AggregateSink>),
+    Fallback(Box<AggregateDriver>),
     Failed(ExecError),
 }
 
@@ -731,10 +731,11 @@ impl FusedAggDriver {
     }
 
     pub(crate) fn check_poison(&self) -> exn::Result<(), ExecError> {
-        if let DriverStateKind::Failed(err) = &self.state {
-            return Err(exn::Exn::new(err.clone()));
+        match &self.state {
+            DriverStateKind::Failed(err) => Err(exn::Exn::new(err.clone())),
+            DriverStateKind::Fallback(ordinary) => ordinary.check_poison(),
+            DriverStateKind::Primitive(_) | DriverStateKind::Evicted => Ok(()),
         }
-        Ok(())
     }
 
     pub(crate) fn ingest(
@@ -1038,10 +1039,10 @@ impl FusedAggDriver {
             self.plan.agg_exec.prepare_ingest_values(&batch, false)?;
         }
         self.transition_to_fallback(check)?;
-        let DriverStateKind::Fallback(agg_sink) = &mut self.state else {
+        let DriverStateKind::Fallback(ordinary) = &mut self.state else {
             unreachable!()
         };
-        agg_sink.ingest(&batch, flow_bytes)?;
+        ordinary.ingest(&batch, flow_bytes)?;
         Ok(self.plan.tail_steps.len() + 1)
     }
 
@@ -1067,7 +1068,7 @@ impl FusedAggDriver {
         }
         let prev = std::mem::replace(
             &mut self.state,
-            DriverStateKind::Fallback(Box::new(AggregateSink::new_unregistered(
+            DriverStateKind::Fallback(Box::new(AggregateDriver::new(
                 Arc::clone(&self.plan.agg_exec),
                 self.spill.clone(),
                 self.pool.clone(),
@@ -1078,7 +1079,7 @@ impl FusedAggDriver {
         };
         let mut mode = inner.into_mode();
         mode.release_index(&mut self.reservation);
-        let DriverStateKind::Fallback(agg_sink) = &mut self.state else {
+        let DriverStateKind::Fallback(ordinary) = &mut self.state else {
             unreachable!()
         };
         let spill = self.spill.as_ref();
@@ -1091,11 +1092,11 @@ impl FusedAggDriver {
                     let sp = spill.expect("direct_spill requires spill coordinator");
                     return sp.spill_partial_batch(chunk, &mut hash_buf, None);
                 }
-                match agg_sink.ingest_partial(&chunk) {
+                match ordinary.ingest_partial(&chunk) {
                     Ok(()) => Ok(()),
                     Err(err) if err.code == ErrorCode::MemoryLimitExceeded && spill.is_some() => {
                         let sp = spill.unwrap();
-                        agg_sink.flush_memory()?;
+                        ordinary.flush_memory()?;
                         direct_spill = true;
                         sp.spill_partial_batch(chunk, &mut hash_buf, None)
                     }
@@ -1111,7 +1112,7 @@ impl FusedAggDriver {
         drop(mode);
         self.reservation.clear();
         if let Err(err) = migrate_res {
-            self.state = DriverStateKind::Failed((*err).clone());
+            ordinary.fail(&err);
             return Err(err);
         }
         Ok(())
@@ -1124,7 +1125,7 @@ impl SpillConsumer for Mutex<FusedAggDriver> {
         match &driver.state {
             DriverStateKind::Evicted | DriverStateKind::Failed(_) => 0,
             DriverStateKind::Primitive(inner) => inner.reclaimable_bytes(&driver.reservation),
-            DriverStateKind::Fallback(agg_sink) => agg_sink.reclaimable_bytes(),
+            DriverStateKind::Fallback(ordinary) => ordinary.reclaimable_bytes(),
         }
     }
 
@@ -1143,13 +1144,7 @@ impl SpillConsumer for Mutex<FusedAggDriver> {
             }
             DriverStateKind::Evicted => Ok(0),
             DriverStateKind::Failed(_) => unreachable!(),
-            DriverStateKind::Fallback(agg_sink) => match agg_sink.spill_with_work(work) {
-                Ok(freed) => Ok(freed),
-                Err(err) => {
-                    driver.state = DriverStateKind::Failed((*err).clone());
-                    Err(err)
-                }
-            },
+            DriverStateKind::Fallback(ordinary) => ordinary.spill(work),
         }
     }
 }

@@ -24,11 +24,12 @@ The single `goose` binary runs local in-process SQL, connects to remote coordina
 | `goose job` | List (`ls`), inspect (`show`), wait (`wait`), read/paginate/export (`result --limit/--offset/-o`), or cancel jobs |
 | `goose flock` | Manage shared local Flocks (`profiles`, `up`, `ls`, `status`, `down`) joined via `-C` / `--connect flock://<name>` |
 
-When the first argument is not a subcommand, `goose` defaults to `goose sql`, supporting bare-file previews, `<data_file> "<SQL>"` shorthands, and piped `stdin` auto-sniffing (`_` / `stdin`):
+When the first argument is not a subcommand, `goose` defaults to `goose sql`, supporting bare-file previews, `<data_file> "<SQL>"` shorthands, new local warehouse directories (`goose ./warehouse "CREATE TABLE ..."`), and piped `stdin` auto-sniffing (`_` / `stdin`). Mistyped subcommands such as `goose serv` print spelling suggestions instead of running as SQL, and running bare `goose` with empty non-TTY `stdin` prints concise usage and exits `0`:
 
 ```sh
 goose ./orders.parquet                                                    # TTY opens explorer; pipe prints preview
 goose ./orders.parquet "SELECT * FROM _ WHERE o_totalprice > 250000 LIMIT 5"
+goose ./warehouse "CREATE TABLE orders AS FROM './orders.parquet'"        # creates ./warehouse directory on first run
 printf 'id,amount\n1,125\n2,340\n' | goose "SELECT id, amount FROM _ WHERE amount > 200" --format jsonl
 goose "SELECT o_orderstatus, COUNT(*) AS orders FROM './orders.parquet' GROUP BY o_orderstatus ORDER BY orders DESC"
 goose copy ./orders.parquet ./orders.csv --where "o_orderstatus = 'F'" --limit 100 --overwrite
@@ -36,7 +37,7 @@ goose diff ./before.parquet ./after.parquet --key o_orderkey
 goose -C http://127.0.0.1:8080 --token goose-dev-token "CALL sample_query('tpch', 6)"
 ```
 
-Local `goose sql` auto-discovers `./Goosefile` or `./Goosefile.toml` unless `--no-workspace` is passed. Remote runs (`-C`/`--connect` or `GOOSE_CONNECT`) skip auto-discovery and send `-w` / `GOOSE_WORKSPACE` as a job overlay.
+Local `goose sql` auto-discovers `./Goosefile` or `./Goosefile.toml` unless `--no-workspace` is passed. Remote runs (`-C`/`--connect` or `GOOSE_CONNECT`) skip auto-discovery and send `-w` / `GOOSE_WORKSPACE` as a job overlay. When a server or sandbox rejects a path outside its configured roots or `--grant` scopes, the CLI prints a one-line copy-pasteable fix (`goose serve --grant ...`, `Goosefile.toml`, or `--input data=<local_path>`).
 
 When syntax or type errors occur, `goose` prints the offending SQL line on `stderr` with 1-based column underlines while redacting statements that contain credentials.
 
@@ -46,7 +47,7 @@ Select an orthogonal data format with `--format <MODE>` (default `table`):
 
 - **Human & docs**: `table` (Unicode box grid on TTY, ASCII grid when piped or with `--ascii`), `markdown` (alias `md`, GitHub pipe table).
 - **Machine & ETL**: `csv`, `tsv`, `json` (envelope with `rows`, `columns`, `wall_ms`, and optional `profile`), `jsonl` (alias `ndjson`).
-- **Display & behavioral modifiers**: `-x` / `--expanded` renders vertical key-value record cards, `--ascii` forces plain ASCII borders on TTYs, and `--agent` defaults omitted `--format` to compact typed Markdown with bounded rows, emits a `[goose] elapsed=...` cost summary on `stderr`, and composes cleanly with any explicit format (such as `--agent --format jsonl`).
+- **Display & behavioral modifiers**: `-x` / `--expanded` renders vertical key-value record cards, `--ascii` forces plain ASCII borders on TTYs, and `--agent` defaults omitted `--format` to compact typed Markdown with bounded rows, emits a `[goose] elapsed=... placement=...` cost summary on `stderr`, and composes cleanly with any explicit format (such as `--agent --format jsonl`). Interactive table and expanded footers also show execution placement (`· local`, `· flock <name> (coordinator)`, or `· flock <name> (N workers)`).
 
 `goose` exits with `0` on success (including broken pipes such as `| head`), `1` on SQL/auth/transport errors, `2` on CLI flag parse errors, and `130` on `Ctrl-C`.
 

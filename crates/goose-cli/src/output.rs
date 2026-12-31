@@ -342,7 +342,43 @@ fn filter_tables(schema: &Schema, batches: &[RowVector], pattern: &str) -> Vec<R
         .collect()
 }
 
+/// Where a query ran, shown in human result footers and agent cost summaries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Placement {
+    /// Executed in-process inside this CLI.
+    #[default]
+    Local,
+    /// Executed on a coordinator, named after its local Flock or endpoint host.
+    Remote {
+        name: String,
+        distributed: bool,
+        workers: usize,
+    },
+}
+
+impl std::fmt::Display for Placement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Local => f.write_str("local"),
+            Self::Remote {
+                name,
+                distributed: false,
+                ..
+            } => write!(f, "{name} (coordinator)"),
+            Self::Remote {
+                name, workers: 0, ..
+            } => write!(f, "{name} (workers)"),
+            Self::Remote { name, workers, .. } => write!(
+                f,
+                "{name} ({workers} worker{})",
+                if *workers == 1 { "" } else { "s" }
+            ),
+        }
+    }
+}
+
 pub struct QueryOutput {
+    pub placement: Placement,
     pub query_id: String,
     pub wall_ms: f64,
     pub schema: Schema,
@@ -396,6 +432,7 @@ impl From<goose_control::QueryExecutionResponse> for QueryOutput {
                 "== Logical Plan ==\n{}\n== Optimized Logical Plan ==\n{}\n== Physical Plan ({:?}) ==\n{}",
                 res.logical_plan, res.optimized_plan, res.routing_mode, res.physical_plan
             ),
+            placement: Placement::Local,
             query_id: res.query_id,
             wall_ms: res.wall_ms,
             schema: res.schema,
@@ -478,7 +515,13 @@ pub fn render_sql_output(
                         OutputColumn::new(&field.name, &data_type)
                     })
                     .collect();
-                render_human(out, &columns, &result, options, Some(res.wall_ms))?;
+                render_human(
+                    out,
+                    &columns,
+                    &result,
+                    options,
+                    Some((res.wall_ms, &res.placement)),
+                )?;
                 (result.shown(), result.total)
             }
             OutputFormat::Csv | OutputFormat::Tsv => {

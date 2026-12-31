@@ -202,6 +202,7 @@ impl LocalSql {
             .max(goose_control::aggregate_bytes_scanned(&profile));
         let io_bytes = Some(progress.completed_scan_bytes).filter(|&n| n > 0);
         Ok(QueryOutput {
+            placement: crate::output::Placement::Local,
             query_id: goose_control::jobs::new_job_id(),
             routing_mode: goose_control::RoutingMode::LocalScaleUp,
             wall_ms,

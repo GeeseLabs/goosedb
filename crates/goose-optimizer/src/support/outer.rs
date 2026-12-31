@@ -56,6 +56,7 @@ pub fn strict(e: &Expr, s: &dyn Fn(&Expr) -> bool) -> bool {
             | ScalarFunc::Contains
             | ScalarFunc::Length
             | ScalarFunc::Replace
+            | ScalarFunc::Translate
             | ScalarFunc::SplitPart
             | ScalarFunc::RegexpMatches
             | ScalarFunc::RegexpExtract

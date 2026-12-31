@@ -342,9 +342,6 @@ pub fn parse_http_error(
         format!("HTTP {status}")
     };
     let mut err = CliError::from_code_or_status(code, status.as_u16(), message);
-    if status.as_u16() == 403 && snippet.contains("Local path is outside the configured roots") {
-        err.message.push_str("\nHint: file paths inside remote SQL resolve on the server; bind local files with '--input <name>=<local_path>' or run 'goose copy <local_path> <target_table>'.");
-    }
     if let Some(body) = parsed.as_ref() {
         err = err.with_remote_location(body).with_remote_detail(body);
         if status.as_u16() == 404

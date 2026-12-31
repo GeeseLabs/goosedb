@@ -91,7 +91,7 @@ goose sql [CATALOG_OR_FILE] [SQL] [OPTIONS]
 | `--format <FMT>` | — | `GOOSE_FORMAT` | `table` | `table`, `markdown` (`md`), `csv`, `tsv`, `json`, or `jsonl` (`ndjson`). |
 | `-x`, `--expanded` | — | — | `false` | Render vertical key-value record cards. |
 | `--ascii` | — | — | `false` | Force plain ASCII borders in `table` output. |
-| `--agent` / `--no-agent` | — | `GOOSE_AGENT_MODE` | Auto-detected | Compact typed Markdown (`| col:TYPE |`, 50-row cap) when `--format` is omitted, `[goose] elapsed=...` stderr cost summary, and JSON errors on `stderr`; composes with `--format jsonl`. |
+| `--agent` / `--no-agent` | — | `GOOSE_AGENT_MODE` | Auto-detected | Compact typed Markdown (`| col:TYPE |`, 50-row cap) when `--format` is omitted, `[goose] elapsed=... placement=...` stderr cost summary, and JSON errors on `stderr`; composes with `--format jsonl`. |
 | `--no-header` | `--no-headers` | — | `false` | Omit column headers in tabular formats. |
 | `--timing` / `--no-timing` | — | `GOOSE_TIMING` | `false` | Print or suppress `Time: <ms> ms` on `stderr`. |
 | `--explain` | — | — | `false` | Print logical and physical query plans to `stderr`. |
@@ -195,7 +195,7 @@ Serves Model Context Protocol `2025-03-26` (and `2024-11-05`) over `stdin`/`stdo
 | Command | Options & Behavior |
 | --- | --- |
 | `goose flock profiles` | Lists recommended physical per-node presets (`dev`, `small`, `medium`, `large`) and validates `--node-size`, `--threads`, `--memory-limit`, `--workers` against host capacity (`--format table\|json`). |
-| `goose flock up <NAME>` | Starts a background local Flock with state resolved in order: `$GOOSE_FLOCK_DIR`, `$XDG_STATE_HOME/goose/flocks`, `$HOME/.local/state/goose/flocks`, then the system temporary directory (`--node-size`, `--threads`, `--memory-limit`, `--workers`, `--idle-exit`, `-w`, `--pg-port`). |
+| `goose flock up <NAME>` | Starts a background local Flock with state resolved in order: `$GOOSE_FLOCK_DIR`, `$XDG_STATE_HOME/goose/flocks`, `$HOME/.local/state/goose/flocks`, then the system temporary directory (`--node-size`, `--threads`, `--memory-limit`, `--workers`, `--idle-exit`, `-w`, `--scale-out-threshold <SIZE>`, `--max-local-scan <SIZE>`, `--pg-port`). Warm workers handle scans above `--scale-out-threshold` (default `64MiB`); scans above `--max-local-scan` require workers. |
 | `goose flock ls \| status <NAME> \| down <NAME>` | Lists running local Flocks, inspects coordinator/worker health, or drains and stops `<NAME>`. |
 | `goose job ls \| show <REF> \| wait <REF> \| cancel <REF>` | Lists or manages remote jobs (`<REF>` accepts `job_...`, `<connection>:<job_id>`, `@last`, or `@<tag>`; `ls` and `show` accept `--format table\|json` honoring `GOOSE_FORMAT`, `goose.toml` `[client].format`, TTY, and `--agent`; `-v`/`--verbose` includes plans and profiles). Local SQL can also query cached results via `job('<REF>')`. |
 | `goose job result <REF>` | Streams, paginates (`--limit`, `--offset`), or exports (`-o <PATH>`) results for a `SUCCEEDED` job. |
@@ -208,7 +208,7 @@ Serves Model Context Protocol `2025-03-26` (and `2024-11-05`) over `stdin`/`stdo
 
 | `--format` | Output Encoding |
 | --- | --- |
-| `table` | Unicode box grid with type subheaders on a TTY (`--ascii` or piped `stdout` emits ASCII `+---+`; `-x` emits vertical cards). |
+| `table` | Unicode box grid with type subheaders and execution placement (`· local`, `· flock <name> (coordinator)`, `· flock <name> (N workers)`) on a TTY (`--ascii` or piped `stdout` emits ASCII `+---+`; `-x` emits vertical cards with placement). |
 | `markdown` (`md`) | GitHub-flavored Markdown table with right-aligned numeric columns. |
 | `csv` / `tsv` | RFC 4180 CSV or escaped TSV (`NULL` renders as `""` unless overridden via `[client].null_value` or `.nullvalue`). |
 | `json` | JSON envelope `{ query_id, routing_mode, wall_ms, total_rows, columns, rows, sink_summary, encode_report, scratch_id?, profile? }` per statement. |

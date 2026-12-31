@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, TextIO
 
 from .dbapi import NotSupportedError
 from ._params import _SQL_TOKEN, _comment_end, _source_tokens, _tokens, statements as _statements
+from ._stream import _require_optional, _require_pandas_deps
 
 if TYPE_CHECKING:
     from ._stream import QueryResult, SchemaField
@@ -1003,15 +1004,28 @@ class Relation:
 
     def to_arrow(self, *, timeout: float | int | None = None) -> Any:
         """Execute and export as a pyarrow.Table."""
+        _require_optional("pyarrow", "to_arrow()")
         return self.execute(timeout=timeout).to_arrow()
 
     def to_polars(self, *, timeout: float | int | None = None) -> Any:
-        """Execute and export as a polars.DataFrame."""
+        """Execute and export as a polars.DataFrame via Arrow PyCapsule."""
+        _require_optional("polars", "to_polars()")
         return self.execute(timeout=timeout).to_polars()
+
+    def pl(self, *, timeout: float | int | None = None) -> Any:
+        """Execute and export as a polars.DataFrame via Arrow PyCapsule."""
+        _require_optional("polars", "pl()")
+        return self.execute(timeout=timeout).pl()
 
     def to_pandas(self, *, timeout: float | int | None = None, **kwargs: Any) -> Any:
         """Execute and export as a pandas.DataFrame."""
+        _require_pandas_deps("to_pandas()")
         return self.execute(timeout=timeout).to_pandas(**kwargs)
+
+    def df(self, *, timeout: float | int | None = None, **kwargs: Any) -> Any:
+        """Execute and export as a pandas.DataFrame."""
+        _require_pandas_deps("df()")
+        return self.execute(timeout=timeout).df(**kwargs)
 
     def to_pylist(self, *, timeout: float | int | None = None) -> list[dict[str, Any]]:
         """Execute and materialize rows as a list of dictionaries."""
@@ -1023,6 +1037,8 @@ class Relation:
 
     def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:
         """Export an Arrow C Stream PyCapsule for zero-copy consumers (PyArrow, Polars)."""
+        if requested_schema is not None:
+            raise NotImplementedError("Request a schema with SQL casts before exporting the result")
         return self.execute().__arrow_c_stream__(requested_schema)
 
     def _write_sink(

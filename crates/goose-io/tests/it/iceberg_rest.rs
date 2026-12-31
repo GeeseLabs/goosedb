@@ -1051,7 +1051,9 @@ async fn sigv4_renews_rejected_chain_credentials_once() {
         ] {
             let error = client.list_namespaces().await.unwrap_err();
             assert_eq!(error.code, code, "{error}");
-            assert!(error.message.ends_with(reason), "{error}");
+            let expected = format!("Iceberg REST returned {reason} Hint:");
+            assert!(error.message.starts_with(&expected), "{error}");
+            assert!(!error.message.contains("refused"), "{error}");
         }
         let conflict = client
             .commit_table(SALES_EU, "orders", &commit_request())

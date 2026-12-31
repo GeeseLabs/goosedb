@@ -348,6 +348,43 @@ def _width(text: str) -> int:
     return sum(2 if east_asian_width(ch) in {"W", "F"} else 1 for ch in text if not combining(ch))
 
 
+def _require_optional(package: str, method: str):
+    try:
+        return __import__(package)
+    except ImportError as exc:
+        raise ImportError(
+            f"{package} is required for {method}. Install it with: pip install {package}"
+        ) from exc
+
+
+def _require_pandas_deps(method: str):
+    missing: list[str] = []
+    pd = pa = None
+    first_exc: ImportError | None = None
+    try:
+        import pandas as pd
+    except ImportError as exc:
+        missing.append("pandas")
+        first_exc = exc
+    try:
+        import pyarrow as pa
+    except ImportError as exc:
+        missing.append("pyarrow")
+        if first_exc is None:
+            first_exc = exc
+    if missing:
+        if len(missing) == 1:
+            pkg = missing[0]
+            raise ImportError(
+                f"{pkg} is required for {method}. Install it with: pip install {pkg}"
+            ) from first_exc
+        pkgs = " ".join(missing)
+        raise ImportError(
+            f"pandas and pyarrow are required for {method}. Install them with: pip install {pkgs}"
+        ) from first_exc
+    return pd, pa
+
+
 class QueryResult:
     """A single-pass Arrow stream returned by a session query."""
 
@@ -570,21 +607,28 @@ class QueryResult:
         return list(self._cursor)
 
     def to_arrow(self):
-        import pyarrow as pa
+        """Export as a pyarrow.Table via zero-copy Arrow C Stream."""
+        pa = _require_optional("pyarrow", "to_arrow()")
         return pa.RecordBatchReader.from_stream(self).read_all()
 
-    def to_polars(self):
-        import polars as pl
+    def _to_polars(self, method: str):
+        pl = _require_optional("polars", method)
         frame = pl.from_arrow(self)
         if isinstance(frame, pl.Series):
             return frame.struct.unnest()
         return frame
 
-    def to_pandas(self, **kwargs):
-        import pandas as pd
-        import pyarrow as pa
+    def to_polars(self):
+        """Export as a polars.DataFrame via zero-copy Arrow PyCapsule."""
+        return self._to_polars("to_polars()")
 
-        table = self.to_arrow()
+    def pl(self):
+        """Export as a polars.DataFrame via zero-copy Arrow PyCapsule."""
+        return self._to_polars("pl()")
+
+    def _to_pandas(self, method: str, **kwargs):
+        pd, pa = _require_pandas_deps(method)
+        table = pa.RecordBatchReader.from_stream(self).read_all()
         if "types_mapper" in kwargs:
             return table.to_pandas(**kwargs)
 
@@ -603,6 +647,14 @@ class QueryResult:
         for i, dtype in dense:
             frame.isetitem(i, frame.iloc[:, i].to_numpy(dtype=dtype))
         return frame
+
+    def to_pandas(self, **kwargs):
+        """Export as a pandas.DataFrame (requires optional pandas and pyarrow)."""
+        return self._to_pandas("to_pandas()", **kwargs)
+
+    def df(self, **kwargs):
+        """Export as a pandas.DataFrame (requires optional pandas and pyarrow)."""
+        return self._to_pandas("df()", **kwargs)
 
     def _mapping_keys(self):
         # Reserve even later aliases, matching the coordinator's NDJSON keys.

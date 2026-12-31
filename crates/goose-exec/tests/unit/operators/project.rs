@@ -388,6 +388,107 @@ fn dense_integer_projection_keeps_shared_temporaries_in_registers() {
 }
 
 #[test]
+fn dense_bigint_comparisons_preserve_nulls_and_fit_the_bitmap_budget() {
+    use ScalarValue::Int64;
+    use ScalarValue::Null;
+
+    let _guard = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_EXEC_PRIMITIVES", "1")
+        .build()
+        .enter();
+    let schema = Schema::from_fields(["x", "y"].map(|name| Field::nullable(name, DataType::Int64)));
+    let n = 4096;
+    let column =
+        |pattern: [ScalarValue; 4]| pattern.into_iter().cycle().take(n).collect::<Vec<_>>();
+    let null = Null(DataType::Int64);
+    let input = goose_test_kit::fixtures::row_batch(
+        &schema,
+        &[
+            column([
+                Int64(i64::MIN),
+                Int64(10),
+                null.clone(),
+                Int64(i64::MAX - 1),
+            ]),
+            column([Int64(0), Int64(10), Int64(1), null.clone()]),
+        ],
+    );
+    let selected = input
+        .clone()
+        .with_selection(SelectivityVector::from_sorted_u32_indices(
+            n,
+            &[0, 63, 65, 66],
+        ));
+    let output = Arc::new(Schema::from_fields([Field::nullable(
+        "result",
+        DataType::Boolean,
+    )]));
+    let less = [Some(true), Some(false), None, None];
+    let greater_or_equal = [Some(false), Some(true), None, None];
+    for (expr, prefer_columns, expected) in [
+        (col("x").neq(col("y")), true, less),
+        (col("x").lt(col("y")), true, less),
+        (
+            col("x").lte(col("y")),
+            true,
+            [Some(true), Some(true), None, None],
+        ),
+        (
+            col("x").gt(col("y")),
+            true,
+            [Some(false), Some(false), None, None],
+        ),
+        (col("x").gte(col("y")), true, greater_or_equal),
+        (
+            col("x").eq(lit(10i64)),
+            true,
+            [Some(false), Some(true), None, Some(false)],
+        ),
+        ((col("x") + lit(1i64)).lt(col("y")), false, less),
+        (col("x").eq(lit(null)), false, [None; 4]),
+    ] {
+        let op = ProjectOp::new_compiled(
+            vec![expr],
+            &schema,
+            output.clone(),
+            OperatorMetrics::new_arc(),
+        );
+        assert_eq!(prefers_whole_columns(&op, &input), Some(prefer_columns));
+        assert_eq!(prefers_whole_columns(&op, &selected), Some(false));
+        let check = |batch: &RowVector| {
+            let out = op.process(batch.clone()).unwrap();
+            assert_eq!(out.selection, batch.selection);
+            for row in batch.active_indices() {
+                assert_eq!(
+                    out.column(0).get_scalar(row),
+                    expected[row % 4].map_or(Null(DataType::Boolean), ScalarValue::Boolean)
+                );
+            }
+        };
+        check(&input);
+        check(&selected);
+        // Just the values and validity bitmaps fit. The column evaluator's
+        // allocation tracking can require a retry with the lane projection.
+        let bytes = 2 * goose_vector::FlatVector::values_buffer_bytes(&DataType::Boolean, n);
+        let pool = goose_exec::MemoryPool::new(bytes);
+        let scope = goose_vector::eval_memory::EvalMemoryScope::enter(pool.clone());
+        check(&input);
+        drop(scope);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    let aliases = ProjectOp::new_compiled(
+        vec![col("x").lt(col("y")); 2],
+        &schema,
+        Arc::new(Schema::from_fields(
+            ["a", "b"].map(|name| Field::nullable(name, DataType::Boolean)),
+        )),
+        OperatorMetrics::new_arc(),
+    );
+    assert_eq!(prefers_whole_columns(&aliases, &input), Some(false));
+}
+
+#[test]
 fn true_division_rounds_wide_integers_only_once() {
     let _guard = goose_ir::GlobalContext::isolated()
         .env("GOOSE_EXEC_PRIMITIVES", "1")

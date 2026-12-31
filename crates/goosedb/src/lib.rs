@@ -14,34 +14,26 @@
 
 //! Minimal embedded Rust facade for GooseDB.
 //!
-//! The crate root exposes only the seven core embedding types:
+//! The crate root exposes the core embedding types:
 //!
 //! - [`Database`] and [`DatabaseOptions`]
 //! - [`Session`] and [`SessionOptions`]
-//! - [`QueryStream`]
+//! - [`Query`], [`QueryStream`], [`Row`], and [`IntoParam`]
 //! - [`ExecutionProgressSnapshot`]
 //! - [`Error`] (and convenience alias [`Result`])
 //!
-//! Supporting parameter, batch, schema, error-code, and Arrow C Stream types live under
-//! [`types`] so embedders only need to depend on `goosedb`.
+//! Supporting value, extraction, parameter-collection, schema, error-code, and Arrow C Stream
+//! types live under [`types`] so embedders only need to depend on `goosedb`.
 //!
 //! # Quick start
 //!
 //! ```rust
 //! use goosedb::Database;
-//! use goosedb::DatabaseOptions;
-//! use goosedb::SessionOptions;
-//! use goosedb::types::ScalarValue;
 //!
 //! # fn main() -> goosedb::Result<()> {
-//! let db = Database::open(":memory:", DatabaseOptions::default())?;
-//! let session = db.session(SessionOptions::default())?;
-//! let mut stream = session.query(
-//!     "SELECT $answer AS answer",
-//!     &[("answer", ScalarValue::Int64(42))],
-//! )?;
-//! let batch = stream.next_batch()?.expect("one result batch");
-//! assert_eq!(batch.active_rows(), 1);
+//! let db = Database::in_memory()?;
+//! let answer: i64 = db.sql("SELECT $x + 1").bind("x", 41_i64).scalar()?;
+//! assert_eq!(answer, 42);
 //! # Ok(())
 //! # }
 //! ```
@@ -50,18 +42,24 @@ pub use goose_dataframe::DataFrameError as Error;
 pub use goose_dataframe::Database;
 pub use goose_dataframe::DatabaseOptions;
 pub use goose_dataframe::ExecutionProgressSnapshot;
+pub use goose_dataframe::IntoParam;
+pub use goose_dataframe::Query;
 pub use goose_dataframe::QueryStream;
+pub use goose_dataframe::Row;
 pub use goose_dataframe::Session;
 pub use goose_dataframe::SessionOptions;
 
 /// Convenience result alias for embedded GooseDB operations.
 pub type Result<T> = exn::Result<T, Error>;
 
-/// Supporting value, schema, error-code, and Arrow C Stream types used by [`Database`],
-/// [`Session`], and [`QueryStream`] signatures.
+/// Supporting value, schema, error-code, extraction, and Arrow C Stream types used by
+/// [`Database`], [`Session`], [`Query`], [`QueryStream`], and [`Row`] signatures.
 pub mod types {
     pub use exn::Exn;
+    pub use goose_dataframe::FromScalar;
+    pub use goose_dataframe::IntoParams;
     pub use goose_dataframe::QueryCancelHandle;
+    pub use goose_dataframe::RowIndex;
     pub use goose_dataframe::internal::ArrowArray;
     pub use goose_dataframe::internal::ArrowArrayStream;
     pub use goose_dataframe::internal::ArrowSchema;

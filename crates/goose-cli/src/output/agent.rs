@@ -170,7 +170,7 @@ pub(crate) fn write_agent_cost_summary(
     if spilled_bytes > 0 {
         write!(err, " spilled_bytes={}", bytes(spilled_bytes))?;
     }
-    writeln!(err)
+    writeln!(err, " placement={}", res.placement)
 }
 
 pub(crate) fn truncate_agent_value(value: serde_json::Value) -> (serde_json::Value, bool) {

@@ -18,6 +18,7 @@ use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_vector::AlignedBuffer;
+use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
@@ -42,7 +43,7 @@ fn map_aligned_buffer<S: Copy, D: Copy + Default + Send + Sync + 'static>(
     mb.freeze()
 }
 
-fn emit_count_col(counts: &[u64], collapse_constant: bool) -> Vector {
+pub(crate) fn emit_count_col(counts: &[u64], collapse_constant: bool) -> Vector {
     if collapse_constant
         && let Some(&first) = counts.first()
         && counts[1..].iter().all(|&c| c == first)
@@ -55,10 +56,10 @@ fn emit_count_col(counts: &[u64], collapse_constant: bool) -> Vector {
     })
 }
 
-fn try_map_valid_buffer<D: Copy + Default + Send + Sync + 'static>(
-    sums: &[i128],
+fn try_map_valid_buffer<S: Copy, D: Copy + Default + Send + Sync + 'static>(
+    sums: &[S],
     flags: &[u8],
-    convert: impl Fn(i128) -> Result<D, ExecError>,
+    convert: impl Fn(S) -> Result<D, ExecError>,
 ) -> exn::Result<AlignedBuffer<D>, ExecError> {
     let mut values = MutableBuffer::with_capacity(sums.len());
     for (&sum, &flag) in sums.iter().zip(flags) {
@@ -69,6 +70,80 @@ fn try_map_valid_buffer<D: Copy + Default + Send + Sync + 'static>(
         });
     }
     Ok(values.freeze())
+}
+
+/// Signed SUM and integer AVG store the same pair of BIGINT limbs.
+/// A constant high word is valid only when every row has a value.
+fn integer_limbs<S: Copy>(
+    sums: &[S],
+    nulls: Option<Bitmap>,
+    value: impl Fn(S) -> i128 + Copy,
+) -> [Vector; 2] {
+    let high = |s| (value(s) >> 64) as i64;
+    let upper = if nulls.is_none()
+        && let Some((&first, rest)) = sums.split_first()
+        && rest.iter().all(|&s| high(s) == high(first))
+    {
+        Vector::new_constant(ScalarValue::Int64(high(first)), sums.len())
+    } else {
+        Vector::Flat(FlatVector::Int64 {
+            values: map_aligned_buffer(sums, high),
+            nulls: nulls.clone(),
+        })
+    };
+    let lower = Vector::Flat(FlatVector::Int64 {
+        values: map_aligned_buffer(sums, |s| value(s) as i64),
+        nulls,
+    });
+    [lower, upper]
+}
+
+pub(crate) fn emit_int_avg_partial<S: Copy>(
+    sums: &[S],
+    counts: &[u64],
+    value: impl Fn(S) -> i128 + Copy,
+) -> Vec<Vector> {
+    let [lo, hi] = integer_limbs(sums, None, value);
+    vec![lo, hi, emit_count_col(counts, true)]
+}
+
+pub(crate) fn emit_integer_sum<S: Copy>(
+    sums: &[S],
+    flags: &[u8],
+    output_type: &DataType,
+    signed_partial: bool,
+    value: impl Fn(S) -> i128 + Copy,
+) -> exn::Result<Vec<Vector>, ExecError> {
+    let nulls = build_validity_from_flags(flags);
+    if signed_partial {
+        return Ok(Vec::from(integer_limbs(sums, nulls, value)));
+    }
+    let flat = match output_type {
+        DataType::UInt64 => {
+            let mut values = MutableBuffer::with_capacity(sums.len());
+            for &sum in sums {
+                values.push(
+                    u64::try_from(value(sum))
+                        .map_err(|_| ExecError::overflow("Unsigned SUM overflow"))?,
+                );
+            }
+            FlatVector::UInt64 {
+                values: values.freeze(),
+                nulls,
+            }
+        }
+        DataType::Int32 => FlatVector::Int32 {
+            values: try_map_valid_buffer(sums, flags, |sum| {
+                i32::try_from(value(sum)).map_err(|_| ExecError::overflow("Integer SUM overflow"))
+            })?,
+            nulls,
+        },
+        _ => FlatVector::Int64 {
+            values: try_map_valid_buffer(sums, flags, |sum| finish_signed_sum(value(sum)))?,
+            nulls,
+        },
+    };
+    Ok(vec![Vector::Flat(flat)])
 }
 
 impl TypedAccCol {
@@ -85,61 +160,13 @@ impl TypedAccCol {
                 &counts[start..end],
                 mode == HashAggMode::Partial,
             )]),
-            Self::SumI64 { sums, has_val } => {
-                let flags = &has_val[start..end];
-                let sums = &sums[start..end];
-                let nulls = build_validity_from_flags(flags);
-                if mode == HashAggMode::Partial && spec.has_signed_sum_state() {
-                    let high = nulls
-                        .is_none()
-                        .then(|| sums.first().map(|&first| (first >> 64) as i64))
-                        .flatten()
-                        .filter(|&first_hi| sums[1..].iter().all(|&s| (s >> 64) as i64 == first_hi))
-                        .map(|first_hi| {
-                            Vector::new_constant(ScalarValue::Int64(first_hi), sums.len())
-                        })
-                        .unwrap_or_else(|| {
-                            Vector::Flat(FlatVector::Int64 {
-                                values: map_aligned_buffer(sums, |sum| (sum >> 64) as i64),
-                                nulls: nulls.clone(),
-                            })
-                        });
-                    return Ok(vec![
-                        Vector::Flat(FlatVector::Int64 {
-                            values: map_aligned_buffer(sums, |sum| sum as i64),
-                            nulls,
-                        }),
-                        high,
-                    ]);
-                }
-                let flat = match spec.output_type {
-                    DataType::UInt64 => {
-                        let mut values = MutableBuffer::with_capacity(len);
-                        for &sum in sums {
-                            values.push(
-                                u64::try_from(sum)
-                                    .map_err(|_| ExecError::overflow("Unsigned SUM overflow"))?,
-                            );
-                        }
-                        FlatVector::UInt64 {
-                            values: values.freeze(),
-                            nulls,
-                        }
-                    }
-                    DataType::Int32 => FlatVector::Int32 {
-                        values: try_map_valid_buffer(sums, flags, |sum| {
-                            i32::try_from(sum)
-                                .map_err(|_| ExecError::overflow("Integer SUM overflow"))
-                        })?,
-                        nulls,
-                    },
-                    _ => FlatVector::Int64 {
-                        values: try_map_valid_buffer(sums, flags, finish_signed_sum)?,
-                        nulls,
-                    },
-                };
-                Ok(vec![Vector::Flat(flat)])
-            }
+            Self::SumI64 { sums, has_val } => emit_integer_sum(
+                &sums[start..end],
+                &has_val[start..end],
+                &spec.output_type,
+                mode == HashAggMode::Partial && spec.has_signed_sum_state(),
+                |sum| sum,
+            ),
             Self::SumF64 { sums, has_val } => Ok(vec![Vector::Flat(FlatVector::Float64 {
                 values: AlignedBuffer::from_slice(&sums[start..end]),
                 nulls: build_validity_from_flags(&has_val[start..end]),

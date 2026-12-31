@@ -205,6 +205,20 @@ pub(crate) fn lookup_live_admin(
     Some((record.endpoint, record.admin_token_file))
 }
 
+/// Returns the name of the local Flock whose recorded endpoint is `endpoint`, if any.
+pub(crate) fn name_for_endpoint(ctx: &goose_ir::GlobalContext, endpoint: &str) -> Option<String> {
+    let endpoint = endpoint.trim_end_matches('/');
+    fs::read_dir(flocks_root(ctx))
+        .ok()?
+        .flatten()
+        .find_map(|entry| {
+            let name = entry.file_name().to_str()?.to_owned();
+            let raw = fs::read_to_string(flock_dir(ctx, &name).join("state.json")).ok()?;
+            let record: FlockRecord = serde_json::from_str(&raw).ok()?;
+            (record.endpoint.trim_end_matches('/') == endpoint).then_some(name)
+        })
+}
+
 fn wants_json(format: Option<TableJsonFormat>) -> bool {
     matches!(format, Some(TableJsonFormat::Json))
 }
@@ -238,6 +252,8 @@ pub(crate) async fn handle_command(
             idle_exit,
             workspace,
             watch,
+            scale_out_threshold,
+            max_local_scan,
             pg_port,
             format,
         } => {
@@ -252,6 +268,8 @@ pub(crate) async fn handle_command(
                     idle_secs: idle_exit.as_secs(),
                     workspace,
                     watch,
+                    scale_out_threshold,
+                    max_local_scan,
                     pg_port,
                     json: wants_json(format),
                 },
@@ -275,6 +293,8 @@ pub(crate) async fn handle_command(
             state_dir,
             workspace,
             watch,
+            scale_out_threshold_bytes,
+            max_local_scan_bytes,
             pg_port,
         } => {
             serve_internal(
@@ -289,6 +309,8 @@ pub(crate) async fn handle_command(
                     state_dir,
                     workspace,
                     watch,
+                    scale_out_threshold_bytes,
+                    max_local_scan_bytes,
                     pg_port,
                     console,
                 },
@@ -307,6 +329,8 @@ struct StartFlockArgs {
     idle_secs: u64,
     workspace: Option<String>,
     watch: bool,
+    scale_out_threshold: Option<ByteSize>,
+    max_local_scan: Option<ByteSize>,
     pg_port: Option<u16>,
     json: bool,
 }
@@ -324,11 +348,22 @@ async fn start_flock(
         idle_secs,
         workspace,
         watch,
+        scale_out_threshold,
+        max_local_scan,
         pg_port,
         json,
     } = args;
     validate_name(&name)?;
     let spec = LocalFlockSpec::resolve(ctx, profile.as_deref(), threads, memory_limit, workers)?;
+    let pool_defaults = goose_control::PoolConfig::default();
+    let pool_check = goose_control::PoolConfig {
+        scale_out_threshold_bytes: scale_out_threshold
+            .map(ByteSize::as_u64)
+            .unwrap_or(pool_defaults.scale_out_threshold_bytes),
+        max_local_scan_bytes: max_local_scan.map(ByteSize::as_u64),
+        ..pool_defaults
+    };
+    pool_check.validate().map_err(CliError::from_control)?;
     let _lock = lock_flock(ctx, &name)?;
     if read_live_record(ctx, &name).is_some() {
         exn::bail!(CliError::invalid_arg(format!(
@@ -368,6 +403,12 @@ async fn start_flock(
     }
     if watch {
         cmd.arg("--watch");
+    }
+    if let Some(size) = scale_out_threshold {
+        cmd.args(["--scale-out-threshold-bytes", &size.as_u64().to_string()]);
+    }
+    if let Some(size) = max_local_scan {
+        cmd.args(["--max-local-scan-bytes", &size.as_u64().to_string()]);
     }
     if let Some(port) = pg_port {
         cmd.args(["--pg-port", &port.to_string()]);
@@ -668,6 +709,8 @@ struct ServeFlockArgs {
     state_dir: PathBuf,
     workspace: Option<String>,
     watch: bool,
+    scale_out_threshold_bytes: Option<u64>,
+    max_local_scan_bytes: Option<u64>,
     pg_port: Option<u16>,
     console: ConsoleLog,
 }
@@ -709,6 +752,8 @@ async fn serve_internal_inner(
         state_dir,
         workspace: workspace_path,
         watch: watch_enabled,
+        scale_out_threshold_bytes,
+        max_local_scan_bytes,
         pg_port,
         console,
     } = args;
@@ -759,9 +804,20 @@ async fn serve_internal_inner(
     let spill_dir = scratch_dir.join("spill");
     create_private_dir(&spill_dir)?;
 
+    let pool_defaults = goose_control::PoolConfig::default();
+    let scale_out_threshold_bytes =
+        scale_out_threshold_bytes.unwrap_or(pool_defaults.scale_out_threshold_bytes);
+    let pool_cfg = goose_control::PoolConfig {
+        scale_out_threshold_bytes,
+        max_local_scan_bytes,
+        ..pool_defaults
+    };
+    pool_cfg.validate().map_err(CliError::from_control)?;
+
     let control = ControlPlane::new(goose_control::ControlPlaneConfig {
         num_threads: limits.threads,
         memory_limit_bytes: limits.memory_bytes,
+        scale_out_threshold_bytes,
         spill_dir: Some(spill_dir.clone()),
         pg_port,
         ..Default::default()
@@ -826,7 +882,7 @@ async fn serve_internal_inner(
     };
     let _pool = control
         .cluster
-        .start_pool(goose_control::PoolConfig::default())
+        .start_pool(pool_cfg)
         .map_err(CliError::from_control)?;
     if worker_count > 0 {
         local_workers

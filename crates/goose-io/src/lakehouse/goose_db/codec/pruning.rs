@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_format::paged::PageEntry;
+use goose_format::paged::PageMinMax;
+use goose_format::schema::micros_to_nanos;
+use goose_format::schema::micros_to_nanos_i128;
 use goose_function::predicate::EarlyPredicate;
 use goose_function::predicate::sparse_keys_exclude;
 use goose_ir::BinaryOp;
@@ -21,11 +25,7 @@ use goose_vector::IntFilterWidth;
 use goose_vector::RuntimeFilter;
 use goose_vector::RuntimeFilterKind;
 
-use crate::fsst::literal_like_prefix;
-use crate::paged::index::PageEntry;
-use crate::paged::index::PageMinMax;
-use crate::schema::micros_to_nanos;
-use crate::schema::micros_to_nanos_i128;
+use crate::goose_db::codec::fsst::literal_like_prefix;
 
 #[inline]
 fn scalar_as_i64(s: &ScalarValue, data_type: &DataType) -> Option<i64> {
