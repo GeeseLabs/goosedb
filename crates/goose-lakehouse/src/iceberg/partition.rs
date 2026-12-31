@@ -27,7 +27,6 @@ pub(crate) const MICROS_PER_HOUR: i64 = 3_600_000_000;
 
 fn to_spec_transform(transform: PartitionTransform) -> Option<SpecTransform> {
     match transform {
-        PartitionTransform::Identity => Some(SpecTransform::Identity),
         PartitionTransform::Year => Some(SpecTransform::Year),
         PartitionTransform::Month => Some(SpecTransform::Month),
         PartitionTransform::Day => Some(SpecTransform::Day),
@@ -56,13 +55,13 @@ pub fn transform_value(
     transform: PartitionTransform,
     value: ScalarValue,
 ) -> exn::Result<ScalarValue, IoError> {
-    if transform == PartitionTransform::Identity {
-        return Ok(value);
-    }
     if let ScalarValue::Null(dt) = value {
         return Ok(ScalarValue::Null(
             transform.result_type(&dt).map_err(IoError::from)?,
         ));
+    }
+    if transform == PartitionTransform::Identity {
+        return Ok(value);
     }
     let invalid = || {
         IoError::invalid_sql(format!(
