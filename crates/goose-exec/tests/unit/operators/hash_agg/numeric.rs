@@ -873,6 +873,7 @@ fn fused_agg_requires_initial_reservation() {
                 sink.ingest(batch.clone(), None).unwrap();
                 assert_eq!(pool.reserved_bytes(), total);
                 let outcome = sink.finish().unwrap();
+                assert!(matches!(&outcome, AggregateOutcome::Primitive(..)));
                 assert_eq!(pool.reserved_bytes(), state);
                 drop(outcome);
             }
@@ -1472,8 +1473,8 @@ fn fused_agg_reports_expression_errors_before_charging_for_migration() {
         goose_ir::BinaryOp::IntDiv,
         goose_ir::col_ref(schema.field(0)),
     );
-    // COUNT(*) adds state without adding registers. The ordinary partial table
-    // must still exceed the budget after the driver releases the register file.
+    // COUNT(*) adds state without adding registers. A second live copy
+    // cannot fit even after the driver releases the register file.
     let mut aggregates = vec![goose_ir::count_star(); 128];
     aggregates.push(sum(arg));
     let agg = single_aggregate(&schema, vec![], &aggregates);
@@ -1487,28 +1488,159 @@ fn fused_agg_reports_expression_errors_before_charging_for_migration() {
                 129,
                 &(0..129).step_by(2).collect::<Vec<_>>(),
             ));
-    for (changed_layout, divisor, expected) in [
-        (false, 0, goose_ir::ErrorCode::DivisionByZero),
-        (true, 0, goose_ir::ErrorCode::DivisionByZero),
-        (true, 1, goose_ir::ErrorCode::MemoryLimitExceeded),
-    ] {
+    for (changed_layout, divisor) in [(false, 0), (true, 0), (true, 1)] {
         let pool = goose_exec::MemoryPool::new(bytes);
         let mut sink = agg.fused_sink(&schema, pool.clone()).unwrap();
         let input = if changed_layout {
-            // The ID for x moved to slot 1. Reusing slot 0 would hide division by zero.
+            // Reusing slot 0 would hide division by zero or add 0 to the running sum.
             sink.ingest(batch.slice(0, 128), None).unwrap();
             let swapped = Schema::from_fields([schema.field(1).clone(), schema.field(0).clone()]);
             goose_test_kit::fixtures::row_batch(
                 &swapped,
-                &[vec![1i64.into()], vec![ScalarValue::Int64(divisor)]],
+                &[vec![2i64.into()], vec![ScalarValue::Int64(divisor)]],
             )
         } else {
             batch.clone()
         };
-        let error = sink.ingest(input, None).unwrap_err();
-        assert_eq!(error.code, expected);
-        drop(sink);
+        let result = sink.ingest(input, None);
+        if divisor == 0 {
+            assert_eq!(
+                result.unwrap_err().code,
+                goose_ir::ErrorCode::DivisionByZero
+            );
+            drop(sink);
+        } else {
+            result.unwrap();
+            let (state, charge) = sink.finish_ordinary().unwrap();
+            assert!(state.has_groups());
+            assert_eq!(pool.reserved_bytes(), plan.accumulator_bytes(1));
+            let output = agg.finalize_parallel(vec![state], 1, 1024).unwrap();
+            assert_eq!(
+                goose_test_kit::fixtures::batches_to_rows(&output),
+                [vec![ScalarValue::Int64(65); aggregates.len()]]
+            );
+            drop(charge);
+        }
         assert_eq!(pool.reserved_bytes(), 0);
+    }
+}
+
+#[test]
+fn mixed_global_drivers_preserve_reduction_order_and_empty_results() {
+    use goose_test_kit::fixtures::batches_to_rows;
+    use goose_test_kit::fixtures::row_batch;
+
+    let schema =
+        Schema::from_fields(["x", "other"].map(|name| Field::new(name, DataType::Float64, false)))
+            .with_global_ids();
+    let agg = single_aggregate(
+        &schema,
+        vec![],
+        &[count_star(), sum(col_ref(schema.field(0)))],
+    );
+    let swapped = Schema::from_fields([schema.field(1).clone(), schema.field(0).clone()]);
+    let lane = |x| row_batch(&schema, &[vec![ScalarValue::Float64(x)], vec![0.0.into()]]);
+    let ordinary = row_batch(&swapped, &[vec![0.0.into()], vec![1.0.into()]]);
+    let empty = RowVector::empty(Arc::new(schema.clone()));
+    // With this fixed merge order, the first +1 rounds away at 2^53.
+    // Combining the two drivers of either kind first would yield 2.
+    let big = 9_007_199_254_740_992.0;
+    let config = goose_exec::ExecutionConfig::default().with_num_drivers(4);
+    let catalog = Default::default();
+    let ctx = goose_exec::ExecutionContext::local(&config, &catalog);
+    for (inputs, count, sum) in [
+        (
+            vec![lane(big), ordinary.clone(), lane(-big), ordinary],
+            4,
+            ScalarValue::Float64(1.0),
+        ),
+        (
+            vec![empty.clone(), empty],
+            0,
+            ScalarValue::Null(DataType::Float64),
+        ),
+    ] {
+        let output = agg.fused_merge(inputs, &ctx).unwrap();
+        assert_eq!(
+            batches_to_rows(&output),
+            [vec![ScalarValue::Int64(count), sum]]
+        );
+    }
+}
+
+#[test]
+fn idle_global_drivers_do_not_reorder_distinct_floats() {
+    use goose_test_kit::fixtures::batches_to_rows;
+    use goose_test_kit::fixtures::row_batch;
+
+    let schema = Schema::from_fields([Field::new("x", DataType::Float64, false)]);
+    let x = col_ref(schema.field(0));
+    let mut exprs = [sum(x.clone()), avg(x)];
+    for expr in &mut exprs {
+        let Expr::Aggregate { distinct, .. } = expr else {
+            unreachable!()
+        };
+        *distinct = true;
+    }
+    let agg = single_aggregate(&schema, vec![], &exprs);
+    let batch = |values: &[f64]| {
+        row_batch(
+            &schema,
+            &[values.iter().copied().map(ScalarValue::Float64).collect()],
+        )
+    };
+    let last = batch(&[1.0, 3.0]);
+    // Adding 1 at 2^53 rounds it away. The last driver repeats that value
+    // and contributes only 3, whether the idle driver comes first or second.
+    let big = 9_007_199_254_740_992.0;
+    for (values, total) in [([big, 1.0, -big], 3.0), ([big, -big, 1.0], 4.0)] {
+        let first = batch(&values);
+        for slot in [0, 1] {
+            let mut states: Vec<_> = (0..3).map(|_| agg.new_driver_state()).collect();
+            agg.ingest_batch(&mut states[slot], &first).unwrap();
+            agg.ingest_batch(&mut states[2], &last).unwrap();
+            let output = agg.finalize_parallel(states, 3, 1024).unwrap();
+            assert_eq!(
+                batches_to_rows(&output),
+                [vec![
+                    ScalarValue::Float64(total),
+                    ScalarValue::Float64(total / 4.0)
+                ]]
+            );
+        }
+    }
+}
+
+#[test]
+fn global_output_spills_only_under_pressure() {
+    use goose_exec::test_utils::fault::FailAfterNBytes;
+    use goose_exec::test_utils::memory_pool::estimate_batches_bytes;
+    use goose_vector::SpillRuntime;
+
+    let schema = Schema::from_fields([Field::new("x", DataType::Int64, false)]);
+    let counts = vec![count_star(); 32];
+    let agg = single_aggregate(&schema, vec![], &counts);
+    let batch = goose_test_kit::fixtures::row_batch(&schema, &[vec![1i64.into()]]);
+    let config = goose_exec::ExecutionConfig::default().with_num_drivers(1);
+    let catalog = Default::default();
+    let ctx = goose_exec::ExecutionContext::local(&config, &catalog);
+    let reference = agg.fused_merge(vec![batch.clone()], &ctx).unwrap();
+    let bytes = estimate_batches_bytes(&reference);
+    // One wide row exceeds a quarter of either pool. Only the smaller pool
+    // lacks downstream headroom after the driver state has been released.
+    for (limit, spill) in [(bytes * 3, false), (bytes * 3 / 2, true)] {
+        let budget = FailAfterNBytes::new(limit);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
+        let ctx = ctx
+            .clone()
+            .with_memory_pool(budget.pool())
+            .with_spill_runtime(disk.clone());
+        let out = agg.fused_merge(vec![batch.clone()], &ctx).unwrap();
+        assert_eq!(out[0].get_row(0), vec![ScalarValue::Int64(1); counts.len()]);
+        assert_eq!(disk.files_created() > 0, spill);
+        drop((out, ctx));
+        budget.assert_clean();
     }
 }
 

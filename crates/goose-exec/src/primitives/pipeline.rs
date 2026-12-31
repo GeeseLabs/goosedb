@@ -44,6 +44,7 @@ use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
 use crate::operators::hash_agg::AggSpec;
+use crate::operators::hash_agg::DriverAggState;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_agg::Ingest;
@@ -392,6 +393,18 @@ impl PartialChunks {
 }
 
 impl PrimitiveMode {
+    /// Global aggregation already owns the ordinary columns, including the
+    /// initial group for a driver that has not seen any active rows.
+    pub(crate) fn into_global(self) -> DriverAggState {
+        let Self::Global { accs, has_rows } = self else {
+            unreachable!("packed groups require their key table")
+        };
+        DriverAggState::Global {
+            accs: accs.columns,
+            has_rows,
+        }
+    }
+
     fn num_groups(&self) -> usize {
         match self {
             Self::Global { has_rows, .. } => usize::from(*has_rows),
@@ -666,6 +679,13 @@ impl DriverStateKind {
         inner
     }
 
+    fn take_primitive(&mut self) -> PrimitiveDriverInner {
+        let Self::Primitive(inner) = std::mem::replace(self, Self::Evicted) else {
+            unreachable!()
+        };
+        inner
+    }
+
     /// Serialize from the packed table while its charge is still live. A write
     /// can fail after publishing frames, so a failed eviction cannot be retried.
     #[cold]
@@ -677,14 +697,11 @@ impl DriverStateKind {
         check: CheckCancelled<'_>,
         after: AfterSpill<'_, '_>,
     ) -> exn::Result<(), ExecError> {
-        let Self::Primitive(inner) = std::mem::replace(self, Self::Evicted) else {
-            unreachable!()
-        };
         let PrimitiveDriverInner {
             mut mode,
             regs,
             register_charge,
-        } = inner;
+        } = self.take_primitive();
         drop(regs);
         debug_assert!(mode.has_groups());
         // A local retry still owns its working set. Lend the retired index and
@@ -1015,14 +1032,8 @@ impl AggregateDriver {
             }
         }
 
-        // Serializing existing groups or reserving memory for them can mask a SQL
-        // error in the remainder. Validate it once before migration, even when
-        // admission or key packing stopped the tile before argument evaluation.
-        if matches!(&self.state, DriverStateKind::Primitive(inner) if inner.mode.has_groups()) {
-            self.exec.prepare_ingest_values(&batch, false)?;
-        }
         let edges = plan.tail_steps.len() + 1;
-        self.transition_to_fallback(check)?;
+        self.transition_to_fallback(&batch, check)?;
         self.ingest_ordinary(&batch, flow_bytes)?;
         Ok(edges)
     }
@@ -1042,10 +1053,31 @@ impl AggregateDriver {
     }
 
     /// Only a change of input representation needs the ordinary evaluator.
-    fn transition_to_fallback(&mut self, check: CheckCancelled<'_>) -> exn::Result<(), ExecError> {
-        self.check_poison()?;
-        if matches!(self.state, DriverStateKind::Ordinary(_)) {
-            return Ok(());
+    fn transition_to_fallback(
+        &mut self,
+        batch: &RowVector,
+        check: CheckCancelled<'_>,
+    ) -> exn::Result<(), ExecError> {
+        match &self.state {
+            DriverStateKind::Ordinary(_) | DriverStateKind::Failed(_) => {
+                return self.check_poison();
+            }
+            DriverStateKind::Primitive(inner)
+                if matches!(inner.mode, PrimitiveMode::Global { .. }) =>
+            {
+                check().inspect_err(|error| self.fail(error))?;
+                // Drop the registers and keep the accumulated columns and their charge.
+                let mode = self.state.take_primitive().into_mode();
+                debug_assert_eq!(self.reservation.bytes(), mode.approx_memory_bytes());
+                self.state = DriverStateKind::Ordinary(mode.into_global());
+                return Ok(());
+            }
+            DriverStateKind::Primitive(inner) if inner.mode.has_groups() => {
+                // Check the remaining arguments before a key migration can mask
+                // their SQL errors with a scratch reservation failure.
+                self.exec.prepare_ingest_values(batch, false)?;
+            }
+            DriverStateKind::Primitive(_) | DriverStateKind::Evicted => {}
         }
         let mut target = Self::ordinary(
             Arc::clone(&self.exec),

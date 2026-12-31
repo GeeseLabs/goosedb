@@ -25,7 +25,6 @@ use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::adaptive::AdaptiveState;
 use crate::operators::hash_agg::adaptive::DriverAggState;
 use crate::operators::hash_agg::shared;
-use crate::operators::hash_agg::slot::ColumnarAccs;
 
 impl HashAggExec {
     pub fn finalize_parallel(
@@ -127,15 +126,25 @@ impl HashAggExec {
         spill: Option<&crate::operators::hash_agg::spill::AggSpillCoordinator>,
     ) -> exn::Result<Vec<RowVector>, ExecError> {
         if self.group_exprs.is_empty() {
-            let mut merged = ColumnarAccs::new(Arc::clone(&self.agg_specs));
-            merged.push_group();
-            for st in driver_states {
-                let DriverAggState::Global { accs, .. } = st else {
-                    unreachable!()
-                };
+            // Merging a DISTINCT set into an idle driver would replay the first
+            // input in hash order. Keep one initialized row even if all are idle.
+            let first = driver_states
+                .iter()
+                .position(DriverAggState::has_groups)
+                .unwrap_or(0);
+            let columns = |state| match state {
+                DriverAggState::Global { accs, .. } => accs,
+                _ => unreachable!("expected global aggregate state"),
+            };
+            let mut drivers = driver_states.into_iter().skip(first);
+            let mut merged = columns(drivers.next().unwrap_or_else(|| self.new_driver_state()));
+            for accs in drivers.filter(DriverAggState::has_groups).map(columns) {
                 merged.merge_group_from(0, &accs, 0);
             }
             let cols = merged.emit_columns(0, 1, self.mode.clone())?;
+            // The output sink charges its own batch after the driver buffers retire.
+            drop(merged);
+            drop(charges);
             let batch = RowVector::new_with_rows(Arc::clone(&self.output_schema), cols, 1)
                 .map_err(ExecError::from_vector)?;
             if let Some(consume) = sink {

@@ -349,12 +349,18 @@ pub(crate) fn finalize_standard_grouping_states(
             return Ok(BatchStream::default());
         }
         let started = ProfileStart::now();
-        let buffer = Mutex::new(SpillableBatchBuffer::new(
+        let buffer = SpillableBatchBuffer::new(
             ctx.memory_pool.clone(),
             ctx.spill_runtime.clone(),
             agg_exec.metrics.clone(),
             "HashAggOutput",
-        ));
+        );
+        // Global finalization retires every driver before emitting its only row.
+        let buffer = Mutex::new(if agg_exec.group_exprs.is_empty() {
+            buffer.boundary()
+        } else {
+            buffer
+        });
         let emit = |batch: RowVector| {
             ctx.check_cancelled()?;
             if crate::flow::is_active() {
