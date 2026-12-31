@@ -22,7 +22,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use goose_ir::ScalarValue;
 use goose_ir::WriteOriginWire;
 
 use crate::IoError;
@@ -573,12 +572,6 @@ pub(crate) fn validate_output_specs(
         }
     }
     Ok(())
-}
-
-pub(crate) fn canonical_partition_key(
-    part: &HashMap<String, Option<ScalarValue>>,
-) -> BTreeMap<String, Option<ScalarValue>> {
-    part.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
 pub(crate) fn partition_specs_map(metadata: &IcebergTableMetadata) -> HashMap<i32, PartitionSpec> {

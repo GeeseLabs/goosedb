@@ -25,7 +25,6 @@
 //!    metadata, schemas, partition specs, `current-snapshot-id`, all named branches/tags (`refs`),
 //!    retained snapshot records, and every file referenced by retained snapshots remain untouched.
 
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::hash::Hash;
 use std::path::PathBuf;
@@ -207,12 +206,8 @@ fn hash_scalar(h: &mut blake3::Hasher, value: &ScalarValue) {
 
 /// Enforces that maintenance data commits only emit Iceberg `replace` snapshots.
 pub fn validate_maintain_commit_operation(operation: &str) -> exn::Result<(), IoError> {
-    if operation != "replace" {
-        exn::bail!(IoError::access_denied(format!(
-            "MAINTAIN privilege only permits 'replace' compaction snapshots, rejected operation '{operation}'"
-        )));
-    }
-    Ok(())
+    goose_iceberg_spec::maintenance::validate_maintain_commit_operation(operation)
+        .map_err(|e| IoError::access_denied(e.to_string()).into())
 }
 
 /// Enforces exact logical rowset equivalence between pre-compaction and post-compaction digests.
@@ -246,38 +241,24 @@ fn validate_v3_manifest_row_id_ranges(
             "Manifest list length did not match unassigned row counts"
         ));
     }
-    let floor = snapshot_first_row_id.unwrap_or(0);
-    let ceiling = next_row_id.unwrap_or(0);
-    let mut ranges: Vec<(i64, i64)> = Vec::new();
+    let floor = u64::try_from(snapshot_first_row_id.unwrap_or(0))
+        .map_err(|_| IoError::access_denied("Negative v3 snapshot first_row_id"))?;
+    let ceiling = u64::try_from(next_row_id.unwrap_or(0))
+        .map_err(|_| IoError::access_denied("Negative v3 next_row_id"))?;
+    let mut ranges: Vec<(Option<u64>, u64)> = Vec::new();
     for (entry, &unassigned_rows) in manifest_list.iter().zip(manifest_unassigned_rows) {
         if entry.content != 0 || entry.added_snapshot_id != next_snap || unassigned_rows <= 0 {
             continue;
         }
-        let Some(first) = entry.first_row_id else {
-            exn::bail!(IoError::access_denied(
-                "MAINTAIN v3 compaction output manifest missing first_row_id"
-            ));
-        };
-        let end = first
-            .checked_add(unassigned_rows)
-            .ok_or_else(|| IoError::overflow("v3 manifest row ID range overflow"))?;
-        if first < floor || end > ceiling {
-            exn::bail!(IoError::access_denied(format!(
-                "MAINTAIN v3 compaction row ID range [{first}, {end}) outside [{floor}, {ceiling})"
-            )));
-        }
-        ranges.push((first, end));
+        let first = entry
+            .first_row_id
+            .map(u64::try_from)
+            .transpose()
+            .map_err(|_| IoError::access_denied("Negative v3 manifest first_row_id"))?;
+        ranges.push((first, unassigned_rows as u64));
     }
-    ranges.sort_unstable_by_key(|&(start, _)| start);
-    for pair in ranges.windows(2) {
-        if pair[0].1 > pair[1].0 {
-            exn::bail!(IoError::access_denied(format!(
-                "MAINTAIN v3 compaction produced overlapping row ID ranges [{}, {}) and [{}, {})",
-                pair[0].0, pair[0].1, pair[1].0, pair[1].1
-            )));
-        }
-    }
-    Ok(())
+    goose_iceberg_spec::maintenance::validate_v3_manifest_row_id_ranges(&ranges, floor, ceiling)
+        .map_err(|e| IoError::access_denied(e.to_string()).into())
 }
 
 fn verify_mixed_v3_rowset_and_lineage(
@@ -524,14 +505,6 @@ pub(crate) fn verify_compaction_rowset_equivalence(
     Ok(())
 }
 
-fn json_equal<T: serde::Serialize>(a: &T, b: &T) -> exn::Result<bool, IoError> {
-    let va = serde_json::to_value(a)
-        .map_err(|e| IoError::internal(format!("Failed to serialize Iceberg metadata: {e}")))?;
-    let vb = serde_json::to_value(b)
-        .map_err(|e| IoError::internal(format!("Failed to serialize Iceberg metadata: {e}")))?;
-    Ok(va == vb)
-}
-
 /// Validates snapshot expiration (`EXPIRE SNAPSHOTS`) metadata transition and GC deletion set
 /// before publishing metadata or deleting files.
 pub fn validate_snapshot_gc_transition<K: Eq + Hash>(
@@ -540,92 +513,23 @@ pub fn validate_snapshot_gc_transition<K: Eq + Hash>(
     kept_files: &HashSet<K>,
     files_to_delete: &HashSet<K>,
 ) -> exn::Result<(), IoError> {
-    if after.table_uuid != before.table_uuid
-        || after.format_version != before.format_version
-        || after.location != before.location
-        || after.properties != before.properties
-        || after.last_sequence_number != before.last_sequence_number
-        || after.next_row_id != before.next_row_id
-        || after.last_column_id != before.last_column_id
-    {
-        exn::bail!(IoError::access_denied(
-            "MAINTAIN snapshot GC cannot change immutable table identity, properties, or sequence state"
-        ));
-    }
-    if after.current_snapshot_id != before.current_snapshot_id {
-        exn::bail!(IoError::access_denied(
-            "MAINTAIN snapshot GC cannot change current-snapshot-id"
-        ));
-    }
-    if after.current_schema_id != before.current_schema_id
-        || !json_equal(&after.schemas, &before.schemas)?
-    {
-        exn::bail!(IoError::access_denied(
-            "MAINTAIN snapshot GC cannot modify table schemas"
-        ));
-    }
-    if after.default_spec_id != before.default_spec_id
-        || !json_equal(&after.partition_specs, &before.partition_specs)?
-    {
-        exn::bail!(IoError::access_denied(
-            "MAINTAIN snapshot GC cannot modify partition specs"
-        ));
-    }
-    if after.extra.get("refs") != before.extra.get("refs") {
-        exn::bail!(IoError::access_denied(
-            "MAINTAIN snapshot GC cannot modify branch or tag refs"
-        ));
-    }
-    let before_by_id: HashMap<i64, _> = before
-        .snapshots
-        .iter()
-        .map(|s| (s.snapshot_id, s))
-        .collect();
-    let after_ids: HashSet<i64> = after.snapshots.iter().map(|s| s.snapshot_id).collect();
-    if let Some(current_id) = before.current_snapshot_id
-        && !after_ids.contains(&current_id)
-    {
-        exn::bail!(IoError::access_denied(format!(
-            "MAINTAIN snapshot GC cannot expire current snapshot {current_id}"
-        )));
-    }
-    if let Some(refs) = before.extra.get("refs").and_then(|v| v.as_object()) {
-        for (ref_name, spec) in refs {
-            if let Some(sid) = spec.get("snapshot-id").and_then(|v| v.as_i64())
-                && !after_ids.contains(&sid)
-            {
-                exn::bail!(IoError::access_denied(format!(
-                    "MAINTAIN snapshot GC cannot expire snapshot {sid} referenced by '{ref_name}'"
-                )));
-            }
-        }
-    }
-    for after_snap in &after.snapshots {
-        let Some(before_snap) = before_by_id.get(&after_snap.snapshot_id) else {
-            exn::bail!(IoError::access_denied(format!(
-                "MAINTAIN snapshot GC cannot introduce new snapshot {}",
-                after_snap.snapshot_id
-            )));
-        };
-        if after_snap.parent_snapshot_id != before_snap.parent_snapshot_id
-            || after_snap.sequence_number != before_snap.sequence_number
-            || after_snap.timestamp_ms != before_snap.timestamp_ms
-            || after_snap.manifest_list != before_snap.manifest_list
-            || after_snap.schema_id != before_snap.schema_id
-            || after_snap.first_row_id != before_snap.first_row_id
-            || after_snap.added_rows != before_snap.added_rows
-            || after_snap.summary != before_snap.summary
-        {
-            exn::bail!(IoError::access_denied(format!(
-                "MAINTAIN snapshot GC cannot mutate retained snapshot {}",
-                after_snap.snapshot_id
-            )));
-        }
-    }
     if !files_to_delete.is_disjoint(kept_files) {
         exn::bail!(IoError::access_denied(
             "MAINTAIN snapshot GC attempted to delete a file still referenced by retained snapshots"
         ));
     }
-    Ok(())
+    let before_spec = before
+        .to_spec_metadata()
+        .map_err(|e| IoError::access_denied(e.to_string()))?;
+    let after_spec = after
+        .to_spec_metadata()
+        .map_err(|e| IoError::access_denied(e.to_string()))?;
+    let empty: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    goose_iceberg_spec::maintenance::validate_snapshot_gc_transition(
+        &before_spec,
+        &after_spec,
+        &empty,
+        &empty,
+    )
+    .map_err(|e| IoError::access_denied(e.to_string()).into())
 }

@@ -17,6 +17,8 @@
 
 use std::collections::BTreeMap;
 
+use goose_iceberg_spec::evolution::NAME_MAPPING_PROPERTY as NAME_MAPPING;
+use goose_iceberg_spec::evolution::RESERVED_TABLE_PROPERTIES as RESERVED_PROPERTIES;
 use goose_ir::ColumnChange;
 use goose_ir::ColumnName;
 use goose_ir::ColumnType;
@@ -62,21 +64,6 @@ use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::is_remote_uri;
 use crate::opendal_store::local_path_from_location;
 use crate::sink::lock_sink_target;
-
-const NAME_MAPPING: &str = "schema.name-mapping.default";
-
-/// Names the table format reserves for metadata fields. They are never stored as properties.
-const RESERVED_PROPERTIES: [&str; 9] = [
-    "format-version",
-    "uuid",
-    "snapshot-count",
-    "current-snapshot-id",
-    "current-snapshot-summary",
-    "current-snapshot-timestamp-ms",
-    "current-schema",
-    "default-partition-spec",
-    "default-sort-order",
-];
 
 /// Applies `change` to the table at `location` and publishes the new metadata.
 ///
@@ -466,49 +453,25 @@ fn move_column_settings(meta: &mut IcebergTableMetadata, from: &str, to: Option<
     }
 }
 
-/// Files without embedded field IDs resolve columns through the name mapping. Adds `name` for
-/// field `id` while preserving historical mappings owned by any other field ID so older
-/// field-id-less files never misbind or resurrect dropped/renamed column data.
+/// Files without embedded field IDs resolve columns through the name mapping. Delegates to
+/// [`goose_iceberg_spec::evolution::map_column_name`] to preserve historical mappings owned by
+/// any other field ID.
 fn map_column_name(
     meta: &mut IcebergTableMetadata,
     id: i32,
     name: &str,
 ) -> exn::Result<(), IoError> {
-    let Some(raw) = meta.properties.get(NAME_MAPPING) else {
+    let Some(raw) = meta.properties.get(NAME_MAPPING).cloned() else {
         return Ok(());
     };
-    let malformed =
-        || IoError::data_corruption(format!("Invalid Iceberg property '{NAME_MAPPING}'"));
-    let mut mapping: Value = serde_json::from_str(raw).map_err(|_| malformed())?;
-    let entries = mapping.as_array_mut().ok_or_else(malformed)?;
-    let claimed_by_other = entries.iter().any(|entry| {
-        entry["field-id"].as_i64() != Some(i64::from(id))
-            && entry
-                .get("names")
-                .and_then(Value::as_array)
-                .is_some_and(|names| names.iter().any(|known| known.as_str() == Some(name)))
-    });
-    if claimed_by_other {
-        return Ok(());
+    let mut wrapper = json!({"properties": {NAME_MAPPING: raw}});
+    goose_iceberg_spec::evolution::map_column_name(&mut wrapper, id, name).map_err(|_| {
+        IoError::data_corruption(format!("Invalid Iceberg property '{NAME_MAPPING}'"))
+    })?;
+    if let Some(updated) = wrapper["properties"][NAME_MAPPING].as_str() {
+        meta.properties
+            .insert(NAME_MAPPING.to_owned(), updated.to_owned());
     }
-    let mut mapped = false;
-    for entry in entries.iter_mut() {
-        if entry["field-id"].as_i64() != Some(i64::from(id)) {
-            continue;
-        }
-        let Some(names) = entry.get_mut("names").and_then(Value::as_array_mut) else {
-            continue;
-        };
-        if !names.iter().any(|known| known.as_str() == Some(name)) {
-            names.push(name.into());
-        }
-        mapped = true;
-    }
-    if !mapped {
-        entries.push(json!({"field-id": id, "names": [name]}));
-    }
-    meta.properties
-        .insert(NAME_MAPPING.to_owned(), mapping.to_string());
     Ok(())
 }
 

@@ -915,6 +915,82 @@ impl IcebergTableMetadata {
         })?;
         Ok(Some(parsed.into_iter().collect()))
     }
+
+    /// Converts this engine metadata view into a validated [`goose_iceberg_spec::TableMetadata`]
+    /// so transaction, evolution, compaction, maintenance, and metadata-table state machines share
+    /// one authoritative specification implementation.
+    pub(crate) fn to_spec_metadata(
+        &self,
+    ) -> exn::Result<goose_iceberg_spec::TableMetadata, IoError> {
+        let bytes = crate::iceberg::writer::serialize_iceberg_metadata_json(self, None)?;
+        let mut raw: Value = serde_json::from_slice(&bytes).map_err(|e| {
+            IoError::data_corruption(format!("Failed to serialize Iceberg TableMetadata: {e}"))
+        })?;
+        if self.format_version == 1 {
+            raw = goose_iceberg_spec::normalize_v1_metadata_json(raw).map_err(map_spec_error)?;
+        }
+        goose_iceberg_spec::TableMetadata::validate(raw).map_err(|e| map_spec_error(e).into())
+    }
+
+    /// Builds a minimal validated [`goose_iceberg_spec::TableMetadata`] containing only the active
+    /// schema and `sort-orders`, so compaction planning and physical health watermarks evaluate
+    /// external tables without prematurely rejecting historical partition specs or snapshots.
+    pub(crate) fn to_schema_sort_spec_metadata(
+        &self,
+    ) -> exn::Result<goose_iceberg_spec::TableMetadata, IoError> {
+        let schema = self.current_schema()?;
+        let mut schema_val = serde_json::to_value(schema)
+            .map_err(|e| IoError::data_corruption(format!("Invalid Iceberg schema: {e}")))?;
+        if let Some(obj) = schema_val.as_object_mut() {
+            obj.insert("type".into(), serde_json::json!("struct"));
+        }
+        let sort_orders = self
+            .extra
+            .get("sort-orders")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([{"order-id": 0, "fields": []}]));
+        let default_sort_order_id = self
+            .extra
+            .get("default-sort-order-id")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!(0));
+        let minimal = serde_json::json!({
+            "format-version": 2,
+            "table-uuid": if self.table_uuid.is_empty() { "00000000-0000-0000-0000-000000000000" } else { self.table_uuid.as_str() },
+            "location": if self.location.is_empty() { "s3://placeholder/table" } else { self.location.as_str() },
+            "last-sequence-number": 0,
+            "last-updated-ms": self.last_updated_ms.max(0),
+            "last-column-id": self.last_column_id.max(0),
+            "current-schema-id": schema.schema_id,
+            "schemas": [schema_val],
+            "default-spec-id": 0,
+            "partition-specs": [{"spec-id": 0, "fields": []}],
+            "last-partition-id": 999,
+            "default-sort-order-id": default_sort_order_id,
+            "sort-orders": sort_orders,
+            "properties": {},
+            "snapshots": [],
+        });
+        goose_iceberg_spec::TableMetadata::validate(minimal).map_err(|e| map_spec_error(e).into())
+    }
+}
+
+/// Maps a structured [`goose_iceberg_spec::SpecError`] into an [`IoError`].
+pub(crate) fn map_spec_error(err: goose_iceberg_spec::SpecError) -> IoError {
+    use goose_iceberg_spec::SpecErrorKind;
+    let msg = err.to_string();
+    match err.kind() {
+        SpecErrorKind::Conflict => IoError::cas_conflict(msg),
+        SpecErrorKind::InvalidTransform
+        | SpecErrorKind::InvalidLocation
+        | SpecErrorKind::InvalidDelete => IoError::invalid_sql(msg),
+        SpecErrorKind::InvalidMetadata
+        | SpecErrorKind::InvalidManifest
+        | SpecErrorKind::InvalidPuffin
+        | SpecErrorKind::InvalidView
+        | SpecErrorKind::InvalidSchema
+        | SpecErrorKind::HistoryValidation => IoError::data_corruption(msg),
+    }
 }
 
 /// Fills omitted `element-required` (`list`) and `value-required` (`map`) flags with `false`
