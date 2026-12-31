@@ -44,10 +44,10 @@ use crate::operators::hash_agg::table::StringView;
 use crate::operators::hash_agg::table::Weak;
 use crate::operators::hash_agg::table::eq_stored_str_view;
 use crate::operators::hash_agg::table::next_group_id;
-use crate::operators::hash_agg::table::null_group_bitmap;
 use crate::operators::hash_agg::table::rebase;
 use crate::operators::hash_agg::table::store_str_view_with_base_paged;
 use crate::operators::hash_agg::table::stored_view_bytes;
+use crate::primitives::key_pack::null_group_bitmap;
 #[cfg(feature = "test-utils")]
 use crate::primitives::tuple_arena::MAX_UTF8_PAGE_BYTES;
 use crate::primitives::tuple_arena::eq_arena_views;

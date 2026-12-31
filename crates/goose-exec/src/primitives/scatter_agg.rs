@@ -1092,7 +1092,7 @@ pub struct TileGroupInput<'a> {
     pub hash_reg: Reg,
     pub active_mask: u64,
     pub tile_len: usize,
-    pub nullable_direct_key: bool,
+    pub key_valid: Option<u64>,
 }
 
 /// Reduce clustered runs or scatter individual lanes into a 64-bit key table.
@@ -1111,14 +1111,13 @@ pub fn ingest_tile_grouped_64<E>(
         hash_reg,
         active_mask,
         tile_len,
-        nullable_direct_key,
+        key_valid,
     } = input;
     if active_mask == 0 {
         return Ok(());
     }
     let kr = key_reg.0 as usize;
     let hr = hash_reg.0 as usize;
-    let key_valid = nullable_direct_key.then_some(regs.valid[kr]);
 
     let mut lanes = [0u8; TILE_LANES];
     let mut n = 0usize;
@@ -1263,14 +1262,13 @@ pub fn ingest_tile_grouped_128<E>(
         hash_reg,
         active_mask,
         tile_len,
-        nullable_direct_key,
+        key_valid,
     } = input;
     if active_mask == 0 {
         return Ok(());
     }
     let kr = key_reg.0 as usize;
     let hr = hash_reg.0 as usize;
-    let key_valid = nullable_direct_key.then_some(regs.valid[kr]);
 
     let mut lanes = [0u8; TILE_LANES];
     let mut n = 0usize;

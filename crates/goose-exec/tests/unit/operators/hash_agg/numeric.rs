@@ -933,7 +933,7 @@ fn filtered_input(schema: &Schema, active: usize, stride: usize, replay: bool) -
     }
     let mut input = schema.clone();
     if replay {
-        // The last tile cannot encode a newly nullable group key.
+        // The last tile introduces a nullable group key.
         input.fields[0] = schema.field(0).clone().with_nullable(true);
         keys[(active - 1) * stride] = Null(DataType::Int64);
     }
@@ -1052,12 +1052,10 @@ fn aggregate_filters_share_values_without_removing_groups() {
     let tables = Default::default();
     let ctx = goose_exec::ExecutionContext::local(&config, &tables);
     let first = filtered_input(&schema, 1, 1, false);
-    for grouped in [false, true] {
-        let groups = if grouped {
-            vec![col_ref(schema.field(0))]
-        } else {
-            vec![]
-        };
+    // Two full words leave no tag to encode a late NULL. A direct
+    // single-word key always has the table's separate NULL group.
+    for width in 0..=2 {
+        let groups = vec![col_ref(schema.field(0)); width];
         let only_star = single_aggregate(
             &schema,
             groups.clone(),
@@ -1114,7 +1112,7 @@ fn aggregate_filters_share_values_without_removing_groups() {
             sink.ingest(batch.clone(), None).unwrap();
             assert_eq!(
                 matches!(sink.finish().unwrap(), FusedDriverOutcome::Fallback(..)),
-                grouped && replay
+                width == 2 && replay
             );
             assert_eq!(pool.reserved_bytes(), 0);
 
@@ -1132,15 +1130,15 @@ fn aggregate_filters_share_values_without_removing_groups() {
             assert_eq!(
                 actual,
                 sorted(&ordinary),
-                "grouped={grouped} active={active} replay={replay}"
+                "width={width} active={active} replay={replay}"
             );
-            if grouped {
+            if width != 0 {
                 let skipped = actual
                     .iter()
                     .find(|r| r[0] == ScalarValue::Int64(1))
                     .unwrap();
                 assert_eq!(
-                    &skipped[1..5],
+                    &skipped[width..width + 4],
                     &[
                         ScalarValue::Null(DataType::Int64),
                         ScalarValue::Int64((active / 2) as i64),
@@ -1188,11 +1186,11 @@ fn fused_groups_keep_their_budget_when_the_source_adds_a_qualifier() {
 }
 
 #[test]
-fn fused_groups_replay_nulls_that_do_not_fit_the_packed_key() {
+fn fused_groups_distinguish_late_nulls_from_zero_across_key_widths() {
     let config = goose_exec::ExecutionConfig::default().with_num_drivers(2);
     let tables = Default::default();
     let ctx = goose_exec::ExecutionContext::local(&config, &tables);
-    // Direct and two-word layouts both omit the NULL tag on a non-nullable key.
+    // Only the direct key can use a dedicated NULL group.
     for width in [1, 2] {
         let schema = Schema::new(
             (0..width)

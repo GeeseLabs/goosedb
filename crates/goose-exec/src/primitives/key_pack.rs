@@ -698,23 +698,40 @@ impl PackedKeyKind {
     }
 }
 
+/// A direct key stores at most one NULL group, indexed in the full table.
+/// Allocate a bitmap only for the output chunk containing that group.
+pub(crate) fn null_group_bitmap(
+    null_group: Option<u32>,
+    start: usize,
+    len: usize,
+) -> Option<Bitmap> {
+    null_group
+        .map(|g| g as usize)
+        .filter(|g| (start..start + len).contains(g))
+        .map(|g| {
+            let mut bits = MutableBitmap::new_all_set(len);
+            bits.unset(g - start);
+            bits.freeze()
+        })
+}
+
 /// Trait implemented by packed open-addressing key words (`u64`, [`Wide128`]) to unify
 /// grouped emission and table merging across widths.
 pub(crate) trait PackedKey: Copy + Eq + Default + Send + Sync + 'static {
-    fn unpack_keys(layout: &KeyPackLayout, keys: &[Self], null_group: Option<u32>) -> Vec<Vector>;
+    fn unpack_keys(layout: &KeyPackLayout, keys: &[Self], nulls: Option<Bitmap>) -> Vec<Vector>;
 }
 
 impl PackedKey for u64 {
     #[inline]
-    fn unpack_keys(layout: &KeyPackLayout, keys: &[Self], null_group: Option<u32>) -> Vec<Vector> {
-        layout.unpack_u64_keys(keys, null_group)
+    fn unpack_keys(layout: &KeyPackLayout, keys: &[Self], nulls: Option<Bitmap>) -> Vec<Vector> {
+        layout.unpack_u64_keys(keys, nulls)
     }
 }
 
 impl PackedKey for Wide128 {
     #[inline]
-    fn unpack_keys(layout: &KeyPackLayout, keys: &[Self], null_group: Option<u32>) -> Vec<Vector> {
-        layout.unpack_w128_keys(keys, null_group)
+    fn unpack_keys(layout: &KeyPackLayout, keys: &[Self], nulls: Option<Bitmap>) -> Vec<Vector> {
+        layout.unpack_w128_keys(keys, nulls)
     }
 }
 
@@ -784,7 +801,9 @@ impl KeyPackLayout {
                     data_type: dt.clone(),
                     bit_offset: 0,
                     bit_width: width as u8,
-                    has_null_bit: !non_null.first().copied().unwrap_or(false),
+                    // Direct keys use the table's dedicated NULL group. A proof
+                    // from the input schema never consumes a payload bit.
+                    has_null_bit: false,
                     inline_str_max_bytes: 0,
                 }],
             });
@@ -849,23 +868,22 @@ impl KeyPackLayout {
         Some(payload | valid_bit)
     }
 
-    /// Unpacks a slice of `u64` packed keys (plus optional dedicated `null_group` index for
-    /// `Direct64`) into GooseDB `Vector`s matching `self.fields`.
-    pub fn unpack_u64_keys(&self, keys: &[u64], null_group: Option<u32>) -> Vec<Vector> {
+    /// Direct keys receive their validity from the table. Packed fields carry it inline.
+    pub fn unpack_u64_keys(&self, keys: &[u64], nulls: Option<Bitmap>) -> Vec<Vector> {
         debug_assert_eq!(self.width(), PackedKeyWidth::U64);
         if self.kind == PackedKeyKind::Direct64 {
             return vec![unpack_direct_single_64(
                 &self.fields[0].data_type,
                 keys,
-                null_group,
+                nulls,
             )];
         }
+        debug_assert!(nulls.is_none());
         self.unpack_fields(keys, |key, _| key)
     }
 
-    /// Unpacks a slice of `Wide128` packed keys (plus optional dedicated `null_group` index for
-    /// `Direct128`) into GooseDB `Vector`s matching `self.fields`.
-    pub fn unpack_w128_keys(&self, keys: &[Wide128], null_group: Option<u32>) -> Vec<Vector> {
+    /// Emit two-word keys using the same validity contract as single-word keys.
+    pub fn unpack_w128_keys(&self, keys: &[Wide128], nulls: Option<Bitmap>) -> Vec<Vector> {
         debug_assert_eq!(self.width(), PackedKeyWidth::W128);
         let len = keys.len();
         if self.kind == PackedKeyKind::Direct128 {
@@ -876,13 +894,6 @@ impl KeyPackLayout {
             for k in keys {
                 vals.push(k.to_i128());
             }
-            let nulls = null_group.map(|g| {
-                let mut bm = MutableBitmap::new_all_set(len);
-                if (g as usize) < len {
-                    bm.unset(g as usize);
-                }
-                bm.freeze()
-            });
             return vec![Vector::Flat(FlatVector::Decimal128 {
                 values: vals.freeze(),
                 precision: p,
@@ -890,6 +901,7 @@ impl KeyPackLayout {
                 nulls,
             })];
         }
+        debug_assert!(nulls.is_none());
         self.unpack_fields(keys, |key, high| if high { key.hi as u64 } else { key.lo })
     }
 
@@ -919,15 +931,8 @@ fn collect_flat<T: Copy + Default + Send + Sync + 'static>(
     buf.freeze()
 }
 
-fn unpack_direct_single_64(dt: &DataType, keys: &[u64], null_group: Option<u32>) -> Vector {
+fn unpack_direct_single_64(dt: &DataType, keys: &[u64], nulls: Option<Bitmap>) -> Vector {
     let len = keys.len();
-    let nulls = null_group.and_then(|g| {
-        ((g as usize) < len).then(|| {
-            let mut bm = MutableBitmap::new_all_set(len);
-            bm.unset(g as usize);
-            bm.freeze()
-        })
-    });
     match dt {
         DataType::Int64 => Vector::Flat(FlatVector::Int64 {
             values: collect_flat(len, |i| keys[i] as i64),
