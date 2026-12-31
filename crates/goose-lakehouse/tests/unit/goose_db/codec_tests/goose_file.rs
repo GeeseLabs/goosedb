@@ -1145,8 +1145,8 @@ fn split_varlen_offsets_roundtrip_predicates_and_zero_overhead_for_dict_const_nu
             SharedDict::from_vector(decode_dict_vector(raw, &field.data_type, false).unwrap())
         });
         if let Some(d) = &dict {
-            let bl = d.compute_length_values(false).unwrap().unwrap();
-            let cl = d.compute_length_values(true).unwrap().unwrap();
+            let bl = d.length_values(false).unwrap().unwrap();
+            let cl = d.length_values(true).unwrap().unwrap();
             let FlatVector::Int32 { values: bl_v, .. } = bl.as_ref() else {
                 panic!("expected Int32 byte length dict");
             };

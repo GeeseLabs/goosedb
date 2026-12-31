@@ -17,26 +17,27 @@
 
 use exn::Result;
 use goose_format::paged::PageEntry;
+use goose_format::paged::select_unpacked_dict_codes_words;
 use goose_function::predicate::eval_early_predicates;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
-use goose_vector::Bitmap;
 use goose_vector::ConstantVector;
 use goose_vector::DictionaryVector;
 use goose_vector::FlatVector;
-use goose_vector::MutableBuffer;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
 use crate::IoError;
-use crate::goose_db::codec::bitpack::decode_null_header;
-use crate::goose_db::codec::bitpack::decode_null_header_selected;
 use crate::goose_db::codec::decode::PageDecodeScratch;
-use crate::goose_db::codec::decode::PagePredicates;
+use crate::goose_db::codec::decode::decode_null_header;
+use crate::goose_db::codec::decode::decode_null_header_selected;
+use crate::goose_db::codec::decode::selection_from_words;
 use crate::goose_db::codec::decode_bytes::SharedDict;
 use crate::goose_db::codec::decode_bytes::decode_dict_codes;
 use crate::goose_db::codec::decode_bytes::decode_dict_codes_selected;
 use crate::goose_db::codec::decode_bytes::select_dict_codes;
+use crate::goose_db::codec::encode::bit_slice;
+use crate::goose_db::codec::pruning::PagePredicates;
 
 /// Decodes `ByteLen` (`char_length = false`) or `CharLen` (`char_length = true`) directly from a
 /// `DictBitPack` page as a zero-gather [`Vector::Dictionary`] over the stripe dictionary's cached
@@ -73,8 +74,7 @@ pub fn decode_dict_sub_column_page(
 }
 
 /// Evaluates `Int32` [`goose_function::predicate::EarlyPredicate`]s targeting `ByteLen` or
-/// `CharLen` directly on a `DictBitPack` page using the precomputed `O(|D|)` dictionary mask and
-/// returning a zero-gather [`Vector::Dictionary`] when the output slot is needed.
+/// `CharLen` directly on a `DictBitPack` page using the precomputed `O(|D|)` dictionary mask.
 pub fn eval_dict_sub_column_predicates(
     raw: &[u8],
     entry: &PageEntry,
@@ -105,43 +105,16 @@ pub fn eval_dict_sub_column_predicates(
             )?;
             return Ok((sel, None));
         }
-        // Unpack codes once and wrap the cached stripe-level `Int32` length dictionary directly
-        // without allocating or gathering a flat per-row `Int32` buffer.
         let codes = decode_dict_codes(body, num_rows, dict.len())?;
-        let code_slice = codes.as_slice();
         let active_bits = eval.initial_active.and_then(SelectivityVector::bitmap);
-        let words = num_rows.div_ceil(64);
-        let mut sel_words = MutableBuffer::<u64>::with_capacity(words);
-        sel_words.resize(words, 0);
-        let mut active_count = 0usize;
-        for (w, dst_word) in sel_words.as_mut_slice().iter_mut().enumerate() {
-            let mut gate = active_bits.map_or(u64::MAX, |b| b.get_word(w))
-                & nulls.as_ref().map_or(u64::MAX, |n| n.get_word(w));
-            let base = w * 64;
-            let rem = num_rows - base;
-            if rem < 64 {
-                gate &= (1u64 << rem) - 1;
-            }
-            let mut out_word = 0u64;
-            while gate != 0 {
-                let tz = gate.trailing_zeros() as usize;
-                let code = code_slice[base + tz] as usize;
-                if mask.get(code).copied().unwrap_or(false) {
-                    out_word |= 1u64 << tz;
-                }
-                gate &= gate - 1;
-            }
-            *dst_word = out_word;
-            active_count += out_word.count_ones() as usize;
-        }
-        let sel = if active_count == 0 {
-            SelectivityVector::empty(num_rows)
-        } else if active_count == num_rows {
-            SelectivityVector::all(num_rows)
-        } else {
-            SelectivityVector::from_bitmap(Bitmap::from_raw_words(sel_words.freeze(), num_rows))
-        };
-        let vec = if active_count > 0 {
+        let sel = selection_from_words(select_unpacked_dict_codes_words(
+            codes.as_slice(),
+            num_rows,
+            mask,
+            nulls.as_ref().map(bit_slice),
+            active_bits.map(bit_slice),
+        ));
+        let vec = if sel.active_count() > 0 {
             let len_flat = dict.length_values(char_length)?.ok_or_else(|| {
                 IoError::type_mismatch("Sub-column length requires Utf8 or Binary dict")
             })?;
@@ -161,8 +134,7 @@ pub fn eval_dict_sub_column_predicates(
     Ok((sel, keep.then_some(vec)))
 }
 
-/// Decodes a non-null `Boolean` `IsValid` vector directly from a standard page null-header
-/// without unpacking or materializing page values.
+/// Decodes a non-null `Boolean` `IsValid` vector directly from a standard page null-header.
 pub fn decode_null_header_is_valid(
     raw: &[u8],
     num_rows: usize,
