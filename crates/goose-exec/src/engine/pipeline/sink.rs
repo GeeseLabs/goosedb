@@ -67,7 +67,11 @@ pub fn build_driver_sink<'a>(
     source_metrics: &Arc<OperatorMetrics>,
 ) -> exn::Result<DriverSink<'a>, ExecError> {
     match sink_kind {
-        PipelineSinkKind::Branch { push, .. } => Ok(DriverSink::Branch(*push, driver_id)),
+        PipelineSinkKind::Branch { push, done, .. } => Ok(DriverSink::Branch {
+            push: *push,
+            driver: driver_id,
+            done: *done,
+        }),
         PipelineSinkKind::Collect | PipelineSinkKind::SpillBoundary => {
             let buffer = SpillableBatchBuffer::new(
                 ctx.memory_pool.clone(),

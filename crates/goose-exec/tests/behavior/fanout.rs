@@ -107,12 +107,23 @@ fn expand_limit_stops_before_the_next_alternative() {
         limited(expand.clone(), 1, 4).unwrap_err(),
         ErrorCode::DivisionByZero
     );
-    let (rows, profile) = limited(expand, 1, 2).unwrap();
-    assert_eq!(rows, [vec![Int64(2)], vec![Int64(14)]]);
-    check_output(&profile, ProfileOperatorKind::Expand, 4, 2);
+    let union = PhysicalPlan::Union {
+        schema: expand.schema(),
+        inputs: vec![expand.clone(), expand.clone()],
+    };
+    for input in [expand, union] {
+        let (rows, profile) = limited(input, 1, 2).unwrap();
+        assert_eq!(rows, [vec![Int64(2)], vec![Int64(14)]]);
+        check_output(&profile, ProfileOperatorKind::Expand, 4, 2);
+    }
 
     let empty = PhysicalPlan::Expand {
-        input: Box::new(filtered),
+        // The upstream limit is full. Both surviving rows still need expanding.
+        input: Box::new(PhysicalPlan::Limit {
+            input: Box::new(filtered),
+            skip: 0,
+            fetch: Some(2),
+        }),
         projections: vec![vec![], vec![], vec![]],
         schema: Schema::empty(),
     };

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use fastant::Instant;
@@ -214,7 +215,11 @@ pub(crate) type ForwardBatch<'a> = dyn Fn(usize, RowVector, Option<&mut MemoryRe
     + 'a;
 
 pub enum DriverSink<'a> {
-    Branch(&'a ForwardBatch<'a>, usize),
+    Branch {
+        push: &'a ForwardBatch<'a>,
+        driver: usize,
+        done: &'a (dyn Fn() -> bool + Sync),
+    },
     Stream(Box<dyn StageDriverWriter + 'a>),
     Pull(&'a PhysicalPullSink),
     GracePull(
@@ -515,6 +520,42 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
             let bytes = step_in_bytes.unwrap_or_else(|| batch.decoded_bytes() as u64);
             step.profile_label().1.add_bytes_in(bytes);
         }
+        let tail = &steps[idx + 1..];
+        let branch_done = match sink {
+            DriverSink::Branch { done, .. } => Some(*done),
+            _ => None,
+        };
+        // A limit before this step may have just accepted its final input.
+        // It cannot withdraw the outputs owed for that input.
+        let exhausted = || pipeline_limit_exhausted(tail) || branch_done.is_some_and(|done| done());
+        let forward =
+            |out: RowVector, scratches: &mut [JoinProbeScratch], sink: &mut DriverSink<'_>| {
+                ctx.check_cancelled()?;
+                let out_bytes = track_flow_bytes.then(|| {
+                    let b = out.decoded_bytes() as u64;
+                    step.profile_label().1.add_output_bytes(b);
+                    b
+                });
+                goose_ir::timeline::output(|| (out.active_rows(), None));
+                apply_steps_and_feed_with_fanout(
+                    out,
+                    out_bytes,
+                    tail,
+                    scratches,
+                    sink,
+                    ctx,
+                    cross_fanout,
+                )
+            };
+        let emit = |out| {
+            forward(out, &mut join_scratches[idx + 1..], sink)?;
+            ctx.check_cancelled()?;
+            Ok(if exhausted() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        };
         match step {
             StreamStep::UniqueGroup { agg, .. } => {
                 let started = Instant::now();
@@ -525,46 +566,11 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
                 agg.metrics.add_batches_out(1);
                 agg.metrics.add_wall_ns(started.elapsed().as_nanos() as u64);
             }
-            StreamStep::Unnest(op) => {
-                return op.process(batch, |out| {
-                    ctx.check_cancelled()?;
-                    let out_bytes = track_flow_bytes.then(|| {
-                        let b = out.decoded_bytes() as u64;
-                        op.metrics.add_output_bytes(b);
-                        b
-                    });
-                    goose_ir::timeline::output(|| (out.active_rows(), None));
-                    apply_steps_and_feed_with_fanout(
-                        out,
-                        out_bytes,
-                        &steps[idx + 1..],
-                        &mut join_scratches[idx + 1..],
-                        sink,
-                        ctx,
-                        cross_fanout,
-                    )
-                });
+            StreamStep::Unnest(_) | StreamStep::Expand(_) if exhausted() => {
+                return ctx.check_cancelled();
             }
-            StreamStep::Expand(op) => {
-                return op.process(batch, |out| {
-                    ctx.check_cancelled()?;
-                    let out_bytes = track_flow_bytes.then(|| {
-                        let b = out.decoded_bytes() as u64;
-                        op.metrics.add_output_bytes(b);
-                        b
-                    });
-                    goose_ir::timeline::output(|| (out.active_rows(), None));
-                    apply_steps_and_feed_with_fanout(
-                        out,
-                        out_bytes,
-                        &steps[idx + 1..],
-                        &mut join_scratches[idx + 1..],
-                        sink,
-                        ctx,
-                        cross_fanout,
-                    )
-                });
-            }
+            StreamStep::Unnest(op) => return op.process_until(batch, emit),
+            StreamStep::Expand(op) => return op.process_until(batch, emit),
             StreamStep::RuntimeFilter {
                 filters,
                 col_slots,
@@ -632,30 +638,12 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
                 {
                     return Ok(());
                 }
-                let tail = &steps[idx + 1..];
                 table.probe_with_scratch_until(
                     &batch,
                     &spec,
                     &mut cur_slice[0],
-                    || pipeline_limit_exhausted(tail) || ctx.check_cancelled().is_err(),
-                    |chunk| {
-                        ctx.check_cancelled()?;
-                        let out_bytes = track_flow_bytes.then(|| {
-                            let b = chunk.decoded_bytes() as u64;
-                            table.metrics.add_output_bytes(b);
-                            b
-                        });
-                        goose_ir::timeline::output(|| (chunk.active_rows(), None));
-                        apply_steps_and_feed_with_fanout(
-                            chunk,
-                            out_bytes,
-                            tail,
-                            rest_scratches,
-                            sink,
-                            ctx,
-                            cross_fanout,
-                        )
-                    },
+                    || exhausted() || ctx.check_cancelled().is_err(),
+                    |chunk| forward(chunk, rest_scratches, sink),
                 )?;
                 return ctx.check_cancelled();
             }
@@ -841,7 +829,7 @@ pub(crate) fn feed_sink_with_bytes(
             _ => None,
         },
         operator: match sink {
-            DriverSink::Branch(..) => "Branch",
+            DriverSink::Branch { .. } => "Branch",
             DriverSink::Stream(_) => "ExchangeSend",
             DriverSink::Pull(_) | DriverSink::GracePull(..) => "Result",
             DriverSink::Witness(_) => "JoinWitness",
@@ -880,7 +868,7 @@ pub(crate) fn feed_sink_with_bytes(
         None
     };
     match sink {
-        DriverSink::Branch(push, driver) => push(*driver, batch, donor)?,
+        DriverSink::Branch { push, driver, .. } => push(*driver, batch, donor)?,
         DriverSink::Stream(w) => w.push(batch)?,
         DriverSink::Pull(sink) => sink.push_with_charge(batch.compact(), donor)?,
         DriverSink::GracePull(sink, deferred, metrics) => {

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -45,6 +46,26 @@ use crate::expr_eval::eval_filter;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
+
+// One flush can end an array, dictionary, or FLATTEN loop, including a
+// flush forced by memory pressure. Propagate that decision before another
+// reservation or outer-row fallback. Only the operator boundary consumes it.
+enum Stop {
+    Satisfied,
+    Failed(exn::Exn<ExecError>),
+}
+
+impl From<exn::Exn<ExecError>> for Stop {
+    fn from(error: exn::Exn<ExecError>) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<ExecError> for Stop {
+    fn from(error: ExecError) -> Self {
+        Self::Failed(error.into())
+    }
+}
 
 pub struct UnnestOp {
     mode: UnnestMode,
@@ -129,12 +150,38 @@ impl UnnestOp {
         }
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn process(
         &self,
         batch: RowVector,
         mut emit: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
+        self.process_until(batch, |out| emit(out).map(ControlFlow::Continue))
+    }
+
+    pub(crate) fn process_until(
+        &self,
+        batch: RowVector,
+        mut emit: impl FnMut(RowVector) -> exn::Result<ControlFlow<()>, ExecError>,
+    ) -> exn::Result<(), ExecError> {
         let started = Instant::now();
+        let result = self.produce(batch, |out| match emit(out)? {
+            ControlFlow::Continue(()) => Ok(()),
+            ControlFlow::Break(()) => Err(Stop::Satisfied),
+        });
+        self.metrics
+            .add_wall_ns(started.elapsed().as_nanos() as u64);
+        match result {
+            Ok(()) | Err(Stop::Satisfied) => Ok(()),
+            Err(Stop::Failed(error)) => Err(error),
+        }
+    }
+
+    fn produce(
+        &self,
+        batch: RowVector,
+        mut emit: impl FnMut(RowVector) -> Result<(), Stop>,
+    ) -> Result<(), Stop> {
         let active = batch.active_rows();
         self.metrics.add_rows_in(active as u64);
         self.metrics.add_batches_in(1);
@@ -184,8 +231,6 @@ impl UnnestOp {
         let mut charge = MemoryReservation::new(self.pool.clone(), "UnnestExec");
         if self.mode == UnnestMode::Flatten {
             self.process_flatten(&batch, &vectors[0], &schema, &mut charge, &mut emit)?;
-            self.metrics
-                .add_wall_ns(started.elapsed().as_nanos() as u64);
             return Ok(());
         }
         let mut chunk = Chunk::new(vectors.len(), self.fields.len() > vectors.len());
@@ -206,8 +251,6 @@ impl UnnestOp {
                 &mut emit,
             )?
         {
-            self.metrics
-                .add_wall_ns(started.elapsed().as_nanos() as u64);
             return Ok(());
         }
         let mut variant_builder = VariantBuilder::new();
@@ -251,7 +294,7 @@ impl UnnestOp {
                     emit(out)?;
                 }
                 charge.clear();
-                Ok::<_, exn::Exn<ExecError>>(n)
+                Ok::<_, Stop>(n)
             };
         let mut reserved = 0usize;
         let bulk_grow = fixed.saturating_mul(self.batch_size.min(256));
@@ -268,9 +311,12 @@ impl UnnestOp {
                 arrays.push(match vector.variant_at(row) {
                     None | Some(VariantRef::JsonNull) => None,
                     Some(VariantRef::Array(array)) => Some(array),
-                    Some(_) => exn::bail!(ExecError::type_mismatch(
-                        "UNNEST encountered a non-array VARIANT"
-                    )),
+                    Some(_) => {
+                        return Err(ExecError::type_mismatch(
+                            "UNNEST encountered a non-array VARIANT",
+                        )
+                        .into());
+                    }
                 });
             }
             let count = arrays.iter().flatten().map(|a| a.len()).max().unwrap_or(0);
@@ -283,9 +329,9 @@ impl UnnestOp {
                 });
                 let arena_limit = u32::MAX as usize;
                 if encoded_bytes > arena_limit {
-                    exn::bail!(ExecError::overflow(
-                        "UNNEST row exceeds the Variant arena limit"
-                    ));
+                    return Err(
+                        ExecError::overflow("UNNEST row exceeds the Variant arena limit").into(),
+                    );
                 }
                 if chunk.encoded_bytes.saturating_add(encoded_bytes) > arena_limit {
                     matched += flush(&mut chunk, &mut charge, None)?;
@@ -303,7 +349,7 @@ impl UnnestOp {
                                 if exact_err.code != ErrorCode::MemoryLimitExceeded
                                     || chunk.rows.is_empty()
                                 {
-                                    return Err(exact_err);
+                                    return Err(exact_err.into());
                                 }
                                 matched += flush(&mut chunk, &mut charge, None)?;
                                 charge.try_grow(bytes)?;
@@ -312,7 +358,7 @@ impl UnnestOp {
                                 reserved += deficit;
                             }
                         }
-                        Err(err) => return Err(err),
+                        Err(err) => return Err(err.into()),
                     }
                 }
                 reserved -= bytes;
@@ -360,8 +406,6 @@ impl UnnestOp {
         if !chunk.rows.is_empty() {
             flush(&mut chunk, &mut charge, None)?;
         }
-        self.metrics
-            .add_wall_ns(started.elapsed().as_nanos() as u64);
         Ok(())
     }
 
@@ -374,8 +418,8 @@ impl UnnestOp {
         (batch, active, dict): (&RowVector, usize, &DictionaryVector),
         (schema, fixed): (&Arc<Schema>, usize),
         charge: &mut MemoryReservation,
-        emit: &mut impl FnMut(RowVector) -> exn::Result<(), ExecError>,
-    ) -> exn::Result<bool, ExecError> {
+        emit: &mut impl FnMut(RowVector) -> Result<(), Stop>,
+    ) -> Result<bool, Stop> {
         let dict_len = dict.values.len();
         if dict_len == 0 || dict_len > active / 2 {
             return Ok(false);
@@ -403,9 +447,11 @@ impl UnnestOp {
             let array = match dict.values.variant_at(code) {
                 None | Some(VariantRef::JsonNull) => continue,
                 Some(VariantRef::Array(array)) => array,
-                Some(_) => exn::bail!(ExecError::type_mismatch(
-                    "UNNEST encountered a non-array VARIANT"
-                )),
+                Some(_) => {
+                    return Err(
+                        ExecError::type_mismatch("UNNEST encountered a non-array VARIANT").into(),
+                    );
+                }
             };
             let span_start = match u32::try_from(flat_elem_ids.len()) {
                 Ok(v) => v,
@@ -433,7 +479,7 @@ impl UnnestOp {
                         if err.code == ErrorCode::MemoryLimitExceeded {
                             return Ok(false);
                         }
-                        return Err(err);
+                        return Err(err.into());
                     }
                     let id = next_elem_id;
                     next_elem_id = match next_elem_id.checked_add(1) {
@@ -468,7 +514,7 @@ impl UnnestOp {
                                ordinals: &mut Option<MutableBuffer<i64>>,
                                charge: &mut MemoryReservation,
                                fallback: Option<usize>|
-         -> exn::Result<(), ExecError> {
+         -> Result<(), Stop> {
             let out = if let Some(row) = fallback {
                 charge.try_grow(fixed)?;
                 let mut columns = batch.take(&[row as u32]).columns;
@@ -562,7 +608,7 @@ impl UnnestOp {
                                 if exact_err.code != ErrorCode::MemoryLimitExceeded
                                     || row_indices.is_empty()
                                 {
-                                    return Err(exact_err);
+                                    return Err(exact_err.into());
                                 }
                                 flush_chunk(
                                     &mut row_indices,
@@ -577,7 +623,7 @@ impl UnnestOp {
                                 reserved += deficit;
                             }
                         }
-                        Err(err) => return Err(err),
+                        Err(err) => return Err(err.into()),
                     }
                 }
                 reserved -= fixed;
@@ -616,8 +662,8 @@ impl UnnestOp {
         vector: &Vector,
         schema: &Arc<Schema>,
         charge: &mut MemoryReservation,
-        emit: &mut impl FnMut(RowVector) -> exn::Result<(), ExecError>,
-    ) -> exn::Result<(), ExecError> {
+        emit: &mut impl FnMut(RowVector) -> Result<(), Stop>,
+    ) -> Result<(), Stop> {
         let fixed = std::mem::size_of::<u32>().saturating_add(schema.len().saturating_mul(48));
         let condition = self
             .outer_on
@@ -665,7 +711,7 @@ impl UnnestOp {
                     emit(out)?;
                 }
                 charge.clear();
-                Ok::<_, exn::Exn<ExecError>>(n)
+                Ok::<_, Stop>(n)
             };
 
         let mut reserved = 0usize;
@@ -688,15 +734,15 @@ impl UnnestOp {
             let mut push_entry = |key: Option<&str>,
                                   index: Option<i64>,
                                   value: VariantRef<'_>|
-             -> exn::Result<(), ExecError> {
+             -> Result<(), Stop> {
                 count += 1;
                 let encoded_bytes = value
                     .encoded_size_upper_bound()
                     .saturating_add(key.map_or(0, str::len));
                 if encoded_bytes > arena_limit {
-                    exn::bail!(ExecError::overflow(
-                        "FLATTEN row exceeds the Variant arena limit"
-                    ));
+                    return Err(
+                        ExecError::overflow("FLATTEN row exceeds the Variant arena limit").into(),
+                    );
                 }
                 if chunk.encoded_bytes.saturating_add(encoded_bytes) > arena_limit {
                     matched += flush(&mut chunk, charge, None)?;
@@ -713,7 +759,7 @@ impl UnnestOp {
                                 if exact_err.code != ErrorCode::MemoryLimitExceeded
                                     || chunk.rows.is_empty()
                                 {
-                                    return Err(exact_err);
+                                    return Err(exact_err.into());
                                 }
                                 matched += flush(&mut chunk, charge, None)?;
                                 charge.try_grow(bytes)?;
@@ -722,7 +768,7 @@ impl UnnestOp {
                                 reserved += deficit;
                             }
                         }
-                        Err(err) => return Err(err),
+                        Err(err) => return Err(err.into()),
                     }
                 }
                 reserved -= bytes;
