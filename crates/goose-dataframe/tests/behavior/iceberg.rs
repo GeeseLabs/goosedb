@@ -124,16 +124,17 @@ fn explain_analyze_self_join_keeps_both_scan_measurements() {
     let (physical, profile) = text.split_once("Execution Profile").unwrap();
     assert!(physical.contains("planned_pruned_files=1/3"), "{text}");
     assert!(physical.contains("planned_pruned_files=2/3"), "{text}");
-    assert!(!profile.contains("planned_pruned_files"), "{text}");
-    assert_eq!(
-        profile.matches("executed_pruned_files=").count(),
-        2,
-        "{text}"
-    );
-    for (files, groups) in [(1, 0), (2, 3)] {
+    let scans = profile
+        .split("MorselScanExec (readings)")
+        .skip(1)
+        .collect::<Vec<_>>();
+    assert_eq!(scans.len(), 2, "{text}");
+    for (scan, (files, groups)) in scans.iter().zip([(1, 0), (2, 3)]) {
+        assert_eq!(scan.matches("planned_pruned_files=").count(), 1, "{text}");
+        assert_eq!(scan.matches("executed_pruned_files=").count(), 1, "{text}");
         assert!(
-            profile.contains(&format!(
-                "executed_pruned_files={files}   executed_pruned_row_groups={groups}"
+            scan.contains(&format!(
+                "planned_pruned_files={files}/3   executed_pruned_files={files}   executed_pruned_row_groups={groups}"
             )),
             "{text}"
         );
