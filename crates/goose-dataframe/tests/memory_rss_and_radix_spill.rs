@@ -594,12 +594,12 @@ fn cascading_rollup_reclaims_groups_during_spill_replay() {
 
     // With these batch and cgroup sizes a ~39 KiB frame has only ~5 KiB of
     // headroom until the driver spills its groups. Keep spill files off tmpfs.
-    let _tight = GlobalContext::isolated()
+    let tight_host = GlobalContext::isolated()
         .cgroup_memory_limit_bytes(Some(6320 << 10))
         .process_rss_probe(Arc::new(|| Some(1 << 20)))
-        .build()
-        .enter();
-    let budget = ContainerMemory::current().unwrap();
+        .build();
+    let _tight = tight_host.enter();
+    let budget = ContainerMemory::current_for_host(&tight_host).unwrap();
     let pool = MemoryPool::new(budget.limit());
     let dir = tempfile::tempdir_in(".").unwrap();
     let runtime = Arc::new(DiskSpillRuntime::new(dir.path()));

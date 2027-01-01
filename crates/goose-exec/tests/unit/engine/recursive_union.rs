@@ -89,7 +89,7 @@ fn recursive_union_retains_only_matching_output_without_scratch() {
         .cgroup_memory_limit_bytes(Some(4 << 20))
         .build();
     let _guard = host.enter();
-    let container = ContainerMemory::current().unwrap();
+    let container = ContainerMemory::current_for_host(&host).unwrap();
     let config = ExecutionConfig::default().with_num_drivers(1);
     let catalog = Default::default();
     let ctx = ExecutionContext::local(&config, &catalog);

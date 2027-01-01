@@ -626,7 +626,6 @@ pub const AMBIENT_GLOBAL_CONTEXT_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/goose-exec/src/pool.rs", 1),
     ("crates/goose-io/src/store/object_store.rs", 1),
     ("crates/goose-session/src/context.rs", 1),
-    ("crates/goose-vector/src/container_memory.rs", 1),
     ("crates/goose-vector/src/deadline.rs", 1),
     ("crates/goose-vector/src/scan_budget.rs", 1),
 ];

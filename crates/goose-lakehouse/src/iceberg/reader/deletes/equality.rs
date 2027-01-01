@@ -236,12 +236,14 @@ pub(crate) struct SpillWriter {
     chunks: Vec<Vec<usize>>,
     buffers: Vec<Vec<u8>>,
     charge: SpillWriterCharge,
+    memory: Option<ContainerMemory>,
 }
 
 pub(crate) struct SpillKeys {
     reader: crate::spill::DiskSpillFileReader,
     _root: tempfile::TempDir,
     chunks: Vec<Vec<usize>>,
+    memory: Option<ContainerMemory>,
 }
 
 fn partition(hash: u64, count: usize) -> usize {
@@ -249,13 +251,12 @@ fn partition(hash: u64, count: usize) -> usize {
 }
 
 impl SpillWriter {
-    fn new() -> exn::Result<Self, IoError> {
-        let budget = ContainerMemory::current();
+    fn new(budget: Option<ContainerMemory>) -> exn::Result<Self, IoError> {
         let count = budget.as_ref().map_or(128, |b| {
             let max_parts = (b.spill_limit() / 4 / SPILL_BLOCK).clamp(2, 32);
             1usize << (usize::BITS - 1 - max_parts.leading_zeros())
         });
-        let mut charge = SpillWriterCharge::new(budget.map(|b| b.spill_workspace()));
+        let mut charge = SpillWriterCharge::new(budget.as_ref().map(|b| b.spill_workspace()));
         charge
             .grow_to(count * SPILL_BLOCK, "Equality delete spill partitions")
             .map_err(IoError::from_vector)?;
@@ -272,6 +273,7 @@ impl SpillWriter {
             chunks: vec![Vec::new(); count],
             buffers: vec![Vec::new(); count],
             charge,
+            memory: budget,
         })
     }
 
@@ -321,6 +323,7 @@ impl SpillWriter {
             reader: self.writer.finish_disk()?,
             _root: self.root,
             chunks: self.chunks,
+            memory: self.memory,
         })
     }
 }
@@ -329,8 +332,7 @@ impl SpillKeys {
     // Route surviving probes in bounded windows. Read only matching partitions,
     // one checksummed block at a time, and verify full bytes even on hash ties.
     fn remove(&self, columns: &[Vector], keep: &mut MutableBitmap) -> exn::Result<bool, IoError> {
-        let mut charge =
-            SpillWriterCharge::new(ContainerMemory::current().map(|b| b.spill_workspace()));
+        let mut charge = SpillWriterCharge::new(self.memory.as_ref().map(|b| b.spill_workspace()));
         let window = keep.len().min(4096);
         let index_bytes = window * std::mem::size_of::<(u64, usize)>();
         charge
@@ -408,20 +410,20 @@ impl std::fmt::Debug for EqualityDeleteSet {
     }
 }
 
-pub(crate) fn delete_budget() -> usize {
-    ContainerMemory::current().map_or(MAX_DELETE_CACHE_BYTES, |b| {
+pub(crate) fn delete_budget(memory: Option<&ContainerMemory>) -> usize {
+    memory.map_or(MAX_DELETE_CACHE_BYTES, |b| {
         (b.effective_limit() / 8).min(MAX_DELETE_CACHE_BYTES)
     })
 }
 
 impl EqualityDeleteSet {
-    pub(crate) fn new(equality_ids: Vec<i32>, keys: Keys) -> Self {
+    pub(crate) fn new(equality_ids: Vec<i32>, keys: Keys, memory: Option<ContainerMemory>) -> Self {
         Self {
             equality_ids,
             keys,
             has_null: false,
             spill: None,
-            charge: IoMemoryCharge::new(ContainerMemory::current()),
+            charge: IoMemoryCharge::new(memory),
         }
     }
 
@@ -464,7 +466,7 @@ impl EqualityDeleteSet {
                     continue;
                 }
             }
-            let mut writer = SpillWriter::new()?;
+            let mut writer = SpillWriter::new(self.charge.memory())?;
             self.keys.visit(|v| v.with_bytes(|b| writer.push(b)))?;
             self.keys = Keys::new(None);
             self.charge.shrink_to(0);
@@ -492,7 +494,7 @@ impl EqualityDeleteSet {
         limit: usize,
     ) -> exn::Result<Self, IoError> {
         let single = (columns.len() == 1).then(|| columns[0].data_type());
-        let mut set = Self::new(equality_ids, Keys::new(single.as_ref()));
+        let mut set = Self::new(equality_ids, Keys::new(single.as_ref()), None);
         let mut writer = None;
         set.append(
             columns,
@@ -598,8 +600,9 @@ fn collapse_same_id_delete_sets(sets: Vec<Arc<EqualityDeleteSet>>) -> Vec<Arc<Eq
         Keys::Integer(_) => Keys::Integer(TableSet::default()),
         Keys::Bytes(_) => Keys::Bytes(ByteKeys::default()),
     };
-    let mut union = EqualityDeleteSet::new(largest.equality_ids.clone(), keys);
-    let limit = delete_budget();
+    let memory = largest.charge.memory();
+    let mut union = EqualityDeleteSet::new(largest.equality_ids.clone(), keys, memory.clone());
+    let limit = delete_budget(memory.as_ref());
     for (i, set) in sets.iter().enumerate() {
         if Some(i) == dominant {
             continue;

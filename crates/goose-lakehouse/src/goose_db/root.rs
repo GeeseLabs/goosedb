@@ -82,7 +82,9 @@ pub(crate) fn read_local_file_view(
             file.read_exact_at(offset, &mut buf)?;
             Ok(Bytes::from(buf))
         },
-        |bytes| ReadBudget::current().reserve(bytes, "Goose footer"),
+        |bytes| {
+            ReadBudget::current_with_memory(file.container_memory()).reserve(bytes, "Goose footer")
+        },
     )?;
     Ok(Arc::new(view))
 }
@@ -161,9 +163,8 @@ fn decode_remote_tail(
         FileHeader::decode(&tail).into_io()?;
     }
     let version = Key::new(key, len, &payload, &tail[tail.len() - FILE_TRAILER_BYTES..]);
-    let cache = Arc::clone(
-        &crate::LakehouseGlobalContext::of(&crate::object_store::ambient_host()).goose_views,
-    );
+    let host = crate::object_store::ambient_host();
+    let cache = Arc::clone(&crate::LakehouseGlobalContext::of(&host).goose_views);
     if let Some(view) = cache.get(version) {
         return Ok(view);
     }
@@ -171,7 +172,7 @@ fn decode_remote_tail(
         len,
         &tail,
         |_, _| Ok(payload.clone()),
-        |bytes| ReadBudget::current().reserve(bytes, "Goose footer"),
+        |bytes| ReadBudget::current_for_host(&host).reserve(bytes, "Goose footer"),
     )?);
     cache.insert(
         version,

@@ -180,6 +180,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use bytes::Bytes;
+pub use column_filter::FilterColumnOptions;
 pub use column_filter::dictionary_may_match;
 pub use column_filter::filter_column_morsel_with_loader;
 pub use gather::DictionaryCache;
@@ -507,7 +508,7 @@ thread_local! {
 struct ScratchGuard(DecoderScratch, Option<goose_vector::ContainerMemory>);
 
 impl ScratchGuard {
-    fn acquire() -> Self {
+    fn acquire(memory: Option<goose_vector::ContainerMemory>) -> Self {
         let s = DECODER_SCRATCH.with(|cell| {
             if let Ok(mut b) = cell.try_borrow_mut() {
                 b.take().map(|(scratch, _)| scratch).unwrap_or_default()
@@ -515,7 +516,7 @@ impl ScratchGuard {
                 DecoderScratch::default()
             }
         });
-        Self(s, goose_vector::ContainerMemory::current())
+        Self(s, memory)
     }
 }
 

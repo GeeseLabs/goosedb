@@ -122,13 +122,14 @@ pub(crate) fn load_remote_files_with_known_sizes_for_host(
         .collect();
     let request =
         crate::object_store::IoRequestContext::capture().with_tenant(options.tenant.clone());
+    let memory = io.read_budget();
     let fetch_ctx = (
         Arc::clone(store),
         budget,
         io,
         capacity,
         footer_only,
-        ReadBudget::current(),
+        memory,
         Arc::new(request),
     );
     run_interleaved_fetch_decode(
@@ -365,11 +366,13 @@ pub fn read_local_parquet_metadata_with_prefetch(
     scratch: &mut Vec<u8>,
     prefetch_bytes: usize,
 ) -> exn::Result<Arc<ParquetMetaData>, IoError> {
+    let budget = ReadBudget::current_with_memory(pread.container_memory());
     let metadata = goose_parquet::metadata::read_with_scratch(
         pread,
         path.display(),
         scratch,
         prefetch_bytes,
+        &budget,
         |offset, buf| pread.read_exact_at(offset, buf),
     )?;
     Ok(Arc::new(metadata))
@@ -416,7 +419,7 @@ pub(crate) fn read_local_with_exactness_in(
             path.display()
         ))
     };
-    let _footer = ReadBudget::current().reserve(total as usize, "Parquet footer")?;
+    let _footer = io.read_budget().reserve(total as usize, "Parquet footer")?;
     // Use the general reader for valid footers too large to cache.
     const MAX_BUFFERED: u64 = (64 << 20) + PARQUET_TRAILER_BYTES;
     if total > MAX_BUFFERED {
@@ -768,7 +771,7 @@ pub(crate) fn load_parquet_metadata_and_tail_with_len_in(
     let key = key.to_owned();
     let deadline = crate::object_store::io_deadline();
     let budget = goose_vector::ScanByteBudget::current();
-    let memory = ReadBudget::current();
+    let memory = io.read_budget();
     crate::object_store::run_io(async move {
         crate::object_store::query_read(&budget, deadline, async move {
             let meta_cache = io.decoded.metadata();

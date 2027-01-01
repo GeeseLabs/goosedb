@@ -95,7 +95,7 @@ impl IcebergTableSource {
         {
             return Ok(regions);
         }
-        let memory = goose_vector::ContainerMemory::current();
+        let memory = self.io.container_memory();
         let mut budget = scan_opts.effective_max_prefetch_bytes(memory.as_ref()) as u64;
         // `(resolved key, region start, bytes before the footer tail, footer tail)`.
         let mut requests = Vec::new();

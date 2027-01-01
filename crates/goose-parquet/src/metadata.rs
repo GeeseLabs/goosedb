@@ -92,6 +92,7 @@ pub fn read_with_scratch(
     label: impl std::fmt::Display,
     scratch: &mut Vec<u8>,
     prefetch_bytes: usize,
+    budget: &goose_vector::eval_memory::ReadBudget,
     mut read_exact: impl FnMut(u64, &mut [u8]) -> exn::Result<(), IoError>,
 ) -> exn::Result<ParquetMetaData, IoError> {
     // Limit the retained allocation across files in a parallel scan.
@@ -107,8 +108,7 @@ pub fn read_with_scratch(
         scratch.resize(tail_len, 0);
         read_exact(file_size - tail_len as u64, scratch)?;
         let total = footer_length(scratch, file_size, || label.to_string())?;
-        _footer = goose_vector::eval_memory::ReadBudget::current()
-            .reserve(total as usize, "Parquet footer")?;
+        _footer = budget.reserve(total as usize, "Parquet footer")?;
         if total <= MAX_REUSED_FOOTER_BYTES + PARQUET_TRAILER_BYTES {
             let footer_len = total as usize - trailer;
             let already = tail_len - trailer;

@@ -78,6 +78,12 @@ use crate::decoder::thrift_scan::FastPageScanner;
 use crate::decoder::thrift_scan::RawPageKind;
 use crate::decoder::thrift_scan::decompress_raw_page;
 
+#[derive(Clone, Default)]
+pub struct FilterColumnOptions {
+    pub keep_values: bool,
+    pub memory: Option<goose_vector::ContainerMemory>,
+}
+
 /// Evaluates all predicates of one filter stage natively on a single column chunk over morsel
 /// `window`.
 /// Returns:
@@ -100,7 +106,10 @@ pub fn filter_column_morsel(
         dt,
         window,
         preds,
-        keep_values,
+        FilterColumnOptions {
+            keep_values,
+            memory: None,
+        },
         |start, len| pread.read_column_chunk(start, len),
     )
 }
@@ -113,7 +122,7 @@ pub fn filter_column_morsel_with_loader<F>(
     dt: &DataType,
     window: MorselWindow<'_>,
     preds: &[EarlyPredicate],
-    keep_values: bool,
+    options: FilterColumnOptions,
     load_chunk: F,
 ) -> exn::Result<FilteredColumn, IoError>
 where
@@ -156,8 +165,9 @@ where
             dt,
             preds,
             compiled,
-            keep_values,
+            keep_values: options.keep_values,
         },
+        options.memory,
     )
 }
 
@@ -166,6 +176,7 @@ pub fn dictionary_may_match(
     dt: &DataType,
     preds: &[EarlyPredicate],
     bytes: &[u8],
+    memory: Option<goose_vector::ContainerMemory>,
 ) -> exn::Result<bool, IoError> {
     // Dictionary-only probing cannot answer IS NULL on nullable columns.
     if !is_all_dictionary_encoded(col_meta)
@@ -181,7 +192,7 @@ pub fn dictionary_may_match(
     let RawPageKind::Dictionary { num_values } = raw.kind else {
         return Ok(true);
     };
-    let mut guard = ScratchGuard::acquire();
+    let mut guard = ScratchGuard::acquire(memory);
     if !matches!(
         col_meta.compression(),
         Compression::UNCOMPRESSED
@@ -300,6 +311,7 @@ fn filter_column_morsel_from_chunk(
     col_meta: &ColumnChunkMetaData,
     window: MorselWindow<'_>,
     spec: FilterColumnSpec<'_>,
+    memory: Option<goose_vector::ContainerMemory>,
 ) -> exn::Result<FilteredColumn, IoError> {
     let FilterColumnSpec {
         dt,
@@ -341,6 +353,7 @@ fn filter_column_morsel_from_chunk(
                 compiled: rest_compiled,
                 keep_values,
             },
+            memory,
         );
     }
     if let DataType::Decimal(p, s) = dt
@@ -359,6 +372,7 @@ fn filter_column_morsel_from_chunk(
                 compiled,
                 keep_values,
             },
+            memory,
         )?
         else {
             return Ok(None);
@@ -380,6 +394,7 @@ fn filter_column_morsel_from_chunk(
                 compiled: CompiledPreds::compile(&storage, &physical),
                 keep_values,
             },
+            memory,
         )?
         else {
             return Ok(None);
@@ -416,7 +431,7 @@ fn filter_column_morsel_from_chunk(
         return Ok(None);
     };
     let compression = cursor.compression();
-    let mut scratch_guard = ScratchGuard::acquire();
+    let mut scratch_guard = ScratchGuard::acquire(memory);
     let scratch = &mut scratch_guard.0;
 
     let mut dict_state = FilterDictState::None;

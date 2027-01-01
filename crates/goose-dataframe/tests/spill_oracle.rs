@@ -114,6 +114,7 @@ fn session(drivers: usize) -> SessionContext {
 }
 
 fn execute(
+    host: &GlobalContext,
     ctx: &SessionContext,
     plan: &PhysicalPlan,
     pool: &Arc<MemoryPool>,
@@ -122,7 +123,7 @@ fn execute(
     let exec = ExecutionContext::local(ctx.config(), ctx.catalog())
         .with_memory_pool(pool.clone())
         .with_spill_runtime(disk.clone());
-    let budget = ContainerMemory::current().unwrap();
+    let budget = ContainerMemory::current_for_host(host).unwrap();
     let workspace = budget.spill_workspace();
     workspace.enable_trace();
     let files = disk.files_created();
@@ -206,7 +207,7 @@ fn check(sql: &str, operator: &str, faults: bool) {
         let pool = MemoryPool::new(bytes);
         let mut run = || {
             let before = disk.bytes_spilled();
-            let mut rows = execute(&ctx, &plan, &pool, &disk)
+            let mut rows = execute(&host, &ctx, &plan, &pool, &disk)
                 .unwrap_or_else(|e| panic!("{sql} {drivers}: {e:?}"));
             assert_eq!(
                 disk.bytes_spilled() > before,
@@ -235,7 +236,7 @@ fn check(sql: &str, operator: &str, faults: bool) {
             ] {
                 disk.governor().set_fault_hook(Some(Arc::new(fault)));
                 let before = disk.files_created();
-                let Err(err) = execute(&ctx, &plan, &pool, &disk) else {
+                let Err(err) = execute(&host, &ctx, &plan, &pool, &disk) else {
                     panic!("injected spill fault did not fail {sql}");
                 };
                 assert!(disk.files_created() > before, "{sql}");
@@ -330,12 +331,12 @@ fn scan_recovery() {
                 .physical_query_plan(&ctx.query_logical_plan(&sql).unwrap())
                 .unwrap();
             *store.trigger.lock() = Some(fault);
-            let err = execute(&ctx, &plan, &pool, &disk).unwrap_err();
+            let err = execute(&host, &ctx, &plan, &pool, &disk).unwrap_err();
             assert!(store.trigger.lock().is_none(), "{sql} {fault:?}: {err:?}");
             assert_eq!(err.code, ErrorCode::Transport, "{sql} {fault:?}: {err:?}");
             let total = scan_faults::values().map(|v| v % 97).sum();
             assert_eq!(
-                execute(&ctx, &plan, &pool, &disk).unwrap(),
+                execute(&host, &ctx, &plan, &pool, &disk).unwrap(),
                 vec![vec![V::Int64(total)]]
             );
         }
@@ -358,10 +359,10 @@ fn tight_budgets_and_truncated_files_fail_cleanly() {
         .physical_query_plan(&ctx.query_logical_plan(sql).unwrap())
         .unwrap();
     let roomy = tight_memory_pool(64 << 20);
-    let expected = execute(&ctx, &plan, &roomy, &disk).unwrap();
+    let expected = execute(&host, &ctx, &plan, &roomy, &disk).unwrap();
     for bytes in budget_thresholds(roomy.peak_bytes()) {
         let budget = FailAfterNBytes::new(bytes);
-        match execute(&ctx, &plan, &budget.pool(), &disk) {
+        match execute(&host, &ctx, &plan, &budget.pool(), &disk) {
             Ok(rows) => assert_eq!(rows, expected, "{bytes}"),
             Err(err) => {
                 assert_eq!(err.code, ErrorCode::MemoryLimitExceeded, "{bytes}: {err:?}");

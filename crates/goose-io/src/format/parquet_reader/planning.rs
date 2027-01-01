@@ -690,7 +690,7 @@ impl ParquetTableSource {
                 && !plan.page_predicates.is_empty()
                 && meta.num_row_groups() > 1
         });
-        let memory = goose_vector::ContainerMemory::current();
+        let memory = self.io.container_memory();
         let prefetch_budget = plan
             .scan_opts
             .effective_max_prefetch_bytes(memory.as_ref())
