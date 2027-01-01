@@ -441,7 +441,7 @@ fn remote_iceberg_stage_scan_rejects_local_file_path_smuggling() {
     let body = &encoded[3..];
     let json_len = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
     let mut json_val: serde_json::Value = serde_json::from_slice(&body[4..4 + json_len]).unwrap();
-    json_val["Iceberg"]["table_location"] = serde_json::json!("s3://example-bucket/warehouse/tbl");
+    json_val["table_location"] = serde_json::json!("s3://example-bucket/warehouse/tbl");
     let patched_json = serde_json::to_vec(&json_val).unwrap();
     let mut patched = Vec::new();
     patched.extend_from_slice(&encoded[..3]);
