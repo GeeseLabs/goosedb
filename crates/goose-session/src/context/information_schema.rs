@@ -597,7 +597,8 @@ impl SessionContext {
                 Ok(match mount.kind {
                     MountKind::Iceberg => {
                         let catalog =
-                            goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                            goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open_for_global(
+                                self.global_context(),
                                 &mount.source,
                                 self.mount_credentials(mount, &mount.source)?,
                             )?;

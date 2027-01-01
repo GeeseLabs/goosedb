@@ -344,10 +344,12 @@ impl SessionContext {
             }
             Some(mounted) if mounted.mount.kind == goose_lakehouse::mounts::MountKind::Iceberg => {
                 let mount = mounted.mount;
-                let catalog = goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
-                    &mount.source,
-                    self.mount_credentials(mount, &mount.source)?,
-                )?;
+                let catalog =
+                    goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open_for_global(
+                        self.global_context(),
+                        &mount.source,
+                        self.mount_credentials(mount, &mount.source)?,
+                    )?;
                 let mut matched = None;
                 for id in mounted.read_table_ids() {
                     if let Some(loaded) = catalog.load_table(&id.namespace, &id.name)? {

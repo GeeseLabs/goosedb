@@ -64,7 +64,7 @@ use crate::OpenDalObjectStore;
 use crate::StorageLocation;
 use crate::credentials::StorageCredentials;
 use crate::iceberg::metadata::IcebergTableMetadata;
-use crate::run_io;
+use crate::object_store::run_io_for_host;
 
 /// Identifies a table inside an `iceberg` catalog for maintenance commits.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,6 +99,8 @@ pub fn is_s3_warehouse_uri(uri: &str) -> bool {
 /// Thin `goose-io` adapter over `goose_iceberg_catalog::S3CasCatalog`.
 #[derive(Clone)]
 pub struct S3CasCatalogAdapter {
+    pub(crate) host: Arc<goose_ir::GlobalContext>,
+    pub(crate) io: Arc<crate::IoGlobalContext>,
     pub(crate) lh: Arc<crate::LakehouseGlobalContext>,
     pub(crate) warehouse: StorageLocation,
     pub(crate) credentials: StorageCredentials,
@@ -113,12 +115,20 @@ impl S3CasCatalogAdapter {
             return Ok(());
         }
         let store = if self.maintain_only {
-            OpenDalObjectStore::with_credentials_for_maintain(self.credentials.clone())
+            OpenDalObjectStore::with_credentials_for_maintain_for_host(
+                Arc::clone(&self.host),
+                self.credentials.clone(),
+            )
         } else {
-            OpenDalObjectStore::with_credentials(self.credentials.clone())
+            OpenDalObjectStore::with_credentials_for_host(
+                Arc::clone(&self.host),
+                self.credentials.clone(),
+            )
         };
         let warehouse = self.warehouse.to_string();
-        run_io(async move { store.verify_s3_conditional_write_support(&warehouse).await })
+        run_io_for_host(&self.host, &self.io, async move {
+            store.verify_s3_conditional_write_support(&warehouse).await
+        })
     }
 
     pub(crate) fn with_cas_err<T>(
@@ -142,6 +152,15 @@ impl S3CasCatalogAdapter {
         Self::open_with_mode(host, io, warehouse, credentials, false)
     }
 
+    pub fn open_for_global(
+        host: &Arc<goose_ir::GlobalContext>,
+        warehouse: &str,
+        credentials: StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        let io = crate::IoGlobalContext::of(host);
+        Self::open_for_host(Arc::clone(host), io, warehouse, credentials)
+    }
+
     /// Opens an S3-CAS / local-CAS catalog adapter whose conditional metadata updates authorize
     /// against [`crate::LocationPolicy::check_maintain_path`]. Reserved for Iceberg maintenance.
     pub(crate) fn open_for_maintain(
@@ -149,6 +168,15 @@ impl S3CasCatalogAdapter {
         credentials: StorageCredentials,
     ) -> exn::Result<Self, IoError> {
         let (host, io) = crate::object_store::ambient_host_and_io();
+        Self::open_for_maintain_for_host(host, io, warehouse, credentials)
+    }
+
+    pub(crate) fn open_for_maintain_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
+        warehouse: &str,
+        credentials: StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
         Self::open_with_mode(host, io, warehouse, credentials, true)
     }
 
@@ -165,13 +193,17 @@ impl S3CasCatalogAdapter {
         let pointer_writes = PointerWriteTracker::default();
         let store: Arc<dyn CasObjectStore> = if location.is_remote() {
             if maintain_only {
-                Arc::new(OpenDalCasStore::new_for_maintain(
+                Arc::new(OpenDalCasStore::new_for_maintain_for_host(
+                    Arc::clone(&host),
+                    Arc::clone(&io),
                     warehouse.clone(),
                     credentials.clone(),
                     pointer_writes.clone(),
                 ))
             } else {
-                Arc::new(OpenDalCasStore::new(
+                Arc::new(OpenDalCasStore::new_for_host(
+                    Arc::clone(&host),
+                    Arc::clone(&io),
                     warehouse.clone(),
                     credentials.clone(),
                     pointer_writes.clone(),
@@ -197,6 +229,8 @@ impl S3CasCatalogAdapter {
         let lh = crate::LakehouseGlobalContext::of(&host);
         let inner = S3CasCatalog::new(&warehouse, store).map_err(map_cas_error)?;
         Ok(Self {
+            host,
+            io,
             lh,
             warehouse: location,
             credentials,
@@ -217,12 +251,8 @@ impl S3CasCatalogAdapter {
     ) -> exn::Result<String, IoError> {
         let warehouse = String::from(StorageLocation::parse_s3_warehouse(warehouse)?);
         let ident = build_ident(namespace, name)?;
-        let dummy = Arc::new(OpenDalCasStore::new(
-            warehouse.clone(),
-            StorageCredentials::default(),
-            PointerWriteTracker::default(),
-        ));
-        let cat = S3CasCatalog::new(&warehouse, dummy).map_err(map_cas_error)?;
+        let cat =
+            S3CasCatalog::new(&warehouse, Arc::new(store::NoopCasStore)).map_err(map_cas_error)?;
         cat.default_table_location(&ident).map_err(map_cas_error)
     }
 
@@ -236,9 +266,14 @@ impl S3CasCatalogAdapter {
     ) -> exn::Result<String, IoError> {
         let location = Self::default_location(self.warehouse(), namespace, name)?;
         let occupied = if crate::is_remote_uri(&location) {
-            let store = OpenDalObjectStore::with_credentials(self.credentials.clone());
+            let store = OpenDalObjectStore::with_credentials_for_host(
+                Arc::clone(&self.host),
+                self.credentials.clone(),
+            );
             let loc_check = location.clone();
-            match run_io(async move { store.list_entries(&loc_check, false).await }) {
+            match run_io_for_host(&self.host, &self.io, async move {
+                store.list_entries(&loc_check, false).await
+            }) {
                 Ok(entries) => !entries.is_empty(),
                 Err(error) if error.code == ErrorCode::TableNotFound => false,
                 Err(error) => return Err(error),
@@ -469,9 +504,11 @@ impl S3CasCatalogAdapter {
         &self,
         metadata_location: &str,
     ) -> exn::Result<IcebergTableMetadata, IoError> {
-        let store: Arc<dyn crate::ObjectStore> = Arc::new(OpenDalObjectStore::with_credentials(
-            self.credentials.clone(),
-        ));
+        let store: Arc<dyn crate::ObjectStore> =
+            Arc::new(OpenDalObjectStore::with_credentials_for_host(
+                Arc::clone(&self.host),
+                self.credentials.clone(),
+            ));
         IcebergTableMetadata::load_from_store(&store, metadata_location)
     }
 }

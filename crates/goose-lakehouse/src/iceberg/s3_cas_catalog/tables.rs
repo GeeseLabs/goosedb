@@ -14,6 +14,8 @@
 
 //! Iceberg table CRUD, legacy local table discovery, registration, and SQL write binding.
 
+use std::sync::Arc;
+
 use goose_iceberg_catalog::CatalogTableEntry;
 use goose_iceberg_catalog::CatalogTablePointer;
 use goose_iceberg_catalog::CommitOptions;
@@ -39,7 +41,7 @@ use crate::iceberg::s3_cas_catalog::commit::check_metadata_location;
 use crate::iceberg::s3_cas_catalog::is_table_not_found;
 use crate::iceberg::s3_cas_catalog::local;
 use crate::iceberg::s3_cas_catalog::map_cas_error;
-use crate::run_io;
+use crate::object_store::run_io_for_host;
 
 impl S3CasCatalogAdapter {
     /// Creates a table as an ad-hoc writer. Declaring `goose.managed_by` requires
@@ -429,7 +431,10 @@ impl S3CasCatalogAdapter {
     ) -> exn::Result<CommittedTable, IoError> {
         let canonical = StorageLocation::parse_s3_warehouse(location)?;
         self.check_warehouse_child(&canonical)?;
-        let store = OpenDalObjectStore::with_credentials(self.credentials.clone());
+        let store = OpenDalObjectStore::with_credentials_for_host(
+            Arc::clone(&self.host),
+            self.credentials.clone(),
+        );
         let meta_path = if canonical.as_str().ends_with(".json") {
             canonical.into()
         } else {
@@ -438,7 +443,11 @@ impl S3CasCatalogAdapter {
                 .ok_or_else(|| IoError::table_not_found("No Iceberg metadata in table directory"))?
         };
         let key = meta_path.clone();
-        let bytes = run_io(async move { store.read_all(&key).await })?;
+        let bytes = run_io_for_host(
+            &self.host,
+            &self.io,
+            async move { store.read_all(&key).await },
+        )?;
         let parsed = TableMetadata::parse(&bytes).map_err(|err| {
             IoError::data_corruption(format!(
                 "Failed to parse Iceberg TableMetadata {}: {err:#}",

@@ -44,8 +44,80 @@ use crate::OpenDalObjectStore;
 use crate::credentials::StorageCredentials;
 use crate::iceberg::s3_cas_catalog::io_to_store_err;
 use crate::iceberg::s3_cas_catalog::is_s3_warehouse_uri;
-use crate::object_store::run_cleanup_io;
-use crate::run_io;
+use crate::object_store::before_deadline;
+use crate::object_store::run_io_for_host;
+
+/// Pure-computation placeholder store used only to derive canonical table locations without I/O.
+pub(crate) struct NoopCasStore;
+
+impl ObjectIO for NoopCasStore {
+    fn validate_object_path(&self, _path: &str) -> StoreResult<()> {
+        Err(CatalogStoreError::invalid_input(
+            "NoopCasStore does not perform object I/O",
+        ))
+    }
+
+    fn get(&self, _path: &str) -> StoreResult<Vec<u8>> {
+        Err(CatalogStoreError::invalid_input(
+            "NoopCasStore does not perform object I/O",
+        ))
+    }
+
+    fn put(&self, _path: &str, _bytes: &[u8]) -> StoreResult<()> {
+        Err(CatalogStoreError::invalid_input(
+            "NoopCasStore does not perform object I/O",
+        ))
+    }
+}
+
+impl CasObjectStore for NoopCasStore {
+    fn exists(&self, _key: &str) -> Result<bool, S3CasError> {
+        Err(S3CasError::from(CatalogStoreError::invalid_input(
+            "NoopCasStore does not perform object I/O",
+        )))
+    }
+
+    fn get_with_etag(&self, _path: &str) -> StoreResult<Option<VersionedObject>> {
+        Err(CatalogStoreError::invalid_input(
+            "NoopCasStore does not perform object I/O",
+        ))
+    }
+
+    fn put_if_not_exists(&self, _path: &str, _bytes: &[u8]) -> StoreResult<ConditionalWrite> {
+        Err(CatalogStoreError::invalid_input(
+            "NoopCasStore does not perform object I/O",
+        ))
+    }
+
+    fn put_if_match(
+        &self,
+        _path: &str,
+        _expected_etag: &str,
+        _bytes: &[u8],
+    ) -> StoreResult<ConditionalWrite> {
+        Err(CatalogStoreError::invalid_input(
+            "NoopCasStore does not perform object I/O",
+        ))
+    }
+
+    fn delete(&self, _path: &str) -> StoreResult<()> {
+        Err(CatalogStoreError::invalid_input(
+            "NoopCasStore does not perform object I/O",
+        ))
+    }
+
+    fn delete_if_match(&self, _path: &str, _expected_etag: &str) -> StoreResult<ConditionalWrite> {
+        Err(CatalogStoreError::invalid_input(
+            "NoopCasStore does not perform object I/O",
+        ))
+    }
+
+    fn list_prefix(&self, _prefix: &str) -> StoreResult<Vec<String>> {
+        Err(CatalogStoreError::invalid_input(
+            "NoopCasStore does not perform object I/O",
+        ))
+    }
+}
 
 /// A string field of a JSON object.
 pub(crate) fn json_str(bytes: &[u8], field: &str) -> Option<String> {
@@ -82,6 +154,8 @@ impl PointerWriteTracker {
 }
 
 pub(crate) struct OpenDalCasStore {
+    host: Arc<goose_ir::GlobalContext>,
+    io: Arc<crate::IoGlobalContext>,
     warehouse: String,
     store: OpenDalObjectStore,
     credentials: StorageCredentials,
@@ -90,13 +164,18 @@ pub(crate) struct OpenDalCasStore {
 }
 
 impl OpenDalCasStore {
-    pub(crate) fn new(
+    pub(crate) fn new_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
         warehouse: String,
         credentials: StorageCredentials,
         pointer_writes: PointerWriteTracker,
     ) -> Self {
-        let store = OpenDalObjectStore::with_credentials(credentials.clone());
+        let store =
+            OpenDalObjectStore::with_credentials_for_host(Arc::clone(&host), credentials.clone());
         Self {
+            host,
+            io,
             warehouse,
             store,
             credentials,
@@ -105,19 +184,36 @@ impl OpenDalCasStore {
         }
     }
 
-    pub(crate) fn new_for_maintain(
+    pub(crate) fn new_for_maintain_for_host(
+        host: Arc<goose_ir::GlobalContext>,
+        io: Arc<crate::IoGlobalContext>,
         warehouse: String,
         credentials: StorageCredentials,
         pointer_writes: PointerWriteTracker,
     ) -> Self {
-        let store = OpenDalObjectStore::with_credentials_for_maintain(credentials.clone());
+        let store = OpenDalObjectStore::with_credentials_for_maintain_for_host(
+            Arc::clone(&host),
+            credentials.clone(),
+        );
         Self {
+            host,
+            io,
             warehouse,
             store,
             credentials,
             maintain_only: true,
             pointer_writes,
         }
+    }
+
+    fn run_cleanup_io<T: Send + 'static>(
+        &self,
+        fut: impl std::future::Future<Output = exn::Result<T, IoError>> + Send + 'static,
+    ) -> exn::Result<T, IoError> {
+        let deadline = goose_vector::QueryDeadline::after_ms_for_host(&self.host, Some(15_000));
+        run_io_for_host(&self.host, &self.io, async move {
+            before_deadline(deadline, fut).await
+        })
     }
 
     fn check_write_policy(&self, path: &str) -> StoreResult<()> {
@@ -132,8 +228,10 @@ impl OpenDalCasStore {
     fn verify_cas_support(&self) -> StoreResult<()> {
         let store = self.store.clone();
         let warehouse = self.warehouse.clone();
-        run_io(async move { store.verify_s3_conditional_write_support(&warehouse).await })
-            .map_err(io_to_store_err)
+        run_io_for_host(&self.host, &self.io, async move {
+            store.verify_s3_conditional_write_support(&warehouse).await
+        })
+        .map_err(io_to_store_err)
     }
 
     /// Decides a conditional write that did not report success. The client repeats a request
@@ -179,7 +277,7 @@ impl OpenDalCasStore {
     ) -> StoreResult<Option<String>> {
         let store = self.store.clone();
         let key = path.to_owned();
-        let current = run_cleanup_io(async move { store.read_with_etag(&key).await });
+        let current = self.run_cleanup_io(async move { store.read_with_etag(&key).await });
         let Some((etag, current)) = current.map_err(io_to_store_err)? else {
             return Ok(None);
         };
@@ -199,7 +297,7 @@ impl OpenDalCasStore {
         self.validate_object_path(&head)?;
         let store = self.store.clone();
         let head_key = head.clone();
-        let metadata = run_cleanup_io(async move { store.read_all(&head_key).await });
+        let metadata = self.run_cleanup_io(async move { store.read_all(&head_key).await });
         let metadata: serde_json::Value =
             serde_json::from_slice(&metadata.map_err(io_to_store_err)?).map_err(|e| {
                 CatalogStoreError::data_corruption(format!(
@@ -234,7 +332,12 @@ impl ObjectIO for OpenDalCasStore {
         self.validate_object_path(path)?;
         let store = self.store.clone();
         let key = path.to_owned();
-        let bytes = run_io(async move { store.read_all(&key).await }).map_err(io_to_store_err)?;
+        let bytes = run_io_for_host(
+            &self.host,
+            &self.io,
+            async move { store.read_all(&key).await },
+        )
+        .map_err(io_to_store_err)?;
         Ok(bytes.to_vec())
     }
 
@@ -257,14 +360,14 @@ impl ObjectIO for OpenDalCasStore {
             });
             order.push(idx);
         }
-        let width = crate::ObjectStoreScanOptions::default()
+        let width = crate::ObjectStoreScanOptions::default_for_host(&self.host)
             .io_concurrency
             .max(1);
         let mut fetched: Vec<Vec<u8>> = Vec::with_capacity(unique.len());
         for wave in unique.chunks(width) {
             let store = self.store.clone();
             let keys: Vec<String> = wave.to_vec();
-            let batch = run_io(async move {
+            let batch = run_io_for_host(&self.host, &self.io, async move {
                 let reads = keys
                     .iter()
                     .map(
@@ -297,7 +400,9 @@ impl ObjectIO for OpenDalCasStore {
         let store = self.store.clone();
         let key = path.to_owned();
         let payload = bytes.to_vec();
-        match run_io(async move { store.write_if_not_exists(&key, payload).await }) {
+        match run_io_for_host(&self.host, &self.io, async move {
+            store.write_if_not_exists(&key, payload).await
+        }) {
             Ok(()) => Ok(()),
             Err(err) if err.code == ErrorCode::CasConflict => {
                 let existing = self.get(path)?;
@@ -317,16 +422,20 @@ impl CasObjectStore for OpenDalCasStore {
         self.validate_object_path(key).map_err(S3CasError::from)?;
         let store = self.store.clone();
         let key = key.to_owned();
-        run_io(async move { store.object_exists(&key).await })
-            .map_err(|err| S3CasError::from(io_to_store_err(err)))
+        run_io_for_host(&self.host, &self.io, async move {
+            store.object_exists(&key).await
+        })
+        .map_err(|err| S3CasError::from(io_to_store_err(err)))
     }
 
     fn get_with_etag(&self, path: &str) -> StoreResult<Option<VersionedObject>> {
         self.validate_object_path(path)?;
         let store = self.store.clone();
         let key = path.to_owned();
-        let found =
-            run_io(async move { store.read_with_etag(&key).await }).map_err(io_to_store_err)?;
+        let found = run_io_for_host(&self.host, &self.io, async move {
+            store.read_with_etag(&key).await
+        })
+        .map_err(io_to_store_err)?;
         Ok(found.map(|(etag, bytes)| VersionedObject {
             etag,
             bytes: bytes.to_vec(),
@@ -341,7 +450,7 @@ impl CasObjectStore for OpenDalCasStore {
         let store = self.store.clone();
         let key = path.to_owned();
         let payload = bytes.to_vec();
-        let outcome = run_io(async move {
+        let outcome = run_io_for_host(&self.host, &self.io, async move {
             store
                 .write_if_not_exists_returning_etag(&key, payload)
                 .await
@@ -363,7 +472,7 @@ impl CasObjectStore for OpenDalCasStore {
         let key = path.to_owned();
         let etag = expected_etag.to_owned();
         let payload = bytes.to_vec();
-        let outcome = run_io(async move {
+        let outcome = run_io_for_host(&self.host, &self.io, async move {
             store
                 .write_if_match_returning_etag(&key, &etag, payload)
                 .await
@@ -375,7 +484,9 @@ impl CasObjectStore for OpenDalCasStore {
         self.validate_object_path(path)?;
         let store = self.store.clone();
         let key = path.to_owned();
-        match run_io(async move { store.delete_object(&key).await }) {
+        match run_io_for_host(&self.host, &self.io, async move {
+            store.delete_object(&key).await
+        }) {
             Ok(()) => Ok(()),
             Err(err) if err.code == ErrorCode::TableNotFound => Ok(()),
             Err(err) => Err(io_to_store_err(err)),
@@ -393,8 +504,10 @@ impl CasObjectStore for OpenDalCasStore {
         let store = self.store.clone();
         let key = path.to_owned();
         let etag = expected_etag.to_owned();
-        let deleted = run_io(async move { store.delete_if_match(&key, &etag).await })
-            .map_err(io_to_store_err)?;
+        let deleted = run_io_for_host(&self.host, &self.io, async move {
+            store.delete_if_match(&key, &etag).await
+        })
+        .map_err(io_to_store_err)?;
         if deleted {
             Ok(ConditionalWrite::Written {
                 etag: expected_etag.to_owned(),
@@ -414,13 +527,13 @@ impl CasObjectStore for OpenDalCasStore {
         for key in keys {
             self.validate_object_path(key).map_err(S3CasError::from)?;
         }
-        let width = crate::ObjectStoreScanOptions::default()
+        let width = crate::ObjectStoreScanOptions::default_for_host(&self.host)
             .io_concurrency
             .max(1);
         for wave in keys.chunks(width) {
             let store = self.store.clone();
             let batch = wave.to_vec();
-            run_io(async move {
+            run_io_for_host(&self.host, &self.io, async move {
                 let deletes = batch
                     .iter()
                     .map(|key| -> crate::BoxFuture<'_, exn::Result<(), IoError>> {
@@ -453,7 +566,9 @@ impl CasObjectStore for OpenDalCasStore {
             + if prefix.ends_with('/') { "/" } else { "" };
         let store = self.store.clone();
         let key = prefix.clone();
-        let entries = match run_io(async move { store.list_entries(&key, true).await }) {
+        let entries = match run_io_for_host(&self.host, &self.io, async move {
+            store.list_entries(&key, true).await
+        }) {
             Ok(entries) => entries,
             Err(err) if err.code == ErrorCode::TableNotFound => return Ok(Vec::new()),
             Err(err) => return Err(io_to_store_err(err)),

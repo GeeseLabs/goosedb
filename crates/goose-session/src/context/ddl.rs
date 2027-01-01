@@ -474,11 +474,13 @@ impl SessionContext {
             let credentials = self
                 .mount_credentials(mount, &mount.source)
                 .map_err(DataFrameError::from_io)?;
-            let catalog = goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
-                &mount.source,
-                credentials,
-            )
-            .map_err(DataFrameError::from_io)?;
+            let catalog =
+                goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open_for_global(
+                    self.global_context(),
+                    &mount.source,
+                    credentials,
+                )
+                .map_err(DataFrameError::from_io)?;
             let mut found = None;
             for id in mounted.read_table_ids() {
                 if let Some(entry) = catalog
