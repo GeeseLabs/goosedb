@@ -878,3 +878,161 @@ fn goose_native_varlen_offsets_dict_and_is_valid_zero_payload_io() {
         "expected PageIndex-only IsValid over AllNonNull/AllNull to read 0 payload/offsets bytes, got {valid_bytes}"
     );
 }
+
+#[test]
+fn goose_multithreaded_length_pruned_pages_preserve_sidecars_for_sibling_morsels() {
+    use goose_exec::ExecutionConfig;
+    use goose_vector::StringViewBuilder;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. High-cardinality pseudo-random strings across 5 length blocks (FSST / Zstd-dict / Plain).
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("s", DataType::Utf8, false),
+        Field::new("d", DataType::Utf8, false),
+    ]));
+    let alphabet = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let mut state = 0x5EED_CAFE_1234_5678u64;
+    let mut next_u64 = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        state
+    };
+    let lengths = [16usize, 106, 506, 1006, 5006];
+    let tags = ["alpha", "beta", "gamma"];
+    let total_rows = lengths.len() * 2_000;
+    let mut ids = Vec::with_capacity(total_rows);
+    let mut s_builder = StringViewBuilder::with_capacity(total_rows);
+    let mut d_builder = StringViewBuilder::with_capacity(total_rows);
+    let mut scratch = String::with_capacity(5006);
+    for (block, &len) in lengths.iter().enumerate() {
+        for r in 0..2_000 {
+            ids.push((block * 2_000 + r) as i64);
+            scratch.clear();
+            for _ in 0..len {
+                let idx = (next_u64() >> 32) as usize % alphabet.len();
+                scratch.push(alphabet[idx] as char);
+            }
+            s_builder.try_append_str(&scratch).unwrap();
+            d_builder.try_append_str(tags[block % tags.len()]).unwrap();
+        }
+    }
+    let rand_batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![
+            Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from(ids),
+                nulls: None,
+            }),
+            Vector::Flat(s_builder.finish()),
+            Vector::Flat(d_builder.finish()),
+        ],
+    )
+    .unwrap();
+    let rand_path = dir.path().join("synth_random.goose");
+    goose_lakehouse::write_goose_file(
+        &rand_path,
+        &schema,
+        std::slice::from_ref(&rand_batch),
+        goose_lakehouse::GooseWriteOptions::default(),
+        &[],
+        goose_lakehouse::SinkWriteMode::Overwrite,
+    )
+    .unwrap();
+
+    // 2. Low-cardinality repeated strings across the same 5 length blocks (DictBitPack).
+    let dict_path = dir.path().join("synth_repeat.goose");
+    let mut writer_ctx = SessionContext::new();
+    let copy_sql = format!(
+        "COPY (
+            SELECT i AS id,
+                   CASE WHEN i < 2000 THEN repeat('a', 16)
+                        WHEN i < 4000 THEN repeat('b', 106)
+                        WHEN i < 6000 THEN repeat('c', 506)
+                        WHEN i < 8000 THEN repeat('d', 1006)
+                        ELSE repeat('e', 5006)
+                   END AS s
+            FROM range(10000) t(i)
+        ) TO '{}' WITH (FORMAT GOOSE, OVERWRITE TRUE)",
+        dict_path.display()
+    );
+    writer_ctx.execute_etl_sql(&copy_sql).unwrap();
+
+    // Verify deterministic sequential execution of pruned page-range morsels before unpruned
+    // sibling morsels sharing the same `SharedStripeMeta` on both files.
+    for path in [&rand_path, &dict_path] {
+        let src = goose_lakehouse::GooseTableSource::open_location(
+            "t",
+            path.to_str().unwrap(),
+            goose_io::credentials::StorageCredentials::default(),
+        )
+        .unwrap();
+        let sub_id = goose_ir::next_column_id();
+        let scan_fields = [ScanField {
+            col: 1,
+            projection: ColumnProjection::CharLen,
+            id: sub_id,
+        }];
+        let len_pred = Expr::BinaryExpr {
+            left: Box::new(Expr::Column {
+                id: sub_id,
+                qualifier: None,
+                name: "s".into(),
+                data_type: DataType::Int32,
+            }),
+            op: BinaryOp::Gt,
+            right: Box::new(Expr::Literal(ScalarValue::Int32(4000))),
+            data_type: DataType::Boolean,
+        };
+        let (morsels, _) = src
+            .plan_morsels(
+                ScanPlanRequest::new(None, std::slice::from_ref(&len_pred), 2048)
+                    .with_scan_fields(Some(&scan_fields))
+                    .with_drivers(4),
+            )
+            .unwrap();
+        assert!(
+            morsels.len() > 1,
+            "expected multi-driver scan of {} to split stripe into multiple page-range morsels",
+            path.display()
+        );
+        let mut matched = 0usize;
+        for morsel in &morsels {
+            for batch in src.read_morsel(morsel, 2048).unwrap() {
+                matched += batch.active_rows();
+            }
+        }
+        assert_eq!(
+            matched,
+            2_000,
+            "sequential morsel order for {}",
+            path.display()
+        );
+    }
+
+    // Verify end-to-end SQL across single and multi-driver counts (1, 2, 4, 8) for both
+    // `LENGTH` (`CharLen`) and `OCTET_LENGTH` (`ByteLen`).
+    for drivers in [1usize, 2, 4, 8] {
+        let mut ctx =
+            SessionContext::with_config(ExecutionConfig::default().with_num_drivers(drivers));
+        for (label, path) in [("random", &rand_path), ("repeat", &dict_path)] {
+            for pred in ["LENGTH(s) > 4000", "OCTET_LENGTH(s) > 4000"] {
+                let sql = format!("SELECT COUNT(*) FROM '{}' WHERE {pred}", path.display());
+                for run in 0..3 {
+                    let rows = eval_rows(&mut ctx, &sql);
+                    assert_eq!(
+                        rows,
+                        vec![vec![ScalarValue::Int64(2_000)]],
+                        "label={label} drivers={drivers} pred={pred} run={run}"
+                    );
+                }
+            }
+            let all_sql = format!("SELECT COUNT(*) FROM '{}'", path.display());
+            assert_eq!(
+                eval_rows(&mut ctx, &all_sql),
+                vec![vec![ScalarValue::Int64(10_000)]],
+                "unfiltered label={label} drivers={drivers}"
+            );
+        }
+    }
+}

@@ -156,6 +156,7 @@ pub(crate) struct DecodedColMetaBytes {
     pub(crate) offsets: Option<Bytes>,
     pub(crate) page_dict_masks: Option<Bytes>,
     pub(crate) prefetched: Option<PrefetchedColData>,
+    pub(crate) publish_shared: bool,
 }
 
 pub(crate) struct ColScanState {
