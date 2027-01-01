@@ -212,6 +212,20 @@ fn fused_aggregate_reports_live_errors_in_tile_order() {
     check(&conditional, 0, 1, 129, None, Ok(ScalarValue::Int64(0)));
     check(&conditional, 0, 64, 129, None, Ok(ScalarValue::Int64(63)));
 
+    // When the last upstream filter shares a span with the aggregate
+    // arguments, a failed conditional must retain every filter survivor.
+    // The NULL guard suppresses the zero divisor even on a later tile.
+    for zero in [0, 31, 63, 64, 99] {
+        check(
+            &conditional,
+            zero,
+            129,
+            257,
+            Some(x.clone().lt(lit(2_i64))),
+            Ok(ScalarValue::Int64(128)),
+        );
+    }
+
     // Aggregate FILTER must hide both faults, including a NULL predicate at zero.
     for (mut agg, expected) in [(sum(x), 63), (quotient, 126)] {
         let Expr::Aggregate { filter, .. } = &mut agg else {

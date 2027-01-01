@@ -42,7 +42,11 @@ pub(super) struct BatchMaterialize<'a> {
 }
 
 impl<'a> BatchMaterialize<'a> {
-    pub(super) fn new(plan: &'a TileProgram, batch: &RowVector) -> exn::Result<Self, ExecError> {
+    pub(super) fn new(
+        plan: &'a TileProgram,
+        batch: &RowVector,
+        suffix: bool,
+    ) -> exn::Result<Self, ExecError> {
         let max_rows = plan.output_cap.unwrap_or_else(|| {
             plan.steps()
                 .iter()
@@ -53,7 +57,7 @@ impl<'a> BatchMaterialize<'a> {
         });
         let mut scratch = EvalScratchGuard::default();
         let indices = if plan.projection.needs_kept_indices()
-            && (batch.selection.is_some() || plan.changes_cardinality())
+            && (suffix || batch.selection.is_some() || plan.changes_cardinality())
         {
             scratch
                 .try_reserve_total(max_rows.saturating_mul(size_of::<u32>()))

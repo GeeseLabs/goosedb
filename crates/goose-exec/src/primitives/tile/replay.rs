@@ -68,6 +68,9 @@ impl TileProgram {
                         break;
                     }
                 }
+                StreamStep::UniqueGroup { agg, .. } => {
+                    one = agg.finalize_unique_partial_batch(&one)?;
+                }
                 StreamStep::RowNumbers { schema, .. } => {
                     let (_, reg) = self
                         .number_slots

@@ -152,10 +152,12 @@ pub(in crate::primitives) struct Allocation {
 
 impl LaneProgram {
     pub(in crate::primitives) fn wide_regs(&self) -> usize {
+        // Physical slots put wide values first. Unallocated replay
+        // programs may mix widths, so cover their last wide slot too.
         self.reg_types
             .iter()
-            .take_while(|ty| **ty == LaneType::Wide128)
-            .count()
+            .rposition(|ty| *ty == LaneType::Wide128)
+            .map_or(0, |i| i + 1)
     }
 
     /// Scalar SSA numbers increase in emission order. A register read at the
@@ -260,10 +262,18 @@ impl LaneProgram {
         }
         self.reg_types = types;
         self.reg_vec_slot = slots;
-        // CountActive samples before reuse. A fault is replayed from the
-        // block entry, since an SSA definition no longer owns a unique slot.
-        self.intermediate_filters.clear();
-        self.direct_fault_regs = None;
+        // Keep the diagnostic boundary in program order when SSA
+        // definitions start sharing slots. A later CASE condition may
+        // need the aggregate's predicate semantics on a NULL left side.
+        let super::FaultBoundary::VirtualReg(first) = self.fault_boundary else {
+            unreachable!("already allocated")
+        };
+        let end = intervals[first..]
+            .iter()
+            .map(|&(pc, _)| pc)
+            .min()
+            .unwrap_or(self.insts.len());
+        self.fault_boundary = super::FaultBoundary::Instruction(end);
         Some(Allocation {
             map,
             residuals,

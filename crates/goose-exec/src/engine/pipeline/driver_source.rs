@@ -255,7 +255,7 @@ pub(crate) fn emit_after_drivers<T: Send>(
     if matches!(
         kind.target(),
         PipelineSinkKind::Stream(_)
-            | PipelineSinkKind::HashAggStreamingPartial(_, PartialSink::Shuffle(_))
+            | PipelineSinkKind::HashAggStreamingPartial(_, PartialSink::Shuffle(_), _)
     ) {
         crate::pool::credit::cooperative(work)
     } else {

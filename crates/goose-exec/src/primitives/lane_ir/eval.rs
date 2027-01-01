@@ -248,41 +248,6 @@ struct TileEvalInput<'a, 't> {
     inst_limit: usize,
 }
 
-/// Evaluates `program.insts[..inst_limit]` over one 64-lane tile using optional precomputed
-/// batch-wide `Dec64` column magnitude bounds (`col_bounds`).
-///
-/// # Safety
-/// All `ColumnSpan` pointers referenced by `program` and `MutColumnSpan` pointers in `outs`
-/// must be valid for the row indices in `slice.base_idx..slice.base_idx+slice.tile_len`.
-#[inline]
-pub(crate) unsafe fn eval_tile_masked_with_bounds(
-    program: &LaneProgram,
-    cols: &[ColumnSpan],
-    col_bounds: Option<&[u64]>,
-    inst_limit: usize,
-    outs: &mut [MutColumnSpan],
-    slice: TileSlice<'_>,
-    regs: &mut TileRegisterFile,
-) -> TileOutcome {
-    // SAFETY: Caller guarantees `cols` and `outs` cover `slice`.
-    unsafe {
-        eval_tile_inner::<false>(
-            TileEvalInput {
-                state: None,
-                program,
-                cols,
-                col_bounds,
-                start: 0,
-                inst_limit,
-            },
-            outs,
-            slice,
-            regs,
-            None,
-        )
-    }
-}
-
 /// Evaluates `program` over one 64-lane tile with an explicit initial `active_mask` and optional
 /// [`TileHostEnv`] for host vector instructions (`LoadVecCol`, `ConstVec`, `CallVectorFn`).
 ///
@@ -815,8 +780,15 @@ unsafe fn eval_tile_inner<const PIPELINE: bool>(
         // reports another kind on an earlier lane.
         // A constant or dictionary projection can run an allocated
         // program outside the pipeline interpreter too.
-        if ctx.errors.mask != 0 && (PIPELINE || program.direct_fault_regs.is_none()) {
+        if ctx.errors.mask != 0
+            && (PIPELINE || matches!(program.fault_boundary, super::FaultBoundary::Instruction(_)))
+        {
             fault_pc = u32::try_from(pc).ok();
+            // A deferred aggregate can re-evaluate the uncommitted input.
+            // Its row set is the outer mask, not the current CASE arm.
+            if PIPELINE && mask_sp != 0 {
+                ctx.active_mask = mask_stack[0];
+            }
             break;
         }
     }

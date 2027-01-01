@@ -134,7 +134,6 @@ pub struct LaneLowerer {
     const64_cache: HashMap<(u64, LaneType), Reg>,
     const128_cache: HashMap<Wide128, Reg>,
     last_filter: Option<usize>,
-    intermediate_filters: Vec<Box<[Reg]>>,
     recheck_from: Option<usize>,
     /// Current `PushMask` nesting depth (caches are read-only while `mask_depth > 0`).
     mask_depth: usize,
@@ -153,6 +152,7 @@ pub struct LaneLowerer {
 }
 
 impl LaneLowerer {
+    #[cfg(feature = "test-utils")]
     pub fn new(base_schema: &Schema) -> Self {
         Self::from_schema(Arc::new(base_schema.clone()))
     }
@@ -179,7 +179,6 @@ impl LaneLowerer {
             const64_cache: HashMap::new(),
             const128_cache: HashMap::new(),
             last_filter: None,
-            intermediate_filters: Vec::new(),
             recheck_from: None,
             mask_depth: 0,
             allow_host_calls: false,
@@ -301,19 +300,7 @@ impl LaneLowerer {
         let [id] = block.outputs[..] else {
             return None;
         };
-        // One physical filter can emit several masks. Only an intermediate filter
-        // needs separate outputs, since the tile already returns the final mask.
-        if let Some(start) = self.last_filter.replace(self.insts.len()) {
-            self.intermediate_filters.push(
-                self.insts[start..]
-                    .iter()
-                    .filter_map(|inst| match inst {
-                        LaneInst::EmitMask { src, .. } => Some(*src),
-                        _ => None,
-                    })
-                    .collect(),
-            );
-        }
+        self.last_filter = Some(self.insts.len());
         self.lower_root(|this| this.lower_conjuncts(&mut LaneRegion::new(block), id))
     }
 
@@ -345,11 +332,8 @@ impl LaneLowerer {
 
     /// Rebind only after every output is known. Pass-through base columns stay symbolic so
     /// downstream filters, projections, or inline UTF-8 group keys read the base slot directly.
-    pub(in crate::primitives) fn lower_bound_project(
-        &mut self,
-        program: &CompiledProgram,
-        schema: &Schema,
-    ) -> Option<()> {
+    #[cfg(feature = "test-utils")]
+    fn lower_bound_project(&mut self, program: &CompiledProgram, schema: &Schema) -> Option<()> {
         let block = self.bound_block(program, schema)?;
         let mut region = LaneRegion::new(block);
         let mut next_env = Vec::with_capacity(block.outputs.len());
@@ -1471,10 +1455,11 @@ impl LaneLowerer {
             input_bindings: self.input_bindings,
             checked_slots,
             insts: self.insts,
-            direct_fault_regs: Some(self.recheck_from.unwrap_or(self.reg_types.len())),
+            fault_boundary: super::FaultBoundary::VirtualReg(
+                self.recheck_from.unwrap_or(self.reg_types.len()),
+            ),
             reg_types: self.reg_types,
             used_cols,
-            intermediate_filters: self.intermediate_filters,
             reg_vec_slot,
             vec_slot_types: self.vec_slot_types,
             const_vecs: self.const_vecs,

@@ -35,7 +35,6 @@ pub(crate) mod vec_materializer;
 use std::sync::Arc;
 
 pub use eval::eval_tile;
-pub(crate) use eval::eval_tile_masked_with_bounds;
 pub(crate) use eval::eval_tile_masked_with_host;
 #[cfg(feature = "test-utils")]
 pub use eval::run_program_batch;
@@ -428,6 +427,15 @@ pub enum LaneInst {
     CallVectorFn { dst: Reg, call_idx: u16 },
 }
 
+/// Definitions before the first deferred expression can report errors
+/// directly. Later diagnostics require the original operator's evaluation
+/// order, even if an allocated frame still holds the failed operands.
+#[derive(Clone, Copy, Debug)]
+enum FaultBoundary {
+    VirtualReg(usize),
+    Instruction(usize),
+}
+
 /// Typed SSA instructions and their input contract for CPU tile execution.
 #[derive(Clone, Debug)]
 pub struct LaneProgram {
@@ -437,10 +445,7 @@ pub struct LaneProgram {
     input_schema: Arc<Schema>,
     input_bindings: Vec<Arc<[BoundSlot]>>,
     checked_slots: Vec<usize>,
-    intermediate_filters: Vec<Box<[Reg]>>,
-    /// The SSA prefix whose definitions remain available for diagnostics.
-    /// An allocated program must capture the failing instruction instead.
-    direct_fault_regs: Option<usize>,
+    fault_boundary: FaultBoundary,
     /// Maps `Reg(r)` to its dense slot in [`TileVecFile::slots`] (`u16::MAX` for fixed regs).
     /// Empty when `vec_slot_types` is empty.
     reg_vec_slot: Vec<u16>,
@@ -555,40 +560,6 @@ impl LaneProgram {
         }
         cols
     }
-
-    pub(crate) fn filter_counts(&self) -> FilterCounts<'_> {
-        FilterCounts {
-            predicates: &self.intermediate_filters,
-            rows: vec![0; self.intermediate_filters.len()],
-        }
-    }
-}
-
-/// Per-batch output counts for filters preceding the final filter in a fused chain.
-/// No scratch allocation for programs with at most one filter.
-pub(crate) struct FilterCounts<'a> {
-    predicates: &'a [Box<[Reg]>],
-    rows: Vec<u64>,
-}
-
-impl FilterCounts<'_> {
-    /// Read the predicate registers only after the consumer accepts the tile.
-    pub(crate) fn record(&mut self, regs: &TileRegisterFile, mut active: u64) {
-        for (predicates, count) in self.predicates.iter().zip(&mut self.rows) {
-            for &src in predicates {
-                active &= regs.true_mask(src);
-                if active == 0 {
-                    // The kernel can exit early. Later registers may belong to a prior tile.
-                    return;
-                }
-            }
-            *count += u64::from(active.count_ones());
-        }
-    }
-
-    pub(crate) fn into_outputs(self, final_rows: u64) -> impl Iterator<Item = u64> + use<> {
-        self.rows.into_iter().chain(std::iter::once(final_rows))
-    }
 }
 
 /// Sentinel [`TileRegisterFile::dec64_bound`] value indicating full 128-bit `(lo, hi)` storage.
@@ -599,6 +570,7 @@ pub const WIDE_DEC64_BOUND: u64 = u64::MAX;
 /// Reusable per-driver scratch register file for 64-lane CPU tile execution
 /// (allocated once per driver, zero allocations per batch/tile).
 #[repr(align(64))]
+#[derive(Default)]
 pub struct TileFrame {
     pub lo: Vec<[u64; TILE_LANES]>,
     pub hi: Vec<[i64; TILE_LANES]>,
@@ -639,18 +611,19 @@ impl TileFrame {
     /// Heap storage retained by a driver with a fixed program. COUNT(*) alone
     /// needs no registers and all four vectors stay empty.
     pub(super) fn bytes_for_program(program: &LaneProgram) -> usize {
-        let per_reg = size_of::<[u64; TILE_LANES]>()
-            + size_of::<[i64; TILE_LANES]>()
-            + size_of::<u64>()
-            + size_of::<u64>();
-        program.num_regs().saturating_mul(per_reg)
+        let per_reg = size_of::<[u64; TILE_LANES]>() + size_of::<u64>() + size_of::<u64>();
+        program.num_regs().saturating_mul(per_reg).saturating_add(
+            program
+                .wide_regs()
+                .saturating_mul(size_of::<[i64; TILE_LANES]>()),
+        )
     }
 
     pub fn for_program(program: &LaneProgram) -> Self {
         let n = program.num_regs();
         Self {
             lo: vec![[0u64; TILE_LANES]; n],
-            hi: vec![[0i64; TILE_LANES]; n],
+            hi: vec![[0i64; TILE_LANES]; program.wide_regs()],
             valid: vec![0u64; n],
             dec64_bound: vec![WIDE_DEC64_BOUND; n],
         }
@@ -748,12 +721,18 @@ impl TileOutcome {
         regs: &TileRegisterFile,
     ) -> Option<exn::Exn<ExecError>> {
         let (failed, lane) = self.fault_witness?;
-        let candidates = if let Some(pc) = self.fault_pc {
-            std::slice::from_ref(program.insts.get(pc as usize)?)
-        } else if usize::from(failed.0) < program.direct_fault_regs? {
-            program.insts.as_slice()
-        } else {
-            return None;
+        let candidates = match program.fault_boundary {
+            FaultBoundary::Instruction(end) => {
+                let pc = self.fault_pc? as usize;
+                if pc >= end {
+                    return None;
+                }
+                std::slice::from_ref(program.insts.get(pc)?)
+            }
+            FaultBoundary::VirtualReg(end) if usize::from(failed.0) < end => {
+                program.insts.as_slice()
+            }
+            _ => return None,
         };
         let expected = match self.error_kind {
             KernelErrorKind::DivisionByZero => ErrorCode::DivisionByZero,

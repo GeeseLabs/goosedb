@@ -63,7 +63,7 @@ impl<'a> PackedReplay<'a> {
         charge: &mut MemoryReservation,
     ) -> exn::Result<PackedPartition<'a>, ExecError> {
         let inner =
-            PrimitiveDriverInner::admit_for_program(self.plan, &self.program, charge, None)?;
+            PrimitiveDriverInner::admit_for_program(self.plan, &self.program, charge, None, None)?;
         Ok(PackedPartition {
             replay: self,
             inner,

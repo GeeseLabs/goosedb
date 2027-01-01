@@ -837,7 +837,7 @@ fn single_aggregate(schema: &Schema, groups: Vec<Expr>, exprs: &[Expr]) -> Arc<H
 
 fn register_bytes(agg: &Arc<HashAggExec>, schema: &Schema) -> usize {
     let plan = aggregate_plan(agg, schema).unwrap();
-    let file = TileRegisterFile::for_program(&plan.program);
+    let file = TileRegisterFile::for_program(plan.program());
     size_of_val(file.lo.as_slice())
         + size_of_val(file.hi.as_slice())
         + size_of_val(file.valid.as_slice())
@@ -1091,7 +1091,7 @@ fn aggregate_filters_share_values_without_removing_groups() {
         let plan = aggregate_plan(&agg, &schema).unwrap();
         assert!(
             !plan
-                .program
+                .program()
                 .insts
                 .iter()
                 .any(|op| matches!(op, LaneInst::ConstNull { .. }))

@@ -366,6 +366,7 @@ impl AggregateSink {
                 plan,
                 &mut reservation,
                 spill.as_ref().map(|_| check),
+                spill.as_deref(),
             ) {
                 Ok(inner) => DriverStateKind::Primitive(inner),
                 // Sink construction is infallible. Surface admission failure even on empty input.
@@ -484,6 +485,7 @@ impl AggregateSink {
                 driver.lanes.as_deref().expect("packed driver"),
                 &mut driver.reservation,
                 None,
+                driver.spill.as_deref(),
             )?;
             driver.state = DriverStateKind::Primitive(inner);
             Ok(guard)

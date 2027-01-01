@@ -223,6 +223,15 @@ impl StreamStep {
                 metrics.add_batches_out(1);
                 metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
             }
+            StreamStep::UniqueGroup { agg, .. } => {
+                let started = Instant::now();
+                agg.metrics.add_rows_in(batch.active_rows() as u64);
+                agg.metrics.add_batches_in(1);
+                batch = agg.finalize_unique_partial_batch(&batch)?;
+                agg.metrics.add_rows_out(batch.active_rows() as u64);
+                agg.metrics.add_batches_out(1);
+                agg.metrics.add_wall_ns(started.elapsed().as_nanos() as u64);
+            }
             StreamStep::Filter { op, .. } => match op.process(batch)? {
                 Some(b) => batch = b,
                 None => return Ok(None),
@@ -649,15 +658,6 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
             })
         };
         match step {
-            StreamStep::UniqueGroup { agg, .. } => {
-                let started = Instant::now();
-                agg.metrics.add_rows_in(batch.active_rows() as u64);
-                agg.metrics.add_batches_in(1);
-                batch = agg.finalize_unique_partial_batch(&batch)?;
-                agg.metrics.add_rows_out(batch.active_rows() as u64);
-                agg.metrics.add_batches_out(1);
-                agg.metrics.add_wall_ns(started.elapsed().as_nanos() as u64);
-            }
             StreamStep::Unnest(_) | StreamStep::Expand(_) if exhausted() => {
                 return ctx.check_cancelled();
             }
@@ -667,6 +667,7 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
             | StreamStep::Filter { .. }
             | StreamStep::Project { .. }
             | StreamStep::RowNumbers { .. }
+            | StreamStep::UniqueGroup { .. }
             | StreamStep::Limit { .. } => match step.apply_single(batch)? {
                 Some(b) => batch = b,
                 None => return Ok(()),
@@ -913,7 +914,7 @@ pub(crate) fn feed_sink_with_bytes(
         DriverSink::HashAgg(agg) => {
             agg.ingest_with_cancel(batch, in_bytes, &|| ctx.check_cancelled())?
         }
-        DriverSink::HashAggStreamingPartial(agg) => agg.ingest(&batch, ctx)?,
+        DriverSink::HashAggStreamingPartial(agg) => agg.consume(batch, ctx)?,
         DriverSink::TopN(st, topn_m) => {
             topn_m.add_rows_in(batch.active_rows() as u64);
             topn_m.add_batches_in(1);

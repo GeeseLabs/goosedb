@@ -47,6 +47,12 @@ impl LaneLowerer {
         self
     }
 
+    /// Terminal reductions may retry an uncommitted tile. Keep their argument
+    /// region free of host callbacks and volatile expressions.
+    pub(in crate::primitives) fn native_only(&mut self) {
+        self.allow_host_calls = false;
+    }
+
     #[inline]
     pub(crate) fn any_lane_type_of(dt: &DataType) -> LaneType {
         Self::lane_type_of(dt).unwrap_or(LaneType::Vector)
