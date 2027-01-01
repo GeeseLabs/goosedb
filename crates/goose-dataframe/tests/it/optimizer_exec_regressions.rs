@@ -372,7 +372,7 @@ fn distributed_partial_aggregates_push_into_goose_scans() {
     let facts = write_facts(&dir, 20_000);
     let streaming_off = FastPathSet::default().with(FastPath::AggStreamingPartial);
     for sql in [
-        "SELECT COUNT(f.price) FROM facts f",
+        "SELECT SUM(f.price) FROM facts f",
         "SELECT COUNT(*), COUNT(f.price), MIN(f.id), MAX(f.id), SUM(f.qty), SUM(f.price)
          FROM facts f WHERE f.id > 15000",
         "WITH totals AS (
