@@ -172,6 +172,40 @@ impl<'a> BoundProbe<'a> {
         MatchCursor::default()
     }
 
+    /// Bind both field bounds and the salted directory once per tile.
+    /// A field above a full-width predecessor has shift 64 but must
+    /// still match its constant before it contributes zero bits.
+    #[inline]
+    pub(crate) fn pair_lookup(&self) -> Option<impl Fn(u64, u64) -> u32 + '_> {
+        let BoundKeys::Registers(index) = self.keys else {
+            return None;
+        };
+        let Storage::DomainU64 {
+            layout: NarrowDomain::Integer(fields),
+            table,
+        } = &index.storage
+        else {
+            return None;
+        };
+        let [a, b] = fields.as_slice() else {
+            return None;
+        };
+        Some(move |left: u64, right: u64| {
+            let x = left.wrapping_sub(a.min as u64);
+            let y = right.wrapping_sub(b.min as u64);
+            if x > a.span || y > b.span {
+                return EMPTY_BUCKET;
+            }
+            let key = x.wrapping_shl(a.shift) | y.wrapping_shl(b.shift);
+            if !self.passes_bloom(hash_u64(key)) {
+                return EMPTY_BUCKET;
+            }
+            find_salted_u64_first(key, &table.entries, &table.directory, &table.overflow_lens)
+                .unwrap_or(EMPTY_BUCKET)
+        })
+    }
+
+    #[inline]
     pub(crate) fn first(&self, row: usize) -> u32 {
         // A non-expanding integer probe can read the bucket directly.
         // Avoid constructing a resumable cursor for every lane.

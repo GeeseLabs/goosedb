@@ -286,6 +286,25 @@ impl ProbePlan {
         {
             return direct(frame, *reg, dst, tile.active_mask, *min as u64, buckets);
         }
+        if let (ProbeKey::Packed(regs), Some(dst), Some(binding)) = (&self.key, self.slot, binding)
+            && let [a, b] = regs.as_ref()
+            && let Some(lookup) = binding.pair_lookup()
+        {
+            let l = usize::from(a.0);
+            let r = usize::from(b.0);
+            let d = usize::from(dst.0);
+            let mut active = tile.active_mask & frame.valid[l] & frame.valid[r];
+            let mut hits = 0;
+            while active != 0 {
+                let i = active.trailing_zeros() as usize;
+                active &= active - 1;
+                let row = lookup(frame.lo[l][i], frame.lo[r][i]);
+                frame.lo[d][i] = u64::from(row);
+                hits |= u64::from(row != EMPTY_BUCKET) << i;
+            }
+            frame.valid[d] = hits;
+            return hits;
+        }
         let anti_null = matches!(op, StreamStep::NotIn(_));
         let mut matches = 0;
         let mut mask = tile.active_mask;

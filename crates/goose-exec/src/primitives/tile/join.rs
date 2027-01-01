@@ -106,13 +106,32 @@ impl ProbeKey {
                 schema.resolve_column(*id, qualifier.as_deref(), name)
             })
             .collect::<Option<Vec<_>>>()?;
-        if let Some(base) = columns
-            .iter()
-            .map(|&i| match lowerer.env.get(i)? {
-                EnvSlot::BaseCol { base_slot, .. } => Some(*base_slot),
-                _ => None,
-            })
-            .collect::<Option<Box<[_]>>>()
+        // Read a two-word packed key through the live mask even if both
+        // fields come from the batch. Packing the full input first would
+        // pay for filtered rows and duplicate a dictionary's value buffer.
+        let pair = columns.len() == 2
+            && matches!(
+                &index.storage,
+                Storage::DomainU64 {
+                    layout: NarrowDomain::Integer(_),
+                    ..
+                }
+            )
+            && columns.iter().zip(&index.key_types).all(|(&column, ty)| {
+                schema.field(column).data_type == *ty
+                    && matches!(
+                        LaneLowerer::lane_type_of(ty),
+                        Some(LaneType::I64 | LaneType::U64)
+                    )
+            });
+        if !pair
+            && let Some(base) = columns
+                .iter()
+                .map(|&i| match lowerer.env.get(i)? {
+                    EnvSlot::BaseCol { base_slot, .. } => Some(*base_slot),
+                    _ => None,
+                })
+                .collect::<Option<Box<[_]>>>()
         {
             return Some(Self::Columns(base));
         }
