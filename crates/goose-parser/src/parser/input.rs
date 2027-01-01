@@ -23,6 +23,8 @@ use nom::error::ParseError as NomParseError;
 use crate::ParseError;
 use crate::SourceSpan;
 use crate::diagnostic;
+use crate::keywords;
+use crate::lexer::Kind;
 use crate::lexer::Token;
 use crate::parser::ParseResult;
 use crate::parser::Result;
@@ -175,7 +177,7 @@ impl SyntaxError {
                 cand.len() >= 2 && cand.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_')
             });
             let suggestion = diagnostic::suggest_similar(offending, expected_words).or_else(|| {
-                diagnostic::suggest_similar(offending, diagnostic::SQL_KEYWORDS.iter().copied())
+                diagnostic::suggest_similar(offending, keywords::suggestable_keywords())
             });
             if let Some(keyword) = suggestion {
                 error
@@ -284,27 +286,10 @@ pub(crate) fn clause_list<'a, T>(
     item: impl Parser<Grammar<'a>, Output = T, Error = SyntaxError>,
 ) -> impl FnMut(Grammar<'a>) -> Parsed<'a, Vec<T>> {
     comma_list(item, |i| {
-        i.peek().is_none()
-            || [
-                ")",
-                ";",
-                "FROM",
-                "SELECT",
-                "DISTINCT",
-                "WHERE",
-                "GROUP",
-                "HAVING",
-                "WINDOW",
-                "QUALIFY",
-                "ORDER",
-                "LIMIT",
-                "OFFSET",
-                "UNION",
-                "EXCEPT",
-                "INTERSECT",
-            ]
-            .iter()
-            .any(|kw| i.at(kw))
+        i.peek().is_none_or(|t| match t.kind {
+            Kind::Word => keywords::has_flag(t.text, keywords::CLAUSE_LIST_END),
+            _ => matches!(t.text, ")" | ";"),
+        })
     })
 }
 

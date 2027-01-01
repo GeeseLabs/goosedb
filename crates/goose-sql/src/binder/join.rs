@@ -453,7 +453,7 @@ impl SqlBinder<'_> {
                     let l_expr = col_with_id(lc.id, None, &lc.ir_name, lc.data_type.clone());
                     let r_expr = col_with_id(rc.id, None, &rc.ir_name, rc.data_type.clone());
                     if !matches!(join_type, JoinType::LeftAnti | JoinType::LeftSemi) {
-                        let ir_span = crate::error::IntoIrSpan::into_ir_span(span);
+                        let ir_span = span;
                         let is_float_exact_numeric_pair = |a: &DataType, b: &DataType| {
                             (matches!(a, DataType::Float32 | DataType::Float64)
                                 && (b.is_integer() || matches!(b, DataType::Decimal(..))))

@@ -28,14 +28,10 @@ use crate::syntax::ast::CreateSource;
 use crate::syntax::ast::Distinct;
 use crate::syntax::ast::Exploratory;
 use crate::syntax::ast::Expr;
-use crate::syntax::ast::ExprKind;
 use crate::syntax::ast::FunctionArg;
 use crate::syntax::ast::FunctionArgExpr;
-use crate::syntax::ast::FunctionArgumentClause;
-use crate::syntax::ast::FunctionArguments;
 use crate::syntax::ast::GroupByExpr;
 use crate::syntax::ast::Ident;
-use crate::syntax::ast::InTarget;
 use crate::syntax::ast::JoinConstraint;
 use crate::syntax::ast::JoinOperator;
 use crate::syntax::ast::ObjectName;
@@ -50,7 +46,6 @@ use crate::syntax::ast::SelectItem;
 use crate::syntax::ast::SetExpr;
 use crate::syntax::ast::ShowStatement;
 use crate::syntax::ast::Statement;
-use crate::syntax::ast::Subscript;
 use crate::syntax::ast::TableFactor;
 use crate::syntax::ast::TableWithJoins;
 use crate::syntax::ast::WindowFrameBound;
@@ -734,7 +729,6 @@ impl SourceCollector<'_> {
                             self.expr(&item.expr);
                         }
                     }
-                    ScopeGroupBy::LegacyExprs(exprs) => self.exprs(exprs),
                 }
                 self.order(within_group);
                 self.select_items(aggregates);
@@ -936,134 +930,12 @@ impl SourceCollector<'_> {
 
     #[stacksafe::stacksafe]
     fn expr(&mut self, e: &Expr) {
-        match &e.kind {
-            ExprKind::Identifier(_)
-            | ExprKind::CompoundIdentifier(_)
-            | ExprKind::Value(_)
-            | ExprKind::TypedString(_) => (),
-            ExprKind::Nested(e)
-            | ExprKind::IsNotNull(e)
-            | ExprKind::IsNull(e)
-            | ExprKind::UnaryOp { expr: e, .. }
-            | ExprKind::Cast { expr: e, .. }
-            | ExprKind::Extract { expr: e, .. }
-            | ExprKind::Floor { expr: e, .. }
-            | ExprKind::Ceil { expr: e, .. } => self.expr(e),
-            ExprKind::Tuple(v) | ExprKind::Array(v) => self.exprs(v),
-            ExprKind::Map(entries) => {
-                for (k, v) in entries {
-                    self.expr(k);
-                    self.expr(v);
-                }
-            }
-            ExprKind::Subquery(q) | ExprKind::Exists { subquery: q, .. } => self.query(q),
-            ExprKind::Between {
-                expr, low, high, ..
-            } => {
-                for e in [expr, low, high] {
-                    self.expr(e);
-                }
-            }
-            ExprKind::In { expr, target, .. } => {
-                self.expr(expr);
-                match target {
-                    InTarget::List(v) => self.exprs(v),
-                    InTarget::QuantifiedArray(_, arr) => self.expr(arr),
-                    InTarget::Subquery(q) | InTarget::Quantified(_, q) => self.query(q),
-                }
-            }
-            ExprKind::IsDistinctFrom(l, r)
-            | ExprKind::IsNotDistinctFrom(l, r)
-            | ExprKind::BinaryOp {
-                left: l, right: r, ..
-            }
-            | ExprKind::AtTimeZone {
-                timestamp: l,
-                time_zone: r,
-            }
-            | ExprKind::Position { expr: l, r#in: r } => {
-                self.expr(l);
-                self.expr(r);
-            }
-            ExprKind::Like {
-                expr,
-                pattern,
-                escape_char,
-                ..
-            }
-            | ExprKind::ILike {
-                expr,
-                pattern,
-                escape_char,
-                ..
-            } => {
-                self.expr(expr);
-                self.expr(pattern);
-                self.boxed(escape_char);
-            }
-            ExprKind::CompoundFieldAccess { root, access_chain } => {
-                self.expr(root);
-                for a in access_chain {
-                    match a {
-                        Subscript::Index { index: e } => self.expr(e),
-                        Subscript::Slice {
-                            lower_bound,
-                            upper_bound,
-                            stride,
-                        } => {
-                            for e in [lower_bound, upper_bound, stride] {
-                                self.boxed(e);
-                            }
-                        }
-                    }
-                }
-            }
-            ExprKind::Case {
-                operand,
-                conditions,
-                else_result,
-            } => {
-                self.boxed(operand);
-                for c in conditions {
-                    self.expr(&c.condition);
-                    self.expr(&c.result);
-                }
-                self.boxed(else_result);
-            }
-            ExprKind::Interval(i) => self.expr(&i.value),
-            ExprKind::Trim {
-                expr, characters, ..
-            } => {
-                self.expr(expr);
-                self.boxed(characters);
-            }
-            ExprKind::Substring {
-                expr,
-                substring_from,
-                substring_for,
-            } => {
-                self.expr(expr);
-                self.boxed(substring_from);
-                self.boxed(substring_for);
-            }
-            ExprKind::Function(f) => {
-                if let FunctionArguments::List(list) = &f.args {
-                    self.args(&list.args);
-                    for clause in &list.clauses {
-                        match clause {
-                            FunctionArgumentClause::OrderBy(order) => self.order(order),
-                            FunctionArgumentClause::Limit(expr) => self.expr(expr),
-                            FunctionArgumentClause::NullTreatment(_) => {}
-                        }
-                    }
-                }
-                self.order(&f.within_group);
-                self.boxed(&f.filter);
-                if let Some(w) = &f.over {
-                    self.window(w);
-                }
-            }
-            ExprKind::GroupingSets(v) | ExprKind::Cube(v) | ExprKind::Rollup(v) => self.rows(v),
+        if let Some(q) = e.subquery() {
+            self.query(q);
         }
+        let Ok(()) = e.try_for_each_child::<std::convert::Infallible>(|child| {
+            self.expr(child);
+            Ok(())
+        });
     }
 }

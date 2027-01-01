@@ -147,6 +147,7 @@ fn partition_transforms_parse_and_type_at_width_limits() {
     assert_eq!(Hour.default_field_name("c"), "c_hour");
 
     use DataType as T;
+    use goose_ir::PartitionTransformExt;
     assert_eq!(Identity.result_type(&T::Utf8), Ok(T::Utf8));
     assert_eq!(Year.result_type(&T::Date32), Ok(T::Int32));
     assert_eq!(Day.result_type(&T::TimestampMicros), Ok(T::Date32));

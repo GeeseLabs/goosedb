@@ -29,6 +29,7 @@ pub use goose_io::child_uri;
 use goose_ir::DataType;
 use goose_ir::PartitionConfig;
 use goose_ir::PartitionTransform;
+use goose_ir::PartitionTransformExt;
 use goose_ir::ScalarValue;
 use goose_ir::SinkOptions;
 use goose_ir::plan::IcebergTemporalType;

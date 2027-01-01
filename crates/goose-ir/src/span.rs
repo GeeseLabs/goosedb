@@ -12,31 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-/// Half-open byte offsets in the original statement or script.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SourceSpan {
-    pub start: usize,
-    pub end: usize,
-}
-
-impl SourceSpan {
-    pub fn offset(self, base: usize) -> Self {
-        Self {
-            start: base + self.start,
-            end: base + self.end,
-        }
-    }
-
-    /// Resolve on the error path only. Columns count Unicode scalar values.
-    pub fn line_column(self, source: &str) -> Option<(usize, usize)> {
-        source.get(self.start..self.end)?;
-        let prefix = &source[..self.start];
-        Some((
-            prefix.bytes().filter(|&b| b == b'\n').count() + 1,
-            prefix.rsplit('\n').next()?.chars().count() + 1,
-        ))
-    }
-}
+pub use goose_common::SourceSpan;
 
 /// Stable diagnostic categories within the existing SQL error classes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

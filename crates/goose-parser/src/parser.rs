@@ -116,83 +116,15 @@ enum NameRole {
 }
 
 fn name_token<'a>(role: NameRole) -> impl Fn(Grammar<'a>) -> Parsed<'a, Token<'a>> {
+    let flag = match role {
+        NameRole::Expression => crate::keywords::EXPR_RESERVED,
+        NameRole::ImplicitAlias => crate::keywords::ALIAS_RESERVED,
+    };
     token_if(
-        move |t| {
-            if t.kind != Kind::Word {
-                return t.kind == Kind::Identifier;
-            }
-            let shared: &[&str] = &[
-                "AS",
-                "FROM",
-                "WHERE",
-                "GROUP",
-                "HAVING",
-                "WINDOW",
-                "ORDER",
-                "LIMIT",
-                "UNION",
-                "INTERSECT",
-                "EXCEPT",
-                "JOIN",
-                "WITH",
-                "OVER",
-                "SELECT",
-                "WHEN",
-                "ELSE",
-                "THEN",
-                "DISTINCT",
-            ];
-            let specific: &[&str] = match role {
-                NameRole::Expression => &["INTERVAL"],
-                NameRole::ImplicitAlias => &[
-                    "ALL",
-                    "QUALIFY",
-                    "OFFSET",
-                    "FETCH",
-                    "INNER",
-                    "LEFT",
-                    "RIGHT",
-                    "FULL",
-                    "CROSS",
-                    "SEMI",
-                    "ANTI",
-                    "ASOF",
-                    "ON",
-                    "USING",
-                    "TABLESAMPLE",
-                    "FOR",
-                    "INTO",
-                    "FILTER",
-                    "ASC",
-                    "DESC",
-                    "NULLS",
-                    "PARTITION",
-                    "SETTINGS",
-                    "FORMAT",
-                    "MATCH_CONDITION",
-                    "PIVOT",
-                    "UNPIVOT",
-                    "PREWHERE",
-                    "LATERAL",
-                    "NATURAL",
-                    "CLUSTER",
-                    "DISTRIBUTE",
-                    "SORT",
-                    "CONNECT",
-                    "RETURNING",
-                    "EXCLUDE",
-                    "REPLACE",
-                    "RENAME",
-                    "INCLUDE",
-                    "REPEATABLE",
-                    "WITHIN",
-                    "END",
-                    "AGGREGATE",
-                    "SUMMARIZE",
-                    "INSERT",
-                ],
-            };
-            !shared.iter().chain(specific).any(|w| t.word(w))
+        move |t| match t.kind {
+            Kind::Word => !crate::keywords::has_flag(t.text, flag),
+            Kind::Identifier => true,
+            _ => false,
         },
         "Expected identifier",
     )

@@ -17,6 +17,7 @@
 use goose_ir::DataType;
 use goose_ir::PartitionConfig;
 use goose_ir::PartitionTransform;
+use goose_ir::PartitionTransformExt;
 use goose_ir::Schema;
 use goose_ir::SinkOptions;
 use goose_ir::plan::IcebergTemporalType;

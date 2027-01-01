@@ -14,6 +14,7 @@
 
 mod command;
 mod ddl;
+mod display;
 mod expr;
 mod query;
 
@@ -77,6 +78,8 @@ pub use expr::WindowFrameBound;
 pub use expr::WindowFrameUnits;
 pub use expr::WindowSpec;
 pub use expr::WindowType;
+pub use goose_common::ExplainFormat;
+pub use goose_common::ExplainOptions;
 pub use query::Cte;
 pub use query::Distinct;
 pub use query::FetchClause;
@@ -115,20 +118,6 @@ pub use query::TableVersion;
 pub use query::TableWithJoins;
 pub use query::WildcardAdditionalOptions;
 pub use query::With;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ExplainFormat {
-    #[default]
-    Text,
-    Json,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ExplainOptions {
-    pub analyze: bool,
-    pub verbose: bool,
-    pub format: ExplainFormat,
-}
 
 #[derive(Debug)]
 pub struct UpdateAssignment {

@@ -14,7 +14,7 @@
 
 //! Iceberg partition fields shared by SQL binding and write planning.
 
-use std::fmt;
+pub use goose_common::PartitionTransform;
 
 use crate::DataType;
 use crate::IrError;
@@ -27,54 +27,13 @@ pub struct PartitionConfig {
     pub transform: PartitionTransform,
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
-)]
-pub enum PartitionTransform {
-    Identity,
-    Year,
-    Month,
-    Day,
-    Hour,
-    Bucket(u32),
-    Truncate(u32),
+/// Typing rules for [`PartitionTransform`] against logical [`DataType`] values.
+pub trait PartitionTransformExt {
+    fn result_type(self, source: &DataType) -> Result<DataType, IrError>;
 }
 
-impl PartitionTransform {
-    pub fn parse(name: &str) -> Option<Self> {
-        let name = name.to_ascii_lowercase();
-        Some(match name.as_str() {
-            "identity" => Self::Identity,
-            "year" => Self::Year,
-            "month" => Self::Month,
-            "day" => Self::Day,
-            "hour" => Self::Hour,
-            _ => {
-                let (kind, argument) = name.strip_suffix(']')?.split_once('[')?;
-                let width: u32 = argument.parse().ok()?;
-                if width == 0 || width > i32::MAX as u32 {
-                    return None;
-                }
-                match kind {
-                    "bucket" => Self::Bucket(width),
-                    "truncate" => Self::Truncate(width),
-                    _ => return None,
-                }
-            }
-        })
-    }
-
-    /// The partition field name used when a statement gives none.
-    pub fn default_field_name(self, column: &str) -> String {
-        match self {
-            Self::Identity => column.to_owned(),
-            Self::Bucket(n) => format!("{column}_bucket_{n}"),
-            Self::Truncate(n) => format!("{column}_trunc_{n}"),
-            _ => format!("{column}_{self}"),
-        }
-    }
-
-    pub fn result_type(self, source: &DataType) -> Result<DataType, IrError> {
+impl PartitionTransformExt for PartitionTransform {
+    fn result_type(self, source: &DataType) -> Result<DataType, IrError> {
         if let Self::Bucket(n) | Self::Truncate(n) = self
             && !(1..=i32::MAX as u32).contains(&n)
         {
@@ -123,19 +82,5 @@ impl PartitionTransform {
                 )));
             }
         })
-    }
-}
-
-impl fmt::Display for PartitionTransform {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Identity => f.write_str("identity"),
-            Self::Year => f.write_str("year"),
-            Self::Month => f.write_str("month"),
-            Self::Day => f.write_str("day"),
-            Self::Hour => f.write_str("hour"),
-            Self::Bucket(n) => write!(f, "bucket[{n}]"),
-            Self::Truncate(n) => write!(f, "truncate[{n}]"),
-        }
     }
 }

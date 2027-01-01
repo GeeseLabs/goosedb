@@ -21,37 +21,13 @@ use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
+pub(crate) use goose_ir::IdentRef;
 use goose_ir::Schema;
 use goose_ir::next_column_id;
 
 use crate::binder::expr::NamedExpr;
 use crate::error::SqlError;
 use crate::syntax::ast;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct IdentRef<'a> {
-    pub(crate) value: &'a str,
-    pub(crate) quoted: bool,
-}
-
-impl<'a> IdentRef<'a> {
-    pub(crate) fn matches(self, stored: &str) -> bool {
-        if self.quoted {
-            self.value == stored
-        } else {
-            self.value.eq_ignore_ascii_case(stored)
-        }
-    }
-}
-
-impl<'a> From<&'a ast::Ident> for IdentRef<'a> {
-    fn from(ident: &'a ast::Ident) -> Self {
-        Self {
-            value: &ident.value,
-            quoted: ident.quote_style.is_some(),
-        }
-    }
-}
 
 pub(crate) fn ident_parts(name: &ast::ObjectName) -> Vec<IdentRef<'_>> {
     name.0.iter().map(IdentRef::from).collect()

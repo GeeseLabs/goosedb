@@ -79,7 +79,7 @@ impl OutputSite {
             None
         };
         Self {
-            span: source.span.map(crate::syntax::from_parser_span),
+            span: source.span,
             literal,
         }
     }
@@ -260,7 +260,7 @@ impl SqlBinder<'_> {
                     OutputSite::of(src, expr)
                 } else {
                     OutputSite {
-                        span: src.span.map(crate::syntax::from_parser_span),
+                        span: src.span,
                         literal: None,
                     }
                 }
@@ -653,7 +653,7 @@ impl SqlBinder<'_> {
                         )
                     }
                     SelectItem::Wildcard(o) | SelectItem::QualifiedWildcard(_, o) => OutputSite {
-                        span: o.span.map(crate::syntax::from_parser_span),
+                        span: o.span,
                         literal: None,
                     },
                 };
@@ -864,11 +864,7 @@ fn eval_usize_expr(binder: &SqlBinder<'_>, expr: &SqlExpr) -> exn::Result<usize,
 }
 
 pub(crate) fn type_input<'a>(source: &SqlExpr, bound: &'a Expr) -> TypeInput<'a> {
-    TypeInput::expression(
-        bound,
-        source.span.map(crate::syntax::from_parser_span),
-        is_contextual_literal(source),
-    )
+    TypeInput::expression(bound, source.span, is_contextual_literal(source))
 }
 
 pub(crate) fn is_contextual_literal(mut expr: &SqlExpr) -> bool {

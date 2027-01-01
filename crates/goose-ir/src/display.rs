@@ -171,9 +171,38 @@ impl fmt::Display for Expr {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExprFormatMode {
+    Plan,
+    OutputName,
+}
+
 impl Expr {
+    pub(crate) fn fmt_output_name(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_with_mode(f, &CteLabels::default(), ExprFormatMode::OutputName)
+    }
+
     #[stacksafe]
     fn fmt_with_labels(&self, f: &mut fmt::Formatter<'_>, labels: &CteLabels) -> fmt::Result {
+        self.fmt_with_mode(f, labels, ExprFormatMode::Plan)
+    }
+
+    #[stacksafe]
+    fn fmt_with_mode(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        labels: &CteLabels,
+        mode: ExprFormatMode,
+    ) -> fmt::Result {
+        let fmt_arg_list = |f: &mut fmt::Formatter<'_>, args: &[Expr], arg_mode: ExprFormatMode| {
+            for (i, arg) in args.iter().enumerate() {
+                if i > 0 {
+                    f.write_str(", ")?;
+                }
+                arg.fmt_with_mode(f, labels, arg_mode)?;
+            }
+            Ok(())
+        };
         match self {
             Expr::OuterColumn {
                 qualifier,
@@ -188,11 +217,22 @@ impl Expr {
                     .map(|q| format!("{q}."))
                     .unwrap_or_default()
             ),
-            Expr::ScalarSubquery(p) => write!(
-                f,
-                "scalar({})",
-                p.format_node(labels).render(ExplainFormat::Text).trim()
-            ),
+            Expr::ScalarSubquery(p) => match mode {
+                ExprFormatMode::OutputName => {
+                    let schema = p.schema();
+                    let name = schema
+                        .fields
+                        .first()
+                        .filter(|field| !field.name.is_empty())
+                        .map_or("scalar_subquery", |field| field.name.as_str());
+                    f.write_str(name)
+                }
+                ExprFormatMode::Plan => write!(
+                    f,
+                    "scalar({})",
+                    p.format_node(labels).render(ExplainFormat::Text).trim()
+                ),
+            },
             Expr::Exists { subquery, negated } => write!(
                 f,
                 "{}EXISTS({})",
@@ -242,14 +282,17 @@ impl Expr {
             ),
             Expr::Column {
                 qualifier, name, ..
-            } => match qualifier {
-                Some(q) => write!(f, "{q}.{name}"),
-                None => write!(f, "{name}"),
+            } => match (mode, qualifier) {
+                (ExprFormatMode::Plan, Some(q)) => write!(f, "{q}.{name}"),
+                _ => f.write_str(name),
             },
-            Expr::Literal(v) => match v {
-                crate::types::ScalarValue::Utf8(s) => write!(f, "'{s}'"),
-                crate::types::ScalarValue::Date32(_) => write!(f, "DATE '{v}'"),
-                other => write!(f, "{other}"),
+            Expr::Literal(v) => match (mode, v) {
+                (ExprFormatMode::OutputName, other) => write!(f, "{other}"),
+                (ExprFormatMode::Plan, crate::types::ScalarValue::Utf8(s)) => write!(f, "'{s}'"),
+                (ExprFormatMode::Plan, crate::types::ScalarValue::Date32(_)) => {
+                    write!(f, "DATE '{v}'")
+                }
+                (ExprFormatMode::Plan, other) => write!(f, "{other}"),
             },
             Expr::BinaryExpr {
                 left, op, right, ..
@@ -272,12 +315,19 @@ impl Expr {
                 filter,
                 ..
             } => {
-                if args.is_empty() {
-                    write!(f, "{func}(*)")?
+                let arg_mode = if mode == ExprFormatMode::OutputName
+                    && (!order_by.is_empty() || *ignore_nulls || limit.is_some())
+                {
+                    ExprFormatMode::Plan
                 } else {
-                    let arg_s = labels.list(args);
+                    mode
+                };
+                if args.is_empty() {
+                    write!(f, "{func}(*)")?;
+                } else {
                     let d = if *distinct { "DISTINCT " } else { "" };
-                    write!(f, "{func}({d}{}", arg_s)?;
+                    write!(f, "{func}({d}")?;
+                    fmt_arg_list(f, args, arg_mode)?;
                     if *ignore_nulls {
                         write!(f, " IGNORE NULLS")?;
                     }
@@ -299,7 +349,7 @@ impl Expr {
                     if let Some(limit) = limit {
                         write!(f, " LIMIT {limit}")?;
                     }
-                    write!(f, ")")?
+                    write!(f, ")")?;
                 }
                 if let Some(predicate) = filter {
                     write!(f, " FILTER (WHERE {})", labels.expr(predicate))?;
@@ -307,8 +357,9 @@ impl Expr {
                 Ok(())
             }
             Expr::ScalarFunction { func, args, .. } => {
-                let arg_s = labels.list(args);
-                write!(f, "{func}({})", arg_s)
+                write!(f, "{func}(")?;
+                fmt_arg_list(f, args, mode)?;
+                f.write_str(")")
             }
             Expr::Case {
                 operand,
