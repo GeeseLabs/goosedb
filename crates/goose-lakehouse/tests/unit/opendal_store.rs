@@ -263,7 +263,8 @@ fn direct_http_ranges_retry_and_enforce_the_requested_length() {
     );
     let url = format!("{plain}?view=fixture");
     let store = OpenDalObjectStore::from_uri(&url, Default::default()).unwrap();
-    let budget = goose_vector::ScanByteBudget::tracked(None);
+    let budget =
+        goose_vector::ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
     budget
         .set_read_limits(goose_vector::ReadLimits {
             max_inflight: std::num::NonZeroU32::new(1),

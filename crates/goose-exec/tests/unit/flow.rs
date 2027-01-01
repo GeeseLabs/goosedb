@@ -501,7 +501,7 @@ fn local_flow_sampler_emits_per_thread_heat_with_active_ops_and_pool_propagation
         spec: TableScanSpec::new("t", schema),
     };
     let pool = MemoryPool::unbounded();
-    let budget = ScanByteBudget::tracked(None);
+    let budget = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
     budget.set_cpu_capacity(4);
     let _scan = budget.enter();
     let _cpu = budget.enter_query_cpu();

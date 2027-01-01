@@ -317,7 +317,7 @@ fn scan_ceiling_applies_to_view_execution() {
     let sql = "select * from v";
     let logical = ctx.query_logical_plan(sql).unwrap();
     let physical = ctx.physical_query_plan(&logical).unwrap();
-    let caller = ScanByteBudget::tracked(Some(5000));
+    let caller = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), Some(5000));
     let scope = caller.enter();
     for err in [
         ctx.execute_etl_sql(sql).unwrap_err(),
@@ -1055,8 +1055,8 @@ fn workspace_scans_debit_configured_host_and_each_distinct_caller_once() {
     for caller in ["none", "host", "distinct"] {
         let remote = Arc::new(AtomicUsize::new(0));
         let bytes = remote.clone();
-        let host =
-            ScanByteBudget::tracked(Some(5000)).with_remote_charge(Some(Arc::new(move |n| {
+        let host = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), Some(5000))
+            .with_remote_charge(Some(Arc::new(move |n| {
                 bytes.fetch_add(n, Ordering::Relaxed);
                 Ok(())
             })));
@@ -1074,7 +1074,8 @@ fn workspace_scans_debit_configured_host_and_each_distinct_caller_once() {
         ctx.register_table("events", source);
         ctx.apply_workspace(&spec("[limits]\nmax_scan = 4000"), TrustedHost)
             .unwrap();
-        let ambient = ScanByteBudget::tracked(Some(7000));
+        let ambient =
+            ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), Some(7000));
         let _scope = match caller {
             "host" => Some(host.enter()),
             "distinct" => Some(ambient.enter()),
@@ -1367,9 +1368,9 @@ fn csv_scan_context(path: &Path, host: ScanByteBudget) -> SessionContext {
 #[test]
 fn discovery_fork_keeps_the_configured_host_scan_ceiling() {
     let dir = tempfile::tempdir().unwrap();
-    let host = ScanByteBudget::tracked(Some(100));
+    let host = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), Some(100));
     let ctx = csv_scan_context(&dir.path().join("events.csv"), host.clone());
-    let ambient = ScanByteBudget::tracked(Some(5000));
+    let ambient = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), Some(5000));
     let _scope = ambient.enter();
     let err = ctx
         .fork_for_discovery(None)
@@ -1383,7 +1384,7 @@ fn discovery_fork_keeps_the_configured_host_scan_ceiling() {
 #[test]
 fn dynamic_pivot_shares_the_statement_scan_ceiling_with_execution() {
     let dir = tempfile::tempdir().unwrap();
-    let host = ScanByteBudget::tracked(Some(20_000));
+    let host = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), Some(20_000));
     let ctx = csv_scan_context(&dir.path().join("events.csv"), host.clone());
     let bind = || {
         ctx.query_logical_plan("PIVOT v ON id USING COUNT(*)")
@@ -1413,7 +1414,7 @@ fn dynamic_pivot_shares_the_statement_scan_ceiling_with_execution() {
 #[test]
 fn dynamic_pivots_share_one_scan_ceiling_during_binding() {
     let dir = tempfile::tempdir().unwrap();
-    let host = ScanByteBudget::tracked(Some(20_000));
+    let host = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), Some(20_000));
     let ctx = csv_scan_context(&dir.path().join("events.csv"), host.clone());
     let err = ctx.query_logical_plan(
         "SELECT * FROM v PIVOT(COUNT(*) FOR id IN (ANY)) UNION ALL SELECT * FROM v PIVOT(COUNT(*) FOR id IN (ANY))"
@@ -1640,7 +1641,7 @@ fn discovery_scan_intersects_and_shares_host_and_ambient_read_admission() {
         (1, Some(1), 1),
     ] {
         let budget = |limit| {
-            let budget = ScanByteBudget::tracked(None);
+            let budget = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
             budget
                 .set_read_limits(goose_vector::ReadLimits {
                     max_inflight: std::num::NonZeroU32::new(limit),
@@ -1717,7 +1718,10 @@ fn external_scan_bytes_are_enforced_locally_and_on_tcp_workers() {
         for (format, expected) in [("csv", 4_200_000), ("parquet", 5_000_049_999)] {
             for (limit, remote_limit) in [(4, None), (10_000_000, None), (10_000_000, Some(4))] {
                 let remote = ScanByteBudget::new(remote_limit);
-                let mut host = ScanByteBudget::tracked(Some(20_000_000));
+                let mut host = ScanByteBudget::tracked_for_host(
+                    goose_ir::GlobalContext::current(),
+                    Some(20_000_000),
+                );
                 let attempted = Arc::new(AtomicUsize::default());
                 if remote_limit.is_some() {
                     let seen = attempted.clone();
@@ -2124,7 +2128,10 @@ fn header_only_csv_files_are_charged_once_locally_and_on_workers() {
     with_two_workers(|tcp| {
         for execution_mode in [goose_exec::ExecutionMode::Local, tcp] {
             for limit in [100, 6] {
-                let budget = ScanByteBudget::tracked(Some(1000));
+                let budget = ScanByteBudget::tracked_for_host(
+                    goose_ir::GlobalContext::current(),
+                    Some(1000),
+                );
                 let mut ctx = SessionContext::with_config(ExecutionConfig {
                     execution_mode: execution_mode.clone(),
                     scan_byte_budget: budget.clone(),
@@ -2156,7 +2163,10 @@ fn two_workers_scan_csv_at_the_exact_byte_ceiling() {
     let path = dir.path().join("events.csv");
     fs::write(&path, format!("id\n{}", "42\n".repeat(1_000_000))).unwrap();
     with_two_workers(|execution_mode| {
-        let budget = ScanByteBudget::tracked(Some(5 * 3_000_003));
+        let budget = ScanByteBudget::tracked_for_host(
+            goose_ir::GlobalContext::current(),
+            Some(5 * 3_000_003),
+        );
         let mut ctx = SessionContext::with_config(ExecutionConfig {
             execution_mode,
             scan_byte_budget: budget.clone(),
@@ -2427,7 +2437,7 @@ fn stdin_replay_charges_the_executing_workspace_budget() {
     };
     let callback = case.starts_with("callback");
     let limit = if case.ends_with('4') { 4 } else { 6 };
-    let budget = ScanByteBudget::tracked(Some(limit));
+    let budget = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), Some(limit));
     let attempted = Arc::new(AtomicUsize::default());
     let mut config = ExecutionConfig::default();
     if callback {

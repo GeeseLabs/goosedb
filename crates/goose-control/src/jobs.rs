@@ -443,7 +443,8 @@ impl JobManager {
             control.principal.quota.max_timeout_ms,
         ));
         let flag = Arc::<AtomicBool>::default();
-        let budget = goose_vector::ScanByteBudget::tracked_with_cancellation(
+        let budget = goose_vector::ScanByteBudget::tracked_with_cancellation_for_host(
+            Arc::clone(&control.global),
             ceiling(
                 req.limits.max_scan_bytes,
                 self.options.default_max_scan_bytes,

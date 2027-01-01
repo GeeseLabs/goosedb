@@ -115,7 +115,8 @@ impl ControlPlane {
                     && sandbox.max_scan_bytes.is_none()
             })
             .unwrap_or_else(|| {
-                let budget = goose_vector::ScanByteBudget::tracked_with_cancellation(
+                let budget = goose_vector::ScanByteBudget::tracked_with_cancellation_for_host(
+                    Arc::clone(&self.global),
                     max_scan_bytes,
                     cancel.clone(),
                 );

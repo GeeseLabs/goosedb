@@ -106,23 +106,24 @@ pub(crate) struct QueryState {
     stages: AtomicU64,
 }
 
-impl Default for QueryState {
-    fn default() -> Self {
+impl QueryState {
+    pub(crate) fn for_host(host: Arc<goose_ir::GlobalContext>) -> Self {
         let cancel = Arc::<AtomicBool>::default();
         Self {
             deadline: Mutex::new(QueryDeadline::current()),
             stream: Mutex::new(None),
             active: Arc::default(),
             phase: AtomicU8::new(QueryPhase::Idle as u8),
-            scans: ScanByteBudget::tracked_with_cancellation(None, Some(cancel.clone())),
+            scans: ScanByteBudget::tracked_with_cancellation_for_host(
+                host,
+                None,
+                Some(cancel.clone()),
+            ),
             cancel,
             spilled: 0.into(),
             stages: 0.into(),
         }
     }
-}
-
-impl QueryState {
     fn set_phase(&self, phase: QueryPhase) {
         self.phase.store(phase as u8, Ordering::Release);
     }
@@ -339,7 +340,7 @@ impl Session {
             .chain(query_timeout_ms)
             .min();
         let _deadline = QueryDeadline::after_ms(timeout).enter();
-        let mut state = QueryState::default();
+        let mut state = QueryState::for_host(Arc::clone(session.global_context()));
         state.scans = session.workspace_budget(&limits, Some(state.cancel.clone()), None)?;
         let state = Arc::new(state);
         if prior.len() > 0 {

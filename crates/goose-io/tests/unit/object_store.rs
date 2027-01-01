@@ -386,7 +386,10 @@ async fn sibling_reads_keep_separate_budgets_across_yields_and_stripes() {
     let key = file.path().to_str().unwrap();
     let store = LocalFileStore::default();
     let read = async |len| {
-        let budget = goose_vector::ScanByteBudget::tracked(None);
+        let budget = goose_vector::ScanByteBudget::tracked_for_host(
+            goose_ir::GlobalContext::current(),
+            None,
+        );
         let ranges = [ByteRange::new(0, len)];
         query_read(&budget, Default::default(), async {
             tokio::task::yield_now().await;
@@ -412,7 +415,11 @@ async fn sibling_reads_keep_separate_budgets_across_yields_and_stripes() {
 async fn cancelling_one_scan_drops_its_read_and_releases_the_slot() {
     use asyncband::semaphore::Semaphore;
     let flag = Arc::<AtomicBool>::default();
-    let budget = goose_vector::ScanByteBudget::tracked_with_cancellation(None, Some(flag.clone()));
+    let budget = goose_vector::ScanByteBudget::tracked_with_cancellation_for_host(
+        goose_ir::GlobalContext::current(),
+        None,
+        Some(flag.clone()),
+    );
     let slot = Semaphore::new(1);
     let held = slot.acquire(1).await;
     let deadline = goose_vector::QueryDeadline::default();
@@ -439,7 +446,8 @@ async fn cancelling_one_scan_drops_its_read_and_releases_the_slot() {
             .await
             .is_err()
     );
-    let independent = goose_vector::ScanByteBudget::tracked(None);
+    let independent =
+        goose_vector::ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
     query_read(&independent, deadline, async {
         let _permit = slot.acquire(1).await;
         Ok(())

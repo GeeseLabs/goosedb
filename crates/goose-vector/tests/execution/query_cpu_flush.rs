@@ -40,8 +40,8 @@ mod native_cpu {
 
     #[test]
     fn explicit_flush_publishes_live_cpu_while_scope_stays_open() {
-        let query = ScanByteBudget::tracked(None);
-        let other = ScanByteBudget::tracked(None);
+        let query = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
+        let other = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
         query.set_cpu_capacity(2);
         other.set_cpu_capacity(2);
         let (ready, sample) = std::sync::mpsc::sync_channel(0);
@@ -98,7 +98,7 @@ mod native_cpu {
 
     #[test]
     fn periodic_flush_publishes_live_cpu_during_long_running_loop() {
-        let query = ScanByteBudget::tracked(None);
+        let query = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
         query.set_cpu_capacity(2);
         let (ready, sample) = std::sync::mpsc::sync_channel(0);
         let (advance, next) = std::sync::mpsc::sync_channel(0);

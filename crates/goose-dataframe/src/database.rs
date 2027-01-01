@@ -485,7 +485,7 @@ impl Database {
                     .map_or(bytes, |limit| limit.min(bytes)),
             );
         }
-        let state = Arc::new(QueryState::default());
+        let state = Arc::new(QueryState::for_host(Arc::clone(&self.global)));
         let posture = match ctx.runtime_context().workspace_posture().cloned() {
             Some(p @ TrustPosture::UntrustedProject { .. }) => p,
             Some(TrustPosture::RemoteUntrusted) => TrustPosture::RemoteUntrusted,
