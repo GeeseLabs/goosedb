@@ -32,7 +32,9 @@ use crate::operators::hash_join::HashJoinTable;
 use crate::operators::hash_join::lookup::Lookup;
 use crate::operators::hash_join::lookup::Storage;
 use crate::operators::not_in::State;
+use crate::primitives::key_pack::NarrowDomain;
 use crate::primitives::lane_ir::LaneLowerer;
+use crate::primitives::lane_ir::LaneType;
 use crate::primitives::lane_ir::Reg;
 use crate::primitives::lane_ir::allocation::PhysReg;
 use crate::primitives::lane_ir::lower::EnvSlot;
@@ -45,6 +47,9 @@ pub(super) enum ProbeKey {
     /// Direct or salted single integer.
     Word(Reg),
     ProbeBitset64(Reg),
+    /// Keys containing values from a previous probe or projection cannot
+    /// be bound as input vectors before that operator runs.
+    Packed(Box<[Reg]>),
     /// Preserve packed and generic key domains prepared at morsel entry.
     Columns(Box<[usize]>),
     /// A computed composite or non-integer key at the start of a stage.
@@ -98,19 +103,64 @@ impl ProbeKey {
                 else {
                     return None;
                 };
-                let slot = schema.resolve_column(*id, qualifier.as_deref(), name)?;
-                let EnvSlot::BaseCol { base_slot, .. } = lowerer.env.get(slot)? else {
-                    return None;
-                };
-                Some(*base_slot)
+                schema.resolve_column(*id, qualifier.as_deref(), name)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        // Read a two-word packed key through the live mask even if both
+        // fields come from the batch. Packing the full input first would
+        // pay for filtered rows and duplicate a dictionary's value buffer.
+        let pair = columns.len() == 2
+            && matches!(
+                &index.storage,
+                Storage::DomainU64 {
+                    layout: NarrowDomain::Integer(_),
+                    ..
+                }
+            )
+            && columns.iter().zip(&index.key_types).all(|(&column, ty)| {
+                schema.field(column).data_type == *ty
+                    && matches!(
+                        LaneLowerer::lane_type_of(ty),
+                        Some(LaneType::I64 | LaneType::U64)
+                    )
+            });
+        if !pair
+            && let Some(base) = columns
+                .iter()
+                .map(|&i| match lowerer.env.get(i)? {
+                    EnvSlot::BaseCol { base_slot, .. } => Some(*base_slot),
+                    _ => None,
+                })
+                .collect::<Option<Box<[_]>>>()
+        {
+            return Some(Self::Columns(base));
+        }
+        if !matches!(
+            &index.storage,
+            Storage::DomainU64 {
+                layout: NarrowDomain::Integer(_),
+                ..
+            } | Storage::DomainU128 { .. }
+        ) || columns.len() != index.key_types.len()
+        {
+            return None;
+        }
+        let registers = columns
+            .into_iter()
+            .zip(&index.key_types)
+            .map(|(i, ty)| {
+                let v = lowerer.probe_column(i)?;
+                (&v.data_type == ty && matches!(v.lane_ty, LaneType::I64 | LaneType::U64))
+                    .then_some(v.reg)
             })
             .collect::<Option<Box<[_]>>>()?;
-        Some(Self::Columns(columns))
+        Some(Self::Packed(registers))
     }
 
     fn registers(&mut self, mut visit: impl FnMut(&mut Reg)) {
         match self {
             Self::Word(r) | Self::ProbeBitset64(r) | Self::NonNull(r) => visit(r),
+            Self::Packed(regs) => regs.iter_mut().for_each(visit),
             Self::Candidate(k, v) => {
                 visit(k);
                 visit(v);

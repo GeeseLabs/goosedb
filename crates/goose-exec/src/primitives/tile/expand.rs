@@ -263,7 +263,14 @@ impl<'a> Expansion<'a> {
             active &= active - 1;
             let row = tile.row_id(i) as usize;
             let cursor = if let Some(input) = binding {
-                input.cursor(row)
+                if let ProbeKey::Packed(regs) = &plan.key {
+                    input.packed(regs.iter().map(|reg| {
+                        let r = usize::from(reg.0);
+                        (frame.valid[r] & (1 << i) != 0).then(|| frame.lo[r][i])
+                    }))
+                } else {
+                    input.cursor(row)
+                }
             } else {
                 match plan.key {
                     ProbeKey::Cross(n) => {

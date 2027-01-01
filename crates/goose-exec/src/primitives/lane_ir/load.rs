@@ -69,6 +69,13 @@ impl<'a> BatchLoad<'a> {
     #[inline]
     fn read(self, n: usize, mask: u64, mut load: impl FnMut(usize, usize)) {
         let mut indexed = |rows: &[u32], codes: Option<&[u32]>| {
+            if mask == tile_mask_for_len(n) {
+                for (lane, &row) in rows[..n].iter().enumerate() {
+                    let row = row as usize;
+                    load(lane, codes.map_or(row, |c| c[row] as usize));
+                }
+                return;
+            }
             let mut active = mask;
             while active != 0 {
                 let lane = active.trailing_zeros() as usize;
@@ -260,6 +267,18 @@ pub(crate) unsafe fn load_col_tile(
         (ColumnKind::UInt32, LaneType::U64) => load_typed!(u32, |v| u64::from(v)),
         (ColumnKind::Float32, LaneType::F64) => load_typed!(f32, |v| (v as f64).to_bits()),
         (ColumnKind::Decimal128, LaneType::I64) => load_typed!(i128, |v| v as u64),
+        // Binding already checked the column's maximum absolute value.
+        // For a full tile only the low word needs to cross the source boundary.
+        (ColumnKind::Decimal64 | ColumnKind::Int64 | ColumnKind::Decimal128, LaneType::Wide128)
+            if known_dec64 && vmask == tile_mask =>
+        {
+            if kind == ColumnKind::Decimal128 {
+                load_typed!(i128, |v| v as u64);
+            } else {
+                load_typed!(i64, |v| v as u64);
+            }
+            *dst_dec64_bound = batch_dec64_bound;
+        }
         (ColumnKind::Decimal64 | ColumnKind::Int64 | ColumnKind::Decimal128, LaneType::Wide128) => {
             // Invalid lanes must not widen an otherwise narrow decimal tile.
             let all_valid = vmask == tile_mask;

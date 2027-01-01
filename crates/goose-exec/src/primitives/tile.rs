@@ -23,6 +23,9 @@ mod materialize;
 mod probe;
 mod replay;
 mod runner;
+pub(super) use runner::Reduction;
+pub(super) use runner::TileSink;
+pub(super) use runner::TileTrap;
 pub(super) mod source;
 
 use std::sync::Arc;
@@ -92,6 +95,7 @@ pub struct TileProgram {
     build_outputs: Vec<(u16, PhysReg)>,
     compress: Option<Compress>,
     projection: LaneProjection,
+    standalone_project: bool,
     wide: usize,
     extra_masks: usize,
     dict_prefix: Option<usize>,
@@ -106,7 +110,11 @@ pub struct TileProgram {
 }
 
 impl TileProgram {
-    fn steps(&self) -> &[StreamStep] {
+    pub(super) fn lanes(&self) -> &crate::primitives::lane_ir::LaneProgram {
+        &self.projection.program
+    }
+
+    pub(super) fn steps(&self) -> &[StreamStep] {
         &self.steps[self.first..]
     }
 

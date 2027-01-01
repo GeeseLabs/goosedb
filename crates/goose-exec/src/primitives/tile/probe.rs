@@ -64,6 +64,10 @@ impl ProbeInput {
             } = &program.steps()[plan.step]
                 && let Some(index) = table.index.as_ref()
             {
+                if matches!(plan.key, ProbeKey::Packed(_)) {
+                    out.resize_with(i + 1, Self::default);
+                    continue;
+                }
                 if matches!(plan.key, ProbeKey::Evaluated) {
                     let (values, mut charge) = table.eval_probe_keys(probe_keys, batch)?;
                     let keys = crate::operators::hash_join::HashJoinTable::flatten_probe_keys(
@@ -162,14 +166,17 @@ impl ProbeInput {
             .zip(&program.probes)
             .map(|(input, plan)| {
                 let index = plan.index(program.steps())?;
+                let bloom = match &program.steps()[plan.step] {
+                    StreamStep::HashJoinProbe { table, .. } => table.composite_bloom.as_ref(),
+                    _ => None,
+                };
+                if matches!(plan.key, ProbeKey::Packed(_)) {
+                    return Some(BoundProbe::registers(index, bloom));
+                }
                 (!input.keys.is_empty()).then(|| {
                     let dictionary = input.dictionary.as_ref();
                     let rows = dictionary.map_or(n, |d| d.values.len());
                     let probe = index.probe(&input.keys, rows, input.buffers.buffers());
-                    let bloom = match &program.steps()[plan.step] {
-                        StreamStep::HashJoinProbe { table, .. } => table.composite_bloom.as_ref(),
-                        _ => None,
-                    };
                     BoundProbe::new(probe, dictionary, bloom)
                 })
             })
@@ -279,6 +286,25 @@ impl ProbePlan {
         {
             return direct(frame, *reg, dst, tile.active_mask, *min as u64, buckets);
         }
+        if let (ProbeKey::Packed(regs), Some(dst), Some(binding)) = (&self.key, self.slot, binding)
+            && let [a, b] = regs.as_ref()
+            && let Some(lookup) = binding.pair_lookup()
+        {
+            let l = usize::from(a.0);
+            let r = usize::from(b.0);
+            let d = usize::from(dst.0);
+            let mut active = tile.active_mask & frame.valid[l] & frame.valid[r];
+            let mut hits = 0;
+            while active != 0 {
+                let i = active.trailing_zeros() as usize;
+                active &= active - 1;
+                let row = lookup(frame.lo[l][i], frame.lo[r][i]);
+                frame.lo[d][i] = u64::from(row);
+                hits |= u64::from(row != EMPTY_BUCKET) << i;
+            }
+            frame.valid[d] = hits;
+            return hits;
+        }
         let anti_null = matches!(op, StreamStep::NotIn(_));
         let mut matches = 0;
         let mut mask = tile.active_mask;
@@ -305,10 +331,15 @@ impl ProbePlan {
                         word_match(index.unwrap(), key)
                     }
                 }
+                ProbeKey::Packed(ref regs) => binding
+                    .expect("register probe")
+                    .packed(regs.iter().copied().map(read))
+                    .next()
+                    .unwrap_or(EMPTY_BUCKET),
                 ProbeKey::Columns(_) | ProbeKey::Evaluated => {
                     let probe = binding.expect("bound probe");
                     let row = tile.row_id(lane) as usize;
-                    if anti_null && probe.probe.keys[0].is_null(row) {
+                    if anti_null && probe.null_key(row) {
                         continue;
                     }
                     probe.first(row)

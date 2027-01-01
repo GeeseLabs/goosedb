@@ -33,15 +33,20 @@ use crate::operators::hash_join::lookup::Storage;
 use crate::operators::hash_join::lookup::mix_directory_hash;
 use crate::operators::hash_join::lookup::resolve_bucket_range;
 use crate::operators::hash_join::lookup::salted_tag;
+use crate::primitives::key_pack::NarrowDomain;
 use crate::primitives::key_pack::hash_wide;
 
 /// A morsel binds a dictionary and publishes Bloom counts once on drop.
 pub(crate) struct BoundProbe<'a> {
-    pub probe: Probe<'a>,
-    dictionary: Option<&'a DictionaryVector>,
+    keys: BoundKeys<'a>,
     bloom: Option<&'a CompositeBloomFilter>,
     seen: Cell<u64>,
     passed: Cell<u64>,
+}
+
+enum BoundKeys<'a> {
+    Batch(Probe<'a>, Option<&'a DictionaryVector>),
+    Registers(&'a Lookup),
 }
 
 impl Drop for BoundProbe<'_> {
@@ -60,8 +65,16 @@ impl<'a> BoundProbe<'a> {
     ) -> Self {
         Self {
             bloom: bloom.filter(|b| probe.compatible && !b.is_bypassed()),
-            probe,
-            dictionary,
+            keys: BoundKeys::Batch(probe, dictionary),
+            seen: Cell::new(0),
+            passed: Cell::new(0),
+        }
+    }
+
+    pub(crate) fn registers(index: &'a Lookup, bloom: Option<&'a CompositeBloomFilter>) -> Self {
+        Self {
+            bloom: bloom.filter(|b| !b.is_bypassed()),
+            keys: BoundKeys::Registers(index),
             seen: Cell::new(0),
             passed: Cell::new(0),
         }
@@ -70,18 +83,9 @@ impl<'a> BoundProbe<'a> {
     /// Reject impossible composite matches before the directory lookup.
     /// Publish selectivity once per morsel, including outer and anti probes.
     #[inline]
-    fn passes_bloom(&self, row: usize) -> bool {
+    fn passes_bloom(&self, hash: u64) -> bool {
         let Some(bloom) = self.bloom else {
             return true;
-        };
-        if self.probe.valid.as_ref().is_some_and(|b| !b.is_set(row)) {
-            return false;
-        }
-        let hash = match self.probe.index.storage {
-            Storage::DomainU64 { .. } => hash_u64(self.probe.narrow[row]),
-            Storage::DomainU128 { .. } => hash_wide(self.probe.wide[row]),
-            Storage::Generic { .. } => self.probe.narrow[row],
-            _ => return true,
         };
         self.seen.set(self.seen.get() + 1);
         let hit = bloom.might_contain_hash(hash);
@@ -89,8 +93,18 @@ impl<'a> BoundProbe<'a> {
         hit
     }
 
+    pub(crate) fn null_key(&self, row: usize) -> bool {
+        let BoundKeys::Batch(probe, None) = &self.keys else {
+            unreachable!("unary NOT IN key");
+        };
+        probe.keys[0].is_null(row)
+    }
+
     pub(crate) fn cursor(&self, row: usize) -> MatchCursor<'_> {
-        let row = if let Some(dict) = self.dictionary {
+        let BoundKeys::Batch(probe, dictionary) = &self.keys else {
+            unreachable!("unbound input");
+        };
+        let row = if let Some(dict) = dictionary {
             if dict.nulls.as_ref().is_some_and(|valid| !valid.is_set(row)) {
                 return MatchCursor::default();
             }
@@ -98,13 +112,122 @@ impl<'a> BoundProbe<'a> {
         } else {
             row
         };
-        if !self.passes_bloom(row) {
-            return MatchCursor::default();
+        if self.bloom.is_some() {
+            if probe.valid.as_ref().is_some_and(|b| !b.is_set(row)) {
+                return MatchCursor::default();
+            }
+            let hash = match probe.index.storage {
+                Storage::DomainU64 { .. } => hash_u64(probe.narrow[row]),
+                Storage::DomainU128 { .. } => hash_wide(probe.wide[row]),
+                Storage::Generic { .. } => probe.narrow[row],
+                _ => return probe.cursor(row),
+            };
+            if !self.passes_bloom(hash) {
+                return MatchCursor::default();
+            }
         }
-        self.probe.cursor(row)
+        probe.cursor(row)
     }
 
+    /// Use the build domain for a composite that depends on a preceding
+    /// gather. Constant fields still constrain the key despite occupying
+    /// no bits. Every member must be non-null and within its own domain.
+    #[inline]
+    pub(crate) fn packed(
+        &self,
+        parts: impl ExactSizeIterator<Item = Option<u64>>,
+    ) -> MatchCursor<'_> {
+        let BoundKeys::Registers(index) = self.keys else {
+            unreachable!("register input");
+        };
+        let fields = match &index.storage {
+            Storage::DomainU64 {
+                layout: NarrowDomain::Integer(fields),
+                ..
+            }
+            | Storage::DomainU128 { fields, .. } => fields,
+            _ => unreachable!("packed key layout"),
+        };
+        debug_assert_eq!(parts.len(), fields.len());
+        let mut key = 0u128;
+        for (part, field) in parts.zip(fields) {
+            let Some(word) = part else {
+                return MatchCursor::default();
+            };
+            let delta = word.wrapping_sub(field.min as u64);
+            if delta > field.span {
+                return MatchCursor::default();
+            }
+            if field.span != 0 {
+                key |= u128::from(delta) << field.shift;
+            }
+        }
+        if let Storage::DomainU128 { table, .. } = &index.storage {
+            if self.passes_bloom(hash_wide(key)) {
+                return MatchCursor::wide(table, key);
+            }
+        } else if self.passes_bloom(hash_u64(key as u64)) {
+            return MatchCursor::word(index, key as u64);
+        }
+        MatchCursor::default()
+    }
+
+    /// Bind both field bounds and the salted directory once per tile.
+    /// A field above a full-width predecessor has shift 64 but must
+    /// still match its constant before it contributes zero bits.
+    #[inline]
+    pub(crate) fn pair_lookup(&self) -> Option<impl Fn(u64, u64) -> u32 + '_> {
+        let BoundKeys::Registers(index) = self.keys else {
+            return None;
+        };
+        let Storage::DomainU64 {
+            layout: NarrowDomain::Integer(fields),
+            table,
+        } = &index.storage
+        else {
+            return None;
+        };
+        let [a, b] = fields.as_slice() else {
+            return None;
+        };
+        Some(move |left: u64, right: u64| {
+            let x = left.wrapping_sub(a.min as u64);
+            let y = right.wrapping_sub(b.min as u64);
+            if x > a.span || y > b.span {
+                return EMPTY_BUCKET;
+            }
+            let key = x.wrapping_shl(a.shift) | y.wrapping_shl(b.shift);
+            if !self.passes_bloom(hash_u64(key)) {
+                return EMPTY_BUCKET;
+            }
+            find_salted_u64_first(key, &table.entries, &table.directory, &table.overflow_lens)
+                .unwrap_or(EMPTY_BUCKET)
+        })
+    }
+
+    #[inline]
     pub(crate) fn first(&self, row: usize) -> u32 {
+        // A non-expanding integer probe can read the bucket directly.
+        // Avoid constructing a resumable cursor for every lane.
+        if let BoundKeys::Batch(probe, None) = &self.keys
+            && probe.compatible
+            && let Storage::DomainU64 { table, .. } = &probe.index.storage
+        {
+            if probe.valid.as_ref().is_some_and(|v| !v.is_set(row)) {
+                return NULL_ROW_SENTINEL;
+            }
+            let key = probe.narrow[row];
+            if !self.passes_bloom(hash_u64(key)) {
+                return NULL_ROW_SENTINEL;
+            }
+            return find_salted_u64_first(
+                key,
+                &table.entries,
+                &table.directory,
+                &table.overflow_lens,
+            )
+            .unwrap_or(NULL_ROW_SENTINEL);
+        }
         self.cursor(row).next().unwrap_or(NULL_ROW_SENTINEL)
     }
 }
@@ -181,16 +304,7 @@ impl Probe<'_> {
             Storage::Direct { .. } | Storage::DomainU64 { .. } => {
                 MatchCursor::word(index, self.narrow[row])
             }
-            Storage::DomainU128 { table, .. } => {
-                let key = self.wide[row];
-                MatchCursor {
-                    range: bucket(table, hash_wide(key)),
-                    source: Bucket::Wide {
-                        entries: &table.entries,
-                        key,
-                    },
-                }
-            }
+            Storage::DomainU128 { table, .. } => MatchCursor::wide(table, self.wide[row]),
             Storage::Generic { table } => {
                 let hash = self.narrow[row];
                 MatchCursor {
@@ -277,6 +391,17 @@ impl<'a> MatchCursor<'a> {
         Self {
             range,
             source: Bucket::Rows,
+        }
+    }
+
+    #[inline]
+    fn wide(table: &'a SaltedTable<EntryU128>, key: u128) -> Self {
+        Self {
+            range: bucket(table, hash_wide(key)),
+            source: Bucket::Wide {
+                entries: &table.entries,
+                key,
+            },
         }
     }
 

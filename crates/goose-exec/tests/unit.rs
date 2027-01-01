@@ -21,6 +21,7 @@ mod unit {
     mod key_pack;
     mod lane_ir_dec64;
     mod lane_ir_host_calls;
+    mod lane_ir_inactive;
     mod memory_pool;
     mod metrics;
     mod morsel;

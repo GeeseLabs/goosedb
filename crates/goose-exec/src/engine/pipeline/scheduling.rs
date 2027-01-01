@@ -153,7 +153,7 @@ fn schedule_on<'a, S: Send>(
     let pull = match sink_kind {
         PipelineSinkKind::Pull(sink)
         | PipelineSinkKind::GracePull(sink)
-        | PipelineSinkKind::HashAggStreamingPartial(_, PartialSink::Pull(sink)) => Some(sink),
+        | PipelineSinkKind::HashAggStreamingPartial(_, PartialSink::Pull(sink), _) => Some(sink),
         _ => None,
     };
     // Checks the context only: a native query must not create the process pool here.
@@ -185,7 +185,7 @@ fn schedule_on<'a, S: Send>(
     }
     if let PipelineSinkKind::Pull(sink)
     | PipelineSinkKind::GracePull(sink)
-    | PipelineSinkKind::HashAggStreamingPartial(_, PartialSink::Pull(sink)) = sink_kind
+    | PipelineSinkKind::HashAggStreamingPartial(_, PartialSink::Pull(sink), _) = sink_kind
     {
         return run_scoped_sink_drivers(
             host,
@@ -211,7 +211,7 @@ fn schedule_on<'a, S: Send>(
         || matches!(
             sink_kind,
             PipelineSinkKind::Stream(_)
-                | PipelineSinkKind::HashAggStreamingPartial(_, PartialSink::Shuffle(_))
+                | PipelineSinkKind::HashAggStreamingPartial(_, PartialSink::Shuffle(_), _)
         )
     {
         let _driver = pool(host.as_deref()).map(|p| p.enter_driver());

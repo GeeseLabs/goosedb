@@ -73,6 +73,10 @@ pub(crate) struct HostArg {
 /// Host vector kernel invoked by [`crate::primitives::lane_ir::LaneInst::CallVectorFn`].
 #[derive(Clone)]
 pub(crate) enum HostCallOp {
+    FinalizePartial {
+        specs: Arc<Vec<crate::operators::hash_agg::AggSpec>>,
+        index: usize,
+    },
     Unary(Unary),
     Binary(Binary),
     Cast {
@@ -119,6 +123,9 @@ impl fmt::Debug for HostCallOp {
                 .debug_struct("NullIfValidity")
                 .field("negated", negated)
                 .finish(),
+            Self::FinalizePartial { index, .. } => {
+                f.debug_tuple("FinalizePartial").field(index).finish()
+            }
             Self::ScalarFn(e) => f.debug_tuple("ScalarFn").field(&e.func).finish(),
             Self::VariantFieldPath { fields, as_text } => f
                 .debug_struct("VariantFieldPath")
@@ -562,6 +569,9 @@ pub(crate) fn eval_call_vector_fn(
 
     let call_mark = goose_vector::eval_memory::held_bytes();
     let out_res: exn::Result<Vector, ExecError> = match &spec.op {
+        HostCallOp::FinalizePartial { specs, index } => {
+            specs[*index].finalize_partial_column(&args)
+        }
         HostCallOp::Unary(entry) => (entry.eval)(entry.op, &args[0], None, &spec.output_type)
             .map_err(ExecError::from_function),
         HostCallOp::Binary(entry) => {

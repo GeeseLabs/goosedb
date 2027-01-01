@@ -69,7 +69,7 @@ fn is_keyless_cross_step(step: &StreamStep) -> bool {
 fn uses_credit_continuation(sink_kind: &PipelineSinkKind<'_>) -> bool {
     match sink_kind.target() {
         PipelineSinkKind::Stream(_)
-        | PipelineSinkKind::HashAggStreamingPartial(_, PartialSink::Shuffle(_)) => true,
+        | PipelineSinkKind::HashAggStreamingPartial(_, PartialSink::Shuffle(_), _) => true,
         PipelineSinkKind::TableSink { runtime, spec, .. } => {
             runtime.upload_buffer_bytes(spec).is_some()
         }

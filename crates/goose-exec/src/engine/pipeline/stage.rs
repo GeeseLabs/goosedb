@@ -406,7 +406,8 @@ pub(crate) fn run_decomposed_pipeline_in_stage(
                         | PipelineSinkKind::Stream(_)
                         | PipelineSinkKind::HashAggStreamingPartial(
                             _,
-                            PartialSink::Pull(_) | PartialSink::Shuffle(_)
+                            PartialSink::Pull(_) | PartialSink::Shuffle(_),
+                            _
                         )
                 );
             let parallel_schedule = if parallel_sink_ok {

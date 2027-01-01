@@ -83,6 +83,30 @@ fn collect_sorted_rows(batches: &[RowVector]) -> Vec<Vec<ScalarValue>> {
 }
 
 #[test]
+fn radix_resume_keeps_the_first_pending_lane_and_preserves_bucket_order() {
+    for fanout in [1, 2, 16, 64] {
+        let mut writer = RadixIndexScatter::new(fanout);
+        for n in [0, 15, 16, 17, 63, 64, 65, 8193] {
+            let hashes = (0..n)
+                .map(|i| if i % 19 == 0 { i as u64 } else { 7 })
+                .collect::<Vec<_>>();
+            for depth in [0, 1, 2] {
+                let mut expected = vec![Vec::new(); fanout];
+                for (row, &hash) in hashes.iter().enumerate() {
+                    let p = if fanout == 1 {
+                        0
+                    } else {
+                        radix_partition(hash, depth, fanout)
+                    };
+                    expected[p].push(row as u32);
+                }
+                assert_eq!(writer.scatter(&hashes, depth, None), expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn radix_scatter_orthogonal_bits_and_wc_index_distribution() {
     // Orthogonal radix partition bits: even when raw hashes share fixed low 6 bits (simulating
     // hash-exchange input where `(h & 63) == 5`), both depth=0 (P1=64) and depth=1 (P2=16)

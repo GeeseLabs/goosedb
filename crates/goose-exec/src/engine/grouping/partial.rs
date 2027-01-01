@@ -37,6 +37,9 @@ use crate::operators::hash_agg::DriverAggState;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan;
+use crate::primitives::pipeline::FusedAggPlan;
+use crate::primitives::pipeline::PartialBatch;
+use crate::primitives::pipeline::StreamingPartial;
 use crate::stage::StageDriverWriter;
 use crate::stage::StageShuffleSink;
 
@@ -90,7 +93,7 @@ pub(crate) fn try_streaming_partial(
         return Ok(None);
     }
 
-    let (mut source, steps) = decompose_pipeline(input, ctx, vec![])?;
+    let (mut source, mut steps) = decompose_pipeline(input, ctx, vec![])?;
     let pushed = steps.is_empty()
         && try_push_scan_aggregates_or_narrow_decimals(
             &mut source,
@@ -101,6 +104,11 @@ pub(crate) fn try_streaming_partial(
             &metrics,
             ctx,
         )?;
+    let lanes = if pushed || exec.group_exprs.is_empty() {
+        None
+    } else {
+        super::standard::compile_terminal(&exec, &source, &mut steps, ctx, true)
+    };
     let (sink, operator) = if pushed {
         // The scan already emits one partial state per morsel, so nothing is left to group.
         let sink = match target {
@@ -112,7 +120,7 @@ pub(crate) fn try_streaming_partial(
         // Streamed partial keys may repeat. Materialized partial aggregation retains its
         // normal uniqueness guarantees and remains eligible for local passthrough.
         fast_paths.record(FastPath::AggStreamingPartial);
-        let sink = PipelineSinkKind::HashAggStreamingPartial(Arc::new(exec), target);
+        let sink = PipelineSinkKind::HashAggStreamingPartial(Arc::new(exec), target, lanes.clone());
         (sink, "HashAggExec (StreamingPartial)")
     };
     let result = run_decomposed_pipeline(source, steps, false, sink, ctx)?;
@@ -121,7 +129,10 @@ pub(crate) fn try_streaming_partial(
         rf_meta: Default::default(),
         operator: operator.into(),
         metrics: metrics.snapshot(),
-        children: vec![result.profile],
+        children: vec![match lanes {
+            Some(plan) => plan.tail_profile(result.profile),
+            None => result.profile,
+        }],
     }))
 }
 
@@ -184,6 +195,7 @@ pub struct DriverPartialAgg<'a> {
     flush_before_ingest: bool,
     batch_size: usize,
     flushed_any: bool,
+    tiles: Option<Box<StreamingPartial>>,
 }
 
 impl<'a> DriverPartialAgg<'a> {
@@ -217,14 +229,85 @@ impl<'a> DriverPartialAgg<'a> {
             flush_before_ingest,
             batch_size: ctx.config.batch_size.max(1),
             flushed_any: false,
+            tiles: None,
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        !self.flushed_any && !self.state.has_groups()
+        !self.flushed_any
+            && !self.state.has_groups()
+            && !self.tiles.as_ref().is_some_and(|s| s.has_groups())
     }
 
+    pub(crate) fn with_tiles(
+        mut self,
+        plan: Option<Arc<FusedAggPlan>>,
+        ctx: &ExecutionContext<'_>,
+    ) -> exn::Result<Self, ExecError> {
+        if let Some(plan) = plan {
+            self.tiles = Some(Box::new(StreamingPartial::new(
+                Arc::clone(&self.exec),
+                plan,
+                ctx.memory_pool.clone(),
+                self.soft_limit,
+                self.batch_size,
+            )?));
+        }
+        Ok(self)
+    }
+
+    #[cfg(feature = "test-utils")]
     pub fn ingest(
+        &mut self,
+        batch: &RowVector,
+        ctx: &ExecutionContext<'_>,
+    ) -> exn::Result<(), ExecError> {
+        self.consume(batch.clone(), ctx)
+    }
+
+    pub(crate) fn consume(
+        &mut self,
+        batch: RowVector,
+        ctx: &ExecutionContext<'_>,
+    ) -> exn::Result<(), ExecError> {
+        let Some(mut tiles) = self.tiles.take() else {
+            return self.ordinary(&batch, ctx);
+        };
+        let result = tiles.ingest(batch, &|| ctx.check_cancelled(), &mut |out| {
+            self.accept(out, ctx)
+        });
+        self.tiles = Some(tiles);
+        result
+    }
+
+    fn accept(
+        &mut self,
+        batch: PartialBatch<'_>,
+        ctx: &ExecutionContext<'_>,
+    ) -> exn::Result<(), ExecError> {
+        match batch {
+            PartialBatch::Input(rows) => self.ordinary(&rows, ctx),
+            PartialBatch::Groups(grouped, donor) => {
+                let n = grouped.active_rows();
+                self.output.push(grouped, Some(donor))?;
+                self.exec.metrics.add_rows_out(n as u64);
+                self.exec.metrics.add_batches_out(1);
+                self.flushed_any = true;
+                Ok(())
+            }
+        }
+    }
+
+    fn flush_tiles(&mut self, ctx: &ExecutionContext<'_>) -> exn::Result<(), ExecError> {
+        if let Some(mut tiles) = self.tiles.take() {
+            let result = tiles.flush(&|| ctx.check_cancelled(), &mut |out| self.accept(out, ctx));
+            self.tiles = Some(tiles);
+            result?;
+        }
+        Ok(())
+    }
+
+    fn ordinary(
         &mut self,
         batch: &RowVector,
         ctx: &ExecutionContext<'_>,
@@ -305,11 +388,14 @@ impl<'a> DriverPartialAgg<'a> {
         &mut self,
         ctx: &ExecutionContext<'_>,
     ) -> exn::Result<(), ExecError> {
-        if self.state.has_groups() {
-            let shuffle = self.output.is_shuffle();
-            outside_drivers(shuffle, || self.flush(ctx))?;
-        }
-        Ok(())
+        let shuffle = self.output.is_shuffle();
+        outside_drivers(shuffle, || {
+            self.flush_tiles(ctx)?;
+            if self.state.has_groups() {
+                self.flush(ctx)?;
+            }
+            Ok(())
+        })
     }
 
     fn flush(&mut self, ctx: &ExecutionContext<'_>) -> exn::Result<(), ExecError> {
@@ -350,6 +436,7 @@ impl<'a> DriverPartialAgg<'a> {
     ) -> exn::Result<(), ExecError> {
         let shuffle = self.output.is_shuffle();
         outside_drivers(shuffle, move || {
+            self.flush_tiles(ctx)?;
             if self.state.has_groups() || emit_global_identity {
                 self.flush(ctx)?;
             }

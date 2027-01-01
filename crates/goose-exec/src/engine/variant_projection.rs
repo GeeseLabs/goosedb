@@ -137,7 +137,7 @@ pub(crate) fn apply(
             lanes: None,
             ..
         }
-        | PipelineSinkKind::HashAggStreamingPartial(agg, _)) = sink.target()
+        | PipelineSinkKind::HashAggStreamingPartial(agg, _, _)) = sink.target()
         else {
             return;
         };
@@ -257,7 +257,7 @@ pub(crate) fn apply(
                 lanes: None,
                 ..
             }
-            | PipelineSinkKind::HashAggStreamingPartial(agg, _) = sink
+            | PipelineSinkKind::HashAggStreamingPartial(agg, _, _) = sink
         {
             let agg = Arc::make_mut(agg);
             agg.rewrite_inputs(rewrite);

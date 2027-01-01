@@ -23,6 +23,25 @@ use crate::primitives::lane_ir::lower::LoweredVal;
 use crate::primitives::span::Wide128;
 
 impl LaneLowerer {
+    /// Align an exact addend once when lowering (constant +/- column) * factor.
+    /// Any potentially lossy or overflowing conversion stays in the masked
+    /// expression, where it can only fault on an active non-null lane.
+    pub(super) fn lower_adjustment(
+        &mut self,
+        value: &ScalarValue,
+        inner: &DataType,
+    ) -> Option<LoweredVal> {
+        if let DataType::Decimal(p, scale) = *inner
+            && let Some((n, from)) = goose_ir::decimal::coefficient(value)
+            && from < scale
+            && let Ok(n) = goose_ir::decimal::rescale(n, from, scale)
+            && goose_ir::decimal::checked_coefficient(n, p, scale).is_ok()
+        {
+            return self.lower_literal(&ScalarValue::Decimal128(n, p, scale), inner);
+        }
+        self.lower_literal(value, &value.data_type())
+    }
+
     pub(super) fn lower_literal(&mut self, sv: &ScalarValue, dt: &DataType) -> Option<LoweredVal> {
         if sv.is_null() {
             let lane_ty = Self::lane_type_of(dt)?;

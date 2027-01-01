@@ -83,7 +83,11 @@ pub enum PipelineSinkKind<'a> {
         spill: Option<Arc<AggSpillCoordinator>>,
         lanes: Option<Arc<crate::primitives::pipeline::FusedAggPlan>>,
     },
-    HashAggStreamingPartial(Arc<HashAggExec>, PartialSink<'a>),
+    HashAggStreamingPartial(
+        Arc<HashAggExec>,
+        PartialSink<'a>,
+        Option<Arc<crate::primitives::pipeline::FusedAggPlan>>,
+    ),
 
     TopN(
         usize,
@@ -132,7 +136,7 @@ impl PipelineSinkKind<'_> {
 
     pub(crate) fn supports_parallel_unmatched(&self) -> bool {
         match self.target() {
-            Self::HashAgg { exec, .. } | Self::HashAggStreamingPartial(exec, _) => exec
+            Self::HashAgg { exec, .. } | Self::HashAggStreamingPartial(exec, _, _) => exec
                 .agg_specs
                 .iter()
                 .all(|spec| spec.capabilities().radix_stage_final),
@@ -237,9 +241,10 @@ pub fn build_driver_sink<'a>(
                 &|| ctx.check_cancelled(),
             )))
         }
-        PipelineSinkKind::HashAggStreamingPartial(exec, target) => {
+        PipelineSinkKind::HashAggStreamingPartial(exec, target, lanes) => {
             Ok(DriverSink::HashAggStreamingPartial(Box::new(
-                DriverPartialAgg::new(Arc::clone(exec), *target, effective_drivers, ctx),
+                DriverPartialAgg::new(Arc::clone(exec), *target, effective_drivers, ctx)
+                    .with_tiles(lanes.clone(), ctx)?,
             )))
         }
         PipelineSinkKind::TopN(fetch, schema, programs, topn_metrics, cutoff) => {
@@ -357,7 +362,7 @@ pub fn collect_global_sink_result(
             }
             Ok(GlobalSinkResult::AggStates(outcomes))
         }
-        PipelineSinkKind::HashAggStreamingPartial(exec, _) => {
+        PipelineSinkKind::HashAggStreamingPartial(exec, _, _) => {
             let identity = exec.group_exprs.is_empty() && sinks.iter().all(|sink| {
                 matches!(sink, DriverSink::HashAggStreamingPartial(agg) if agg.is_empty())
             });
@@ -466,7 +471,7 @@ pub(crate) fn needs_ordered_numbering(steps: &[StreamStep], sink: &PipelineSinkK
     let (PipelineSinkKind::HashAgg {
         exec, lanes: None, ..
     }
-    | PipelineSinkKind::HashAggStreamingPartial(exec, _)) = sink
+    | PipelineSinkKind::HashAggStreamingPartial(exec, _, _)) = sink
     else {
         return true;
     };

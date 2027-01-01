@@ -671,6 +671,36 @@ impl<K: Copy + Eq + Default> OpenAddrTable<K> {
         self.accs.resize_fixed(keep, self.keys.acc_capacity);
     }
 
+    /// In passthrough mode each selected row owns one partial state. No
+    /// directory slot is written and existing key storage bounds the batch.
+    pub(super) fn reserve_unindexed(&mut self, n: usize) -> bool {
+        let end = self.num_groups + n;
+        if end > self.keys.values.len().min(self.keys.acc_capacity) {
+            return false;
+        }
+        self.num_groups = end;
+        self.accs.resize_fixed(end, self.keys.acc_capacity);
+        true
+    }
+
+    pub(super) fn reset_unindexed(&mut self) {
+        self.num_groups = 0;
+        self.accs.resize_fixed(0, self.keys.acc_capacity);
+    }
+
+    /// Install the capacity requested by a rolled-back probe after the host
+    /// has charged it. The next call can replay the same registers.
+    pub(super) fn grant_growth(&mut self, bytes: usize, capacity: usize) {
+        if bytes > self.key_storage_bytes() {
+            self.grow();
+        }
+        if capacity > self.keys.acc_capacity {
+            self.keys.acc_capacity = capacity;
+            self.accs.resize_fixed(self.num_groups, capacity);
+        }
+        debug_assert_eq!(bytes, self.key_storage_bytes());
+    }
+
     /// Double the table capacity without rehashing the stored keys.
     #[cold]
     #[inline(never)]

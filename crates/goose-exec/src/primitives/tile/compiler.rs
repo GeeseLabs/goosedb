@@ -31,6 +31,7 @@ use crate::primitives::lane_ir::LaneLowerer;
 use crate::primitives::lane_ir::allocation::PhysReg;
 use crate::primitives::lane_ir::lower::EnvSlot;
 use crate::primitives::lane_ir::operators::LaneProjection;
+use crate::primitives::pipeline::FixedCapAggBinding;
 use crate::primitives::pipeline::pipeline_source_schema;
 
 pub(crate) fn step_output_schema(cur: &Schema, step: &StreamStep) -> Option<Schema> {
@@ -60,6 +61,35 @@ pub(crate) fn step_output_schema(cur: &Schema, step: &StreamStep) -> Option<Sche
 pub(crate) struct TileCompiler;
 
 impl TileCompiler {
+    /// Preserve source scheduling and build-side tail emission at explicit
+    /// stage boundaries. All other join steps can feed an aggregate directly.
+    pub(crate) fn feeds_aggregate(step: &StreamStep) -> bool {
+        match step {
+            StreamStep::Filter { .. }
+            | StreamStep::UniqueGroup { .. }
+            | StreamStep::Project { .. }
+            | StreamStep::RuntimeFilter { .. } => true,
+            StreamStep::HashJoinProbe {
+                table,
+                probe_keys,
+                early_stop,
+                ..
+            } => {
+                !early_stop
+                    && !probe_keys.is_empty()
+                    && table.range.is_none()
+                    && matches!(
+                        table.join_type,
+                        goose_ir::JoinType::Inner
+                            | goose_ir::JoinType::Left
+                            | goose_ir::JoinType::LeftSemi
+                            | goose_ir::JoinType::LeftAnti
+                    )
+            }
+            _ => ProbePlan::eligible(step),
+        }
+    }
+
     pub(crate) fn install(
         source: &PipelineSource<'_>,
         steps: &mut Vec<StreamStep>,
@@ -81,6 +111,7 @@ impl TileCompiler {
                     StreamStep::RuntimeFilter { .. }
                         | StreamStep::Filter { .. }
                         | StreamStep::Project { .. }
+                        | StreamStep::UniqueGroup { .. }
                         | StreamStep::RowNumbers { .. }
                         | StreamStep::Limit { .. }
                 ) || ProbePlan::eligible(step)
@@ -184,7 +215,28 @@ impl TileCompiler {
         steps: &[StreamStep],
         host: Option<Arc<GlobalContext>>,
     ) -> Option<TileProgram> {
-        if steps.is_empty() {
+        Self::lower_inner(input, steps, host, None)
+    }
+
+    pub(in crate::primitives) fn compile_aggregate(
+        input: Arc<Schema>,
+        steps: &mut Vec<StreamStep>,
+        start: usize,
+        host: Option<Arc<GlobalContext>>,
+        binding: &mut FixedCapAggBinding<'_>,
+    ) -> Option<Box<TileProgram>> {
+        let mut program = Self::lower_inner(input, &steps[start..], host, Some(binding))?;
+        program.steps = steps.split_off(start).into();
+        Some(Box::new(program))
+    }
+
+    fn lower_inner(
+        input: Arc<Schema>,
+        steps: &[StreamStep],
+        host: Option<Arc<GlobalContext>>,
+        mut sink: Option<&mut FixedCapAggBinding<'_>>,
+    ) -> Option<TileProgram> {
+        if steps.is_empty() && sink.is_none() {
             return None;
         }
         let mut lowerer = LaneLowerer::from_schema(input.clone()).with_host_calls();
@@ -205,6 +257,37 @@ impl TileCompiler {
             let start = lowerer.insts_len();
             let mut count = false;
             match op {
+                StreamStep::UniqueGroup { agg, .. } => {
+                    if !agg.can_finalize_unique_partial(&schema) {
+                        return None;
+                    }
+                    // A one-word state with the final representation is a
+                    // symbolic projection. Other states reuse the typed
+                    // finalizer over only the selected lanes.
+                    let mut pos = agg.group_exprs.len();
+                    let mut env = lowerer.env.get(..pos)?.to_vec();
+                    for (index, spec) in agg.agg_specs.iter().enumerate() {
+                        let width = spec.partial_col_count();
+                        if width == 1 && !spec.func.uses_moments() && !spec.has_signed_sum_state() {
+                            env.push(lowerer.env.get(pos)?.clone());
+                        } else {
+                            let args = (pos..pos + width)
+                                .map(|i| lowerer.probe_column(i))
+                                .collect::<Option<Vec<_>>>()?;
+                            let op = crate::primitives::lane_ir::host_call::HostCallOp::FinalizePartial {
+                                specs: Arc::clone(&agg.agg_specs), index,
+                            };
+                            env.push(EnvSlot::Value(lowerer.emit_host_call(
+                                op,
+                                args,
+                                &spec.output_type,
+                            )?));
+                        }
+                        pos += width;
+                    }
+                    lowerer.rebind(env);
+                    schema = Arc::clone(&agg.output_schema);
+                }
                 StreamStep::ElidedJoinProject {
                     left_indices,
                     output_schema,
@@ -287,7 +370,7 @@ impl TileCompiler {
                     block.insts.push(TileInst::TruncateActivePrefix { step });
                     count = true;
                 }
-                StreamStep::Project { op, .. } if steps.len() == 1 => {
+                StreamStep::Project { op, .. } if steps.len() == 1 && sink.is_none() => {
                     let bound = op.compiled_program(&schema)?;
                     single = Some(LaneProjection::try_compile(
                         bound,
@@ -347,6 +430,10 @@ impl TileCompiler {
                 block.insts.push(TileInst::CountActive { step });
             }
         }
+        if let Some(binding) = sink.as_deref_mut() {
+            binding.lower(&mut lowerer, &schema, steps)?;
+            external.extend(binding.registers().map(|r| (lowerer.insts_len(), *r)));
+        }
         // A non-native diagnostic may have to reconstruct a single row
         // after the last use of a build expression. Keep only its handle
         // through the last fallible expression, never a gathered payload.
@@ -356,6 +443,7 @@ impl TileCompiler {
                 StreamStep::Project { .. }
                     | StreamStep::Filter { .. }
                     | StreamStep::HashJoinProbe { .. }
+                    | StreamStep::UniqueGroup { .. }
             )
         }) {
             for probe in &probes {
@@ -377,6 +465,7 @@ impl TileCompiler {
             }
         }
         external.extend(row_number_regs.iter().map(|&r| (lowerer.insts_len(), r)));
+        let standalone_project = single.is_some();
         let mut projection = match single {
             Some(projection) => projection,
             None => LaneProjection::from_chain(lowerer, &schema)?,
@@ -385,6 +474,11 @@ impl TileCompiler {
             projection
                 .program
                 .allocate(&mut projection.lane_outputs, &external, cut)?;
+        if let Some(binding) = sink {
+            for reg in binding.registers() {
+                *reg = allocation.map[reg.0 as usize].into();
+            }
+        }
         let wide = projection.program.wide_regs();
         for plan in &mut probes {
             plan.relocate(&allocation.map);
@@ -429,6 +523,7 @@ impl TileCompiler {
             build_outputs,
             compress,
             projection,
+            standalone_project,
             wide,
             extra_masks: allocation.extra_masks,
             dict_prefix,

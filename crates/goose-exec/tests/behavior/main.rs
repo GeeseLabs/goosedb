@@ -20,6 +20,7 @@ mod probe_limit;
 mod rows;
 mod tile;
 mod tile_expand;
+mod tile_oracle;
 
 #[test]
 fn text_profile_preserves_recorded_cte_ids() {

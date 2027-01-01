@@ -906,7 +906,7 @@ fn fallible_case_when_keeps_direct_fault_diagnostics_without_fallback() {
     assert_eq!(err.code, ErrorCode::DivisionByZero);
 
     // Fault in a subsequent output after a fallible CASE WHEN must also be diagnosed directly
-    // (`direct_fault_regs` must not be frozen before the trailing `1 / y`).
+    // (the diagnostic boundary must not be frozen before the trailing `1 / y`).
     let trailing_fault = make_batch(Some(true), 2, 0);
     let err = eval_lane_outputs(&op, &trailing_fault)
         .expect("trailing 1 / y fault after fallible CASE WHEN must not defer to fallback")

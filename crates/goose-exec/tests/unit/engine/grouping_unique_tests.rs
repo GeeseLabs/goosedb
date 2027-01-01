@@ -893,3 +893,96 @@ fn speculative_unique_bypass_prunes_dead_scan_cols_and_falls_back_soundly() {
         "static pre-check must skip speculation when no build key survives"
     );
 }
+
+#[test]
+fn unique_group_finalizes_signed_limbs_only_for_selected_rows() {
+    use goose_ir::ScalarValue::Int64;
+    use goose_ir::ScalarValue::Null;
+    let input = Schema::from_fields([
+        Field::new("k", DataType::Int64, false),
+        Field::nullable("lo", DataType::Int64),
+        Field::nullable("hi", DataType::Int64),
+    ])
+    .with_global_ids();
+    let output = Arc::new(
+        Schema::from_fields([
+            input.field(0).clone(),
+            Field::nullable("s", DataType::Int64),
+        ])
+        .with_global_ids(),
+    );
+    let rows = goose_test_kit::fixtures::row_batch(
+        &input,
+        &[
+            vec![Int64(1), Int64(2), Int64(3), Int64(4)],
+            vec![Int64(-3), Int64(10), Null(DataType::Int64), Int64(7)],
+            vec![Int64(-1), Int64(1), Null(DataType::Int64), Int64(0)],
+        ],
+    );
+    for max in [1, usize::MAX] {
+        for include_overflow in [false, true] {
+            let config = goose_exec::ExecutionConfig {
+                max_fused_steps: max,
+                ..Default::default()
+            };
+            let tables = std::collections::HashMap::new();
+            let ctx = ExecutionContext::local(&config, &tables);
+            let batch =
+                rows.clone()
+                    .with_selection(SelectivityVector::from_bitmap(Bitmap::from_bools(&[
+                        true,
+                        include_overflow,
+                        true,
+                        true,
+                    ])));
+            let metrics = OperatorMetrics::new_arc();
+            let source = PipelineSource::replay(
+                BatchStream::from_references(vec![batch]),
+                input.clone(),
+                ExecutionProfileNode {
+                    kind: Kind::Project,
+                    rf_meta: Default::default(),
+                    operator: "Source".into(),
+                    metrics: metrics.snapshot(),
+                    children: vec![],
+                },
+            );
+            let agg = HashAggExec::new(
+                vec![goose_ir::col_ref(input.field(0))],
+                &[goose_ir::sum(goose_ir::col_ref(input.field(1)))],
+                &input,
+                HashAggMode::Final,
+                output.clone(),
+                1,
+                metrics,
+            )
+            .unwrap();
+            let step = StreamStep::UniqueGroup {
+                agg: Arc::new(agg),
+                kind: Kind::HashAgg(AggProfile::Final),
+                name: "UniqueGroup".into(),
+            };
+            let result =
+                run_decomposed_pipeline(source, vec![step], false, PipelineSinkKind::Collect, &ctx);
+            if include_overflow {
+                assert_eq!(result.err().unwrap().code, goose_ir::ErrorCode::Overflow);
+                continue;
+            }
+            let GlobalSinkResult::Batches(out) = result.unwrap().sink_result else {
+                unreachable!()
+            };
+            let mut actual = Vec::new();
+            while let Some(batch) = out.next_batch().unwrap() {
+                actual.extend(goose_test_kit::fixtures::batches_to_rows(&[batch]));
+            }
+            assert_eq!(
+                actual,
+                vec![
+                    vec![Int64(1), Int64(-3)],
+                    vec![Int64(3), Null(DataType::Int64)],
+                    vec![Int64(4), Int64(7)]
+                ]
+            );
+        }
+    }
+}

@@ -44,6 +44,12 @@ pub(in crate::primitives) struct KeyRegisters {
 }
 
 impl KeyRegisters {
+    pub(in crate::primitives) fn registers(&mut self) -> impl Iterator<Item = &mut Reg> {
+        [&mut self.key, &mut self.hash]
+            .into_iter()
+            .chain(&mut self.non_null)
+    }
+
     /// Direct keys keep the whole word. Pass a separate validity mask
     /// only when this tile actually contains a live NULL.
     pub(in crate::primitives) fn validity(

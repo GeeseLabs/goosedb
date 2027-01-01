@@ -15,6 +15,7 @@
 //! Compile a bound expression DAG into lane registers. Start with
 //! `LaneLowerer` for expressions and `keys` for aggregate key layouts.
 
+mod binary;
 mod cast;
 mod flow;
 mod host;
@@ -27,6 +28,7 @@ use std::sync::Arc;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
+use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::UnaryOp;
@@ -41,6 +43,7 @@ use crate::expr_compile::dag::ExactScalarKey;
 use crate::expr_compile::dag::Op;
 use crate::expr_compile::prepare::BoundSlot;
 use crate::expr_compile::prepare::simple_predicate;
+use crate::primitives::lane_ir::CalendarPart;
 use crate::primitives::lane_ir::CmpOp;
 use crate::primitives::lane_ir::LaneInst;
 use crate::primitives::lane_ir::LaneProgram;
@@ -134,7 +137,6 @@ pub struct LaneLowerer {
     const64_cache: HashMap<(u64, LaneType), Reg>,
     const128_cache: HashMap<Wide128, Reg>,
     last_filter: Option<usize>,
-    intermediate_filters: Vec<Box<[Reg]>>,
     recheck_from: Option<usize>,
     /// Current `PushMask` nesting depth (caches are read-only while `mask_depth > 0`).
     mask_depth: usize,
@@ -153,6 +155,7 @@ pub struct LaneLowerer {
 }
 
 impl LaneLowerer {
+    #[cfg(feature = "test-utils")]
     pub fn new(base_schema: &Schema) -> Self {
         Self::from_schema(Arc::new(base_schema.clone()))
     }
@@ -179,7 +182,6 @@ impl LaneLowerer {
             const64_cache: HashMap::new(),
             const128_cache: HashMap::new(),
             last_filter: None,
-            intermediate_filters: Vec::new(),
             recheck_from: None,
             mask_depth: 0,
             allow_host_calls: false,
@@ -301,19 +303,7 @@ impl LaneLowerer {
         let [id] = block.outputs[..] else {
             return None;
         };
-        // One physical filter can emit several masks. Only an intermediate filter
-        // needs separate outputs, since the tile already returns the final mask.
-        if let Some(start) = self.last_filter.replace(self.insts.len()) {
-            self.intermediate_filters.push(
-                self.insts[start..]
-                    .iter()
-                    .filter_map(|inst| match inst {
-                        LaneInst::EmitMask { src, .. } => Some(*src),
-                        _ => None,
-                    })
-                    .collect(),
-            );
-        }
+        self.last_filter = Some(self.insts.len());
         self.lower_root(|this| this.lower_conjuncts(&mut LaneRegion::new(block), id))
     }
 
@@ -345,11 +335,8 @@ impl LaneLowerer {
 
     /// Rebind only after every output is known. Pass-through base columns stay symbolic so
     /// downstream filters, projections, or inline UTF-8 group keys read the base slot directly.
-    pub(in crate::primitives) fn lower_bound_project(
-        &mut self,
-        program: &CompiledProgram,
-        schema: &Schema,
-    ) -> Option<()> {
+    #[cfg(feature = "test-utils")]
+    fn lower_bound_project(&mut self, program: &CompiledProgram, schema: &Schema) -> Option<()> {
         let block = self.bound_block(program, schema)?;
         let mut region = LaneRegion::new(block);
         let mut next_env = Vec::with_capacity(block.outputs.len());
@@ -868,6 +855,33 @@ impl LaneLowerer {
             (Op::Literal(sv), []) => self
                 .lower_literal(sv, dt)
                 .or_else(|| self.lower_vec_literal(sv, dt))?,
+            (Op::ScalarFn(entry), &[input])
+                if *dt == DataType::Int32
+                    && region.block.nodes[input].output_type == DataType::Date32
+                    && matches!(
+                        entry.func,
+                        ScalarFunc::ExtractYear | ScalarFunc::ExtractMonth | ScalarFunc::ExtractDay
+                    ) =>
+            {
+                let part = match entry.func {
+                    ScalarFunc::ExtractYear => CalendarPart::Year,
+                    ScalarFunc::ExtractMonth => CalendarPart::Month,
+                    ScalarFunc::ExtractDay => CalendarPart::Day,
+                    _ => unreachable!(),
+                };
+                let source = self.lower_node(region, input)?;
+                let dst = self.alloc_reg(LaneType::I64)?;
+                self.emit(LaneInst::DatePart {
+                    dst,
+                    src: source.reg,
+                    part,
+                });
+                LoweredVal {
+                    reg: dst,
+                    lane_ty: LaneType::I64,
+                    data_type: dt.clone(),
+                }
+            }
             (Op::IsNull(negated), &[input]) => {
                 let v = self.lower_node(region, input)?;
                 let dst = self.alloc_reg(LaneType::Bool)?;
@@ -945,7 +959,7 @@ impl LaneLowerer {
             (Op::AdjustedDecimalProduct(adjust), &[factor, column]) => {
                 let factor = self.lower_node(region, factor)?;
                 let col = self.lower_node(region, column)?;
-                let literal = self.lower_literal(&adjust.literal, &adjust.literal.data_type())?;
+                let literal = self.lower_adjustment(&adjust.literal, &adjust.inner_type)?;
                 let (lhs, rhs) = if adjust.left_constant {
                     (literal, col)
                 } else {
@@ -1083,302 +1097,6 @@ impl LaneLowerer {
         Some(lowered)
     }
 
-    fn lower_binary(
-        &mut self,
-        lv: LoweredVal,
-        op: BinaryOp,
-        rv: LoweredVal,
-        out_dt: &DataType,
-    ) -> Option<LoweredVal> {
-        if matches!(op, BinaryOp::And | BinaryOp::Or) {
-            if lv.lane_ty != LaneType::Bool || rv.lane_ty != LaneType::Bool {
-                return None;
-            }
-            let dst = self.alloc_reg(LaneType::Bool)?;
-            self.emit(if op == BinaryOp::And {
-                LaneInst::BoolAnd {
-                    dst,
-                    lhs: lv.reg,
-                    rhs: rv.reg,
-                }
-            } else {
-                LaneInst::BoolOr {
-                    dst,
-                    lhs: lv.reg,
-                    rhs: rv.reg,
-                }
-            });
-            return Some(LoweredVal {
-                reg: dst,
-                lane_ty: LaneType::Bool,
-                data_type: DataType::Boolean,
-            });
-        }
-        if let Some(cmp_op) = CmpOp::from_binary_op(op) {
-            return self.lower_cmp_vals(&lv, cmp_op, &rv);
-        }
-
-        // Integer true division rounds the exact ratio once. Div64 converts
-        // both inputs to f64 first, which can round a wide integer too early.
-        if op == BinaryOp::Div
-            && *out_dt == DataType::Float64
-            && let (Some(left), Some(right)) =
-                (lv.data_type.integer_bits(), rv.data_type.integer_bits())
-            && left.max(right) > f64::MANTISSA_DIGITS
-        {
-            let dst = self.alloc_reg(LaneType::F64)?;
-            self.emit(LaneInst::IntegerRatio {
-                dst,
-                lhs: lv.reg,
-                rhs: rv.reg,
-            });
-            return Some(LoweredVal {
-                reg: dst,
-                lane_ty: LaneType::F64,
-                data_type: DataType::Float64,
-            });
-        }
-
-        // Arithmetic operators
-        match out_dt {
-            DataType::Decimal(p, s) => {
-                let left = match lv.data_type {
-                    DataType::Decimal(..) => lv,
-                    _ => self.coerce_val(&lv, &DataType::Decimal(38, 0))?,
-                };
-                let right = match rv.data_type {
-                    DataType::Decimal(..) => rv,
-                    _ => self.coerce_val(&rv, &DataType::Decimal(38, 0))?,
-                };
-                let (DataType::Decimal(_, sx), DataType::Decimal(_, sy)) =
-                    (left.data_type, right.data_type)
-                else {
-                    return None;
-                };
-                let (p, s) = (*p, *s);
-                let (lhs, rhs) = (left.reg, right.reg);
-                let dst = self.alloc_reg(LaneType::Wide128)?;
-                let inst = match op {
-                    BinaryOp::Add | BinaryOp::Sub if sx != s || sy != s => {
-                        // Only implicit alignment can be folded into the operation. A cast
-                        // may also be read by a projection or aggregate outside this program.
-                        if sx > s || sy > s || s.abs_diff(sx) > 38 || s.abs_diff(sy) > 38 {
-                            return None;
-                        }
-                        LaneInst::ScaledAddSub128 {
-                            dst,
-                            lhs: (lhs, sx),
-                            rhs: (rhs, sy),
-                            subtract: op == BinaryOp::Sub,
-                            max_precision: p,
-                            target_scale: s,
-                        }
-                    }
-                    BinaryOp::Add => LaneInst::Add128 {
-                        dst,
-                        lhs,
-                        rhs,
-                        max_precision: p,
-                    },
-                    BinaryOp::Sub => LaneInst::Sub128 {
-                        dst,
-                        lhs,
-                        rhs,
-                        max_precision: p,
-                    },
-                    BinaryOp::Mul => {
-                        let raw_scale = i16::from(sx) + i16::from(sy);
-                        let shift = i8::try_from(i16::from(s) - raw_scale).ok()?;
-                        if shift.unsigned_abs() > 38 {
-                            return None;
-                        }
-                        LaneInst::Mul128 {
-                            dst,
-                            lhs,
-                            rhs,
-                            scale_shift: shift,
-                            max_precision: p,
-                        }
-                    }
-                    _ => return None,
-                };
-                self.emit(inst);
-                Some(LoweredVal {
-                    reg: dst,
-                    lane_ty: LaneType::Wide128,
-                    data_type: out_dt.clone(),
-                })
-            }
-            DataType::Int64 | DataType::UInt64 | DataType::Float64 => {
-                let lc = self.coerce_val(&lv, out_dt)?;
-                let rc = self.coerce_val(&rv, out_dt)?;
-                let ty = Self::lane_type_of(out_dt)?;
-                let dst = self.alloc_reg(ty)?;
-                let checked = matches!(ty, LaneType::I64 | LaneType::U64);
-                let inst = match op {
-                    BinaryOp::Add => LaneInst::Add64 {
-                        dst,
-                        lhs: lc.reg,
-                        rhs: rc.reg,
-                        ty,
-                        checked,
-                    },
-                    BinaryOp::Sub => LaneInst::Sub64 {
-                        dst,
-                        lhs: lc.reg,
-                        rhs: rc.reg,
-                        ty,
-                        checked,
-                    },
-                    BinaryOp::Mul => LaneInst::Mul64 {
-                        dst,
-                        lhs: lc.reg,
-                        rhs: rc.reg,
-                        ty,
-                        checked,
-                    },
-                    BinaryOp::Div if ty == LaneType::F64 => LaneInst::Div64 {
-                        dst,
-                        lhs: lc.reg,
-                        rhs: rc.reg,
-                        ty,
-                        check_div_zero: !lv.data_type.is_float() && !rv.data_type.is_float(),
-                    },
-                    BinaryOp::IntDiv if matches!(ty, LaneType::I64 | LaneType::U64) => {
-                        LaneInst::Div64 {
-                            dst,
-                            lhs: lc.reg,
-                            rhs: rc.reg,
-                            ty,
-                            check_div_zero: true,
-                        }
-                    }
-                    BinaryOp::Mod if matches!(ty, LaneType::I64 | LaneType::U64) => {
-                        LaneInst::Rem64 {
-                            dst,
-                            lhs: lc.reg,
-                            rhs: rc.reg,
-                            ty,
-                        }
-                    }
-                    BinaryOp::BitAnd if matches!(ty, LaneType::I64 | LaneType::U64) => {
-                        LaneInst::BitAnd {
-                            dst,
-                            lhs: lc.reg,
-                            rhs: rc.reg,
-                        }
-                    }
-                    BinaryOp::BitOr if matches!(ty, LaneType::I64 | LaneType::U64) => {
-                        LaneInst::BitOr {
-                            dst,
-                            lhs: lc.reg,
-                            rhs: rc.reg,
-                        }
-                    }
-                    BinaryOp::BitXor if matches!(ty, LaneType::I64 | LaneType::U64) => {
-                        LaneInst::BitXor {
-                            dst,
-                            lhs: lc.reg,
-                            rhs: rc.reg,
-                        }
-                    }
-                    _ => return None,
-                };
-                self.emit(inst);
-                Some(LoweredVal {
-                    reg: dst,
-                    lane_ty: ty,
-                    data_type: out_dt.clone(),
-                })
-            }
-            _ => None,
-        }
-    }
-
-    fn lower_cmp_vals(
-        &mut self,
-        lv: &LoweredVal,
-        op: CmpOp,
-        rv: &LoweredVal,
-    ) -> Option<LoweredVal> {
-        let dst = match (&lv.data_type, &rv.data_type) {
-            (DataType::Decimal(p1, s1), DataType::Decimal(p2, s2)) => {
-                let target_scale = (*s1).max(*s2);
-                let req_p1 = i16::from(*p1) + i16::from(target_scale) - i16::from(*s1);
-                let req_p2 = i16::from(*p2) + i16::from(target_scale) - i16::from(*s2);
-                if req_p1 > 38 || req_p2 > 38 {
-                    return None;
-                }
-                let lc = self.coerce_val(lv, &DataType::Decimal(38, target_scale))?;
-                let rc = self.coerce_val(rv, &DataType::Decimal(38, target_scale))?;
-                let dst = self.alloc_reg(LaneType::Bool)?;
-                self.emit(LaneInst::Cmp128 {
-                    dst,
-                    op,
-                    lhs: lc.reg,
-                    rhs: rc.reg,
-                });
-                dst
-            }
-            (DataType::Decimal(_, s), other) if other.is_integer() => {
-                if *s < 0 || *s > 18 {
-                    return None;
-                }
-                let rc = self.coerce_val(rv, &DataType::Decimal(38, *s))?;
-                let dst = self.alloc_reg(LaneType::Bool)?;
-                self.emit(LaneInst::Cmp128 {
-                    dst,
-                    op,
-                    lhs: lv.reg,
-                    rhs: rc.reg,
-                });
-                dst
-            }
-            (other, DataType::Decimal(_, s)) if other.is_integer() => {
-                if *s < 0 || *s > 18 {
-                    return None;
-                }
-                let lc = self.coerce_val(lv, &DataType::Decimal(38, *s))?;
-                let dst = self.alloc_reg(LaneType::Bool)?;
-                self.emit(LaneInst::Cmp128 {
-                    dst,
-                    op,
-                    lhs: lc.reg,
-                    rhs: rv.reg,
-                });
-                dst
-            }
-            _ if lv.lane_ty == rv.lane_ty
-                && !matches!(lv.lane_ty, LaneType::Wide128 | LaneType::Vector) =>
-            {
-                // Only compare compatible types (same lane type and both
-                // dates/timestamps/numbers/bool).
-                let compatible = lv.data_type == rv.data_type
-                    || (lv.data_type.is_integer() && rv.data_type.is_integer())
-                    || (matches!(lv.data_type, DataType::Float32 | DataType::Float64)
-                        && matches!(rv.data_type, DataType::Float32 | DataType::Float64));
-                if !compatible {
-                    return None;
-                }
-                let dst = self.alloc_reg(LaneType::Bool)?;
-                self.emit(LaneInst::Cmp64 {
-                    dst,
-                    op,
-                    lhs: lv.reg,
-                    rhs: rv.reg,
-                    ty: lv.lane_ty,
-                });
-                dst
-            }
-            _ => return None,
-        };
-        Some(LoweredVal {
-            reg: dst,
-            lane_ty: LaneType::Bool,
-            data_type: DataType::Boolean,
-        })
-    }
-
     #[cfg(feature = "test-utils")]
     pub fn emit_store(&mut self, out_idx: u16, src: Reg, ty: LaneType) {
         self.emit(LaneInst::StoreCol { out_idx, src, ty });
@@ -1471,10 +1189,11 @@ impl LaneLowerer {
             input_bindings: self.input_bindings,
             checked_slots,
             insts: self.insts,
-            direct_fault_regs: Some(self.recheck_from.unwrap_or(self.reg_types.len())),
+            fault_boundary: super::FaultBoundary::VirtualReg(
+                self.recheck_from.unwrap_or(self.reg_types.len()),
+            ),
             reg_types: self.reg_types,
             used_cols,
-            intermediate_filters: self.intermediate_filters,
             reg_vec_slot,
             vec_slot_types: self.vec_slot_types,
             const_vecs: self.const_vecs,

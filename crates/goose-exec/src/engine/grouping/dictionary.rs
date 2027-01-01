@@ -39,6 +39,7 @@ use crate::engine::bare_column_index;
 use crate::engine::grouping::deferred_keys::map_group_output;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
+use crate::operators::hash_join::HashJoinTable;
 use crate::planner::grouping::DictJoinPlan;
 use crate::planner::grouping::DictSuffixStep;
 use crate::planner::grouping::dictionary::MAX_UNIQUE_BUILD_DICT_ROWS;
@@ -48,6 +49,7 @@ use crate::planner::grouping::dictionary::MIN_PROBE_ROWS_PER_BUILD_ROW;
 use crate::planner::grouping::dictionary::MIN_PROBE_ROWS_PER_LABEL;
 use crate::planner::grouping::dictionary::MIN_PROBE_ROWS_PER_UNIQUE_BUILD_ROW;
 use crate::planner::grouping::dictionary::SMALL_BUILD_LABEL_CAP;
+use crate::planner::grouping::lineage::is_single_int_key_type;
 use crate::spill_buffer::BatchStream;
 
 pub const PARALLEL_ENCODE_MIN_ROWS: usize = 65_536;
@@ -162,6 +164,18 @@ fn dict_schema_compatible(actual: &Schema, expected: &Schema) -> bool {
         })
 }
 
+/// The tile build already bounded the uniqueness proof for every key
+/// layout. Reuse it for both the producer and every subsequent probe.
+fn unique_integer_join(table: &HashJoinTable) -> bool {
+    table.join_type == JoinType::Inner
+        && !table.has_duplicate_keys
+        && table.index.as_ref().is_some_and(|index| {
+            !index.key_types.is_empty()
+                && index.key_types.iter().all(is_single_int_key_type)
+                && !index.null_equals_null.iter().any(|&v| v)
+        })
+}
+
 fn dict_suffix_matches(suffix: &[StreamStep], expected: &[DictSuffixStep]) -> bool {
     if suffix.len() != expected.len() {
         return false;
@@ -197,8 +211,7 @@ fn dict_suffix_matches(suffix: &[StreamStep], expected: &[DictSuffixStep]) -> bo
                     output_schema: exp_out,
                 },
             ) => {
-                table.join_type == JoinType::Inner
-                    && table.single_integer_key_col().is_some()
+                unique_integer_join(table)
                     && dict_schema_compatible(probe_schema, exp_probe)
                     && dict_schema_compatible(output_schema.as_ref(), exp_out)
             }
@@ -236,8 +249,7 @@ pub fn apply_dictionary_plans(
         else {
             continue;
         };
-        if table.join_type != JoinType::Inner
-            || table.single_integer_key_col().is_none()
+        if !unique_integer_join(table)
             || !dict_schema_compatible(probe_schema, &join_plan.probe_schema)
             || !dict_schema_compatible(output_schema.as_ref(), &join_plan.join_output_schema)
             || output_projection.is_some() != join_plan.has_output_projection
@@ -260,7 +272,6 @@ pub fn apply_dictionary_plans(
             route: &'a [usize],
             estimate: usize,
         }
-        let mut verified_unique = false;
         let mut prefix_non_expanding: Option<bool> = None;
         let mut candidates = Vec::new();
         let mut planned_groups = HashSet::new();
@@ -313,31 +324,6 @@ pub fn apply_dictionary_plans(
                 || table.build_batch.schema.field(packed).data_type != DataType::Utf8
             {
                 continue;
-            }
-            if !verified_unique {
-                if table.unique_integer_key_col().is_none() {
-                    break;
-                }
-                verified_unique = true;
-            }
-            if !col_plan.suffix_join_offsets.is_empty() {
-                let mut suffix_tables: Vec<_> = col_plan
-                    .suffix_join_offsets
-                    .iter()
-                    .filter_map(|&idx| match &suffix[idx] {
-                        StreamStep::HashJoinProbe { table: t, .. } => {
-                            Some((t.build_batch.num_rows, t.as_ref()))
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                suffix_tables.sort_unstable_by_key(|(rows, _)| *rows);
-                if suffix_tables
-                    .into_iter()
-                    .any(|(_, t)| t.unique_integer_key_col().is_none())
-                {
-                    break;
-                }
             }
             planned_groups.insert(col_plan.group_slot);
             planned_packed.insert(packed);
@@ -434,6 +420,8 @@ pub fn apply_dictionary_plans(
                     }
                     StreamStep::Project { op, .. } => {
                         op.exprs[path[1]] = goose_ir::col_ref(&field);
+                        op.compiled.take();
+                        op.lane_project.take();
                         &mut op.output_schema
                     }
                     StreamStep::NotIn(membership) => membership.output_schema_mut(),

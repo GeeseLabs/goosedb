@@ -27,6 +27,11 @@ use goose_ir::hash::TableMap;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::spill_partitions;
 use crate::primitives::hash::hash_mix64;
+use crate::primitives::lane_ir::TILE_LANES;
+use crate::primitives::lane_ir::TileSlice;
+use crate::primitives::lane_ir::tile_mask_for_len;
+use crate::primitives::tile::TileSink;
+use crate::primitives::tile::TileTrap;
 
 /// Default Level-1 (depth 0) radix fanout (`6` bits).
 pub const LEVEL1_FANOUT: usize = 64;
@@ -191,34 +196,79 @@ impl RadixIndexScatter {
             return buckets;
         }
 
-        let shift = 64 - parts.trailing_zeros();
-        let seed =
-            RADIX_DEPTH_SEED_BASE.wrapping_add((depth as u64).wrapping_mul(RADIX_DEPTH_SEED_STEP));
-        let lines = self.lines.as_mut_slice();
-        let lens = self.lens.as_mut_slice();
-
-        for (row, &raw_hash) in hashes.iter().enumerate() {
-            let part = (hash_mix64(raw_hash, seed) >> shift) as usize;
-            let len = lens[part] as usize;
-            let line = &mut lines[part];
-            line.rows[len] = row as u32;
-            let next_len = len + 1;
-            if next_len == WC_INDEX_CAP {
-                buckets[part].extend_from_slice(&line.rows);
-                lens[part] = 0;
-            } else {
-                lens[part] = next_len as u8;
-            }
+        let mut sink = TileSink::RadixScatter(RadixScatter {
+            shift: 64 - parts.trailing_zeros(),
+            seed: RADIX_DEPTH_SEED_BASE
+                .wrapping_add(u64::from(depth).wrapping_mul(RADIX_DEPTH_SEED_STEP)),
+            lines: &mut self.lines,
+            lens: &mut self.lens,
+            buckets: &mut buckets,
+            full: 0,
+        });
+        for (index, words) in hashes.chunks(TILE_LANES).enumerate() {
+            let tile = TileSlice {
+                base_idx: index * TILE_LANES,
+                tile_len: words.len(),
+                sel: None,
+                active_mask: tile_mask_for_len(words.len()),
+            };
+            sink.route(tile, words);
         }
-
         for part in 0..parts {
-            let rem = lens[part] as usize;
+            let rem = self.lens[part] as usize;
             if rem > 0 {
-                buckets[part].extend_from_slice(&lines[part].rows[..rem]);
-                lens[part] = 0;
+                buckets[part].extend_from_slice(&self.lines[part].rows[..rem]);
+                self.lens[part] = 0;
             }
         }
         buckets
+    }
+}
+
+/// The payload is a row handle. The spill writer gathers the full tuple
+/// only after this sink hands off a complete partition.
+pub(super) struct RadixScatter<'a> {
+    shift: u32,
+    seed: u64,
+    lines: &'a mut [WcIndexLine],
+    lens: &'a mut [u8],
+    buckets: &'a mut [Vec<u32>],
+    full: usize,
+}
+
+impl RadixScatter<'_> {
+    #[inline]
+    pub(super) fn append(&mut self, tile: TileSlice<'_>, hashes: &[u64]) -> TileTrap {
+        let mut todo = tile.active_mask;
+        while todo != 0 {
+            let lane = todo.trailing_zeros() as usize;
+            let p = (hash_mix64(hashes[lane], self.seed) >> self.shift) as usize;
+            let n = usize::from(self.lens[p]);
+            let line = &mut self.lines[p];
+            line.rows[n] = tile.row_id(lane);
+            if n + 1 == WC_INDEX_CAP {
+                let out = &mut self.buckets[p];
+                if out.capacity() - out.len() < WC_INDEX_CAP {
+                    // The line still owns its old prefix. The current lane
+                    // is the first uncommitted one and will overwrite its slot.
+                    self.full = p;
+                    return TileTrap::SinkFull {
+                        committed_mask: tile.active_mask ^ todo,
+                    };
+                }
+                out.extend_from_slice(&line.rows);
+                self.lens[p] = 0;
+            } else {
+                self.lens[p] = (n + 1) as u8;
+            }
+            todo &= todo - 1;
+        }
+        TileTrap::Completed(tile.active_mask)
+    }
+
+    #[cold]
+    pub(super) fn grow(&mut self) {
+        self.buckets[self.full].reserve(WC_INDEX_CAP);
     }
 }
 

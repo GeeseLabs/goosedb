@@ -70,6 +70,10 @@ In `SELECT (x + y) * 2, (x + y) + 3`, the sum can stay in one register. Adding `
 
 For fully active batches of at least 4,096 rows, a standalone projection can use whole-column kernels if the referenced inputs are flat and all expressions use only `BIGINT` columns, literals, addition, subtraction and multiplication. Every arithmetic result must be an output. Under those conditions the kernels can write straight into the final columns. If allocation tracking pushes this evaluation over budget, the executor releases its reservations and tries the lane program once.
 
+The last block can materialize a batch, update aggregate state or scatter row indices into radix partitions. For a fixed-width aggregate, group keys, hashes and arguments are live registers in the same program as the preceding operators. The driver computes them once. If the table fills, the uncommitted lanes stay in the current frame while the driver grows the index, spills groups or splits the remaining lanes. A full radix partition returns the mask of rows already routed so a retry skips them.
+
+A streaming partial aggregate can emit a key more than once because a later stage merges its partial states. If at least seven out of eight input rows formed new groups after a sample of 1,024 rows, the next growth request flushes those groups. The driver can then reuse the key and accumulator arrays for one partial per input row without probing the index. A nullable direct key that needs a separate NULL group restores indexed grouping. Each flush respects the output batch size and transfers its memory charge to the pull consumer.
+
 The aggregate driver advances its input cursor only after accepting a tile. On a handoff it transfers the accumulated prefix and feeds only the unconsumed rows to the ordinary operators. Before migrating existing groups, the driver checks the pending expressions in batch order. This prevents a migration failure from hiding a SQL error even when the handoff began with a rejected input layout or a memory limit. Each physical filter keeps its own row counts.
 
 In a single-stage aggregate, `SUM(x) FILTER (WHERE p)` and `COUNT(x) FILTER (WHERE p)` can share a register for the same bound BIGINT expression and predicate. Only true rows reach a fallible argument or a later filter conjunct. A guarded value stays local to that predicate. Filtered `COUNT(*)` counts true rows even when `x` is NULL. Grouping and unfiltered aggregates still see every active row. A group with no matches returns NULL for the filtered sum and zero for both filtered counts.
@@ -83,7 +87,7 @@ In a single-stage aggregate, `SUM(x) FILTER (WHERE p)` and `COUNT(x) FILTER (WHE
 - **`StringArena` zero-copy adoption:** when input slabs match the arena's allocation or are sufficiently dense, `StringArena` adopts them directly instead of copying bytes, growing in 1 MiB tail pages only when needed. `Variant` keys are similarly slab-backed.
 - **Borrowed extrema:** `MIN`/`MAX` over strings borrow views directly via `ViewExtrema` without copying string payloads.
 - **Pre-aggregation & specialized paths:** batches dominated by repeated integer keys pre-combine before probing the main table; `COUNT(DISTINCT)` uses a contiguous array over narrow integers and 64 KiB pages over `Utf8`; short-pair groups live in a persistent `short_pair_groups` table; decimal accumulators are sized in a single pass.
-- **Unique-group fast path:** when the physical planner proves each incoming group is already unique, the aggregate finalizes straight through **`StreamStep::UniqueGroup`** without probing a hash table at all.
+- **Unique-group fast path:** when the planner proves each incoming group is already unique, the tile program forwards its key and finalizes the partial state without probing a hash table. Multi-column states such as wide sums and statistical moments retain their original finalization rules.
 
 ### Joins (`HashJoinTable`, `AsofJoin`, `SubqueryJoin`)
 

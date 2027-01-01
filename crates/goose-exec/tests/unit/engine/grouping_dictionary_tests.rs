@@ -645,8 +645,75 @@ fn row_filters_after_the_join_encode_only_unread_payloads() {
         }
     };
     let alpha = || ScalarValue::Utf8(labels[0].into());
+    let composite = |left: PhysicalPlan, reads_label: bool| {
+        let k1 = field("k1", DataType::Int32);
+        let k2 = field("k2", DataType::Int64);
+        let dim_schema = Schema::new(vec![k1.clone(), k2.clone(), label.clone()]);
+        let origin = matches!(left, PhysicalPlan::Values { .. });
+        let mut schema = left.schema();
+        schema.fields.extend([k1.clone(), k2.clone()]);
+        if origin {
+            schema.fields.push(label.clone());
+        }
+        let right_schema = if origin {
+            dim_schema
+        } else {
+            Schema::new(vec![k1.clone(), k2.clone()])
+        };
+        let joined = PhysicalPlan::HashJoin {
+            build_side: Default::default(),
+            left: Box::new(left),
+            right: Box::new(PhysicalPlan::Values {
+                schema: right_schema,
+                rows: (0..32)
+                    .map(|k| {
+                        let mut row =
+                            vec![ScalarValue::Int32(k), ScalarValue::Int64(i64::from(k % 2))];
+                        if origin {
+                            row.push(ScalarValue::Utf8(labels[k as usize % 4].into()));
+                        }
+                        row
+                    })
+                    .collect(),
+            }),
+            join_type: JoinType::Inner,
+            on: vec![
+                (col_ref(&fk), col_ref(&k1)),
+                (col_ref(&units), col_ref(&k2)),
+            ],
+            null_equals_null: vec![false, false],
+            filter: None,
+            schema,
+            output_projection: None,
+        };
+        let flag = if reads_label {
+            binary(col_ref(&label), BinaryOp::NotEq, lit(alpha()))
+        } else {
+            binary(col_ref(&units), BinaryOp::Gt, lit(0_i64))
+        };
+        PhysicalPlan::Project {
+            input: Box::new(joined),
+            exprs: vec![col_ref(&label), col_ref(&units), flag],
+            schema: Schema::new(vec![
+                label.clone(),
+                units.clone(),
+                field("flag", DataType::Boolean),
+            ]),
+        }
+    };
+    let PhysicalPlan::HashJoin { left, .. } = &join else {
+        unreachable!()
+    };
     type RowKeepFn = fn(i32, i64, &str) -> bool;
-    let cases: [(PhysicalPlan, bool, RowKeepFn); 4] = [
+    let keep_composite: RowKeepFn = |key, units, _| units == i64::from(key % 2);
+    let cases: [(PhysicalPlan, bool, RowKeepFn); 7] = [
+        (
+            composite(left.as_ref().clone(), false),
+            true,
+            keep_composite,
+        ),
+        (composite(join.clone(), false), true, keep_composite),
+        (composite(join.clone(), true), false, keep_composite),
         (
             filter(binary(
                 col_ref(&units),

@@ -17,19 +17,18 @@
 //! `ExecutionProfile` contracts. Start with `FusedAggPlan` for admission.
 //! `finalize` combines driver outcomes and `replay` reduces spilled partials.
 
-mod fast_ingest;
+mod decimal;
+mod dictionary;
 mod finalize;
+mod ingest;
 mod replay;
-
+mod stream;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
-use fast_ingest::BareKeyCols;
-use fast_ingest::DecimalStagePlan;
-use fast_ingest::GlobalDecimalStage;
-use fast_ingest::SmallDictKeyLut;
-use fast_ingest::SmallGroupDecimalStage;
+use decimal::DecimalStagePlan;
+use dictionary::BareKeyCols;
 pub(crate) use finalize::finalize_aggregate;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
@@ -37,18 +36,18 @@ use goose_ir::Schema;
 use goose_vector::RowVector;
 pub(crate) use replay::PackedPartition;
 pub(crate) use replay::PackedReplay;
+pub(crate) use stream::PartialBatch;
+pub(crate) use stream::StreamingPartial;
 
 use crate::engine::grouping::sink::AggregateDriver;
 use crate::engine::grouping::sink::DriverStateKind;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
-use crate::engine::steps::step_profile_node;
 use crate::error::ExecError;
 use crate::expr_compile::ExprCompiler;
 use crate::expr_compile::dag::Op;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
-use crate::metrics::OperatorMetrics;
 use crate::operators::hash_agg::AggSpec;
 use crate::operators::hash_agg::ColumnarAccs;
 use crate::operators::hash_agg::DriverAggState;
@@ -57,7 +56,6 @@ use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_agg::Ingest;
 use crate::operators::hash_agg::adaptive::AdaptiveState;
 use crate::operators::hash_agg::exec::agg_entry_bytes;
-use crate::operators::hash_agg::numeric::wide_decimal::SMALL_DECIMAL_GROUPS as SMALL_GROUP_LIMIT;
 use crate::operators::hash_agg::spill::AggSpillCoordinator;
 use crate::operators::hash_agg::table::I64AggTable;
 use crate::primitives::key_pack::KeyPackLayout;
@@ -66,33 +64,24 @@ use crate::primitives::key_pack::PackedKeyKind;
 use crate::primitives::key_pack::PackedKeyWidth;
 use crate::primitives::key_pack::integral_group_key;
 use crate::primitives::key_pack::null_group_bitmap;
-use crate::primitives::lane_ir::KernelErrorKind;
 use crate::primitives::lane_ir::LaneLowerer;
 use crate::primitives::lane_ir::LaneProgram;
 use crate::primitives::lane_ir::LaneType;
 use crate::primitives::lane_ir::Reg;
-use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::lane_ir::TileRegisterFile;
-use crate::primitives::lane_ir::TileSlice;
-use crate::primitives::lane_ir::eval_tile_masked_with_bounds;
 use crate::primitives::lane_ir::lower::KeyRegisters;
 use crate::primitives::lane_ir::lower::KeySource;
 use crate::primitives::lane_ir::lower::LaneRegion;
-use crate::primitives::lane_ir::tile_mask_for_len;
 use crate::primitives::open_addr::MIN_TABLE_SLOTS;
 use crate::primitives::open_addr::OpenAddrTable;
 use crate::primitives::open_addr::OpenAddrTable64;
 use crate::primitives::open_addr::OpenAddrTable128;
-use crate::primitives::open_addr::ProbeInput;
 use crate::primitives::scatter_agg::PrimitiveAccSpec;
-use crate::primitives::scatter_agg::TileGroupInput;
 use crate::primitives::scatter_agg::fixed_accumulators;
-use crate::primitives::scatter_agg::global_reduce;
-use crate::primitives::scatter_agg::ingest_tile_grouped_64;
-use crate::primitives::scatter_agg::ingest_tile_grouped_128;
 use crate::primitives::scatter_agg::required_arg_lane_type;
-use crate::primitives::scatter_agg::scatter_agg_ordered;
 use crate::primitives::span::HostBatchView;
+use crate::primitives::tile::TileCompiler;
+use crate::primitives::tile::TileProgram;
 use crate::primitives::tile::step_output_schema;
 use crate::spill_arbiter::CheckCancelled;
 use crate::spill_arbiter::SpillWork;
@@ -108,9 +97,180 @@ struct Grouping {
     bare_key_cols: Option<BareKeyCols>,
 }
 
-/// Compiled single-pipeline fused plan (`Filter* -> Project* -> Aggregate`).
+/// The terminal registers are uses at the end of the same program as the
+/// probe, filter and projection that produce their values.
+pub(super) struct FixedCapAggBinding<'a> {
+    exec: &'a HashAggExec,
+    prim_specs: Vec<PrimitiveAccSpec>,
+    start: usize,
+    arg_eval_end: usize,
+    grouping: Option<Grouping>,
+    args: Vec<Option<Reg>>,
+}
+
+impl FixedCapAggBinding<'_> {
+    pub(super) fn lower(
+        &mut self,
+        lowerer: &mut LaneLowerer,
+        cur_schema: &Schema,
+        steps: &[StreamStep],
+    ) -> Option<()> {
+        let agg_exec = self.exec;
+        let prim_specs = &self.prim_specs;
+        self.start = lowerer.insts_len();
+        lowerer.native_only();
+        // Bind keys, arguments and per-aggregate filters in a common row domain.
+        // A FILTER changes one argument's validity, never the pipeline's active rows.
+        let combined;
+        let bound = if agg_exec
+            .agg_specs
+            .iter()
+            .all(|spec| spec.arg_expr.is_none() && spec.filter_expr.is_none())
+            && let Some(Some(groups)) = agg_exec.compiled_groups.get()
+        {
+            // The ordinary grouping program already covers every input to COUNT(*).
+            groups
+        } else {
+            let args = agg_exec
+                .agg_specs
+                .iter()
+                .flat_map(|spec| spec.arg_expr.iter().chain(&spec.filter_expr));
+            let expressions = agg_exec
+                .group_exprs
+                .iter()
+                .chain(args)
+                .cloned()
+                .collect::<Vec<_>>();
+            combined = ExprCompiler::compile(&expressions, cur_schema, None).ok()?;
+            &combined
+        };
+        let has_tail_project = steps
+            .iter()
+            .any(|s| !matches!(s, StreamStep::Filter { .. }));
+        let block = lowerer.bound_block(bound, cur_schema)?;
+        let mut region = LaneRegion::new(block);
+        let (keys, arguments) = block.outputs.split_at(agg_exec.group_exprs.len());
+        let bare_key_cols = if has_tail_project {
+            None
+        } else {
+            match keys {
+                [k0] => match block.nodes[*k0].op.as_ref() {
+                    Op::Column(s0) => Some(BareKeyCols::One(*s0)),
+                    _ => None,
+                },
+                [k0, k1] => match (block.nodes[*k0].op.as_ref(), block.nodes[*k1].op.as_ref()) {
+                    (Op::Column(s0), Op::Column(s1)) => Some(BareKeyCols::Two(*s0, *s1)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+
+        let lower_agg_args = |lowerer: &mut LaneLowerer,
+                              region: &mut LaneRegion<'_>|
+         -> Option<Vec<Option<Reg>>> {
+            let mut arguments = arguments.iter();
+            let mut filtered = HashMap::new();
+            let mut agg_arg_regs = Vec::with_capacity(prim_specs.len());
+            for (spec, prim) in agg_exec.agg_specs.iter().zip(prim_specs) {
+                let arg = if spec.arg_expr.is_some() {
+                    Some(*arguments.next()?)
+                } else {
+                    None
+                };
+                if let Some(filter) = &spec.filter_expr {
+                    let predicate = *arguments.next()?;
+                    let reg = match filtered.entry((arg, predicate)) {
+                        Entry::Occupied(entry) => *entry.get(),
+                        Entry::Vacant(entry) => *entry.insert(
+                            lowerer.lower_filtered_argument(region, arg, predicate, filter)?,
+                        ),
+                    };
+                    agg_arg_regs.push(Some(reg));
+                    continue;
+                }
+                let Some(arg) = arg else {
+                    agg_arg_regs.push(None);
+                    continue;
+                };
+                let mut val = lowerer.lower_output(region, arg)?;
+                if matches!(prim, PrimitiveAccSpec::AvgF64) && val.lane_ty != LaneType::F64 {
+                    val = lowerer.coerce_val(&val, &DataType::Float64)?;
+                }
+                if let Some(req_ty) = required_arg_lane_type(prim)
+                    && val.lane_ty != req_ty
+                    && !(matches!(prim, PrimitiveAccSpec::AvgI64) && val.lane_ty == LaneType::U64)
+                {
+                    return None;
+                }
+                agg_arg_regs.push(Some(val.reg));
+            }
+            Some(agg_arg_regs)
+        };
+
+        let lower_grouping = |lowerer: &mut LaneLowerer,
+                              region: &mut LaneRegion<'_>,
+                              bare_cols: Option<BareKeyCols>|
+         -> Option<Grouping> {
+            let non_null = keys
+                .iter()
+                .map(|&id| match block.nodes[id].op.as_ref() {
+                    Op::Column(slot) => !cur_schema.field(*slot).nullable,
+                    _ => false,
+                })
+                .collect::<Vec<_>>();
+            let layout = KeyPackLayout::plan(&agg_exec.key_types, &non_null)?;
+            let key_regs = lowerer.lower_group_keys(&layout, KeySource::Input(region, keys))?;
+            let allow_segmented = layout.width() == PackedKeyWidth::U64
+                && prim_specs
+                    .iter()
+                    .all(PrimitiveAccSpec::supports_segmented_reduce);
+            let bare_key_cols = bare_cols.filter(|_| layout.width() == PackedKeyWidth::U64);
+            Some(Grouping {
+                layout,
+                keys: key_regs,
+                allow_segmented,
+                bare_key_cols,
+            })
+        };
+
+        // Bare column keys are infallible: lower aggregate arguments before keys so batches
+        // resolved by `SmallDictKeyLut` can skip `LoadStrPack64`/`PackKey64`/`HashMix64` cleanly.
+        let (grouping, agg_arg_regs, arg_eval_end) = if keys.is_empty() {
+            let agg_arg_regs = lower_agg_args(lowerer, &mut region)?;
+            let end = lowerer.insts_len();
+            (None, agg_arg_regs, end)
+        } else if bare_key_cols.is_some() {
+            let agg_arg_regs = lower_agg_args(lowerer, &mut region)?;
+            let end = lowerer.insts_len();
+            let grouping = lower_grouping(lowerer, &mut region, bare_key_cols)?;
+            (Some(grouping), agg_arg_regs, end)
+        } else {
+            let grouping = lower_grouping(lowerer, &mut region, None)?;
+            let agg_arg_regs = lower_agg_args(lowerer, &mut region)?;
+            let end = lowerer.insts_len();
+            (Some(grouping), agg_arg_regs, end)
+        };
+
+        self.grouping = grouping;
+        self.arg_eval_end = arg_eval_end;
+        self.args = agg_arg_regs;
+        Some(())
+    }
+
+    pub(super) fn registers(&mut self) -> impl Iterator<Item = &mut Reg> {
+        self.args.iter_mut().flatten().chain(
+            self.grouping
+                .iter_mut()
+                .flat_map(|group| group.keys.registers()),
+        )
+    }
+}
+
+/// The tile code and its grouped or global reduction target.
 pub struct FusedAggPlan {
-    pub program: LaneProgram,
+    tile: Box<TileProgram>,
+    start: usize,
     grouping: Option<Grouping>,
     arg_eval_end: usize,
     decimal_stage: Option<DecimalStagePlan>,
@@ -118,7 +278,6 @@ pub struct FusedAggPlan {
     pub agg_arg_regs: Vec<Option<Reg>>,
     acc_bytes_per_group: usize,
     pub(crate) host: Option<Arc<goose_ir::GlobalContext>>,
-    tail_steps: Vec<StreamStep>,
 }
 
 impl FusedAggPlan {
@@ -189,161 +348,34 @@ impl FusedAggPlan {
             .map(PrimitiveAccSpec::from_agg_spec)
             .collect::<Option<Vec<_>>>()?;
 
-        // Lower Filter* / Project* chain into one SSA LaneProgram.
-        let mut lowerer = LaneLowerer::new(tail_input_schema);
-        let mut cur_schema = tail_input_schema;
-        for step in &steps[tail_start..] {
-            match step {
-                StreamStep::Filter { op, .. } => {
-                    lowerer.lower_bound_filter(op.compiled_program(cur_schema)?, cur_schema)?;
-                }
-                StreamStep::Project { op, .. } => {
-                    lowerer.lower_bound_project(op.compiled_program(cur_schema)?, cur_schema)?;
-                    cur_schema = &op.output_schema;
-                }
-                _ => return None,
-            }
-        }
-
-        // Bind keys, arguments and per-aggregate filters in a common row domain.
-        // A FILTER changes one argument's validity, never the pipeline's active rows.
-        let combined;
-        let bound = if agg_exec
-            .agg_specs
-            .iter()
-            .all(|spec| spec.arg_expr.is_none() && spec.filter_expr.is_none())
-            && let Some(Some(groups)) = agg_exec.compiled_groups.get()
-        {
-            // The ordinary grouping program already covers every input to COUNT(*).
-            groups
-        } else {
-            let args = agg_exec
-                .agg_specs
-                .iter()
-                .flat_map(|spec| spec.arg_expr.iter().chain(&spec.filter_expr));
-            let expressions = agg_exec
-                .group_exprs
-                .iter()
-                .chain(args)
-                .cloned()
-                .collect::<Vec<_>>();
-            combined = ExprCompiler::compile(&expressions, cur_schema, None).ok()?;
-            &combined
+        let mut binding = FixedCapAggBinding {
+            exec: agg_exec,
+            prim_specs,
+            start: 0,
+            arg_eval_end: 0,
+            grouping: None,
+            args: Vec::new(),
         };
-        let has_tail_project = steps[tail_start..]
-            .iter()
-            .any(|s| matches!(s, StreamStep::Project { .. }));
-        let block = lowerer.bound_block(bound, cur_schema)?;
-        let mut region = LaneRegion::new(block);
-        let (keys, arguments) = block.outputs.split_at(agg_exec.group_exprs.len());
-        let bare_key_cols = if has_tail_project {
-            None
-        } else {
-            match keys {
-                [k0] => match block.nodes[*k0].op.as_ref() {
-                    Op::Column(s0) => Some(BareKeyCols::One(*s0)),
-                    _ => None,
-                },
-                [k0, k1] => match (block.nodes[*k0].op.as_ref(), block.nodes[*k1].op.as_ref()) {
-                    (Op::Column(s0), Op::Column(s1)) => Some(BareKeyCols::Two(*s0, *s1)),
-                    _ => None,
-                },
-                _ => None,
-            }
-        };
-
-        let lower_agg_args = |lowerer: &mut LaneLowerer,
-                              region: &mut LaneRegion<'_>|
-         -> Option<Vec<Option<Reg>>> {
-            let mut arguments = arguments.iter();
-            let mut filtered = HashMap::new();
-            let mut agg_arg_regs = Vec::with_capacity(prim_specs.len());
-            for (spec, prim) in agg_exec.agg_specs.iter().zip(&prim_specs) {
-                let arg = if spec.arg_expr.is_some() {
-                    Some(*arguments.next()?)
-                } else {
-                    None
-                };
-                if let Some(filter) = &spec.filter_expr {
-                    let predicate = *arguments.next()?;
-                    let reg = match filtered.entry((arg, predicate)) {
-                        Entry::Occupied(entry) => *entry.get(),
-                        Entry::Vacant(entry) => *entry.insert(
-                            lowerer.lower_filtered_argument(region, arg, predicate, filter)?,
-                        ),
-                    };
-                    agg_arg_regs.push(Some(reg));
-                    continue;
-                }
-                let Some(arg) = arg else {
-                    agg_arg_regs.push(None);
-                    continue;
-                };
-                let mut val = lowerer.lower_output(region, arg)?;
-                if matches!(prim, PrimitiveAccSpec::AvgF64) && val.lane_ty != LaneType::F64 {
-                    val = lowerer.coerce_val(&val, &DataType::Float64)?;
-                }
-                if let Some(req_ty) = required_arg_lane_type(prim)
-                    && val.lane_ty != req_ty
-                    && !(matches!(prim, PrimitiveAccSpec::AvgI64) && val.lane_ty == LaneType::U64)
-                {
-                    return None;
-                }
-                agg_arg_regs.push(Some(val.reg));
-            }
-            Some(agg_arg_regs)
-        };
-
-        let lower_grouping = |lowerer: &mut LaneLowerer,
-                              region: &mut LaneRegion<'_>,
-                              bare_cols: Option<BareKeyCols>|
-         -> Option<Grouping> {
-            let non_null = keys
-                .iter()
-                .map(|&id| match block.nodes[id].op.as_ref() {
-                    Op::Column(slot) => !cur_schema.field(*slot).nullable,
-                    _ => false,
-                })
-                .collect::<Vec<_>>();
-            let layout = KeyPackLayout::plan(&agg_exec.key_types, &non_null)?;
-            let key_regs = lowerer.lower_group_keys(&layout, KeySource::Input(region, keys))?;
-            let allow_segmented = layout.width() == PackedKeyWidth::U64
-                && prim_specs
-                    .iter()
-                    .all(PrimitiveAccSpec::supports_segmented_reduce);
-            let bare_key_cols = bare_cols.filter(|_| layout.width() == PackedKeyWidth::U64);
-            Some(Grouping {
-                layout,
-                keys: key_regs,
-                allow_segmented,
-                bare_key_cols,
-            })
-        };
-
-        // Bare column keys are infallible: lower aggregate arguments before keys so batches
-        // resolved by `SmallDictKeyLut` can skip `LoadStrPack64`/`PackKey64`/`HashMix64` cleanly.
-        let (grouping, agg_arg_regs, arg_eval_end) = if keys.is_empty() {
-            let agg_arg_regs = lower_agg_args(&mut lowerer, &mut region)?;
-            let end = lowerer.insts_len();
-            (None, agg_arg_regs, end)
-        } else if bare_key_cols.is_some() {
-            let agg_arg_regs = lower_agg_args(&mut lowerer, &mut region)?;
-            let end = lowerer.insts_len();
-            let grouping = lower_grouping(&mut lowerer, &mut region, bare_key_cols)?;
-            (Some(grouping), agg_arg_regs, end)
-        } else {
-            let grouping = lower_grouping(&mut lowerer, &mut region, None)?;
-            let agg_arg_regs = lower_agg_args(&mut lowerer, &mut region)?;
-            let end = lowerer.insts_len();
-            (Some(grouping), agg_arg_regs, end)
-        };
-
-        let program = lowerer.finish();
+        let tile = TileCompiler::compile_aggregate(
+            Arc::new(tail_input_schema.clone()),
+            steps,
+            tail_start,
+            host.clone(),
+            &mut binding,
+        )?;
+        let FixedCapAggBinding {
+            grouping,
+            start,
+            arg_eval_end,
+            args: agg_arg_regs,
+            ..
+        } = binding;
         let decimal_stage = DecimalStagePlan::try_build(&agg_exec.agg_specs, &agg_arg_regs);
         let acc_bytes_per_group = agg_exec.agg_specs.iter().map(agg_entry_bytes).sum();
 
         Some(Arc::new(Self {
-            program,
+            tile,
+            start,
             grouping,
             arg_eval_end,
             decimal_stage,
@@ -351,19 +383,15 @@ impl FusedAggPlan {
             agg_arg_regs,
             acc_bytes_per_group,
             host,
-            tail_steps: if tail_start == 0 {
-                std::mem::take(steps)
-            } else {
-                steps.split_off(tail_start)
-            },
         }))
     }
 
-    pub(crate) fn tail_profile(&self, mut child: ExecutionProfileNode) -> ExecutionProfileNode {
-        for step in &self.tail_steps {
-            child = step_profile_node(step, child);
-        }
-        child
+    pub fn program(&self) -> &LaneProgram {
+        self.tile.lanes()
+    }
+
+    pub(crate) fn tail_profile(&self, child: ExecutionProfileNode) -> ExecutionProfileNode {
+        self.tile.profile_node(child)
     }
 }
 
@@ -409,6 +437,27 @@ pub(super) struct PartialChunks {
 }
 
 impl PartialChunks {
+    fn bytes(schema: &Schema, rows: usize) -> usize {
+        let header = size_of::<RowVector>().saturating_add(
+            schema
+                .len()
+                .saturating_mul(size_of::<goose_vector::Vector>()),
+        );
+        // A repartitioned slice can coexist with its source. Include the
+        // temporary packed words, hashes and row indices for this chunk.
+        let routing = size_of::<u128>() + size_of::<u64>() + size_of::<u32>();
+        let valid = rows
+            .div_ceil(u64::BITS as usize)
+            .saturating_mul(size_of::<u64>())
+            .saturating_mul(schema.len());
+        let batch = header
+            .saturating_add(valid)
+            .saturating_add(rows.saturating_mul(schema.nominal_row_bytes()));
+        batch
+            .saturating_mul(2)
+            .saturating_add(rows.saturating_mul(routing))
+    }
+
     pub(super) fn new(
         exec: &HashAggExec,
         source: &MemoryReservation,
@@ -425,26 +474,24 @@ impl PartialChunks {
         prepaid: usize,
     ) -> exn::Result<Self, ExecError> {
         let schema = exec.partial_state_schema();
+        let rows = Self::reserve(&schema, &mut scratch, groups, prepaid)?;
+        Ok(Self {
+            schema,
+            first: 0,
+            rows,
+            _scratch: scratch,
+        })
+    }
+
+    fn reserve(
+        schema: &Schema,
+        scratch: &mut MemoryReservation,
+        groups: usize,
+        prepaid: usize,
+    ) -> exn::Result<usize, ExecError> {
         let mut rows = groups.min(PARTIAL_CHUNK_GROUPS);
-        let header = size_of::<RowVector>().saturating_add(
-            schema
-                .len()
-                .saturating_mul(size_of::<goose_vector::Vector>()),
-        );
-        // A repartitioned slice can coexist with its source. Include the
-        // temporary packed words, hashes and row indices for this chunk.
-        let routing = size_of::<u128>() + size_of::<u64>() + size_of::<u32>();
         while rows > 0 {
-            let valid = rows
-                .div_ceil(u64::BITS as usize)
-                .saturating_mul(size_of::<u64>())
-                .saturating_mul(schema.len());
-            let batch = header
-                .saturating_add(valid)
-                .saturating_add(rows.saturating_mul(schema.nominal_row_bytes()));
-            let bytes = batch
-                .saturating_mul(2)
-                .saturating_add(rows.saturating_mul(routing));
+            let bytes = Self::bytes(schema, rows);
             match scratch.try_resize(bytes.saturating_sub(prepaid)) {
                 Ok(()) => break,
                 Err(err) if rows > 1 && err.code == ErrorCode::MemoryLimitExceeded => rows /= 2,
@@ -452,12 +499,7 @@ impl PartialChunks {
             }
         }
         scratch.flush_slack();
-        Ok(Self {
-            schema,
-            first: 0,
-            rows: rows.max(1),
-            _scratch: scratch,
-        })
+        Ok(rows.max(1))
     }
 }
 
@@ -636,20 +678,36 @@ pub(super) fn emit_grouped_chunks<K: PackedKey>(
     if ng == 0 {
         return Ok(());
     }
-    let layout = plan.key_layout().expect("grouped layout");
     while start < ng {
         // Check before unpacking keys or serializing the next accumulator range.
         check()?;
         let len = (ng - start).min(chunk_size);
-        let nulls = null_group_bitmap(table.keys.null_group, start, len);
-        let mut cols = K::unpack_keys(layout, &table.keys.values[start..start + len], nulls);
-        cols.extend(table.accs.emit_columns(start, len, mode.clone())?);
-        let batch = RowVector::new_with_rows(Arc::clone(schema), cols, len)
-            .map_err(ExecError::from_vector)?;
-        on_chunk(batch)?;
+        on_chunk(grouped_chunk(
+            table,
+            plan,
+            schema,
+            mode.clone(),
+            start,
+            len,
+        )?)?;
         start += len;
     }
     Ok(())
+}
+
+fn grouped_chunk<K: PackedKey>(
+    table: &OpenAddrTable<K>,
+    plan: &FusedAggPlan,
+    schema: &Arc<Schema>,
+    mode: HashAggMode,
+    start: usize,
+    len: usize,
+) -> exn::Result<RowVector, ExecError> {
+    let layout = plan.key_layout().expect("grouped layout");
+    let nulls = null_group_bitmap(table.keys.null_group, start, len);
+    let mut cols = K::unpack_keys(layout, &table.keys.values[start..start + len], nulls);
+    cols.extend(table.accs.emit_columns(start, len, mode)?);
+    RowVector::new_with_rows(Arc::clone(schema), cols, len).map_err(ExecError::from_vector)
 }
 
 pub(crate) struct PrimitiveDriverInner {
@@ -664,8 +722,9 @@ impl PrimitiveDriverInner {
         plan: &FusedAggPlan,
         reservation: &mut MemoryReservation,
         initial_check: Option<CheckCancelled<'_>>,
+        spill: Option<&AggSpillCoordinator>,
     ) -> exn::Result<Self, ExecError> {
-        Self::admit_for_program(plan, &plan.program, reservation, initial_check)
+        Self::admit_for_program(plan, plan.program(), reservation, initial_check, spill)
     }
 
     fn admit_for_program(
@@ -673,6 +732,7 @@ impl PrimitiveDriverInner {
         program: &LaneProgram,
         reservation: &mut MemoryReservation,
         initial_check: Option<CheckCancelled<'_>>,
+        spill: Option<&AggSpillCoordinator>,
     ) -> exn::Result<Self, ExecError> {
         let pool = reservation.pool().cloned();
         let state_bytes = match plan.key_layout() {
@@ -685,7 +745,26 @@ impl PrimitiveDriverInner {
                 plan.grouped_bytes(table_bytes, MIN_TABLE_SLOTS)
             }
         };
-        let register_bytes = TileRegisterFile::bytes_for_program(program);
+        // A suspended tile must retain its frame. Guarantee enough space
+        // for a one-row spill after the minimum table releases its index.
+        let credit = spill.map_or(0, |spill| {
+            let minimum_index = MIN_TABLE_SLOTS * size_of::<u32>()
+                + crate::primitives::open_addr::max_groups_for_slots(MIN_TABLE_SLOTS) as usize
+                    * size_of::<u64>();
+            PartialChunks::bytes(&spill.exec.partial_state_schema(), 1)
+                .saturating_sub(minimum_index)
+        });
+        // A pool sized for the exact minimum can still admit one row
+        // and evict between morsels, when the frame is no longer live.
+        // Additional scratch only enables spills inside a suspended tile.
+        let frame = TileRegisterFile::bytes_for_program(program);
+        let credit = pool.as_ref().map_or(credit, |pool| {
+            credit.min(
+                pool.limit_bytes()
+                    .saturating_sub(state_bytes.saturating_add(frame)),
+            )
+        });
+        let register_bytes = frame.saturating_add(credit);
         let initial = state_bytes.saturating_add(register_bytes);
         if let (Some(pool), Some(check)) = (&pool, initial_check) {
             pool.spill_arbiter
@@ -697,12 +776,20 @@ impl PrimitiveDriverInner {
         // leave the fixed register charge untouched throughout ingestion.
         let mut register_charge = MemoryReservation::new(pool.clone(), "FusedPrimitivesAgg");
         register_charge.take_charge(reservation, register_bytes)?;
-        let inner = Self::new(plan, program, register_charge);
+        let inner = Self::new(
+            plan,
+            TileRegisterFile::for_program(program),
+            register_charge,
+        );
         debug_assert_eq!(state_bytes, inner.mode.approx_memory_bytes());
         Ok(inner)
     }
 
-    fn new(plan: &FusedAggPlan, program: &LaneProgram, register_charge: MemoryReservation) -> Self {
+    fn new(
+        plan: &FusedAggPlan,
+        regs: TileRegisterFile,
+        register_charge: MemoryReservation,
+    ) -> Self {
         let mode = match plan.key_layout() {
             None => PrimitiveMode::Global {
                 accs: fixed_accumulators(&plan.agg_specs, 1),
@@ -727,7 +814,7 @@ impl PrimitiveDriverInner {
         };
         Self {
             mode,
-            regs: TileRegisterFile::for_program(program),
+            regs,
             register_charge,
         }
     }
@@ -749,7 +836,7 @@ impl PrimitiveDriverInner {
 }
 
 enum AfterSpill<'a, 'check> {
-    RetryTile,
+    RetryTile(usize),
     Evict(Option<&'a mut SpillWork<'check>>),
 }
 
@@ -786,11 +873,10 @@ impl DriverStateKind {
         } = self.take_primitive();
         drop(regs);
         debug_assert!(mode.has_groups());
-        // A local retry still owns its working set. Lend the retired index and
-        // registers to the writer without making them available to a sibling.
+        // The morsel retains its suspended frame and charge across a local retry.
         let (scratch, prepaid, retained, mut work) = match after {
-            AfterSpill::RetryTile => {
-                let prepaid = mode.discard_index() + register_charge.bytes();
+            AfterSpill::RetryTile(credit) => {
+                let prepaid = mode.discard_index().saturating_add(credit);
                 let scratch = MemoryReservation::new(charge.pool().cloned(), "FusedAggPartial");
                 (scratch, prepaid, Some(register_charge), None)
             }
@@ -821,7 +907,8 @@ impl DriverStateKind {
         }
         if let Some(register_charge) = retained {
             // The old table was at least as large as an empty one.
-            let next = PrimitiveDriverInner::new(plan, &plan.program, register_charge);
+            let next =
+                PrimitiveDriverInner::new(plan, TileRegisterFile::default(), register_charge);
             charge.shrink(charge.bytes() - next.mode.approx_memory_bytes());
             charge.flush_slack();
             *self = Self::Primitive(next);
@@ -846,441 +933,9 @@ impl AggregateDriver {
         }
         let start = crate::pool::monotonic_ns(plan.host.as_deref());
         Ok(
-            HostBatchView::from_row_vector_for_program(batch, &plan.program)
+            HostBatchView::from_row_vector_for_program(batch, plan.program())
                 .map(|view| (view, start)),
         )
-    }
-
-    pub(crate) fn ingest(
-        &mut self,
-        batch: RowVector,
-        lanes: Option<(HostBatchView, u64)>,
-        flow_bytes: Option<u64>,
-        check: CheckCancelled<'_>,
-    ) -> exn::Result<(), ExecError> {
-        let Some(plan) = self.lanes.as_deref() else {
-            return self.ingest_ordinary(&batch, flow_bytes);
-        };
-        let Some((view, t0_ns)) = lanes else {
-            if batch.active_rows() == 0 {
-                return Ok(());
-            }
-            return self.ingest_fallback(batch, flow_bytes, check).map(|_| ());
-        };
-        let flow_active = crate::flow::is_active();
-        let mut inner = self.state.active();
-
-        let cols = view.cols_slice();
-        let col_bounds = view.dec64_bounds_opt();
-        let sel = view.sel_slice();
-        let total = view.active_len() as usize;
-        let mut surviving_rows = 0u64;
-        let mut counts = plan.program.filter_counts();
-        let mut empty_outs: [crate::primitives::span::MutColumnSpan; 0] = [];
-        let mut base = 0usize;
-
-        let mut dict_lut = plan
-            .grouping
-            .as_ref()
-            .and_then(|g| g.bare_key_cols.map(|cols| (&g.layout, cols)))
-            .and_then(|(layout, cols)| SmallDictKeyLut::try_new(&batch, layout, cols));
-        let inst_limit = if dict_lut.is_some() {
-            plan.arg_eval_end
-        } else {
-            plan.program.insts.len()
-        };
-        let mut global_stage = GlobalDecimalStage::new();
-        let mut group_stage = SmallGroupDecimalStage::new();
-
-        let flush_stages = |mode: &mut PrimitiveMode,
-                            global_stage: &mut GlobalDecimalStage,
-                            group_stage: &mut SmallGroupDecimalStage| {
-            if let Some(stage_plan) = &plan.decimal_stage {
-                match mode {
-                    PrimitiveMode::Global { accs, .. } => global_stage.flush(stage_plan, accs),
-                    PrimitiveMode::Grouped64(table) => {
-                        group_stage.flush(stage_plan, &mut table.accs)
-                    }
-                    PrimitiveMode::Grouped128(_) => {}
-                }
-            }
-        };
-
-        const ALL_LANES: [u8; TILE_LANES] = {
-            let mut arr = [0u8; TILE_LANES];
-            let mut i = 0;
-            while i < TILE_LANES {
-                arr[i] = i as u8;
-                i += 1;
-            }
-            arr
-        };
-
-        let mut tile_capacity = TILE_LANES;
-        while base < total {
-            // Dense bitmap loads require a word-aligned base, even when a
-            // denied probe splits one tile across several smaller tables.
-            let offset = base % TILE_LANES;
-            let base_idx = base - offset;
-            let tile_len = (total - base_idx).min(TILE_LANES);
-            let advance = (tile_len - offset).min(tile_capacity);
-            let active_mask = tile_mask_for_len(advance) << offset;
-            let slice = TileSlice {
-                sel,
-                base_idx,
-                tile_len,
-                active_mask,
-            };
-            // SAFETY: the aligned window stays inside the live batch view.
-            let outcome = unsafe {
-                eval_tile_masked_with_bounds(
-                    &plan.program,
-                    cols,
-                    col_bounds,
-                    inst_limit,
-                    &mut empty_outs,
-                    slice,
-                    &mut inner.regs,
-                )
-            };
-            if outcome.error_mask != 0 {
-                debug_assert_ne!(outcome.error_kind, KernelErrorKind::None);
-                flush_stages(&mut inner.mode, &mut global_stage, &mut group_stage);
-                if let Some(error) = outcome.sql_error(&plan.program, &inner.regs) {
-                    return Err(error);
-                }
-                // Re-evaluate only ambiguous diagnostics and key layout misses.
-                // Tiles before base have already committed their groups.
-                break;
-            }
-            let active = outcome.active_mask;
-            if active != 0 {
-                let input = |group: &Grouping| TileGroupInput {
-                    arg_regs: &plan.agg_arg_regs,
-                    regs: &inner.regs,
-                    key_reg: group.keys.key,
-                    hash_reg: group.keys.hash,
-                    active_mask: active,
-                    tile_len,
-                    key_valid: group.keys.validity(&inner.regs, active),
-                };
-                let admit = |bytes, groups| {
-                    self.reservation
-                        .try_resize(plan.grouped_bytes(bytes, groups))
-                };
-                let result = match (&plan.grouping, &mut inner.mode) {
-                    (None, PrimitiveMode::Global { accs, has_rows }) => {
-                        *has_rows = true;
-                        let staged = plan.decimal_stage.as_ref().is_some_and(|sp| {
-                            global_stage.try_ingest_tile(sp, accs, &inner.regs, active, tile_len)
-                        });
-                        if !staged {
-                            if let Some(sp) = &plan.decimal_stage {
-                                global_stage.flush(sp, accs);
-                            }
-                            global_reduce(accs, &plan.agg_arg_regs, &inner.regs, active, tile_len);
-                        }
-                        Ok(())
-                    }
-                    // A composite key with no spare tag needs the ordinary key store.
-                    (Some(group), _)
-                        if dict_lut.is_none() && !group.keys.fits(&inner.regs, active) =>
-                    {
-                        flush_stages(&mut inner.mode, &mut global_stage, &mut group_stage);
-                        break;
-                    }
-                    (Some(group), PrimitiveMode::Grouped64(table)) => {
-                        if let Some(lut) = &mut dict_lut {
-                            let mut lanes = [0u8; TILE_LANES];
-                            let mut gids = [0u32; TILE_LANES];
-                            match lut
-                                .resolve_tile(table, slice, active, &mut lanes, &mut gids, admit)
-                            {
-                                Ok((n, ordered)) => {
-                                    let ng = table.num_groups();
-                                    let staged = ordered
-                                        && plan.decimal_stage.as_ref().is_some_and(|sp| {
-                                            group_stage.try_ingest_ordered_tile(
-                                                sp,
-                                                &mut table.accs,
-                                                ng,
-                                                &inner.regs,
-                                                &gids[..n],
-                                                active,
-                                            )
-                                        });
-                                    if !staged {
-                                        if let Some(sp) = &plan.decimal_stage {
-                                            group_stage.flush(sp, &mut table.accs);
-                                        }
-                                        let lane_slice = if ordered {
-                                            &ALL_LANES[..n]
-                                        } else {
-                                            &lanes[..n]
-                                        };
-                                        scatter_agg_ordered(
-                                            &mut table.accs,
-                                            &plan.agg_arg_regs,
-                                            &inner.regs,
-                                            lane_slice,
-                                            &gids[..n],
-                                            ordered,
-                                        );
-                                    }
-                                    Ok(())
-                                }
-                                Err(err) => Err(err),
-                            }
-                        } else if let Some(sp) = &plan.decimal_stage
-                            && table.num_groups() <= SMALL_GROUP_LIMIT
-                            && active == tile_mask_for_len(tile_len)
-                        {
-                            let kr = group.keys.key.0 as usize;
-                            let hr = group.keys.hash.0 as usize;
-                            let vmask = group
-                                .keys
-                                .validity(&inner.regs, active)
-                                .and_then(|kv| (kv != active).then_some(kv));
-                            let mut gids = [0u32; TILE_LANES];
-                            match table.probe_groups(
-                                ProbeInput {
-                                    keys: &inner.regs.lo[kr][..tile_len],
-                                    hashes: &inner.regs.lo[hr][..tile_len],
-                                    valid_mask: vmask,
-                                },
-                                &mut gids[..tile_len],
-                                admit,
-                            ) {
-                                Ok(()) => {
-                                    let ng = table.num_groups();
-                                    if !group_stage.try_ingest_ordered_tile(
-                                        sp,
-                                        &mut table.accs,
-                                        ng,
-                                        &inner.regs,
-                                        &gids[..tile_len],
-                                        active,
-                                    ) {
-                                        group_stage.flush(sp, &mut table.accs);
-                                        scatter_agg_ordered(
-                                            &mut table.accs,
-                                            &plan.agg_arg_regs,
-                                            &inner.regs,
-                                            &ALL_LANES[..tile_len],
-                                            &gids[..tile_len],
-                                            true,
-                                        );
-                                    }
-                                    Ok(())
-                                }
-                                Err(err) => Err(err),
-                            }
-                        } else {
-                            if !group_stage.is_empty()
-                                && let Some(sp) = &plan.decimal_stage
-                            {
-                                group_stage.flush(sp, &mut table.accs);
-                            }
-                            ingest_tile_grouped_64(
-                                table,
-                                input(group),
-                                group.allow_segmented,
-                                admit,
-                            )
-                        }
-                    }
-                    (Some(group), PrimitiveMode::Grouped128(table)) => {
-                        ingest_tile_grouped_128(table, input(group), admit)
-                    }
-                    _ => unreachable!("aggregate state does not match its grouping plan"),
-                };
-                if let Err(err) = result {
-                    flush_stages(&mut inner.mode, &mut global_stage, &mut group_stage);
-                    let Some(spill) = self
-                        .spill
-                        .as_ref()
-                        .filter(|_| err.code == ErrorCode::MemoryLimitExceeded)
-                    else {
-                        return Err(err);
-                    };
-                    // A denied probe rolls back the entire tile. Only committed
-                    // groups can be written. Neither the cursor nor counts advance.
-                    if inner.mode.has_groups() {
-                        self.reservation.flush_slack();
-                        match inner.mode.spill_tail(plan, &self.reservation, spill, check) {
-                            Ok(true) => {
-                                if let Some(lut) = &mut dict_lut {
-                                    lut.reset();
-                                }
-                                continue;
-                            }
-                            Ok(false) => {
-                                self.state.spill_all(
-                                    plan,
-                                    &mut self.reservation,
-                                    spill,
-                                    check,
-                                    AfterSpill::RetryTile,
-                                )?;
-                                inner = self.state.active();
-                                if let Some(lut) = &mut dict_lut {
-                                    lut.reset();
-                                }
-                            }
-                            Err(err) => {
-                                // A prefix of the frame may already be on disk.
-                                self.state = DriverStateKind::Failed((*err).clone());
-                                self.reservation.clear();
-                                return Err(err);
-                            }
-                        }
-                    } else if advance > 1 {
-                        // A minimum table can be smaller than one high-NDV tile.
-                        tile_capacity = advance / 2;
-                    } else {
-                        return Err(err);
-                    }
-                    continue;
-                }
-                surviving_rows += active.count_ones() as u64;
-            }
-            counts.record(&inner.regs, active_mask);
-            base += advance;
-        }
-        flush_stages(&mut inner.mode, &mut global_stage, &mut group_stage);
-
-        // Attribute fused filter/project step metrics and post-filter aggregate input rows.
-        let batch_bytes = if !flow_active {
-            0
-        } else if base < total {
-            let end = sel.map_or(base, |indices| indices[base] as usize);
-            batch.decoded_bytes_in_range(0..end) as u64
-        } else {
-            flow_bytes.unwrap_or_else(|| batch.decoded_bytes() as u64)
-        };
-        self.exec
-            .metrics
-            .add_wall_ns(crate::pool::monotonic_ns(plan.host.as_deref()).saturating_sub(t0_ns));
-
-        let mut filter_outputs = counts.into_outputs(surviving_rows);
-        // A suffix can stop at any filter. Its ordinary operators already
-        // accounted for each batch up to that edge. Count a prefix batch
-        // only on later edges that the suffix did not reach.
-        let recorded = if base < total {
-            let remainder = if base == 0 {
-                batch
-            } else if let Some(indices) = sel {
-                batch.take(&indices[base..])
-            } else {
-                batch.slice(base, total - base)
-            };
-            self.ingest_fallback(remainder, None, check)?
-        } else {
-            0
-        };
-
-        let plan = self.lanes.as_deref().expect("compiled aggregate tail");
-        if surviving_rows > 0 {
-            self.exec.metrics.add_rows_in(surviving_rows);
-            if recorded <= plan.tail_steps.len() {
-                self.exec.metrics.add_batches_in(1);
-            }
-        }
-        if flow_active && base > 0 {
-            self.exec.metrics.add_bytes_in(batch_bytes);
-        }
-        let mut cur_rows = base as u64;
-        for (index, step) in plan.tail_steps.iter().enumerate() {
-            if cur_rows == 0 {
-                break;
-            }
-            match step {
-                StreamStep::Filter { op, .. } => {
-                    let rows = filter_outputs.next().expect("one mask per filter");
-                    op.metrics.add_rows_in(cur_rows);
-                    op.metrics.add_batches_in(u64::from(recorded <= index));
-                    op.metrics.add_rows_out(rows);
-                    if rows > 0 {
-                        op.metrics.add_batches_out(u64::from(recorded <= index + 1));
-                    }
-                    if flow_active {
-                        op.metrics.add_bytes_in(batch_bytes);
-                        if rows > 0 {
-                            let est_out = ((batch_bytes as u128 * rows as u128) / cur_rows as u128)
-                                .max(1) as u64;
-                            op.metrics.add_output_bytes(est_out);
-                        }
-                    }
-                    cur_rows = rows;
-                }
-                StreamStep::Project { op, .. } => {
-                    op.metrics.add_rows_in(cur_rows);
-                    op.metrics.add_batches_in(u64::from(recorded <= index));
-                    op.metrics.add_rows_out(cur_rows);
-                    op.metrics.add_batches_out(u64::from(recorded <= index + 1));
-                    if flow_active {
-                        op.metrics.add_bytes_in(batch_bytes);
-                        op.metrics.add_output_bytes(batch_bytes);
-                    }
-                }
-                _ => unreachable!("only filters and projects enter a fused aggregate tail"),
-            }
-        }
-        if base < total {
-            return Ok(());
-        }
-
-        if let DriverStateKind::Primitive(inner) = &self.state {
-            debug_assert_eq!(self.reservation.bytes(), inner.mode.approx_memory_bytes());
-        }
-        Ok(())
-    }
-
-    /// Return the number of input edges with a recorded batch, including
-    /// the aggregate input when the suffix reaches the sink.
-    fn ingest_fallback(
-        &mut self,
-        mut batch: RowVector,
-        mut flow_bytes: Option<u64>,
-        check: CheckCancelled<'_>,
-    ) -> exn::Result<usize, ExecError> {
-        let plan = self.lanes.as_deref().expect("compiled aggregate tail");
-        let flow_active = crate::flow::is_active();
-        for (index, step) in plan.tail_steps.iter().enumerate() {
-            let mut record_input = |metrics: &OperatorMetrics| {
-                if flow_active {
-                    metrics.add_bytes_in(
-                        flow_bytes
-                            .take()
-                            .unwrap_or_else(|| batch.decoded_bytes() as u64),
-                    );
-                }
-            };
-            match step {
-                StreamStep::Filter { op, .. } => {
-                    record_input(&op.metrics);
-                    let Some(filtered) = op.process(batch)? else {
-                        return Ok(index + 1);
-                    };
-                    batch = filtered;
-                }
-                StreamStep::Project { op, .. } => {
-                    record_input(&op.metrics);
-                    batch = op.process(batch)?;
-                    if flow_active {
-                        let bytes = batch.decoded_bytes() as u64;
-                        op.metrics.add_output_bytes(bytes);
-                        flow_bytes = Some(bytes);
-                    }
-                }
-                _ => unreachable!("only filters and projects enter a fused aggregate tail"),
-            }
-        }
-
-        let edges = plan.tail_steps.len() + 1;
-        self.transition_to_fallback(&batch, check)?;
-        self.ingest_ordinary(&batch, flow_bytes)?;
-        Ok(edges)
     }
 
     pub(crate) fn evict(

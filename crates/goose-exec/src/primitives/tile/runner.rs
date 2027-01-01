@@ -93,7 +93,9 @@ impl CompressRing {
     }
 }
 
-pub(super) enum TileTrap {
+pub(in crate::primitives) enum TileTrap {
+    SinkFull { committed_mask: u64 },
+    Materialize,
     Completed(u64),
     SqlFault(TileOutcome),
     Expand { join: usize, next: usize, mask: u64 },
@@ -103,12 +105,49 @@ pub(super) enum TileTrap {
 
 type Output<'a> = dyn FnMut(RowVector) -> exn::Result<ControlFlow<()>, ExecError> + 'a;
 
+/// Fixed-capacity reductions can refuse a tile without changing any
+/// accumulator. Only the host may grant storage or publish spilled frames.
+pub(in crate::primitives) trait Reduction {
+    fn range(&self) -> Range<usize>;
+    fn ingest(&mut self, tile: TileSlice<'_>, frame: &TileFrame) -> TileTrap;
+    fn resume(&mut self, lanes: usize) -> exn::Result<usize, ExecError>;
+    fn deopt(&mut self);
+    fn fallback(&mut self, batch: RowVector) -> exn::Result<(), ExecError>;
+}
+
+pub(in crate::primitives) enum TileSink<'a> {
+    BatchMaterialize(&'a mut Output<'a>),
+    FixedCapAgg(&'a mut dyn Reduction),
+    RadixScatter(crate::primitives::radix_scatter::RadixScatter<'a>),
+}
+
+impl TileSink<'_> {
+    /// A partition can fill halfway through a tile under skew. Grow just
+    /// that partition on the host, then resume at the first pending row.
+    #[inline]
+    pub(in crate::primitives) fn route(&mut self, mut tile: TileSlice<'_>, hashes: &[u64]) {
+        let Self::RadixScatter(sink) = self else {
+            unreachable!("radix target")
+        };
+        loop {
+            match sink.append(tile, hashes) {
+                TileTrap::Completed(_) => break,
+                TileTrap::SinkFull { committed_mask } => {
+                    tile.active_mask &= !committed_mask;
+                    sink.grow();
+                }
+                _ => unreachable!("radix trap"),
+            }
+        }
+    }
+}
+
 pub(super) struct Dispatch<'a> {
     pub check: &'a dyn Fn() -> exn::Result<(), ExecError>,
     pub pairs: Option<Range<usize>>,
     pub stopped: bool,
     pub tiles: usize,
-    emit: &'a mut Output<'a>,
+    sink: TileSink<'a>,
 }
 
 pub(super) struct Morsel<'a> {
@@ -123,6 +162,9 @@ pub(super) struct Morsel<'a> {
     dict: Option<TestDictBitset<'a>>,
     runtime: Vec<Option<SelectivityVector>>,
     output: Option<BatchMaterialize<'a>>,
+    /// Prepared once per input, since a dictionary can supply the key.
+    /// Clearing this after a deoptimization also skips any later arguments.
+    reduction: Option<Range<usize>>,
 }
 
 fn first_bits(mut mask: u64, count: usize) -> u64 {
@@ -197,7 +239,7 @@ impl Morsel<'_> {
     }
 
     #[inline]
-    fn eval(&mut self, block: &[TileInst], mut tile: TileSlice<'_>) -> TileTrap {
+    fn eval(&mut self, block: &[TileInst], mut tile: TileSlice<'_>, emit: bool) -> TileTrap {
         for (pc, inst) in block.iter().enumerate() {
             if tile.active_mask == 0 {
                 break;
@@ -209,6 +251,15 @@ impl Morsel<'_> {
                     self.state.counts[0] += u64::from(tile.active_mask.count_ones());
                 }
                 TileInst::Evaluate { start, end } => {
+                    // The last straight-line span and the sink arguments
+                    // share a frame, an active mask and the same interpreter.
+                    if emit
+                        && pc + 1 == block.len()
+                        && let Some(args) = &self.reduction
+                        && args.start == end
+                    {
+                        return self.terminal(start..args.end, tile);
+                    }
                     let out = self.expressions(start..end, tile);
                     if out.error_mask != 0 {
                         return TileTrap::SqlFault(out);
@@ -287,7 +338,24 @@ impl Morsel<'_> {
                 }
             }
         }
+        if emit
+            && tile.active_mask != 0
+            && let Some(args) = &self.reduction
+            && !args.is_empty()
+        {
+            return self.terminal(args.clone(), tile);
+        }
         TileTrap::Completed(tile.active_mask)
+    }
+
+    #[inline]
+    fn terminal(&mut self, range: Range<usize>, tile: TileSlice<'_>) -> TileTrap {
+        let out = self.expressions(range, tile);
+        if out.error_mask == 0 {
+            TileTrap::Completed(out.active_mask)
+        } else {
+            TileTrap::SqlFault(out)
+        }
     }
 
     #[cold]
@@ -329,20 +397,41 @@ impl Morsel<'_> {
             .as_ref()
             .map(|_| goose_vector::eval_memory::held_bytes());
         self.state.suspended = false;
-        let trap = self.eval(block, tile);
+        let trap = self.eval(block, tile, emit);
         let _release = TileEvalRelease(mark.map_or(0, |m| {
             goose_vector::eval_memory::held_bytes().saturating_sub(m)
         }));
         match trap {
             TileTrap::Completed(mask) => tile.active_mask = mask,
-            TileTrap::SqlFault(fault) => self.diagnose(tile, fault)?,
+            TileTrap::SqlFault(fault) => {
+                if let (Some(args), Some(pc), TileSink::FixedCapAgg(sink)) =
+                    (&self.reduction, fault.fault_pc, &mut driver.sink)
+                    && args.contains(&(pc as usize))
+                {
+                    if let Some(err) =
+                        fault.sql_error_with_host(self.plan.lanes(), self.frame, self.vecs.as_mut())
+                    {
+                        return Err(err);
+                    }
+                    // Predicate semantics may require ordinary evaluation.
+                    // Only the surviving outer lanes are still uncommitted.
+                    sink.deopt();
+                    self.reduction = None;
+                    tile.active_mask = fault.active_mask;
+                } else {
+                    self.diagnose(tile, fault)?;
+                }
+            }
             TileTrap::Expand { join, next, mask } => {
                 debug_assert!(emit);
                 tile.active_mask = mask;
                 self.expand(join, &block[next..], tile, driver)?;
                 tile.active_mask = 0;
             }
-            TileTrap::OutputBatchReady | TileTrap::EarlyStop => unreachable!("sink trap"),
+            TileTrap::OutputBatchReady
+            | TileTrap::EarlyStop
+            | TileTrap::Materialize
+            | TileTrap::SinkFull { .. } => unreachable!("sink trap"),
         }
         let publish = emit && !self.state.suspended;
         if publish && tile.active_mask != 0 {
@@ -359,9 +448,42 @@ impl Morsel<'_> {
         mut tile: TileSlice<'_>,
         driver: &mut Dispatch<'_>,
     ) -> exn::Result<(), ExecError> {
+        if self.reduction.is_some()
+            && let TileSink::FixedCapAgg(sink) = &mut driver.sink
+        {
+            // Arguments stay live across every retry and partial commit.
+            let mut width = TILE_LANES;
+            while tile.active_mask != 0 {
+                let mask = first_bits(tile.active_mask, width);
+                match sink.ingest(
+                    TileSlice {
+                        active_mask: mask,
+                        ..tile
+                    },
+                    self.frame,
+                ) {
+                    TileTrap::Completed(_) => tile.active_mask &= !mask,
+                    TileTrap::SinkFull { committed_mask } => {
+                        debug_assert_eq!(committed_mask & !mask, 0);
+                        tile.active_mask &= !committed_mask;
+                        width = sink.resume(mask.count_ones() as usize)?;
+                    }
+                    TileTrap::Materialize => {
+                        sink.deopt();
+                        self.reduction = None;
+                        break;
+                    }
+                    _ => unreachable!("reduction trap"),
+                }
+            }
+        }
         while tile.active_mask != 0 {
             if self.output.is_none() {
-                self.output = Some(BatchMaterialize::new(self.plan, self.input)?);
+                self.output = Some(BatchMaterialize::new(
+                    self.plan,
+                    self.input,
+                    matches!(driver.sink, TileSink::FixedCapAgg(_)),
+                )?);
             }
             let output = self.output.as_mut().expect("open output");
             let mask = if self.plan.output_cap.is_some() {
@@ -482,7 +604,14 @@ impl Morsel<'_> {
 
 impl Dispatch<'_> {
     fn forward(&mut self, batch: RowVector) -> exn::Result<TileTrap, ExecError> {
-        self.stopped = (self.emit)(batch)?.is_break();
+        self.stopped = match &mut self.sink {
+            TileSink::BatchMaterialize(emit) => emit(batch)?.is_break(),
+            TileSink::RadixScatter(_) => unreachable!("partition output is a row handle"),
+            TileSink::FixedCapAgg(sink) => {
+                sink.fallback(batch)?;
+                false
+            }
+        };
         Ok(if self.stopped {
             TileTrap::EarlyStop
         } else {
@@ -509,7 +638,7 @@ impl TileProgram {
                 pairs: None,
                 tiles: 0,
                 stopped: false,
-                emit: &mut |_| unreachable!("single output"),
+                sink: TileSink::BatchMaterialize(&mut |_| unreachable!("single output")),
             },
             true,
         )
@@ -544,7 +673,7 @@ impl TileProgram {
             pairs,
             tiles: 0,
             stopped: false,
-            emit: &mut emit,
+            sink: TileSink::BatchMaterialize(&mut emit),
         };
         if let Some(last) = self.process_bound(batch, &mut driver, true)?
             && !driver.stopped
@@ -572,10 +701,7 @@ impl TileProgram {
         }
         let simple =
             program.insts.is_empty() && !self.changes_cardinality() && !self.has_row_numbers();
-        if simple
-            || (matches!(self.steps(), [StreamStep::Project { .. }])
-                && self.projection.encoded_domain(&batch))
-        {
+        if simple || (self.standalone_project && self.projection.encoded_domain(&batch)) {
             if !program.matches_input(&batch) {
                 return self.unbound(batch, driver, may_rebind);
             }
@@ -604,6 +730,59 @@ impl TileProgram {
         else {
             return self.unbound(batch, driver, may_rebind);
         };
+        let result = with_tile_frame(program.num_regs(), self.wide, |frame| {
+            self.run_bound(&batch, &view, frame, driver, &mut counts)
+        })?;
+        self.record(
+            input as u64,
+            &counts,
+            crate::pool::monotonic_ns(self.host.as_deref()).saturating_sub(start),
+            avg_bytes,
+            driver.pairs.is_some(),
+        );
+        Ok(result)
+    }
+
+    /// A bound aggregate borrows the driver's charged frame. No intermediate
+    /// batch or output builder is needed while the packed layout fits.
+    pub(in crate::primitives) fn reduce(
+        &self,
+        batch: &RowVector,
+        view: &HostBatchView,
+        frame: &mut TileFrame,
+        sink: &mut dyn Reduction,
+        check: &dyn Fn() -> exn::Result<(), ExecError>,
+        bytes: Option<u64>,
+    ) -> exn::Result<Option<RowVector>, ExecError> {
+        let mut counts = vec![0; self.steps().len()];
+        let mut driver = Dispatch {
+            check,
+            pairs: None,
+            stopped: false,
+            tiles: 0,
+            sink: TileSink::FixedCapAgg(sink),
+        };
+        let last = self.run_bound(batch, view, frame, &mut driver, &mut counts)?;
+        let rows = batch.active_rows() as u64;
+        let width = bytes.map(|b| b / rows.max(1));
+        if let Some(bytes) = bytes
+            && let Some(first) = self.steps().first()
+        {
+            first.profile_label().1.add_bytes_in(bytes);
+        }
+        self.record(rows, &counts, 0, width, false);
+        Ok(last)
+    }
+
+    fn run_bound(
+        &self,
+        batch: &RowVector,
+        view: &HostBatchView,
+        frame: &mut TileFrame,
+        driver: &mut Dispatch<'_>,
+        counts: &mut Vec<u64>,
+    ) -> exn::Result<Option<RowVector>, ExecError> {
+        let program = self.lanes();
         let dict = if let Some(col) = self.dict_prefix
             && let Vector::Dictionary(dict) = &batch.columns[col]
             && !dict.values.is_empty()
@@ -637,55 +816,71 @@ impl TileProgram {
                 }
             }
         }
-        let mut inputs = ProbeInput::bind(self, &batch)?;
+        let mut inputs = ProbeInput::bind(self, batch)?;
         let bindings = ProbeInput::prepare(&mut inputs, self, batch.num_rows);
-        let result = with_tile_frame(program.num_regs(), self.wide, |frame| {
-            let mut run = Morsel {
-                plan: self,
-                input: &batch,
-                view: &view,
-                frame,
-                bindings: &bindings,
-                expansions: if self.expands() {
-                    self.probes
-                        .iter()
-                        .map(|probe| {
-                            probe
-                                .expand
-                                .as_ref()
-                                .map(|edge| Expansion::new(edge, program))
-                                .transpose()
-                        })
-                        .collect::<exn::Result<Vec<_>, ExecError>>()?
-                } else {
-                    Vec::new()
-                },
-                state: TileState {
-                    tables: &self.tables,
-                    ..TileState::new(self.extra_masks, std::mem::take(&mut counts))
-                },
-                vecs: program
-                    .has_host_ops()
-                    .then(|| TileVecFile::for_program(program)),
-                dict,
-                runtime,
-                output: None,
-            };
-            run.execute(driver)?;
-            counts = run.state.counts;
-            match run.output {
-                Some(output) => output.finish(&batch),
-                None => Ok(None),
-            }
-        })?;
-        self.record(
-            input as u64,
-            &counts,
-            crate::pool::monotonic_ns(self.host.as_deref()).saturating_sub(start),
-            avg_bytes,
-            driver.pairs.is_some(),
-        );
-        Ok(result)
+
+        let mut run = Morsel {
+            plan: self,
+            input: batch,
+            view,
+            frame,
+            bindings: &bindings,
+            expansions: if self.expands() {
+                self.probes
+                    .iter()
+                    .map(|probe| {
+                        probe
+                            .expand
+                            .as_ref()
+                            .map(|edge| Expansion::new(edge, program))
+                            .transpose()
+                    })
+                    .collect::<exn::Result<Vec<_>, ExecError>>()?
+            } else {
+                Vec::new()
+            },
+            state: TileState {
+                tables: &self.tables,
+                ..TileState::new(self.extra_masks, std::mem::take(counts))
+            },
+            vecs: program
+                .has_host_ops()
+                .then(|| TileVecFile::for_program(program)),
+            dict,
+            runtime,
+            output: None,
+            reduction: match &driver.sink {
+                TileSink::FixedCapAgg(sink) => Some(sink.range()),
+                _ => None,
+            },
+        };
+        run.execute(driver)?;
+        *counts = run.state.counts;
+        match run.output {
+            Some(output) => output.finish(batch),
+            None => Ok(None),
+        }
+    }
+
+    /// A different batch representation can still run the upstream steps
+    /// against the actual layout. Only the reduction switches to ordinary
+    /// ingestion and it sees each surviving row exactly once.
+    pub(in crate::primitives) fn upstream(
+        &self,
+        batch: RowVector,
+        check: &dyn Fn() -> exn::Result<(), ExecError>,
+        mut emit: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
+    ) -> exn::Result<(), ExecError> {
+        if self.steps().is_empty() {
+            return emit(batch);
+        }
+        // The sink's argument range is outside the producer blocks. A
+        // materializing dispatch runs the same prefix without evaluating
+        // that range or compiling a new program for every fallback batch.
+        self.feed(batch, None, check, |out| {
+            emit(out)?;
+            Ok(ControlFlow::Continue(()))
+        })
     }
 
     /// Rebind expressions against an unexpected input layout before taking

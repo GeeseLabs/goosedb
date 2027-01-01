@@ -249,6 +249,50 @@ fn aggregate_spill_coordinator(
     }
 }
 
+pub(super) fn compile_terminal(
+    agg_exec: &HashAggExec,
+    source: &PipelineSource<'_>,
+    steps: &mut Vec<StreamStep>,
+    ctx: &ExecutionContext<'_>,
+    streaming: bool,
+) -> Option<Arc<crate::primitives::pipeline::FusedAggPlan>> {
+    let tail_start = steps
+        .iter()
+        .rposition(|s| !crate::primitives::tile::TileCompiler::feeds_aggregate(s))
+        .map_or(0, |i| i + 1)
+        .max(
+            steps
+                .len()
+                .saturating_sub(ctx.config.max_fused_steps.saturating_sub(1)),
+        );
+    // With no filter or projection to fuse, prefer the existing group kernels.
+    let single_bare_int_key = matches!(agg_exec.group_exprs.as_slice(), [Expr::Column { .. }])
+        && agg_exec.key_types.first().is_some_and(integral_group_key);
+    let skip_primitives = !streaming
+        && tail_start == steps.len()
+        && !agg_exec.has_computed_decimal_agg()
+        && (single_bare_int_key || agg_exec.allows_perfect_hash());
+    if skip_primitives {
+        None
+    } else {
+        crate::primitives::pipeline::pipeline_source_schema(source).and_then(|base| {
+            // If a descriptor or register does not fit, keep the longest
+            // compatible suffix. Failed attempts leave all operators intact.
+            (tail_start..=steps.len()).find_map(|start| {
+                let schema =
+                    crate::primitives::pipeline::prefix_steps_schema(&base, &steps[..start])?;
+                crate::primitives::pipeline::FusedAggPlan::try_compile(
+                    agg_exec,
+                    &schema,
+                    steps,
+                    start,
+                    ctx.host(),
+                )
+            })
+        })
+    }
+}
+
 pub(crate) fn execute_standard_grouping(
     agg_exec: Arc<HashAggExec>,
     source: PipelineSource,
@@ -258,34 +302,7 @@ pub(crate) fn execute_standard_grouping(
 ) -> exn::Result<(ExecutionProfileNode, BatchStream, Arc<HashAggExec>), ExecError> {
     let spill_coord = aggregate_spill_coordinator(&agg_exec, ctx);
 
-    let tail_start = steps
-        .iter()
-        .rposition(|s| !matches!(s, StreamStep::Filter { .. } | StreamStep::Project { .. }))
-        .map_or(0, |i| i + 1);
-    // With no filter or projection to fuse, prefer the existing group kernels.
-    let single_bare_int_key = matches!(agg_exec.group_exprs.as_slice(), [Expr::Column { .. }])
-        && agg_exec.key_types.first().is_some_and(integral_group_key);
-    let skip_primitives = tail_start == steps.len()
-        && !agg_exec.has_computed_decimal_agg()
-        && (single_bare_int_key || agg_exec.allows_perfect_hash());
-    let fused_plan = if skip_primitives {
-        None
-    } else {
-        crate::primitives::pipeline::pipeline_source_schema(&source)
-            .and_then(|base| {
-                crate::primitives::pipeline::prefix_steps_schema(&base, &steps[..tail_start])
-            })
-            .and_then(|tail_schema| {
-                let host = ctx.host();
-                crate::primitives::pipeline::FusedAggPlan::try_compile(
-                    &agg_exec,
-                    &tail_schema,
-                    &mut steps,
-                    tail_start,
-                    host,
-                )
-            })
-    };
+    let fused_plan = compile_terminal(&agg_exec, &source, &mut steps, ctx, false);
     let pipe_res = run_decomposed_pipeline(
         source,
         steps,

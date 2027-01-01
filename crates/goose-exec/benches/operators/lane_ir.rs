@@ -577,7 +577,7 @@ mod aggregate {
             let name = if LANES { "tiles" } else { "ordinary" };
             let (instructions, registers) = if LANES {
                 let plan = aggregate_plan(&agg, schema).unwrap();
-                (plan.program.insts.len(), plan.program.num_regs())
+                (plan.program().insts.len(), plan.program().num_regs())
             } else {
                 (0, 0)
             };
@@ -1118,7 +1118,7 @@ mod q01_decimal {
             let name = if LANES { "tiles" } else { "ordinary" };
             let (insts, regs) = if LANES {
                 let plan = aggregate_plan(&agg, schema).unwrap();
-                (plan.program.insts.len(), plan.program.num_regs())
+                (plan.program().insts.len(), plan.program().num_regs())
             } else {
                 (0, 0)
             };
