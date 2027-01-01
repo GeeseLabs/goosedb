@@ -287,7 +287,7 @@ impl ParquetMorsel {
     /// omits the flag, yields no bounds. The bytes their decoded values allocate are offered
     /// to `reserve` before they are decoded. Fixed-width bounds need no flag: whether or not a
     /// writer attains them, they enclose every stored value.
-    pub(crate) fn sort_bounds(
+    pub fn sort_bounds(
         &self,
         output: usize,
         reserve: &mut dyn FnMut(usize) -> bool,
@@ -744,4 +744,50 @@ pub fn build_delete_selectivity(
         bits.push(!deletes.contains(file_row_start + r as u64));
     }
     Some(SelectivityVector::from_bitmap(bits.freeze()))
+}
+
+/// Keeps only scan expressions and runtime filters whose referenced table columns map directly
+/// onto physical file columns via `file_name`, rewriting column names to the file's physical
+/// names when `names_remapped` is true.
+pub fn remap_filters_to_file_names<'a>(
+    scan_filters: &[goose_ir::Expr],
+    runtime_filters: &[goose_vector::RuntimeFilter],
+    file_name: impl Fn(&str) -> Option<&'a str>,
+    names_remapped: bool,
+) -> (Vec<goose_ir::Expr>, Vec<goose_vector::RuntimeFilter>) {
+    let filters = scan_filters
+        .iter()
+        .filter(|filter| {
+            let mut columns = std::collections::HashSet::new();
+            filter.referenced_columns(&mut columns);
+            columns.iter().all(|name| file_name(name).is_some())
+        })
+        .map(|filter| {
+            if !names_remapped {
+                return filter.clone();
+            }
+            goose_ir::transform_expr_up_infallible(filter.clone(), &mut |mut expr| {
+                if let goose_ir::Expr::Column { name, .. } = &mut expr
+                    && let Some(mapped) = file_name(name).filter(|mapped| *mapped != name)
+                {
+                    *name = mapped.to_owned();
+                    return goose_ir::Transformed::yes(expr);
+                }
+                goose_ir::Transformed::no(expr)
+            })
+            .data
+        })
+        .collect();
+    let runtime_filters = runtime_filters
+        .iter()
+        .filter_map(|filter| {
+            let mapped = file_name(&filter.column_name)?;
+            let mut filter = filter.clone();
+            if filter.column_name != mapped {
+                mapped.clone_into(&mut filter.column_name);
+            }
+            Some(filter)
+        })
+        .collect();
+    (filters, runtime_filters)
 }

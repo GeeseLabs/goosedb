@@ -1128,6 +1128,13 @@ impl GooseTableSource {
     }
 }
 
+/// Returns the speculative prefetch ticket carried by a remote `.goose` morsel, if any.
+pub fn goose_prefetch_ticket(morsel: &IoMorsel) -> Option<&Arc<PrefetchMorselTicket>> {
+    morsel
+        .downcast_custom::<GooseMorsel>()
+        .and_then(GooseMorsel::prefetch)
+}
+
 /// Files whose footers one stage opens at once.
 const STAGE_FOOTER_OPENS_IN_FLIGHT: usize = 16;
 

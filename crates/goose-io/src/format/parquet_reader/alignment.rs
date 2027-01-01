@@ -444,25 +444,38 @@ impl LocalScanPrefetcher for ParquetLocalPrefetcher {
 }
 
 /// A planned scan shares one prefetch hub across its row-group tickets.
-fn prefetch_ticket(morsel: &IoMorsel) -> Option<&Arc<PrefetchMorselTicket>> {
+pub fn parquet_prefetch_ticket(morsel: &IoMorsel) -> Option<&Arc<PrefetchMorselTicket>> {
     let parquet = morsel.downcast_custom::<ParquetMorsel>()?;
     parquet.object_store.as_ref()?.prefetch_ticket.as_ref()
 }
 
-pub fn arm_parquet_prefetch(morsels: &[IoMorsel]) {
-    if let Some(ticket) = morsels.iter().find_map(prefetch_ticket) {
-        ticket.arm();
+pub fn arm_prefetch_tickets<'a>(
+    morsels: &'a [IoMorsel],
+    ticket_of: impl Fn(&'a IoMorsel) -> Option<&'a Arc<PrefetchMorselTicket>>,
+) {
+    let mut armed = HashSet::new();
+    for morsel in morsels {
+        if let Some(ticket) = ticket_of(morsel)
+            && armed.insert(ticket.hub_id())
+        {
+            ticket.arm();
+        }
     }
 }
 
-/// Orders each hub's read-ahead by the first appearance of its row groups in `morsels`, and
-/// lets it pass over a row group while the check of its first split holds. Splits of one
-/// row group share its statistics, so one check covers them all. Returns false, with no
-/// further hub planned, once `cancelled` holds; it is polled every 256 morsels and hubs.
-pub(crate) fn plan_parquet_prefetch(
-    morsels: &[IoMorsel],
+pub fn arm_parquet_prefetch(morsels: &[IoMorsel]) {
+    arm_prefetch_tickets(morsels, parquet_prefetch_ticket);
+}
+
+/// Orders each prefetch hub's read-ahead by the first appearance of its slots in `morsels`, and
+/// lets it pass over a slot while the check of its first split holds. Splits of one row group or
+/// stripe share its statistics, so one check covers them all. Returns false, with no further hub
+/// planned, once `cancelled` holds; it is polled every 256 morsels and hubs.
+pub fn plan_prefetch_tickets<'a>(
+    morsels: &'a [IoMorsel],
     skip: &[Option<goose_vector::SplitSkipCheck>],
     cancelled: &dyn Fn() -> bool,
+    ticket_of: impl Fn(&'a IoMorsel) -> Option<&'a Arc<PrefetchMorselTicket>>,
 ) -> bool {
     struct HubPlan<'a> {
         ticket: &'a PrefetchMorselTicket,
@@ -476,7 +489,7 @@ pub(crate) fn plan_parquet_prefetch(
         if index % 256 == 255 && cancelled() {
             return false;
         }
-        let Some(ticket) = prefetch_ticket(morsel) else {
+        let Some(ticket) = ticket_of(morsel) else {
             continue;
         };
         let hub = hubs.entry(ticket.hub_id()).or_insert_with(|| HubPlan {
@@ -500,6 +513,14 @@ pub(crate) fn plan_parquet_prefetch(
         hub.ticket.plan_speculation(hub.order, hub.checks);
     }
     true
+}
+
+pub(crate) fn plan_parquet_prefetch(
+    morsels: &[IoMorsel],
+    skip: &[Option<goose_vector::SplitSkipCheck>],
+    cancelled: &dyn Fn() -> bool,
+) -> bool {
+    plan_prefetch_tickets(morsels, skip, cancelled, parquet_prefetch_ticket)
 }
 
 pub fn stream_parquet_or_hive(

@@ -989,22 +989,10 @@ impl GooseTableSource {
                 }
             };
             let slot_id = if remote_prefetch {
-                let mut active_local_cols = Vec::with_capacity(needed.len());
-                for st in &stripe_stages {
-                    if !active_local_cols.contains(&st.local_col) {
-                        active_local_cols.push(st.local_col);
-                    }
-                }
-                for &p in &projection {
-                    if !active_local_cols.contains(&p) {
-                        active_local_cols.push(p);
-                    }
-                }
                 let selectivity = stripe_stages
                     .iter()
                     .map(|st| st.est_selectivity)
                     .product::<f64>();
-                let expected_surviving = selectivity * (s.num_rows as f64);
                 // Selective filters read their columns first; payload pages are fetched
                 // once rows survive, or with the slot when observed pass rates predict
                 // surviving rows. Withholding payload costs another request, so a stripe
@@ -1018,9 +1006,16 @@ impl GooseTableSource {
                     .fold(0u64, u64::saturating_add);
                 let large_payload =
                     payload_bytes > self.scan_options.coalesce.max_coalesced_bytes as u64;
-                let defer_payload = !stripe_stages.is_empty()
-                    && (expected_surviving < 1.0
-                        || (selectivity < SELECTIVE_PAYLOAD_DEFERRAL && large_payload));
+                let force_defer_payload = selectivity < SELECTIVE_PAYLOAD_DEFERRAL && large_payload;
+                let (eager_locals, deferred_locals) =
+                    goose_parquet::filter::select_prefetch_columns_by(
+                        &projection,
+                        &stripe_stages,
+                        s.num_rows,
+                        |st| st.local_col,
+                        |st| st.est_selectivity,
+                        force_defer_payload,
+                    );
                 let mut plan_cols: Vec<(usize, u64, usize)> = Vec::new();
                 let mut deferred_cols: Vec<(usize, u64, usize)> = Vec::new();
                 let push_col = |local_i: usize, dst: &mut Vec<(usize, u64, usize)>| {
@@ -1037,31 +1032,13 @@ impl GooseTableSource {
                         dst.push((orig_col, p.data_offset, contiguous_len));
                     }
                 };
-                if !defer_payload {
-                    for &lc in &active_local_cols {
-                        push_col(lc, &mut plan_cols);
-                    }
-                } else {
-                    let mut running = s.num_rows as f64;
-                    let mut eager_cut = 0usize;
-                    for (idx, st) in stripe_stages.iter().enumerate() {
-                        push_col(st.local_col, &mut plan_cols);
-                        running *= st.est_selectivity;
-                        eager_cut = idx + 1;
-                        if running < 1.0 {
-                            break;
-                        }
-                    }
-                    for st in &stripe_stages[eager_cut..] {
-                        if !plan_cols.iter().any(|&(c, ..)| c == st.orig_col) {
-                            push_col(st.local_col, &mut deferred_cols);
-                        }
-                    }
-                    for &lc in &projection {
-                        let orig = needed[lc];
-                        if !plan_cols.iter().any(|&(c, ..)| c == orig) {
-                            push_col(lc, &mut deferred_cols);
-                        }
+                for lc in eager_locals {
+                    push_col(lc, &mut plan_cols);
+                }
+                for lc in deferred_locals {
+                    let orig = needed[lc];
+                    if !plan_cols.iter().any(|&(c, ..)| c == orig) {
+                        push_col(lc, &mut deferred_cols);
                     }
                 }
                 if plan_cols.is_empty() && deferred_cols.is_empty() {

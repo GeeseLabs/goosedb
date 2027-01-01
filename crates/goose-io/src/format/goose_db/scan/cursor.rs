@@ -321,6 +321,7 @@ pub(crate) fn open_goose_morsel_cursor(
         fetched_ranges: None,
         phase: initial_phase,
         lease,
+        outcome_recorded: false,
     }))))
 }
 
@@ -328,25 +329,12 @@ fn reorder_goose_stages(
     stages: &mut [GooseFilterStage],
     feedback: Option<&AdaptiveFilterFeedback>,
 ) {
-    if stages.len() < 2 {
-        return;
-    }
-    let Some(fb) = feedback else {
-        return;
-    };
-    if !stages
-        .iter()
-        .all(|s| fb.cost_per_eliminated_ns(s.orig_col).is_some())
-    {
-        return;
-    }
-    stages.sort_by_key(|s| {
-        let is_empty = s.est_selectivity == 0.0;
-        let score = fb
-            .cost_per_eliminated_ns(s.orig_col)
-            .unwrap_or(u64::MAX / 2);
-        (if is_empty { 0u8 } else { 1u8 }, score, s.orig_col)
-    });
+    goose_parquet::filter::reorder_stages_with_feedback_by(
+        stages,
+        feedback,
+        |s| s.orig_col,
+        |s| s.est_selectivity == 0.0,
+    );
 }
 
 pub(crate) struct GooseMorselCursor {
@@ -369,6 +357,7 @@ pub(crate) struct GooseMorselCursor {
     pub(crate) fetched_ranges: Option<Vec<Bytes>>,
     phase: GooseCursorPhase,
     lease: LeaseGuard,
+    outcome_recorded: bool,
 }
 
 impl GooseMorselCursor {
@@ -403,7 +392,17 @@ impl GooseMorselCursor {
             max_window_bytes: self.max_window_bytes,
         }
     }
+    fn record_morsel_outcome(&mut self, rows_out: u64) {
+        if !self.outcome_recorded {
+            self.outcome_recorded = true;
+            if let Some(fb) = self.morsel.filter_feedback.as_deref() {
+                fb.record_morsel_outcome(self.morsel.estimated_rows as u64, rows_out);
+            }
+        }
+    }
+
     fn finish_empty_scan(&mut self) {
+        self.record_morsel_outcome(0);
         self.phase = if self.morsel.pushed_agg.is_some() {
             GooseCursorPhase::EmitEmptyPushedAgg
         } else {
@@ -613,6 +612,17 @@ impl ScanFormatDriver for GooseMorselCursor {
                 mut stage_started,
             } => {
                 if stage_pos >= self.stages.len() {
+                    let surviving_rows: u64 = self
+                        .active_pages
+                        .iter()
+                        .map(|p| {
+                            p.sel.as_ref().map_or(
+                                self.page_row_starts[p.page_idx].1,
+                                SelectivityVector::active_count,
+                            ) as u64
+                        })
+                        .sum();
+                    self.record_morsel_outcome(surviving_rows);
                     self.phase = GooseCursorPhase::LoadPayloadMetas {
                         payload_cols: Vec::new(),
                         meta_slots: Vec::new(),

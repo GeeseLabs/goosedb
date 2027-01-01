@@ -15,7 +15,6 @@
 //! Split cached and lazy Parquet files into row groups and plan column prefetches.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use goose_function::stats::can_prune_with_stats;
@@ -509,45 +508,14 @@ impl ParquetTableSource {
                     self.physical_schema.field(i).name != cf.file_schema.field(file_col).name
                 })
             });
-            let scan_filters: Arc<Vec<_>> = Arc::new(
-                phys_filters
-                    .iter()
-                    .filter(|filter| {
-                        let mut columns = HashSet::new();
-                        filter.referenced_columns(&mut columns);
-                        columns.iter().all(|name| file_name(name).is_some())
-                    })
-                    .map(|filter| {
-                        if !names_remapped {
-                            return filter.clone();
-                        }
-                        goose_ir::transform_expr_up_infallible(filter.clone(), &mut |mut expr| {
-                            if let Expr::Column { name, .. } = &mut expr
-                                && let Some(mapped) =
-                                    file_name(name).filter(|mapped| *mapped != name)
-                            {
-                                *name = mapped.to_owned();
-                                return goose_ir::Transformed::yes(expr);
-                            }
-                            goose_ir::Transformed::no(expr)
-                        })
-                        .data
-                    })
-                    .collect(),
+            let (scan_filters, runtime_filters) = crate::table_source::remap_filters_to_file_names(
+                &phys_filters,
+                &phys_rfs,
+                file_name,
+                names_remapped,
             );
-            let runtime_filters: Arc<Vec<_>> = Arc::new(
-                phys_rfs
-                    .iter()
-                    .filter_map(|filter| {
-                        let mapped = file_name(&filter.column_name)?;
-                        let mut filter = filter.clone();
-                        if filter.column_name != mapped {
-                            filter.column_name = mapped.to_owned();
-                        }
-                        Some(filter)
-                    })
-                    .collect(),
-            );
+            let scan_filters = Arc::new(scan_filters);
+            let runtime_filters = Arc::new(runtime_filters);
             let page_predicates =
                 collect_table_early_predicates(&cf.file_schema, &runtime_filters, &scan_filters);
             let planned_columns = scan_chunk_columns(&file_projection, &page_predicates);

@@ -130,40 +130,17 @@ fn plan_local_morsel_prefetch(gm: &GooseMorsel) -> Option<(&PreadFile, Vec<Colum
     }
 
     let fb = gm.filter_feedback.as_deref();
-    let stage_sel = |s: &crate::goose_db::scan::GooseFilterStage| {
-        fb.and_then(|f| f.observed_pass_rate(s.orig_col))
-            .unwrap_or(s.est_selectivity)
-    };
-    let expected_surviving = if gm.stages.is_empty() {
-        gm.num_rows as f64
-    } else {
-        let prod: f64 = gm.stages.iter().map(stage_sel).product();
-        prod * (gm.num_rows as f64)
-    };
-
-    let mut target_local_cols: Vec<usize> = Vec::new();
-    let mut push_unique = |lc: usize| {
-        if !target_local_cols.contains(&lc) {
-            target_local_cols.push(lc);
-        }
-    };
-    if gm.stages.is_empty() || expected_surviving >= 1.0 {
-        for stage in &gm.stages {
-            push_unique(stage.local_col);
-        }
-        for &lc in &active_local {
-            push_unique(lc);
-        }
-    } else {
-        let mut running = gm.num_rows as f64;
-        for stage in &gm.stages {
-            push_unique(stage.local_col);
-            running *= stage_sel(stage);
-            if running < 1.0 {
-                break;
-            }
-        }
-    }
+    let (target_local_cols, _) = goose_parquet::filter::select_prefetch_columns_by(
+        &active_local,
+        &gm.stages,
+        gm.num_rows,
+        |s| s.local_col,
+        |s| {
+            fb.and_then(|f| f.observed_pass_rate(s.orig_col))
+                .unwrap_or(s.est_selectivity)
+        },
+        false,
+    );
 
     let mut reqs = Vec::with_capacity(target_local_cols.len());
     for lc in target_local_cols {

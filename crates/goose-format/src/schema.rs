@@ -47,7 +47,7 @@ const NANOS_PER_MICRO: i64 = 1_000;
 pub(crate) const HLL_P: u32 = 10;
 pub(crate) const HLL_REGISTERS: usize = 1 << HLL_P;
 /// Maximum byte length stored in stripe/table string or binary min/max bounds (matches `PGI1`).
-pub(crate) const MAX_SCALAR_BYTES_LEN: usize = 64;
+pub const MAX_SCALAR_BYTES_LEN: usize = 64;
 
 #[inline]
 pub fn micros_to_nanos(micros: i64) -> Result<i64, FormatError> {
