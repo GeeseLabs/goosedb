@@ -73,7 +73,6 @@ use self::runner::ActiveOutput;
 use self::runner::DurableAttempt;
 use self::runner::JobReservation;
 use self::runner::StopReason;
-use self::runner::ceiling;
 pub use self::store::JobStore;
 pub use self::store::MemoryJobStore;
 pub use self::types::CHUNK_ROWS;
@@ -437,28 +436,24 @@ impl JobManager {
             job.result_uri = Some("stream://pending".into());
         }
         job.coordinator_id = self.coordinator_id.clone();
-        let timeout = ceiling(req.limits.timeout_ms, self.options.default_timeout_ms);
-        let deadline = goose_vector::QueryDeadline::after_ms(ceiling(
+        let timeout = goose_ir::clamp_limit(req.limits.timeout_ms, self.options.default_timeout_ms);
+        let deadline = goose_vector::QueryDeadline::after_ms(goose_ir::clamp_limit(
             timeout,
             control.principal.quota.max_timeout_ms,
         ));
         let flag = Arc::<AtomicBool>::default();
-        let budget = goose_vector::ScanByteBudget::tracked_with_cancellation(
-            ceiling(
-                req.limits.max_scan_bytes,
-                self.options.default_max_scan_bytes,
-            ),
-            Some(flag.clone()),
+        let scan_limit = goose_ir::clamp_limit(
+            req.limits.max_scan_bytes,
+            self.options.default_max_scan_bytes,
         );
+        let budget =
+            goose_vector::ScanByteBudget::tracked_with_cancellation(scan_limit, Some(flag.clone()));
         budget
             .set_read_limits(read_limits)
             .map_err(ControlError::from_io)?;
         // Preflight shares cancellation and read admission. Its byte ceiling is independent of
         // execution.
-        let preflight = budget.with_stage_limit(ceiling(
-            req.limits.max_scan_bytes,
-            self.options.default_max_scan_bytes,
-        ));
+        let preflight = budget.with_stage_limit(scan_limit);
         let publication = Arc::new(Mutex::new(()));
         let output = if streaming {
             ActiveOutput::Stream(Arc::new(live::LiveArrow::new(flag.clone())))

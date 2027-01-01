@@ -923,10 +923,9 @@ impl SessionContext {
             Arc::clone(&io),
             credentials,
         )
-        .with_spill_dir(self.spill_dir.clone())
-        .with_remote_spill_uri(self.remote_spill_uri.clone())
+        .with_spill_targets(self.spill_targets.clone())
         .with_format_registry(Arc::clone(&self.format_registry));
-        if self.spill_dir.is_some() || self.remote_spill_uri.is_some() {
+        if self.spill_targets.is_enabled() {
             runtime = runtime.with_spill_account(
                 self.execution.spill_account.clone().unwrap_or_else(|| {
                     io.spill_governor()

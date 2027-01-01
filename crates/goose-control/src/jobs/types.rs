@@ -307,6 +307,37 @@ pub struct JobLimits {
     pub max_inflight_reads: Option<std::num::NonZeroU32>,
 }
 
+impl JobLimits {
+    /// Returns the shared numeric execution limits carried by this job request.
+    pub const fn execution_limits(&self) -> goose_ir::ExecutionLimits {
+        goose_ir::ExecutionLimits {
+            max_scan_bytes: self.max_scan_bytes,
+            max_memory_bytes: self.memory_limit,
+            timeout_ms: self.timeout_ms,
+            max_recursion_depth: self.max_recursion_depth,
+        }
+    }
+
+    /// Writes the shared numeric execution limits back onto this job request.
+    pub fn set_execution_limits(&mut self, limits: goose_ir::ExecutionLimits) {
+        self.max_scan_bytes = limits.max_scan_bytes;
+        self.memory_limit = limits.max_memory_bytes;
+        self.timeout_ms = limits.timeout_ms;
+        self.max_recursion_depth = limits.max_recursion_depth;
+    }
+
+    /// Tightens all four numeric ceilings on this job request against `ceiling`.
+    pub fn clamp_execution_limits(&mut self, ceiling: goose_ir::ExecutionLimits) {
+        self.set_execution_limits(self.execution_limits().clamp(ceiling));
+    }
+
+    /// Tightens `max_scan_bytes`, `memory_limit`, and `timeout_ms` against `ceiling` without
+    /// altering `max_recursion_depth`.
+    pub fn clamp_resource_budgets(&mut self, ceiling: goose_ir::ExecutionLimits) {
+        self.set_execution_limits(self.execution_limits().clamp_resource_budgets(ceiling));
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FragmentAttemptDto {
     pub stage: u64,

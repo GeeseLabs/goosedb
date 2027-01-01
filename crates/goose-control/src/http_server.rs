@@ -89,29 +89,25 @@ impl ControlPlane {
         let options = &self.jobs.options;
         let baseline = self.baseline();
         let limits = baseline.runtime.workspace_limits();
-        let quota = &mut principal.quota;
-        if let Some(bytes) = baseline
-            .tables
-            .as_ref()
-            .and_then(|tables| tables.config().remote_stage_memory_limit_bytes)
-        {
-            quota.max_memory_bytes =
-                Some(quota.max_memory_bytes.unwrap_or(u64::MAX).min(bytes as u64));
-        }
-        if options.default_timeout_ms.is_none() {
-            quota.max_timeout_ms = quota
-                .max_timeout_ms
-                .into_iter()
-                .chain(limits.timeout_ms)
-                .min();
-        }
-        if options.default_max_scan_bytes.is_none() {
-            quota.max_scan_bytes = quota
-                .max_scan_bytes
-                .into_iter()
-                .chain(limits.max_scan_bytes)
-                .min();
-        }
+        let workspace_ceiling = goose_ir::ExecutionLimits {
+            max_memory_bytes: baseline
+                .tables
+                .as_ref()
+                .and_then(|tables| tables.config().remote_stage_memory_limit_bytes)
+                .map(|bytes| bytes as u64),
+            timeout_ms: options
+                .default_timeout_ms
+                .is_none()
+                .then_some(limits.timeout_ms)
+                .flatten(),
+            max_scan_bytes: options
+                .default_max_scan_bytes
+                .is_none()
+                .then_some(limits.max_scan_bytes)
+                .flatten(),
+            max_recursion_depth: None,
+        };
+        principal.quota.clamp_execution_limits(workspace_ceiling);
     }
 }
 

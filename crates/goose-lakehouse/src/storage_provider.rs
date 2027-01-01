@@ -97,8 +97,7 @@ pub struct IoStorageProvider {
     host: Option<Arc<goose_ir::GlobalContext>>,
     io: Option<Arc<crate::IoGlobalContext>>,
     credentials: StorageCredentials,
-    spill_dir: Option<PathBuf>,
-    remote_spill_uri: Option<String>,
+    spill_targets: goose_ir::SpillTargets,
     spill_account: Option<Arc<crate::QuerySpillAccount>>,
     format_registry: Option<Arc<FormatRegistry>>,
     committer: Option<Arc<dyn SinkCommitter>>,
@@ -109,8 +108,8 @@ impl std::fmt::Debug for IoStorageProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IoStorageProvider")
             .field("credentials", &self.credentials)
-            .field("spill_dir", &self.spill_dir)
-            .field("remote_spill_uri", &self.remote_spill_uri)
+            .field("spill_dir", &self.spill_targets.spill_dir)
+            .field("remote_spill_uri", &self.spill_targets.remote_spill_uri)
             .field("spill_account", &self.spill_account)
             .field("format_registry", &self.format_registry)
             .field("committer", &self.committer)
@@ -214,13 +213,18 @@ impl IoStorageProvider {
         self
     }
 
+    pub fn with_spill_targets(mut self, spill_targets: goose_ir::SpillTargets) -> Self {
+        self.spill_targets = spill_targets;
+        self
+    }
+
     pub fn with_spill_dir(mut self, spill_dir: Option<PathBuf>) -> Self {
-        self.spill_dir = spill_dir;
+        self.spill_targets.spill_dir = spill_dir;
         self
     }
 
     pub fn with_remote_spill_uri(mut self, remote_spill_uri: Option<String>) -> Self {
-        self.remote_spill_uri = remote_spill_uri;
+        self.spill_targets.remote_spill_uri = remote_spill_uri;
         self
     }
 }
@@ -264,7 +268,7 @@ impl SinkRuntime for IoStorageProvider {
     }
 
     fn open_spill_runtime(&self) -> exn::Result<Option<Arc<dyn SpillRuntime>>, IoError> {
-        if self.spill_dir.is_none() && self.remote_spill_uri.is_none() {
+        if !self.spill_targets.is_enabled() {
             return Ok(None);
         }
         let (host, io) = self.resolved_host_and_io();
@@ -280,8 +284,8 @@ impl SinkRuntime for IoStorageProvider {
         let runtime = crate::spill::tiered::TieredSpillRuntime::open_for_host(
             host,
             io,
-            self.spill_dir.clone(),
-            self.remote_spill_uri.as_deref(),
+            self.spill_targets.spill_dir.clone(),
+            self.spill_targets.remote_spill_uri.as_deref(),
             spill_creds,
             account.clone(),
             Some(account.cancelled_flag().clone()),

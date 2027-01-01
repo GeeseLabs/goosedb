@@ -254,6 +254,13 @@ pub struct ControlInstance {
     pub(crate) adhoc_write_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
+impl ControlInstance {
+    /// Returns the configured local and remote external-spill locations.
+    pub fn spill_targets(&self) -> goose_ir::SpillTargets {
+        goose_ir::SpillTargets::new(self.spill_dir.clone(), self.remote_spill_uri.clone())
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct CatalogGate {
     // Shared by every overlay. Publish destination revisions under the snapshot gate.

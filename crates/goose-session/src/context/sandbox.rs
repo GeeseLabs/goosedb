@@ -22,7 +22,9 @@
 use std::sync::Arc;
 
 use goose_io::TableSource;
+use goose_ir::ExecutionLimits;
 use goose_ir::ScalarValue;
+use goose_ir::clamp_limit;
 use goose_sql::SandboxSetting;
 use goose_sql::SandboxUpdate;
 use goose_sql::SessionSetting;
@@ -37,10 +39,7 @@ use crate::context::information_schema::is_information_schema_table;
 pub(crate) struct SandboxEffective {
     pub read_only: bool,
     pub deny_local: bool,
-    pub max_scan_bytes: Option<u64>,
-    pub max_memory_bytes: Option<u64>,
-    pub timeout_ms: Option<u64>,
-    pub max_recursion_depth: Option<u64>,
+    pub limits: ExecutionLimits,
 }
 
 /// Monotonic sandbox state attached to a `SessionContext` and preserved across forks.
@@ -55,28 +54,40 @@ pub struct SessionSandbox {
     pub locked: bool,
 }
 
-fn opt_min(a: Option<u64>, b: Option<u64>) -> Option<u64> {
-    a.into_iter().chain(b).min()
-}
-
 fn opt_display(value: Option<u64>) -> String {
     value.map_or_else(|| "unbounded".to_owned(), |v| v.to_string())
 }
 
 impl SessionSandbox {
+    /// Returns the numeric execution ceilings carried by this sandbox.
+    pub const fn execution_limits(&self) -> ExecutionLimits {
+        ExecutionLimits {
+            max_scan_bytes: self.max_scan_bytes,
+            max_memory_bytes: self.max_memory_bytes,
+            timeout_ms: self.timeout_ms,
+            max_recursion_depth: self.max_recursion_depth,
+        }
+    }
+
+    /// Tightens all numeric ceilings on this sandbox against `ceiling`.
+    pub fn clamp_limits(&mut self, ceiling: ExecutionLimits) {
+        let clamped = self.execution_limits().clamp(ceiling);
+        self.max_scan_bytes = clamped.max_scan_bytes;
+        self.max_memory_bytes = clamped.max_memory_bytes;
+        self.timeout_ms = clamped.timeout_ms;
+        self.max_recursion_depth = clamped.max_recursion_depth;
+    }
+
     /// Returns true if execution-time scan or timeout budgets must be entered even without a
     /// bound workspace.
     pub const fn has_execution_limits(&self) -> bool {
-        self.max_scan_bytes.is_some() || self.timeout_ms.is_some()
+        self.execution_limits().has_scan_or_timeout()
     }
 
     /// Returns true if any execution limit is active in this sandbox, requiring callers to bypass
     /// uncapped shared result caches so limits are always enforced faithfully.
     pub const fn bypasses_result_cache(&self) -> bool {
-        self.max_scan_bytes.is_some()
-            || self.max_memory_bytes.is_some()
-            || self.timeout_ms.is_some()
-            || self.max_recursion_depth.is_some()
+        self.execution_limits().has_any()
     }
 
     /// Monotonically merges `other` into `self` using the meet-semilattice join (`OR` for
@@ -84,10 +95,7 @@ impl SessionSandbox {
     pub fn merge(&mut self, other: Self) {
         self.read_only |= other.read_only;
         self.deny_local |= other.deny_local;
-        self.max_scan_bytes = opt_min(self.max_scan_bytes, other.max_scan_bytes);
-        self.max_memory_bytes = opt_min(self.max_memory_bytes, other.max_memory_bytes);
-        self.timeout_ms = opt_min(self.timeout_ms, other.timeout_ms);
-        self.max_recursion_depth = opt_min(self.max_recursion_depth, other.max_recursion_depth);
+        self.clamp_limits(other.execution_limits());
         self.locked |= other.locked;
     }
 
@@ -115,11 +123,7 @@ impl SessionSandbox {
             SandboxUpdate::Lock(true) => {
                 self.read_only |= effective.read_only;
                 self.deny_local |= effective.deny_local;
-                self.max_scan_bytes = opt_min(self.max_scan_bytes, effective.max_scan_bytes);
-                self.max_memory_bytes = opt_min(self.max_memory_bytes, effective.max_memory_bytes);
-                self.timeout_ms = opt_min(self.timeout_ms, effective.timeout_ms);
-                self.max_recursion_depth =
-                    opt_min(self.max_recursion_depth, effective.max_recursion_depth);
+                self.clamp_limits(effective.limits);
                 self.locked = true;
                 return Ok(());
             }
@@ -164,7 +168,7 @@ impl SessionSandbox {
                 }
             }
             SandboxUpdate::MaxScanBytes(limit) => {
-                let current = opt_min(self.max_scan_bytes, effective.max_scan_bytes);
+                let current = clamp_limit(self.max_scan_bytes, effective.limits.max_scan_bytes);
                 if let Some(cur) = current
                     && limit > cur
                 {
@@ -175,7 +179,7 @@ impl SessionSandbox {
                 self.max_scan_bytes = Some(limit);
             }
             SandboxUpdate::MaxMemory(limit) => {
-                let current = opt_min(self.max_memory_bytes, effective.max_memory_bytes);
+                let current = clamp_limit(self.max_memory_bytes, effective.limits.max_memory_bytes);
                 if let Some(cur) = current
                     && limit > cur
                 {
@@ -186,7 +190,7 @@ impl SessionSandbox {
                 self.max_memory_bytes = Some(limit);
             }
             SandboxUpdate::TimeoutMs(limit) => {
-                let current = opt_min(self.timeout_ms, effective.timeout_ms);
+                let current = clamp_limit(self.timeout_ms, effective.limits.timeout_ms);
                 if let Some(cur) = current
                     && limit > cur
                 {
@@ -197,7 +201,10 @@ impl SessionSandbox {
                 self.timeout_ms = Some(limit);
             }
             SandboxUpdate::MaxRecursionDepth(limit) => {
-                let current = opt_min(self.max_recursion_depth, effective.max_recursion_depth);
+                let current = clamp_limit(
+                    self.max_recursion_depth,
+                    effective.limits.max_recursion_depth,
+                );
                 if let Some(cur) = current
                     && limit > cur
                 {
@@ -228,7 +235,7 @@ impl SessionSandbox {
         let Some(cap) = self.max_recursion_depth else {
             return Ok(());
         };
-        let eff = opt_min(Some(cap), current_ceiling).unwrap_or(cap);
+        let eff = clamp_limit(Some(cap), current_ceiling).unwrap_or(cap);
         match requested {
             None if default_depth > eff => exn::bail!(DataFrameError::access_denied(format!(
                 "Cannot reset max_recursion_depth above sandbox ceiling {eff}"
@@ -245,22 +252,14 @@ impl SessionSandbox {
 
     /// Returns the effective value of one sandbox setting as shown by `system.settings`.
     fn value(&self, setting: SandboxSetting, effective: SandboxEffective) -> String {
+        let joined = self.execution_limits().clamp(effective.limits);
         match setting {
             SandboxSetting::ReadOnly => (self.read_only || effective.read_only).to_string(),
             SandboxSetting::DenyLocal => (self.deny_local || effective.deny_local).to_string(),
-            SandboxSetting::MaxScanBytes => {
-                opt_display(opt_min(self.max_scan_bytes, effective.max_scan_bytes))
-            }
-            SandboxSetting::MaxMemory => {
-                opt_display(opt_min(self.max_memory_bytes, effective.max_memory_bytes))
-            }
-            SandboxSetting::TimeoutMs => {
-                opt_display(opt_min(self.timeout_ms, effective.timeout_ms))
-            }
-            SandboxSetting::MaxRecursionDepth => opt_display(opt_min(
-                self.max_recursion_depth,
-                effective.max_recursion_depth,
-            )),
+            SandboxSetting::MaxScanBytes => opt_display(joined.max_scan_bytes),
+            SandboxSetting::MaxMemory => opt_display(joined.max_memory_bytes),
+            SandboxSetting::TimeoutMs => opt_display(joined.timeout_ms),
+            SandboxSetting::MaxRecursionDepth => opt_display(joined.max_recursion_depth),
             SandboxSetting::Lock => self.locked.to_string(),
         }
     }
@@ -306,10 +305,12 @@ impl SessionContext {
         SandboxEffective {
             read_only: self.is_read_only(),
             deny_local: self.location_policy().is_local_denied(),
-            max_scan_bytes: ws.max_scan_bytes,
-            max_memory_bytes: mem,
-            timeout_ms: ws.timeout_ms,
-            max_recursion_depth: rec,
+            limits: ExecutionLimits {
+                max_scan_bytes: ws.max_scan_bytes,
+                max_memory_bytes: mem,
+                timeout_ms: ws.timeout_ms,
+                max_recursion_depth: rec,
+            },
         }
     }
 
@@ -420,6 +421,17 @@ impl SessionContext {
             .filter(|row| row.name == name)
             .map(SessionSettingRow::into_scalars)
             .collect()
+    }
+
+    /// Applies effective per-request execution limits (recursion depth and memory cap) to this
+    /// session.
+    pub fn apply_execution_limits(&mut self, limits: ExecutionLimits) {
+        if let Some(depth) = limits.max_recursion_depth {
+            self.set_max_recursion_depth(depth);
+        }
+        if let Some(memory) = limits.max_memory_bytes {
+            self.clamp_memory_limit(usize::try_from(memory).unwrap_or(usize::MAX));
+        }
     }
 
     /// Monotonically merges a connection-level `SessionSandbox` into this session and applies

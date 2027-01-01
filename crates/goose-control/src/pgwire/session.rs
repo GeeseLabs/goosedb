@@ -829,16 +829,11 @@ impl<'a> Session<'a> {
         sandbox: &mut goose_session::context::SessionSandbox,
     ) {
         sandbox.read_only |= self.client.settings.read_only;
-        sandbox.timeout_ms = sandbox
-            .timeout_ms
-            .into_iter()
-            .chain(self.client.settings.timeout_ms)
-            .min();
-        sandbox.max_recursion_depth = sandbox
-            .max_recursion_depth
-            .into_iter()
-            .chain(self.client.settings.max_recursion_depth.filter(|&v| v > 0))
-            .min();
+        sandbox.clamp_limits(goose_ir::ExecutionLimits {
+            timeout_ms: self.client.settings.timeout_ms,
+            max_recursion_depth: self.client.settings.max_recursion_depth.filter(|&v| v > 0),
+            ..Default::default()
+        });
     }
 
     pub(crate) fn request(
@@ -865,22 +860,15 @@ impl<'a> Session<'a> {
         {
             self.freeze_persistent_settings_into(&mut request.sandbox);
         }
-        request.limits.timeout_ms = self
-            .client
-            .settings
-            .timeout_ms
-            .into_iter()
-            .chain(self.sandbox.timeout_ms)
-            .min();
-        request.limits.max_scan_bytes = self.sandbox.max_scan_bytes;
-        request.limits.memory_limit = self.sandbox.max_memory_bytes;
-        request.limits.max_recursion_depth = self
-            .client
-            .settings
-            .max_recursion_depth
-            .into_iter()
-            .chain(self.sandbox.max_recursion_depth)
-            .min();
+        request
+            .limits
+            .set_execution_limits(self.sandbox.execution_limits().clamp(
+                goose_ir::ExecutionLimits {
+                    timeout_ms: self.client.settings.timeout_ms,
+                    max_recursion_depth: self.client.settings.max_recursion_depth,
+                    ..Default::default()
+                },
+            ));
         let requires_auth = self
             .plane
             .as_ref()

@@ -160,6 +160,18 @@ pub struct WorkspaceLimits {
     pub max_scan_bytes: Option<u64>,
 }
 
+impl WorkspaceLimits {
+    /// Returns the numeric execution ceilings configured on this workspace.
+    pub const fn execution_limits(&self) -> goose_ir::ExecutionLimits {
+        goose_ir::ExecutionLimits {
+            max_scan_bytes: self.max_scan_bytes,
+            max_memory_bytes: None,
+            timeout_ms: self.timeout_ms,
+            max_recursion_depth: None,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "workspace-schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]

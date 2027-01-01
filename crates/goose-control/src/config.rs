@@ -135,6 +135,11 @@ impl ControlPlaneConfig {
             ..Self::default()
         }
     }
+
+    /// Returns the local and remote spill targets configured on this control plane.
+    pub fn spill_targets(&self) -> goose_ir::SpillTargets {
+        goose_ir::SpillTargets::new(self.spill_dir.clone(), self.remote_spill_uri.clone())
+    }
 }
 
 impl Default for ControlPlaneConfig {

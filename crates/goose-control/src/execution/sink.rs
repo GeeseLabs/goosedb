@@ -287,8 +287,7 @@ impl ControlPlane {
         };
         let effective_creds = effective_creds.with_location_policy(guard.location_policy().clone());
         let runtime = goose_lakehouse::IoStorageProvider::with_credentials(effective_creds.clone())
-            .with_spill_dir(self.spill_dir.clone())
-            .with_remote_spill_uri(self.remote_spill_uri.clone())
+            .with_spill_targets(self.spill_targets())
             .with_format_registry(Arc::clone(guard.format_registry()));
         let runtime = guard.configure_sink_runtime(runtime, spec);
         let table_name = guard.sink_registration_name(spec);

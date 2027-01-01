@@ -819,12 +819,10 @@ impl SchemaProvider for SessionContext {
     }
 
     fn session_timeout_ms(&self) -> Option<u64> {
-        let eff = self.sandbox_effective();
-        self.sandbox
-            .timeout_ms
-            .into_iter()
-            .chain(eff.timeout_ms)
-            .min()
+        goose_ir::clamp_limit(
+            self.sandbox.timeout_ms,
+            self.sandbox_effective().limits.timeout_ms,
+        )
     }
 
     fn resolve_show_scope(

@@ -221,33 +221,6 @@ fn invalid_job_syntax(
     }
 }
 
-pub(crate) fn ceiling(request: Option<u64>, configured: Option<u64>) -> Option<u64> {
-    match (request, configured) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        _ => request.or(configured),
-    }
-}
-
-/// Monotonically clamps a requested `max_recursion_depth` against server/principal ceilings.
-/// `0` (unlimited) is never permitted when a positive ceiling exists or in restricted sessions.
-fn clamp_recursion_depth(
-    requested: Option<u64>,
-    ceiling: Option<u64>,
-    restricted: bool,
-) -> Option<u64> {
-    let cap = ceiling
-        .filter(|&v| v > 0)
-        .or_else(|| restricted.then_some(DEFAULT_RESTRICTED_MAX_RECURSION_DEPTH));
-    match (requested, cap) {
-        (Some(0), Some(cap)) => Some(cap),
-        (Some(0), None) => Some(0),
-        (Some(req), Some(cap)) => Some(req.min(cap)),
-        (Some(req), None) => Some(req),
-        (None, Some(cap)) => Some(cap),
-        (None, None) => None,
-    }
-}
-
 impl JobManager {
     fn check_request<'a>(
         &self,
@@ -361,26 +334,15 @@ impl JobManager {
         }
         if let Some(spec) = &req.workspace {
             let limits = goose_session::context::workspace_limits(spec);
-            req.limits.timeout_ms = ceiling(req.limits.timeout_ms, limits.timeout_ms);
-            req.limits.max_scan_bytes = ceiling(req.limits.max_scan_bytes, limits.max_scan_bytes);
+            req.limits.clamp_resource_budgets(limits.execution_limits());
         }
-        let quota = &control.principal.quota;
+        let quota_limits = control.principal.quota.execution_limits();
+        let sandbox_limits = req.sandbox.execution_limits();
         req.read_only |= req.sandbox.read_only;
-        req.limits.timeout_ms = ceiling(
-            ceiling(req.limits.timeout_ms, quota.max_timeout_ms),
-            req.sandbox.timeout_ms,
-        );
-        req.limits.max_scan_bytes = ceiling(
-            ceiling(req.limits.max_scan_bytes, quota.max_scan_bytes),
-            req.sandbox.max_scan_bytes,
-        );
-        req.limits.memory_limit = ceiling(
-            ceiling(req.limits.memory_limit, quota.max_memory_bytes),
-            req.sandbox.max_memory_bytes,
-        );
-        let recursion_ceiling = quota
-            .max_recursion_depth
-            .filter(|&v| v > 0)
+        req.limits
+            .clamp_resource_budgets(quota_limits.clamp(sandbox_limits));
+        let recursion_ceiling = quota_limits
+            .positive_recursion_depth()
             .into_iter()
             .chain(
                 control
@@ -389,20 +351,20 @@ impl JobManager {
                     .default_max_recursion_depth
                     .filter(|&v| v > 0),
             )
-            .chain(req.sandbox.max_recursion_depth.filter(|&v| v > 0))
+            .chain(sandbox_limits.positive_recursion_depth())
             .min();
         let restricted = req.read_only
             || control.jobs.options.read_only
             || control.auth_state().requires_auth()
             || !control.principal.scopes.contains("query:write");
-        req.limits.max_recursion_depth = clamp_recursion_depth(
+        let restricted_default = restricted.then_some(DEFAULT_RESTRICTED_MAX_RECURSION_DEPTH);
+        req.limits.max_recursion_depth = goose_ir::ExecutionLimits::clamp_recursion_depth(
             req.limits.max_recursion_depth,
             recursion_ceiling,
-            restricted,
+            restricted_default,
         );
         let overlay = control.session_overlay_with_tenant(req.tenant.clone());
-        let effective_ceiling = recursion_ceiling
-            .or_else(|| restricted.then_some(DEFAULT_RESTRICTED_MAX_RECURSION_DEPTH));
+        let effective_ceiling = recursion_ceiling.or(restricted_default);
         if let Some(cap) = effective_ceiling {
             overlay
                 .catalog
@@ -455,12 +417,7 @@ impl JobManager {
             if let Some(mode) = req.stage_execution_mode {
                 session.set_stage_execution_mode(mode);
             }
-            if let Some(limit) = req.limits.max_recursion_depth {
-                session.set_max_recursion_depth(limit);
-            }
-            if let Some(memory) = req.limits.memory_limit {
-                session.clamp_memory_limit(usize::try_from(memory).unwrap_or(usize::MAX));
-            }
+            session.apply_execution_limits(req.limits.execution_limits());
             if req.sandbox != goose_session::context::SessionSandbox::default() {
                 session.merge_sandbox(req.sandbox);
             }
@@ -481,7 +438,7 @@ impl JobManager {
             exn::bail!(StopReason::Timeout.error());
         }
         let (bound, checks) = self.check_request(&control, &req)?;
-        let budget = goose_vector::ScanByteBudget::tracked(ceiling(
+        let budget = goose_vector::ScanByteBudget::tracked(goose_ir::clamp_limit(
             req.limits.max_scan_bytes,
             self.options.default_max_scan_bytes,
         ));
@@ -722,7 +679,7 @@ impl JobManager {
             let (last, prelude) = statements
                 .split_last()
                 .ok_or_else(|| ControlError::invalid_sql("SQL is empty"))?;
-            let limit = ceiling(
+            let limit = goose_ir::clamp_limit(
                 req.limits.max_scan_bytes,
                 self.options.default_max_scan_bytes,
             );

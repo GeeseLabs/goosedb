@@ -80,8 +80,7 @@ impl ControlPlane {
             goose_lakehouse::IoStorageProvider::with_credentials(
                 cfg.default_storage_credentials.clone(),
             )
-            .with_spill_dir(cfg.spill_dir.clone())
-            .with_remote_spill_uri(cfg.remote_spill_uri.clone()),
+            .with_spill_targets(cfg.spill_targets()),
         );
         let cluster = Arc::new(ClusterState::with_global_context(
             cfg.scale_out_threshold_bytes,

@@ -21,6 +21,7 @@ pub mod duration;
 pub mod error;
 mod global;
 pub mod hash;
+pub mod limits;
 pub mod rkyv_ext;
 pub mod simd;
 mod stage_mode;
@@ -59,6 +60,9 @@ pub fn parse_cgroup_limit(raw: &str) -> Option<usize> {
 }
 pub use global::runtime;
 pub use global::sample_bits;
+pub use limits::ExecutionLimits;
+pub use limits::SpillTargets;
+pub use limits::clamp_limit;
 pub use simd::SimdKernel;
 pub use stage_mode::StageExecutionMode;
 pub use tenant::TenantTag;

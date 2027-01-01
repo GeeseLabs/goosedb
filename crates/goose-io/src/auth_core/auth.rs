@@ -91,6 +91,27 @@ pub struct PrincipalQuota {
     pub max_recursion_depth: Option<u64>,
 }
 
+impl PrincipalQuota {
+    /// Returns the numeric execution ceilings carried by this principal quota.
+    pub const fn execution_limits(&self) -> goose_ir::ExecutionLimits {
+        goose_ir::ExecutionLimits {
+            max_scan_bytes: self.max_scan_bytes,
+            max_memory_bytes: self.max_memory_bytes,
+            timeout_ms: self.max_timeout_ms,
+            max_recursion_depth: self.max_recursion_depth,
+        }
+    }
+
+    /// Monotonically tightens this principal's resource ceilings against `ceiling`.
+    pub fn clamp_execution_limits(&mut self, ceiling: goose_ir::ExecutionLimits) {
+        let clamped = self.execution_limits().clamp(ceiling);
+        self.max_scan_bytes = clamped.max_scan_bytes;
+        self.max_memory_bytes = clamped.max_memory_bytes;
+        self.max_timeout_ms = clamped.timeout_ms;
+        self.max_recursion_depth = clamped.max_recursion_depth;
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Principal {
     pub subject: String,
