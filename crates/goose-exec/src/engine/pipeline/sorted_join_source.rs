@@ -124,20 +124,20 @@ pub(crate) fn build_asof_source(
     // With a finite pool and spill available, release the left sort footprint before
     // reserving space for the right sort.
     let (sorted_left, lp) =
-        crate::engine::execute_sort_node_with_spill_output(left, &left_sort, ctx, true)?;
+        crate::engine::execute_sort_node_with_spill_output(left, &left_sort, &ctx.child(0), true)?;
     // Equal right times select the first matching input row. Keep source ranges
     // in order as the sorted runs are built, even when drivers finish out of order.
     let (sorted_right, rp) = crate::engine::run_sort(
         right,
         &right_sort,
-        ctx,
+        &ctx.child(1),
         crate::engine::SortOutput::Buffer,
         true,
         0..usize::MAX,
         OperatorMetrics::new_arc(),
     )?;
     let metrics = OperatorMetrics::new_arc();
-    ctx.register_flow_plan(plan, &metrics);
+    ctx.register_operator(&metrics);
     metrics.add_rows_in(
         sorted_left
             .num_rows()
@@ -196,10 +196,14 @@ fn build_ie_join_source(
     };
     let left_sort = ie_plan.left_sort_order();
     let right_sort = ie_plan.right_sort_order();
-    let (sorted_right, rp) =
-        crate::engine::execute_sort_node_with_spill_output(right, &right_sort, ctx, true)?;
+    let (sorted_right, rp) = crate::engine::execute_sort_node_with_spill_output(
+        right,
+        &right_sort,
+        &ctx.child(1),
+        true,
+    )?;
     let metrics = OperatorMetrics::new_join();
-    ctx.register_flow_plan(plan, &metrics);
+    ctx.register_operator(&metrics);
     let host = ctx.host();
     let start_ns = crate::pool::monotonic_ns(host.as_deref());
     let left_schema = Arc::new(left.schema());
@@ -207,7 +211,7 @@ fn build_ie_join_source(
     let output_schema = Arc::new(schema.clone());
 
     let (batches, lp) = if sorted_right.num_rows() == 0 {
-        let (left_stream, lp) = crate::engine::execute_node_stream(left, ctx, &mut None)?;
+        let (left_stream, lp) = crate::engine::execute_node_stream(left, &ctx.child(0), &mut None)?;
         metrics.add_rows_in(left_stream.num_rows() as u64);
         metrics.add_batches_in(left_stream.num_batches() as u64);
         let batches = if matches!(
@@ -255,8 +259,12 @@ fn build_ie_join_source(
         };
         (batches, lp)
     } else {
-        let (sorted_left, lp) =
-            crate::engine::execute_sort_node_with_spill_output(left, &left_sort, ctx, true)?;
+        let (sorted_left, lp) = crate::engine::execute_sort_node_with_spill_output(
+            left,
+            &left_sort,
+            &ctx.child(0),
+            true,
+        )?;
         metrics.add_rows_in(
             sorted_left
                 .num_rows()
@@ -404,7 +412,7 @@ fn build_merge_join_source(
         goose_ir::JoinType::Right | goose_ir::JoinType::RightSemi
     ) {
         let (mut right_stream, rp) =
-            crate::engine::execute_node_stream(right, &ordered_ctx, &mut None)?;
+            crate::engine::execute_node_stream(right, &ordered_ctx.child(1), &mut None)?;
         if crate::engine::pipeline::decompose::should_short_circuit_empty_join_side(
             *join_type,
             crate::planner::guards::JoinEmptySide::Right,
@@ -413,7 +421,7 @@ fn build_merge_join_source(
             ctx,
         )? {
             let metrics = OperatorMetrics::new_join();
-            ctx.register_flow_plan(plan, &metrics);
+            ctx.register_operator(&metrics);
             return Ok(PipelineSource::Materialized {
                 batches: crate::spill_buffer::BatchStream::default(),
                 schema: schema.clone(),
@@ -425,11 +433,12 @@ fn build_merge_join_source(
                 children_profiles: vec![rp],
             });
         }
-        let (left_stream, lp) = crate::engine::execute_node_stream(left, &ordered_ctx, &mut None)?;
+        let (left_stream, lp) =
+            crate::engine::execute_node_stream(left, &ordered_ctx.child(0), &mut None)?;
         (left_stream, lp, right_stream, rp)
     } else {
         let (mut left_stream, lp) =
-            crate::engine::execute_node_stream(left, &ordered_ctx, &mut None)?;
+            crate::engine::execute_node_stream(left, &ordered_ctx.child(0), &mut None)?;
         if crate::engine::pipeline::decompose::should_short_circuit_empty_join_side(
             *join_type,
             crate::planner::guards::JoinEmptySide::Left,
@@ -438,7 +447,7 @@ fn build_merge_join_source(
             ctx,
         )? {
             let metrics = OperatorMetrics::new_join();
-            ctx.register_flow_plan(plan, &metrics);
+            ctx.register_operator(&metrics);
             return Ok(PipelineSource::Materialized {
                 batches: crate::spill_buffer::BatchStream::default(),
                 schema: schema.clone(),
@@ -451,11 +460,11 @@ fn build_merge_join_source(
             });
         }
         let (right_stream, rp) =
-            crate::engine::execute_node_stream(right, &ordered_ctx, &mut None)?;
+            crate::engine::execute_node_stream(right, &ordered_ctx.child(1), &mut None)?;
         (left_stream, lp, right_stream, rp)
     };
     let metrics = OperatorMetrics::new_join();
-    ctx.register_flow_plan(plan, &metrics);
+    ctx.register_operator(&metrics);
     let batches = crate::operators::merge_join::execute_merge_join(
         crate::operators::merge_join::MergeJoinSpec {
             left: left_stream,

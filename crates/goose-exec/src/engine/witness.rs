@@ -123,8 +123,12 @@ fn observe_witness_right(
         .into_iter()
         .collect();
     metrics.add_wall_ns(filter_start.elapsed_ns());
-    let right_result =
-        run_pipeline_with_filters(right, PipelineSinkKind::Witness(index), ctx, filters)?;
+    let right_result = run_pipeline_with_filters(
+        right,
+        PipelineSinkKind::Witness(index),
+        &ctx.child(1),
+        filters,
+    )?;
     drop(filter_charge);
     Ok(right_result.profile)
 }
@@ -145,7 +149,7 @@ pub fn build(
     else {
         unreachable!()
     };
-    let left_result = run_streaming_pipeline(left, PipelineSinkKind::Collect, ctx)?;
+    let left_result = run_streaming_pipeline(left, PipelineSinkKind::Collect, &ctx.child(0))?;
     let GlobalSinkResult::Batches(mut batches) = left_result.sink_result else {
         unreachable!()
     };
@@ -166,7 +170,7 @@ pub fn build(
         ));
     }
     let metrics = OperatorMetrics::new_join();
-    ctx.register_flow_plan(plan, &metrics);
+    ctx.register_operator(&metrics);
     let ctx = &ctx.for_operator(&metrics);
     let (index, batches, actual_rows, within_ratio) =
         build_candidate_index_or_spill(spec, batches, &metrics, ctx)?;

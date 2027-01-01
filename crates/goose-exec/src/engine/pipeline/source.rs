@@ -419,7 +419,7 @@ pub(crate) fn build_scan_source(
     }
     let _deadline = ctx.config.query_deadline.enter();
     let metrics = OperatorMetrics::new_arc();
-    ctx.register_flow_scan(spec, &metrics);
+    ctx.register_operator(&metrics);
     let ctx = &ctx.for_operator(&metrics);
     let _flow_op = crate::flow::enter_op(&metrics);
     let raw_ts = ctx.catalog.get(&spec.table_name).ok_or_else(|| {
@@ -1168,7 +1168,7 @@ pub(crate) fn build_pipeline_source<'plan>(
                 );
             }
             let metrics = OperatorMetrics::new_arc();
-            ctx.register_flow_plan(plan, &metrics);
+            ctx.register_operator(&metrics);
             Ok(PipelineSource::Materialized {
                 batches: buffer_batches(batches, ctx, &metrics, "Values")?,
                 schema: schema.clone(),
@@ -1193,7 +1193,7 @@ pub(crate) fn build_pipeline_source<'plan>(
                 vec![]
             };
             let metrics = OperatorMetrics::new_arc();
-            ctx.register_flow_plan(plan, &metrics);
+            ctx.register_operator(&metrics);
             Ok(PipelineSource::Materialized {
                 batches: buffer_batches(batches, ctx, &metrics, "EmptyRelation")?,
                 schema: schema.clone(),
@@ -1211,7 +1211,7 @@ pub(crate) fn build_pipeline_source<'plan>(
             ..
         } => {
             let metrics = OperatorMetrics::new_arc();
-            ctx.register_flow_plan(plan, &metrics);
+            ctx.register_operator(&metrics);
             let stream = ctx
                 .exchange_stream_override
                 .as_ref()
@@ -1241,9 +1241,14 @@ pub(crate) fn build_pipeline_source<'plan>(
                 })
             }
         }
-        PhysicalPlan::Union { inputs, schema } if crate::engine::union_streams(plan) => Ok(
-            PipelineSource::Union(inputs, Arc::new(schema.clone()), runtime_filters),
-        ),
+        PhysicalPlan::Union { inputs, schema } if crate::engine::union_streams(plan) => {
+            Ok(PipelineSource::Union(
+                inputs,
+                Arc::new(schema.clone()),
+                runtime_filters,
+                ctx.position.as_ref().map(|p| p.id),
+            ))
+        }
         PhysicalPlan::Union { inputs, schema } => {
             let (batches, profile) =
                 execute_filtered_union(inputs, schema, &runtime_filters, ctx, &mut None)?;

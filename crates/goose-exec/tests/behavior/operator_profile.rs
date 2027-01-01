@@ -126,6 +126,23 @@ fn profile_owns_the_build_groups_scan_and_sort_scratch_across_drivers() {
             }
         });
         assert_eq!(owners, 4);
+        // The build opens first. Its identity still follows the entire
+        // probe subtree, including Filter when it is fused with the join.
+        let mut rows_by_id = Vec::new();
+        let mut next = 0_u32;
+        plan.visit(&mut |_| {
+            let id = goose_ir::PlanId::new(next);
+            let node = profile.operator(id).unwrap_or_else(|| {
+                panic!("missing {id}: {compact}", compact = profile.format_tree())
+            });
+            assert_eq!(node.metrics.plan_id, Some(id));
+            rows_by_id.push(node.metrics.rows_out);
+            next += 1;
+        });
+        assert_eq!(
+            rows_by_id,
+            [if top { 5 } else { 73 }, 73, 130944, 130944, 131073, 1024]
+        );
         // A VALUES source may also own its materialized build input.
         let charged = root.sum_metric(|n| u64::from(n.metrics.peak_reserved_bytes != 0)) as usize;
         let compact = profile.format_tree();
@@ -150,5 +167,63 @@ fn profile_owns_the_build_groups_scan_and_sort_scratch_across_drivers() {
                 "{text}"
             );
         }
+    }
+}
+
+#[test]
+fn membership_maintains_the_mark_and_filter_occurrences() {
+    use goose_exec::FastPath;
+    use goose_exec::FastPathSet;
+    use goose_ir::PlanId;
+    let lhs = Schema::from_fields([Field::non_null("probe", DataType::Int64)]).with_global_ids();
+    let rhs = Schema::from_fields([Field::non_null("member", DataType::Int64)]).with_global_ids();
+    let mark = Schema::from_fields([Field::nullable("flag", DataType::Boolean)]).with_global_ids();
+    let plan = PhysicalPlan::Filter {
+        input: Box::new(PhysicalPlan::HashJoin {
+            left: Box::new(PhysicalPlan::Values {
+                schema: lhs.clone(),
+                rows: (0..129).map(|n| vec![Int64(n)]).collect(),
+            }),
+            right: Box::new(PhysicalPlan::Values {
+                schema: rhs.clone(),
+                rows: vec![vec![Int64(2)], vec![Int64(100)]],
+            }),
+            join_type: JoinType::LeftMarkIn,
+            build_side: Default::default(),
+            on: vec![(col_ref(lhs.field(0)), col_ref(rhs.field(0)))],
+            null_equals_null: vec![false],
+            schema: lhs.merge(&mark),
+            filter: None,
+            output_projection: None,
+        }),
+        predicate: goose_ir::unary(goose_ir::UnaryOp::Not, col_ref(mark.field(0))),
+    };
+    let tables = Catalog::new();
+    for disabled in [
+        FastPathSet::default(),
+        FastPathSet::default().with(FastPath::JoinNotInFused),
+    ] {
+        let mut cfg = ExecutionConfig::default()
+            .with_disabled_fast_paths(disabled)
+            .with_batch_size(64);
+        cfg.num_drivers = 1;
+        let ctx =
+            ExecutionContext::local(&cfg, &tables).with_memory_pool(MemoryPool::new(16 << 20));
+        let (rows, profile) = execute_physical_plan(&plan, &ctx).unwrap();
+        assert_eq!(batches_to_rows(&rows).len(), 127);
+        for (i, expected) in [127, 129, 129, 2].into_iter().enumerate() {
+            let node = profile
+                .operator(PlanId::new(i as u32))
+                .unwrap_or_else(|| panic!("missing occurrence {i}: {}", profile.format_tree()));
+            assert_eq!(node.metrics.rows_out, expected, "{}", profile.format_tree());
+        }
+        assert_eq!(
+            profile.operator(PlanId::new(0)).unwrap().metrics.rows_in,
+            129
+        );
+        assert_eq!(
+            profile.operator(PlanId::new(1)).unwrap().metrics.rows_in,
+            131
+        );
     }
 }

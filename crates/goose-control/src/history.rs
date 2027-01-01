@@ -80,6 +80,8 @@ pub struct OutputScheduleDto {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MetricsDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schedule: Option<Box<OutputScheduleDto>>,
     pub wall_time_ms: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -354,6 +356,7 @@ pub fn now_epoch_ms() -> u64 {
 
 pub fn metrics_to_dto(m: &MetricsSnapshot) -> MetricsDto {
     MetricsDto {
+        plan_id: m.plan_id.map(|id| id.as_u32()),
         wall_time_ms: (m.wall_time_ns as f64) / 1_000_000.0,
         output_schedule: m.output_schedule.as_ref().map(|t| {
             Box::new(OutputScheduleDto {

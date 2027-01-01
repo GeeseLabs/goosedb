@@ -536,7 +536,7 @@ fn local_flow_sampler_emits_per_thread_heat_with_active_ops_and_pool_propagation
     .unwrap();
     let reg = sampler.registry();
     let metrics = OperatorMetrics::new_arc();
-    reg.register_plan(&plan, &metrics);
+    reg.register_plan(goose_ir::PlanId::new(0), &metrics);
     {
         let _op = enter_op(&metrics);
         // Fan out across the host MorselThreadPool so worker threads inherit flow_op="n0".

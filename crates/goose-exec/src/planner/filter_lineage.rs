@@ -425,7 +425,6 @@ pub fn probe_columns<'a>(
 /// Recognized `Filter(NOT(marker), HashJoin(LeftMarkIn))` shape whose mark can be
 /// fused into a probe-side membership selection.
 pub(crate) struct FusedNotInPlan<'a> {
-    pub(crate) plan: &'a PhysicalPlan,
     pub(crate) left: &'a PhysicalPlan,
     pub(crate) right: &'a PhysicalPlan,
     pub(crate) probe: usize,
@@ -479,7 +478,6 @@ impl<'a> FusedNotInPlan<'a> {
             return None;
         }
         Some(Self {
-            plan,
             left,
             right,
             probe,

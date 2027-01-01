@@ -125,6 +125,7 @@ pub fn execute_physical_plan(
         MemoryPool::for_execution(ctx.memory_pool.as_ref(), ctx.config.memory_limit_bytes);
     let mut flow = LocalFlowScope::start(plan, ctx, &memory_pool, true);
     let ctx = ExecutionContext {
+        position: Some(crate::metrics::position::Position::root(plan)),
         cte_results: Some(&cache),
         memory_pool: Some(Arc::clone(&memory_pool)),
         flow_registry: flow.registry(),
@@ -184,7 +185,11 @@ pub fn execute_streaming_stage(
 ) -> exn::Result<ExecutionProfileNode, ExecError> {
     let host = ctx.resolve_or_build_host();
     let _query = crate::pool::MorselThreadPool::enter_query_for_host(&host, &ctx.config.tenant);
-    execute_streaming_stage_inner(plan, ctx, stream).map_err(|err| spill_guidance(err, ctx))
+    let root = ExecutionContext {
+        position: Some(crate::metrics::position::Position::root(plan)),
+        ..ctx.clone()
+    };
+    execute_streaming_stage_inner(plan, &root, stream).map_err(|err| spill_guidance(err, ctx))
 }
 
 fn execute_streaming_stage_inner(
@@ -193,7 +198,9 @@ fn execute_streaming_stage_inner(
     stream: &dyn StageShuffleSink,
 ) -> exn::Result<ExecutionProfileNode, ExecError> {
     if let PhysicalPlan::OrderedProducer { input } = plan {
-        return with_ordered_producer(ctx, |ctx| execute_streaming_stage_inner(input, ctx, stream));
+        return with_ordered_producer(&ctx.child(0), |ctx| {
+            execute_streaming_stage_inner(input, ctx, stream)
+        });
     }
     let cache = CteResults::default();
     let memory_pool =
@@ -335,7 +342,7 @@ fn execute_window(
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
     let metrics = OperatorMetrics::new_arc();
-    ctx.register_flow_plan(plan, &metrics);
+    ctx.register_operator(&metrics);
     let ctx = &ctx.for_operator(&metrics);
     let pipe = run_streaming_pipeline(
         input,
@@ -343,7 +350,7 @@ fn execute_window(
             Arc::clone(&metrics),
             window::RankPrefix::new(window_exprs, partition_limit),
         ),
-        ctx,
+        &ctx.child(0),
     )?;
     let GlobalSinkResult::Batches(batches) = pipe.sink_result else {
         return Err(ExecError::internal("Window input did not produce batches").into());
@@ -391,7 +398,6 @@ fn execute_window(
 }
 
 fn execute_cte_ref(
-    plan: &PhysicalPlan,
     id: u64,
     schema: &Schema,
     ctx: &ExecutionContext<'_>,
@@ -403,7 +409,7 @@ fn execute_cte_ref(
     let cell = cache.results.lock().entry(id).or_default().clone();
     let mut children = Vec::new();
     let metrics = OperatorMetrics::new_arc();
-    ctx.register_flow_plan(plan, &metrics);
+    ctx.register_operator(&metrics);
     let ctx = &ctx.for_operator(&metrics);
     let batches = cell
         .rows
@@ -411,8 +417,15 @@ fn execute_cte_ref(
             let def = cache.defs.lock().get(&id).cloned();
             let def =
                 def.ok_or_else(|| ExecError::internal(format!("Missing CTE definition {id}")))?;
-            let (stream, profile) =
-                execute_node_stream(&def, ctx, sink_summary).map_err(|error| (*error).clone())?;
+            let (stream, profile) = execute_node_stream(
+                &def,
+                &ExecutionContext {
+                    position: cell.position.clone(),
+                    ..ctx.clone()
+                },
+                sink_summary,
+            )
+            .map_err(|error| (*error).clone())?;
             let start = ProfileStart::now();
             let buffer = SpillableBatchBuffer::new(
                 ctx.memory_pool.clone(),
@@ -534,15 +547,15 @@ fn execute_cascading_rollup(
                 needed_output_cols: None,
                 positional_input: None,
             },
-            ctx,
+            &ctx.child(0),
         )?,
         _ => {
-            let (s, p) = execute_node_stream(input, ctx, sink_summary)?;
+            let (s, p) = execute_node_stream(input, &ctx.child(0), sink_summary)?;
             (s, p, Vec::new())
         }
     };
     let metrics = OperatorMetrics::new_arc();
-    ctx.register_flow_plan(plan, &metrics);
+    ctx.register_operator(&metrics);
     let ctx = &ctx.for_operator(&metrics);
     let _flow_op = crate::flow::enter_op(&metrics);
     let start = ProfileStart::now();
@@ -678,9 +691,9 @@ fn execute_distinct(
 ) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
     let schema = input.schema();
     let (rows, mut profile) = if schema.fields.is_empty() {
-        let (source, mut steps) = decompose_pipeline(input, ctx, vec![])?;
+        let (source, mut steps) = decompose_pipeline(input, &ctx.child(0), vec![])?;
         let metrics = OperatorMetrics::new_arc();
-        ctx.register_flow_plan(plan, &metrics);
+        ctx.register_operator(&metrics);
         steps.push(StreamStep::Limit {
             ordered_input: false,
             op: LimitOp::new(0, Some(1), metrics),
@@ -731,14 +744,14 @@ impl RootBatches {
     ) -> exn::Result<Self, ExecError> {
         if let PhysicalPlan::Sort { input, exprs } = plan {
             if input.ordered_on(exprs) {
-                return open_ordered_sort_bypass(input, ctx, summary);
+                return open_ordered_sort_bypass(input, &ctx.child(0), summary);
             }
             let metrics = OperatorMetrics::new_arc();
-            ctx.register_flow_plan(plan, &metrics);
+            ctx.register_operator(&metrics);
             let (rows, profile) = run_sort(
                 input,
                 exprs,
-                &ctx.for_operator(&metrics),
+                &ctx.for_operator(&metrics).child(0),
                 SortOutput::Pull,
                 false,
                 0..usize::MAX,
@@ -807,7 +820,6 @@ fn configure_sink_writer(
 }
 
 fn execute_sink_node(
-    plan: &PhysicalPlan,
     input: &PhysicalPlan,
     spec: &SinkSpec,
     ctx: &ExecutionContext<'_>,
@@ -826,7 +838,7 @@ fn execute_sink_node(
     let input_schema = Arc::new(input.schema());
     let spec_arc = Arc::new(spec.clone());
     let metrics = OperatorMetrics::new_arc();
-    ctx.register_flow_plan(plan, &metrics);
+    ctx.register_operator(&metrics);
     let worker_id = ctx.worker_shard.map_or(0, |(w, _)| w);
     let is_staged = ctx.staged_sink.is_some();
     if !is_staged {
@@ -871,7 +883,7 @@ fn execute_sink_node(
             shared_writer,
             metrics: Arc::clone(&metrics),
         },
-        ctx,
+        &ctx.child(0),
     )?;
     let GlobalSinkResult::SinkOutcomes(outcomes) = pipe_res.sink_result else {
         unreachable!()
@@ -981,9 +993,9 @@ pub(crate) fn execute_node_stream(
 ) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
     ctx.check_cancelled()?;
     match plan {
-        PhysicalPlan::OrderedProducer { input } => {
-            with_ordered_producer(ctx, |ctx| execute_node_stream(input, ctx, sink_summary))
-        }
+        PhysicalPlan::OrderedProducer { input } => with_ordered_producer(&ctx.child(0), |ctx| {
+            execute_node_stream(input, ctx, sink_summary)
+        }),
         PhysicalPlan::HashJoin { join_type, .. } if join_type.appends_subquery_value() => {
             subquery_join::execute_subquery_join(plan, ctx, sink_summary)
         }
@@ -1006,15 +1018,10 @@ pub(crate) fn execute_node_stream(
             let cache = ctx
                 .cte_results
                 .ok_or_else(|| ExecError::internal("Missing query-scoped CTE cache"))?;
-            execute_node_stream(
-                cache.register_root_ctes(plan, ctx.flow_registry.as_deref()),
-                ctx,
-                sink_summary,
-            )
+            let (body, ctx) = cache.register_root_ctes(plan, ctx);
+            execute_node_stream(body, &ctx, sink_summary)
         }
-        PhysicalPlan::CteRef { id, schema, .. } => {
-            execute_cte_ref(plan, *id, schema, ctx, sink_summary)
-        }
+        PhysicalPlan::CteRef { id, schema, .. } => execute_cte_ref(*id, schema, ctx, sink_summary),
         PhysicalPlan::RecursiveUnion { .. } => recursive_union::execute(plan, ctx, sink_summary),
         PhysicalPlan::Limit { input, skip, fetch } if ordered_range(plan) => {
             let end = fetch.map(|n| skip.saturating_add(n));
@@ -1022,7 +1029,15 @@ pub(crate) fn execute_node_stream(
                 PhysicalPlan::Sort {
                     input: sort_in,
                     exprs,
-                } => execute_ordered_sort(Some(input), sort_in, exprs, ctx, false, *skip, end)?,
+                } => execute_ordered_sort(
+                    Some(input),
+                    sort_in,
+                    exprs,
+                    &ctx.child(0),
+                    false,
+                    *skip,
+                    end,
+                )?,
                 PhysicalPlan::TopN {
                     input: topn_in,
                     exprs,
@@ -1033,12 +1048,12 @@ pub(crate) fn execute_node_stream(
                     exprs,
                     (*top).min(end.unwrap_or(usize::MAX)),
                     *skip,
-                    ctx,
+                    &ctx.child(0),
                 )?,
                 _ => unreachable!(),
             };
             let metrics = OperatorMetrics::new_arc();
-            ctx.register_flow_plan(plan, &metrics);
+            ctx.register_operator(&metrics);
             metrics.add_rows_out(out.num_rows() as u64);
             metrics.add_batches_out(out.num_batches() as u64);
             Ok((
@@ -1136,10 +1151,10 @@ pub(crate) fn execute_node_stream(
             partitioning,
         } => {
             let metrics = OperatorMetrics::new_arc();
-            ctx.register_flow_plan(plan, &metrics);
+            ctx.register_operator(&metrics);
             let ctx = &ctx.for_operator(&metrics);
             let t0 = ProfileStart::now();
-            let (in_batches, child_prof) = execute_node_stream(input, ctx, sink_summary)?;
+            let (in_batches, child_prof) = execute_node_stream(input, &ctx.child(0), sink_summary)?;
             let rr = AtomicUsize::new(0);
             let mut out = SpillableBatchBuffer::new(
                 ctx.memory_pool.clone(),
@@ -1176,7 +1191,7 @@ pub(crate) fn execute_node_stream(
             ))
         }
         PhysicalPlan::Sink { input, spec } => {
-            let (batches, profile) = execute_sink_node(plan, input, spec, ctx, sink_summary)?;
+            let (batches, profile) = execute_sink_node(input, spec, ctx, sink_summary)?;
             buffer_profiled_batches(batches, profile, ctx, "SinkOutput")
         }
     }

@@ -398,7 +398,7 @@ impl FusedAggPlan {
 /// Computes the output schema of `source`, returning `None` if unavailable.
 pub(crate) fn pipeline_source_schema(source: &PipelineSource<'_>) -> Option<Schema> {
     match source {
-        PipelineSource::Union(_, schema, _) => Some(schema.as_ref().clone()),
+        PipelineSource::Union(_, schema, ..) => Some(schema.as_ref().clone()),
         PipelineSource::Grace { source, .. } => Some(source.output_schema.as_ref().clone()),
         PipelineSource::Table { output_schema, .. }
         | PipelineSource::ExchangeStream { output_schema, .. } => {

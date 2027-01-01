@@ -30,7 +30,7 @@ use crate::metrics::ProfileOperatorKind;
 use crate::metrics::cardinality::q_error;
 
 pub(crate) type Estimates<'a> = HashMap<
-    *const ExecutionProfileNode,
+    goose_ir::PlanId,
     (
         Option<Estimate<f64>>,
         Option<&'a str>,
@@ -107,7 +107,7 @@ pub fn build(
             profile,
             estimates,
             verbose,
-            next_id: 1,
+            numbering: super::position::Numbering::new(profile),
             scans,
             stages: HashSet::new(),
             labels,
@@ -153,7 +153,7 @@ struct Tree<'a, 'b> {
     profile: &'a ExecutionProfile,
     estimates: &'a Estimates<'a>,
     verbose: bool,
-    next_id: usize,
+    numbering: super::position::Numbering,
     scans: &'b mut HashMap<String, Option<usize>>,
     stages: HashSet<u64>,
     labels: Option<CteLabels>,
@@ -195,19 +195,15 @@ impl Tree<'_, '_> {
     #[stacksafe::stacksafe]
     fn node(&mut self, node: &ExecutionProfileNode) -> ExplainNode {
         let m = &node.metrics;
-        let id = self.next_id;
-        self.next_id += 1;
+        let plan_id = self.numbering.identify(node);
+        let id = plan_id.as_usize();
         if let (true, ProfileOperatorKind::Scan { table_name }) = (self.verbose, &node.kind) {
             self.scans
                 .entry(table_name.clone())
                 .and_modify(|id| *id = None)
                 .or_insert(Some(id));
         }
-        let (estimate, detail, planned) = self
-            .estimates
-            .get(&std::ptr::from_ref(node))
-            .copied()
-            .unwrap_or_default();
+        let (estimate, detail, planned) = self.estimates.get(&plan_id).copied().unwrap_or_default();
         let mut result = match (&self.labels, &node.kind) {
             (Some(labels), ProfileOperatorKind::CteScan { id: Some(cte) }) => {
                 ExplainNode::new("CteScan").attr("cte", labels.label(*cte))
@@ -218,6 +214,7 @@ impl Tree<'_, '_> {
             _ => ExplainNode::new(&node.operator),
         }
         .attr("id", id)
+        .optional("plan_id", m.plan_id)
         .optional("detail", detail);
         result.metric("rows_in", m.rows_in);
         result.metric("active_reserved_bytes", m.active_reserved_bytes);

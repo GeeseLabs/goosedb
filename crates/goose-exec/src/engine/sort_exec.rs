@@ -71,10 +71,12 @@ pub(crate) fn execute_ordered_sort(
         SortOutput::Buffer
     };
     let metrics = OperatorMetrics::new_arc();
-    if let Some(plan) = plan {
-        ctx.register_flow_plan(plan, &metrics);
+    let mut child = ctx.for_operator(&metrics);
+    if plan.is_some() {
+        ctx.register_operator(&metrics);
+        child = child.child(0);
     }
-    let ctx = &ctx.for_operator(&metrics);
+    let ctx = &child;
     run_sort(
         input,
         exprs,
@@ -177,8 +179,8 @@ pub(crate) fn execute_ordered_topn(
         return execute_ordered_sort(Some(plan), input, exprs, ctx, false, skip, Some(fetch));
     }
     let metrics = OperatorMetrics::new_arc();
-    ctx.register_flow_plan(plan, &metrics);
-    let ctx = &ctx.for_operator(&metrics);
+    ctx.register_operator(&metrics);
+    let ctx = &ctx.for_operator(&metrics).child(0);
     let programs = SortPrograms::new(Arc::new(exprs.to_vec()));
     let schema = Arc::new(input.schema());
     let cutoff = crate::operators::sort::TopNCutoff::new(exprs, fetch, ctx.memory_pool.clone());

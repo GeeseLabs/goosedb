@@ -40,6 +40,7 @@ use crate::engine::pipeline::join_filters::sibling_filters;
 use crate::engine::pipeline::plan_is_simple_single_stage;
 use crate::engine::pipeline::scheduling::run_driver_tasks;
 use crate::engine::steps::PipelineSource;
+use crate::engine::steps::SpineStep;
 use crate::engine::steps::StreamStep;
 use crate::error::ExecError;
 use crate::operators::hash_join::RF_MAX_SELECTIVITY;
@@ -79,7 +80,7 @@ pub(crate) fn decompose_for_sink<'plan>(
 ) -> exn::Result<(PipelineSource<'plan>, Vec<StreamStep>), ExecError> {
     let mut plan = plan;
     let mut rev_nodes: Vec<&PhysicalPlan> = Vec::new();
-    let mut rev_set_ops: Vec<Option<Box<crate::engine::set_op_dedup::SetOpDedup>>> = Vec::new();
+    let mut rev_steps: Vec<SpineStep> = Vec::new();
     let mut preserved_build = None;
     let mut sorted_join = None;
     let mut crossed_mark = false;
@@ -147,18 +148,19 @@ pub(crate) fn decompose_for_sink<'plan>(
             // Keep the subquery mark on its original side of materialization.
             crossed_mark = true;
             rev_nodes.push(plan);
-            rev_set_ops.push(None);
+            rev_steps.push(SpineStep::Membership);
             plan = spec.left;
             continue;
         }
-        if runtime_filters.is_empty()
+        if matches!(plan, PhysicalPlan::HashAgg { .. })
+            && runtime_filters.is_empty()
             && !crossed_mark
             && !set_op_dedup_needs_empty_probe_guard(plan, ctx.catalog)
             && let Some((left_plan, fused)) =
-                crate::engine::set_op_dedup::SetOpDedup::try_build(plan, ctx)?
+                crate::engine::set_op_dedup::SetOpDedup::try_build(plan, &ctx.spine(&rev_steps)(0))?
         {
             rev_nodes.push(plan);
-            rev_set_ops.push(Some(Box::new(fused)));
+            rev_steps.push(SpineStep::SetOp(Box::new(fused)));
             plan = left_plan;
             continue;
         }
@@ -167,7 +169,7 @@ pub(crate) fn decompose_for_sink<'plan>(
                 if crate::engine::steps::streams_row_numbers(plan) =>
             {
                 rev_nodes.push(plan);
-                rev_set_ops.push(None);
+                rev_steps.push(SpineStep::Single);
                 plan = input;
             }
             PhysicalPlan::Filter { input, .. }
@@ -176,7 +178,7 @@ pub(crate) fn decompose_for_sink<'plan>(
             | PhysicalPlan::Project { input, .. }
             | PhysicalPlan::Limit { input, .. } => {
                 rev_nodes.push(plan);
-                rev_set_ops.push(None);
+                rev_steps.push(SpineStep::Single);
                 plan = input;
             }
             PhysicalPlan::HashJoin {
@@ -209,7 +211,7 @@ pub(crate) fn decompose_for_sink<'plan>(
                     break;
                 }
                 rev_nodes.push(plan);
-                rev_set_ops.push(None);
+                rev_steps.push(SpineStep::Single);
                 plan = left;
             }
             _ => break,
@@ -217,14 +219,14 @@ pub(crate) fn decompose_for_sink<'plan>(
     }
 
     rev_nodes.reverse();
-    rev_set_ops.reverse();
+    rev_steps.reverse();
 
     let mut guards = SpineGuardState::default();
     if preserved_build.is_none()
         && let Some(early) = guards.evaluate_initial_guards(
             plan,
             &mut rev_nodes,
-            &mut rev_set_ops,
+            &mut rev_steps,
             &runtime_filters,
             ctx,
         )?
@@ -265,7 +267,7 @@ pub(crate) fn decompose_for_sink<'plan>(
             DeferredBuildCtx {
                 leaf: plan,
                 rev_nodes: &mut rev_nodes,
-                rev_set_ops: &mut rev_set_ops,
+                rev_steps: &mut rev_steps,
                 built_joins: &mut built_joins,
                 join_specs: &mut join_specs,
                 grouped: &mut grouped,
@@ -279,6 +281,7 @@ pub(crate) fn decompose_for_sink<'plan>(
         return Ok((early, vec![]));
     }
 
+    let position = ctx.spine(&rev_steps);
     let build_morsel_size = ctx.config.morsel_size as u64;
     let mut small_joins: Vec<&filter_lineage::JoinFilterSpec> = Vec::new();
     let mut large_joins: Vec<&filter_lineage::JoinFilterSpec> = Vec::new();
@@ -318,7 +321,7 @@ pub(crate) fn decompose_for_sink<'plan>(
                     scan_table_source,
                     filters,
                     !keep_keys_for_preceding(&rev_nodes, spec.rev_idx, ctx),
-                    ctx,
+                    &position(spec.rev_idx + 1),
                 )
             },
         )?;
@@ -354,7 +357,7 @@ pub(crate) fn decompose_for_sink<'plan>(
             scan_table_source,
             filters,
             !keep_keys_for_preceding(&rev_nodes, spec.rev_idx, ctx),
-            ctx,
+            &position(spec.rev_idx + 1),
         )
     };
     let mut preceding_rf_used = vec![false; rev_nodes.len()];
@@ -434,7 +437,7 @@ pub(crate) fn decompose_for_sink<'plan>(
             materialized: guards.pre_materialized_source.take(),
             grouped,
             nodes: rev_nodes,
-            set_ops: rev_set_ops,
+            planned: rev_steps,
             joins: built_joins,
             preceding_rf_used,
         },

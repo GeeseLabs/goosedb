@@ -649,10 +649,13 @@ fn stream_plan_into_sink(
         let started = ProfileStart::now();
         let union_sink = sink.with_schema_if_unset(Arc::new(schema.clone()));
         let mut children = Vec::with_capacity(inputs.len());
-        let mut metrics = MetricsSnapshot::default();
-        for input in inputs {
+        let mut metrics = MetricsSnapshot {
+            plan_id: ctx.position.as_ref().map(|p| p.id),
+            ..Default::default()
+        };
+        for (i, input) in inputs.iter().enumerate() {
             ctx.check_cancelled()?;
-            let child = stream_plan_into_sink(input, &union_sink, ctx, summary)?;
+            let child = stream_plan_into_sink(input, &union_sink, &ctx.child(i), summary)?;
             metrics.rows_out = metrics.rows_out.saturating_add(child.metrics.rows_out);
             metrics.batches_out = metrics
                 .batches_out
@@ -701,6 +704,7 @@ pub fn execute_to_output(
     // The output sink and every check derived from this context share one flag.
     let cancelled = ctx.shared_cancelled().unwrap_or_default();
     let ctx = ExecutionContext {
+        position: Some(crate::metrics::position::Position::root(plan)),
         cte_results: Some(&cache),
         memory_pool: Some(pool.clone()),
         flow_registry: flow.registry(),
@@ -709,7 +713,7 @@ pub fn execute_to_output(
     };
     let sink = PhysicalPullSink::for_output(output.clone(), pool.clone(), cancelled);
     let mut summary = None;
-    let body = cache.register_root_ctes(plan, ctx.flow_registry.as_deref());
+    let (body, ctx) = cache.register_root_ctes(plan, &ctx);
     let node = stream_plan_into_sink(body, &sink, &ctx, &mut summary)
         .map_err(|e| crate::engine::spill_guidance(e, &ctx))?;
     // Drivers stop early once the output cancels the query; that is not a full result.
@@ -835,12 +839,11 @@ impl LocalStreamContext {
                 .as_ref()
                 .map(crate::flow::FlowSampler::registry);
             let exec_ctx = ExecutionContext {
+                position: Some(crate::metrics::position::Position::root(plan)),
                 flow_registry,
                 ..ctx.clone()
             };
-            let body = self
-                .ctes
-                .register_root_ctes(plan, exec_ctx.flow_registry.as_deref());
+            let (body, exec_ctx) = self.ctes.register_root_ctes(plan, &exec_ctx);
             let node = stream_plan_into_sink(body, sink, &exec_ctx, &mut summary)?;
             let profile = finish_physical_profile(started, node, summary, &exec_ctx, &sink.pool);
             if let Some(sampler) = &mut flow_sampler {
@@ -947,12 +950,11 @@ impl LocalStreamContext {
                             .as_ref()
                             .map(crate::flow::FlowSampler::registry);
                         let exec_ctx = ExecutionContext {
+                            position: Some(crate::metrics::position::Position::root(&plan)),
                             flow_registry,
                             ..ctx.clone()
                         };
-                        let body = self
-                            .ctes
-                            .register_root_ctes(&plan, exec_ctx.flow_registry.as_deref());
+                        let (body, exec_ctx) = self.ctes.register_root_ctes(&plan, &exec_ctx);
                         let result = RootBatches::open(body, &exec_ctx, &mut summary)?;
                         output = Some((result, summary, started));
                     }

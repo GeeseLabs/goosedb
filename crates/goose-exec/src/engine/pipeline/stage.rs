@@ -77,7 +77,7 @@ pub(crate) fn seal_pipeline_output<'plan>(
 ) -> exn::Result<PipelineSource<'plan>, ExecError> {
     let schema = match &source {
         PipelineSource::Grace { source, .. } => &source.output_schema,
-        PipelineSource::Union(_, schema, _) => schema,
+        PipelineSource::Union(_, schema, ..) => schema,
         _ => return Ok(source),
     };
     if ctx
@@ -342,7 +342,14 @@ pub(crate) fn run_decomposed_pipeline_in_stage(
         prepare_driver_source(source)?;
 
     let mut sinks = match driver_plan {
-        DriverSourcePlan::Union(inputs, schema, filters) => {
+        DriverSourcePlan::Union(inputs, schema, filters, id) => {
+            let mut union = ctx.clone();
+            union.position = union.position.zip(id).map(|(mut position, id)| {
+                position.id = id;
+                position
+            });
+            let ctx = &union;
+            ctx.register_operator(&source_metrics);
             let drivers = if ordered { 1 } else { num_drivers };
             // Child pipelines reuse the same downstream driver states. Empty
             // branches require no extra hash tables, sort buffers or sink writers.
@@ -441,7 +448,10 @@ pub(crate) fn run_decomposed_pipeline_in_stage(
                             ordered: false,
                         };
                         let routed = filter_lineage::union_filters(input, &schema, &filters);
-                        Ok(run_pipeline_with_filters(input, branch, ctx, routed)?.profile)
+                        Ok(
+                            run_pipeline_with_filters(input, branch, &ctx.child(idx), routed)?
+                                .profile,
+                        )
                     },
                 )?
             } else {
@@ -463,7 +473,9 @@ pub(crate) fn run_decomposed_pipeline_in_stage(
                         ordered: drivers == 1,
                     };
                     let routed = filter_lineage::union_filters(input, &schema, &filters);
-                    children.push(run_pipeline_with_filters(input, branch, ctx, routed)?.profile);
+                    children.push(
+                        run_pipeline_with_filters(input, branch, &ctx.child(idx), routed)?.profile,
+                    );
                     if can_flush
                         && let Some(next) = inputs.get(idx + 1)
                         && crate::engine::pipeline::union::should_flush_before(next, drivers, ctx)

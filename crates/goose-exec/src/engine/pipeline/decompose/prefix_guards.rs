@@ -39,6 +39,7 @@ use crate::engine::pipeline::join_filters::sibling_filters;
 use crate::engine::pipeline::stage::run_decomposed_pipeline_in_stage;
 use crate::engine::steps::GlobalSinkResult;
 use crate::engine::steps::PipelineSource;
+use crate::engine::steps::SpineStep;
 use crate::engine::steps::StreamStep;
 use crate::error::ExecError;
 use crate::metrics::ExecutionProfileNode;
@@ -60,7 +61,7 @@ pub(crate) struct SpineGuardState<'plan> {
 pub(crate) struct DeferredBuildCtx<'a, 'cat, 'plan> {
     pub(crate) leaf: &'plan PhysicalPlan,
     pub(crate) rev_nodes: &'a mut Vec<&'plan PhysicalPlan>,
-    pub(crate) rev_set_ops: &'a mut Vec<Option<Box<crate::engine::set_op_dedup::SetOpDedup>>>,
+    pub(crate) rev_steps: &'a mut Vec<SpineStep>,
     pub(crate) built_joins: &'a mut Vec<Option<BuiltJoin>>,
     pub(crate) join_specs: &'a mut Vec<filter_lineage::JoinFilterSpec>,
     pub(crate) grouped: &'a mut Option<filter_lineage::GroupedColumns>,
@@ -87,7 +88,7 @@ impl<'plan> SpineGuardState<'plan> {
         &mut self,
         leaf: &'plan PhysicalPlan,
         rev_nodes: &mut Vec<&'plan PhysicalPlan>,
-        rev_set_ops: &mut Vec<Option<Box<crate::engine::set_op_dedup::SetOpDedup>>>,
+        rev_steps: &mut Vec<SpineStep>,
         runtime_filters: &[RuntimeFilter],
         ctx: &ExecutionContext<'_>,
     ) -> exn::Result<Option<PipelineSource<'plan>>, ExecError> {
@@ -95,8 +96,8 @@ impl<'plan> SpineGuardState<'plan> {
         // empty_scan` above a fallible left subtree) BEFORE running lower `Limit(1, left_k)`
         // probes so an empty upper build short-circuits before any lower fallible probe can run.
         let mut upper_empty_right: Option<(usize, ExecutionProfileNode)> = None;
-        for (hi, (node, fused)) in rev_nodes.iter().zip(&*rev_set_ops).enumerate().rev() {
-            if fused.is_some() {
+        for (hi, (node, fused)) in rev_nodes.iter().zip(&*rev_steps).enumerate().rev() {
+            if fused.is_set_op() {
                 continue;
             }
             let PhysicalPlan::HashJoin {
@@ -153,7 +154,7 @@ impl<'plan> SpineGuardState<'plan> {
         }
         self.deferred_boundaries.reverse();
         if let Some((hi, empty_profile)) = upper_empty_right {
-            let empty_end = empty_run_end(rev_nodes, rev_set_ops, hi + 1);
+            let empty_end = empty_run_end(rev_nodes, rev_steps, hi + 1);
             let empty_schema = rev_nodes[empty_end - 1].schema();
             let mut empty_source = PipelineSource::replay(
                 crate::spill_buffer::BatchStream::default(),
@@ -169,7 +170,7 @@ impl<'plan> SpineGuardState<'plan> {
                 return Ok(Some(empty_source));
             }
             rev_nodes.drain(..empty_end);
-            rev_set_ops.drain(..empty_end);
+            rev_steps.drain(..empty_end);
             shift_boundaries(&mut self.deferred_boundaries, empty_end);
             self.pre_materialized_source = Some(empty_source);
         }
@@ -177,8 +178,8 @@ impl<'plan> SpineGuardState<'plan> {
         let mut empty_probe: Option<(usize, ExecutionProfileNode)> = None;
         let mut materialized_prefix: Option<(usize, PipelineSource<'plan>)> = None;
         let max_deferred = self.deferred_boundaries.last().copied().unwrap_or(0);
-        for (join_idx, (node, fused)) in rev_nodes.iter().zip(&*rev_set_ops).enumerate() {
-            if fused.is_some() {
+        for (join_idx, (node, fused)) in rev_nodes.iter().zip(&*rev_steps).enumerate() {
+            if fused.is_set_op() {
                 continue;
             }
             let Some(left_k) = left_input_guarding_fallible_right(node, ctx.cte_results) else {
@@ -234,7 +235,7 @@ impl<'plan> SpineGuardState<'plan> {
             }
         }
         if let Some((join_idx, empty_profile)) = empty_probe {
-            let empty_end = empty_run_end(rev_nodes, rev_set_ops, join_idx);
+            let empty_end = empty_run_end(rev_nodes, rev_steps, join_idx);
             let empty_schema = rev_nodes[empty_end - 1].schema();
             let mut empty_source = PipelineSource::replay(
                 crate::spill_buffer::BatchStream::default(),
@@ -250,13 +251,13 @@ impl<'plan> SpineGuardState<'plan> {
                 return Ok(Some(empty_source));
             }
             rev_nodes.drain(..empty_end);
-            rev_set_ops.drain(..empty_end);
+            rev_steps.drain(..empty_end);
             shift_boundaries(&mut self.deferred_boundaries, empty_end);
             self.pre_materialized_source = Some(empty_source);
         } else if let Some((drain_upto, source)) = materialized_prefix {
             if drain_upto > 0 {
                 rev_nodes.drain(..drain_upto);
-                rev_set_ops.drain(..drain_upto);
+                rev_steps.drain(..drain_upto);
                 shift_boundaries(&mut self.deferred_boundaries, drain_upto);
             }
             // Continue evaluating any higher fallible join guards over the replayed volatile
@@ -274,7 +275,7 @@ impl<'plan> SpineGuardState<'plan> {
                 leaf,
                 &mut prefix_source,
                 rev_nodes,
-                rev_set_ops,
+                rev_steps,
                 None,
                 None,
                 (prefix_limit, !self.deferred_boundaries.is_empty()),
@@ -299,13 +300,14 @@ impl<'plan> SpineGuardState<'plan> {
         let DeferredBuildCtx {
             leaf,
             rev_nodes,
-            rev_set_ops,
+            rev_steps,
             built_joins,
             join_specs,
             grouped,
             scan_proj_schema,
             scan_table_source,
         } = dctx;
+        let position = ctx.spine(rev_steps);
         let has_deferred = !self.deferred_boundaries.is_empty();
         let max_deferred = self.deferred_boundaries.last().copied().unwrap_or(0);
         let mut upper_empty_build: Option<(usize, usize)> = None;
@@ -356,7 +358,7 @@ impl<'plan> SpineGuardState<'plan> {
                 prebuild_table_source,
                 filters,
                 !keep_keys_for_preceding(rev_nodes, spec.rev_idx, ctx),
-                ctx,
+                &position(spec.rev_idx + 1),
             )?;
             let is_empty = empty_build_short_circuits_left(
                 rev_nodes[spec.rev_idx],
@@ -365,7 +367,7 @@ impl<'plan> SpineGuardState<'plan> {
             );
             built_joins[spec.rev_idx] = Some(built);
             if is_empty {
-                let empty_end = empty_run_end(rev_nodes, rev_set_ops, spec.rev_idx + 1);
+                let empty_end = empty_run_end(rev_nodes, rev_steps, spec.rev_idx + 1);
                 upper_empty_build = Some((spec.rev_idx, empty_end));
                 break;
             }
@@ -399,7 +401,7 @@ impl<'plan> SpineGuardState<'plan> {
                 return Ok(Some(empty_source));
             }
             rev_nodes.drain(..empty_end);
-            rev_set_ops.drain(..empty_end);
+            rev_steps.drain(..empty_end);
             built_joins.drain(..empty_end);
             join_specs.retain(|spec| spec.rev_idx >= empty_end);
             for spec in join_specs.iter_mut() {
@@ -427,7 +429,7 @@ impl<'plan> SpineGuardState<'plan> {
                     leaf,
                     &mut cur_source,
                     rev_nodes,
-                    rev_set_ops,
+                    rev_steps,
                     Some(built_joins),
                     Some(join_specs),
                     (full_limit, false),
@@ -445,8 +447,8 @@ impl<'plan> SpineGuardState<'plan> {
             } else {
                 let mut deferred_empty: Option<(usize, ExecutionProfileNode)> = None;
                 let mut deferred_materialized: Option<(usize, PipelineSource<'plan>)> = None;
-                for (join_idx, (node, fused)) in rev_nodes.iter().zip(&*rev_set_ops).enumerate() {
-                    if join_idx >= max_deferred || fused.is_some() {
+                for (join_idx, (node, fused)) in rev_nodes.iter().zip(&*rev_steps).enumerate() {
+                    if join_idx >= max_deferred || fused.is_set_op() {
                         continue;
                     }
                     let Some(left_k) = left_input_guarding_fallible_right(node, ctx.cte_results)
@@ -502,7 +504,7 @@ impl<'plan> SpineGuardState<'plan> {
                     break;
                 }
                 if let Some((join_idx, empty_profile)) = deferred_empty {
-                    let empty_end = empty_run_end(rev_nodes, rev_set_ops, join_idx);
+                    let empty_end = empty_run_end(rev_nodes, rev_steps, join_idx);
                     let empty_schema = rev_nodes[empty_end - 1].schema();
                     let mut empty_source = PipelineSource::replay(
                         crate::spill_buffer::BatchStream::default(),
@@ -518,7 +520,7 @@ impl<'plan> SpineGuardState<'plan> {
                         return Ok(Some(empty_source));
                     }
                     rev_nodes.drain(..empty_end);
-                    rev_set_ops.drain(..empty_end);
+                    rev_steps.drain(..empty_end);
                     built_joins.drain(..empty_end);
                     join_specs.retain(|spec| spec.rev_idx >= empty_end);
                     for spec in join_specs.iter_mut() {
@@ -531,7 +533,7 @@ impl<'plan> SpineGuardState<'plan> {
                 } else if let Some((drain_upto, source)) = deferred_materialized {
                     if drain_upto > 0 {
                         rev_nodes.drain(..drain_upto);
-                        rev_set_ops.drain(..drain_upto);
+                        rev_steps.drain(..drain_upto);
                         built_joins.drain(..drain_upto);
                         join_specs.retain(|spec| spec.rev_idx >= drain_upto);
                         for spec in join_specs.iter_mut() {
@@ -544,7 +546,7 @@ impl<'plan> SpineGuardState<'plan> {
                         leaf,
                         &mut prefix_source,
                         rev_nodes,
-                        rev_set_ops,
+                        rev_steps,
                         Some(built_joins),
                         Some(join_specs),
                         (full_limit, false),
@@ -571,7 +573,7 @@ impl<'plan> SpineGuardState<'plan> {
         leaf: &'plan PhysicalPlan,
         source: &mut Option<PipelineSource<'plan>>,
         rev_nodes: &mut Vec<&'plan PhysicalPlan>,
-        rev_set_ops: &mut Vec<Option<Box<crate::engine::set_op_dedup::SetOpDedup>>>,
+        rev_steps: &mut Vec<SpineStep>,
         mut built_joins: Option<&mut Vec<Option<BuiltJoin>>>,
         mut join_specs: Option<&mut Vec<filter_lineage::JoinFilterSpec>>,
         (mut limit, defer_fallible_prefix): (usize, bool),
@@ -581,7 +583,7 @@ impl<'plan> SpineGuardState<'plan> {
             let bound = limit.min(rev_nodes.len());
             let start_idx = usize::from(source.is_some());
             let next_j = (start_idx..bound).find(|&j| {
-                if rev_set_ops[j].is_some() {
+                if rev_steps[j].is_set_op() {
                     return false;
                 }
                 let Some(left_k) =
@@ -595,8 +597,9 @@ impl<'plan> SpineGuardState<'plan> {
                 return Ok(None);
             };
             let prefix_nodes: Vec<&'plan PhysicalPlan> = rev_nodes.drain(..next_j).collect();
-            let prefix_set_ops: Vec<Option<Box<crate::engine::set_op_dedup::SetOpDedup>>> =
-                rev_set_ops.drain(..next_j).collect();
+            let prefix_steps: Vec<SpineStep> = rev_steps.drain(..next_j).collect();
+            let prefix_ctx = ctx.spine(rev_steps)(0);
+            let prefix_position = prefix_ctx.spine(&prefix_steps);
             let mut prefix_joins: Vec<Option<BuiltJoin>> = match built_joins.as_deref_mut() {
                 Some(joins) => joins.drain(..next_j).collect(),
                 None => (0..next_j).map(|_| None).collect(),
@@ -609,7 +612,7 @@ impl<'plan> SpineGuardState<'plan> {
             }
             limit = limit.saturating_sub(next_j);
             for k in 0..next_j {
-                if prefix_set_ops[k].is_none()
+                if !prefix_steps[k].is_set_op()
                     && prefix_joins[k].is_none()
                     && matches!(prefix_nodes[k], PhysicalPlan::HashJoin { .. })
                 {
@@ -627,7 +630,7 @@ impl<'plan> SpineGuardState<'plan> {
                         None,
                         Vec::new(),
                         true,
-                        ctx,
+                        &prefix_position(k + 1),
                     )?);
                 }
             }
@@ -645,14 +648,14 @@ impl<'plan> SpineGuardState<'plan> {
                     materialized: cur_source,
                     grouped: None,
                     nodes: prefix_nodes,
-                    set_ops: prefix_set_ops,
+                    planned: prefix_steps,
                     joins: prefix_joins,
                     preceding_rf_used: vec![false; next_j],
                 },
                 Vec::new(),
                 None,
                 false,
-                ctx,
+                &prefix_ctx,
             )?;
             let run = run_decomposed_pipeline_in_stage(
                 prefix_source,
@@ -665,7 +668,7 @@ impl<'plan> SpineGuardState<'plan> {
                 unreachable!()
             };
             if !batches.has_any_rows(&|| ctx.check_cancelled())? {
-                let empty_end = empty_run_end(rev_nodes, rev_set_ops, 0);
+                let empty_end = empty_run_end(rev_nodes, rev_steps, 0);
                 let empty_schema = rev_nodes[empty_end - 1].schema();
                 let mut empty_source = PipelineSource::replay(
                     crate::spill_buffer::BatchStream::default(),
@@ -681,7 +684,7 @@ impl<'plan> SpineGuardState<'plan> {
                     return Ok(Some(empty_source));
                 }
                 rev_nodes.drain(..empty_end);
-                rev_set_ops.drain(..empty_end);
+                rev_steps.drain(..empty_end);
                 if let Some(joins) = built_joins.as_deref_mut() {
                     joins.drain(..empty_end);
                 }

@@ -36,6 +36,7 @@ use crate::engine::recursive_union::OutputFilter;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::metrics::OperatorMetrics;
+use crate::metrics::position::Position;
 use crate::operators::subquery_join::BuildDomainFacts;
 use crate::planner::PhysicalPlan;
 use crate::spill_buffer::ReplayableBatches;
@@ -120,6 +121,7 @@ type CteResultCell = Arc<CteResult>;
 
 #[derive(Default)]
 pub(crate) struct CteResult {
+    pub(crate) position: Option<Position>,
     pub(crate) rows: std::sync::OnceLock<Result<ReplayableBatches, ExecError>>,
     pub(crate) output_filter: Option<Box<OutputFilter>>,
 }
@@ -167,6 +169,7 @@ impl CteResults {
         results.insert(
             id,
             Arc::new(CteResult {
+                position: None,
                 rows: std::sync::OnceLock::from(Ok(rows)),
                 output_filter: None,
             }),
@@ -181,35 +184,34 @@ impl CteResults {
             .map(|batches| batches.num_rows() as u64)
     }
 
-    pub(crate) fn register_root_ctes<'a>(
+    pub(crate) fn register_root_ctes<'a, 'c>(
         &self,
         mut plan: &'a PhysicalPlan,
-        flow_registry: Option<&crate::flow::FlowRegistry>,
-    ) -> &'a PhysicalPlan {
+        ctx: &ExecutionContext<'c>,
+    ) -> (&'a PhysicalPlan, ExecutionContext<'c>) {
+        let mut ctx = ctx.clone();
         if matches!(plan, PhysicalPlan::WithCtes { .. }) {
             let mut defs = self.defs.lock();
             let mut results = self.results.lock();
             while let PhysicalPlan::WithCtes { ctes, body } = plan {
-                for cte in ctes {
-                    let cloned = Arc::new(cte.plan.clone());
-                    if let Some(reg) = flow_registry {
-                        reg.register_cloned_subtree(&cte.plan, &cloned);
-                    }
-                    defs.insert(cte.id, cloned);
+                for (i, cte) in ctes.iter().enumerate() {
+                    defs.insert(cte.id, Arc::new(cte.plan.clone()));
                     // Pre-create a shared cell so child scopes (e.g. RecursiveUnion base/step)
                     // populate and reuse the exact same OnceLock upon first demand.
                     results.insert(
                         cte.id,
                         Arc::new(CteResult {
+                            position: ctx.position.as_ref().and_then(|p| p.child(i)),
                             output_filter: OutputFilter::for_cte(cte, ctes, body).map(Box::new),
                             ..Default::default()
                         }),
                     );
                 }
+                ctx = ctx.child(ctes.len());
                 plan = body;
             }
         }
-        plan
+        (plan, ctx)
     }
 }
 
@@ -268,6 +270,7 @@ impl StagedSinkContext {
 
 #[derive(Clone)]
 pub struct ExecutionContext<'a> {
+    pub(crate) position: Option<Position>,
     /// Boxed physical scan addresses distinguish occurrences, including self-joins.
     pub(crate) scan_occurrences: Option<Arc<goose_vector::ScanOccurrences>>,
     pub cancel: Option<CancelFlag<'a>>,
@@ -363,6 +366,7 @@ impl<'a> ExecutionContext<'a> {
         catalog: &'a HashMap<String, Arc<dyn TableSource>>,
     ) -> Self {
         Self {
+            position: None,
             scan_occurrences: config.scan_byte_budget.is_tracked().then(Arc::default),
             config,
             catalog,
@@ -398,19 +402,44 @@ impl<'a> ExecutionContext<'a> {
         self.flow_registry.is_some()
     }
 
-    pub(crate) fn register_flow_plan(&self, plan: &PhysicalPlan, metrics: &Arc<OperatorMetrics>) {
-        if let Some(reg) = &self.flow_registry {
-            reg.register_plan(plan, metrics);
+    /// Pipeline steps are stored leaf first. Index zero is the source,
+    /// then one position per step. Build and replay can visit steps out
+    /// of order without walking the entire prefix again for each one.
+    pub(crate) fn spine(
+        &self,
+        steps: &[crate::engine::steps::SpineStep],
+    ) -> impl Fn(usize) -> Self + use<'a> {
+        let mut positions = Vec::with_capacity(steps.len() + 1);
+        let mut cursor = self.position.clone();
+        for step in steps.iter().rev() {
+            positions.push(cursor.clone());
+            cursor = cursor.and_then(|p| p.child(0));
+            if !matches!(step, crate::engine::steps::SpineStep::Single) {
+                cursor = cursor.and_then(|p| p.child(0));
+            }
+        }
+        positions.push(cursor);
+        positions.reverse();
+        let base = self.clone();
+        move |step| Self {
+            position: positions[step].clone(),
+            ..base.clone()
         }
     }
 
-    pub(crate) fn register_flow_scan(
-        &self,
-        spec: &goose_ir::TableScanSpec,
-        metrics: &Arc<OperatorMetrics>,
-    ) {
-        if let Some(reg) = &self.flow_registry {
-            reg.register_scan(spec, metrics);
+    pub(crate) fn child(&self, index: usize) -> Self {
+        Self {
+            position: self.position.as_ref().and_then(|p| p.child(index)),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn register_operator(&self, metrics: &Arc<OperatorMetrics>) {
+        if let Some(position) = &self.position {
+            metrics.set_plan_id(position.id);
+            if let Some(reg) = &self.flow_registry {
+                reg.register_plan(position.id, metrics);
+            }
         }
     }
 

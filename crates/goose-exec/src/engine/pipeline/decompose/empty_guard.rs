@@ -21,6 +21,7 @@ use goose_ir::JoinType;
 
 use crate::engine::ExecutionContext;
 use crate::engine::pipeline::join_build::BuiltJoin;
+use crate::engine::steps::SpineStep;
 use crate::error::ExecError;
 use crate::planner::PhysicalPlan;
 use crate::planner::guards::JoinEmptySide;
@@ -35,13 +36,13 @@ use crate::planner::guards::plan_may_error;
 /// receives 0 rows.
 pub(crate) fn empty_run_end(
     rev_nodes: &[&PhysicalPlan],
-    rev_set_ops: &[Option<Box<crate::engine::set_op_dedup::SetOpDedup>>],
+    rev_steps: &[SpineStep],
     from: usize,
 ) -> usize {
-    let run = rev_nodes[from..].iter().zip(&rev_set_ops[from..]);
+    let run = rev_nodes[from..].iter().zip(&rev_steps[from..]);
     from + run
         .take_while(|(node, fused)| {
-            fused.is_some()
+            fused.is_set_op()
                 || match node {
                     PhysicalPlan::HashJoin { join_type, .. } => {
                         empty_left_means_empty_output(*join_type)

@@ -47,6 +47,7 @@ pub struct Membership {
     probe: usize,
     schema: Arc<Schema>,
     pub(crate) metrics: Arc<OperatorMetrics>,
+    pub(crate) filter_metrics: Arc<OperatorMetrics>,
     right_profile: ExecutionProfileNode,
 }
 
@@ -58,6 +59,7 @@ pub(crate) struct NotInBuildSpec<'a> {
     pub(crate) num_drivers: usize,
     pub(crate) memory_pool: Option<Arc<MemoryPool>>,
     pub(crate) metrics: Arc<OperatorMetrics>,
+    pub(crate) filter_metrics: Arc<OperatorMetrics>,
     pub(crate) fast_paths: &'a crate::FastPathSwitches,
     pub(crate) right_profile: ExecutionProfileNode,
     pub(crate) global_facts: Option<subquery_join::BuildDomainFacts>,
@@ -73,6 +75,7 @@ impl Membership {
             num_drivers,
             memory_pool,
             metrics,
+            filter_metrics,
             fast_paths,
             right_profile,
             global_facts,
@@ -113,6 +116,7 @@ impl Membership {
             probe,
             schema,
             metrics,
+            filter_metrics,
             right_profile,
         })
     }
@@ -132,7 +136,7 @@ impl Membership {
     }
 
     pub(crate) fn profile(&self, child: ExecutionProfileNode) -> ExecutionProfileNode {
-        ExecutionProfileNode {
+        let mark = ExecutionProfileNode {
             kind: Kind::HashJoin,
             operator: "HashJoinExec (NULL-aware anti membership)".into(),
             rf_meta: RfMeta {
@@ -141,6 +145,13 @@ impl Membership {
             },
             metrics: self.metrics.snapshot(),
             children: vec![child, self.right_profile.clone()],
+        };
+        ExecutionProfileNode {
+            kind: Kind::Filter,
+            operator: "FilterExec (NOT IN)".into(),
+            rf_meta: Default::default(),
+            metrics: self.filter_metrics.snapshot(),
+            children: vec![mark],
         }
     }
 }
