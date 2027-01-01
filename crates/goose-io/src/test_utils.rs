@@ -18,6 +18,7 @@
 
 mod caching_hooks;
 mod formats;
+pub mod goose_db;
 mod storage;
 
 pub use caching_hooks::auth;

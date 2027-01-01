@@ -398,8 +398,8 @@ impl TableSource for GooseTableSource {
         if self.files.iter().any(|f| f.file.is_stripe_selection()) {
             return Ok(None);
         }
-        Ok(Some(crate::stage_scan::encode_goose_stage_scan(
-            &self.stage_scan(filters)?,
+        Ok(Some(crate::stage_scan::encode_io_stage_scan(
+            &crate::stage_scan::IoStageScanPayload::Goose(self.stage_scan(filters)?),
             &[],
             self.credentials.location_policy().http,
         )?))

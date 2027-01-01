@@ -630,7 +630,7 @@ impl GooseMorselCursor {
                 let (row_off, p_rows) = self.page_row_starts[p_idx];
                 let f_start = self.morsel.stripe_row_offset + row_off as u64;
                 let f_end = f_start + p_rows as u64;
-                if del_set.range_cardinality(f_start..f_end) == p_rows as u64 {
+                if del_set.range_cardinality(f_start, f_end) == p_rows as u64 {
                     continue;
                 }
             }
@@ -729,9 +729,8 @@ impl GooseMorselCursor {
         for mut page in std::mem::take(&mut self.active_pages) {
             let (row_off, p_rows) = self.page_row_starts[page.page_idx];
             let f_start = self.morsel.stripe_row_offset + row_off as u64;
-            let mask = crate::delete_mask::RoaringDeleteMask(Arc::clone(&del_set));
             let Some(del_sel) =
-                crate::table_source::build_delete_selectivity(p_rows, f_start, &mask)
+                crate::table_source::build_delete_selectivity(p_rows, f_start, del_set.as_ref())
             else {
                 next.push(page);
                 continue;

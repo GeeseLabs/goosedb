@@ -30,6 +30,7 @@ use crate::paged::IntKind;
 use crate::paged::PageDecodeScratch;
 use crate::paged::PageEncoding;
 use crate::paged::PageEntry;
+use crate::paged::bitpack::NullHeaderRaw;
 use crate::paged::decode_alp_f32_into;
 use crate::paged::decode_alp_f32_selected_into;
 use crate::paged::decode_alp_f64_into;
@@ -41,15 +42,16 @@ use crate::paged::decode_for_i64_into;
 use crate::paged::decode_for_u64_into;
 use crate::paged::decode_i64_delta_to_vec;
 use crate::paged::decode_i64_rle_to_vec;
-use crate::paged::decode_null_header_selected_words;
-use crate::paged::decode_null_header_words;
+use crate::paged::decode_null_header_raw;
 use crate::paged::decode_pfor_into;
 use crate::paged::decode_pfor_selected_into;
-use crate::paged::decode_plain_bool_words;
 use crate::paged::decode_plain_bytes_into;
 use crate::paged::decode_plain_bytes_selected_into;
 use crate::paged::decode_plain_fixed_into;
 use crate::paged::decode_shredded_variant_page;
+use crate::paged::fill_plain_bool_words;
+use crate::paged::fill_selected_words_from_le_bytes;
+use crate::paged::fill_words_from_le_bytes;
 use crate::paged::gather_byte_stream_split_into;
 use crate::paged::parse_plain_bytes_header;
 use crate::schema::GooseField;
@@ -220,8 +222,13 @@ pub fn int_kind_for_field(field: &GooseField, physical_type: PhysicalType) -> Op
 /// `goose-format` decodes every `.goose` page encoding straight into caller-owned buffers.
 pub trait PageDecodeOutput {
     type Output;
+    type Bitmap;
     type Utf8Sink: ByteViewSink;
     type BinarySink: ByteViewSink;
+
+    fn bitmap_from_fill(&mut self, rows: usize, fill: impl FnOnce(&mut [u64])) -> Self::Bitmap;
+
+    fn bitmap_slice(bitmap: &Self::Bitmap) -> BitSlice<'_>;
 
     fn all_null(&mut self, rows: usize, field: &GooseField, narrow_i64: bool) -> Self::Output;
 
@@ -229,38 +236,37 @@ pub trait PageDecodeOutput {
         &mut self,
         value: ConstantRaw<'_>,
         rows: usize,
-        nulls: Option<Vec<u64>>,
+        nulls: Option<Self::Bitmap>,
     ) -> Result<Self::Output, FormatError>;
 
-    fn bool_words(&mut self, words: Vec<u64>, rows: usize, nulls: Option<Vec<u64>>)
-    -> Self::Output;
+    fn bool_bitmap(&mut self, values: Self::Bitmap, nulls: Option<Self::Bitmap>) -> Self::Output;
 
     fn int_kind_fill(
         &mut self,
         kind: IntKind,
         rows: usize,
-        nulls: Option<Vec<u64>>,
+        nulls: Option<Self::Bitmap>,
         fill: impl FnOnce(&mut IntSliceOut<'_>) -> Result<(), FormatError>,
     ) -> Result<Self::Output, FormatError>;
 
     fn u64_fill(
         &mut self,
         rows: usize,
-        nulls: Option<Vec<u64>>,
+        nulls: Option<Self::Bitmap>,
         fill: impl FnOnce(&mut [u64]) -> Result<(), FormatError>,
     ) -> Result<Self::Output, FormatError>;
 
     fn f32_fill(
         &mut self,
         rows: usize,
-        nulls: Option<Vec<u64>>,
+        nulls: Option<Self::Bitmap>,
         fill: impl FnOnce(&mut [f32]) -> Result<(), FormatError>,
     ) -> Result<Self::Output, FormatError>;
 
     fn f64_fill(
         &mut self,
         rows: usize,
-        nulls: Option<Vec<u64>>,
+        nulls: Option<Self::Bitmap>,
         fill: impl FnOnce(&mut [f64]) -> Result<(), FormatError>,
     ) -> Result<Self::Output, FormatError>;
 
@@ -268,14 +274,14 @@ pub trait PageDecodeOutput {
         &mut self,
         le_bytes: &[u8],
         rows: usize,
-        nulls: Option<Vec<u64>>,
+        nulls: Option<Self::Bitmap>,
     ) -> Self::Output;
 
     fn f64_le_bytes(
         &mut self,
         le_bytes: &[u8],
         rows: usize,
-        nulls: Option<Vec<u64>>,
+        nulls: Option<Self::Bitmap>,
     ) -> Self::Output;
 
     fn decimal128_fill(
@@ -283,21 +289,21 @@ pub trait PageDecodeOutput {
         rows: usize,
         precision: u8,
         scale: i8,
-        nulls: Option<Vec<u64>>,
+        nulls: Option<Self::Bitmap>,
         fill: impl FnOnce(&mut [i128]) -> Result<(), FormatError>,
     ) -> Result<Self::Output, FormatError>;
 
     fn timestamp_micros_fill(
         &mut self,
         rows: usize,
-        nulls: Option<Vec<u64>>,
+        nulls: Option<Self::Bitmap>,
         fill: impl FnOnce(&mut [i64]) -> Result<(), FormatError>,
     ) -> Result<Self::Output, FormatError>;
 
     fn dict_codes(
         &mut self,
         rows: usize,
-        nulls: Option<Vec<u64>>,
+        nulls: Option<Self::Bitmap>,
         narrow_i64: bool,
         fill: impl FnOnce(&mut [u32]) -> Result<(), FormatError>,
     ) -> Result<Self::Output, FormatError>;
@@ -305,22 +311,28 @@ pub trait PageDecodeOutput {
     fn utf8_with_sink(
         &mut self,
         rows: usize,
-        nulls: Option<Vec<u64>>,
-        fill: impl FnOnce(&mut Self::Utf8Sink) -> Result<(Option<Vec<u8>>, bool), FormatError>,
+        nulls: Option<Self::Bitmap>,
+        fill: impl FnOnce(
+            &mut Self::Utf8Sink,
+            Option<BitSlice<'_>>,
+        ) -> Result<(Option<Vec<u8>>, bool), FormatError>,
     ) -> Result<Self::Output, FormatError>;
 
     fn binary_with_sink(
         &mut self,
         rows: usize,
-        nulls: Option<Vec<u64>>,
-        fill: impl FnOnce(&mut Self::BinarySink) -> Result<Option<Vec<u8>>, FormatError>,
+        nulls: Option<Self::Bitmap>,
+        fill: impl FnOnce(
+            &mut Self::BinarySink,
+            Option<BitSlice<'_>>,
+        ) -> Result<Option<Vec<u8>>, FormatError>,
     ) -> Result<Self::Output, FormatError>;
 
     fn variant_plain(
         &mut self,
         body: &[u8],
         num_rows: usize,
-        nulls: Option<Vec<u64>>,
+        nulls: Option<Self::Bitmap>,
         active_rows: Option<&[u32]>,
         tmp: &mut Vec<u64>,
     ) -> Result<Self::Output, FormatError>;
@@ -333,13 +345,47 @@ pub trait PageDecodeOutput {
     ) -> Result<Self::Output, FormatError>;
 }
 
+fn decode_null_header_bitmap<O: PageDecodeOutput>(
+    raw: &[u8],
+    num_rows: usize,
+    active_rows: Option<&[u32]>,
+    out: &mut O,
+) -> Result<(Option<O::Bitmap>, usize, bool), FormatError> {
+    match decode_null_header_raw(raw, num_rows)? {
+        (NullHeaderRaw::AllValid, end) => Ok((None, end, false)),
+        (NullHeaderRaw::AllNull, end) => Ok((None, end, true)),
+        (NullHeaderRaw::Bitmap(bytes), end) => match active_rows {
+            None => {
+                let bm = out.bitmap_from_fill(num_rows, |dst| {
+                    fill_words_from_le_bytes(bytes, num_rows, dst);
+                });
+                Ok((Some(bm), end, false))
+            }
+            Some(rows) => {
+                let mut any_null = false;
+                let mut any_valid = false;
+                let bm = out.bitmap_from_fill(rows.len(), |dst| {
+                    (any_null, any_valid) = fill_selected_words_from_le_bytes(bytes, rows, dst);
+                });
+                if !any_valid {
+                    Ok((None, end, true))
+                } else if !any_null {
+                    Ok((None, end, false))
+                } else {
+                    Ok((Some(bm), end, false))
+                }
+            }
+        },
+    }
+}
+
 /// Decodes a `PforFastLanes1024` integer body (full or `active_rows`) into `out`.
 pub fn decode_pfor_with_output<O: PageDecodeOutput>(
     body: &[u8],
     num_rows: usize,
     active_rows: Option<&[u32]>,
     kind: IntKind,
-    nulls: Option<Vec<u64>>,
+    nulls: Option<O::Bitmap>,
     out: &mut O,
 ) -> Result<O::Output, FormatError> {
     let out_rows = active_rows.map_or(num_rows, <[u32]>::len);
@@ -356,17 +402,13 @@ pub fn decode_utf8_fsst_with_output<O: PageDecodeOutput>(
     body: &[u8],
     num_rows: usize,
     active_rows: Option<&[u32]>,
-    nulls: Option<Vec<u64>>,
+    nulls: Option<O::Bitmap>,
     fsst: &FsstTable,
     tmp_u64: &mut Vec<u64>,
     out: &mut O,
 ) -> Result<O::Output, FormatError> {
     let out_rows = active_rows.map_or(num_rows, <[u32]>::len);
-    let null_words = nulls.clone();
-    let null_slice = null_words
-        .as_deref()
-        .map(|w| BitSlice::from_raw_parts(w, 0, out_rows));
-    out.utf8_with_sink(out_rows, nulls, |sink| {
+    out.utf8_with_sink(out_rows, nulls, |sink, null_slice| {
         let mut slab = Vec::new();
         let out_pos = match active_rows {
             None => {
@@ -388,7 +430,7 @@ pub fn decode_byte_stream_split_with_output<O: PageDecodeOutput>(
     active_rows: Option<&[u32]>,
     field: &GooseField,
     int_kind: Option<IntKind>,
-    nulls: Option<Vec<u64>>,
+    nulls: Option<O::Bitmap>,
     out: &mut O,
 ) -> Result<O::Output, FormatError> {
     let out_rows = active_rows.map_or(num_rows, <[u32]>::len);
@@ -425,15 +467,15 @@ pub fn decode_byte_stream_split_with_output<O: PageDecodeOutput>(
                 &mut nanos,
                 i128::from_le_bytes,
             )?;
-            let null_slice = nulls
-                .as_deref()
-                .map(|w| BitSlice::from_raw_parts(w, 0, out_rows));
             let mut micros = Vec::with_capacity(out_rows);
-            for (idx, &ns) in nanos.iter().enumerate() {
-                if null_slice.is_none_or(|b| b.is_set(idx)) {
-                    micros.push(nanos_i128_to_micros(ns)?);
-                } else {
-                    micros.push(0);
+            {
+                let null_slice = nulls.as_ref().map(O::bitmap_slice);
+                for (idx, &ns) in nanos.iter().enumerate() {
+                    if null_slice.is_none_or(|b| b.is_set(idx)) {
+                        micros.push(nanos_i128_to_micros(ns)?);
+                    } else {
+                        micros.push(0);
+                    }
                 }
             }
             out.timestamp_micros_fill(out_rows, nulls, |dst| {
@@ -458,7 +500,7 @@ pub fn decode_plain_page_with_output<O: PageDecodeOutput>(
     active_rows: Option<&[u32]>,
     field: &GooseField,
     int_kind: Option<IntKind>,
-    nulls: Option<Vec<u64>>,
+    nulls: Option<O::Bitmap>,
     scratch: &mut PageDecodeScratch,
     out: &mut O,
 ) -> Result<O::Output, FormatError> {
@@ -498,15 +540,15 @@ pub fn decode_plain_page_with_output<O: PageDecodeOutput>(
                 &mut nanos,
                 i128::from_le_bytes,
             )?;
-            let null_slice = nulls
-                .as_deref()
-                .map(|w| BitSlice::from_raw_parts(w, 0, out_rows));
             let mut micros = Vec::with_capacity(out_rows);
-            for (idx, &ns) in nanos.iter().enumerate() {
-                if null_slice.is_none_or(|b| b.is_set(idx)) {
-                    micros.push(nanos_i128_to_micros(ns)?);
-                } else {
-                    micros.push(0);
+            {
+                let null_slice = nulls.as_ref().map(O::bitmap_slice);
+                for (idx, &ns) in nanos.iter().enumerate() {
+                    if null_slice.is_none_or(|b| b.is_set(idx)) {
+                        micros.push(nanos_i128_to_micros(ns)?);
+                    } else {
+                        micros.push(0);
+                    }
                 }
             }
             out.timestamp_micros_fill(out_rows, nulls, |dst| {
@@ -565,15 +607,15 @@ pub fn decode_plain_page_with_output<O: PageDecodeOutput>(
             )
         }),
         (PhysicalType::Boolean, _) => {
-            let words = decode_plain_bool_words(body, num_rows, active_rows)?;
-            Ok(out.bool_words(words, out_rows, nulls))
+            let mut res = Ok(());
+            let values = out.bitmap_from_fill(out_rows, |dst| {
+                res = fill_plain_bool_words(body, num_rows, active_rows, dst);
+            });
+            res?;
+            Ok(out.bool_bitmap(values, nulls))
         }
         (PhysicalType::Binary, GooseLogicalType::Utf8) => {
-            let null_words = nulls.clone();
-            let null_slice = null_words
-                .as_deref()
-                .map(|w| BitSlice::from_raw_parts(w, 0, out_rows));
-            out.utf8_with_sink(out_rows, nulls, |sink| match active_rows {
+            out.utf8_with_sink(out_rows, nulls, |sink, null_slice| match active_rows {
                 None => {
                     let (data_start, used_slab, is_ascii) = decode_plain_bytes_into(
                         body,
@@ -607,11 +649,7 @@ pub fn decode_plain_page_with_output<O: PageDecodeOutput>(
             out.variant_plain(body, num_rows, nulls, active_rows, &mut scratch.tmp_u64)
         }
         (PhysicalType::Binary, _) => {
-            let null_words = nulls.clone();
-            let null_slice = null_words
-                .as_deref()
-                .map(|w| BitSlice::from_raw_parts(w, 0, out_rows));
-            out.binary_with_sink(out_rows, nulls, |sink| match active_rows {
+            out.binary_with_sink(out_rows, nulls, |sink, null_slice| match active_rows {
                 None => {
                     let (data_start, used_slab, _) = decode_plain_bytes_into(
                         body,
@@ -656,7 +694,8 @@ pub fn decode_plain_bytes_owned_with_output<O: PageDecodeOutput>(
         (PhysicalType::Binary, GooseLogicalType::Utf8) => true,
         (PhysicalType::Binary, GooseLogicalType::None) => false,
         (PhysicalType::Binary, GooseLogicalType::Variant) => {
-            let (nulls, body_start, all_null) = decode_null_header_words(&raw, num_rows)?;
+            let (nulls, body_start, all_null) =
+                decode_null_header_bitmap(&raw, num_rows, None, out)?;
             if all_null {
                 return Ok(out.all_null(num_rows, field, false));
             }
@@ -672,18 +711,14 @@ pub fn decode_plain_bytes_owned_with_output<O: PageDecodeOutput>(
             "Plain owned byte decoder called on non-bytes column"
         )),
     };
-    let (nulls, body_start, all_null) = decode_null_header_words(&raw, num_rows)?;
+    let (nulls, body_start, all_null) = decode_null_header_bitmap(&raw, num_rows, None, out)?;
     if all_null {
         return Ok(out.all_null(num_rows, field, false));
     }
     let (_, _, data_start) = parse_plain_bytes_header(&raw[body_start..], num_rows)?;
     let slab_base = body_start + data_start;
-    let null_words = nulls.clone();
-    let null_slice = null_words
-        .as_deref()
-        .map(|w| BitSlice::from_raw_parts(w, 0, num_rows));
     if is_utf8 {
-        out.utf8_with_sink(num_rows, nulls, |sink| {
+        out.utf8_with_sink(num_rows, nulls, |sink, null_slice| {
             let (_, used_slab, is_ascii) = decode_plain_bytes_into(
                 &raw[body_start..],
                 slab_base,
@@ -696,7 +731,7 @@ pub fn decode_plain_bytes_owned_with_output<O: PageDecodeOutput>(
             Ok((used_slab.then_some(raw), is_ascii))
         })
     } else {
-        out.binary_with_sink(num_rows, nulls, |sink| {
+        out.binary_with_sink(num_rows, nulls, |sink, null_slice| {
             let (_, used_slab, _) = decode_plain_bytes_into(
                 &raw[body_start..],
                 slab_base,
@@ -756,39 +791,46 @@ pub fn decode_page_with_output<O: PageDecodeOutput>(
                 if po.all_null {
                     return Ok(out.all_null(out_rows, field, false));
                 }
-                let nulls = po.gather_null_words(active_rows);
-                let null_words = nulls.clone();
-                let null_slice = null_words
-                    .as_deref()
-                    .map(|w| BitSlice::from_raw_parts(w, 0, out_rows));
+                let nulls = po.gather_nulls_into(active_rows, |rows, fill| {
+                    out.bitmap_from_fill(rows, |dst| fill(dst))
+                });
                 if po.is_utf8 {
-                    return out.utf8_with_sink(out_rows, nulls, |sink| match active_rows {
+                    return out.utf8_with_sink(
+                        out_rows,
+                        nulls,
+                        |sink, null_slice| match active_rows {
+                            None => {
+                                let (used_slab, is_ascii) =
+                                    po.decode_plain_payload_into(raw, sink)?;
+                                Ok((used_slab.then(|| raw.to_vec()), is_ascii))
+                            }
+                            Some(rows) => {
+                                let mut slab = Vec::new();
+                                let is_ascii = po.decode_plain_payload_selected_into(
+                                    raw, rows, null_slice, &mut slab, sink,
+                                )?;
+                                Ok(((!slab.is_empty()).then_some(slab), is_ascii))
+                            }
+                        },
+                    );
+                }
+                return out.binary_with_sink(
+                    out_rows,
+                    nulls,
+                    |sink, null_slice| match active_rows {
                         None => {
-                            let (used_slab, is_ascii) = po.decode_plain_payload_into(raw, sink)?;
-                            Ok((used_slab.then(|| raw.to_vec()), is_ascii))
+                            let (used_slab, _) = po.decode_plain_payload_into(raw, sink)?;
+                            Ok(used_slab.then(|| raw.to_vec()))
                         }
                         Some(rows) => {
                             let mut slab = Vec::new();
-                            let is_ascii = po.decode_plain_payload_selected_into(
+                            let _ = po.decode_plain_payload_selected_into(
                                 raw, rows, null_slice, &mut slab, sink,
                             )?;
-                            Ok(((!slab.is_empty()).then_some(slab), is_ascii))
+                            Ok((!slab.is_empty()).then_some(slab))
                         }
-                    });
-                }
-                return out.binary_with_sink(out_rows, nulls, |sink| match active_rows {
-                    None => {
-                        let (used_slab, _) = po.decode_plain_payload_into(raw, sink)?;
-                        Ok(used_slab.then(|| raw.to_vec()))
-                    }
-                    Some(rows) => {
-                        let mut slab = Vec::new();
-                        let _ = po.decode_plain_payload_selected_into(
-                            raw, rows, null_slice, &mut slab, sink,
-                        )?;
-                        Ok((!slab.is_empty()).then_some(slab))
-                    }
-                });
+                    },
+                );
             }
             PageEncoding::Fsst => {
                 if field.logical_type != GooseLogicalType::Utf8 {
@@ -800,12 +842,10 @@ pub fn decode_page_with_output<O: PageDecodeOutput>(
                 let tbl = fsst.ok_or_else(|| {
                     FormatError::data_corruption("Missing FSST table for FSST page")
                 })?;
-                let nulls = po.gather_null_words(active_rows);
-                let null_words = nulls.clone();
-                let null_slice = null_words
-                    .as_deref()
-                    .map(|w| BitSlice::from_raw_parts(w, 0, out_rows));
-                return out.utf8_with_sink(out_rows, nulls, |sink| {
+                let nulls = po.gather_nulls_into(active_rows, |rows, fill| {
+                    out.bitmap_from_fill(rows, |dst| fill(dst))
+                });
+                return out.utf8_with_sink(out_rows, nulls, |sink, null_slice| {
                     let mut slab = Vec::new();
                     let out_pos = match active_rows {
                         None => decode_utf8_fsst_into(
@@ -836,10 +876,7 @@ pub fn decode_page_with_output<O: PageDecodeOutput>(
         }
     }
 
-    let (nulls, body_start, all_null) = match active_rows {
-        None => decode_null_header_words(raw, num_rows)?,
-        Some(rows) => decode_null_header_selected_words(raw, num_rows, rows)?,
-    };
+    let (nulls, body_start, all_null) = decode_null_header_bitmap(raw, num_rows, active_rows, out)?;
     let int_kind = match int_kind_for_field(field, physical_type) {
         Some(IntKind::NarrowDecimal { .. }) if emit_narrow_i64 => Some(IntKind::Int64),
         kind => kind,

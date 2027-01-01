@@ -18,7 +18,6 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use exn::Result;
-use goose_io::scan_cursor::ScanDriverStep;
 use goose_ir::ColumnProjection;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
@@ -49,6 +48,7 @@ use crate::goose_db::scan::cursor::PayloadSlotData;
 use crate::goose_db::scan::cursor::aggregate;
 use crate::goose_db::scan::cursor::take_retained_slots;
 use crate::goose_db::stripe::READ_BATCH_ROWS;
+use crate::scan_cursor::ScanDriverStep;
 
 pub(crate) fn reject_unexpected_nulls(vec: &Vector, nullable: bool) -> Result<(), IoError> {
     if !nullable && vec.may_have_nulls() && (0..vec.len()).any(|r| vec.is_null(r)) {

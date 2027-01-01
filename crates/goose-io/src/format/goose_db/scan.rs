@@ -40,11 +40,11 @@ use goose_vector::IoMorsel;
 use serde::Deserialize;
 use serde::Serialize;
 
-pub(crate) use self::local_uring::open_goose_morsel_cursor_with_driver;
-pub(crate) use self::local_uring::prefetch_goose_morsel;
-pub(crate) use self::local_uring::read_goose_morsel_streaming_with_driver;
-pub(crate) use self::planning::GooseScanPlanInput;
-pub(crate) use self::planning::StripePlanContext;
+pub use self::local_uring::open_goose_morsel_cursor_with_driver;
+pub use self::local_uring::prefetch_goose_morsel;
+pub use self::local_uring::read_goose_morsel_streaming_with_driver;
+pub use self::planning::GooseScanPlanInput;
+pub use self::planning::StripePlanContext;
 use crate::IoError;
 use crate::credentials::StorageCredentials;
 use crate::goose_db::GooseFileView;
@@ -270,7 +270,7 @@ fn extract_ordered_i128_bounds(
     any.then_some((lo, hi))
 }
 
-/// Native table scan over one or more immutable single-table `.goose` v3 files.
+/// Native table scan over one or more immutable single-table `.goose` files (`FILE_VERSION = 1`).
 pub struct GooseTableSource {
     pub(crate) host: Arc<goose_ir::GlobalContext>,
     pub(crate) name: String,
@@ -430,7 +430,7 @@ pub struct GooseMorsel {
     pub(crate) stripe_idx: usize,
     pub stripe_id: u64,
     pub(crate) stripe_row_offset: u64,
-    pub(crate) delete_positions: Option<Arc<roaring::RoaringTreemap>>,
+    pub(crate) delete_positions: Option<Arc<dyn crate::RowDeleteMask>>,
     /// Full row count of the backing stripe (used for page-index validation).
     pub(crate) num_rows: usize,
     /// Estimated rows owned by this morsel (equal to `num_rows` unless split by `page_range`).
@@ -665,7 +665,7 @@ impl GooseMorsel {
 /// Attaches a file-level Iceberg position-delete / Puffin DV bitmap to a `.goose` morsel.
 pub fn with_goose_delete_positions(
     morsel: &IoMorsel,
-    delete_positions: Arc<roaring::RoaringTreemap>,
+    delete_positions: Arc<dyn crate::RowDeleteMask>,
 ) -> Option<IoMorsel> {
     let gm = morsel.downcast_custom::<GooseMorsel>()?;
     let mut next = gm.clone();

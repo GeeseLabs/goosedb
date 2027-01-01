@@ -41,6 +41,7 @@ use crate::paged::bitpack::decode_null_header_mask;
 use crate::paged::bitpack::encode_null_header_with;
 use crate::paged::bitpack::pack_u64_lanes;
 use crate::paged::bitpack::unpack_u64_lanes;
+use crate::paged::decode::fill_words_from_le_bytes;
 use crate::paged::words_from_le_bytes;
 use crate::pruning::FormatCmpOp;
 use crate::pruning::FormatPredicate;
@@ -751,6 +752,57 @@ fn build_split_plain_into(
 }
 
 impl DecodedPageOffsets {
+    /// Builds a caller-owned validity bitmap directly via `make_bitmap` without intermediate
+    /// `Vec<u64>` copies, returning `None` when every selected row is valid.
+    pub fn gather_nulls_into<B>(
+        &self,
+        active_rows: Option<&[u32]>,
+        mut make_bitmap: impl FnMut(usize, &mut dyn FnMut(&mut [u64])) -> B,
+    ) -> Option<B> {
+        let bm = self.nulls.as_ref()?;
+        match active_rows {
+            None => Some(make_bitmap(bm.len(), &mut |dst| {
+                fill_words_from_le_bytes(bm.as_bytes(), bm.len(), dst);
+            })),
+            Some(rows) => {
+                let mut any_null = false;
+                let out = make_bitmap(rows.len(), &mut |dst| {
+                    for (slot, &r) in rows.iter().enumerate() {
+                        if bm.is_set(r as usize) {
+                            dst[slot >> 6] |= 1u64 << (slot & 63);
+                        } else {
+                            any_null = true;
+                        }
+                    }
+                });
+                any_null.then_some(out)
+            }
+        }
+    }
+
+    /// Builds a caller-owned validity bitmap for sub-block slice `row_start..row_start + row_count`
+    /// without intermediate `Vec<u64>` copies, returning `None` when every row in the slice is
+    /// valid.
+    pub fn sub_block_nulls_into<B>(
+        &self,
+        row_start: usize,
+        row_count: usize,
+        mut make_bitmap: impl FnMut(usize, &mut dyn FnMut(&mut [u64])) -> B,
+    ) -> Option<B> {
+        let bm = self.nulls.as_ref()?;
+        let mut any_null = false;
+        let out = make_bitmap(row_count, &mut |dst| {
+            for slot in 0..row_count {
+                if bm.is_set(row_start + slot) {
+                    dst[slot >> 6] |= 1u64 << (slot & 63);
+                } else {
+                    any_null = true;
+                }
+            }
+        });
+        any_null.then_some(out)
+    }
+
     /// Gathers validity words for all rows or sorted `active_rows`, returning `None` if all valid.
     pub fn gather_null_words(&self, active_rows: Option<&[u32]>) -> Option<Vec<u64>> {
         let bm = self.nulls.as_ref()?;

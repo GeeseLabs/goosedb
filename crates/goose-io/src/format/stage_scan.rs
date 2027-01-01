@@ -23,6 +23,7 @@ use goose_ir::Schema;
 use goose_vector::TableSource;
 use goose_vector::WireGrantEntry;
 
+use crate::GooseTableSource;
 use crate::IoError;
 use crate::credentials::StorageCredentials;
 use crate::parquet_reader::ParquetTableSource;
@@ -40,6 +41,7 @@ const STAGE_SCAN_FORMAT_VERSION_V2: u8 = 2;
 const BUILTIN_STAGE_SCAN: u8 = 0;
 pub const CUSTOM_STAGE_SCAN: u8 = 1;
 pub const SAMPLE_STAGE_SCAN: u8 = goose_sample::SAMPLE_STAGE_SCAN_KIND;
+pub const ICEBERG_STAGE_SCAN: u8 = 3;
 pub const STAGE_HEADER_LEN: usize = 3;
 
 fn stage_scan_header(kind: u8, http: crate::HttpUrlPolicy) -> [u8; STAGE_HEADER_LEN] {
@@ -61,7 +63,6 @@ fn stage_scan_header_with_version(
 pub use test_internal::IoStageScanPayload;
 pub use test_internal::ParquetStageFile;
 pub use test_internal::ParquetStageScan;
-pub use test_internal::RawStageJson;
 pub use test_internal::TextStageFile;
 pub use test_internal::TextStageScan;
 pub use test_internal::WireField;
@@ -85,8 +86,10 @@ pub fn without_hidden_virtual(
     )
 }
 
-pub fn encode_io_stage_scan(
-    payload: &IoStageScanPayload,
+pub fn encode_framed_json_stage_scan<T: serde::Serialize>(
+    kind: u8,
+    version: u8,
+    payload: &T,
     footer_blobs: &[Bytes],
     http_policy: crate::HttpUrlPolicy,
 ) -> exn::Result<Vec<u8>, IoError> {
@@ -96,23 +99,8 @@ pub fn encode_io_stage_scan(
         )))
     })?;
     let extra: usize = footer_blobs.iter().map(|b| 4 + b.len()).sum();
-    let version = match payload {
-        IoStageScanPayload::Text(scan)
-            if scan
-                .files
-                .iter()
-                .any(|file| !file.physical_hive_values.is_empty()) =>
-        {
-            STAGE_SCAN_FORMAT_VERSION_V2
-        }
-        _ => STAGE_SCAN_FORMAT_VERSION,
-    };
     let mut out = Vec::with_capacity(STAGE_HEADER_LEN + 4 + json.len() + 4 + extra);
-    out.extend_from_slice(&stage_scan_header_with_version(
-        version,
-        BUILTIN_STAGE_SCAN,
-        http_policy,
-    ));
+    out.extend_from_slice(&stage_scan_header_with_version(version, kind, http_policy));
     let json_len = u32::try_from(json.len())
         .map_err(|_| IoError::overflow("Stage scan JSON exceeds 4 GiB wire limit"))?;
     out.extend_from_slice(&json_len.to_le_bytes());
@@ -127,6 +115,98 @@ pub fn encode_io_stage_scan(
         out.extend_from_slice(blob);
     }
     Ok(out)
+}
+
+pub fn decode_framed_json_stage_scan<T: serde::de::DeserializeOwned>(
+    expected_kind: u8,
+    bytes: &[u8],
+) -> exn::Result<(T, Vec<Bytes>, crate::HttpUrlPolicy), IoError> {
+    let Some((&[version, kind, policy], body)) = bytes.split_first_chunk::<STAGE_HEADER_LEN>()
+    else {
+        exn::bail!(IoError::data_corruption("Truncated stage scan header"));
+    };
+    let supported = version == STAGE_SCAN_FORMAT_VERSION
+        || (version == STAGE_SCAN_FORMAT_VERSION_V2 && kind == BUILTIN_STAGE_SCAN);
+    if !supported {
+        exn::bail!(IoError::data_corruption(format!(
+            "Unsupported stage scan format version {version}"
+        )));
+    }
+    if kind != expected_kind {
+        exn::bail!(IoError::data_corruption("Invalid stage scan kind"));
+    }
+    let http_policy = match policy {
+        0 => crate::HttpUrlPolicy::BlockMetadataAndLinkLocal,
+        1 => crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback,
+        _ => exn::bail!(IoError::data_corruption("Invalid stage scan HTTP policy")),
+    };
+    decode_json_and_blobs(body, http_policy)
+}
+
+fn decode_json_and_blobs<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    http_policy: crate::HttpUrlPolicy,
+) -> exn::Result<(T, Vec<Bytes>, crate::HttpUrlPolicy), IoError> {
+    if bytes.len() < 8 {
+        exn::bail!(IoError::data_corruption("Truncated stage scan payload"));
+    }
+    let json_len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    let json_end = 4usize
+        .checked_add(json_len)
+        .filter(|&end| end + 4 <= bytes.len())
+        .ok_or_else(|| IoError::data_corruption("Truncated stage scan JSON payload"))?;
+    let payload: T = serde_json::from_slice(&bytes[4..json_end]).map_err(|e| {
+        exn::Exn::new(IoError::data_corruption(format!(
+            "Invalid stage scan JSON payload: {e}"
+        )))
+    })?;
+    let blob_count = u32::from_le_bytes(bytes[json_end..json_end + 4].try_into().unwrap()) as usize;
+    let mut pos = json_end + 4;
+    if blob_count > (bytes.len() - pos) / 4 {
+        exn::bail!(IoError::data_corruption("Invalid stage scan footer count"));
+    }
+    let mut blobs = Vec::with_capacity(blob_count);
+    for _ in 0..blob_count {
+        if pos + 4 > bytes.len() {
+            exn::bail!(IoError::data_corruption(
+                "Truncated stage scan footer length"
+            ));
+        }
+        let blen = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        let end = pos
+            .checked_add(blen)
+            .filter(|&e| e <= bytes.len())
+            .ok_or_else(|| IoError::data_corruption("Truncated stage scan footer bytes"))?;
+        blobs.push(Bytes::copy_from_slice(&bytes[pos..end]));
+        pos = end;
+    }
+    Ok((payload, blobs, http_policy))
+}
+
+pub fn encode_io_stage_scan(
+    payload: &IoStageScanPayload,
+    footer_blobs: &[Bytes],
+    http_policy: crate::HttpUrlPolicy,
+) -> exn::Result<Vec<u8>, IoError> {
+    let version = match payload {
+        IoStageScanPayload::Text(scan)
+            if scan
+                .files
+                .iter()
+                .any(|file| !file.physical_hive_values.is_empty()) =>
+        {
+            STAGE_SCAN_FORMAT_VERSION_V2
+        }
+        _ => STAGE_SCAN_FORMAT_VERSION,
+    };
+    encode_framed_json_stage_scan(
+        BUILTIN_STAGE_SCAN,
+        version,
+        payload,
+        footer_blobs,
+        http_policy,
+    )
 }
 
 pub fn decode_io_stage_scan(
@@ -156,48 +236,14 @@ pub fn decode_io_stage_scan(
         BUILTIN_STAGE_SCAN => {}
         _ => exn::bail!(IoError::data_corruption("Invalid stage scan kind")),
     }
-    if bytes.len() < 8 {
-        exn::bail!(IoError::data_corruption("Truncated stage scan payload"));
-    }
-    let json_len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
-    let json_end = 4usize
-        .checked_add(json_len)
-        .filter(|&end| end + 4 <= bytes.len())
-        .ok_or_else(|| IoError::data_corruption("Truncated stage scan JSON payload"))?;
-    let payload: IoStageScanPayload = serde_json::from_slice(&bytes[4..json_end]).map_err(|e| {
-        exn::Exn::new(IoError::data_corruption(format!(
-            "Invalid stage scan JSON payload: {e}"
-        )))
-    })?;
-    let blob_count = u32::from_le_bytes(bytes[json_end..json_end + 4].try_into().unwrap()) as usize;
-    let mut pos = json_end + 4;
-    if blob_count > (bytes.len() - pos) / 4 {
-        exn::bail!(IoError::data_corruption("Invalid stage scan footer count"));
-    }
-    let mut blobs = Vec::with_capacity(blob_count);
-    for _ in 0..blob_count {
-        if pos + 4 > bytes.len() {
-            exn::bail!(IoError::data_corruption(
-                "Truncated stage scan footer length"
-            ));
-        }
-        let blen = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
-        pos += 4;
-        let end = pos
-            .checked_add(blen)
-            .filter(|&e| e <= bytes.len())
-            .ok_or_else(|| IoError::data_corruption("Truncated stage scan footer bytes"))?;
-        blobs.push(Bytes::copy_from_slice(&bytes[pos..end]));
-        pos = end;
-    }
-    Ok((payload, blobs, http_policy))
+    decode_json_and_blobs(bytes, http_policy)
 }
 
-/// Decodes a core `goose-io` stage scan payload (`Range`, `Parquet`, `Text`, `Sample`).
-/// Upper-layer payloads (`Iceberg`, `Goose`, `Custom`) are decoded by `goose-lakehouse`.
+/// Decodes a core `goose-io` stage scan payload (`Range`, `Goose`, `Parquet`, `Text`, `Sample`).
+/// Upper-layer payloads (`Iceberg`, `Custom`) are decoded by `goose-lakehouse`.
 pub fn decode_core_stage_source(
     name: &str,
-    _schema: &Schema,
+    schema: &Schema,
     payload: &[u8],
     credentials: Vec<WireGrantEntry>,
     provider_credentials: &StorageCredentials,
@@ -219,6 +265,10 @@ pub fn decode_core_stage_source(
             let src = crate::RangeTableSource::from_stage(name, scan)?;
             Ok(Arc::new(src))
         }
+        IoStageScanPayload::Goose(scan) => {
+            let src = GooseTableSource::from_stage(name, schema, scan, creds)?;
+            Ok(Arc::new(src))
+        }
         IoStageScanPayload::Parquet(scan) => Ok(ParquetTableSource::from_stage_scan(
             name,
             scan,
@@ -229,11 +279,9 @@ pub fn decode_core_stage_source(
             let src = TextTableSource::from_stage_scan(name, scan, creds)?;
             Ok(Arc::new(src))
         }
-        IoStageScanPayload::Iceberg(_)
-        | IoStageScanPayload::Goose(_)
-        | IoStageScanPayload::Custom(_) => {
+        IoStageScanPayload::Custom(_) => {
             exn::bail!(IoError::internal(
-                "Lakehouse or custom stage scan requires goose-lakehouse decoder"
+                "Custom stage scan requires goose-lakehouse decoder"
             ))
         }
     }

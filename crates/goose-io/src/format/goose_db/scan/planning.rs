@@ -27,7 +27,6 @@ use goose_vector::IoMorsel;
 use goose_vector::RuntimeFilter;
 use goose_vector::ScanPlanStats;
 use goose_vector::TableSource;
-use roaring::RoaringTreemap;
 
 use crate::IoError;
 use crate::goose_db::catalog::ColumnViewStatsExt as _;
@@ -61,24 +60,24 @@ use crate::table_source::AdaptiveFilterFeedback;
 
 /// A split planned by [`GooseTableSource::plan_morsels_with_shared_state`] and the index of
 /// its remote prefetch plan.
-pub(crate) type PlannedGooseMorsel = (IoMorsel, Option<usize>);
+pub type PlannedGooseMorsel = (IoMorsel, Option<usize>);
 
 /// Scan-level query inputs for planning `.goose` stripes.
-pub(crate) struct GooseScanPlanInput<'a> {
-    pub(crate) projection: Option<&'a [usize]>,
-    pub(crate) scan_fields: Option<&'a [goose_ir::ScanField]>,
-    pub(crate) filter_scan_fields: Option<&'a [goose_ir::ScanField]>,
-    pub(crate) filters: &'a [Expr],
-    pub(crate) runtime_filters: &'a [RuntimeFilter],
-    pub(crate) drivers: usize,
-    pub(crate) prefetch_limit: Option<usize>,
+pub struct GooseScanPlanInput<'a> {
+    pub projection: Option<&'a [usize]>,
+    pub scan_fields: Option<&'a [goose_ir::ScanField]>,
+    pub filter_scan_fields: Option<&'a [goose_ir::ScanField]>,
+    pub filters: &'a [Expr],
+    pub runtime_filters: &'a [RuntimeFilter],
+    pub drivers: usize,
+    pub prefetch_limit: Option<usize>,
 }
 
 /// Shared per-scan planning accumulators and stripe skip predicate.
-pub(crate) struct StripePlanContext<'a> {
-    pub(crate) filter_feedback: Option<&'a Arc<AdaptiveFilterFeedback>>,
-    pub(crate) prefetch_plans: &'a mut Vec<RgPrefetchPlan>,
-    pub(crate) skip_stripe: &'a mut dyn FnMut(usize, u64, u64) -> Result<bool, IoError>,
+pub struct StripePlanContext<'a> {
+    pub filter_feedback: Option<&'a Arc<AdaptiveFilterFeedback>>,
+    pub prefetch_plans: &'a mut Vec<RgPrefetchPlan>,
+    pub skip_stripe: &'a mut dyn FnMut(usize, u64, u64) -> Result<bool, IoError>,
 }
 
 /// Selectivity below which a remote prefetch of a stripe whose payload spans more than one
@@ -126,10 +125,10 @@ impl GooseTableSource {
 
     /// Completes a split planned by [`Self::plan_morsels_with_shared_state`] with its
     /// prefetch ticket and the Iceberg position deletes of its file.
-    pub(crate) fn finish_planned_morsel(
+    pub fn finish_planned_morsel(
         morsel: &IoMorsel,
         ticket: Option<Arc<PrefetchMorselTicket>>,
-        delete_positions: Option<&Arc<RoaringTreemap>>,
+        delete_positions: Option<&Arc<dyn crate::RowDeleteMask>>,
     ) -> Result<IoMorsel, IoError> {
         let gm = morsel
             .downcast_custom::<GooseMorsel>()
@@ -167,18 +166,14 @@ impl GooseTableSource {
         order.sort_by_key(|&i| (probes[i].1, probes[i].0, probes[i].2.offset));
         // Coalesce per-(file_idx, stripe position) probe spans via `CoalescedReadPlan`.
         let mut reads: Vec<(usize, u64, usize)> = Vec::new();
-        let mut probe_plans: Vec<(
-            usize,
-            usize,
-            goose_io::coalesce::CoalescedReadPlan,
-            Vec<usize>,
-        )> = Vec::new();
+        let mut probe_plans: Vec<(usize, usize, crate::coalesce::CoalescedReadPlan, Vec<usize>)> =
+            Vec::new();
         let mut i = 0usize;
         while i < order.len() {
             let file_idx = probes[order[i]].1;
             let pos = probes[order[i]].0;
             let gap = self.coalesce_gap_for(&self.files[file_idx].reader, false);
-            let policy = goose_io::coalesce::CoalescePolicy::gap_bounded(
+            let policy = crate::coalesce::CoalescePolicy::gap_bounded(
                 gap,
                 MAX_BLOOM_READ_BATCH_BYTES as u64,
             );
@@ -191,7 +186,7 @@ impl GooseTableSource {
                 group_spans.push((span.offset, span.compressed_len as usize));
                 i += 1;
             }
-            let plan = goose_io::coalesce::CoalescedReadPlan::build(&group_spans, policy)?;
+            let plan = crate::coalesce::CoalescedReadPlan::build(&group_spans, policy)?;
             let base = reads.len();
             for phys in plan.physical_ranges() {
                 reads.push((file_idx, phys.start, phys.len));
@@ -251,7 +246,7 @@ impl GooseTableSource {
 
     /// A view of this table whose columns are named `names`, for a scan that addresses the
     /// stored columns by other names. Splits planned through the view read through either.
-    pub(crate) fn with_field_names(&self, names: &[&str]) -> Result<Self, IoError> {
+    pub fn with_field_names(&self, names: &[&str]) -> Result<Self, IoError> {
         if names.len() != self.schema.len() {
             exn::bail!(IoError::internal(
                 "Goose column names do not match the schema"
@@ -327,7 +322,7 @@ impl GooseTableSource {
     /// `filter_feedback` is shared with the scan's other files when their column indices
     /// match this table's. `skip_stripe(stripe_idx, first_row, rows)` prunes stripes the
     /// caller proves empty, such as stripes whose rows are all deleted.
-    pub(crate) fn plan_morsels_with_shared_state(
+    pub fn plan_morsels_with_shared_state(
         &self,
         input: GooseScanPlanInput<'_>,
         ctx: StripePlanContext<'_>,

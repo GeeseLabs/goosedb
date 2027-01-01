@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Single-table immutable `.goose` v3 writers and write-option conversions.
+//! Single-table immutable `.goose` writers (`FILE_VERSION = 1`) and write-option conversions.
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
@@ -26,6 +26,7 @@ use goose_format::catalog::WriteOptions as FormatWriteOptions;
 use goose_format::stripe::StripeOptions;
 use goose_ir::Schema;
 use goose_ir::SinkOptions;
+use goose_ir::SinkWriteMode;
 use goose_vector::RowVector;
 use serde::Deserialize;
 use serde::Serialize;
@@ -41,7 +42,6 @@ use crate::goose_db::codec::schema::format_profile_from_ir;
 use crate::goose_db::codec::schema::goose_schema_from_ir;
 use crate::goose_db::codec::schema::ir_profile_from_format;
 use crate::goose_db::io_error;
-use crate::sink::SinkWriteMode;
 
 /// Engine-level write options for `.goose` files, bridging `goose_ir::SinkOptions` and
 /// `goose_ir::ParquetEncoderProfile` (`EncoderProfile`) to standalone `goose_format::WriteOptions`.
@@ -146,7 +146,7 @@ impl GooseWriteOptions {
     }
 }
 
-pub(crate) mod write_options_serde {
+pub mod write_options_serde {
     #[derive(Default, serde::Serialize, serde::Deserialize)]
     #[serde(default)]
     struct WireColumnWriteOptions {
@@ -170,7 +170,7 @@ pub(crate) mod write_options_serde {
         page_rows: Option<usize>,
     }
 
-    pub(crate) fn serialize<S: serde::Serializer>(
+    pub fn serialize<S: serde::Serializer>(
         value: &Option<crate::goose_db::GooseWriteOptions>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
@@ -203,7 +203,7 @@ pub(crate) mod write_options_serde {
         }
     }
 
-    pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<crate::goose_db::GooseWriteOptions>, D::Error> {
         <Option<WireWriteOptions> as serde::Deserialize>::deserialize(deserializer).map(|opt| {
@@ -292,8 +292,8 @@ fn resolve_sort_keys(
         .collect()
 }
 
-/// Encodes an empty 0-row v3 `.goose` file into an in-memory buffer.
-pub(crate) fn empty_goose_file_bytes(
+/// Encodes an empty 0-row `.goose` file into an in-memory buffer.
+pub fn empty_goose_file_bytes(
     schema: &Schema,
     options: &GooseWriteOptions,
 ) -> Result<Vec<u8>, IoError> {
@@ -308,7 +308,7 @@ pub(crate) fn empty_goose_file_bytes(
     Ok(cursor.into_inner())
 }
 
-/// Streaming writer for an immutable local single-table `.goose` v3 file.
+/// Streaming writer for an immutable local single-table `.goose` file.
 ///
 /// Rows stream into a temporary sibling file and are published atomically on
 /// [`GooseFileWriter::finish`]. Dropping the writer before `finish` cleans up the temporary file
@@ -454,7 +454,7 @@ impl GooseFileWriter {
     }
 }
 
-/// Writes `batches` into a single immutable local `.goose` v3 file.
+/// Writes `batches` into a single immutable local `.goose` file.
 pub fn write_goose_file(
     path: impl AsRef<Path>,
     schema: &Schema,
@@ -470,7 +470,7 @@ pub fn write_goose_file(
     writer.finish()
 }
 
-/// Streaming single-table `.goose` v3 writer over an arbitrary `Write` sink (used by
+/// Streaming single-table `.goose` writer over an arbitrary `Write` sink (used by
 /// dataset sinks, remote object-store sinks, and Iceberg `.goose` DataFile writers).
 pub struct GooseFragment<W> {
     inner: FormatFileWriter<W>,

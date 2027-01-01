@@ -21,12 +21,14 @@ use std::sync::OnceLock;
 use exn::Result;
 use goose_format::FormatError;
 use goose_format::fsst::FsstTable;
+use goose_format::paged::BitSlice;
 use goose_format::paged::ByteViewSink;
 use goose_format::paged::ConstantRaw;
 use goose_format::paged::DecodedPageOffsets;
 use goose_format::paged::DecodedShreddedVariantPage;
 pub use goose_format::paged::IntKind;
 use goose_format::paged::IntSliceOut;
+use goose_format::paged::NullHeaderRaw;
 use goose_format::paged::OffsetsBoolOut;
 use goose_format::paged::OffsetsLengthOut;
 use goose_format::paged::PageDecodeOutput;
@@ -46,17 +48,17 @@ use goose_format::paged::decode_dict_codes_selected_into;
 use goose_format::paged::decode_dict_header;
 use goose_format::paged::decode_dict_i64s;
 use goose_format::paged::decode_null_header_is_valid_out;
-use goose_format::paged::decode_null_header_selected_words;
-use goose_format::paged::decode_null_header_words;
+use goose_format::paged::decode_null_header_raw;
 use goose_format::paged::decode_page_with_output;
 use goose_format::paged::decode_pfor_with_output;
 use goose_format::paged::decode_plain_bytes_owned_with_output;
 use goose_format::paged::decode_utf8_fsst_with_output;
 use goose_format::paged::decompress_sub_block;
+use goose_format::paged::fill_selected_words_from_le_bytes;
+use goose_format::paged::fill_words_from_le_bytes;
 use goose_format::paged::select_dict_codes_words;
 use goose_format::paged::visit_dict_bytes;
 use goose_format::paged::visit_plain_bytes;
-use goose_format::paged::words_from_le_bytes;
 use goose_format::schema::GooseField;
 use goose_format::schema::PhysicalType;
 use goose_function::predicate::EarlyPredicate;
@@ -78,6 +80,7 @@ use goose_vector::SelectivityVector;
 use goose_vector::StringBuffer;
 use goose_vector::StringView;
 use goose_vector::StringViewBuilder;
+use goose_vector::VariantSlice;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
@@ -94,14 +97,17 @@ pub(crate) fn bitmap_from_words(words: Vec<u64>, len: usize) -> Bitmap {
 }
 
 #[inline]
-pub(crate) fn bitmap_from_validity_mask(mask: &ValidityMask) -> Bitmap {
-    bitmap_from_words(words_from_le_bytes(mask.as_bytes(), mask.len()), mask.len())
+fn bitmap_from_fill(len: usize, fill: impl FnOnce(&mut [u64])) -> Bitmap {
+    let mut buf = MutableBuffer::<u64>::zeroed(len.div_ceil(64));
+    fill(buf.as_mut_slice());
+    Bitmap::from_raw_words(buf.freeze(), len)
 }
 
 #[inline]
-fn bitmap_to_words(bm: &Bitmap, len: usize) -> Vec<u64> {
-    let bs = bit_slice(bm);
-    (0..len.div_ceil(64)).map(|w| bs.get_word(w)).collect()
+pub(crate) fn bitmap_from_validity_mask(mask: &ValidityMask) -> Bitmap {
+    bitmap_from_fill(mask.len(), |dst| {
+        fill_words_from_le_bytes(mask.as_bytes(), mask.len(), dst);
+    })
 }
 
 #[inline]
@@ -119,8 +125,17 @@ pub(crate) fn decode_null_header(
     raw: &[u8],
     num_rows: usize,
 ) -> Result<(Option<Bitmap>, usize, bool), IoError> {
-    let (words, end, all_null) = decode_null_header_words(raw, num_rows).into_io()?;
-    Ok((words.map(|w| bitmap_from_words(w, num_rows)), end, all_null))
+    match decode_null_header_raw(raw, num_rows).into_io()? {
+        (NullHeaderRaw::AllValid, end) => Ok((None, end, false)),
+        (NullHeaderRaw::AllNull, end) => Ok((Some(Bitmap::new_all_unset(num_rows)), end, true)),
+        (NullHeaderRaw::Bitmap(bytes), end) => Ok((
+            Some(bitmap_from_fill(num_rows, |dst| {
+                fill_words_from_le_bytes(bytes, num_rows, dst);
+            })),
+            end,
+            false,
+        )),
+    }
 }
 
 pub(crate) fn decode_null_header_selected(
@@ -128,13 +143,26 @@ pub(crate) fn decode_null_header_selected(
     num_rows: usize,
     active_rows: &[u32],
 ) -> Result<(Option<Bitmap>, usize, bool), IoError> {
-    let (words, end, all_null) =
-        decode_null_header_selected_words(raw, num_rows, active_rows).into_io()?;
-    Ok((
-        words.map(|w| bitmap_from_words(w, active_rows.len())),
-        end,
-        all_null,
-    ))
+    match decode_null_header_raw(raw, num_rows).into_io()? {
+        (NullHeaderRaw::AllValid, end) => Ok((None, end, false)),
+        (NullHeaderRaw::AllNull, end) => {
+            Ok((Some(Bitmap::new_all_unset(active_rows.len())), end, true))
+        }
+        (NullHeaderRaw::Bitmap(bytes), end) => {
+            let mut any_null = false;
+            let mut any_valid = false;
+            let bm = bitmap_from_fill(active_rows.len(), |dst| {
+                (any_null, any_valid) = fill_selected_words_from_le_bytes(bytes, active_rows, dst);
+            });
+            if !any_valid {
+                Ok((Some(bm), end, true))
+            } else if !any_null {
+                Ok((None, end, false))
+            } else {
+                Ok((Some(bm), end, false))
+            }
+        }
+    }
 }
 
 pub fn int_kind_from_data_type(dt: &DataType) -> Option<IntKind> {
@@ -679,23 +707,136 @@ macro_rules! prim_fill_method {
         fn $fn_name(
             &mut self,
             rows: usize,
-            nulls: Option<Vec<u64>>,
+            nulls: Option<Bitmap>,
             fill: impl FnOnce(&mut [$ty]) -> Result<(), FormatError>,
         ) -> Result<Vector, FormatError> {
             let mut b = MutableBuffer::<$ty>::zeroed(rows);
             fill(b.as_mut_slice())?;
             Ok(Vector::Flat(FlatVector::$flat_var {
                 values: b.freeze(),
-                nulls: nulls.map(|w| bitmap_from_words(w, rows)),
+                nulls,
             }))
         }
     };
 }
 
+fn fill_const_prim<T: Copy + Default + Send + Sync + 'static>(
+    val: T,
+    rows: usize,
+) -> AlignedBuffer<T> {
+    let mut b = MutableBuffer::<T>::with_capacity(rows);
+    b.resize(rows, val);
+    b.freeze()
+}
+
+fn nullable_constant_vector(
+    scalar: ScalarValue,
+    rows: usize,
+    nulls: Bitmap,
+) -> Result<Vector, FormatError> {
+    macro_rules! prim_const {
+        ($v:expr, $var:ident) => {
+            FlatVector::$var {
+                values: fill_const_prim($v, rows),
+                nulls: Some(nulls),
+            }
+        };
+    }
+    let flat = match scalar {
+        ScalarValue::Null(dt) => return Ok(Vector::new_null(dt, rows)),
+        ScalarValue::Boolean(v) => FlatVector::Boolean {
+            values: if v {
+                Bitmap::new_all_set(rows)
+            } else {
+                Bitmap::new_all_unset(rows)
+            },
+            nulls: Some(nulls),
+        },
+        ScalarValue::Int8(v) => prim_const!(v, Int8),
+        ScalarValue::Int16(v) => prim_const!(v, Int16),
+        ScalarValue::Int32(v) => prim_const!(v, Int32),
+        ScalarValue::Int64(v) => prim_const!(v, Int64),
+        ScalarValue::UInt8(v) => prim_const!(v, UInt8),
+        ScalarValue::UInt16(v) => prim_const!(v, UInt16),
+        ScalarValue::UInt32(v) => prim_const!(v, UInt32),
+        ScalarValue::UInt64(v) => prim_const!(v, UInt64),
+        ScalarValue::Float32(v) => prim_const!(v, Float32),
+        ScalarValue::Float64(v) => prim_const!(v, Float64),
+        ScalarValue::Date32(v) => prim_const!(v, Date32),
+        ScalarValue::TimestampMicros(v) => prim_const!(v, TimestampMicros),
+        ScalarValue::Decimal128(v, precision, scale) => FlatVector::Decimal128 {
+            values: fill_const_prim(v, rows),
+            precision,
+            scale,
+            nulls: Some(nulls),
+        },
+        ScalarValue::Utf8(s) => {
+            let bytes = s.as_bytes();
+            let is_ascii = s.is_ascii();
+            let (view, buffers) = if bytes.len() <= StringView::INLINE_MAX {
+                (StringView::new_inline(bytes), Vec::new())
+            } else {
+                let view = StringView::try_new_out_of_line(bytes, 0, 0)
+                    .map_err(|e| FormatError::internal(e.to_string()))?;
+                (view, vec![StringBuffer::from(s.into_bytes())])
+            };
+            FlatVector::Utf8 {
+                views: fill_const_prim(view, rows),
+                buffers: std::sync::Arc::new(buffers),
+                nulls: Some(nulls),
+                is_ascii,
+            }
+        }
+        ScalarValue::Binary(b) => {
+            let (view, buffers) = if b.len() <= StringView::INLINE_MAX {
+                (BinaryView(StringView::new_inline(&b)), Vec::new())
+            } else {
+                let view = BinaryView(
+                    StringView::try_new_out_of_line(&b, 0, 0)
+                        .map_err(|e| FormatError::internal(e.to_string()))?,
+                );
+                (view, vec![StringBuffer::from(b)])
+            };
+            FlatVector::Binary {
+                views: fill_const_prim(view, rows),
+                buffers: std::sync::Arc::new(buffers),
+                nulls: Some(nulls),
+            }
+        }
+        ScalarValue::Variant(v) => {
+            let bytes = v.as_bytes();
+            let len = u32::try_from(bytes.len())
+                .map_err(|_| FormatError::data_corruption("Constant Variant exceeds u32 length"))?;
+            let slice = VariantSlice { offset: 0, len };
+            FlatVector::Variant {
+                slices: fill_const_prim(slice, rows),
+                arena: AlignedBuffer::from_slice(bytes),
+                nulls: Some(nulls),
+            }
+        }
+        other => {
+            exn::bail!(FormatError::data_corruption(format!(
+                "Unsupported nullable constant page type {:?}",
+                other.data_type()
+            )));
+        }
+    };
+    Ok(Vector::Flat(flat))
+}
+
 impl PageDecodeOutput for VectorPageOutput<'_> {
     type Output = Vector;
+    type Bitmap = Bitmap;
     type Utf8Sink = OwnedViewSink<StringView>;
     type BinarySink = OwnedViewSink<BinaryView>;
+
+    fn bitmap_from_fill(&mut self, rows: usize, fill: impl FnOnce(&mut [u64])) -> Bitmap {
+        bitmap_from_fill(rows, fill)
+    }
+
+    fn bitmap_slice(bitmap: &Bitmap) -> BitSlice<'_> {
+        bit_slice(bitmap)
+    }
 
     fn all_null(&mut self, rows: usize, _field: &GooseField, narrow_i64: bool) -> Vector {
         let dt = if narrow_i64 {
@@ -710,7 +851,7 @@ impl PageDecodeOutput for VectorPageOutput<'_> {
         &mut self,
         value: ConstantRaw<'_>,
         rows: usize,
-        nulls: Option<Vec<u64>>,
+        nulls: Option<Bitmap>,
     ) -> Result<Vector, FormatError> {
         let scalar = match value {
             ConstantRaw::Scalar(s) => format_scalar_to_ir(s),
@@ -720,39 +861,24 @@ impl PageDecodeOutput for VectorPageOutput<'_> {
                     .to_owned(),
             ),
         };
-        let Some(words) = nulls else {
+        let Some(bm) = nulls else {
             return Ok(Vector::Constant(ConstantVector::new(scalar, rows)));
         };
-        let bm = bitmap_from_words(words, rows);
-        let null_val = ScalarValue::Null(scalar.data_type());
-        let vals: Vec<ScalarValue> = (0..rows)
-            .map(|i| {
-                if bm.is_set(i) {
-                    scalar.clone()
-                } else {
-                    null_val.clone()
-                }
-            })
-            .collect();
-        Vector::from_scalars(&scalar.data_type(), &vals)
-            .map_err(|e| FormatError::internal(e.to_string()).into())
+        nullable_constant_vector(scalar, rows, bm)
     }
 
-    fn bool_words(&mut self, words: Vec<u64>, rows: usize, nulls: Option<Vec<u64>>) -> Vector {
-        Vector::Flat(FlatVector::Boolean {
-            values: bitmap_from_words(words, rows),
-            nulls: nulls.map(|w| bitmap_from_words(w, rows)),
-        })
+    fn bool_bitmap(&mut self, values: Bitmap, nulls: Option<Bitmap>) -> Vector {
+        Vector::Flat(FlatVector::Boolean { values, nulls })
     }
 
     fn int_kind_fill(
         &mut self,
         kind: IntKind,
         rows: usize,
-        nulls: Option<Vec<u64>>,
+        nulls: Option<Bitmap>,
         fill: impl FnOnce(&mut IntSliceOut<'_>) -> Result<(), FormatError>,
     ) -> Result<Vector, FormatError> {
-        fill_int_kind_vector(kind, rows, nulls.map(|w| bitmap_from_words(w, rows)), fill)
+        fill_int_kind_vector(kind, rows, nulls, fill)
     }
 
     prim_fill_method!(u64_fill, u64, UInt64);
@@ -760,21 +886,21 @@ impl PageDecodeOutput for VectorPageOutput<'_> {
     prim_fill_method!(f64_fill, f64, Float64);
     prim_fill_method!(timestamp_micros_fill, i64, TimestampMicros);
 
-    fn f32_le_bytes(&mut self, le_bytes: &[u8], rows: usize, nulls: Option<Vec<u64>>) -> Vector {
+    fn f32_le_bytes(&mut self, le_bytes: &[u8], rows: usize, nulls: Option<Bitmap>) -> Vector {
         let mut b = MutableBuffer::<f32>::with_capacity(rows);
         b.extend_from_le_bytes(le_bytes);
         Vector::Flat(FlatVector::Float32 {
             values: b.freeze(),
-            nulls: nulls.map(|w| bitmap_from_words(w, rows)),
+            nulls,
         })
     }
 
-    fn f64_le_bytes(&mut self, le_bytes: &[u8], rows: usize, nulls: Option<Vec<u64>>) -> Vector {
+    fn f64_le_bytes(&mut self, le_bytes: &[u8], rows: usize, nulls: Option<Bitmap>) -> Vector {
         let mut b = MutableBuffer::<f64>::with_capacity(rows);
         b.extend_from_le_bytes(le_bytes);
         Vector::Flat(FlatVector::Float64 {
             values: b.freeze(),
-            nulls: nulls.map(|w| bitmap_from_words(w, rows)),
+            nulls,
         })
     }
 
@@ -783,7 +909,7 @@ impl PageDecodeOutput for VectorPageOutput<'_> {
         rows: usize,
         precision: u8,
         scale: i8,
-        nulls: Option<Vec<u64>>,
+        nulls: Option<Bitmap>,
         fill: impl FnOnce(&mut [i128]) -> Result<(), FormatError>,
     ) -> Result<Vector, FormatError> {
         let mut b = MutableBuffer::<i128>::zeroed(rows);
@@ -792,14 +918,14 @@ impl PageDecodeOutput for VectorPageOutput<'_> {
             values: b.freeze(),
             precision,
             scale,
-            nulls: nulls.map(|w| bitmap_from_words(w, rows)),
+            nulls,
         }))
     }
 
     fn dict_codes(
         &mut self,
         rows: usize,
-        nulls: Option<Vec<u64>>,
+        nulls: Option<Bitmap>,
         narrow_i64: bool,
         fill: impl FnOnce(&mut [u32]) -> Result<(), FormatError>,
     ) -> Result<Vector, FormatError> {
@@ -811,7 +937,7 @@ impl PageDecodeOutput for VectorPageOutput<'_> {
         Ok(materialize_dict_vector(
             dict,
             buf.freeze(),
-            nulls.map(|w| bitmap_from_words(w, rows)),
+            nulls,
             narrow_i64,
         ))
     }
@@ -819,15 +945,18 @@ impl PageDecodeOutput for VectorPageOutput<'_> {
     fn utf8_with_sink(
         &mut self,
         rows: usize,
-        nulls: Option<Vec<u64>>,
-        fill: impl FnOnce(&mut Self::Utf8Sink) -> Result<(Option<Vec<u8>>, bool), FormatError>,
+        nulls: Option<Bitmap>,
+        fill: impl FnOnce(
+            &mut Self::Utf8Sink,
+            Option<BitSlice<'_>>,
+        ) -> Result<(Option<Vec<u8>>, bool), FormatError>,
     ) -> Result<Vector, FormatError> {
         let mut sink = OwnedViewSink(MutableBuffer::<StringView>::with_capacity(rows));
-        let (slab, is_ascii) = fill(&mut sink)?;
+        let (slab, is_ascii) = fill(&mut sink, nulls.as_ref().map(bit_slice))?;
         Ok(Vector::Flat(FlatVector::Utf8 {
             views: sink.0.freeze(),
             buffers: slab_buffers(slab),
-            nulls: nulls.map(|w| bitmap_from_words(w, rows)),
+            nulls,
             is_ascii,
         }))
     }
@@ -835,15 +964,18 @@ impl PageDecodeOutput for VectorPageOutput<'_> {
     fn binary_with_sink(
         &mut self,
         rows: usize,
-        nulls: Option<Vec<u64>>,
-        fill: impl FnOnce(&mut Self::BinarySink) -> Result<Option<Vec<u8>>, FormatError>,
+        nulls: Option<Bitmap>,
+        fill: impl FnOnce(
+            &mut Self::BinarySink,
+            Option<BitSlice<'_>>,
+        ) -> Result<Option<Vec<u8>>, FormatError>,
     ) -> Result<Vector, FormatError> {
         let mut sink = OwnedViewSink(MutableBuffer::<BinaryView>::with_capacity(rows));
-        let slab = fill(&mut sink)?;
+        let slab = fill(&mut sink, nulls.as_ref().map(bit_slice))?;
         Ok(Vector::Flat(FlatVector::Binary {
             views: sink.0.freeze(),
             buffers: slab_buffers(slab),
-            nulls: nulls.map(|w| bitmap_from_words(w, rows)),
+            nulls,
         }))
     }
 
@@ -851,18 +983,17 @@ impl PageDecodeOutput for VectorPageOutput<'_> {
         &mut self,
         body: &[u8],
         num_rows: usize,
-        nulls: Option<Vec<u64>>,
+        nulls: Option<Bitmap>,
         active_rows: Option<&[u32]>,
         tmp: &mut Vec<u64>,
     ) -> Result<Vector, FormatError> {
         let out_rows = active_rows.map_or(num_rows, <[u32]>::len);
-        let null_bm = nulls.map(|w| bitmap_from_words(w, out_rows));
         let init_bytes = if active_rows.is_none() { body.len() } else { 0 };
         let mut builder = VariantVectorBuilder::with_capacity_and_bytes(out_rows, init_bytes);
         visit_plain_bytes(
             body,
             num_rows,
-            null_bm.as_ref().map(bit_slice),
+            nulls.as_ref().map(bit_slice),
             active_rows,
             tmp,
             |row| {
@@ -1050,10 +1181,8 @@ pub fn decode_utf8_fsst_to_vector(
     fsst: &FsstTable,
     tmp_u64: &mut Vec<u64>,
 ) -> Result<Vector, IoError> {
-    let null_words = nulls.as_ref().map(|bm| bitmap_to_words(bm, num_rows));
     let mut out = VectorPageOutput::new(&DataType::Utf8, None);
-    decode_utf8_fsst_with_output(body, num_rows, None, null_words, fsst, tmp_u64, &mut out)
-        .into_io()
+    decode_utf8_fsst_with_output(body, num_rows, None, nulls, fsst, tmp_u64, &mut out).into_io()
 }
 
 pub fn decode_pfor_to_vector(
@@ -1062,9 +1191,8 @@ pub fn decode_pfor_to_vector(
     kind: IntKind,
     nulls: Option<Bitmap>,
 ) -> Result<Vector, IoError> {
-    let null_words = nulls.as_ref().map(|bm| bitmap_to_words(bm, num_rows));
     let mut out = VectorPageOutput::new(&DataType::Int64, None);
-    decode_pfor_with_output(body, num_rows, None, kind, null_words, &mut out).into_io()
+    decode_pfor_with_output(body, num_rows, None, kind, nulls, &mut out).into_io()
 }
 
 pub(crate) fn decode_dict_sub_column_page(
@@ -1270,9 +1398,9 @@ impl DecodedPageOffsetsExt for DecodedPageOffsets {
                 row_count,
             )));
         }
-        let sub_nulls = self
-            .sub_block_null_words(row_start, row_count)
-            .map(|w| bitmap_from_words(w, row_count));
+        let sub_nulls = self.sub_block_nulls_into(row_start, row_count, |rows, fill| {
+            bitmap_from_fill(rows, |dst| fill(dst))
+        });
         decode_bytes_vec!(self.is_utf8, row_count, sub_nulls, |null_slice, sink| {
             let (used_slab, is_ascii) = self
                 .decode_sub_block_payload_into(
@@ -1297,15 +1425,12 @@ pub fn decode_utf8_fsst_selected_to_vector(
     fsst: &FsstTable,
     tmp_u64: &mut Vec<u64>,
 ) -> Result<Vector, IoError> {
-    let null_words = selected_nulls
-        .as_ref()
-        .map(|bm| bitmap_to_words(bm, active_rows.len()));
     let mut out = VectorPageOutput::new(&DataType::Utf8, None);
     decode_utf8_fsst_with_output(
         body,
         num_rows,
         Some(active_rows),
-        null_words,
+        selected_nulls,
         fsst,
         tmp_u64,
         &mut out,
@@ -1321,19 +1446,8 @@ pub fn decode_pfor_selected(
     kind: IntKind,
     nulls: Option<Bitmap>,
 ) -> Result<Vector, IoError> {
-    let null_words = nulls
-        .as_ref()
-        .map(|bm| bitmap_to_words(bm, active_rows.len()));
     let mut out = VectorPageOutput::new(&DataType::Int64, None);
-    decode_pfor_with_output(
-        body,
-        num_rows,
-        Some(active_rows),
-        kind,
-        null_words,
-        &mut out,
-    )
-    .into_io()
+    decode_pfor_with_output(body, num_rows, Some(active_rows), kind, nulls, &mut out).into_io()
 }
 
 #[cfg(feature = "test-utils")]
@@ -1346,8 +1460,6 @@ pub fn decode_byte_stream_split(
     nulls: Option<Bitmap>,
 ) -> Result<Vector, IoError> {
     let field = goose_field_from_ir(1, &Field::new("x", data_type.clone(), true));
-    let out_rows = active_rows.map_or(num_rows, <[u32]>::len);
-    let null_words = nulls.as_ref().map(|bm| bitmap_to_words(bm, out_rows));
     let mut out = VectorPageOutput::new(data_type, None);
     decode_byte_stream_split_with_output(
         body,
@@ -1355,7 +1467,7 @@ pub fn decode_byte_stream_split(
         active_rows,
         &field,
         int_kind,
-        null_words,
+        nulls,
         &mut out,
     )
     .into_io()

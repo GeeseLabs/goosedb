@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Self-describing, strictly immutable single-table `.goose` v3 columnar files.
+//! Self-describing, strictly immutable single-table `.goose` columnar files (`FILE_VERSION = 1`).
 
 pub(crate) mod codec;
 pub(crate) mod root;
-pub(crate) mod scan;
-pub(crate) mod write;
+pub mod scan;
+pub mod write;
 
 pub(crate) mod catalog {
     pub(crate) use goose_format::catalog::*;
@@ -78,6 +78,7 @@ pub(crate) use goose_format::file::MIN_FILE_BYTES;
 pub(crate) use goose_format::schema;
 pub(crate) use goose_format::stripe;
 use goose_ir::Schema;
+use goose_ir::SinkWriteMode;
 use goose_vector::RowVector;
 use root::LocationReader;
 use root::read_remote_file_view_with_len;
@@ -88,16 +89,16 @@ use scan::GooseScanCounters;
 pub use scan::GooseScanMetrics;
 pub(crate) use scan::GooseStageScan;
 pub use scan::GooseTableSource;
-pub(crate) use scan::open_goose_morsel_cursor_with_driver;
-pub(crate) use scan::prefetch_goose_morsel;
-pub(crate) use scan::read_goose_morsel_streaming_with_driver;
+pub use scan::open_goose_morsel_cursor_with_driver;
+pub use scan::prefetch_goose_morsel;
+pub use scan::read_goose_morsel_streaming_with_driver;
 pub use write::GooseColumnWriteOptions;
 pub use write::GooseFileWriter;
-pub(crate) use write::GooseFragment;
+pub use write::GooseFragment;
 pub use write::GooseSortKey;
 pub use write::GooseWriteOptions;
 pub use write::GooseWriteSummary;
-pub(crate) use write::empty_goose_file_bytes;
+pub use write::empty_goose_file_bytes;
 pub use write::write_goose_file;
 
 use crate::IoError;
@@ -107,7 +108,6 @@ pub(crate) use crate::goose_db::codec::schema::GooseFileView;
 use crate::local_path_from_location;
 use crate::object_store::ObjectStore;
 use crate::parquet_reader::prefetch::ObjectStoreScanOptions;
-use crate::sink::SinkWriteMode;
 
 fn io_error(e: io::Error) -> IoError {
     if let Some(cause) = e.get_ref().and_then(|e| e.downcast_ref::<IoError>()) {
@@ -121,8 +121,8 @@ fn io_error(e: io::Error) -> IoError {
 }
 
 /// Whether a path or object URI names a `.goose` data file.
-pub(crate) use goose_io::has_native_extension;
-pub use goose_io::is_goose_location;
+pub use crate::has_native_extension;
+pub use crate::is_goose_location;
 
 /// Identifies an immutable local `.goose` file: its length, identity/mtime version, and 56-byte
 /// trailer bytes (guarding against coarse-timestamp in-place corruption in tests).
@@ -146,7 +146,7 @@ impl LocalFileState {
     }
 }
 
-/// An opened, immutable single-table `.goose` v3 columnar file.
+/// An opened, immutable single-table `.goose` columnar file (`FILE_VERSION = 1`).
 #[derive(Clone)]
 pub struct GooseFile {
     location: String,
@@ -156,7 +156,7 @@ pub struct GooseFile {
 }
 
 impl GooseFile {
-    /// Opens an existing local or remote `.goose` v3 file and validates its footer.
+    /// Opens an existing local or remote `.goose` file and validates its footer.
     pub fn open_location(location: &str, credentials: StorageCredentials) -> Result<Self, IoError> {
         let (reader, len) = LocationReader::open(location, credentials.clone())?;
         let Some(len) = len else {
@@ -170,9 +170,7 @@ impl GooseFile {
         };
         let path = std::fs::canonicalize(local_path_from_location(location)?).map_err(io_error)?;
         let resolved = path.to_string_lossy().into_owned();
-        let cache = Arc::clone(
-            &crate::LakehouseGlobalContext::of(&crate::object_store::default_host()).goose_views,
-        );
+        let cache = Arc::clone(crate::object_store::default_io().decoded.goose_views());
         let state = LocalFileState::read(&reader, len);
         let key = state
             .as_ref()
@@ -200,7 +198,7 @@ impl GooseFile {
         })
     }
 
-    /// Opens an existing `.goose` v3 file backed by an explicit [`ObjectStore`].
+    /// Opens an existing `.goose` file backed by an explicit [`ObjectStore`].
     pub fn open_with_store(location: &str, store: Arc<dyn ObjectStore>) -> Result<Self, IoError> {
         let reader = LocationReader::Remote(store);
         let view = reader.read_file_view(location, None)?;
@@ -212,9 +210,9 @@ impl GooseFile {
         })
     }
 
-    /// Opens a remote `.goose` v3 file whose length is already known (e.g., from an Iceberg
+    /// Opens a remote `.goose` file whose length is already known (e.g., from an Iceberg
     /// manifest), optionally reusing a prefetched tail from [`Self::remote_tail_range`].
-    pub(crate) fn open_remote_with_len(
+    pub fn open_remote_with_len(
         location: &str,
         store: Arc<dyn ObjectStore>,
         len: u64,
@@ -233,11 +231,11 @@ impl GooseFile {
     }
 
     /// Tail byte range `[start, start + size)` fetched first on a remote open of a `len`-byte file.
-    pub(crate) fn remote_tail_range(len: u64) -> (u64, usize) {
+    pub fn remote_tail_range(len: u64) -> (u64, usize) {
         remote_tail_range(len)
     }
 
-    /// Writes `batches` into a single immutable local `.goose` v3 file.
+    /// Writes `batches` into a single immutable local `.goose` file.
     pub fn write_batches(
         path: impl AsRef<Path>,
         schema: &Schema,
@@ -416,22 +414,22 @@ impl GooseTableSource {
     }
 
     /// Field IDs stored for the file's columns, in schema order.
-    pub(crate) fn field_ids(&self) -> Result<Vec<u32>, IoError> {
+    pub fn field_ids(&self) -> Result<Vec<u32>, IoError> {
         Ok(self.single_file()?.file.field_ids())
     }
 
     /// Whether the writer assigned external field IDs (such as Apache Iceberg field IDs).
-    pub(crate) fn has_assigned_field_ids(&self) -> Result<bool, IoError> {
+    pub fn has_assigned_field_ids(&self) -> Result<bool, IoError> {
         Ok(self.single_file()?.file.has_assigned_field_ids())
     }
 
     /// Total row count across all files in this source.
-    pub(crate) fn total_rows(&self) -> Result<u64, IoError> {
+    pub fn total_rows(&self) -> Result<u64, IoError> {
         Ok(self.total_rows)
     }
 
-    /// File-level column statistics; see [`catalog::summarize_columns`].
-    pub(crate) fn column_summaries(&self) -> Result<ColumnSummaries, IoError> {
+    /// File-level column statistics; see `catalog::summarize_columns`.
+    pub fn column_summaries(&self) -> Result<ColumnSummaries, IoError> {
         let f = self.single_file()?;
         Ok(catalog::summarize_columns(
             &f.file.schema,
@@ -440,7 +438,7 @@ impl GooseTableSource {
     }
 
     /// `(stripe_id, num_rows)` of each stripe in row order for a single `.goose` file.
-    pub(crate) fn stripe_rows(&self) -> Result<Vec<(u64, u64)>, IoError> {
+    pub fn stripe_rows(&self) -> Result<Vec<(u64, u64)>, IoError> {
         let f = self.single_file()?;
         (0..f.file.num_stripes())
             .map(|i| {
@@ -451,7 +449,7 @@ impl GooseTableSource {
     }
 
     /// Zone-map statistics of each column in stripe `stripe_idx`, when recorded.
-    pub(crate) fn stripe_column_stats(
+    pub fn stripe_column_stats(
         &self,
         stripe_idx: usize,
     ) -> Result<Vec<Option<goose_function::stats::ColumnStats>>, IoError> {

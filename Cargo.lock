@@ -1708,6 +1708,7 @@ dependencies = [
  "fastant",
  "flate2",
  "futures-core",
+ "goose-format",
  "goose-function",
  "goose-io",
  "goose-ir",

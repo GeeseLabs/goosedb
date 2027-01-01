@@ -327,6 +327,12 @@ pub const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ),
     ("crates/goose-io/src/format/adaptive_encoder.rs", 1, 0, 0),
     (
+        "crates/goose-io/src/format/goose_db/scan/cursor.rs",
+        1,
+        0,
+        0,
+    ),
+    (
         "crates/goose-io/src/format/parquet_reader/cursor/filter.rs",
         1,
         0,
@@ -348,12 +354,6 @@ pub const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     (
         "crates/goose-io/src/store/opendal_store/transport.rs",
         8,
-        0,
-        0,
-    ),
-    (
-        "crates/goose-lakehouse/src/goose_db/scan/cursor.rs",
-        1,
         0,
         0,
     ),

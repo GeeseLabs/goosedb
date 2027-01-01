@@ -23,6 +23,7 @@ pub mod avro_source;
 pub mod coalesce;
 pub mod dataset_layout;
 pub mod glob_hive;
+pub mod goose_db;
 pub mod local_scan;
 pub mod nested_arrow;
 pub mod parquet_reader;

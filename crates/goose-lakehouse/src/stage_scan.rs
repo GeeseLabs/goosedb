@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Lakehouse stage-scan wire types (`Iceberg`, `.goose`) and unified stage-source decoder
-//! wrapping [`goose_io::stage_scan`].
+//! Lakehouse stage-scan wire types (`Iceberg`) and unified stage-source decoder
+//! delegating core formats (`Range`, `Goose`, `Parquet`, `Text`, `Sample`) to
+//! [`goose_io::stage_scan::decode_core_stage_source`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,15 +22,12 @@ use std::sync::Arc;
 use bytes::Bytes;
 use goose_io::HttpUrlPolicy;
 use goose_io::IoError;
-use goose_io::ParquetTableSource;
-use goose_io::RangeTableSource;
-use goose_io::TextTableSource;
 use goose_io::credentials::StorageCredentials;
 pub use goose_io::stage_scan::CUSTOM_STAGE_SCAN;
+pub use goose_io::stage_scan::ICEBERG_STAGE_SCAN;
 pub use goose_io::stage_scan::IoStageScanPayload;
 pub use goose_io::stage_scan::ParquetStageFile;
 pub use goose_io::stage_scan::ParquetStageScan;
-pub use goose_io::stage_scan::RawStageJson;
 pub use goose_io::stage_scan::SAMPLE_STAGE_SCAN;
 pub use goose_io::stage_scan::STAGE_HEADER_LEN;
 pub use goose_io::stage_scan::STAGE_SCAN_FORMAT_VERSION;
@@ -40,9 +38,12 @@ pub use goose_io::stage_scan::WireScalar;
 pub use goose_io::stage_scan::WireSchema;
 pub use goose_io::stage_scan::WireTextFormat;
 pub use goose_io::stage_scan::custom;
+use goose_io::stage_scan::decode_core_stage_source;
+use goose_io::stage_scan::decode_framed_json_stage_scan;
 pub use goose_io::stage_scan::decode_io_stage_scan;
 pub use goose_io::stage_scan::encode_custom_stage_source;
 pub use goose_io::stage_scan::encode_custom_stage_source_with_options;
+use goose_io::stage_scan::encode_framed_json_stage_scan;
 pub use goose_io::stage_scan::encode_io_stage_scan;
 use goose_ir::Schema;
 use goose_vector::TableSource;
@@ -52,7 +53,6 @@ use serde::Serialize;
 
 use crate::FormatRegistry;
 use crate::FormatStageContext;
-use crate::GooseTableSource;
 use crate::IcebergTableSource;
 use crate::LakehouseGlobalContext;
 use crate::iceberg::manifest::DataFileEntry;
@@ -243,21 +243,19 @@ pub fn encode_iceberg_stage_scan(
     footer_blobs: &[Bytes],
     http_policy: HttpUrlPolicy,
 ) -> exn::Result<Vec<u8>, IoError> {
-    let raw = RawStageJson::from_serialize(scan)?;
-    encode_io_stage_scan(&IoStageScanPayload::Iceberg(raw), footer_blobs, http_policy)
+    encode_framed_json_stage_scan(
+        ICEBERG_STAGE_SCAN,
+        STAGE_SCAN_FORMAT_VERSION,
+        scan,
+        footer_blobs,
+        http_policy,
+    )
 }
 
-pub fn decode_iceberg_stage_scan(raw: &RawStageJson) -> exn::Result<IcebergStageScan, IoError> {
-    raw.deserialize()
-}
-
-pub fn encode_goose_stage_scan(
-    scan: &crate::goose_db::GooseStageScan,
-    footer_blobs: &[Bytes],
-    http_policy: HttpUrlPolicy,
-) -> exn::Result<Vec<u8>, IoError> {
-    let raw = RawStageJson::from_serialize(scan)?;
-    encode_io_stage_scan(&IoStageScanPayload::Goose(raw), footer_blobs, http_policy)
+pub fn decode_iceberg_stage_scan(
+    bytes: &[u8],
+) -> exn::Result<(IcebergStageScan, Vec<Bytes>, HttpUrlPolicy), IoError> {
+    decode_framed_json_stage_scan(ICEBERG_STAGE_SCAN, bytes)
 }
 
 #[cfg(feature = "test-utils")]
@@ -289,50 +287,33 @@ pub(crate) fn decode_stage_source_with_registry(
     registry: Option<&FormatRegistry>,
     provider_credentials: &StorageCredentials,
 ) -> exn::Result<Arc<dyn TableSource>, IoError> {
-    if let Some((&[version, kind, _policy], body)) = payload.split_first_chunk::<STAGE_HEADER_LEN>()
-        && version == STAGE_SCAN_FORMAT_VERSION
-        && kind == SAMPLE_STAGE_SCAN
-    {
-        return goose_sample::decode_stage_source_body(name, body);
-    }
-    let (decoded, footer_blobs, http) = decode_io_stage_scan(payload)?;
-    let is_custom = matches!(decoded, IoStageScanPayload::Custom(_));
-    let mut policy = provider_credentials.location_policy().clone();
-    if http == HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback {
-        policy.http = http;
-    }
-    let creds = if is_custom && credentials.is_empty() {
-        provider_credentials.clone()
-    } else {
-        StorageCredentials::from_wire_entries(credentials)?
-    };
-    let creds = creds.with_location_policy(policy);
-    match decoded {
-        IoStageScanPayload::Range(scan) => {
-            let src = RangeTableSource::from_stage(name, scan)?;
-            Ok(Arc::new(src))
-        }
-        IoStageScanPayload::Goose(raw) => {
-            let scan: crate::goose_db::GooseStageScan = raw.deserialize()?;
-            let src = GooseTableSource::from_stage(name, schema, scan, creds)?;
-            Ok(Arc::new(src))
-        }
-        IoStageScanPayload::Parquet(scan) => Ok(ParquetTableSource::from_stage_scan(
-            name,
-            scan,
-            &footer_blobs,
-            creds,
-        )?),
-        IoStageScanPayload::Iceberg(raw) => {
-            let scan: IcebergStageScan = raw.deserialize()?;
+    if let Some((&[_version, kind, _policy], _)) = payload.split_first_chunk::<STAGE_HEADER_LEN>() {
+        if kind == ICEBERG_STAGE_SCAN {
+            let (scan, _footer_blobs, http) = decode_iceberg_stage_scan(payload)?;
+            let mut policy = provider_credentials.location_policy().clone();
+            if http == HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback {
+                policy.http = http;
+            }
+            let creds =
+                StorageCredentials::from_wire_entries(credentials)?.with_location_policy(policy);
             let src = IcebergTableSource::from_stage_scan(name, schema.clone(), scan, creds)?;
-            Ok(Arc::new(src))
+            return Ok(Arc::new(src));
         }
-        IoStageScanPayload::Text(scan) => {
-            let src = TextTableSource::from_stage_scan(name, scan, creds)?;
-            Ok(Arc::new(src))
-        }
-        IoStageScanPayload::Custom(scan) => {
+        if kind == CUSTOM_STAGE_SCAN {
+            let (decoded, footer_blobs, http) = decode_io_stage_scan(payload)?;
+            let IoStageScanPayload::Custom(scan) = decoded else {
+                unreachable!("CUSTOM_STAGE_SCAN always decodes to Custom variant");
+            };
+            let mut policy = provider_credentials.location_policy().clone();
+            if http == HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback {
+                policy.http = http;
+            }
+            let creds = if credentials.is_empty() {
+                provider_credentials.clone()
+            } else {
+                StorageCredentials::from_wire_entries(credentials)?
+            }
+            .with_location_policy(policy);
             if let Some(location) = scan.location.as_deref() {
                 creds.location_policy().check_read_path(location)?;
             }
@@ -350,7 +331,8 @@ pub(crate) fn decode_stage_source_with_registry(
                 &footer_blobs,
                 &creds,
             );
-            driver.decode_stage_source(&scan.payload, &context)
+            return driver.decode_stage_source(&scan.payload, &context);
         }
     }
+    decode_core_stage_source(name, schema, payload, credentials, provider_credentials)
 }

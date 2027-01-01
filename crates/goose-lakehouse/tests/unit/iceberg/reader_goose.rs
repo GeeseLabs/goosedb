@@ -51,7 +51,6 @@ use goose_lakehouse::sink::SinkFormat;
 use goose_lakehouse::sink::SinkWriteMode;
 use goose_lakehouse::sink::commit_sink;
 use goose_lakehouse::sink::staging_dir_for;
-use goose_lakehouse::test_utils::goose_db::GooseFileTestExt;
 use goose_lakehouse::test_utils::goose_db::GooseFragment;
 use goose_lakehouse::test_utils::goose_db::GooseTableSourceTestExt;
 use goose_lakehouse::test_utils::iceberg::reader::IcebergGooseMorsel;
