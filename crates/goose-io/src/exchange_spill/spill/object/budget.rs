@@ -145,6 +145,7 @@ struct QueryUploadState {
 pub(crate) struct QueryUploadBudget {
     pub(crate) policy: SpillUploadPolicy,
     worker_slots: Arc<WorkerUploadSlots>,
+    memory: Option<goose_vector::ContainerMemory>,
     state: Mutex<QueryUploadState>,
     cv: Condvar,
     pub(crate) waiting_uploads: AtomicUsize,
@@ -153,7 +154,11 @@ pub(crate) struct QueryUploadBudget {
 }
 
 impl QueryUploadBudget {
-    pub(crate) fn new(policy: SpillUploadPolicy, worker_slots: Arc<WorkerUploadSlots>) -> Self {
+    pub(crate) fn new(
+        policy: SpillUploadPolicy,
+        worker_slots: Arc<WorkerUploadSlots>,
+        memory: Option<goose_vector::ContainerMemory>,
+    ) -> Self {
         Self {
             policy: SpillUploadPolicy {
                 part_bytes: policy.part_bytes.max(4096),
@@ -163,6 +168,7 @@ impl QueryUploadBudget {
                 max_part_retries: policy.max_part_retries,
             },
             worker_slots,
+            memory,
             state: Mutex::new(QueryUploadState {
                 active_uploads: 0,
                 peak_active_uploads: 0,
@@ -177,7 +183,7 @@ impl QueryUploadBudget {
     }
 
     fn effective_workspace_limit(&self) -> usize {
-        if let Some(container) = goose_vector::ContainerMemory::current() {
+        if let Some(container) = &self.memory {
             let cap = (container.effective_limit() / 4).max(64 << 10);
             self.policy.max_workspace_bytes.min(cap)
         } else {

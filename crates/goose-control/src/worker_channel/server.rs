@@ -23,9 +23,9 @@ use goose_distributed::transport::TUNNEL_FRAME_REPLY;
 use goose_distributed::transport::TUNNEL_FRAME_REQUEST;
 use goose_distributed::transport::TunnelSession;
 use goose_distributed::transport::decode_tunnel_frame;
-use goose_distributed::transport::dispatch_coordinator_tunnel_request;
-use goose_distributed::transport::register_worker_tunnel;
-use goose_distributed::transport::unregister_worker_tunnel;
+use goose_distributed::transport::dispatch_coordinator_tunnel_request_in;
+use goose_distributed::transport::register_worker_tunnel_in;
+use goose_distributed::transport::unregister_worker_tunnel_in;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
@@ -61,8 +61,7 @@ struct TunnelRegistrationGuard {
 impl Drop for TunnelRegistrationGuard {
     fn drop(&mut self) {
         self.session.close("Worker control channel disconnected");
-        let _global = self.control.global.enter();
-        unregister_worker_tunnel(&self.tunnel_addr, &self.session);
+        unregister_worker_tunnel_in(&self.control.global, &self.tunnel_addr, &self.session);
         self.control.cluster.mark_worker_offline_if_generation(
             &self.worker_id,
             self.generation,
@@ -196,10 +195,7 @@ pub async fn accept_worker_channel_with_timeouts(
         )
     };
 
-    {
-        let _global = control.global.enter();
-        register_worker_tunnel(tunnel_addr.clone(), Arc::clone(&session));
-    }
+    register_worker_tunnel_in(&control.global, tunnel_addr.clone(), Arc::clone(&session));
     let reg_result = control.cluster.register_tunnel_worker(WorkerRegistration {
         worker_id: worker_id.clone(),
         http_addr,
@@ -219,10 +215,7 @@ pub async fn accept_worker_channel_with_timeouts(
         },
     });
     if let Err(err) = reg_result {
-        {
-            let _global = control.global.enter();
-            unregister_worker_tunnel(&tunnel_addr, &session);
-        }
+        unregister_worker_tunnel_in(&control.global, &tunnel_addr, &session);
         let err_frame = encode_control_frame(&WorkerChannelServerMsg::error(&err))?;
         let _ = writer
             .write_binary_timeout(&err_frame, timeouts.write_timeout)
@@ -300,10 +293,12 @@ pub async fn accept_worker_channel_with_timeouts(
                         session.deliver_reply_slice(call_id, payload);
                     }
                     TUNNEL_FRAME_REQUEST => {
-                        let reply = {
-                            let _global = control.global.enter();
-                            dispatch_coordinator_tunnel_request(&tunnel_addr, call_id, payload)
-                        };
+                        let reply = dispatch_coordinator_tunnel_request_in(
+                            &control.global,
+                            &tunnel_addr,
+                            call_id,
+                            payload,
+                        );
                         if !queue.push_control(OutboundWs::Binary(reply)) {
                             break;
                         }

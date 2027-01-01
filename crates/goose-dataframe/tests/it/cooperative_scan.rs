@@ -222,7 +222,8 @@ fn ready_first_work_stealing_decodes_later_row_groups_while_straggler_slot_zero_
         host.set_extension(Arc::new(ExecGlobalContext::with_worker_threads_for_host(
             &host, 1,
         )));
-        let scan_budget = ScanByteBudget::tracked(None);
+        let scan_budget =
+            ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
 
         std::thread::scope(|s| {
             let _open_on_unwind = OpenGateOnDrop(Arc::clone(&gate));
@@ -373,7 +374,7 @@ fn two_phase_late_materialization_yields_sole_worker_thread_instead_of_blocking_
         // Schedule a peer task onto the SAME 1-worker pool and open `phase2_gate` FROM INSIDE
         // `goose-worker-0`, proving `goose-worker-0` yielded cooperatively during Phase 2 I/O!
         let _h = host.enter();
-        MorselThreadPool::global()
+        MorselThreadPool::for_host(&host)
             .for_tenant(&TenantTag::new("peer_tenant", 300).unwrap())
             .scope(1, &|_| {
                 let thread_name = std::thread::current().name().unwrap_or("").to_owned();

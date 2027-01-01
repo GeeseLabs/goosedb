@@ -73,6 +73,7 @@ pub use compact::rewrite_manifests_catalog;
 pub use compact::rewrite_manifests_location;
 pub use deletion_vector::WrittenDeletionVector;
 pub use deletion_vector::decode_deletion_vector_v1;
+pub use deletion_vector::decode_deletion_vector_v1_for_host;
 pub use deletion_vector::encode_deletion_vector_v1;
 pub use deletion_vector::encode_puffin_deletion_vectors_to_bytes;
 pub use deletion_vector::read_puffin_deletion_vector;

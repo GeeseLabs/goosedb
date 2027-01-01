@@ -375,11 +375,14 @@ fn open_flow_trace(path: &Path) -> std::io::Result<Box<dyn std::io::Write + Send
 
 impl SessionContext {
     pub fn new() -> Self {
-        Self::with_config(ExecutionConfig::default())
+        let global = goose_ir::GlobalContext::builder_from_host().build();
+        let config = ExecutionConfig::for_host(&global);
+        Self::with_config_for_host(config, global)
     }
 
     pub fn new_for_host(global: Arc<goose_ir::GlobalContext>) -> Self {
-        Self::with_config_for_host(ExecutionConfig::default(), global)
+        let config = ExecutionConfig::for_host(&global);
+        Self::with_config_for_host(config, global)
     }
 
     fn optimizer_for(config: &ExecutionConfig) -> Optimizer {
@@ -393,9 +396,12 @@ impl SessionContext {
 
     /// Creates a session bound to an explicit host [`goose_ir::GlobalContext`].
     pub fn with_config_for_host(
-        config: ExecutionConfig,
+        mut config: ExecutionConfig,
         global: Arc<goose_ir::GlobalContext>,
     ) -> Self {
+        if config.host.is_none() {
+            config.host = Some(Arc::clone(&global));
+        }
         let optimizer = Self::optimizer_for(&config);
         global.extension_or_init(|_| FLOW_SINK);
         let snapshot = Arc::new(SessionSnapshot {
@@ -658,7 +664,9 @@ impl SessionContext {
     pub fn fork_for_discovery(&self, cancel: Option<Arc<std::sync::atomic::AtomicBool>>) -> Self {
         let mut session = self.fork();
         session.execution = self.execution.clone();
-        let _deadline = self.deadline().enter();
+        let _deadline = self
+            .deadline()
+            .enter_for_host(Arc::clone(self.global_context()));
         session.execution.query_deadline = goose_vector::QueryDeadline::current();
         if let Some(budget) = goose_vector::ScanByteBudget::current_entered() {
             session.execution.scan_byte_budget =

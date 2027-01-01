@@ -166,7 +166,7 @@ pub(crate) fn compute_packed_prefix<K: Copy + Eq + Send + Sync>(
             (vec![ExactAcc::default()], vec![ExactAcc::default()])
         } else {
             let summaries: Vec<(ExactAcc, ExactAcc, bool)> =
-                MorselThreadPool::global().map(active_chunks, eff, |ci| {
+                MorselThreadPool::current().map(active_chunks, eff, |ci| {
                     let start = ci * chunk_size;
                     let end = start + chunk_lens[ci];
                     let slice = &packed[start..end];
@@ -229,7 +229,7 @@ pub(crate) fn compute_packed_prefix<K: Copy + Eq + Send + Sync>(
                         rem = tail;
                     }
                     let results: Vec<exn::Result<Option<Bitmap>, ExecError>> =
-                        MorselThreadPool::global().map(active_chunks, eff, |ci| {
+                        MorselThreadPool::current().map(active_chunks, eff, |ci| {
                             check()?;
                             let start = ci * chunk_size;
                             let len = chunk_lens[ci];
@@ -397,7 +397,7 @@ pub(crate) fn scatter_packed_rows<K: Copy + Send + Sync>(
     }
     let chunk_size = n.div_ceil(eff);
     let chunks: Vec<Mutex<&mut [u32]>> = dst[..n].chunks_mut(chunk_size).map(Mutex::new).collect();
-    MorselThreadPool::global().scope(chunks.len(), &|ci| {
+    MorselThreadPool::current().scope(chunks.len(), &|ci| {
         let start = ci * chunk_size;
         let mut out = chunks[ci].lock();
         let src = &packed[start..start + out.len()];

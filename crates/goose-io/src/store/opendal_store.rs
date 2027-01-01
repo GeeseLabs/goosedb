@@ -145,7 +145,7 @@ pub(crate) async fn send_admitted_for_host<
                 Ok(response) if request.is_some() && transient_status(response.status()) => {
                     let hint = transport::retry_after_for_host(host, response.headers());
                     if hint
-                        .zip(deadline.remaining_ms())
+                        .zip(deadline.remaining_ms_for_host(host))
                         .is_some_and(|(d, ms)| d >= Duration::from_millis(ms))
                     {
                         exn::bail!(IoError::new(
@@ -154,7 +154,7 @@ pub(crate) async fn send_admitted_for_host<
                         ));
                     }
                     if hint.is_some_and(|d| {
-                        deadline.remaining_ms().is_none() && d > DEFAULT_OP_TIMEOUT
+                        deadline.remaining_ms_for_host(host).is_none() && d > DEFAULT_OP_TIMEOUT
                             || tokio::time::Instant::now().checked_add(d).is_none()
                     }) {
                         return Ok((response, permit));

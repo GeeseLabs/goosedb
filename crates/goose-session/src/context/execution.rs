@@ -496,8 +496,10 @@ impl SessionContext {
         previous: Option<&ScanByteBudget>,
     ) -> exn::Result<impl Sized + use<>, DataFrameError> {
         let limits = self.effective_execution_limits();
-        let host = self.deadline().enter();
-        let deadline = goose_vector::QueryDeadline::after_ms(limits.timeout_ms).enter();
+        let host_ctx = Arc::clone(self.global_context());
+        let host = self.deadline().enter_for_host(Arc::clone(&host_ctx));
+        let deadline = goose_vector::QueryDeadline::after_ms_for_host(&host_ctx, limits.timeout_ms)
+            .enter_for_host(host_ctx);
         let scan = self.workspace_budget(&limits, None, previous)?.enter();
         // Tuple fields drop in order. Restore the enclosing deadline last.
         Ok((scan, deadline, host))
@@ -773,19 +775,21 @@ impl SessionContext {
         let pool = pool.or_else(|| self.execution.query_pool.clone());
         Ok(Box::new(move || {
             let _global = global.enter();
-            let _deadline = config.query_deadline.enter();
+            let _deadline = config.query_deadline.enter_for_host(Arc::clone(&global));
             let _budget = config.scan_byte_budget.enter();
             plan.register_scan_progress(&config.scan_byte_budget, &catalog);
             if !matches!(config.execution_mode, goose_exec::ExecutionMode::Local) {
                 let coordinator = Coordinator::with_sink_runtime(runtime);
                 let cancelled = cancel.unwrap_or_default();
+                let dist_host = Arc::clone(&global);
                 return RecordBatchStream::distributed(
                     schema,
+                    dist_host,
                     cancelled.clone(),
                     config.query_deadline,
                     move |output| {
                         let _global = global.enter();
-                        let _deadline = config.query_deadline.enter();
+                        let _deadline = config.query_deadline.enter_for_host(Arc::clone(&global));
                         let _budget = config.scan_byte_budget.enter();
                         let (batches, profile) = coordinator
                             .execute_plan_with_options(
@@ -816,7 +820,7 @@ impl SessionContext {
             }
             context.memory_pool = pool;
             context.spill_runtime = spill;
-            let stream = goose_exec::LocalStreamContext::capture(&context)
+            let stream = goose_exec::LocalStreamContext::capture_for_host(&context, global)
                 .and_then(|resources| resources.open(plan, catalog))
                 .map_err(DataFrameError::from_exec)?;
             Ok(RecordBatchStream::pull(schema, stream))

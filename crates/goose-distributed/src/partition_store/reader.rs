@@ -35,7 +35,6 @@ use parking_lot::Mutex;
 use parking_lot::MutexGuard;
 
 use crate::DistributedError;
-use crate::job_registry::lease_now;
 use crate::partition_store::AttemptPartitions;
 use crate::partition_store::AttemptSpec;
 use crate::partition_store::ChunkLoc;
@@ -86,7 +85,8 @@ pub struct ShufflePartitionStore {
 impl ShufflePartitionStore {
     /// Creates a new partition store charging hot shuffle chunks to `pool`.
     pub fn new(pool: Arc<MemoryPool>, force_spill: bool) -> Arc<Self> {
-        let host = goose_exec::pool::active_driver_host();
+        let host = goose_exec::pool::try_active_driver_host()
+            .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build());
         Self::new_for_host(host, pool, force_spill)
     }
 
@@ -108,7 +108,8 @@ impl ShufflePartitionStore {
         force_spill: bool,
         cfg: ShuffleReservoirConfig,
     ) -> Arc<Self> {
-        let host = goose_exec::pool::active_driver_host();
+        let host = goose_exec::pool::try_active_driver_host()
+            .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build());
         Self::with_reservoir_config_for_host(host, pool, force_spill, cfg)
     }
 
@@ -142,7 +143,7 @@ impl ShufflePartitionStore {
         })
     }
 
-    pub(crate) fn host(&self) -> &Arc<GlobalContext> {
+    pub fn host(&self) -> &Arc<GlobalContext> {
         &self.host
     }
 
@@ -181,14 +182,15 @@ impl ShufflePartitionStore {
 
     /// Marks `job_id` open for pipelined pull waits.
     pub fn open_job(&self, job_id: u64) {
-        self.leases
-            .lock()
-            .insert(job_id, ShuffleLease::Active(lease_now()));
+        self.leases.lock().insert(
+            job_id,
+            ShuffleLease::Active(crate::job_registry::lease_now_for_host(&self.host)),
+        );
     }
 
     fn touch(&self, job_id: u64) {
         if let Some(ShuffleLease::Active(last)) = self.leases.lock().get_mut(&job_id) {
-            *last = lease_now();
+            *last = crate::job_registry::lease_now_for_host(&self.host);
         }
     }
 
@@ -208,9 +210,10 @@ impl ShufflePartitionStore {
 
     /// Cancels `job_id`, waking any waiting pipelined producers and consumers immediately.
     pub fn cancel_job(&self, job_id: u64) {
-        self.leases
-            .lock()
-            .insert(job_id, ShuffleLease::Cancelled(lease_now()));
+        self.leases.lock().insert(
+            job_id,
+            ShuffleLease::Cancelled(crate::job_registry::lease_now_for_host(&self.host)),
+        );
         let active: Vec<Arc<AttemptPartitions>> = self
             .attempts
             .lock()

@@ -202,13 +202,15 @@ pub(crate) async fn abort_segment_writer_once(
     writer: &mut opendal::Writer,
     observer: Option<&goose_vector::source::ShuffleRequestObserver>,
 ) -> bool {
-    let deadline = goose_vector::QueryDeadline::after_ms(Some(5_000));
+    let poll_ctx = IoRequestContext::for_poll().await;
+    let (host, io) = poll_ctx.resolved_host_and_io();
+    let deadline = goose_vector::QueryDeadline::after_ms_for_host(&host, Some(5_000));
     let cleanup = IoRequestContext {
-        tenant: IoRequestContext::for_poll().await.tenant.clone(),
+        tenant: poll_ctx.tenant.clone(),
         deadline,
         abort: true,
         observer: observer.cloned(),
-        ..Default::default()
+        ..IoRequestContext::for_host(host, io)
     };
     cleanup
         .run(async {

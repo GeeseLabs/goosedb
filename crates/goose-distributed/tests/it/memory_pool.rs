@@ -2708,7 +2708,8 @@ fn one_large_scan_lends_unread_ranges_and_limits_retain_one_owner() {
         .with_num_drivers(4)
         .with_batch_size(128)
         .with_morsel_size(65536);
-    cfg.scan_byte_budget = goose_vector::ScanByteBudget::tracked(None);
+    cfg.scan_byte_budget =
+        goose_vector::ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
     let scan = PhysicalPlan::Scan {
         spec: TableScanSpec::new("ranges", schema),
     };

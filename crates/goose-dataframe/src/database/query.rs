@@ -106,23 +106,24 @@ pub(crate) struct QueryState {
     stages: AtomicU64,
 }
 
-impl Default for QueryState {
-    fn default() -> Self {
+impl QueryState {
+    pub(crate) fn for_host(host: Arc<goose_ir::GlobalContext>) -> Self {
         let cancel = Arc::<AtomicBool>::default();
         Self {
             deadline: Mutex::new(QueryDeadline::current()),
             stream: Mutex::new(None),
             active: Arc::default(),
             phase: AtomicU8::new(QueryPhase::Idle as u8),
-            scans: ScanByteBudget::tracked_with_cancellation(None, Some(cancel.clone())),
+            scans: ScanByteBudget::tracked_with_cancellation_for_host(
+                host,
+                None,
+                Some(cancel.clone()),
+            ),
             cancel,
             spilled: 0.into(),
             stages: 0.into(),
         }
     }
-}
-
-impl QueryState {
     fn set_phase(&self, phase: QueryPhase) {
         self.phase.store(phase as u8, Ordering::Release);
     }
@@ -141,11 +142,11 @@ impl QueryState {
         *deadline = QueryDeadline::earliest(*deadline, candidate);
     }
 
-    fn check_running(&self) -> exn::Result<(), DataFrameError> {
+    fn check_running(&self, host: &goose_ir::GlobalContext) -> exn::Result<(), DataFrameError> {
         if self.cancel.load(Ordering::Acquire) {
             exn::bail!(DataFrameError::new(ErrorCode::Cancelled, "Query cancelled"));
         }
-        if self.deadline.lock().remaining_ns() == Some(0) {
+        if self.deadline.lock().remaining_ns_for_host(host) == Some(0) {
             exn::bail!(DataFrameError::new(
                 ErrorCode::Timeout,
                 "Query deadline expired"
@@ -331,15 +332,20 @@ impl Session {
         // Releasing an older handle therefore cannot cancel its successor.
         let _scope = session.enter_context();
         let limits = session.effective_execution_limits();
-        let _host = session.config.query_deadline.enter();
+        let host_ctx = Arc::clone(session.global_context());
+        let _host = session
+            .config
+            .query_deadline
+            .enter_for_host(Arc::clone(&host_ctx));
         let timeout = limits
             .timeout_ms
             .into_iter()
             .chain(self.timeout_ms)
             .chain(query_timeout_ms)
             .min();
-        let _deadline = QueryDeadline::after_ms(timeout).enter();
-        let mut state = QueryState::default();
+        let _deadline = QueryDeadline::after_ms_for_host(&host_ctx, timeout)
+            .enter_for_host(Arc::clone(&host_ctx));
+        let mut state = QueryState::for_host(host_ctx);
         state.scans = session.workspace_budget(&limits, Some(state.cancel.clone()), None)?;
         let state = Arc::new(state);
         if prior.len() > 0 {
@@ -401,7 +407,7 @@ impl QueryContext<'_> {
     ) -> exn::Result<(RecordBatchStream, Option<String>, bool), DataFrameError> {
         let query = &mut self.execution;
         let state = self.state;
-        state.check_running()?;
+        state.check_running(&self.db.global)?;
         let shared = self.db.baseline.lock();
         let revision = session.catalog_revision;
         session.refresh_shared_catalog(&shared);
@@ -410,9 +416,10 @@ impl QueryContext<'_> {
         }
         let _sandbox_scope = if session.sandbox().has_execution_limits() {
             let limits = session.effective_execution_limits();
+            let host_ctx = Arc::clone(session.global_context());
             let tightened_deadline = QueryDeadline::earliest(
                 query.query_deadline,
-                QueryDeadline::after_ms(limits.timeout_ms),
+                QueryDeadline::after_ms_for_host(&host_ctx, limits.timeout_ms),
             );
             query.query_deadline = tightened_deadline;
             state.tighten_deadline(tightened_deadline);
@@ -422,7 +429,10 @@ impl QueryContext<'_> {
                 query.scan_byte_budget.as_ref(),
             )?;
             query.scan_byte_budget = Some(tightened_budget.clone());
-            Some((tightened_budget.enter(), tightened_deadline.enter()))
+            Some((
+                tightened_budget.enter(),
+                tightened_deadline.enter_for_host(host_ctx),
+            ))
         } else {
             None
         };
@@ -477,7 +487,7 @@ impl QueryContext<'_> {
         }
         state.stages.store(1, Ordering::Release);
         state.transition_to_running();
-        state.check_running()?;
+        state.check_running(&self.db.global)?;
         match statement {
             SqlStatement::Query(plan) => {
                 let stream = PlannedQuery {
@@ -664,12 +674,12 @@ impl Iterator for QueryStream {
         }
         let pull = || {
             if self.tracks_progress {
-                self.state.check_running()?;
+                self.state.check_running(&self.db.global)?;
             }
             let item = self.state.stream.lock().as_mut().and_then(Iterator::next);
             // Cancellation or timeout can occur during a blocking pull.
             if self.tracks_progress {
-                self.state.check_running()?;
+                self.state.check_running(&self.db.global)?;
             }
             item.transpose()
         };

@@ -20,7 +20,7 @@ use goose_vector::*;
 
 #[test]
 fn parent_refund_cannot_raise_an_equal_child_ceiling() {
-    let parent = ScanByteBudget::tracked(Some(100));
+    let parent = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), Some(100));
     parent.charge(40).unwrap();
     let child = parent.tracked_child(Some(60), None);
     parent.refund(40);
@@ -31,7 +31,7 @@ fn parent_refund_cannot_raise_an_equal_child_ceiling() {
 
 #[test]
 fn equal_child_retry_preserves_independent_parent_charges() {
-    let parent = ScanByteBudget::tracked(Some(60));
+    let parent = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), Some(60));
     let child = parent.tracked_child(Some(60), None);
     let checkpoint = child.checkpoint();
     parent.charge(10).unwrap();
@@ -45,13 +45,15 @@ fn equal_child_retry_preserves_independent_parent_charges() {
 fn overlapping_parent_chains_charge_shared_ledgers_and_callbacks_once() {
     let recorded = Arc::new(AtomicU64::new(0));
     let bytes = recorded.clone();
-    let root = ScanByteBudget::tracked(Some(100)).with_remote_charge(Some(Arc::new(move |n| {
-        bytes.fetch_add(n as u64, Ordering::Relaxed);
-        Ok(())
-    })));
+    let root = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), Some(100))
+        .with_remote_charge(Some(Arc::new(move |n| {
+            bytes.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(())
+        })));
     let left = root.tracked_child(Some(80), None);
     let right = root.tracked_child(Some(70), None);
-    let operation = ScanByteBudget::tracked(None).with_parent_limits(Some(90), &[&left, &right]);
+    let operation = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None)
+        .with_parent_limits(Some(90), &[&left, &right]);
     operation.charge(50).unwrap();
     assert_eq!(recorded.load(Ordering::Relaxed), 50);
     let checkpoint = operation.checkpoint();
@@ -69,8 +71,8 @@ fn overlapping_parent_chains_charge_shared_ledgers_and_callbacks_once() {
 
 #[test]
 fn equal_read_limits_share_every_parent_permit_once() {
-    let a = ScanByteBudget::tracked(None);
-    let b = ScanByteBudget::tracked(None);
+    let a = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
+    let b = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
     for budget in [&a, &b] {
         budget
             .set_read_limits(ReadLimits {
@@ -99,12 +101,13 @@ fn independent_remote_parents_are_rejected_before_any_debit() {
     let remote_a = ScanByteBudget::new(Some(100));
     let remote_b = ScanByteBudget::new(Some(4));
     let parent = |remote: ScanByteBudget| {
-        ScanByteBudget::tracked(Some(100))
+        ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), Some(100))
             .with_remote_charge(Some(Arc::new(move |n| remote.charge(n))))
     };
     let a = parent(remote_a.clone());
     let b = parent(remote_b.clone());
-    let operation = ScanByteBudget::tracked(None).with_parent_limits(Some(90), &[&a, &b]);
+    let operation = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None)
+        .with_parent_limits(Some(90), &[&a, &b]);
     assert!(operation.charge(5).is_err());
     assert!(operation.lease_up_to(5, 5).is_err());
     assert!(operation.lease_up_to(0, 5).is_err());
@@ -115,7 +118,7 @@ fn independent_remote_parents_are_rejected_before_any_debit() {
 
 #[test]
 fn child_leases_and_retries_preserve_other_parent_charges() {
-    let parent = ScanByteBudget::tracked(Some(100));
+    let parent = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), Some(100));
     let child = parent.tracked_child(Some(60), None);
     child.charge(10).unwrap();
     let checkpoint = child.checkpoint();
@@ -148,9 +151,9 @@ fn leases_respect_the_minimum_and_refund_only_unused_bytes() {
 
 #[test]
 fn replay_on_another_worker_and_out_of_order_polls_do_not_repeat_scan_work() {
-    let coordinator = ScanByteBudget::tracked(None);
+    let coordinator = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
     let checkpoint = coordinator.checkpoint();
-    let worker = ScanByteBudget::tracked(None);
+    let worker = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
     let original = worker.clone().with_scan_shard(43, 3, 1, 2);
     original.complete_scan_range(60);
     original.register_scan_ranges(|| Some(100));
@@ -159,7 +162,7 @@ fn replay_on_another_worker_and_out_of_order_polls_do_not_repeat_scan_work() {
     let mut second_poll = [0; 5];
     coordinator.register_scan_plan(|| Some(1));
     coordinator.merge_static_snapshot(&mut first_poll, 43, &old_sample);
-    let second_worker = ScanByteBudget::tracked(None);
+    let second_worker = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
     let replay = second_worker.clone().with_scan_shard(43, 3, 1, 2);
     replay.register_scan_ranges(|| Some(100));
     replay.complete_scan_range(45);
@@ -178,7 +181,7 @@ fn replay_on_another_worker_and_out_of_order_polls_do_not_repeat_scan_work() {
 
 #[test]
 fn whole_plan_size_survives_late_scans_replayed_builds_and_checkpoint_restore() {
-    let budget = ScanByteBudget::tracked(None);
+    let budget = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
     budget.register_scan_inventory(|| Some((3, Some(600))));
     let checkpoint = budget.checkpoint();
     let scans = ScanOccurrences::default();
@@ -196,7 +199,7 @@ fn whole_plan_size_survives_late_scans_replayed_builds_and_checkpoint_restore() 
 
 #[test]
 fn retry_preserves_prior_statements_and_reclaims_failed_attempt_charges() {
-    let budget = ScanByteBudget::tracked(Some(100));
+    let budget = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), Some(100));
     budget.charge(25).unwrap();
     budget.observe_scan(1, 25);
     drop(budget.enter_stage());

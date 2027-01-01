@@ -104,6 +104,18 @@ fn extract_u64(line: &str, key: &str) -> u64 {
     tail[..end].parse::<u64>().unwrap()
 }
 
+fn enter_host(
+    host: &Arc<GlobalContext>,
+) -> (
+    goose_ir::GlobalContextGuard,
+    goose_exec::pool::DriverHostScope,
+) {
+    (
+        host.enter(),
+        goose_exec::pool::enter_driver_host(Arc::clone(host)),
+    )
+}
+
 #[test]
 fn env_gating_requires_sink_interval_and_output_path() {
     {
@@ -111,22 +123,22 @@ fn env_gating_requires_sink_interval_and_output_path() {
             .env(FLOW_SAMPLE_MS_ENV, "50")
             .env(FLOW_SAMPLE_OUT_ENV, "/tmp/flow_test.jsonl")
             .build();
-        let _guard = host.enter();
+        let _guard = enter_host(&host);
         assert_eq!(resolve_config(), None);
     }
     {
         let host = ctx_with_env(&[]);
-        let _g = host.enter();
+        let _g = enter_host(&host);
         assert_eq!(resolve_config(), None);
     }
     {
         let host = ctx_with_env(&[(FLOW_SAMPLE_MS_ENV, "0"), (FLOW_SAMPLE_OUT_ENV, "/tmp/x")]);
-        let _g = host.enter();
+        let _g = enter_host(&host);
         assert_eq!(resolve_config(), None);
     }
     {
         let host = ctx_with_env(&[(FLOW_SAMPLE_MS_ENV, "100")]);
-        let _g = host.enter();
+        let _g = enter_host(&host);
         assert_eq!(resolve_config(), None);
         assert!(matches!(
             resolve_config_checked(),
@@ -135,7 +147,7 @@ fn env_gating_requires_sink_interval_and_output_path() {
     }
     {
         let host = ctx_with_env(&[(FLOW_SAMPLE_MS_ENV, "100"), (FLOW_SAMPLE_OUT_ENV, "   ")]);
-        let _g = host.enter();
+        let _g = enter_host(&host);
         assert_eq!(resolve_config(), None);
     }
     {
@@ -143,7 +155,7 @@ fn env_gating_requires_sink_interval_and_output_path() {
             (FLOW_SAMPLE_MS_ENV, "50"),
             (FLOW_SAMPLE_OUT_ENV, "/tmp/flow_test.jsonl"),
         ]);
-        let _g = host.enter();
+        let _g = enter_host(&host);
         assert_eq!(
             resolve_config(),
             Some(FlowSampleConfig {
@@ -163,8 +175,9 @@ fn always_on_pipeline_and_driver_ids_work_without_timeline_observer() {
     assert_ne!(p2, 0);
     assert_ne!(p1, p2);
 
+    let host = goose_ir::GlobalContext::builder_from_host().build();
     let seen = parking_lot::Mutex::new(Vec::new());
-    goose_exec::pool::MorselThreadPool::global().scope(2, &|driver| {
+    goose_exec::pool::MorselThreadPool::for_host(&host).scope(2, &|driver| {
         let current = goose_exec::test_utils::pool::current_pipeline_driver();
         seen.lock().push((driver, current));
     });
@@ -191,7 +204,7 @@ fn local_execution_emits_valid_jsonl_matching_profile_counts() {
         (FLOW_SAMPLE_MS_ENV, "20"),
         (FLOW_SAMPLE_OUT_ENV, out_path.to_str().unwrap()),
     ]);
-    let _host_guard = host.enter();
+    let _host_guard = enter_host(&host);
 
     let table = make_table(2048);
     let schema = table.schema().clone();
@@ -310,8 +323,13 @@ fn local_execution_emits_valid_jsonl_matching_profile_counts() {
         (FLOW_SAMPLE_MS_ENV, "20"),
         (FLOW_SAMPLE_OUT_ENV, stream_out.to_str().unwrap()),
     ]);
-    let _stream_guard = stream_host.enter();
-    let stream = execute_physical_plan_stream(&plan, &ctx).unwrap();
+    let _stream_guard = enter_host(&stream_host);
+    let stream_cfg = ExecutionConfig {
+        host: Some(Arc::clone(&stream_host)),
+        ..cfg.clone()
+    };
+    let stream_ctx = ExecutionContext::local(&stream_cfg, &catalog);
+    let stream = execute_physical_plan_stream(&plan, &stream_ctx).unwrap();
     for batch in stream {
         let _ = batch.unwrap();
     }
@@ -336,7 +354,7 @@ fn distributed_flow_workers_emit_multi_worker_rows() {
         (FLOW_SAMPLE_MS_ENV, "20"),
         (FLOW_SAMPLE_OUT_ENV, out_path.to_str().unwrap()),
     ]);
-    let _guard = host.enter();
+    let _guard = enter_host(&host);
 
     let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
     let plan = PhysicalPlan::Scan {
@@ -494,14 +512,16 @@ fn local_flow_sampler_emits_per_thread_heat_with_active_ops_and_pool_propagation
         (FLOW_SAMPLE_MS_ENV, "15"),
         (FLOW_SAMPLE_OUT_ENV, out_path.to_str().unwrap()),
     ]);
-    let _guard = host.enter();
+    let _guard = enter_host(&host);
 
     let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
     let plan = PhysicalPlan::Scan {
         spec: TableScanSpec::new("t", schema),
     };
+    let host = goose_ir::GlobalContext::current();
+    let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&host));
     let pool = MemoryPool::unbounded();
-    let budget = ScanByteBudget::tracked(None);
+    let budget = ScanByteBudget::tracked_for_host(Arc::clone(&host), None);
     budget.set_cpu_capacity(4);
     let _scan = budget.enter();
     let _cpu = budget.enter_query_cpu();
@@ -519,8 +539,8 @@ fn local_flow_sampler_emits_per_thread_heat_with_active_ops_and_pool_propagation
     reg.register_plan(&plan, &metrics);
     {
         let _op = enter_op(&metrics);
-        // Fan out across the global MorselThreadPool so worker threads inherit flow_op="n0".
-        goose_exec::pool::MorselThreadPool::global().map(4, 4, |_| {
+        // Fan out across the host MorselThreadPool so worker threads inherit flow_op="n0".
+        goose_exec::pool::MorselThreadPool::for_host(&host).map(4, 4, |_| {
             let ctx = goose_ir::GlobalContext::current();
             let start = ctx.thread_cpu_time_ns().unwrap();
             while ctx.thread_cpu_time_ns().unwrap() - start < 25_000_000 {

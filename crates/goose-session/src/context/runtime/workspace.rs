@@ -461,9 +461,11 @@ impl SessionContext {
                 "Restricted sessions cannot grant host trust"
             ));
         }
-        let _host = self.deadline().enter();
+        let host_ctx = Arc::clone(self.global_context());
+        let _host = self.deadline().enter_for_host(Arc::clone(&host_ctx));
         let limits = workspace_limits(spec);
-        let _deadline = QueryDeadline::after_ms(limits.timeout_ms).enter();
+        let _deadline =
+            QueryDeadline::after_ms_for_host(&host_ctx, limits.timeout_ms).enter_for_host(host_ctx);
         let mut runtime = self.compile_declarations(spec, &posture, limits)?;
         if matches!(posture, TrustPosture::TrustedHost)
             && matches!(
@@ -626,7 +628,8 @@ impl SessionContext {
         let observer = if cancel.is_none() && ambient.is_tracked() {
             ambient.clone()
         } else {
-            ScanByteBudget::tracked_with_cancellation(
+            ScanByteBudget::tracked_with_cancellation_for_host(
+                Arc::clone(&self.global),
                 None,
                 cancel.or_else(|| self.execution.cancel_flag.clone()),
             )

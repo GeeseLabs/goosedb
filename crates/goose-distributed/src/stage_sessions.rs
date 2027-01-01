@@ -26,7 +26,7 @@ use parking_lot::Mutex;
 use crate::protocol::WireMessage;
 
 struct Sessions<T> {
-    queued: VecDeque<(Arc<goose_ir::GlobalContext>, T)>,
+    queued: VecDeque<(Option<Arc<goose_ir::GlobalContext>>, T)>,
     live: usize,
     idle: usize,
     stopped: bool,
@@ -106,12 +106,20 @@ impl<T: Send + 'static> StageSessions<T> {
     }
 
     pub fn push(self: &Arc<Self>, item: T) -> Result<(), QueuePushError<T>> {
-        self.push_for_host(goose_exec::pool::active_driver_host(), item)
+        self.push_with_optional_host(goose_exec::pool::try_active_driver_host(), item)
     }
 
     pub fn push_for_host(
         self: &Arc<Self>,
         host: Arc<goose_ir::GlobalContext>,
+        item: T,
+    ) -> Result<(), QueuePushError<T>> {
+        self.push_with_optional_host(Some(host), item)
+    }
+
+    fn push_with_optional_host(
+        self: &Arc<Self>,
+        host: Option<Arc<goose_ir::GlobalContext>>,
         item: T,
     ) -> Result<(), QueuePushError<T>> {
         let mut state = self.state.lock();
@@ -150,7 +158,10 @@ impl<T: Send + 'static> StageSessions<T> {
                 // An idle worker must neither pin the first host nor run another instance's
                 // work under it. Release the host before locking the queue again.
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    let _context = host.enter();
+                    let _driver = host
+                        .as_ref()
+                        .map(|h| goose_exec::pool::enter_driver_host(Arc::clone(h)));
+                    let _context = host.as_ref().map(goose_ir::GlobalContext::enter);
                     (self.run)(item);
                 }));
                 state = self.state.lock();

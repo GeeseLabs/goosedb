@@ -37,7 +37,7 @@ fn nested_pool_work_inherits_only_the_submitting_operator() {
         return;
     }
     start(&ctx).unwrap();
-    let pool = MorselThreadPool::global();
+    let pool = MorselThreadPool::for_host(&ctx);
     {
         let _build = timeline::enter(|| Activity::Compute {
             operator: "HashJoinBuild",

@@ -73,7 +73,10 @@ impl LakehouseGlobalContext {
             delegation_cache: Default::default(),
             format_registry: Arc::default(),
             shared_provider: Arc::new(IoStorageProvider::default()),
-            goose_views: goose_io::decoded_cache::Cache::new(budget / 4),
+            goose_views: goose_io::decoded_cache::Cache::new(
+                budget / 4,
+                goose_vector::ContainerMemory::current_for_host(host),
+            ),
         }
     }
 

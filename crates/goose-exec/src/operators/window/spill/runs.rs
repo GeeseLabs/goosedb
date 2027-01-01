@@ -467,7 +467,7 @@ impl<'a> WindowPartitionWriters<'a> {
         let lanes = if workers == 1 {
             vec![route(0)?]
         } else {
-            MorselThreadPool::global()
+            MorselThreadPool::current()
                 .map(workers, workers, route)
                 .into_iter()
                 .collect::<exn::Result<Vec<_>, _>>()?
@@ -494,7 +494,7 @@ impl<'a> WindowPartitionWriters<'a> {
         if workers == 1 {
             (0..parts).try_for_each(write)?;
         } else {
-            MorselThreadPool::global()
+            MorselThreadPool::current()
                 .map(parts, workers, write)
                 .into_iter()
                 .collect::<exn::Result<(), _>>()?;

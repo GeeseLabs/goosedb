@@ -68,7 +68,7 @@ struct PooledChunkBuf {
 }
 
 impl PooledChunkBuf {
-    fn acquire(len: usize) -> Self {
+    fn acquire(len: usize, budget: Option<goose_vector::ContainerMemory>) -> Self {
         let mut buf = CHUNK_BUF_POOL.with(|pool| {
             let mut p = pool.borrow_mut();
             if let Some((idx, _)) = p
@@ -89,11 +89,7 @@ impl PooledChunkBuf {
         if buf.len() < len {
             buf.resize(len, 0);
         }
-        Self {
-            buf,
-            len,
-            budget: goose_vector::ContainerMemory::current(),
-        }
+        Self { buf, len, budget }
     }
 
     #[inline]
@@ -552,6 +548,7 @@ impl Drop for DirectFileState {
 #[derive(Debug)]
 struct PreadFileInner {
     device: crate::local_io::Device,
+    memory: Option<goose_vector::ContainerMemory>,
     backing: FdBacking,
     len: u64,
     #[cfg(target_os = "linux")]
@@ -618,7 +615,13 @@ impl PreadFile {
         path: &Path,
         pool: Arc<parking_lot::Mutex<FdPool>>,
     ) -> exn::Result<Self, IoError> {
-        Self::open_with_device(path, pool, crate::local_io::Device::for_file)
+        let io = crate::caching::ambient_io();
+        Self::open_with_device(
+            path,
+            pool,
+            io.container_memory(),
+            crate::local_io::Device::for_file,
+        )
     }
 
     fn open_for_kind(path: &Path, spill: bool) -> exn::Result<Self, IoError> {
@@ -632,7 +635,7 @@ impl PreadFile {
         pool: Arc<parking_lot::Mutex<FdPool>>,
         spill: bool,
     ) -> exn::Result<Self, IoError> {
-        Self::open_with_device(path, pool, |metadata| {
+        Self::open_with_device(path, pool, io.container_memory(), |metadata| {
             if spill {
                 crate::local_io::Device::for_spill_file_in(io, metadata)
             } else {
@@ -644,6 +647,7 @@ impl PreadFile {
     fn open_with_device(
         path: &Path,
         pool: Arc<parking_lot::Mutex<FdPool>>,
+        memory: Option<goose_vector::ContainerMemory>,
         device_for: impl FnOnce(&std::fs::Metadata) -> crate::local_io::Device,
     ) -> exn::Result<Self, IoError> {
         let file = open_with_pool_retry(&pool, || File::open(path)).map_err(|e| {
@@ -673,6 +677,7 @@ impl PreadFile {
             tenant_device: None,
             inner: Arc::new(PreadFileInner {
                 device: device_for(&metadata),
+                memory,
                 backing,
                 len: metadata.len(),
                 #[cfg(target_os = "linux")]
@@ -686,14 +691,8 @@ impl PreadFile {
     }
 
     pub fn from_file(file: Arc<File>) -> exn::Result<Self, IoError> {
-        let metadata = file
-            .metadata()
-            .map_err(|e| classify_pread_io_error("Failed to stat parquet file", e))?;
-        Self::from_file_with_device(
-            file,
-            &metadata,
-            crate::local_io::Device::for_file(&metadata),
-        )
+        let io = crate::caching::ambient_io();
+        Self::from_file_for_context(&io, file)
     }
 
     pub fn from_file_for_context(
@@ -707,6 +706,7 @@ impl PreadFile {
             file,
             &metadata,
             crate::local_io::Device::for_file_in(io, &metadata),
+            io.container_memory(),
         )
     }
 
@@ -714,6 +714,7 @@ impl PreadFile {
         file: Arc<File>,
         metadata: &std::fs::Metadata,
         device: crate::local_io::Device,
+        memory: Option<goose_vector::ContainerMemory>,
     ) -> exn::Result<Self, IoError> {
         #[cfg(target_os = "linux")]
         let file_id = { (metadata.dev(), metadata.ino()) };
@@ -721,6 +722,7 @@ impl PreadFile {
             tenant_device: None,
             inner: Arc::new(PreadFileInner {
                 device,
+                memory,
                 backing: FdBacking::Pinned(file),
                 len: metadata.len(),
                 #[cfg(target_os = "linux")]
@@ -731,6 +733,10 @@ impl PreadFile {
                 seek_lock: Arc::new(parking_lot::Mutex::new(())),
             }),
         })
+    }
+
+    pub fn container_memory(&self) -> Option<goose_vector::ContainerMemory> {
+        self.inner.memory.clone()
     }
 
     pub(crate) fn buffered_handle(&self) -> io::Result<Arc<File>> {
@@ -983,7 +989,7 @@ impl ChunkReader for PreadFile {
             .acquire(length)
             .map_err(|e| ParquetError::External(Box::new((*e).clone())))?;
         let file = self.parquet_handle()?;
-        let mut pooled = PooledChunkBuf::acquire(length);
+        let mut pooled = PooledChunkBuf::acquire(length, self.inner.memory.clone());
         self.pread_into(file.as_ref(), start, pooled.as_mut_slice())?;
         Ok(Bytes::from_owner(pooled))
     }

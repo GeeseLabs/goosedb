@@ -51,8 +51,11 @@ fn remote_authority_debits_only_consumed_credit_and_can_deny_refills() {
     for limit in [None, Some(1024)] {
         let remote = goose_vector::ScanByteBudget::new(Some(4));
         let authority = remote.clone();
-        let parent = goose_vector::ScanByteBudget::tracked(limit)
-            .with_remote_charge(Some(Arc::new(move |n| authority.charge(n))));
+        let parent = goose_vector::ScanByteBudget::tracked_for_host(
+            goose_ir::GlobalContext::current(),
+            limit,
+        )
+        .with_remote_charge(Some(Arc::new(move |n| authority.charge(n))));
         let budget = parent.tracked_child(None, None);
         let _scope = budget.enter();
         let worker = super::super::WorkerNode::start("127.0.0.1:0", Default::default()).unwrap();
@@ -76,7 +79,10 @@ fn remote_authority_debits_only_consumed_credit_and_can_deny_refills() {
 
 #[test]
 fn closing_job_drains_inflight_charges_before_restoring_checkpoint() {
-    let budget = goose_vector::ScanByteBudget::tracked(Some(12));
+    let budget = goose_vector::ScanByteBudget::tracked_for_host(
+        goose_ir::GlobalContext::current(),
+        Some(12),
+    );
     let _scope = budget.enter();
     let checkpoint = budget.checkpoint();
     let coord = Coordinator::default();

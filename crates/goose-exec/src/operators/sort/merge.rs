@@ -52,8 +52,8 @@ pub(crate) const FRAME_BYTES: usize = 2 << 20;
 
 pub const MAX_SORT_MERGE_FAN_IN: usize = 128;
 
-pub(crate) fn max_sort_merge_fan_in(host: &goose_ir::GlobalContext) -> usize {
-    host.open_file_limit()
+pub(crate) fn max_sort_merge_fan_in(host: Option<&goose_ir::GlobalContext>) -> usize {
+    host.and_then(goose_ir::GlobalContext::open_file_limit)
         .map_or(MAX_SORT_MERGE_FAN_IN, |limit| {
             (limit / 8).clamp(16, MAX_SORT_MERGE_FAN_IN)
         })
@@ -383,14 +383,19 @@ pub fn merge_layout(
     batch_size: usize,
     pool: Option<&Arc<MemoryPool>>,
 ) -> (usize, usize) {
-    merge_layout_for_host(schema, batch_size, pool, &MemoryPool::resolve_host(pool))
+    merge_layout_for_host(
+        schema,
+        batch_size,
+        pool,
+        MemoryPool::resolve_host(pool).as_deref(),
+    )
 }
 
 pub(crate) fn merge_layout_for_host(
     schema: &Schema,
     batch_size: usize,
     pool: Option<&Arc<MemoryPool>>,
-    host: &goose_ir::GlobalContext,
+    host: Option<&goose_ir::GlobalContext>,
 ) -> (usize, usize) {
     let bytes = pool.map_or(usize::MAX, |p| p.available_bytes());
     let width = schema

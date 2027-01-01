@@ -265,7 +265,7 @@ impl Sharded {
             ));
         }
         charge.try_grow_with_headroom(bytes, headroom)?;
-        let pool = MorselThreadPool::global();
+        let pool = MorselThreadPool::current();
         let shards = pool.map(SHARDS, pool.num_workers(), |i| {
             check()?;
             let mut group = WitnessGroups {
@@ -327,7 +327,7 @@ impl Sharded {
         if self.0.len() == 1 {
             visit(0);
         } else {
-            MorselThreadPool::global().scope(self.0.len(), &visit);
+            MorselThreadPool::current().scope(self.0.len(), &visit);
         }
     }
 }

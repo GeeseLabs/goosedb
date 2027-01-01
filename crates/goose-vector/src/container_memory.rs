@@ -149,22 +149,26 @@ impl goose_ir::runtime::Service for crate::io_scheduler::HostIoScheduler {
 
 impl ContainerMemory {
     fn for_host(host: &GlobalContext) -> Arc<ContextBudget> {
-        host.extension_or_init(|ctx| {
+        if let Some(existing) = host.extension::<ContextBudget>() {
+            return existing;
+        }
+        let build = |ctx: &GlobalContext| {
             let budget = ctx.default_memory_limit_bytes().map(|limit| Self {
                 worker: None,
                 limit,
                 charged: Arc::new(ProcessCharges::new(limit, ctx)),
             });
             ContextBudget(budget)
-        })
+        };
+        if host.shares_host_memory_envelope() {
+            host.host_memory_service(build)
+        } else {
+            host.extension_or_init(build)
+        }
     }
 
     pub fn current_for_host(host: &GlobalContext) -> Option<Self> {
         Self::for_host(host).0.clone()
-    }
-
-    pub fn current() -> Option<Self> {
-        Self::current_for_host(&GlobalContext::current())
     }
 
     /// Register a worker root on `host` for its lifetime. Several workers share the

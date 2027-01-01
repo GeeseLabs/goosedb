@@ -165,7 +165,7 @@ pub mod pull {
             cancelled: Arc::default(),
             parent_cancelled: None,
             deadline: goose_vector::QueryDeadline::default(),
-            global,
+            global: Some(global),
         }
     }
 
@@ -192,6 +192,8 @@ pub fn execute_node(
     ctx: &ExecutionContext<'_>,
     sink_summary: &mut Option<SinkCommitInfo>,
 ) -> exn::Result<(Vec<RowVector>, ExecutionProfileNode), ExecError> {
+    let host = ctx.resolve_or_build_host();
+    let _query = crate::pool::MorselThreadPool::enter_query_for_host(&host, &ctx.config.tenant);
     crate::engine::execute_node(plan, ctx, sink_summary)
 }
 pub fn execute_streaming_stage(

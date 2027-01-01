@@ -54,6 +54,7 @@ struct Entries<T> {
 pub struct Cache<T> {
     entries: Mutex<Entries<T>>,
     capacity: usize,
+    memory: Option<goose_vector::ContainerMemory>,
 }
 
 #[derive(Clone)]
@@ -68,9 +69,10 @@ impl DecodedCaches {
         let budget = host
             .memory_capacity_bytes()
             .map_or(64 << 20, |m| (m / 32).min(2 << 30));
+        let memory = goose_vector::ContainerMemory::current_for_host(host);
         Self {
-            metadata: Cache::new(budget / 4),
-            dictionaries: Cache::new(budget / 4),
+            metadata: Cache::new(budget / 4, memory.clone()),
+            dictionaries: Cache::new(budget / 4, memory),
         }
     }
 
@@ -98,7 +100,7 @@ impl Cache<Vector> {
 }
 
 impl<T: Clone> Cache<T> {
-    pub fn new(capacity: usize) -> Arc<Self> {
+    pub fn new(capacity: usize, memory: Option<goose_vector::ContainerMemory>) -> Arc<Self> {
         Arc::new(Self {
             entries: Mutex::new(Entries {
                 map: HashMap::new(),
@@ -106,6 +108,7 @@ impl<T: Clone> Cache<T> {
                 bytes: 0,
             }),
             capacity,
+            memory,
         })
     }
 
@@ -127,10 +130,9 @@ impl<T: Clone> Cache<T> {
             entries.map.remove(&victim);
             entries.bytes -= cost;
         }
-        let Some(retained) = goose_vector::ContainerMemory::try_retain_buffer(
-            goose_vector::ContainerMemory::current(),
-            charge,
-        ) else {
+        let Some(retained) =
+            goose_vector::ContainerMemory::try_retain_buffer(self.memory.clone(), charge)
+        else {
             return;
         };
         entries.order.push_back((key, charge));

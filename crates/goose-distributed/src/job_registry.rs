@@ -47,11 +47,6 @@ pub(crate) fn lease_now_for_host(host: &GlobalContext) -> Instant {
     Instant::ZERO + Duration::from_nanos(host.monotonic_ns())
 }
 
-/// Use the active driver/worker's monotonic epoch, including under a simulated clock.
-pub(crate) fn lease_now() -> Instant {
-    lease_now_for_host(&goose_exec::pool::active_driver_host())
-}
-
 struct PipelineSeat {
     expires_ns: u64,
     ticket: Option<crate::slots::SlotTicket>,
@@ -161,7 +156,10 @@ pub struct WorkerJobRegistry {
 
 impl Default for WorkerJobRegistry {
     fn default() -> Self {
-        Self::for_host(goose_exec::pool::active_driver_host())
+        Self::for_host(
+            goose_exec::pool::try_active_driver_host()
+                .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build()),
+        )
     }
 }
 

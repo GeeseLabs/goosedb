@@ -100,8 +100,8 @@ pub(crate) fn execute(
     else {
         return Err(ExecError::internal("Expected a recursive union").into());
     };
-    let global = crate::memory_pool::MemoryPool::resolve_host(ctx.memory_pool.as_ref());
-    let started_ns = global.monotonic_ns();
+    let global = ctx.host();
+    let started_ns = crate::pool::monotonic_ns(global.as_deref());
     let metrics = OperatorMetrics::new_arc();
     ctx.register_flow_plan(plan, &metrics);
     let cell = ctx
@@ -169,7 +169,7 @@ pub(crate) fn execute(
     let rows = fixpoint.output.finish()?;
     metrics.add_rows_out(rows.num_rows() as u64);
     metrics.add_batches_out(rows.num_batches() as u64);
-    metrics.add_wall_ns(global.monotonic_ns().saturating_sub(started_ns));
+    metrics.add_wall_ns(crate::pool::monotonic_ns(global.as_deref()).saturating_sub(started_ns));
     Ok((
         rows,
         ExecutionProfileNode {

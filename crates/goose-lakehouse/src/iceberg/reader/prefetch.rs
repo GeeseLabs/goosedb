@@ -229,18 +229,13 @@ impl IcebergTableSource {
                 return Ok(goose_files.into_inner());
             }
 
-            let memory = goose_vector::ContainerMemory::current();
+            let memory = self.io.container_memory();
             let capacity = scan_opts.effective_max_prefetch_bytes(memory.as_ref());
             let budget = Arc::new(asyncband::semaphore::Semaphore::new(capacity));
             let io = Arc::clone(&self.io);
+            let read_budget = io.read_budget();
 
-            let fetch_ctx = (
-                Arc::clone(store),
-                budget,
-                io,
-                capacity,
-                goose_vector::eval_memory::ReadBudget::current(),
-            );
+            let fetch_ctx = (Arc::clone(store), budget, io, capacity, read_budget);
             run_staged_interleaved_pipeline(
                 fetch_ctx,
                 initial_high,

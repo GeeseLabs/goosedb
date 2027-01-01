@@ -386,7 +386,7 @@ pub fn apply_dictionary_plans(
             let workers = ctx.config.num_drivers.min(candidates.len());
             let columns = &table.build_batch.columns;
             let pool = &ctx.memory_pool;
-            crate::pool::MorselThreadPool::global().map(candidates.len(), workers, |i| {
+            crate::pool::MorselThreadPool::current().map(candidates.len(), workers, |i| {
                 let cand = &candidates[i];
                 let start = Instant::now();
                 let encoded = encode(

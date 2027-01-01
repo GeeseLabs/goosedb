@@ -97,7 +97,7 @@ pub fn radix_sort_u64(
         }
         return items;
     }
-    let pool = MorselThreadPool::global();
+    let pool = MorselThreadPool::current();
     let num_chunks = eff.min(n / 4096).max(1);
     let chunk_size = n.div_ceil(num_chunks);
     let active_chunks = n.div_ceil(chunk_size);
@@ -435,7 +435,7 @@ pub fn radix_sort_u128(
         }
         return items;
     }
-    let pool = MorselThreadPool::global();
+    let pool = MorselThreadPool::current();
     let num_chunks = eff.min(n / 4096).max(1);
     let chunk_size = n.div_ceil(num_chunks);
     let active_chunks = n.div_ceil(chunk_size);
@@ -785,7 +785,7 @@ pub fn radix_sort_fixed_bytes<const K: usize>(
             ((w >> digit_shift) & 0xFF) as usize
         }
     };
-    let pool = MorselThreadPool::global();
+    let pool = MorselThreadPool::current();
     let num_chunks = eff.min(n / 4096).max(1);
     let chunk_size = n.div_ceil(num_chunks);
     let active_chunks = n.div_ceil(chunk_size);

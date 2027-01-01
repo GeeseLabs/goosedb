@@ -785,7 +785,7 @@ pub fn prefilter_with_keys(
         return Ok(None);
     }
     let fallback = std::sync::atomic::AtomicBool::new(false);
-    let candidates = MorselThreadPool::global()
+    let candidates = MorselThreadPool::current()
         .map(
             batches.len(),
             workers,

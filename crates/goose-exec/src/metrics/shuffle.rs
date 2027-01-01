@@ -358,7 +358,7 @@ pub fn cpu_now_for_host(host: &goose_ir::GlobalContext) -> Option<u64> {
 }
 
 pub fn cpu_now() -> Option<u64> {
-    cpu_now_for_host(&crate::pool::active_driver_host())
+    crate::pool::try_active_driver_host().and_then(|host| cpu_now_for_host(&host))
 }
 
 pub fn cpu_delta(metric: ShuffleMetric, start: Option<u64>) -> (ShuffleMetric, u64) {
@@ -375,7 +375,7 @@ pub fn enabled_for_host(host: &goose_ir::GlobalContext) -> bool {
 }
 
 pub fn enabled() -> bool {
-    enabled_for_host(&crate::pool::active_driver_host())
+    crate::pool::try_active_driver_host().is_none_or(|host| enabled_for_host(&host))
 }
 
 pub fn observe_store(

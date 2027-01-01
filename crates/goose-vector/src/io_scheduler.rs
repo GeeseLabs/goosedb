@@ -362,12 +362,12 @@ impl WeightedIoLimiter {
         bytes: u64,
         deadline: QueryDeadline,
     ) -> exn::Result<(), IoError> {
-        if deadline.remaining_ms() == Some(0) {
+        if deadline.remaining_ms_for_host(&self.1) == Some(0) {
             return Err(expired().into());
         }
         if let Some(mut waiter) = self.enqueue(tenant, bytes) {
-            waiter.notification.wait_blocking(deadline)?;
-            if deadline.remaining_ms() == Some(0) {
+            waiter.notification.wait_blocking(&self.1, deadline)?;
+            if deadline.remaining_ms_for_host(&self.1) == Some(0) {
                 return Err(expired().into());
             }
             waiter.accepted = true;
@@ -404,7 +404,7 @@ impl WeightedIoLimiter {
         poll: Duration,
         interrupted: impl Fn() -> bool,
     ) -> exn::Result<WeightedIoPermit<'_>, IoError> {
-        if deadline.remaining_ms() == Some(0) {
+        if deadline.remaining_ms_for_host(&self.1) == Some(0) {
             return Err(expired().into());
         }
         if interrupted() {
@@ -414,16 +414,19 @@ impl WeightedIoLimiter {
             let poll_ms = u64::try_from(poll.as_millis()).unwrap_or(u64::MAX).max(1);
             loop {
                 let slice = deadline
-                    .remaining_ms()
+                    .remaining_ms_for_host(&self.1)
                     .map_or(poll_ms, |ms| ms.min(poll_ms));
                 if waiter
                     .notification
-                    .wait_blocking(QueryDeadline::after_ms(Some(slice)))
+                    .wait_blocking(
+                        &self.1,
+                        QueryDeadline::after_ms_for_host(&self.1, Some(slice)),
+                    )
                     .is_ok()
                 {
                     break;
                 }
-                if deadline.remaining_ms() == Some(0) {
+                if deadline.remaining_ms_for_host(&self.1) == Some(0) {
                     return Err(expired().into());
                 }
                 if interrupted() {
@@ -432,7 +435,7 @@ impl WeightedIoLimiter {
             }
             // A grant can arrive together with the interrupt. Dropping the unaccepted
             // waiter hands the grant to the next request.
-            if deadline.remaining_ms() == Some(0) {
+            if deadline.remaining_ms_for_host(&self.1) == Some(0) {
                 return Err(expired().into());
             }
             if interrupted() {
@@ -555,9 +558,13 @@ impl Signal {
         })
         .await
     }
-    fn wait_blocking(&self, deadline: QueryDeadline) -> exn::Result<(), IoError> {
+    fn wait_blocking(
+        &self,
+        host: &GlobalContext,
+        deadline: QueryDeadline,
+    ) -> exn::Result<(), IoError> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ms) = deadline.remaining_ms() {
+        if let Some(ms) = deadline.remaining_ms_for_host(host) {
             let (observed, _) = self
                 .changed
                 .wait_timeout_while(state, Duration::from_millis(ms), |s| !s.0)

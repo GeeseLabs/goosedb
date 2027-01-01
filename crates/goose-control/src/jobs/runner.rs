@@ -438,10 +438,13 @@ impl JobManager {
             exn::bail!(StopReason::Timeout.error());
         }
         let (bound, checks) = self.check_request(&control, &req)?;
-        let budget = goose_vector::ScanByteBudget::tracked(goose_ir::clamp_limit(
-            req.limits.max_scan_bytes,
-            self.options.default_max_scan_bytes,
-        ));
+        let budget = goose_vector::ScanByteBudget::tracked_for_host(
+            Arc::clone(&control.global),
+            goose_ir::clamp_limit(
+                req.limits.max_scan_bytes,
+                self.options.default_max_scan_bytes,
+            ),
+        );
         budget
             .set_read_limits(
                 control.query_read_limits(req.workspace.as_ref(), req.limits.max_inflight_reads)?,
@@ -666,7 +669,7 @@ impl JobManager {
         };
         let live = self.live_output(id);
         let result_mode = ResultMode::parse(req.result_mode.as_deref())?;
-        let deadline_scope = deadline.enter();
+        let deadline_scope = deadline.enter_for_host(Arc::clone(&control.global));
         let deadline = goose_vector::QueryDeadline::current();
         let mut committed = false;
         let mut last_sink = None;
@@ -906,7 +909,7 @@ impl JobManager {
             let _deadline = answer
                 .as_ref()
                 .is_ok_and(|q| !q.committed)
-                .then(|| deadline.enter());
+                .then(|| deadline.enter_for_host(Arc::clone(&control.global)));
             self.store.update(&r)
         };
         // The object store caches the CAS winner or marks an uncertain failure.

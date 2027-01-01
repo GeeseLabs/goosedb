@@ -632,7 +632,9 @@ impl SessionContext {
         } else {
             None
         };
-        let _deadline = self.deadline().enter();
+        let _deadline = self
+            .deadline()
+            .enter_for_host(Arc::clone(self.global_context()));
         let mut budget = goose_vector::ScanByteBudget::current();
         if let Some(cancel) = &self.execution.cancel_flag {
             budget = budget.with_cancellation(cancel.clone());
@@ -929,7 +931,7 @@ impl SessionContext {
             DmlKind::Delete | DmlKind::Update => None,
         };
         req.write_origin = self.write_origin.clone();
-        let workers = MorselThreadPool::current_or_global();
+        let workers = MorselThreadPool::current_or_for_host(&self.global);
         let scope = |n, f: &(dyn Fn(usize) + Sync)| workers.scope(n, &|i| f(i));
         let commit_res = positions.commit(
             req,

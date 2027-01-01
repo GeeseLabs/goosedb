@@ -441,6 +441,8 @@ pub type EngineConfig = ExecutionConfig;
 
 #[derive(Clone)]
 pub struct ExecutionConfig {
+    /// Explicit host runtime context bound to this execution configuration when known.
+    pub host: Option<Arc<GlobalContext>>,
     /// Query identity shared by local drivers and remote stages.
     pub tenant: goose_ir::TenantTag,
     /// Capacity used to size morsels when no query limit is set.
@@ -531,6 +533,7 @@ pub struct ExecutionConfig {
 impl std::fmt::Debug for ExecutionConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExecutionConfig")
+            .field("host", &self.host.is_some())
             .field("tenant", &self.tenant)
             .field("host_memory_bytes", &self.host_memory_bytes)
             .field("dispatch_observer", &self.dispatch_observer)
@@ -629,13 +632,6 @@ pub const DEFAULT_WORKER_INBOX_LIMIT_BYTES: usize = 2 * 1024 * 1024 * 1024;
 pub const MAX_DEFAULT_WORKER_INBOX_LIMIT_BYTES: usize = 16 * 1024 * 1024 * 1024;
 const MAX_DEFAULT_EXCHANGE_CREDIT_WINDOW_BYTES: usize = 128 * 1024 * 1024;
 
-/// Derives the default worker shuffle inbox ceiling from host/container memory capacity (`15%`,
-/// bounded by [`MAX_DEFAULT_WORKER_INBOX_LIMIT_BYTES`]), falling back to
-/// [`DEFAULT_WORKER_INBOX_LIMIT_BYTES`] when memory capacity is unknown.
-pub fn default_worker_inbox_limit_bytes() -> usize {
-    default_worker_inbox_limit_bytes_for_host(&crate::pool::active_driver_host())
-}
-
 pub fn default_worker_inbox_limit_bytes_for_host(host: &GlobalContext) -> usize {
     inbox_limit(host.memory_capacity_bytes())
 }
@@ -672,19 +668,53 @@ fn env_flag(host: &GlobalContext, name: &str) -> bool {
 
 impl Default for ExecutionConfig {
     fn default() -> Self {
-        Self::for_host(&crate::pool::active_driver_host())
+        if let Some(host) = crate::pool::try_active_driver_host() {
+            return Self::for_host(&host);
+        }
+        let host = GlobalContext::builder_from_host().build();
+        let mut cfg = Self::for_host(&host);
+        // Keep `host: None` so callers such as `SessionContext::with_config_for_host`
+        // still bind their explicit host (including `SimRuntime` contexts).
+        cfg.host = None;
+        cfg
     }
 }
 
 impl ExecutionConfig {
     /// Resolve hardware defaults and experiment flags from one host.
-    pub fn for_host(host: &GlobalContext) -> Self {
+    pub fn for_host(host: &Arc<GlobalContext>) -> Self {
         let cpus = host.available_parallelism();
         let host_memory_bytes = host.memory_capacity_bytes();
+        let aqe_enabled = !env_flag(host, "GOOSE_AQE_DISABLE");
+        let aqe_swap_build_ratio = if host.env_var("GOOSE_AQE_SWAP_BUILD").as_deref() == Some("0") {
+            0
+        } else {
+            DEFAULT_AQE_SWAP_BUILD_RATIO
+        };
+        let speculation_enabled = !env_flag(host, "GOOSE_SPECULATION_DISABLE");
+        Self::from_parts(
+            Some(Arc::clone(host)),
+            cpus,
+            host_memory_bytes,
+            aqe_enabled,
+            aqe_swap_build_ratio,
+            speculation_enabled,
+        )
+    }
+
+    fn from_parts(
+        host: Option<Arc<GlobalContext>>,
+        cpus: usize,
+        host_memory_bytes: Option<usize>,
+        aqe_enabled: bool,
+        aqe_swap_build_ratio: u64,
+        speculation_enabled: bool,
+    ) -> Self {
         let worker_inbox_limit_bytes = inbox_limit(host_memory_bytes);
         let exchange_credit_window_bytes =
             default_exchange_credit_window_bytes(worker_inbox_limit_bytes);
         Self {
+            host,
             tenant: Default::default(),
             host_memory_bytes,
             dispatch_observer: None,
@@ -699,16 +729,12 @@ impl ExecutionConfig {
             worker_inbox_limit_bytes,
             shuffle_force_spill: false,
             broadcast_threshold_bytes: DEFAULT_BROADCAST_BYTES,
-            aqe_enabled: !env_flag(host, "GOOSE_AQE_DISABLE"),
+            aqe_enabled,
             aqe_broadcast_join_threshold_bytes: DEFAULT_BROADCAST_BYTES,
             aqe_target_stage_bytes_per_worker: 64 * 1024 * 1024,
             aqe_skew_bucket_min_bytes: 64 * 1024 * 1024,
             aqe_skew_factor: 8,
-            aqe_swap_build_ratio: if host.env_var("GOOSE_AQE_SWAP_BUILD").as_deref() == Some("0") {
-                0
-            } else {
-                DEFAULT_AQE_SWAP_BUILD_RATIO
-            },
+            aqe_swap_build_ratio,
             aqe_swap_build_min_bytes: 1024 * 1024,
             dynamic_work_lease_threshold: crate::stage::STATIC_LEASE_THRESHOLD,
             result_page_inline_threshold_bytes: Some(DEFAULT_RESULT_PAGE_INLINE_THRESHOLD_BYTES),
@@ -729,7 +755,7 @@ impl ExecutionConfig {
             object_store_coalesce_min_producers: 16,
             object_store_coalesce_max_cell_bytes: 4 * 1024 * 1024,
             speculation: SpeculationConfig {
-                enabled: !env_flag(host, "GOOSE_SPECULATION_DISABLE"),
+                enabled: speculation_enabled,
                 ..SpeculationConfig::default()
             },
             query_hash: None,
@@ -741,6 +767,11 @@ impl ExecutionConfig {
             cost_profile: crate::planner::CostProfile::default(),
             fast_paths: FastPathSwitches::default(),
         }
+    }
+
+    pub fn with_host(mut self, host: Arc<GlobalContext>) -> Self {
+        self.host = Some(host);
+        self
     }
 
     pub fn with_tenant(mut self, tenant: goose_ir::TenantTag) -> Self {

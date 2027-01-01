@@ -716,8 +716,11 @@ fn query_cancellation_interrupts_both_upload_waits_before_the_holder_releases() 
     for max_query_uploads in [1, 2] {
         let cancel = Arc::new(AtomicBool::new(false));
         let governor = SpillGovernor::default().with_query_quota(8192);
-        let budget =
-            goose_vector::ScanByteBudget::tracked_with_cancellation(None, Some(cancel.clone()));
+        let budget = goose_vector::ScanByteBudget::tracked_with_cancellation_for_host(
+            goose_ir::GlobalContext::current(),
+            None,
+            Some(cancel.clone()),
+        );
         let account = {
             let _scope = budget.enter();
             governor.open_query(None)
@@ -773,8 +776,11 @@ fn shared_provider_binds_quota_and_cancel_at_open() {
     let provider = goose_lakehouse::IoStorageProvider::default()
         .with_remote_spill_uri(Some(format!("file://{}", dir.path().display())));
     let cancel = Arc::new(AtomicBool::new(false));
-    let budget =
-        goose_vector::ScanByteBudget::tracked_with_cancellation(None, Some(cancel.clone()));
+    let budget = goose_vector::ScanByteBudget::tracked_with_cancellation_for_host(
+        goose_ir::GlobalContext::current(),
+        None,
+        Some(cancel.clone()),
+    );
     budget.set_distributed_execution_id(42);
     let runtime = {
         let _scope = budget.enter();

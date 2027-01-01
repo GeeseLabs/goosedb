@@ -24,7 +24,6 @@ use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_vector::ContainerMemory;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::reader::FileReader;
 use parquet::file::reader::RowGroupReader;
@@ -34,8 +33,8 @@ use roaring::RoaringTreemap;
 use crate::IoError;
 use crate::iceberg::deletion_vector::decode_puffin_dv_blob;
 use crate::iceberg::deletion_vector::fetch_puffin_dv_blob_async;
-use crate::iceberg::deletion_vector::read_puffin_deletion_vector;
-use crate::iceberg::deletion_vector::read_puffin_deletion_vector_from_store;
+use crate::iceberg::deletion_vector::read_puffin_deletion_vector_from_store_with_budget;
+use crate::iceberg::deletion_vector::read_puffin_deletion_vector_with_budget;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::typed_to_ir;
 use crate::iceberg::reader::IcebergTableSource;
@@ -365,7 +364,7 @@ impl IcebergTableSource {
         if uncached.len() <= 1 {
             return Ok(());
         }
-        let memory = goose_vector::eval_memory::ReadBudget::current();
+        let memory = self.io.read_budget();
         let decoded = run_interleaved_fetch_decode(
             (Arc::clone(store), memory.clone()),
             uncached,
@@ -515,7 +514,7 @@ impl IcebergTableSource {
         // run (Iceberg v2 positional delete files are sorted by `(file_path, pos)`).
         let mut per_file: HashMap<String, RoaringTreemap> = HashMap::new();
         let mut last_raw_fp: Option<(String, String)> = None;
-        let mut charge = IoMemoryCharge::new(ContainerMemory::current());
+        let mut charge = IoMemoryCharge::new(self.io.container_memory());
 
         for rg_idx in 0..meta.num_row_groups() {
             let rg_rows = crate::parquet_reader::row_group_rows(meta.row_group(rg_idx))?;
@@ -618,9 +617,11 @@ impl IcebergTableSource {
         }
 
         let single = (col_bindings.len() == 1).then(|| &col_bindings[0].2);
-        let mut set = EqualityDeleteSet::new(equality_ids.to_vec(), Keys::new(single));
+        let memory = self.io.container_memory();
+        let mut set =
+            EqualityDeleteSet::new(equality_ids.to_vec(), Keys::new(single), memory.clone());
         let mut writer = None;
-        let limit = delete_budget();
+        let limit = delete_budget(memory.as_ref());
 
         for rg_idx in 0..meta.num_row_groups() {
             let rg_rows = crate::parquet_reader::row_group_rows(meta.row_group(rg_idx))?;
@@ -672,12 +673,15 @@ impl IcebergTableSource {
                 return Ok(bm);
             }
         }
+        let budget = self.io.read_budget();
         let bm = if let Some(ref store) = self.store {
-            read_puffin_deletion_vector_from_store(store, dv_key, offset, size)?
+            read_puffin_deletion_vector_from_store_with_budget(
+                store, dv_key, offset, size, &budget,
+            )?
         } else {
-            read_puffin_deletion_vector(Path::new(dv_key), offset, size)?
+            read_puffin_deletion_vector_with_budget(Path::new(dv_key), offset, size, &budget)?
         };
-        let mut charge = IoMemoryCharge::new(ContainerMemory::current());
+        let mut charge = IoMemoryCharge::new(self.io.container_memory());
         charge.grow_to(estimate_roaring_bytes(&bm), "Iceberg deletion vector")?;
         let arc = Arc::new(bm);
         let mut guard = self.delete_cache.write();

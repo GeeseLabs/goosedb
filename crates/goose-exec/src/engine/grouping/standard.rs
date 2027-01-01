@@ -276,7 +276,7 @@ pub(crate) fn execute_standard_grouping(
                 crate::primitives::pipeline::prefix_steps_schema(&base, &steps[..tail_start])
             })
             .and_then(|tail_schema| {
-                let host = crate::memory_pool::MemoryPool::resolve_host(ctx.memory_pool.as_ref());
+                let host = ctx.host();
                 crate::primitives::pipeline::FusedAggPlan::try_compile(
                     &agg_exec,
                     &tail_schema,

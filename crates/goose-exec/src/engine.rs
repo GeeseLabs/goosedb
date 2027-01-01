@@ -49,7 +49,6 @@ pub use context::RemoteSinkAbortCleanup;
 pub use context::SinkStagingCleanup;
 pub use context::StagedSinkContext;
 pub(crate) use context::ensure_tracked_flow_budget;
-pub(crate) use context::flow_sampling_enabled;
 pub use context::sink_summary_to_batch;
 use context::spill_guidance;
 use goose_ir::DataType;
@@ -114,11 +113,12 @@ pub fn execute_physical_plan(
     plan: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), ExecError> {
-    let _query = crate::pool::MorselThreadPool::enter_query(&ctx.config.tenant);
+    let host = ctx.resolve_or_build_host();
+    let _query = crate::pool::MorselThreadPool::enter_query_for_host(&host, &ctx.config.tenant);
     let started = ProfileStart::now();
     // The configured deadline covers the whole execution, merged with any tighter one
     // already active, so a driver parked on I/O still wakes when it expires.
-    let _deadline = ctx.config.query_deadline.enter();
+    let _deadline = ctx.config.query_deadline.enter_for_host(host);
     let mut sink_summary = None;
     let cache = CteResults::default();
     let memory_pool =
@@ -182,7 +182,8 @@ pub fn execute_streaming_stage(
     ctx: &ExecutionContext<'_>,
     stream: &dyn StageShuffleSink,
 ) -> exn::Result<ExecutionProfileNode, ExecError> {
-    let _query = crate::pool::MorselThreadPool::enter_query(&ctx.config.tenant);
+    let host = ctx.resolve_or_build_host();
+    let _query = crate::pool::MorselThreadPool::enter_query_for_host(&host, &ctx.config.tenant);
     execute_streaming_stage_inner(plan, ctx, stream).map_err(|err| spill_guidance(err, ctx))
 }
 
@@ -809,7 +810,10 @@ fn execute_sink_node(
     ctx: &ExecutionContext<'_>,
     sink_summary: &mut Option<SinkCommitInfo>,
 ) -> exn::Result<(Vec<RowVector>, ExecutionProfileNode), ExecError> {
-    let _deadline = ctx.config.query_deadline.enter();
+    let _deadline = ctx
+        .config
+        .query_deadline
+        .enter_for_optional_host(ctx.host());
     ctx.check_cancelled()?;
     let runtime = ctx.sink_runtime.as_ref().ok_or_else(|| {
         ExecError::internal(

@@ -173,7 +173,7 @@ pub(crate) fn plan_union_schedule(
     drivers: usize,
     ctx: &ExecutionContext<'_>,
 ) -> Option<UnionSchedule> {
-    if inputs.len() <= 1 || drivers <= 1 || MorselThreadPool::global().num_workers() <= 1 {
+    if inputs.len() <= 1 || drivers <= 1 || MorselThreadPool::current().num_workers() <= 1 {
         return None;
     }
     let extra_budget = union_extra_budget(ctx);
@@ -336,7 +336,7 @@ pub fn run_parallel_union_branches(
             schedule.max_concurrency.min(state.pending.len())
         };
 
-        MorselThreadPool::global().scope(wave_workers, &|_| {
+        MorselThreadPool::current().scope(wave_workers, &|_| {
             while let Some(branch) = claim_next_branch(
                 &sched,
                 schedule.extra_budget,

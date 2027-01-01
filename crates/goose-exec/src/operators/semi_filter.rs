@@ -249,7 +249,7 @@ pub fn integer_filter(
         .is_some_and(|b| b.len() >= 2 && n >= 16_384 && workers >= 2);
 
     let (min, max) = if let (true, Some(batches)) = (parallel, resident.as_ref()) {
-        let extrema = MorselThreadPool::global().map(
+        let extrema = MorselThreadPool::current().map(
             batches.len(),
             workers.min(batches.len()),
             |bi| -> exn::Result<(i64, i64), ExecError> {
@@ -299,7 +299,7 @@ pub fn integer_filter(
     let fill_exact = |words: &mut [u64]| -> exn::Result<(), ExecError> {
         if let (true, Some(batches)) = (parallel, resident.as_ref()) {
             let atomics = AtomicU64::from_mut_slice(words);
-            let results = MorselThreadPool::global().map(
+            let results = MorselThreadPool::current().map(
                 batches.len(),
                 workers.min(batches.len()),
                 |bi| -> exn::Result<(), ExecError> {
@@ -349,7 +349,7 @@ pub fn integer_filter(
         let mask_len = words.len() - 1;
         if let (true, Some(batches)) = (parallel, resident.as_ref()) {
             let atomics = AtomicU64::from_mut_slice(words);
-            let results = MorselThreadPool::global().map(
+            let results = MorselThreadPool::current().map(
                 batches.len(),
                 workers.min(batches.len()),
                 |bi| -> exn::Result<(), ExecError> {

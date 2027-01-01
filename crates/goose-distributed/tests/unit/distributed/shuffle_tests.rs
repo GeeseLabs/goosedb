@@ -663,8 +663,9 @@ fn committed_scatter_forms_dense_decoded_batches_with_replayable_buckets() {
                 if writers == 1 {
                     return write(0);
                 }
+                let host = goose_ir::GlobalContext::builder_from_host().build();
                 for result in
-                    goose_exec::pool::MorselThreadPool::global().map(writers, writers, write)
+                    goose_exec::pool::MorselThreadPool::for_host(&host).map(writers, writers, write)
                 {
                     result?;
                 }

@@ -220,6 +220,7 @@ impl IcebergTableSource {
             }
         }
 
+        let delete_cache = LazyDeleteCache::new(io.container_memory());
         Ok(Self {
             host,
             io,
@@ -252,7 +253,7 @@ impl IcebergTableSource {
             delete_manifest_indices,
             allowed_keys: None,
             manifest_cache: RwLock::new(manifest_cache),
-            delete_cache: RwLock::new(LazyDeleteCache::default()),
+            delete_cache: RwLock::new(delete_cache),
             footer_cache: RwLock::new(ParquetFooterCache::default()),
             goose_cache: RwLock::new(GooseFileCache::default()),
             resolved_dirs: ResolvedDirs::default(),

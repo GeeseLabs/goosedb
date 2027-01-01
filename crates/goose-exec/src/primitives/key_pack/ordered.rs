@@ -188,7 +188,7 @@ pub(crate) fn pack_ordered_u64_parallel(
         dst_chunks.push(Mutex::new(head));
         rem = tail;
     }
-    let stats = MorselThreadPool::global().map(num_chunks, eff, |ci| {
+    let stats = MorselThreadPool::current().map(num_chunks, eff, |ci| {
         let start = ci * chunk_size;
         let end = (start + chunk_size).min(n);
         let mut dst = dst_chunks[ci].lock();

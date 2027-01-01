@@ -401,7 +401,7 @@ fn salted_bloom_and_two_level_grace_agree() {
         let host = goose_ir::GlobalContext::current();
         let params = spill::GraceJoinParams {
             plan: &source,
-            host: Arc::clone(&host),
+            host: Some(Arc::clone(&host)),
             batch_size: 256,
             drivers: 1,
             memory_pool: Some(tight.clone()),

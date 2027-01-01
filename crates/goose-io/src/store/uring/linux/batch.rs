@@ -199,7 +199,7 @@ impl LocalUring {
                 self.push_span_to_deferred(&item.span, &mut deferred);
                 continue;
             };
-            let buf = match AlignedChunkBuf::acquire(item.aligned_len) {
+            let buf = match AlignedChunkBuf::acquire(item.aligned_len, file.container_memory()) {
                 Ok(b) => b,
                 Err(err) => {
                     if speculative {

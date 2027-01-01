@@ -88,7 +88,7 @@ pub fn finish_spill_partitions<T: Send + Sync>(
             }
             continue;
         }
-        let results = crate::pool::MorselThreadPool::global().map(group.len(), workers, |i| {
+        let results = crate::pool::MorselThreadPool::current().map(group.len(), workers, |i| {
             let part = group[i].2.lock().take().expect("partition claimed once");
             finish(part, true)
         });

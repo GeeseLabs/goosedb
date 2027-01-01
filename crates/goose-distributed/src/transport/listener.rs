@@ -437,6 +437,32 @@ pub(crate) fn start_stage_listener_with_data<Guard: 'static>(
     data_server: Option<Arc<data_server::DataFetchServer>>,
     respond: impl Fn(WireMessage, Option<TcpStream>) -> (WireMessage, Guard) + Send + Sync + 'static,
 ) -> io::Result<ListenerThread> {
+    start_stage_listener_with_data_for_host(
+        goose_exec::pool::try_active_driver_host(),
+        listener,
+        shutdown,
+        credit_server,
+        auth,
+        scopes,
+        data_server,
+        respond,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "listener startup threads explicit host context alongside socket, auth, and handlers"
+)]
+pub(crate) fn start_stage_listener_with_data_for_host<Guard: 'static>(
+    context: Option<Arc<goose_ir::GlobalContext>>,
+    listener: TcpListener,
+    shutdown: Arc<AtomicBool>,
+    credit_server: bool,
+    auth: Option<RpcAuthToken>,
+    scopes: Option<TransferScopes>,
+    data_server: Option<Arc<data_server::DataFetchServer>>,
+    respond: impl Fn(WireMessage, Option<TcpStream>) -> (WireMessage, Guard) + Send + Sync + 'static,
+) -> io::Result<ListenerThread> {
     listener.set_nonblocking(true)?;
     let (idle_return, mut idle_rx) = IdleReturn::channel(MAX_QUEUED_CONNECTIONS)?;
     let reactor = Arc::clone(&idle_return);
@@ -444,9 +470,12 @@ pub(crate) fn start_stage_listener_with_data<Guard: 'static>(
     let stage_respond = Arc::new(respond);
     let control = Arc::clone(&stage_respond);
     let respond = Arc::new(move |msg, socket| control(msg, socket).0);
-    let (stage_threads, transfer_threads) = pool_sizes(host_cpus());
+    let cpus = context
+        .as_deref()
+        .map_or_else(host_cpus, goose_ir::GlobalContext::available_parallelism);
+    let (stage_threads, transfer_threads) = pool_sizes(cpus);
     let pool_size = if credit_server {
-        credit_pool_size(host_cpus())
+        credit_pool_size(cpus)
     } else {
         stage_threads
     };
@@ -468,11 +497,13 @@ pub(crate) fn start_stage_listener_with_data<Guard: 'static>(
     } else {
         "goose-worker-listener"
     };
-    let context = goose_exec::pool::active_driver_host();
     let thread = thread::Builder::new()
         .name(listener_name.into())
         .spawn(move || {
-            let _context = context.enter();
+            let _driver = context
+                .as_ref()
+                .map(|host| goose_exec::pool::enter_driver_host(Arc::clone(host)));
+            let _context = context.as_ref().map(goose_ir::GlobalContext::enter);
             let ready_queue = Arc::new(ReadyQueue::new(MAX_QUEUED_CONNECTIONS));
             let work_queues = (!credit_server).then(|| {
                 let idle = Arc::clone(&idle_return);
@@ -560,7 +591,10 @@ pub(crate) fn start_stage_listener_with_data<Guard: 'static>(
                 };
                 let context = context.clone();
                 if let Ok(handle) = thread::Builder::new().name(name).spawn(move || {
-                    let _context = context.enter();
+                    let _driver = context
+                        .as_ref()
+                        .map(|host| goose_exec::pool::enter_driver_host(Arc::clone(host)));
+                    let _context = context.as_ref().map(goose_ir::GlobalContext::enter);
                     while let Some(conn) = rq.pop(&sh) {
                         serve_connection(conn, &sh, &idle, queues.as_ref(), &policy, resp.as_ref());
                     }

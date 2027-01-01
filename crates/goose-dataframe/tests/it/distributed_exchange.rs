@@ -725,7 +725,10 @@ fn credit_windowed_pipeline_overlap_zero_disk_tight_inbox() {
         let plan = session
             .physical_query_plan(&session.query_logical_plan(sql).unwrap())
             .unwrap();
-        let budget = goose_vector::ScanByteBudget::tracked(None);
+        let budget = goose_vector::ScanByteBudget::tracked_for_host(
+            goose_ir::GlobalContext::current(),
+            None,
+        );
         let _scope = budget.enter();
         let (batches, profile) = session.execute_physical(&plan).unwrap();
         (batches, profile, budget.fragment_attempts())
@@ -763,7 +766,8 @@ fn credit_windowed_pipeline_overlap_zero_disk_tight_inbox() {
     });
     auto.register_parquet("overlap", vec![dir.path().join("overlap.parquet")])
         .unwrap();
-    let budget = goose_vector::ScanByteBudget::tracked(None);
+    let budget =
+        goose_vector::ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
     let (auto_rows, profile) = {
         let _scope = budget.enter();
         auto.execute_physical(&gather).unwrap()
@@ -859,7 +863,10 @@ fn short_direct_exchange_retains_its_successful_input_after_observed_overrun() {
             inputs: vec![edge.clone(), edge],
             schema: schema.clone(),
         };
-        let budget = goose_vector::ScanByteBudget::tracked(None);
+        let budget = goose_vector::ScanByteBudget::tracked_for_host(
+            goose_ir::GlobalContext::current(),
+            None,
+        );
         let _scope = budget.enter();
         let (rows, profile) = ctx
             .execute_physical(goose_session::context::StatementPlan::standalone(&plan))

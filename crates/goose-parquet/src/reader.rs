@@ -88,11 +88,19 @@ pub struct ParquetReader<R> {
     unsupported: Vec<Option<IoError>>,
     indexes: PageIndexCache,
     arrow: ArrowScanCache,
+    memory: Option<goose_vector::ContainerMemory>,
 }
 
 impl ParquetReader<BytesChunkReader> {
     pub fn from_bytes(bytes: Bytes) -> exn::Result<Self, IoError> {
         Self::new(BytesChunkReader::new(bytes))
+    }
+
+    pub fn from_bytes_for_host(
+        bytes: Bytes,
+        host: &goose_ir::GlobalContext,
+    ) -> exn::Result<Self, IoError> {
+        Self::new_for_host(BytesChunkReader::new(bytes), host)
     }
 }
 
@@ -104,6 +112,20 @@ impl ParquetReader<FileChunkReader> {
 
 impl<R: ChunkRangeReader + Length + Send + Sync + 'static> ParquetReader<R> {
     pub fn new(reader: R) -> exn::Result<Self, IoError> {
+        Self::new_with_memory(reader, None)
+    }
+
+    pub fn new_for_host(reader: R, host: &goose_ir::GlobalContext) -> exn::Result<Self, IoError> {
+        Self::new_with_memory(
+            reader,
+            goose_vector::ContainerMemory::current_for_host(host),
+        )
+    }
+
+    pub fn new_with_memory(
+        reader: R,
+        memory: Option<goose_vector::ContainerMemory>,
+    ) -> exn::Result<Self, IoError> {
         let source = RangeSource(Arc::new(reader));
         let len = source.len();
         let n = len.min(metadata::PARQUET_FOOTER_PREFETCH_BYTES);
@@ -118,7 +140,8 @@ impl<R: ChunkRangeReader + Length + Send + Sync + 'static> ParquetReader<R> {
         } else {
             let size =
                 usize::try_from(size).map_err(|_| IoError::overflow("Parquet footer size"))?;
-            _large_footer = ReadBudget::current().reserve(size, "Parquet footer")?;
+            _large_footer =
+                ReadBudget::current_with_memory(memory.clone()).reserve(size, "Parquet footer")?;
             source
                 .get_bytes(start, size)
                 .map_err(crate::parquet_error_to_io)?
@@ -138,6 +161,7 @@ impl<R: ChunkRangeReader + Length + Send + Sync + 'static> ParquetReader<R> {
             unsupported,
             indexes: PageIndexCache::default(),
             arrow: ArrowScanCache::default(),
+            memory,
         })
     }
 
@@ -356,6 +380,7 @@ impl<R: ChunkRangeReader + Length + Send + Sync + 'static> FlatGroup<'_, R> {
                 rows: self.rows,
                 active,
             },
+            self.reader.memory.clone(),
             |start, len| self.chunk(col, active, start, len),
         )? {
             return Ok(values);
@@ -408,7 +433,10 @@ impl<R: ChunkRangeReader + Length + Send + Sync + 'static> FlatGroup<'_, R> {
                     active: input,
                 },
                 &stage.preds,
-                keep,
+                decoder::FilterColumnOptions {
+                    keep_values: keep,
+                    memory: self.reader.memory.clone(),
+                },
                 |start, len| self.chunk(col, input, start, len),
             )?;
             let (hits, values) = if let Some(result) = native {

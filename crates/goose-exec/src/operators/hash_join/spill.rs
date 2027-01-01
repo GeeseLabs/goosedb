@@ -113,8 +113,8 @@ fn vector_has_null(vec: &Vector) -> bool {
     }
 }
 
-fn unpooled_chunk_bytes(host: &goose_ir::GlobalContext) -> usize {
-    match host.memory_capacity_bytes() {
+fn unpooled_chunk_bytes(host: Option<&goose_ir::GlobalContext>) -> usize {
+    match host.and_then(goose_ir::GlobalContext::memory_capacity_bytes) {
         Some(capacity) => (capacity / 64)
             .clamp(8 << 20, 128 << 20)
             .min((capacity / 4).max(1)),
@@ -526,7 +526,7 @@ type Emit<'a> = dyn FnMut(RowVector) -> exn::Result<(), ExecError> + 'a;
 
 pub struct GraceJoinParams<'a> {
     pub plan: &'a GraceSource,
-    pub host: Arc<goose_ir::GlobalContext>,
+    pub host: Option<Arc<goose_ir::GlobalContext>>,
     pub batch_size: usize,
     pub drivers: usize,
     pub memory_pool: Option<Arc<MemoryPool>>,

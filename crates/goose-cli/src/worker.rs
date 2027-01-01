@@ -110,7 +110,7 @@ pub(crate) async fn run(
         .clone()
         .or_else(|| cli_config::non_empty_env_in(ctx, "GOOSE_COORDINATOR_URL"));
 
-    let mut exec_cfg = ExecutionConfig::default()
+    let mut exec_cfg = ExecutionConfig::for_host(ctx)
         .with_num_drivers(resolved.threads)
         .with_memory_limit_bytes(resolved.memory_limit_bytes);
     if let Some(limit_bytes) = resolved.shuffle_inbox_limit_bytes {

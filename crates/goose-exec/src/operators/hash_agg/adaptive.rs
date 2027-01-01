@@ -430,7 +430,7 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
             .unwrap_or(1)
             .max(exec.initial_partition_count());
         let locked: Vec<_> = states.into_iter().map(|s| Mutex::new(Some(s))).collect();
-        let promoted = MorselThreadPool::global().map(locked.len(), num_drivers, |i| {
+        let promoted = MorselThreadPool::current().map(locked.len(), num_drivers, |i| {
             let mut st = locked[i].lock().take().unwrap();
             st.ensure_partitioned(target_parts);
             st
@@ -774,7 +774,7 @@ where
     let driver_outs: Vec<Mutex<exn::Result<Vec<U>, ExecError>>> =
         (0..eff).map(|_| Mutex::new(Ok(Vec::new()))).collect();
 
-    MorselThreadPool::global().scope(eff, &|d| {
+    MorselThreadPool::current().scope(eff, &|d| {
         let mut local = Vec::new();
         let mut err: Option<exn::Exn<ExecError>> = None;
         loop {

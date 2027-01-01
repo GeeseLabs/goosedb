@@ -27,9 +27,9 @@ use goose_distributed::transport::TUNNEL_FRAME_CONTROL;
 use goose_distributed::transport::TUNNEL_FRAME_REPLY;
 use goose_distributed::transport::TunnelSession;
 use goose_distributed::transport::decode_tunnel_frame;
-use goose_distributed::transport::register_worker_tunnel;
+use goose_distributed::transport::register_worker_tunnel_in;
 use goose_distributed::transport::tunnel_coordinator_addr;
-use goose_distributed::transport::unregister_worker_tunnel;
+use goose_distributed::transport::unregister_worker_tunnel_in;
 use parking_lot::Mutex;
 
 use crate::ControlError;
@@ -119,6 +119,7 @@ impl Drop for HeartbeatWaiterGuard {
 
 /// Live worker-side control channel connection returned by [`WorkerChannelClient::connect`].
 pub struct WorkerChannelClient {
+    host: Arc<goose_ir::GlobalContext>,
     memory_budget_bytes: Option<u64>,
     generation: u64,
     rpc_addr: String,
@@ -150,13 +151,7 @@ impl WorkerChannelClient {
         cfg: &WorkerChannelConfig,
         timeouts: WorkerChannelTimeouts,
     ) -> exn::Result<Self, ControlError> {
-        Self::connect_with_global(
-            worker,
-            cfg,
-            timeouts,
-            goose_ir::GlobalContext::builder_from_host().build(),
-        )
-        .await
+        Self::connect_with_global(worker, cfg, timeouts, Arc::clone(worker.host())).await
     }
 
     /// Connects outbound using an explicit [`goose_ir::GlobalContext`] for timers and cancel pools.
@@ -244,7 +239,7 @@ impl WorkerChannelClient {
         );
         let coord_session = TunnelSession::new_worker_client(Arc::clone(&send_tx));
         let coord_addr = tunnel_coordinator_addr(&rpc_addr);
-        register_worker_tunnel(coord_addr.clone(), Arc::clone(&coord_session));
+        register_worker_tunnel_in(&global, coord_addr.clone(), Arc::clone(&coord_session));
         let dispatcher = Arc::new(worker.tunnel_dispatcher(send_tx));
         let dispatcher_close_lock = Arc::new(Mutex::new(()));
 
@@ -272,6 +267,7 @@ impl WorkerChannelClient {
         let reader_queue = Arc::clone(&queue);
         let reader_closed = Arc::clone(&closed);
         let reader_waiters = Arc::clone(&heartbeat_waiters);
+        let reader_host = Arc::clone(&global);
         let reader_coord = Arc::clone(&coord_session);
         let reader_coord_addr = coord_addr.clone();
         let reader_dispatcher = Arc::clone(&dispatcher);
@@ -343,7 +339,7 @@ impl WorkerChannelClient {
                 .lock()
                 .fail_all("Coordinator control channel closed");
             reader_coord.close("Coordinator control channel closed");
-            unregister_worker_tunnel(&reader_coord_addr, &reader_coord);
+            unregister_worker_tunnel_in(&reader_host, &reader_coord_addr, &reader_coord);
             // Close the outbound queue BEFORE joining dispatcher worker threads so any
             // stage/data thread blocked in `push_data_blocking` wakes immediately.
             if graceful_close {
@@ -359,6 +355,7 @@ impl WorkerChannelClient {
         }));
 
         Ok(Self {
+            host: global,
             memory_budget_bytes: cfg.memory_budget_bytes,
             generation,
             rpc_addr,
@@ -473,7 +470,7 @@ impl WorkerChannelClient {
     fn mark_unhealthy(&self, reason: &str) {
         self.closed.store(true, Ordering::Release);
         self.coord_session.close(reason);
-        unregister_worker_tunnel(&self.coord_addr, &self.coord_session);
+        unregister_worker_tunnel_in(&self.host, &self.coord_addr, &self.coord_session);
         self.heartbeat_waiters.lock().fail_all(reason);
         self.queue.close_abort();
     }
@@ -525,7 +522,7 @@ impl WorkerChannelClient {
         self.closed.store(true, Ordering::Release);
         self.queue.close_with_frame();
         self.coord_session.close("Worker shutting down");
-        unregister_worker_tunnel(&self.coord_addr, &self.coord_session);
+        unregister_worker_tunnel_in(&self.host, &self.coord_addr, &self.coord_session);
         self.heartbeat_waiters
             .lock()
             .fail_all("Worker shutting down");
@@ -557,7 +554,7 @@ impl Drop for WorkerChannelClient {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
         self.coord_session.close("Worker control channel dropped");
-        unregister_worker_tunnel(&self.coord_addr, &self.coord_session);
+        unregister_worker_tunnel_in(&self.host, &self.coord_addr, &self.coord_session);
         self.heartbeat_waiters
             .lock()
             .fail_all("Worker control channel dropped");

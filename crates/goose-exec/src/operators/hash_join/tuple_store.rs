@@ -398,7 +398,7 @@ impl TupleContainer {
             .collect();
 
         let _phase = goose_ir::timeline::phase("pack build tuple pages");
-        let results: Vec<exn::Result<WorkerPackResult, ExecError>> = MorselThreadPool::global()
+        let results: Vec<exn::Result<WorkerPackResult, ExecError>> = MorselThreadPool::current()
             .map(actual_workers, actual_workers, |wid| {
                 let (p_start, p_end) = worker_ranges[wid];
                 let row_start = p_start * layout.geom.rows_per_page;

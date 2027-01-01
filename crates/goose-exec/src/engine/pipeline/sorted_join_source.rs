@@ -200,12 +200,8 @@ fn build_ie_join_source(
         crate::engine::execute_sort_node_with_spill_output(right, &right_sort, ctx, true)?;
     let metrics = OperatorMetrics::new_join();
     ctx.register_flow_plan(plan, &metrics);
-    let host = ctx
-        .memory_pool
-        .as_ref()
-        .and_then(|pool| pool.host().cloned())
-        .unwrap_or_else(crate::pool::active_driver_host);
-    let start_ns = host.monotonic_ns();
+    let host = ctx.host();
+    let start_ns = crate::pool::monotonic_ns(host.as_deref());
     let left_schema = Arc::new(left.schema());
     let right_schema = Arc::new(right.schema());
     let output_schema = Arc::new(schema.clone());
@@ -297,7 +293,7 @@ fn build_ie_join_source(
     };
     metrics.add_rows_out(batches.num_rows() as u64);
     metrics.add_batches_out(batches.num_batches() as u64);
-    metrics.add_wall_ns(host.monotonic_ns().saturating_sub(start_ns));
+    metrics.add_wall_ns(crate::pool::monotonic_ns(host.as_deref()).saturating_sub(start_ns));
     Ok(PipelineSource::Materialized {
         batches,
         schema: schema.clone(),

@@ -48,11 +48,9 @@ pub fn worker_capacity_for_host(
 
 /// Stage admission is bounded by the handler pool and the worker's execution memory budget.
 pub fn worker_capacity(drivers: usize, stage_memory_bytes: Option<usize>) -> usize {
-    worker_capacity_for_host(
-        &goose_exec::pool::active_driver_host(),
-        drivers,
-        stage_memory_bytes,
-    )
+    let host = goose_exec::pool::try_active_driver_host()
+        .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build());
+    worker_capacity_for_host(&host, drivers, stage_memory_bytes)
 }
 
 pub fn worker_memory_budget_for_host(
@@ -70,7 +68,9 @@ pub fn worker_memory_budget_for_host(
 
 #[cfg(feature = "test-utils")]
 pub fn worker_memory_budget(stage_memory_bytes: Option<usize>) -> Option<usize> {
-    worker_memory_budget_for_host(&goose_exec::pool::active_driver_host(), stage_memory_bytes)
+    let host = goose_exec::pool::try_active_driver_host()
+        .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build());
+    worker_memory_budget_for_host(&host, stage_memory_bytes)
 }
 
 pub(crate) const EVENT_HISTORY: usize = 4096;
@@ -229,7 +229,11 @@ pub struct WorkerSlots {
 impl WorkerSlots {
     #[cfg(feature = "test-utils")]
     pub fn new(capacity: usize) -> Self {
-        Self::for_host(goose_exec::pool::active_driver_host(), capacity)
+        Self::for_host(
+            goose_exec::pool::try_active_driver_host()
+                .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build()),
+            capacity,
+        )
     }
 
     pub fn for_host(host: Arc<goose_ir::GlobalContext>, capacity: usize) -> Self {

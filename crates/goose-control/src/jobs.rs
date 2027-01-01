@@ -437,17 +437,20 @@ impl JobManager {
         }
         job.coordinator_id = self.coordinator_id.clone();
         let timeout = goose_ir::clamp_limit(req.limits.timeout_ms, self.options.default_timeout_ms);
-        let deadline = goose_vector::QueryDeadline::after_ms(goose_ir::clamp_limit(
-            timeout,
-            control.principal.quota.max_timeout_ms,
-        ));
+        let deadline = goose_vector::QueryDeadline::after_ms_for_host(
+            &control.global,
+            goose_ir::clamp_limit(timeout, control.principal.quota.max_timeout_ms),
+        );
         let flag = Arc::<AtomicBool>::default();
         let scan_limit = goose_ir::clamp_limit(
             req.limits.max_scan_bytes,
             self.options.default_max_scan_bytes,
         );
-        let budget =
-            goose_vector::ScanByteBudget::tracked_with_cancellation(scan_limit, Some(flag.clone()));
+        let budget = goose_vector::ScanByteBudget::tracked_with_cancellation_for_host(
+            Arc::clone(&control.global),
+            scan_limit,
+            Some(flag.clone()),
+        );
         budget
             .set_read_limits(read_limits)
             .map_err(ControlError::from_io)?;
@@ -510,7 +513,7 @@ impl JobManager {
             (Some(content), _) => Some(content),
             (None, _) => None,
         };
-        let deadline_scope = deadline.enter();
+        let deadline_scope = deadline.enter_for_host(Arc::clone(&control.global));
         let deadline = goose_vector::QueryDeadline::current();
         let mut active = self.active.lock();
         let max_total = self

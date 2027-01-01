@@ -76,7 +76,7 @@ pub fn fill_chunks<T: Copy + Default + Send>(
         .chunks_mut(size)
         .map(Mutex::new)
         .collect();
-    MorselThreadPool::global().scope(parts.len(), &|i| {
+    MorselThreadPool::current().scope(parts.len(), &|i| {
         let mut raw = parts[i].lock();
         raw.fill(MaybeUninit::new(T::default()));
         // SAFETY: Every element of `raw` was initialized to `T::default()` above.
@@ -110,7 +110,7 @@ pub fn build_direct<T: Copy + Sync + Into<i64>>(
         let inserted = {
             let heads = AtomicU32::from_mut_slice(&mut buckets);
             let chunk = values.len().div_ceil(workers);
-            MorselThreadPool::global().map(workers, workers, |worker| {
+            MorselThreadPool::current().map(workers, workers, |worker| {
                 let start = worker * chunk;
                 let mut count = 0;
                 for (row, &value) in values.iter().enumerate().skip(start).take(chunk) {
@@ -129,7 +129,7 @@ pub fn build_direct<T: Copy + Sync + Into<i64>>(
         }
         let chunk = slots.div_ceil(workers);
         let pieces: Vec<_> = buckets.chunks_mut(chunk).map(Mutex::new).collect();
-        MorselThreadPool::global().scope(pieces.len(), &|i| {
+        MorselThreadPool::current().scope(pieces.len(), &|i| {
             pieces[i].lock().fill(EMPTY_BUCKET);
         });
         buckets
@@ -293,7 +293,7 @@ fn build_salted_sharded<K: Copy + Default, T: Copy + Default + Send + Sync>(
     make_entry: impl Fn(usize, K) -> T + Sync,
 ) -> SaltedTable<T> {
     debug_assert!(slots.is_power_of_two() && u32::try_from(slots - 1).is_ok());
-    let pool = MorselThreadPool::global();
+    let pool = MorselThreadPool::current();
     let chunk = rows.div_ceil(workers);
     let shards = salted_build_shards(slots, workers);
     let width = slots / shards;

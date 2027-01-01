@@ -485,7 +485,7 @@ where
     }
 
     let abort = AtomicU8::new(ABORT_NONE);
-    let pool = crate::pool::MorselThreadPool::global();
+    let pool = crate::pool::MorselThreadPool::current();
     let chunk = num_rows.div_ceil(drivers);
     type ViewBuckets = Vec<Vec<(u64, u32)>>;
     let phase1: Vec<(ViewBuckets, usize)> = pool.map(drivers, drivers, |w| {
@@ -637,7 +637,7 @@ where
     }
 
     let abort = AtomicU8::new(ABORT_NONE);
-    let pool = crate::pool::MorselThreadPool::global();
+    let pool = crate::pool::MorselThreadPool::current();
     let chunk = num_rows.div_ceil(drivers);
     let phase1: Vec<(Vec<Vec<u64>>, usize)> = pool.map(drivers, drivers, |w| {
         let start = w * chunk;

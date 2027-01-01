@@ -389,7 +389,7 @@ pub(crate) mod exec {
                 fast_paths,
                 global_facts,
             } = spec;
-            let pool = MorselThreadPool::global();
+            let pool = MorselThreadPool::current();
             let drivers = drivers.max(1);
             let domain_len = match kind {
                 JoinType::LeftMarkIn => on
@@ -566,7 +566,7 @@ pub(crate) mod exec {
                 return Ok(out);
             }
             let domain_len = self.domain_len;
-            let pool = MorselThreadPool::global();
+            let pool = MorselThreadPool::current();
             let size = self.batch_size.max(1);
             let mut pieces = Vec::new();
             for b in left {

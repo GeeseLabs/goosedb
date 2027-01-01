@@ -141,12 +141,21 @@ type EmitPartition<'a> = dyn FnMut(RowVector) -> exn::Result<(), ExecError> + 'a
 
 /// Upper bound on concurrent radix spill partitions so compact writer buffers (`16 KiB` each)
 /// stay within a quarter of the container's dedicated `SpillWorkspace`.
-fn container_spill_partition_cap(host: &goose_ir::GlobalContext) -> Option<usize> {
-    goose_vector::ContainerMemory::current_for_host(host).map(|budget| {
-        let max_writer_share = budget.spill_limit() / 4;
-        let raw = (max_writer_share / (16 << 10)).max(2);
-        (1usize << raw.ilog2()).clamp(2, 64)
-    })
+fn spill_partition_cap_from_budget(budget: &goose_vector::ContainerMemory) -> usize {
+    let max_writer_share = budget.spill_limit() / 4;
+    let raw = (max_writer_share / (16 << 10)).max(2);
+    (1usize << raw.ilog2()).clamp(2, 64)
+}
+
+fn container_spill_partition_cap(
+    pool: Option<&MemoryPool>,
+    host: Option<&goose_ir::GlobalContext>,
+) -> Option<usize> {
+    if let Some(budget) = pool.and_then(MemoryPool::host_budget) {
+        return Some(spill_partition_cap_from_budget(budget));
+    }
+    host.and_then(goose_vector::ContainerMemory::current_for_host)
+        .map(|budget| spill_partition_cap_from_budget(&budget))
 }
 
 /// Shared coordinator managing radix-partitioned spill files for a single `HashAggExec`.
@@ -175,8 +184,8 @@ impl AggSpillCoordinator {
         // on the first replay pass and execute across all driver threads in parallel, while
         // capping partition count by `spill_limit / 4` (at 16 KiB/writer) so tiny containers
         // never exhaust the dedicated `SpillWorkspace`.
-        let host = pool.and_then(|p| p.host()).unwrap_or(&exec.host);
-        let spill_limit_cap = container_spill_partition_cap(host);
+        let host = pool.and_then(|p| p.host()).or(exec.host.as_ref());
+        let spill_limit_cap = container_spill_partition_cap(pool, host.map(Arc::as_ref));
         let desired_min_parts = match pool.filter(|p| p.is_bounded()) {
             Some(p) if p.limit_bytes() >= 64 << 20 => {
                 drivers.saturating_mul(8).clamp(32, 64).next_power_of_two()
@@ -233,7 +242,7 @@ impl AggSpillCoordinator {
         if stage.sealed_bytes() == 0 {
             return Ok(false);
         }
-        let t0 = self.exec.host.monotonic_ns();
+        let t0 = crate::pool::monotonic_ns(self.exec.host.as_deref());
         let mut hash_buf = Vec::new();
         stage.spill_sealed_partials(
             &self.exec.agg_specs,
@@ -244,7 +253,7 @@ impl AggSpillCoordinator {
         self.flush_staged()?;
         self.exec
             .metrics
-            .add_wall_ns(self.exec.host.monotonic_ns().saturating_sub(t0));
+            .add_wall_ns(crate::pool::monotonic_ns(self.exec.host.as_deref()).saturating_sub(t0));
         Ok(true)
     }
 
@@ -725,8 +734,10 @@ impl AggSpillCoordinator {
         let host = memory_pool
             .as_deref()
             .and_then(|p| p.host())
-            .unwrap_or(&self.exec.host);
-        if let Some(cap) = container_spill_partition_cap(host) {
+            .or(self.exec.host.as_ref());
+        if let Some(cap) =
+            container_spill_partition_cap(memory_pool.as_deref(), host.map(Arc::as_ref))
+        {
             parts = parts.min(cap);
         }
         let mut sub_writers: Vec<_> = (0..parts)
@@ -914,7 +925,7 @@ impl DistinctAggregation<'_> {
         drivers: usize,
     ) -> exn::Result<Vec<RowVector>, ExecError> {
         let count = drivers.min(batches.len());
-        let work = crate::pool::MorselThreadPool::global().map(count, count, |i| {
+        let work = crate::pool::MorselThreadPool::current().map(count, count, |i| {
             let mut state = self.exec.new_spill_partition_state();
             let mut charge = MemoryReservation::new(self.resources.pool.clone(), "HashAggDistinct");
             for batch in &batches[i * batches.len() / count..(i + 1) * batches.len() / count] {

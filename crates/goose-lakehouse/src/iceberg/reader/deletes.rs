@@ -393,21 +393,19 @@ pub(crate) struct LazyDeleteCache {
     max_entries: usize,
 }
 
-impl Default for LazyDeleteCache {
-    fn default() -> Self {
-        Self::with_limits(MAX_DELETE_CACHE_BYTES, MAX_DELETE_CACHE_ENTRIES)
-    }
-}
-
 impl LazyDeleteCache {
-    fn with_limits(max_bytes: usize, max_entries: usize) -> Self {
+    pub(crate) fn new(memory: Option<ContainerMemory>) -> Self {
+        Self::with_limits(MAX_DELETE_CACHE_BYTES, MAX_DELETE_CACHE_ENTRIES, memory)
+    }
+
+    fn with_limits(max_bytes: usize, max_entries: usize, memory: Option<ContainerMemory>) -> Self {
         Self {
             dv_bitmaps: HashMap::new(),
             pos_delete_files: HashMap::new(),
             eq_delete_files: HashMap::new(),
             resident: VecDeque::new(),
             resident_bytes: 0,
-            resident_charge: IoMemoryCharge::new(ContainerMemory::current()),
+            resident_charge: IoMemoryCharge::new(memory),
             resident_eq_bytes: 0,
             max_bytes,
             max_entries,

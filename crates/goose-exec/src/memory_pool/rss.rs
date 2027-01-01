@@ -129,12 +129,14 @@ impl MemoryPool {
             return Ok(());
         }
         let ambient;
-        let ctx = match self.host() {
-            Some(host) => host.as_ref(),
+        let Some(ctx) = (match self.host() {
+            Some(host) => Some(host.as_ref()),
             None => {
-                ambient = crate::pool::active_driver_host();
-                ambient.as_ref()
+                ambient = crate::pool::try_active_driver_host();
+                ambient.as_deref()
             }
+        }) else {
+            return Ok(());
         };
         let Some(capacity) = ctx.memory_capacity_bytes().filter(|&c| c > 0) else {
             return Ok(());

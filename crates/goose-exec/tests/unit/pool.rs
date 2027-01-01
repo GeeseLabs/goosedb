@@ -148,11 +148,15 @@ fn suspended_parent_driver_drops_out_of_runnable_demand() {
 #[test]
 fn worker_drivers_share_the_node_pool_and_charge_thread_cpu() {
     let tag = goose_ir::TenantTag::new("stage", 4).unwrap();
-    let pool = Arc::new(MorselThreadPool::for_worker(2)).for_tenant(&tag);
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let pool = Arc::new(MorselThreadPool::for_worker(2).with_host(host)).for_tenant(&tag);
     let _node = MorselThreadPool::enter_worker(Some(pool.clone()));
     let gate = std::sync::Barrier::new(2);
     pool.scope(2, &|_| {
-        assert!(Arc::ptr_eq(&MorselThreadPool::global(), &pool));
+        assert!(Arc::ptr_eq(
+            &MorselThreadPool::try_current().unwrap(),
+            &pool
+        ));
         assert!(
             std::thread::current()
                 .name()
@@ -183,7 +187,10 @@ fn scoped_workers_inherit_the_host_scan_budget_and_deadline() {
         assert_eq!(goose_vector::QueryDeadline::current(), deadline);
         goose_vector::ScanByteBudget::current().charge(1).unwrap();
     };
-    MorselThreadPool::global().scope(8, &|_| check());
+    let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&host));
+    let pool = MorselThreadPool::for_host(&host);
+    pool.scope(8, &|_| check());
+    let _pool_scope = MorselThreadPool::enter_worker(Some(pool));
     credit::run(2, |_| {
         check();
         Ok(())
@@ -225,9 +232,10 @@ fn explicit_host_and_tenant_survive_nested_submissions() {
         assert_eq!(pool.num_workers(), 2);
         assert_eq!(pool.is_simulated(), simulated);
         let _host = host.enter();
+        let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&host));
         pool.for_tenant(&tenant).scope(2, &|_| {
-            assert_eq!(MorselThreadPool::current_or_global().tenant(), &tenant);
-            MorselThreadPool::global().scope(2, &|_| {});
+            assert_eq!(MorselThreadPool::try_current().unwrap().tenant(), &tenant);
+            MorselThreadPool::try_current().unwrap().scope(2, &|_| {});
         });
         let usage = pool.snapshot();
         assert_eq!(usage.len(), 1);
@@ -356,7 +364,10 @@ fn competing_tenant_preempts_busy_drivers_and_uses_a_pool_worker() {
         let pool = pool.for_tenant(&goose_ir::TenantTag::new("interactive", 300).unwrap());
         s.spawn(move || {
             pool.scope(1, &|_| {
-                assert_eq!(MorselThreadPool::current_or_global().tenant().weight(), 300);
+                assert_eq!(
+                    MorselThreadPool::try_current().unwrap().tenant().weight(),
+                    300
+                );
                 assert!(
                     std::thread::current()
                         .name()
@@ -640,4 +651,124 @@ fn credit_run_driver_panic_retires_credit_blocked_sibling_without_hanging() {
         assert_eq!(panic_msg, "credit driver 0 panic");
         assert!(was_retired, "credit-blocked sibling must observe retired()");
     }
+}
+
+#[test]
+fn default_config_probes_host_hardware_and_local_exec_runs_on_thread_pool() {
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicBool;
+
+    use goose_exec::ExecutionConfig;
+    use goose_exec::ExecutionContext;
+    use goose_exec::PhysicalPlan;
+    use goose_exec::execute_physical_plan;
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+    use goose_ir::TableScanSpec;
+    use goose_vector::IoError;
+    use goose_vector::IoMorsel;
+    use goose_vector::MemoryTableSource;
+    use goose_vector::RowVector;
+    use goose_vector::ScanPlanRequest;
+    use goose_vector::ScanPlanStats;
+    use goose_vector::TableSource;
+    use goose_vector::Vector;
+
+    let expected = goose_ir::GlobalContext::builder_from_host().build();
+    let config = ExecutionConfig::default();
+    assert_eq!(config.num_drivers, expected.available_parallelism());
+    assert_eq!(config.host_memory_bytes, expected.memory_capacity_bytes());
+    assert!(
+        config.host.is_none(),
+        "default config should stay unbound so explicit hosts can override it"
+    );
+
+    struct PoolProbeSource {
+        inner: MemoryTableSource,
+        saw_pool: Arc<AtomicBool>,
+        saw_pool_workers: Arc<AtomicUsize>,
+    }
+
+    impl TableSource for PoolProbeSource {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+
+        fn schema(&self) -> &Schema {
+            self.inner.schema()
+        }
+
+        fn estimated_size_bytes(&self) -> Option<u64> {
+            self.inner.estimated_size_bytes()
+        }
+
+        fn plan_morsels(
+            &self,
+            req: ScanPlanRequest<'_>,
+        ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+            self.inner.plan_morsels(req)
+        }
+
+        fn read_morsel(
+            &self,
+            morsel: &IoMorsel,
+            batch_size: usize,
+        ) -> exn::Result<Vec<RowVector>, IoError> {
+            if let Some(pool) = MorselThreadPool::try_current() {
+                self.saw_pool.store(true, Ordering::Release);
+                self.saw_pool_workers
+                    .store(pool.num_workers(), Ordering::Release);
+            }
+            self.inner.read_morsel(morsel, batch_size)
+        }
+    }
+
+    let schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
+    let schema_arc = Arc::new(schema.clone());
+    let batches: Vec<RowVector> = (0..4i64)
+        .map(|i| {
+            let col = Vector::from_scalars(
+                &DataType::Int64,
+                &[
+                    goose_ir::ScalarValue::Int64(i),
+                    goose_ir::ScalarValue::Int64(i + 1),
+                    goose_ir::ScalarValue::Int64(i + 2),
+                ],
+            )
+            .unwrap();
+            RowVector::new(Arc::clone(&schema_arc), vec![col]).unwrap()
+        })
+        .collect();
+    let inner = MemoryTableSource::new("probe", schema.clone(), batches);
+    let saw_pool = Arc::new(AtomicBool::new(false));
+    let saw_pool_workers = Arc::new(AtomicUsize::new(0));
+    let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+    catalog.insert(
+        "probe".to_owned(),
+        Arc::new(PoolProbeSource {
+            inner,
+            saw_pool: Arc::clone(&saw_pool),
+            saw_pool_workers: Arc::clone(&saw_pool_workers),
+        }),
+    );
+
+    let plan = PhysicalPlan::Scan {
+        spec: TableScanSpec::new("probe", schema),
+    };
+    let ctx = ExecutionContext::local(&config, &catalog);
+    let (batches, _) = execute_physical_plan(&plan, &ctx).unwrap();
+    assert_eq!(batches.iter().map(|b| b.num_rows).sum::<usize>(), 12);
+    assert!(
+        saw_pool.load(Ordering::Acquire),
+        "direct execute_physical_plan with ExecutionConfig::default() must bind a MorselThreadPool"
+    );
+    assert_eq!(
+        saw_pool_workers.load(Ordering::Acquire),
+        expected.available_parallelism().max(1)
+    );
 }

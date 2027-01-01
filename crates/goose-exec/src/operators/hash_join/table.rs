@@ -52,16 +52,16 @@ pub fn rf_memory_budget_from_pool(pool: Option<&Arc<MemoryPool>>) -> usize {
     if let Some(limit) = pool.filter(|p| p.is_bounded()).map(|p| p.limit_bytes()) {
         return (limit / 32).clamp(256 * 1024, 512 * 1024 * 1024);
     }
-    rf_memory_budget_for_host(pool, &MemoryPool::resolve_host(pool))
+    rf_memory_budget_for_host(pool, MemoryPool::resolve_host(pool).as_deref())
 }
 
 pub(crate) fn rf_memory_budget_for_host(
     pool: Option<&Arc<MemoryPool>>,
-    host: &goose_ir::GlobalContext,
+    host: Option<&goose_ir::GlobalContext>,
 ) -> usize {
     match pool.filter(|p| p.is_bounded()).map(|p| p.limit_bytes()) {
         Some(limit) => (limit / 32).clamp(256 * 1024, 512 * 1024 * 1024),
-        None => match host.memory_capacity_bytes() {
+        None => match host.and_then(goose_ir::GlobalContext::memory_capacity_bytes) {
             Some(capacity) => (capacity / 32).clamp(256 * 1024, 512 * 1024 * 1024),
             None => DEFAULT_RF_MEMORY_BUDGET_BYTES,
         },
@@ -79,17 +79,17 @@ pub fn direct_memory_budget_from_pool(pool: Option<&Arc<MemoryPool>>) -> usize {
     if let Some(p) = pool.filter(|p| p.is_bounded()) {
         return p.available_bytes() / 2;
     }
-    direct_memory_budget_for_host(pool, &MemoryPool::resolve_host(pool))
+    direct_memory_budget_for_host(pool, MemoryPool::resolve_host(pool).as_deref())
 }
 
 pub(crate) fn direct_memory_budget_for_host(
     pool: Option<&Arc<MemoryPool>>,
-    host: &goose_ir::GlobalContext,
+    host: Option<&goose_ir::GlobalContext>,
 ) -> usize {
     match pool.filter(|p| p.is_bounded()) {
         // Lookup checks key density and reserves space for duplicate links before allocation.
         Some(p) => p.available_bytes() / 2,
-        None => match host.memory_capacity_bytes() {
+        None => match host.and_then(goose_ir::GlobalContext::memory_capacity_bytes) {
             Some(capacity) => (capacity / 16)
                 .clamp(16 * 1024 * 1024, 512 * 1024 * 1024)
                 .min((capacity / 2).max(1)),
@@ -113,7 +113,7 @@ fn parallel_init<T: Send>(len: usize, workers: usize, init: impl Fn() -> T + Syn
         .chunks_mut(len.div_ceil(workers))
         .map(Mutex::new)
         .collect();
-    MorselThreadPool::global().scope(pieces.len(), &|i| {
+    MorselThreadPool::current().scope(pieces.len(), &|i| {
         pieces[i].lock().fill_with(|| MaybeUninit::new(init()));
     });
     // SAFETY: All disjoint chunks were initialized before scope returned.
@@ -234,7 +234,7 @@ pub struct HashJoinTable {
     pub(crate) unmatched_build: Option<AtomicUsize>,
     pub(crate) drivers: usize,
     pub rf_memory_budget: usize,
-    pub(crate) host: Arc<goose_ir::GlobalContext>,
+    pub(crate) host: Option<Arc<goose_ir::GlobalContext>>,
     pub(crate) fast_paths: FastPathSwitches,
     pub join_type: JoinType,
     pub metrics: Arc<OperatorMetrics>,

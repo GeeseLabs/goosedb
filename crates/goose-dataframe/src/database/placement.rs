@@ -102,7 +102,7 @@ impl Session {
         let json = WorkspaceSpec::placement_json(route.as_ref());
         let (batches, schema) = goose_session::context::single_utf8_batch("placement", &json)?;
         // Introspection must not interrupt a prior query or replace its progress.
-        let state = Arc::new(QueryState::default());
+        let state = Arc::new(QueryState::for_host(Arc::clone(ctx.global_context())));
         *state.stream.lock() = Some(RecordBatchStream::collected(
             schema.clone(),
             batches,

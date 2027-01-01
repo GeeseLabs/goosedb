@@ -401,7 +401,7 @@ fn portal_budget_follows_the_instance_and_its_host() {
 fn utilization_is_live_and_releases_refs_on_errors_and_cancellation() {
     let host = goose_ir::GlobalContext::isolated().build();
     host.set_extension(Arc::new(
-        goose_exec::ExecGlobalContext::with_morsel_threads(1),
+        goose_exec::ExecGlobalContext::with_morsel_threads_for_host(&host, 1),
     ));
     let control = ControlPlane::new(Default::default()).with_global_context(host.clone());
     let _host = host.enter();

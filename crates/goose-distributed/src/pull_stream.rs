@@ -957,7 +957,8 @@ impl PullShuffleStream {
             .local
             .as_ref()
             .map(|(_, store)| Arc::clone(store.host()))
-            .unwrap_or_else(goose_exec::pool::active_driver_host);
+            .or_else(goose_exec::pool::try_active_driver_host)
+            .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build());
         Self::with_sources_for_host(host, job_id, slices, pool, sources, cancelled, config)
     }
 

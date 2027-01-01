@@ -500,7 +500,7 @@ fn run(
     plan: &PhysicalPlan,
     config: &ExecutionConfig,
 ) -> (Vec<RowVector>, ExecutionProfile, Vec<FragmentAttempt>) {
-    let budget = ScanByteBudget::tracked(None);
+    let budget = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
     let _budget = budget.enter();
     let storage = Arc::new(Storage {
         scan: Arc::clone(&cluster.peers[0].scan),
@@ -550,12 +550,14 @@ fn backup_replaces_straggler(object_store: bool) {
         config.shuffle_mode = ShuffleMode::ObjectStore;
         config.shuffle_uri = Some(shuffle_dir.path().to_string_lossy().into_owned());
     }
-    let before = DistributedGlobalContext::current().speculation();
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&host));
+    let before = DistributedGlobalContext::of(&host).speculation();
     let (rows, profile, attempts) = run(&cluster, &exchange(scan()), &config);
 
     assert_eq!(values(&rows), (0..ROWS).collect::<Vec<_>>());
     assert_one_backup_won(&profile);
-    let total = DistributedGlobalContext::current().speculation();
+    let total = DistributedGlobalContext::of(&host).speculation();
     assert!(total.speculative_tasks_launched > before.speculative_tasks_launched);
     assert!(total.speculative_tasks_won > before.speculative_tasks_won);
 
@@ -664,7 +666,8 @@ fn ineligible_stages_launch_no_backup() {
     // Both copies of a fragment would be charged to the query's scan allowance.
     let cluster = Cluster::start(Pace::Slow(Duration::from_millis(600)));
     let config = self::config(cluster.counted_addrs());
-    let budget = ScanByteBudget::tracked(Some(1 << 30));
+    let budget =
+        ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), Some(1 << 30));
     let _budget = budget.enter();
     let (_, profile) = Coordinator::default()
         .execute_plan(&exchange(scan()), &config, &catalog())

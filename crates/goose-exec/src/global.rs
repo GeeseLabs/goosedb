@@ -78,14 +78,6 @@ impl ExecGlobalContext {
         host.service_or_init(Self::for_host)
     }
 
-    pub fn current() -> Arc<Self> {
-        Self::of(&crate::pool::active_driver_host())
-    }
-
-    pub fn with_morsel_threads(threads: usize) -> Self {
-        Self::with_morsel_threads_for_host(&crate::pool::active_driver_host(), threads)
-    }
-
     pub fn with_morsel_threads_for_host(host: &GlobalContext, threads: usize) -> Self {
         Self {
             morsel_pool: OnceLock::from(Arc::new(MorselThreadPool::new(threads))),
@@ -138,13 +130,8 @@ impl ExecGlobalContext {
 /// Enters an explicit `context` when executing `run` on a different host thread.
 pub fn with_host<T>(context: Arc<GlobalContext>, run: impl FnOnce() -> T) -> impl FnOnce() -> T {
     move || {
+        let _driver = crate::pool::enter_driver_host(Arc::clone(&context));
         let _context = context.enter();
         run()
     }
-}
-
-/// Captures the active driver/worker host context before handing a closure to a different host
-/// thread.
-pub fn with_current<T>(run: impl FnOnce() -> T) -> impl FnOnce() -> T {
-    with_host(crate::pool::active_driver_host(), run)
 }

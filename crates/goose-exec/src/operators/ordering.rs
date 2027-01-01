@@ -34,7 +34,7 @@ pub(crate) fn concat_batches(
     if rows < 16_384 || batches.len() <= 1 || drivers <= 1 {
         return RowVector::concat(schema, batches).map_err(ExecError::from_vector);
     }
-    let pool = MorselThreadPool::global();
+    let pool = MorselThreadPool::current();
     let compact = pool.map(batches.len(), drivers, |i| batches[i].compact());
     let cols = pool
         .map(schema.len(), drivers, |i| {
@@ -63,7 +63,7 @@ pub(crate) fn sort_row_indices<T: Copy + Send + Sync>(
         rows.sort_unstable_by(cmp);
         return;
     }
-    let pool = MorselThreadPool::global();
+    let pool = MorselThreadPool::current();
     let chunk = n.div_ceil(drivers).max(4096);
     let runs = rows
         .chunks_mut(chunk)

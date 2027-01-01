@@ -103,9 +103,10 @@ impl ControlPlane {
             .into_iter()
             .chain(sandbox.max_scan_bytes)
             .min();
-        let _sandbox_deadline = sandbox
-            .timeout_ms
-            .map(|ms| goose_vector::QueryDeadline::after_ms(Some(ms)).enter());
+        let _sandbox_deadline = sandbox.timeout_ms.map(|ms| {
+            goose_vector::QueryDeadline::after_ms_for_host(&self.global, Some(ms))
+                .enter_for_host(Arc::clone(&self.global))
+        });
         let track_job = job_id.is_some();
         let job_id = job_id.unwrap_or(query_id);
         let scan_budget = goose_vector::ScanByteBudget::current_entered()
@@ -115,7 +116,8 @@ impl ControlPlane {
                     && sandbox.max_scan_bytes.is_none()
             })
             .unwrap_or_else(|| {
-                let budget = goose_vector::ScanByteBudget::tracked_with_cancellation(
+                let budget = goose_vector::ScanByteBudget::tracked_with_cancellation_for_host(
+                    Arc::clone(&self.global),
                     max_scan_bytes,
                     cancel.clone(),
                 );

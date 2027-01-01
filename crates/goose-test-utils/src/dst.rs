@@ -219,9 +219,10 @@ fn simulate(
         .simulation(runtime.clone())
         .build();
     let _entered = context.enter();
+    let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&context));
     // A caller's deadline counts host milliseconds; never compare it with virtual time.
     // The guard restores the caller's deadline before the host context returns.
-    let _deadline = QueryDeadline::default().replace();
+    let _deadline = QueryDeadline::default().replace_for_host(Arc::clone(&context));
     // Declared last, so on an unwinding body the timers are cleared first, inside the
     // simulated context.
     let _clear = ClearPendingTimers(&runtime);

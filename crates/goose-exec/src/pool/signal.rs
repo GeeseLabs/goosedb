@@ -257,11 +257,11 @@ impl DriverBlock {
         Some(goose_ir::task_path::wait(self.task_wait()))
     }
     pub(crate) fn wait_local(&self) {
-        if goose_ir::runtime::simulation_installed() {
-            let context = crate::pool::active_driver_host();
-            if let Some(runtime) = context.simulation() {
-                return sim::wait_local(runtime, self);
-            }
+        if goose_ir::runtime::simulation_installed()
+            && let Some(context) = crate::pool::try_active_driver_host()
+            && let Some(runtime) = context.simulation()
+        {
+            return sim::wait_local(runtime, self);
         }
         self.wait_local_native();
     }

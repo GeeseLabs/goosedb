@@ -1252,9 +1252,7 @@ fn tcp_root_payloads_obey_both_memory_limits() {
     use goose_ir::GlobalContext;
     use goose_ir::runtime::SimClock;
 
-    let clock = Arc::new(SimClock::new(
-        goose_exec::pool::active_driver_host().monotonic_ns(),
-    ));
+    let clock = Arc::new(SimClock::new(GlobalContext::host_monotonic_ns()));
     let host = GlobalContext::builder_from_host()
         .monotonic_clock(clock.clone())
         .build();

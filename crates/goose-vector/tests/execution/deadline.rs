@@ -31,10 +31,10 @@ fn deadlines_follow_virtual_time_across_a_day_and_restore_on_exit() {
         .build();
     let _entered = context.enter();
     assert_eq!(QueryDeadline::current(), QueryDeadline::default());
-    let day = QueryDeadline::after_ms(Some(24 * HOUR_MS));
-    let hour = QueryDeadline::after_ms(Some(HOUR_MS));
+    let day = QueryDeadline::after_ms_for_host(&context, Some(24 * HOUR_MS));
+    let hour = QueryDeadline::after_ms_for_host(&context, Some(HOUR_MS));
     {
-        let _day = day.enter();
+        let _day = day.enter_for_host(Arc::clone(&context));
         assert_eq!(QueryDeadline::current(), day);
         {
             // A nested deadline keeps the earlier of the two.
@@ -77,12 +77,11 @@ fn deadlines_expire_under_a_fixed_wall_clock() {
         .unix_micros(0)
         .monotonic_clock(clock.clone())
         .build();
-    let _entered = context.enter();
-    let deadline = QueryDeadline::after_ms(Some(50));
+    let deadline = QueryDeadline::after_ms_for_host(&context, Some(50));
     clock.advance_by(20_000_000);
-    assert_eq!(deadline.remaining_ms(), Some(30));
+    assert_eq!(deadline.remaining_ms_for_host(&context), Some(30));
     clock.advance_by(40_000_000);
-    assert_eq!(deadline.remaining_ms(), Some(0));
+    assert_eq!(deadline.remaining_ms_for_host(&context), Some(0));
     assert_eq!(context.now_unix_micros(), 0);
 }
 
@@ -92,9 +91,8 @@ fn the_earliest_deadline_wins_in_either_order() {
     let context = GlobalContext::isolated()
         .monotonic_clock(clock.clone())
         .build();
-    let _entered = context.enter();
-    let near = QueryDeadline::after_ms(Some(5));
-    let far = QueryDeadline::after_ms(Some(50));
+    let near = QueryDeadline::after_ms_for_host(&context, Some(5));
+    let far = QueryDeadline::after_ms_for_host(&context, Some(50));
     let none = QueryDeadline::default();
     assert_eq!(near.earliest(far), near);
     assert_eq!(far.earliest(near), near);
@@ -102,7 +100,7 @@ fn the_earliest_deadline_wins_in_either_order() {
     assert_eq!(far.earliest(none), far);
     assert_eq!(none.earliest(none), none);
     {
-        let _outer = near.enter();
+        let _outer = near.enter_for_host(Arc::clone(&context));
         // A looser deadline never extends the one already active.
         let _inner = far.enter();
         assert_eq!(QueryDeadline::current(), near);
@@ -116,31 +114,30 @@ fn deadlines_keep_nanosecond_precision_and_saturate_in_one_unit() {
     let context = GlobalContext::isolated()
         .monotonic_clock(clock.clone())
         .build();
-    let _entered = context.enter();
-    let deadline = QueryDeadline::after_ms(Some(2));
-    assert_eq!(deadline.remaining_ns(), Some(2_000_000));
+    let deadline = QueryDeadline::after_ms_for_host(&context, Some(2));
+    assert_eq!(deadline.remaining_ns_for_host(&context), Some(2_000_000));
     clock.advance_by(1_999_999);
     // One nanosecond left is not expired.
-    assert_eq!(deadline.remaining_ns(), Some(1));
-    assert_eq!(deadline.remaining_ms(), Some(1));
+    assert_eq!(deadline.remaining_ns_for_host(&context), Some(1));
+    assert_eq!(deadline.remaining_ms_for_host(&context), Some(1));
     assert_eq!(
-        deadline.cap(Duration::from_secs(1)),
+        deadline.cap_for_host(&context, Duration::from_secs(1)),
         Duration::from_nanos(1)
     );
     clock.advance_by(1);
-    assert_eq!(deadline.remaining_ms(), Some(0));
+    assert_eq!(deadline.remaining_ms_for_host(&context), Some(0));
 
     // Near the end of the clock's range both units saturate together.
     clock.advance_to(u64::MAX - 10);
-    let late = QueryDeadline::after_ms(Some(u64::MAX));
-    assert_eq!(late.remaining_ns(), Some(10));
-    assert_eq!(late.remaining_ms(), Some(1));
+    let late = QueryDeadline::after_ms_for_host(&context, Some(u64::MAX));
+    assert_eq!(late.remaining_ns_for_host(&context), Some(10));
+    assert_eq!(late.remaining_ms_for_host(&context), Some(1));
     clock.advance_to(u64::MAX);
-    assert_eq!(late.remaining_ms(), Some(0));
+    assert_eq!(late.remaining_ms_for_host(&context), Some(0));
 }
 
 #[test]
-fn explicit_host_deadlines_ignore_ambient_clock_while_ambient_enter_follows_simulations() {
+fn explicit_host_deadlines_ignore_ambient_clock_while_sequential_hosts_isolate() {
     let explicit_clock = Arc::new(goose_ir::runtime::SimClock::new(10_000_000));
     let explicit_host = GlobalContext::isolated()
         .monotonic_clock(explicit_clock.clone())
@@ -159,20 +156,17 @@ fn explicit_host_deadlines_ignore_ambient_clock_while_ambient_enter_follows_simu
         assert_eq!(QueryDeadline::current().remaining_ms(), Some(0));
     }
 
-    // Plain `enter()` and `replace()` leave the host unbound so sequential `SimRuntime` scopes
-    // are not shadowed by an earlier simulation's clock.
+    // Sequential explicit-host scopes bind each simulation's clock cleanly without cross-talk.
     let sim1 = SimRuntime::from_seed(1);
     let ctx1 = GlobalContext::isolated().simulation(sim1.clone()).build();
-    let _e1 = ctx1.enter();
     sim1.advance_to(5_000_000);
-    let _d1 = QueryDeadline::after_ms(Some(10)).enter();
+    let _d1 = QueryDeadline::after_ms_for_host(&ctx1, Some(10)).enter_for_host(Arc::clone(&ctx1));
 
     let sim2 = SimRuntime::from_seed(2);
     let ctx2 = GlobalContext::isolated().simulation(sim2.clone()).build();
-    let _e2 = ctx2.enter();
     sim2.advance_to(250_000);
-    let _d2 = QueryDeadline::after_ms(Some(1)).enter();
+    let _d2 = QueryDeadline::after_ms_for_host(&ctx2, Some(1)).enter_for_host(Arc::clone(&ctx2));
     assert_eq!(QueryDeadline::current().remaining_ns(), Some(1_000_000));
-    let _d3 = QueryDeadline::after_ms(Some(2)).replace();
+    let _d3 = QueryDeadline::after_ms_for_host(&ctx2, Some(2)).replace_for_host(Arc::clone(&ctx2));
     assert_eq!(QueryDeadline::current().remaining_ns(), Some(2_000_000));
 }

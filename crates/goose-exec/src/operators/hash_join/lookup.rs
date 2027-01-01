@@ -505,11 +505,11 @@ impl Lookup {
             if slots < crate::operators::hash_join::PARALLEL_INIT_MIN_ELEMS {
                 return check_range(0, slots, self.rows.max(1024));
             }
-            let workers = MorselThreadPool::global().num_workers().max(1);
+            let workers = MorselThreadPool::current().num_workers().max(1);
             let chunk = slots.div_ceil(workers).max(1);
             let num_chunks = slots.div_ceil(chunk);
             let non_unique = std::sync::atomic::AtomicBool::new(false);
-            MorselThreadPool::global().scope(num_chunks, &|ci| {
+            MorselThreadPool::current().scope(num_chunks, &|ci| {
                 if non_unique.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
                 }
@@ -602,7 +602,7 @@ impl Lookup {
                 } else {
                     let atomics = AtomicU64::from_mut_slice(words);
                     let chunk = slice.len().div_ceil(workers);
-                    MorselThreadPool::global().scope(workers, &|w| {
+                    MorselThreadPool::current().scope(workers, &|w| {
                         let start = (w * chunk).min(slice.len());
                         let end = (start + chunk).min(slice.len());
                         for e in &slice[start..end] {

@@ -106,13 +106,12 @@ pub fn adaptive_stage_limit(
             0
         };
     }
-    adaptive_stage_limit_for_host(
-        &goose_exec::pool::active_driver_host(),
-        requested,
-        num_owners,
-        block,
-        pool,
-    )
+    if let Some(host) = goose_exec::pool::try_active_driver_host() {
+        return adaptive_stage_limit_for_host(&host, requested, num_owners, block, pool);
+    }
+    requested
+        .max(num_owners.saturating_mul(WINDOW))
+        .min(256 << 20)
 }
 
 /// Bytes charged for one staged frame: its payload plus the staging entry.

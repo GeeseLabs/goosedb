@@ -135,7 +135,7 @@ pub(crate) struct ExistenceBitsetSpec<'a> {
     pub(crate) build_key_expr: &'a Expr,
     pub(crate) join_type: JoinType,
     pub(crate) null_eq: bool,
-    pub(crate) host: &'a Arc<goose_ir::GlobalContext>,
+    pub(crate) host: Option<&'a Arc<goose_ir::GlobalContext>>,
 }
 
 #[derive(Clone, Copy)]
@@ -221,7 +221,7 @@ pub(crate) fn try_build_existence_int_bitset(
     let use_parallel_scan =
         batches.len() >= 2 && MorselThreadPool::effective_workers(total_active, 8, drivers) > 1;
     let batch_stats: Vec<BuildKeyStats> = if use_parallel_scan {
-        MorselThreadPool::global().map(batches.len(), drivers.min(batches.len()), |bi| {
+        MorselThreadPool::current().map(batches.len(), drivers.min(batches.len()), |bi| {
             eval_batch_minmax(&batches[bi])
         })
     } else {
@@ -281,7 +281,7 @@ pub(crate) fn try_build_existence_int_bitset(
             unmatched_build: None,
             drivers,
             rf_memory_budget,
-            host: Arc::clone(host),
+            host: host.cloned(),
             fast_paths: FastPathSwitches::default(),
             join_type,
             metrics: Arc::clone(metrics),
@@ -340,7 +340,7 @@ pub(crate) fn try_build_existence_int_bitset(
         unmatched_build: None,
         drivers,
         rf_memory_budget,
-        host: Arc::clone(host),
+        host: host.cloned(),
         fast_paths: FastPathSwitches::default(),
         join_type,
         metrics: Arc::clone(metrics),
@@ -465,12 +465,12 @@ impl HashJoinTable {
             && MorselThreadPool::effective_workers(
                 total_active,
                 8,
-                MorselThreadPool::global().num_workers(),
+                MorselThreadPool::current().num_workers(),
             ) > 1;
         let batch_stats: Vec<BuildKeyStats> = if use_parallel {
-            MorselThreadPool::global().map(
+            MorselThreadPool::current().map(
                 batches.len(),
-                MorselThreadPool::global().num_workers(),
+                MorselThreadPool::current().num_workers(),
                 |bi| eval_batch_minmax(&batches[bi]),
             )
         } else {

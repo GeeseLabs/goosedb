@@ -46,6 +46,7 @@ fn simulated_scan_intervals_report_only_virtual_time() {
         .simulation(runtime.clone())
         .build();
     let _entered = context.enter();
+    let _driver = goose_exec::pool::enter_driver_host(std::sync::Arc::clone(&context));
     let mut timer = ScanReadTimer::new(0);
     runtime.advance_by(1_500);
     assert_eq!(timer.stop(), 1_500);

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
 use goose_exec::test_utils::operators::hash_agg::AggSpec;
 use goose_exec::test_utils::operators::hash_agg::DecimalAverage;
 use goose_exec::test_utils::operators::hash_agg::filtered;
@@ -96,6 +98,7 @@ fn different_aggregates_draw_independent_filter_masks() {
         .simulation(SimRuntime::from_seed(7))
         .build();
     let _entered = context.enter();
+    let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&context));
     // Exercise the mask cache directly too. The physical planner can give
     // each volatile filter its own projected column before aggregation.
     let batch = RowVector::new_with_rows(Schema::new(vec![]).into(), vec![], 128).unwrap();

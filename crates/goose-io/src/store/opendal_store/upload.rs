@@ -62,11 +62,14 @@ struct InFlight(Option<opendal::Writer>);
 // The transport captured the query deadline at open time. Give DELETE
 // its own bounded cleanup window even after that deadline has expired.
 pub(crate) async fn abort_upload(mut writer: opendal::Writer) {
-    let deadline = goose_vector::QueryDeadline::after_ms(Some(15_000));
+    let (host, io) = crate::object_store::IoRequestContext::for_poll()
+        .await
+        .resolved_host_and_io();
+    let deadline = goose_vector::QueryDeadline::after_ms_for_host(&host, Some(15_000));
     let cleanup = crate::object_store::IoRequestContext {
         deadline,
         abort: true,
-        ..Default::default()
+        ..crate::object_store::IoRequestContext::for_host(host, io)
     };
     let _ = cleanup
         .run(crate::object_store::before_deadline(deadline, async {

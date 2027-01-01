@@ -204,12 +204,9 @@ impl<'a> StageExchanges<'a> {
         limit: Option<usize>,
         workers: usize,
     ) -> Self {
-        Self::with_workers_for_host(
-            goose_exec::pool::active_driver_host(),
-            catalog,
-            limit,
-            workers,
-        )
+        let host = goose_exec::pool::try_active_driver_host()
+            .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build());
+        Self::with_workers_for_host(host, catalog, limit, workers)
     }
 
     pub fn with_workers_for_host(
