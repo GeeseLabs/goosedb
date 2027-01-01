@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use goose_exec::metrics::OperatorMetrics;
 use goose_exec::test_utils::ext::MemoryPoolTestExt;
 use goose_exec::test_utils::ext::MemoryReservationTestExt;
 use goose_exec::test_utils::memory_pool::*;
@@ -29,6 +30,131 @@ use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 use goose_vector::eval_memory::EvalMemoryScope;
 use goose_vector::eval_memory::EvalScratchGuard;
+
+fn watermark(metrics: &OperatorMetrics) -> (u64, u64) {
+    let snapshot = metrics.snapshot();
+    (snapshot.active_reserved_bytes, snapshot.peak_reserved_bytes)
+}
+
+#[test]
+fn operator_scratch_inherits_the_owner_without_a_second_budget() {
+    let query = MemoryPool::new(100);
+    let scan = OperatorMetrics::new_arc();
+    let join = OperatorMetrics::new_arc();
+    let mut stage = MemoryReservation::for_operator(Some(query.clone()), "stage", &scan);
+    let mut decoder = MemoryReservation::new(stage.pool().cloned(), "decoder");
+    let mut build = MemoryReservation::for_operator(stage.pool().cloned(), "build", &join);
+    stage.try_grow(40).unwrap();
+    decoder.try_grow(60).unwrap();
+    assert_eq!(watermark(&scan), (100, 100));
+    build.take_charge(&mut decoder, 60).unwrap();
+    assert_eq!(query.peak_bytes(), 100);
+    assert_eq!(watermark(&scan), (40, 100));
+    assert_eq!(watermark(&join), (60, 60));
+    let build_pool = build.pool().unwrap().child(16);
+    let mut bounded = MemoryReservation::new(Some(build_pool), "build directory");
+    assert!(bounded.try_grow(1).is_err());
+    assert_eq!(watermark(&join), (60, 60));
+    decoder.take_charge(&mut build, 16).unwrap();
+    decoder.clear();
+    bounded.try_grow(16).unwrap();
+    assert_eq!(watermark(&join), (60, 60));
+    drop((bounded, build, decoder, stage));
+    assert_eq!(query.reserved_bytes(), 0);
+    assert_eq!(watermark(&scan), (0, 100));
+    assert_eq!(watermark(&join), (0, 60));
+}
+
+#[test]
+fn operator_peaks_follow_committed_charges_and_transfers() {
+    let pool = MemoryPool::new(100);
+    let join = OperatorMetrics::new_arc();
+    let agg = OperatorMetrics::new_arc();
+    let lease = |metrics| MemoryReservation::for_operator(Some(pool.clone()), "state", metrics);
+    let mut left = lease(&join);
+    let mut right = lease(&agg);
+    let mut scratch = lease(&join);
+    left.try_resize(54).unwrap();
+    scratch.try_resize(26).unwrap();
+    assert_eq!(watermark(&join), (80, 80));
+    assert!(right.take_charge(&mut left, 75).is_err());
+    assert_eq!(watermark(&join), (80, 80));
+    assert_eq!(watermark(&agg), (0, 0));
+    right.take_charge(&mut left, 70).unwrap();
+    assert_eq!(watermark(&join), (26, 80));
+    assert_eq!(watermark(&agg), (70, 70));
+    right.shrink(8);
+    left.take_charge(&mut scratch, 18).unwrap();
+    assert_eq!(watermark(&join), (26, 80));
+    assert_eq!(watermark(&agg), (62, 70));
+    drop((left, right, scratch));
+    assert_eq!(watermark(&join), (0, 80));
+    assert_eq!(watermark(&agg), (0, 70));
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn last_shared_reader_releases_the_original_operators_slab_charge() {
+    let pool = MemoryPool::new(100);
+    let source = OperatorMetrics::new_arc();
+    let sink = OperatorMetrics::new_arc();
+    let mut decoded = MemoryReservation::for_operator(Some(pool.clone()), "scan", &source);
+    let mut retained = MemoryReservation::for_operator(Some(pool.clone()), "window", &sink);
+    let slabs = SharedSlabs::from_iter([((1, 80), 80)]);
+    decoded.resize_state(20, slabs.clone()).unwrap();
+    assert!(decoded.resize_state(21, slabs.clone()).is_err());
+    retained
+        .charge_batch(12, slabs, Some(&mut decoded))
+        .unwrap();
+    assert_eq!(watermark(&source), (88, 100));
+    assert_eq!(watermark(&sink), (12, 12));
+    decoded.clear();
+    assert_eq!(watermark(&source), (80, 100));
+    assert!(
+        retained
+            .resize_state(21, SharedSlabs::from_iter([((2, 80), 80)]))
+            .is_err()
+    );
+    assert_eq!(watermark(&source), (80, 100));
+    assert_eq!(watermark(&sink), (12, 12));
+    retained
+        .resize_state(20, SharedSlabs::from_iter([((2, 80), 80)]))
+        .unwrap();
+    assert_eq!(watermark(&source), (0, 100));
+    assert_eq!(watermark(&sink), (100, 100));
+    retained
+        .resize_state(1, SharedSlabs::from_iter([((3, 99), 99)]))
+        .unwrap();
+    assert_eq!(watermark(&sink), (100, 100));
+    drop(retained);
+    assert_eq!(watermark(&sink), (0, 100));
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn operator_credit_includes_reserved_slack_and_concurrent_drivers() {
+    let pool = MemoryPool::new(64 << 20);
+    let owner = OperatorMetrics::new_arc();
+    let barrier = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let mut state =
+                    MemoryReservation::for_operator(Some(pool.clone()), "build", &owner);
+                for _ in 0..40 {
+                    state.try_grow(4096).unwrap();
+                }
+                barrier.wait();
+                let charged = pool.reserved_bytes() as u64;
+                assert_eq!(watermark(&owner), (charged, charged));
+                barrier.wait();
+                state.clear();
+            });
+        }
+    });
+    assert_eq!(watermark(&owner), (0, pool.peak_bytes() as u64));
+    assert_eq!(pool.reserved_bytes(), 0);
+}
 
 #[test]
 fn ie_join_rejects_unfunded_secondary_index() {

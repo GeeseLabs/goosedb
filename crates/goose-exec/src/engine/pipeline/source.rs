@@ -420,6 +420,7 @@ pub(crate) fn build_scan_source(
     let _deadline = ctx.config.query_deadline.enter();
     let metrics = OperatorMetrics::new_arc();
     ctx.register_flow_scan(spec, &metrics);
+    let ctx = &ctx.for_operator(&metrics);
     let _flow_op = crate::flow::enter_op(&metrics);
     let raw_ts = ctx.catalog.get(&spec.table_name).ok_or_else(|| {
         ExecError::table_not_found(format!("Table '{}' not found in catalog", spec.table_name))

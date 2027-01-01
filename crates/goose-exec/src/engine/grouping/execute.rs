@@ -403,6 +403,7 @@ pub(crate) fn execute_grouping_filtered_inner<'plan>(
     if let Some(plan) = req.plan {
         ctx.register_flow_plan(plan, &metrics);
     }
+    let ctx = &ctx.for_operator(&metrics);
     let _flow_op = crate::flow::enter_op(&metrics);
 
     // Outlined (`#[inline(never)]`) so its locals never bloat recursive debug stack

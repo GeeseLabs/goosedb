@@ -99,6 +99,7 @@ impl<'a> NotInSpec<'a> {
         let (stream, right_profile) = execute_node_stream(self.right, ctx, &mut None)?;
         let metrics = OperatorMetrics::new_join();
         ctx.register_flow_plan(self.plan, &metrics);
+        let ctx = &ctx.for_operator(&metrics);
         let start = ProfileStart::now();
         let (batch, _batch_charge) =
             collect_subquery_build(stream, Arc::new(self.right.schema()), None, &metrics, ctx)?;
@@ -246,7 +247,7 @@ fn adopt_or_charge_batch(
 ) -> exn::Result<MemoryReservation, ExecError> {
     let same_pool = existing_charge.as_ref().is_some_and(|c| {
         c.pool()
-            .is_some_and(|p| pool.as_ref().is_some_and(|cur| Arc::ptr_eq(p, cur)))
+            .is_some_and(|p| pool.as_ref().is_some_and(|cur| p.same_budget(cur)))
     });
     if same_pool {
         Ok(existing_charge.expect("checked is_some"))
@@ -645,6 +646,7 @@ pub(crate) fn execute_subquery_join(
     };
     let metrics = OperatorMetrics::new_join();
     ctx.register_flow_plan(plan, &metrics);
+    let ctx = &ctx.for_operator(&metrics);
     let start = ProfileStart::now();
     let left_schema = Arc::new(left.schema());
     let right_schema = Arc::new(right.schema());

@@ -85,6 +85,10 @@ pub struct MetricsDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_timing: Option<ScanTimingDto>,
     #[serde(default)]
+    pub active_reserved_bytes: u64,
+    #[serde(default)]
+    pub peak_reserved_bytes: u64,
+    #[serde(default)]
     pub spilled_bytes: u64,
     #[serde(default)]
     pub spill_files: u64,
@@ -383,6 +387,8 @@ pub fn metrics_to_dto(m: &MetricsSnapshot) -> MetricsDto {
                 claim_ms: t.claim_ns as f64 / 1e6,
             }
         }),
+        active_reserved_bytes: m.active_reserved_bytes,
+        peak_reserved_bytes: m.peak_reserved_bytes,
         spilled_bytes: m.spilled_bytes,
         spill_files: m.spill_files,
         rows_in: m.rows_in,

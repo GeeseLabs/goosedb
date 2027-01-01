@@ -875,12 +875,9 @@ fn batch_stream_recharges_on_pool_mismatch_and_prevents_asof_cursor_leak() {
 
     // (e) `next_charged_batch_checking(None, ...)` on a pooled stream must preserve the source
     // pool's live reservation while the batch is held, rather than dropping it to untracked.
-    let mut keep_buf = SpillableBatchBuffer::new(
-        Some(pool_src.clone()),
-        None,
-        OperatorMetrics::new_arc(),
-        "PooledKeepSrc",
-    );
+    let owner = OperatorMetrics::new_arc();
+    let mut keep_buf =
+        SpillableBatchBuffer::new(Some(pool_src.clone()), None, owner.clone(), "PooledKeepSrc");
     keep_buf.push(batch(0, 32)).unwrap();
     let keep_stream = keep_buf.finish().unwrap();
     let expected_reserved = pool_src.reserved_bytes();
@@ -892,11 +889,16 @@ fn batch_stream_recharges_on_pool_mismatch_and_prevents_asof_cursor_leak() {
     assert!(
         kept_charge
             .pool()
-            .is_some_and(|p| Arc::ptr_eq(p, &pool_src)),
+            .is_some_and(|p| p.same_budget(&pool_src) && !p.same_budget(&pool_dst)),
         "pool=None must preserve the batch's existing source-pool reservation"
     );
     assert_eq!(pool_src.reserved_bytes(), expected_reserved);
+    assert_eq!(
+        owner.snapshot().active_reserved_bytes,
+        expected_reserved as u64
+    );
     drop(kept_charge);
+    assert_eq!(owner.snapshot().active_reserved_bytes, 0);
     assert_eq!(pool_src.reserved_bytes(), 0);
 }
 

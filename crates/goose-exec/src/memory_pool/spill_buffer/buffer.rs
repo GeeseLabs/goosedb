@@ -199,6 +199,7 @@ impl SpillableBatchBuffer {
         metrics: Arc<OperatorMetrics>,
         label: &'static str,
     ) -> Self {
+        let pool = pool.map(|pool| pool.for_operator(&metrics));
         let soft_limit = runtime
             .as_ref()
             .and(pool.as_deref())

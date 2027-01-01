@@ -335,6 +335,7 @@ impl SetOpDedup {
         let join_metrics = Arc::clone(&table.metrics);
         let agg_metrics = OperatorMetrics::new_arc();
         ctx.register_flow_plan(matched.agg_plan, &agg_metrics);
+        let ctx = &ctx.for_operator(&agg_metrics);
 
         let key_slot = matched.key_slots[0];
         let index = table.index.as_ref();

@@ -356,6 +356,7 @@ impl AggregateSink {
         pool: Option<Arc<MemoryPool>>,
         check: CheckCancelled<'_>,
     ) -> Self {
+        let pool = pool.map(|pool| pool.for_operator(&exec.metrics));
         let arbiter = spill
             .as_ref()
             .and(pool.as_ref())

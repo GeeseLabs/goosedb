@@ -419,6 +419,18 @@ impl<'a> ExecutionContext<'a> {
         self
     }
 
+    /// Nested buffers and spill workers keep the same account while the
+    /// current operator owns their private credits.
+    pub(crate) fn for_operator(&self, metrics: &Arc<OperatorMetrics>) -> Self {
+        Self {
+            memory_pool: self
+                .memory_pool
+                .as_ref()
+                .map(|pool| pool.for_operator(metrics)),
+            ..self.clone()
+        }
+    }
+
     pub fn with_memory_pool(mut self, pool: Arc<MemoryPool>) -> Self {
         self.memory_pool = Some(pool);
         self

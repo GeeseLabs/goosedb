@@ -52,7 +52,7 @@ use goose_vector::TableSource;
 use goose_vector::Vector;
 
 type Rows = Vec<Vec<ScalarValue>>;
-type Catalog = HashMap<String, Arc<dyn TableSource>>;
+pub(super) type Catalog = HashMap<String, Arc<dyn TableSource>>;
 
 fn run(
     plan: &PhysicalPlan,
@@ -109,7 +109,11 @@ fn identical(mut expected: Rows, mut got: Rows, seed: u64) {
     }
 }
 
-fn group(input: PhysicalPlan, key: goose_ir::Expr, value: goose_ir::Expr) -> PhysicalPlan {
+pub(super) fn group(
+    input: PhysicalPlan,
+    key: goose_ir::Expr,
+    value: goose_ir::Expr,
+) -> PhysicalPlan {
     let args = vec![sum(value), count_star()];
     let schema = Schema::from_fields(
         std::iter::once(Field::new("g", key.get_type(), false)).chain(

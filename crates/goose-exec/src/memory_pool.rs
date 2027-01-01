@@ -35,6 +35,7 @@ use std::sync::atomic::Ordering;
 
 use goose_vector::RowVector;
 pub use reservation::MemoryReservation;
+use reservation::ReservationOwner;
 use rss::RssSampleState;
 use slabs::SLAB_SHARDS;
 pub use slabs::SharedSlabs;
@@ -43,6 +44,7 @@ use slabs::SlabShard;
 use slabs::new_slab_shards;
 
 use crate::error::ExecError;
+use crate::metrics::OperatorMetrics;
 use crate::spill_arbiter::SpillArbiter;
 
 /// Leave space for the hash index and row metadata when rereading each spill partition.
@@ -71,6 +73,13 @@ const QUANTUM_POOL_DIVISOR: usize = 256;
 /// Thread-safe per-query memory budget shared across all operators and driver threads.
 pub struct MemoryPool {
     pub spill_arbiter: Arc<SpillArbiter>,
+    account: Arc<PoolAccount>,
+    owner: ReservationOwner,
+}
+
+/// An operator-scoped handle shares admission, release and physical slab
+/// identity with its query. Only an explicit child creates a new account.
+struct PoolAccount {
     /// Executions below this pool arbitrate with its consumers instead of a fresh arbiter,
     /// so a worker job's stages and shuffle decoders can spill each other's state.
     inherit_arbiter: bool,
@@ -93,17 +102,41 @@ pub struct MemoryPool {
 impl std::fmt::Debug for MemoryPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MemoryPool")
-            .field("limit_bytes", &self.limit_bytes)
-            .field("has_host", &self.host.is_some())
-            .field("reserved_bytes", &self.reserved_bytes.0)
-            .field("peak_bytes", &self.peak_bytes.0)
-            .field("tracked_slabs", &self.tracked_slabs.0)
-            .field("inherit_arbiter", &self.inherit_arbiter)
+            .field("limit_bytes", &self.account.limit_bytes)
+            .field("has_host", &self.account.host.is_some())
+            .field("reserved_bytes", &self.account.reserved_bytes.0)
+            .field("peak_bytes", &self.account.peak_bytes.0)
+            .field("tracked_slabs", &self.account.tracked_slabs.0)
+            .field("inherit_arbiter", &self.account.inherit_arbiter)
             .finish_non_exhaustive()
     }
 }
 
 impl MemoryPool {
+    /// Carry the owner into nested scratch, replay and output reservations.
+    /// Rebinding never nests budgets or changes the spill arbiter.
+    pub(crate) fn for_operator(self: &Arc<Self>, metrics: &Arc<OperatorMetrics>) -> Arc<Self> {
+        if self
+            .owner
+            .0
+            .as_ref()
+            .is_some_and(|m| Arc::ptr_eq(m, metrics))
+        {
+            return self.clone();
+        }
+        Arc::new(Self {
+            spill_arbiter: self.spill_arbiter.clone(),
+            account: self.account.clone(),
+            owner: ReservationOwner(Some(metrics.clone())),
+        })
+    }
+
+    /// Whether two handles spend the same reservation credits. Operator
+    /// handles share the account, while children have a separate limit.
+    pub fn same_budget(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.account, &other.account)
+    }
+
     pub fn new(limit_bytes: usize) -> Arc<Self> {
         let host = Self::resolve_host(None)
             .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build());
@@ -119,13 +152,13 @@ impl MemoryPool {
     }
 
     pub fn host(&self) -> Option<&Arc<goose_ir::GlobalContext>> {
-        self.host.as_ref()
+        self.account.host.as_ref()
     }
 
     /// Returns the pool's explicitly bound host context, or the active driver/worker
     /// host context when bound on the current thread.
     pub(crate) fn resolve_host(pool: Option<&Arc<Self>>) -> Option<Arc<goose_ir::GlobalContext>> {
-        pool.and_then(|p| p.host.as_ref())
+        pool.and_then(|p| p.account.host.as_ref())
             .cloned()
             .or_else(crate::pool::try_active_driver_host)
     }
@@ -157,22 +190,25 @@ impl MemoryPool {
             .as_ref()
             .and_then(|budget| budget.register_query_limit(limit_bytes));
         Arc::new(Self {
-            limit_bytes,
-            host,
-            container,
-            _query_limit_guard: query_limit_guard,
             spill_arbiter: Arc::new(SpillArbiter::new(limit_bytes)),
-            inherit_arbiter: false,
-            parent: None,
-            slabs: new_slab_shards(),
-            reserved_bytes: CachePadded(AtomicUsize::new(0)),
-            peak_bytes: CachePadded(AtomicUsize::new(0)),
-            tracked_slabs: CachePadded(AtomicUsize::new(0)),
-            rss_check_bytes: CachePadded(AtomicUsize::new(0)),
-            rss_pressure_active: CachePadded(AtomicBool::new(false)),
-            released_bytes: CachePadded(AtomicUsize::new(0)),
-            release_epoch: CachePadded(AtomicU64::new(0)),
-            rss_sample: RssSampleState::new(),
+            owner: ReservationOwner::default(),
+            account: Arc::new(PoolAccount {
+                limit_bytes,
+                host,
+                container,
+                _query_limit_guard: query_limit_guard,
+                inherit_arbiter: false,
+                parent: None,
+                slabs: new_slab_shards(),
+                reserved_bytes: CachePadded(AtomicUsize::new(0)),
+                peak_bytes: CachePadded(AtomicUsize::new(0)),
+                tracked_slabs: CachePadded(AtomicUsize::new(0)),
+                rss_check_bytes: CachePadded(AtomicUsize::new(0)),
+                rss_pressure_active: CachePadded(AtomicBool::new(false)),
+                released_bytes: CachePadded(AtomicUsize::new(0)),
+                release_epoch: CachePadded(AtomicU64::new(0)),
+                rss_sample: RssSampleState::new(),
+            }),
         })
     }
 
@@ -180,13 +216,13 @@ impl MemoryPool {
         let limit = limit.unwrap_or(usize::MAX);
         match parent {
             Some(parent) => {
-                let limit = limit.min(parent.limit_bytes);
-                let arbiter = if parent.inherit_arbiter {
+                let limit = limit.min(parent.account.limit_bytes);
+                let arbiter = if parent.account.inherit_arbiter {
                     parent.spill_arbiter.clone()
                 } else {
                     Arc::new(SpillArbiter::new(limit))
                 };
-                parent.subpool(limit, arbiter, parent.inherit_arbiter)
+                parent.subpool(limit, arbiter, parent.account.inherit_arbiter)
             }
             None => Self::new(limit),
         }
@@ -198,7 +234,7 @@ impl MemoryPool {
         self.subpool(
             limit_bytes,
             self.spill_arbiter.clone(),
-            self.inherit_arbiter,
+            self.account.inherit_arbiter,
         )
     }
 
@@ -219,22 +255,25 @@ impl MemoryPool {
         inherit_arbiter: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
-            limit_bytes: limit_bytes.min(self.limit_bytes),
-            host: self.host.clone(),
-            container: None,
-            _query_limit_guard: None,
             spill_arbiter,
-            inherit_arbiter,
-            parent: Some(self.clone()),
-            slabs: new_slab_shards(),
-            reserved_bytes: CachePadded(AtomicUsize::new(0)),
-            peak_bytes: CachePadded(AtomicUsize::new(0)),
-            tracked_slabs: CachePadded(AtomicUsize::new(0)),
-            rss_check_bytes: CachePadded(AtomicUsize::new(0)),
-            rss_pressure_active: CachePadded(AtomicBool::new(false)),
-            released_bytes: CachePadded(AtomicUsize::new(0)),
-            release_epoch: CachePadded(AtomicU64::new(0)),
-            rss_sample: RssSampleState::new(),
+            owner: self.owner.clone(),
+            account: Arc::new(PoolAccount {
+                limit_bytes: limit_bytes.min(self.account.limit_bytes),
+                host: self.account.host.clone(),
+                container: None,
+                _query_limit_guard: None,
+                inherit_arbiter,
+                parent: Some(self.clone()),
+                slabs: new_slab_shards(),
+                reserved_bytes: CachePadded(AtomicUsize::new(0)),
+                peak_bytes: CachePadded(AtomicUsize::new(0)),
+                tracked_slabs: CachePadded(AtomicUsize::new(0)),
+                rss_check_bytes: CachePadded(AtomicUsize::new(0)),
+                rss_pressure_active: CachePadded(AtomicBool::new(false)),
+                released_bytes: CachePadded(AtomicUsize::new(0)),
+                release_epoch: CachePadded(AtomicU64::new(0)),
+                rss_sample: RssSampleState::new(),
+            }),
         })
     }
 
@@ -245,29 +284,29 @@ impl MemoryPool {
     }
 
     pub fn limit_bytes(&self) -> usize {
-        self.limit_bytes
+        self.account.limit_bytes
     }
 
     #[inline]
     pub(crate) fn reservation_max_quantum(&self) -> usize {
-        if self.limit_bytes < QUANTUM_MIN_POOL_BYTES {
+        if self.account.limit_bytes < QUANTUM_MIN_POOL_BYTES {
             0
         } else {
-            (self.limit_bytes / QUANTUM_POOL_DIVISOR).min(QUANTUM_MAX_BYTES)
+            (self.account.limit_bytes / QUANTUM_POOL_DIVISOR).min(QUANTUM_MAX_BYTES)
         }
     }
 
     /// A finite admission ceiling, including the automatic host safety budget.
     pub fn is_bounded(&self) -> bool {
-        self.limit_bytes < usize::MAX
+        self.account.limit_bytes < usize::MAX
     }
 
     pub(crate) fn host_budget(&self) -> Option<&goose_vector::ContainerMemory> {
         let mut root = self;
-        while let Some(parent) = &root.parent {
+        while let Some(parent) = &root.account.parent {
             root = parent;
         }
-        root.container.as_ref()
+        root.account.container.as_ref()
     }
 
     /// Keep half the pool free for blocking operators. The shared data budget also
@@ -280,7 +319,7 @@ impl MemoryPool {
         if let Some(host) = self.host_budget() {
             available = available.min(host.data_limit().saturating_sub(host.data_active()));
         }
-        bytes.saturating_add(self.limit_bytes.div_ceil(2) as u64) <= available as u64
+        bytes.saturating_add(self.account.limit_bytes.div_ceil(2) as u64) <= available as u64
     }
 
     pub(crate) fn under_pressure(&self) -> bool {
@@ -289,31 +328,35 @@ impl MemoryPool {
 
     /// A database may pass the host ceiling explicitly as its session default.
     pub(crate) fn is_constrained(&self) -> bool {
-        self.limit_bytes < self.host_budget().map_or(usize::MAX, |host| host.limit())
+        self.account.limit_bytes < self.host_budget().map_or(usize::MAX, |host| host.limit())
             || self.under_pressure()
     }
 
     pub fn reserved_bytes(&self) -> usize {
-        self.reserved_bytes.0.load(Ordering::Acquire)
+        self.account.reserved_bytes.0.load(Ordering::Acquire)
     }
 
     /// Current headroom for spill planning. Admission still checks every ancestor
     /// atomically because other stages may consume this space concurrently.
     pub fn available_bytes(&self) -> usize {
-        let local = self.limit_bytes.saturating_sub(self.reserved_bytes());
-        self.parent
+        let local = self
+            .account
+            .limit_bytes
+            .saturating_sub(self.reserved_bytes());
+        self.account
+            .parent
             .as_ref()
             .map_or(local, |parent| local.min(parent.available_bytes()))
     }
 
     pub fn peak_bytes(&self) -> usize {
-        self.peak_bytes.0.load(Ordering::Acquire)
+        self.account.peak_bytes.0.load(Ordering::Acquire)
     }
 
     #[inline]
     fn record_peak(&self, next: usize) {
-        if next > self.peak_bytes.0.load(Ordering::Relaxed) {
-            self.peak_bytes.0.fetch_max(next, Ordering::Relaxed);
+        if next > self.account.peak_bytes.0.load(Ordering::Relaxed) {
+            self.account.peak_bytes.0.fetch_max(next, Ordering::Relaxed);
         }
     }
 
@@ -337,7 +380,7 @@ impl MemoryPool {
         }
         if bytes > 0 && goose_ir::runtime::simulation_installed() {
             let ambient;
-            let context = match self.host.as_deref() {
+            let context = match self.account.host.as_deref() {
                 Some(host) => Some(host),
                 None => {
                     ambient = crate::pool::try_active_driver_host();
@@ -360,13 +403,16 @@ impl MemoryPool {
     }
 
     fn admit(&self, bytes: usize, headroom: usize, operator: &str) -> exn::Result<(), ExecError> {
-        if let Some(parent) = &self.parent {
+        if let Some(parent) = &self.account.parent {
             // Record the peak only once every ancestor admits the bytes. A refused
             // reservation was never held, so it must not raise this pool's peak.
             let next = self.reserve_query(bytes, headroom, operator)?;
             if let Err(error) = parent.admit(bytes, headroom, operator) {
                 if bytes > 0 {
-                    self.reserved_bytes.0.fetch_sub(bytes, Ordering::AcqRel);
+                    self.account
+                        .reserved_bytes
+                        .0
+                        .fetch_sub(bytes, Ordering::AcqRel);
                 }
                 return Err(error);
             }
@@ -376,7 +422,7 @@ impl MemoryPool {
             return Ok(());
         }
         if bytes > 0
-            && let Some(container) = &self.container
+            && let Some(container) = &self.account.container
         {
             self.check_rss_safety_valve(bytes, operator)?;
             container
@@ -407,34 +453,38 @@ impl MemoryPool {
         headroom: usize,
         operator: &str,
     ) -> exn::Result<usize, ExecError> {
-        if self.limit_bytes == usize::MAX {
-            let prev = self.reserved_bytes.0.fetch_add(bytes, Ordering::Relaxed);
+        if self.account.limit_bytes == usize::MAX {
+            let prev = self
+                .account
+                .reserved_bytes
+                .0
+                .fetch_add(bytes, Ordering::Relaxed);
             return Ok(prev.saturating_add(bytes));
         }
-        let mut cur = self.reserved_bytes.0.load(Ordering::Acquire);
+        let mut cur = self.account.reserved_bytes.0.load(Ordering::Acquire);
         loop {
             let Some(next) = cur.checked_add(bytes) else {
                 exn::bail!(ExecError::memory_limit_exceeded(format!(
                     "{operator} memory reservation overflow (requested {bytes} bytes, limit {} bytes)",
-                    self.limit_bytes
+                    self.account.limit_bytes
                 )));
             };
             let Some(admitted) = next.checked_add(headroom) else {
                 exn::bail!(ExecError::memory_limit_exceeded(format!(
                     "{operator} memory reservation overflow (requested {bytes} bytes + {headroom} headroom, limit {} bytes)",
-                    self.limit_bytes
+                    self.account.limit_bytes
                 )));
             };
-            if admitted > self.limit_bytes {
+            if admitted > self.account.limit_bytes {
                 exn::bail!(ExecError::memory_limit_exceeded(format!(
                     "{operator} exceeded query memory limit ({admitted} > {} bytes, currently reserved {cur} bytes)",
-                    self.limit_bytes
+                    self.account.limit_bytes
                 )));
             }
             if bytes == 0 {
                 return Ok(cur);
             }
-            match self.reserved_bytes.0.compare_exchange_weak(
+            match self.account.reserved_bytes.0.compare_exchange_weak(
                 cur,
                 next,
                 Ordering::AcqRel,
@@ -472,14 +522,18 @@ impl MemoryPool {
         if bytes == 0 {
             return;
         }
-        let prev = self.reserved_bytes.0.fetch_sub(bytes, Ordering::AcqRel);
-        if let Some(parent) = &self.parent {
+        let prev = self
+            .account
+            .reserved_bytes
+            .0
+            .fetch_sub(bytes, Ordering::AcqRel);
+        if let Some(parent) = &self.account.parent {
             parent.release(bytes);
         }
-        if let Some(container) = &self.container {
+        if let Some(container) = &self.account.container {
             container.release(bytes);
         }
-        if self.parent.is_none() && self.is_bounded() {
+        if self.account.parent.is_none() && self.is_bounded() {
             self.record_release_for_rss(bytes);
         }
         debug_assert!(
@@ -490,22 +544,26 @@ impl MemoryPool {
 
     #[inline]
     pub(crate) fn has_any_tracked_slabs(&self) -> bool {
-        self.tracked_slabs.0.load(Ordering::Acquire) > 0
+        self.account.tracked_slabs.0.load(Ordering::Acquire) > 0
     }
 
     #[inline]
     pub(crate) fn has_tracked_slab(&self, key: SlabKey) -> bool {
-        let shard = &self.slabs[slabs::slab_shard_idx(key)];
+        let shard = &self.account.slabs[slabs::slab_shard_idx(key)];
         shard.entries.read().contains_key(&key)
     }
 
     #[cfg(feature = "test-utils")]
     pub(crate) fn live_slab_count(&self) -> usize {
-        self.slabs.iter().map(|s| s.entries.read().len()).sum()
+        self.account
+            .slabs
+            .iter()
+            .map(|s| s.entries.read().len())
+            .sum()
     }
 }
 
-impl Drop for MemoryPool {
+impl Drop for PoolAccount {
     fn drop(&mut self) {
         let reserved = *self.reserved_bytes.0.get_mut();
         if let Some(parent) = &self.parent {

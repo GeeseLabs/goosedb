@@ -24,6 +24,12 @@ description: Specification for the goose-profile-v1 (.gprof.jsonl) NDJSON execut
 | `"lanes"` | `0..N` | `{ title, unit, extent, window_us?, lanes }` (driver execution intervals and sampled CPU/heap flamecharts). |
 | `"summary"` | `0..1` (terminal) | `{ status, wall_ms, error?, query_timing_ns?, operators: { "<node_id>": MetricsDto }, shuffle?, stage_memory?, memory_summary?, compaction?, groups?, driver_intervals?, dropped_intervals?, window_us? }`. |
 
+## Operator memory
+
+The final record stores per-operator metrics in `summary.operators`, keyed by the string node ID from the header. `active_reserved_bytes` counts outstanding reservations at snapshot time. `peak_reserved_bytes` is the high-water mark of bytes charged concurrently to that operator. A shared buffer remains charged to its original owner until the last reader releases it. Worker replicas report their largest peak. Peaks can occur at different times, so adding them does not give a query peak.
+
+`spilled_bytes` and `spill_files` count writes over the operator's lifetime. Use these counters to distinguish a high memory peak from repeated spill and replay.
+
 ## Minimal Example
 
 ```json

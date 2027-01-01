@@ -114,7 +114,7 @@ pub(crate) fn reservation_matches_pool(
 ) -> bool {
     match requested {
         None => true,
-        Some(dst) => reservation.pool().is_some_and(|src| Arc::ptr_eq(src, dst)),
+        Some(dst) => reservation.pool().is_some_and(|src| src.same_budget(dst)),
     }
 }
 
