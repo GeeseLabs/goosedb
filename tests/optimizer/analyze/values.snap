@@ -8,7 +8,7 @@ Execution Profile   elapsed <time> ms   peak reserved 2.1 KiB   spilled 0 B
 Timing is summed per operator across threads. A dash marks an unmeasured field.
 [0] SortExec · order by i ASC NULLS LAST
     rows in 3   out 3   operator wall <time> ms
-    self CPU —   CPU/row —   wait —
+    self CPU —   CPU/row —   wait 0 ms
     peak reserved 2.1 KiB   spilled=0 B files=0
     estimated=3 actual=3 q_error=1 (exact)
     upper bound 3 (satisfied)
