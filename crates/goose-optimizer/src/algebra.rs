@@ -27,6 +27,7 @@ pub use bounds::column_bounds;
 pub(crate) use bounds::column_bounds_in_scope;
 pub(crate) use bounds::expr_bounds_in_scope;
 pub use infallibility::CteBlockAnalysis;
+pub(crate) use infallibility::InfallibilityCtx;
 pub(crate) use infallibility::SafeCtes;
 pub use infallibility::Scope;
 pub(crate) use infallibility::derive_node_props;
@@ -35,8 +36,6 @@ pub(crate) use infallibility::expr_is_infallible_folded;
 pub(crate) use infallibility::expr_is_structurally_infallible;
 pub(crate) use infallibility::expr_with_subqueries_infallible;
 pub(crate) use infallibility::is_guaranteed_single_row;
-#[cfg(feature = "test-utils")]
-pub(crate) use infallibility::join_exprs_safe;
 pub(crate) use infallibility::plan_is_infallible_subquery_mut;
 pub(crate) use infallibility::restore_scope;
 

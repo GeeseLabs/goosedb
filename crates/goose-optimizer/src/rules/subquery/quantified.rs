@@ -38,7 +38,7 @@ use crate::rules::subquery::Rewrite;
 use crate::rules::subquery::conditional;
 use crate::rules::subquery::has_outer;
 
-impl Rewrite {
+impl Rewrite<'_> {
     pub(crate) fn summarize_quantified(
         &mut self,
         input: &mut LogicalPlan,
@@ -61,8 +61,7 @@ impl Rewrite {
             let null = lit(ScalarValue::Null(probe.get_type()));
             probe = conditional(mask.clone(), probe, null);
         }
-        let infallible =
-            crate::algebra::plan_is_infallible_subquery_mut(&right, &mut self.safe_ctes);
+        let infallible = self.plan_is_infallible(&right);
         let needs_gate = !infallible
             && (guard.is_some()
                 || (!input.any_expr(&mut has_outer)

@@ -26,10 +26,12 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::StatisticsProvider;
 use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::cte_replay_slots;
+use goose_ir::properties::sum_bounds;
 
 use crate::MemoFactTag;
 
@@ -45,6 +47,30 @@ const _: [u8; 3] = [
 // ---------------------------------------------------------------------------
 
 pub type Scope = HashMap<u64, LogicalProperties>;
+
+/// Context for subquery infallibility proofs, carrying lexical CTE properties plus
+/// optional statistics and `PlanMemo` for sound `SUM` overflow proofs via `sum_bounds`.
+pub(crate) struct InfallibilityCtx<'a> {
+    pub(crate) scope: &'a mut Scope,
+    pub(crate) cte_plans: HashMap<u64, &'a LogicalPlan>,
+    pub(crate) stats: Option<&'a dyn StatisticsProvider>,
+    pub(crate) memo: &'a mut PlanMemo,
+}
+
+impl<'a> InfallibilityCtx<'a> {
+    pub(crate) fn new(
+        scope: &'a mut Scope,
+        stats: Option<&'a dyn StatisticsProvider>,
+        memo: &'a mut PlanMemo,
+    ) -> Self {
+        Self {
+            scope,
+            cte_plans: HashMap::new(),
+            stats,
+            memo,
+        }
+    }
+}
 
 /// Retained for internal pushdown context compatibility.
 pub(crate) type SafeCtes = HashMap<u64, Arc<Schema>>;
@@ -109,11 +135,6 @@ pub(crate) fn join_exprs_safe_with_output(
         })
 }
 
-#[cfg(feature = "test-utils")]
-pub(crate) fn join_exprs_safe(left: &Schema, right: &Schema, condition: Option<&Expr>) -> bool {
-    join_exprs_safe_with_output(left, right, None, condition)
-}
-
 /// Whether `expr` is a mathematically non-overflowing multiplication of a narrow-precision
 /// `SUM(Decimal(p, s))` output column by a small decimal literal (e.g. `0.5 * SUM(l_quantity)`).
 fn is_bounded_decimal_sum_scale(expr: &Expr, input: &LogicalPlan) -> bool {
@@ -123,16 +144,6 @@ fn is_bounded_decimal_sum_scale(expr: &Expr, input: &LogicalPlan) -> bool {
         right,
         data_type: DataType::Decimal(38, out_s),
     } = expr
-    else {
-        return false;
-    };
-    let LogicalPlan::Aggregate {
-        aggr_exprs,
-        group_exprs,
-        grouping_sets,
-        schema: agg_schema,
-        ..
-    } = input
     else {
         return false;
     };
@@ -166,7 +177,40 @@ fn is_bounded_decimal_sum_scale(expr: &Expr, input: &LogicalPlan) -> bool {
     } else {
         return false;
     };
-    let Expr::Column { id: col_id, .. } = col_expr else {
+    let Expr::Column { id: mut col_id, .. } = *col_expr else {
+        return false;
+    };
+    let mut cur = input;
+    loop {
+        match cur {
+            LogicalPlan::Project {
+                input: child,
+                exprs,
+                schema,
+            } => {
+                let Some(slot) = schema.index_of_id(col_id) else {
+                    return false;
+                };
+                let Some(Expr::Column { id: next_id, .. }) = exprs.get(slot) else {
+                    return false;
+                };
+                col_id = *next_id;
+                cur = child;
+            }
+            LogicalPlan::Filter { input: child, .. } => {
+                cur = child;
+            }
+            _ => break,
+        }
+    }
+    let LogicalPlan::Aggregate {
+        aggr_exprs,
+        group_exprs,
+        grouping_sets,
+        schema: agg_schema,
+        ..
+    } = cur
+    else {
         return false;
     };
     let key_count = goose_ir::plan::agg_key_count(group_exprs.len(), grouping_sets);
@@ -176,7 +220,7 @@ fn is_bounded_decimal_sum_scale(expr: &Expr, input: &LogicalPlan) -> bool {
         .skip(key_count)
         .zip(aggr_exprs.iter())
         .any(|(field, agg)| {
-            field.column_id() == *col_id
+            field.column_id() == col_id
                 && matches!(
                     agg,
                     Expr::Aggregate {
@@ -231,7 +275,7 @@ pub(crate) fn expr_is_structurally_infallible(expr: &Expr) -> bool {
     )
 }
 
-fn subquery_node_is_infallible(plan: &LogicalPlan, cte_ok: impl Fn(u64, &Schema) -> bool) -> bool {
+fn subquery_node_is_infallible(plan: &LogicalPlan, ctx: &mut InfallibilityCtx<'_>) -> bool {
     let expr_ok = |e: &Expr, schema: &Schema| expr_is_infallible_folded(e, schema, true);
     match plan {
         LogicalPlan::TableScan(s) => s.filters.iter().all(|e| expr_ok(e, &s.schema)),
@@ -279,36 +323,67 @@ fn subquery_node_is_infallible(plan: &LogicalPlan, cte_ok: impl Fn(u64, &Schema)
                 return false;
             }
             let source = input.schema_ref();
-            goose_ir::plan::validate_default_groups_with_sets(
+            if goose_ir::plan::validate_default_groups_with_sets(
                 default_groups,
                 group_exprs,
                 grouping_sets,
                 &source,
                 schema,
             )
-            .is_ok()
-                && group_exprs.iter().all(|e| expr_ok(e, &source))
-                && aggr_exprs.iter().all(|e| {
-                    expr_ok(e, &source)
-                        || matches!(
-                            e,
-                            Expr::Aggregate {
-                                func: AggFunc::Avg,
-                                args,
-                                filter,
-                                order_by,
-                                data_type: DataType::Float64,
-                                ..
-                            } if matches!(
-                                args.first().map(Expr::get_type),
-                                Some(DataType::Decimal(_, _))
-                            ) && args
-                                .iter()
-                                .chain(filter.as_deref())
-                                .chain(order_by.iter().map(|k| &k.expr))
-                                .all(|arg| expr_ok(arg, &source))
+            .is_err()
+                || !group_exprs.iter().all(|e| expr_ok(e, &source))
+            {
+                return false;
+            }
+            aggr_exprs.iter().all(|e| {
+                if expr_ok(e, &source) {
+                    return true;
+                }
+                match e {
+                    Expr::Aggregate {
+                        func: AggFunc::Avg,
+                        args,
+                        filter,
+                        order_by,
+                        data_type: DataType::Float64,
+                        ..
+                    } => {
+                        matches!(
+                            args.first().map(Expr::get_type),
+                            Some(DataType::Decimal(_, _))
+                        ) && args
+                            .iter()
+                            .chain(filter.as_deref())
+                            .chain(order_by.iter().map(|k| &k.expr))
+                            .all(|arg| expr_ok(arg, &source))
+                    }
+                    Expr::Aggregate {
+                        func: AggFunc::Sum,
+                        args,
+                        filter,
+                        order_by,
+                        data_type,
+                        ..
+                    } if args.len() == 1
+                        && args
+                            .iter()
+                            .chain(filter.as_deref())
+                            .chain(order_by.iter().map(|k| &k.expr))
+                            .all(|arg| expr_ok(arg, &source)) =>
+                    {
+                        sum_bounds(
+                            &args[0],
+                            data_type,
+                            input,
+                            &ctx.cte_plans,
+                            ctx.stats,
+                            ctx.memo,
                         )
-                })
+                        .is_some()
+                    }
+                    _ => false,
+                }
+            })
         }
         LogicalPlan::Window {
             input,
@@ -329,7 +404,9 @@ fn subquery_node_is_infallible(plan: &LogicalPlan, cte_ok: impl Fn(u64, &Schema)
                     .all(|e| expr_ok(e, &source))
             })
         }
-        LogicalPlan::CteRef { id, schema } => cte_ok(*id, schema),
+        LogicalPlan::CteRef { id, schema } => ctx.scope.get(id).is_some_and(|p| {
+            p.infallible && p.schema.as_deref().is_some_and(|s| safe_replay(s, schema))
+        }),
         _ => false,
     }
 }
@@ -364,12 +441,12 @@ pub(crate) fn is_guaranteed_single_row(plan: &LogicalPlan) -> bool {
 }
 
 /// Whether `expr` (which may contain nested `EXISTS`, `IN (SELECT ...)`, or guaranteed-single-row
-/// `ScalarSubquery` nodes) is semantically infallible under `scope`.
+/// `ScalarSubquery` nodes) is semantically infallible under `ctx`.
 #[stacksafe::stacksafe]
-pub(crate) fn expr_with_subqueries_infallible(
-    expr: &Expr,
+pub(crate) fn expr_with_subqueries_infallible<'a>(
+    expr: &'a Expr,
     schema: &Schema,
-    scope: &mut Scope,
+    ctx: &mut InfallibilityCtx<'a>,
 ) -> bool {
     if !expr.any_expr(&mut |e| {
         matches!(
@@ -380,19 +457,19 @@ pub(crate) fn expr_with_subqueries_infallible(
         return expr_is_infallible_folded(expr, schema, true);
     }
     match expr {
-        Expr::Exists { subquery, .. } => plan_is_infallible_subquery_mut(subquery, scope),
+        Expr::Exists { subquery, .. } => plan_is_infallible_subquery_mut(subquery, ctx),
         Expr::InSubquery { expr, subquery, .. } => {
-            expr_with_subqueries_infallible(expr, schema, scope)
-                && plan_is_infallible_subquery_mut(subquery, scope)
+            expr_with_subqueries_infallible(expr, schema, ctx)
+                && plan_is_infallible_subquery_mut(subquery, ctx)
         }
         Expr::ScalarSubquery(sub) => {
-            is_guaranteed_single_row(sub) && plan_is_infallible_subquery_mut(sub, scope)
+            is_guaranteed_single_row(sub) && plan_is_infallible_subquery_mut(sub, ctx)
         }
         Expr::UnaryExpr {
             op: goose_ir::UnaryOp::Not,
             expr,
             ..
-        } => expr_with_subqueries_infallible(expr, schema, scope),
+        } => expr_with_subqueries_infallible(expr, schema, ctx),
         Expr::Cast {
             expr: inner,
             data_type: DataType::Float64,
@@ -400,7 +477,7 @@ pub(crate) fn expr_with_subqueries_infallible(
             inner
                 .data_type(schema)
                 .is_ok_and(|t| t.is_numeric() || t == DataType::Null)
-                && expr_with_subqueries_infallible(inner, schema, scope)
+                && expr_with_subqueries_infallible(inner, schema, ctx)
         }
         Expr::BinaryExpr {
             left,
@@ -431,8 +508,8 @@ pub(crate) fn expr_with_subqueries_infallible(
                 _ => false,
             };
             types_ok
-                && expr_with_subqueries_infallible(left, schema, scope)
-                && expr_with_subqueries_infallible(right, schema, scope)
+                && expr_with_subqueries_infallible(left, schema, ctx)
+                && expr_with_subqueries_infallible(right, schema, ctx)
         }
         _ => false,
     }
@@ -441,17 +518,24 @@ pub(crate) fn expr_with_subqueries_infallible(
 /// Semantic infallibility check for a subquery plan whose `OuterColumn` references are
 /// bound by an enclosing scope.
 #[stacksafe::stacksafe]
-pub(crate) fn plan_is_infallible_subquery_mut(plan: &LogicalPlan, scope: &mut Scope) -> bool {
+pub(crate) fn plan_is_infallible_subquery_mut<'a>(
+    plan: &'a LogicalPlan,
+    ctx: &mut InfallibilityCtx<'a>,
+) -> bool {
     if let LogicalPlan::WithCtes { ctes, body } = plan {
         let mut undo = Vec::with_capacity(ctes.len());
+        let mut undo_plans = Vec::with_capacity(ctes.len());
         let mut safe = true;
         for def in ctes {
-            let prev = scope.remove(&def.id);
+            let prev = ctx.scope.remove(&def.id);
             undo.push((def.id, prev));
-            let def_safe = plan_is_infallible_subquery_mut(&def.plan, scope);
+            let prev_plan = ctx.cte_plans.remove(&def.id);
+            undo_plans.push((def.id, prev_plan));
+            let def_safe = plan_is_infallible_subquery_mut(&def.plan, ctx);
             safe &= def_safe;
+            ctx.cte_plans.insert(def.id, &def.plan);
             if def_safe {
-                scope.insert(
+                ctx.scope.insert(
                     def.id,
                     LogicalProperties {
                         infallible: true,
@@ -461,25 +545,22 @@ pub(crate) fn plan_is_infallible_subquery_mut(plan: &LogicalPlan, scope: &mut Sc
                 );
             }
         }
-        let body_safe = plan_is_infallible_subquery_mut(body, scope);
-        restore_scope(scope, undo);
+        let body_safe = plan_is_infallible_subquery_mut(body, ctx);
+        restore_scope(ctx.scope, undo);
+        restore_scope(&mut ctx.cte_plans, undo_plans);
         return safe && body_safe;
     }
     if let LogicalPlan::Filter { input, predicate } = plan {
         let source = input.schema_ref();
-        return expr_with_subqueries_infallible(predicate, &source, scope)
-            && plan_is_infallible_subquery_mut(input, scope);
+        return expr_with_subqueries_infallible(predicate, &source, ctx)
+            && plan_is_infallible_subquery_mut(input, ctx);
     }
-    let node_ok = subquery_node_is_infallible(plan, |id, schema| {
-        scope.get(&id).is_some_and(|p| {
-            p.infallible && p.schema.as_deref().is_some_and(|s| safe_replay(s, schema))
-        })
-    });
+    let node_ok = subquery_node_is_infallible(plan, ctx);
     node_ok
         && plan
             .children()
             .into_iter()
-            .all(|child| plan_is_infallible_subquery_mut(child, scope))
+            .all(|child| plan_is_infallible_subquery_mut(child, ctx))
 }
 
 pub(crate) fn derive_node_props(
@@ -512,13 +593,10 @@ pub(crate) fn derive_node_props_with_output_schema(
     })
 }
 
-/// Per-pass pushdown cache keyed by stable node address (untouched memo hints and
-/// cross-side join lookup cache).
+/// Per-pass pushdown cache keyed by stable node address (untouched memo hints).
 #[derive(Default)]
 pub struct CteBlockAnalysis {
     untouched: HashSet<usize>,
-    cross_eq_cache: HashMap<usize, HashMap<[usize; 4], bool>>,
-    schema_lens: HashMap<usize, usize>,
 }
 
 impl CteBlockAnalysis {
@@ -532,49 +610,9 @@ impl CteBlockAnalysis {
         false
     }
 
-    #[cfg(feature = "test-utils")]
-    pub fn get_cross_eq(&self, ptr: usize, spans: &[usize; 4]) -> Option<bool> {
-        self.cross_eq_cache.get(&ptr)?.get(spans).copied()
-    }
-
-    #[cfg(feature = "test-utils")]
-    pub(crate) fn set_cross_eq(&mut self, ptr: usize, spans: [usize; 4], val: bool) {
-        self.cross_eq_cache
-            .entry(ptr)
-            .or_default()
-            .insert(spans, val);
-    }
-
-    #[cfg(feature = "test-utils")]
-    #[stacksafe::stacksafe]
-    pub(crate) fn cached_schema_len(&mut self, plan: &LogicalPlan) -> usize {
-        let ptr = plan as *const LogicalPlan as usize;
-        if let Some(&len) = self.schema_lens.get(&ptr) {
-            return len;
-        }
-        let len = match plan {
-            LogicalPlan::Join { schema, .. }
-            | LogicalPlan::Project { schema, .. }
-            | LogicalPlan::Aggregate { schema, .. }
-            | LogicalPlan::Union { schema, .. }
-            | LogicalPlan::Values { schema, .. }
-            | LogicalPlan::Window { schema, .. }
-            | LogicalPlan::CteRef { schema, .. } => schema.len(),
-            LogicalPlan::Filter { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. } => self.cached_schema_len(input),
-            LogicalPlan::WithCtes { body, .. } => self.cached_schema_len(body),
-            _ => plan.schema_ref().len(),
-        };
-        self.schema_lens.insert(ptr, len);
-        len
-    }
-
     /// Taking or replacing a node invalidates every cache entry keyed by its address.
     pub fn forget_node(&mut self, plan: &LogicalPlan) -> bool {
         let ptr = std::ptr::from_ref(plan) as usize;
-        self.schema_lens.remove(&ptr);
-        self.cross_eq_cache.remove(&ptr);
         self.untouched.remove(&ptr)
     }
 

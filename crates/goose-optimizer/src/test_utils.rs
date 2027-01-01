@@ -601,20 +601,6 @@ pub mod predicate_pushdown {
         crate::rules::predicate_pushdown::factor_common_conjuncts(expr)
     }
 
-    pub fn is_cross_side_in_join(
-        pred: &Expr,
-        target: &LogicalPlan,
-        target_schema: &Schema,
-        analysis: &mut crate::algebra::CteBlockAnalysis,
-    ) -> bool {
-        crate::rules::predicate_pushdown::is_cross_side_in_join(
-            pred,
-            target,
-            target_schema,
-            analysis,
-        )
-    }
-
     pub fn normalize_predicate(
         predicate: Expr,
         schema: &Schema,
@@ -648,10 +634,6 @@ pub mod predicate_pushdown {
 
     pub fn respects_value_equality(e: &Expr, schema: &Schema) -> bool {
         crate::rules::predicate_pushdown::respects_value_equality(e, schema)
-    }
-
-    pub fn unnest_arg_is_safe_array(expr: &Expr, schema: &Schema) -> bool {
-        crate::rules::predicate_pushdown::unnest_arg_is_safe_array(expr, schema)
     }
 }
 
@@ -709,14 +691,16 @@ pub mod subquery {
         source: LogicalPlan,
         inner: LogicalPlan,
     ) -> Result<LogicalPlan, IrError> {
-        let mut rewrite = crate::rules::subquery::Rewrite::default();
+        let mut memo = goose_ir::memo::PlanMemo::new();
+        let mut rewrite = crate::rules::subquery::Rewrite::new(None, &mut memo);
         let dependent =
             crate::rules::subquery::dependent::DependentJoin::new(source, &inner, &mut rewrite)?;
         Ok(dependent.eliminate(inner, &mut rewrite)?.plan)
     }
 
     pub fn share_outer_twice(outer: &mut LogicalPlan) -> Vec<CteDef> {
-        let mut rewrite = crate::rules::subquery::Rewrite::default();
+        let mut memo = goose_ir::memo::PlanMemo::new();
+        let mut rewrite = crate::rules::subquery::Rewrite::new(None, &mut memo);
         crate::rules::subquery::reserve_cte_ids(outer, &mut rewrite.cte_ids);
         rewrite.share_outer(outer);
         rewrite.share_outer(outer);

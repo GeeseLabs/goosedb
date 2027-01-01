@@ -507,3 +507,143 @@ fn certified_bounds_follow_column_lineage() {
     };
     assert_eq!(bound(&dangling, 0), None);
 }
+
+#[test]
+fn sum_bounds_certifies_bounded_and_rejects_overflowing_sums() {
+    use goose_ir::memo::PlanMemo;
+    use goose_ir::properties::sum_bounds;
+
+    let ctes = HashMap::new();
+    let mut memo = PlanMemo::new();
+
+    // Bounded Int64 values: [-2, 3] across at most 3 rows -> [-6, 9] fits in Int64.
+    let i64_field = Field::new("a", DataType::Int64, true).with_id(ColumnId(1));
+    let bounded_i64 = LogicalPlan::Values {
+        schema: Schema::new(vec![i64_field.clone()]),
+        rows: vec![
+            vec![ScalarValue::Int64(3)],
+            vec![ScalarValue::Null(DataType::Int64)],
+            vec![ScalarValue::Int64(-2)],
+        ],
+    };
+    assert_eq!(
+        sum_bounds(
+            &col_ref(&i64_field),
+            &DataType::Int64,
+            &bounded_i64,
+            &ctes,
+            None,
+            &mut memo,
+        ),
+        Some(NumericBound::Integer(-6, 9))
+    );
+
+    // Strictly positive [10, 20] across up to 3 rows must still admit 1-row group lo = 10.
+    let positive_i64 = LogicalPlan::Values {
+        schema: Schema::new(vec![i64_field.clone()]),
+        rows: vec![
+            vec![ScalarValue::Int64(10)],
+            vec![ScalarValue::Int64(15)],
+            vec![ScalarValue::Int64(20)],
+        ],
+    };
+    assert_eq!(
+        sum_bounds(
+            &col_ref(&i64_field),
+            &DataType::Int64,
+            &positive_i64,
+            &ctes,
+            None,
+            &mut memo,
+        ),
+        Some(NumericBound::Integer(10, 60))
+    );
+
+    // Overflowing Int64 values: [1, i64::MAX] across 3 rows overflows Int64 -> None.
+    let overflowing_i64 = LogicalPlan::Values {
+        schema: Schema::new(vec![i64_field.clone()]),
+        rows: vec![
+            vec![ScalarValue::Int64(1)],
+            vec![ScalarValue::Int64(i64::MAX)],
+            vec![ScalarValue::Int64(1)],
+        ],
+    };
+    assert_eq!(
+        sum_bounds(
+            &col_ref(&i64_field),
+            &DataType::Int64,
+            &overflowing_i64,
+            &ctes,
+            None,
+            &mut memo,
+        ),
+        None
+    );
+
+    // Narrow Int32 scan under Limit(100): i32 bounds * 100 fit inside Int64 output.
+    let i32_field = Field::new("n", DataType::Int32, false).with_id(ColumnId(2));
+    let scan = LogicalPlan::TableScan(TableScanSpec::new(
+        "t",
+        Schema::new(vec![i32_field.clone()]),
+    ));
+    assert_eq!(
+        sum_bounds(
+            &col_ref(&i32_field),
+            &DataType::Int64,
+            &scan,
+            &ctes,
+            None,
+            &mut memo,
+        ),
+        None
+    );
+    let limited = LogicalPlan::Limit {
+        input: Box::new(scan),
+        skip: 0,
+        fetch: Some(100),
+    };
+    assert_eq!(
+        sum_bounds(
+            &col_ref(&i32_field),
+            &DataType::Int64,
+            &limited,
+            &ctes,
+            None,
+            &mut memo,
+        ),
+        Some(NumericBound::Integer(
+            i128::from(i32::MIN) * 100,
+            i128::from(i32::MAX) * 100
+        ))
+    );
+
+    // Decimal(12, 2) on unbounded scan sums safely into Decimal(38, 2); Decimal(38, 2) does not.
+    let narrow_dec = Field::new("d", DataType::Decimal(12, 2), false).with_id(ColumnId(3));
+    let wide_dec = Field::new("w", DataType::Decimal(38, 2), false).with_id(ColumnId(4));
+    let dec_scan = LogicalPlan::TableScan(TableScanSpec::new(
+        "d",
+        Schema::new(vec![narrow_dec.clone(), wide_dec.clone()]),
+    ));
+    assert!(
+        sum_bounds(
+            &col_ref(&narrow_dec),
+            &DataType::Decimal(38, 2),
+            &dec_scan,
+            &ctes,
+            None,
+            &mut memo,
+        )
+        .is_some()
+    );
+    assert_eq!(
+        sum_bounds(
+            &col_ref(&wide_dec),
+            &DataType::Decimal(38, 2),
+            &dec_scan,
+            &ctes,
+            None,
+            &mut memo,
+        ),
+        None
+    );
+}

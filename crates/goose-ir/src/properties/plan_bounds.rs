@@ -22,6 +22,7 @@ use std::collections::HashSet;
 
 use crate::AggFunc;
 use crate::BinaryOp;
+use crate::DataType;
 use crate::Expr;
 use crate::JoinType;
 use crate::LogicalPlan;
@@ -41,6 +42,7 @@ use crate::properties::checked_integer_bound;
 use crate::properties::column_slot;
 use crate::properties::equal_slots;
 use crate::properties::expr_numeric_bound;
+use crate::properties::sum_expr_bound;
 use crate::split_conjunction_ref;
 
 /// Read-only scoped view over a [`PlanMemo`] for immutable region walks.
@@ -173,6 +175,39 @@ pub fn expr_bounds_in_scope(
 ) -> Option<NumericBound> {
     let input_id = memo.intern(input);
     expr_bounds_by_id(expr, input, input_id, scope, env, stats, memo)
+}
+
+/// Proves a non-overflowing numeric bound for `SUM(arg)` over `input` using certified
+/// row-count upper bounds and optional per-row numeric bounds.
+pub fn sum_bounds(
+    arg: &Expr,
+    output: &DataType,
+    input: &LogicalPlan,
+    definitions: &HashMap<u64, &LogicalPlan>,
+    stats: Option<&dyn StatisticsProvider>,
+    memo: &mut PlanMemo,
+) -> Option<NumericBound> {
+    with_definitions_scope(definitions, memo, |scope, env, memo| {
+        let input_id = memo.intern(input);
+        sum_bounds_by_id((arg, output), (input, input_id), scope, env, stats, memo)
+    })
+}
+
+fn sum_bounds_by_id(
+    (arg, output): (&Expr, &DataType),
+    (input, input_id): (&LogicalPlan, PlanId),
+    scope: ScopeId,
+    env: &CteEnv<'_>,
+    stats: Option<&dyn StatisticsProvider>,
+    memo: &mut PlanMemo,
+) -> Option<NumericBound> {
+    let max_rows = row_bound(input, input_id, scope, env, stats, memo)
+        .and_then(|r| u64::try_from(r).ok())
+        .unwrap_or(u64::MAX);
+    let schema = memo.schema_of(input_id);
+    let arg_ty = arg.data_type(&schema).ok()?;
+    let arg_bound = expr_bounds_by_id(arg, input, input_id, scope, env, stats, memo);
+    sum_expr_bound(arg_bound, &arg_ty, output, max_rows)
 }
 
 fn expr_bounds_by_id(
@@ -558,21 +593,33 @@ pub fn is_bounded_int_equality(
 }
 
 fn row_bound(
-    input: &LogicalPlan,
-    input_id: PlanId,
+    mut input: &LogicalPlan,
+    mut input_id: PlanId,
     scope: ScopeId,
     env: &CteEnv<'_>,
     stats: Option<&dyn StatisticsProvider>,
     memo: &mut PlanMemo,
 ) -> Option<i128> {
-    let rows = memo
-        .cached_row_estimate(input_id, scope)
-        .unwrap_or_else(|| {
-            let cte_plans = memo.cte_plan_map(scope, env);
-            memo.row_estimate_with_ctes(input, scope, stats, &cte_plans)
-        });
-    let limit = rows.output.upper_bound()?;
-    (0.0..(1_u64 << 53) as f64)
-        .contains(&limit)
-        .then_some(limit.ceil() as i128)
+    loop {
+        let rows = memo
+            .cached_row_estimate(input_id, scope)
+            .unwrap_or_else(|| {
+                let cte_plans = memo.cte_plan_map(scope, env);
+                memo.row_estimate_with_ctes(input, scope, stats, &cte_plans)
+            });
+        if let Some(limit) = rows.output.upper_bound() {
+            return (0.0..(1_u64 << 53) as f64)
+                .contains(&limit)
+                .then_some(limit.ceil() as i128);
+        }
+        match input {
+            LogicalPlan::Filter { input: child, .. }
+            | LogicalPlan::Project { input: child, .. }
+            | LogicalPlan::Sort { input: child, .. } => {
+                input_id = memo.child_ids_of(input_id)[0];
+                input = child;
+            }
+            _ => return None,
+        }
+    }
 }

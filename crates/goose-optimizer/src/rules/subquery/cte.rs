@@ -38,7 +38,7 @@ struct BoundCte {
 
 #[stacksafe::stacksafe]
 fn bind_consumers(
-    rewrite: &mut Rewrite,
+    rewrite: &mut Rewrite<'_>,
     mut plan: LogicalPlan,
     bound: &HashMap<u64, BoundCte>,
     depth: usize,
@@ -148,7 +148,7 @@ fn bind_consumers(
     .data)
 }
 
-impl Rewrite {
+impl Rewrite<'_> {
     pub(crate) fn lift_subquery_ctes(
         &mut self,
         plan: LogicalPlan,

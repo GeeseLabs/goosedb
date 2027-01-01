@@ -77,7 +77,7 @@ fn scalar_aggregate(mut plan: &LogicalPlan) -> Option<(&LogicalPlan, Expr)> {
     .then_some((plan, value))
 }
 
-impl Rewrite {
+impl Rewrite<'_> {
     fn append_windows(
         &mut self,
         input: &mut LogicalPlan,
@@ -319,7 +319,7 @@ fn row_window(
     }
 }
 
-impl Rewrite {
+impl Rewrite<'_> {
     fn row_windows(
         &mut self,
         outer: &mut LogicalPlan,

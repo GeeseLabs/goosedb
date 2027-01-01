@@ -61,13 +61,13 @@ impl OptimizerRule for SubqueryDecorrelation {
         &self,
         plan: LogicalPlan,
         root_id: PlanId,
-        _stats: Option<&dyn goose_ir::StatisticsProvider>,
-        _memo: &mut PlanMemo,
+        stats: Option<&dyn goose_ir::StatisticsProvider>,
+        memo: &mut PlanMemo,
     ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
         if !plan.any_expr(&mut |e| matches!(e, Expr::OuterColumn { .. }) || is_subquery(e)) {
             return Ok((plan, false, Some(root_id)));
         }
-        let mut rewrite = Rewrite::default();
+        let mut rewrite = Rewrite::new(stats, memo);
         reserve_cte_ids(&plan, &mut rewrite.cte_ids);
         let mut result = rewrite.plan(plan)?;
         if !rewrite.lifted_ctes.is_empty() {
@@ -85,17 +85,46 @@ impl OptimizerRule for SubqueryDecorrelation {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct Rewrite {
+pub(crate) struct Rewrite<'a> {
     pub(crate) next: usize,
     pub(crate) changed: bool,
     pub(crate) reserved: HashSet<String>,
     pub(crate) lifted_ctes: Vec<CteDef>,
     pub(crate) cte_ids: HashSet<u64>,
     pub(crate) safe_ctes: crate::algebra::Scope,
+    pub(crate) stats: Option<&'a dyn goose_ir::StatisticsProvider>,
+    pub(crate) memo: &'a mut PlanMemo,
 }
 
-impl Rewrite {
+impl<'a> Rewrite<'a> {
+    pub(crate) fn new(
+        stats: Option<&'a dyn goose_ir::StatisticsProvider>,
+        memo: &'a mut PlanMemo,
+    ) -> Self {
+        Self {
+            next: 0,
+            changed: false,
+            reserved: HashSet::new(),
+            lifted_ctes: Vec::new(),
+            cte_ids: HashSet::new(),
+            safe_ctes: crate::algebra::Scope::new(),
+            stats,
+            memo,
+        }
+    }
+
+    pub(crate) fn plan_is_infallible(&mut self, plan: &LogicalPlan) -> bool {
+        let mut ctx =
+            crate::algebra::InfallibilityCtx::new(&mut self.safe_ctes, self.stats, self.memo);
+        crate::algebra::plan_is_infallible_subquery_mut(plan, &mut ctx)
+    }
+
+    pub(crate) fn expr_with_subqueries_infallible(&mut self, expr: &Expr, schema: &Schema) -> bool {
+        let mut ctx =
+            crate::algebra::InfallibilityCtx::new(&mut self.safe_ctes, self.stats, self.memo);
+        crate::algebra::expr_with_subqueries_infallible(expr, schema, &mut ctx)
+    }
+
     pub(crate) fn fresh(&mut self) -> String {
         loop {
             let name = format!("__subquery_{}", self.next);
@@ -187,22 +216,14 @@ pub(crate) enum Kind {
 pub(crate) struct Pulled {
     pub(crate) plan: LogicalPlan,
     pub(crate) predicates: Vec<Expr>,
-    // Empty-group values in plan output order, including hidden binding keys.
-    pub(crate) empty: Option<Vec<Expr>>,
-    // A scalar aggregate produces one row per domain, even if HAVING rejects it.
-    // Keep an existence flag to distinguish a rejected actual group from an absent group.
-    pub(crate) valid: Option<Expr>,
-}
-
-impl Pulled {
-    pub(crate) fn plain(plan: LogicalPlan) -> Self {
-        Self {
-            plan,
-            predicates: vec![],
-            empty: None,
-            valid: None,
-        }
-    }
+    /// True when `plan` emits at most one row per outer binding key (e.g. an absorbed global
+    /// aggregate grouped by outer binding keys), allowing scalar attachment to use `Left` join
+    /// directly without `Single`'s duplicate check or `Domain` materialization.
+    pub(crate) unique_on_keys: bool,
+    /// True when the single scalar output of `plan` is a non-nullable `COUNT` /
+    /// `APPROX_COUNT_DISTINCT` over an absorbed global aggregate that defaults to `0i64` on
+    /// unmatched outer rows.
+    pub(crate) zero_on_empty: bool,
 }
 
 pub(crate) fn is_subquery(e: &Expr) -> bool {
@@ -325,24 +346,6 @@ impl<'a> InnerColumns<'a> {
 
     pub(crate) fn substitute(&self, expr: Expr) -> Result<Expr, IrError> {
         self.rebind(expr, |i| self.replacements.get(&i).cloned())
-    }
-
-    pub(crate) fn on_empty(&self, expr: Expr, defaults: &[Expr]) -> Result<Expr, IrError> {
-        self.rebind(expr, |i| defaults.get(i).cloned())
-    }
-
-    pub(crate) fn project_defaults(
-        &self,
-        empty: &mut Option<Vec<Expr>>,
-        exprs: &[Expr],
-    ) -> Result<(), IrError> {
-        if let Some(defaults) = empty {
-            *defaults = exprs
-                .iter()
-                .map(|e| self.on_empty(e.clone(), defaults))
-                .collect::<Result<_, _>>()?;
-        }
-        Ok(())
     }
 
     pub(crate) fn rebind(

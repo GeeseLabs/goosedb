@@ -7,26 +7,13 @@ SELECT d.id,
 FROM dim d
 ORDER BY d.id NULLS LAST
 ---- optimized
-WithCtes
-├─ CTE 1:
-│  └─ TableScan: dim projection=[id]
-├─ CTE 2:
-│  └─ Aggregate: groupBy=[[__subquery_0]], aggr=[[]]
-│     └─ Project: [id AS __subquery_0]
-│        └─ CteRef 1
-└─ Body:
-   └─ Sort: [id ASC NULLS LAST]
-      └─ Project: [id, __subquery_2 AS total_qty]
-         └─ Join (Single): on=[], filter=(id IS NOT DISTINCT FROM __subquery_3)
-            ├─ CteRef 1
-            └─ Project: [SUM(qty) AS __subquery_2, __subquery_1 AS __subquery_3]
-               └─ Join (Left): on=[], filter=(__subquery_0 IS NOT DISTINCT FROM __subquery_1)
-                  ├─ Project: [__subquery_0 AS __subquery_1]
-                  │  └─ CteRef 2
-                  └─ Aggregate: groupBy=[[__subquery_0]], aggr=[[SUM(qty)]]
-                     └─ Join (Inner): on=[k = __subquery_0]
-                        ├─ TableScan: fact projection=[k, qty]
-                        └─ CteRef 2
+Sort: [id ASC NULLS LAST]
+└─ Project: [id, __subquery_1 AS total_qty]
+   └─ Join (Left): on=[id = __subquery_2]
+      ├─ TableScan: dim projection=[id]
+      └─ Project: [SUM(qty) AS __subquery_1, __subquery_0 AS __subquery_2]
+         └─ Aggregate: groupBy=[[k AS __subquery_0]], aggr=[[SUM(qty)]]
+            └─ TableScan: fact projection=[k, qty]
 
 
 == positive_correlated_scalar_count_zero_on_empty_group
@@ -36,10 +23,10 @@ FROM dim d
 ORDER BY d.id NULLS LAST
 ---- optimized
 Sort: [id ASC NULLS LAST]
-└─ Project: [id, CASE WHEN (__subquery_4 IS NULL) THEN 0 ELSE __subquery_2 END AS match_cnt]
-   └─ Join (Left): on=[id = __subquery_3]
+└─ Project: [id, CASE WHEN (__subquery_1 IS NULL) THEN 0 ELSE __subquery_1 END AS match_cnt]
+   └─ Join (Left): on=[id = __subquery_2]
       ├─ TableScan: dim projection=[id]
-      └─ Project: [COUNT(*) AS __subquery_2, __subquery_0 AS __subquery_3, true AS __subquery_4]
+      └─ Project: [COUNT(*) AS __subquery_1, __subquery_0 AS __subquery_2]
          └─ Aggregate: groupBy=[[k AS __subquery_0]], aggr=[[COUNT(*)]]
             └─ TableScan: fact projection=[k]
 
@@ -51,12 +38,13 @@ FROM dim d
 ORDER BY d.id NULLS LAST
 ---- optimized
 Sort: [id ASC NULLS LAST]
-└─ Project: [id, CASE WHEN CASE WHEN (__subquery_6 IS NULL) THEN false ELSE __subquery_5 END THEN CASE WHEN (__subquery_6 IS NULL) THEN 0 ELSE __subquery_3 END ELSE NULL END AS big_cnt]
-   └─ Join (Left): on=[id = __subquery_4]
+└─ Project: [id, __subquery_1 AS big_cnt]
+   └─ Join (Left): on=[id = __subquery_2]
       ├─ TableScan: dim projection=[id]
-      └─ Project: [COUNT(*) AS __subquery_3, __subquery_0 AS __subquery_4, (COUNT(*) >= 2) AS __subquery_5, true AS __subquery_6]
-         └─ Aggregate: groupBy=[[k AS __subquery_0]], aggr=[[COUNT(*)]]
-            └─ TableScan: fact projection=[k]
+      └─ Project: [COUNT(*) AS __subquery_1, __subquery_0 AS __subquery_2]
+         └─ Filter: (COUNT(*) >= 2)
+            └─ Aggregate: groupBy=[[k AS __subquery_0]], aggr=[[COUNT(*)]]
+               └─ TableScan: fact projection=[k]
 
 
 == positive_correlated_exists_and_not_exists
@@ -223,10 +211,10 @@ FROM metrics m
 ORDER BY m.id
 ---- optimized
 Sort: [id ASC NULLS LAST]
-└─ Project: [id, CASE WHEN (flag = 1) THEN CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END ELSE -1 END AS guarded_max]
-   └─ Join (Left): on=[grp = __subquery_3]
+└─ Project: [id, CASE WHEN (flag = 1) THEN __subquery_1 ELSE -1 END AS guarded_max]
+   └─ Join (Left): on=[grp = __subquery_2]
       ├─ TableScan: metrics projection=[id, grp, flag]
-      └─ Project: [MAX(qty) AS __subquery_2, __subquery_0 AS __subquery_3, true AS __subquery_4]
+      └─ Project: [MAX(qty) AS __subquery_1, __subquery_0 AS __subquery_2]
          └─ Aggregate: groupBy=[[k AS __subquery_0]], aggr=[[MAX(qty)]]
             └─ TableScan: fact projection=[k, qty]
 

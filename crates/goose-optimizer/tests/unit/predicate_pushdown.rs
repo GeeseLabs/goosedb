@@ -33,7 +33,6 @@ use goose_ir::lit;
 use goose_ir::scalar_fn;
 use goose_ir::split_conjunction_ref;
 use goose_optimizer::OptimizerRule;
-use goose_optimizer::test_utils::algebra::CteBlockAnalysis;
 use goose_optimizer::test_utils::bindings::positional_key;
 use goose_optimizer::test_utils::bindings::same_physical_expr;
 use goose_optimizer::test_utils::bindings::slot;
@@ -454,62 +453,6 @@ fn positional_join_keys_preserve_qualified_slots() {
 }
 
 #[test]
-fn cross_equality_invalidation_visits_each_filter_bucket_once() {
-    let base = LogicalPlan::TableScan(TableScanSpec::new(
-        "t",
-        Schema::new(vec![
-            Field::new("x", DataType::Int64, false),
-            Field::new("s", DataType::Utf8, false),
-        ])
-        .with_global_ids(),
-    ));
-    let mut stack = goose_optimizer::test_utils::project_named(
-        base,
-        vec![
-            (col("x"), "x"),
-            (goose_ir::cast(col("s"), DataType::Int64), "y"),
-        ],
-    );
-    let sx = col_ref(stack.schema().field(0));
-    let sy = col_ref(stack.schema().field(1));
-    for i in 0..100i64 {
-        stack = filter(stack, sx.clone().gt(lit(i)));
-    }
-    let plan = join(stack, scan("r", &["k"]), JoinType::Cross, vec![], None);
-    let LogicalPlan::Join { left, .. } = &plan else {
-        panic!()
-    };
-    let mut memo = goose_ir::memo::PlanMemo::new();
-    let root_id = memo.intern(&plan);
-    let mut analysis = CteBlockAnalysis::analyze_with_memo(&plan, root_id, &mut memo);
-    let pred = (sx + lit(1i64)).eq(sy);
-    for _ in 0..2 {
-        assert!(!is_cross_side_in_join(
-            &pred,
-            left,
-            &left.schema_ref(),
-            &mut analysis
-        ));
-    }
-    assert_eq!(
-        analysis.get_cross_eq(std::ptr::from_ref(left.as_ref()) as usize, &[0, 0, 1, 1]),
-        Some(false)
-    );
-    analysis.forget_subtree(left);
-    let mut node = left.as_ref();
-    loop {
-        assert_eq!(
-            analysis.get_cross_eq(std::ptr::from_ref(node) as usize, &[0, 0, 1, 1]),
-            None
-        );
-        let LogicalPlan::Filter { input, .. } = node else {
-            break;
-        };
-        node = input;
-    }
-}
-
-#[test]
 fn infallible_residuals_promote_past_fallible_prefix_while_fallible_stays_above() {
     let input = join(
         scan("t", &["a", "c"]),
@@ -724,29 +667,6 @@ fn non_volatile_expand_and_sort_allow_pushdown_while_volatile_blocks() {
     assert!(matches!(
         push(filter(volatile_sort, ta.eq(lit(1i64)))),
         LogicalPlan::Filter { .. }
-    ));
-}
-
-#[test]
-fn outer_unnest_requires_array_or_null() {
-    let schema = Schema::new(vec![Field::new("s", DataType::Utf8, true)]);
-    let variant = |v| lit(ScalarValue::Variant(v));
-    use goose_ir::variant::VariantValue;
-    assert!(!unnest_arg_is_safe_array(
-        &variant(VariantValue::int(1)),
-        &schema
-    ));
-    assert!(unnest_arg_is_safe_array(
-        &variant(VariantValue::json_null()),
-        &schema
-    ));
-    assert!(unnest_arg_is_safe_array(
-        &scalar_fn(ScalarFunc::MakeArray, vec![lit(1i64)]),
-        &schema
-    ));
-    assert!(!unnest_arg_is_safe_array(
-        &scalar_fn(ScalarFunc::MakeArray, vec![col("s"); 512]),
-        &schema
     ));
 }
 

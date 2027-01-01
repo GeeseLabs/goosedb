@@ -112,29 +112,20 @@ WHERE f.flag = 1
 GROUP BY d.region
 ORDER BY d.region NULLS LAST
 ---- optimized
-WithCtes
-├─ CTE 1:
-│  └─ Project: [id, region, qty]
-│     └─ Join (Inner): on=[id = k]
-│        ├─ TableScan: dim projection=[id, region]
-│        └─ Project: [k, qty]
-│           └─ Filter: (flag = 1)
-│              └─ TableScan: fact projection=[k, qty, flag], filters=[(flag = 1)]
-└─ Body:
-   └─ Sort: [region ASC NULLS LAST]
-      └─ Project: [region, SUM(qty) AS total_qty]
-         └─ Aggregate: groupBy=[[region]], aggr=[[SUM(qty)]]
-            └─ Join (LeftSemi): on=[id = __subquery_0]
-               ├─ CteRef 1
-               └─ Project: [k AS __subquery_0]
-                  └─ Join (LeftSemi): on=[]
-                     ├─ Project: [k]
-                     │  └─ Filter: (SUM(qty) > 5)
-                     │     └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
-                     │        └─ TableScan: fact projection=[k, qty]
-                     └─ Limit: skip=0, fetch=Some(1)
-                        └─ Project: []
-                           └─ CteRef 1
+Sort: [region ASC NULLS LAST]
+└─ Project: [region, SUM(qty) AS total_qty]
+   └─ Aggregate: groupBy=[[region]], aggr=[[SUM(qty)]]
+      └─ Project: [region, qty]
+         └─ Join (Inner): on=[id = k]
+            ├─ Join (LeftSemi): on=[id = __subquery_0]
+            │  ├─ TableScan: dim projection=[id, region]
+            │  └─ Project: [k AS __subquery_0]
+            │     └─ Filter: (SUM(qty) > 5)
+            │        └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
+            │           └─ TableScan: fact projection=[k, qty]
+            └─ Project: [k, qty]
+               └─ Filter: (flag = 1)
+                  └─ TableScan: fact projection=[k, qty, flag], filters=[(flag = 1)]
 
 
 == negative_avg_aggregate_not_reusable

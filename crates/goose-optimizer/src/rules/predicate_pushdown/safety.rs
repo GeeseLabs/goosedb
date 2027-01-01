@@ -29,8 +29,6 @@ use goose_ir::domain::ProvenDomain;
 use goose_ir::properties::SchemaSlotIndex;
 use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::split_conjunction;
-#[cfg(feature = "test-utils")]
-use goose_ir::variant::VariantRef;
 
 use crate::rules::predicate_pushdown::PartitionKeys;
 use crate::rules::predicate_pushdown::factor::factor_predicate;
@@ -601,33 +599,6 @@ pub(crate) fn rejected_constants<'a, E: std::borrow::Borrow<Expr>>(
             };
             point.intersect(d).is_empty()
         })
-    }
-}
-
-#[cfg(feature = "test-utils")]
-pub(crate) fn unnest_arg_is_safe_array(expr: &Expr, schema: &Schema) -> bool {
-    let safe_literal = |v: &ScalarValue| {
-        v.is_null()
-            || matches!(v, ScalarValue::Variant(val)
-            if matches!(val.as_ref(), VariantRef::JsonNull | VariantRef::Array(_)))
-    };
-    match expr {
-        Expr::ScalarFunction {
-            func: goose_ir::ScalarFunc::MakeArray,
-            args,
-            ..
-        } => {
-            args.len() <= 1024
-                && args.iter().all(|a| {
-                    expr_is_infallible(a, Some(schema))
-                        && a.data_type(schema).is_ok_and(|dt| {
-                            !matches!(dt, DataType::Utf8 | DataType::Binary | DataType::Variant)
-                        })
-                })
-        }
-        Expr::Literal(v) => safe_literal(v),
-        inner => crate::rules::constant_folding::fold_expr(inner.clone(), schema)
-            .is_ok_and(|folded| matches!(&folded.data, Expr::Literal(v) if safe_literal(v))),
     }
 }
 

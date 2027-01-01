@@ -12,8 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Eliminate a logical dependent join by evaluating its right input over distinct bindings.
-use goose_ir::AggFunc;
+//! Single unified correlated-subquery and `LATERAL` unnesting engine (`DependentJoin::push`).
+//!
+//! Absorbs equi-correlation base/filter simplification and top-level direct predicate lifting
+//! directly inside `DependentJoin::push`, lazily materializing the distinct outer binding domain
+//! `D` only when an operator structurally or for fallibility soundness requires it.
+
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -30,17 +34,23 @@ use goose_ir::combine_conjunction;
 use goose_ir::is_null;
 use goose_ir::lit;
 use goose_ir::next_column_id;
+use goose_ir::split_conjunction;
 use goose_ir::transform_expr_up;
 use goose_ir::transform_plan_exprs;
-use goose_ir::transform_plan_up_infallible;
 
-use crate::algebra::plan_is_infallible_subquery_mut;
+use crate::algebra::expr_is_infallible_folded;
+use crate::rules::predicate_pushdown::factor_common_conjuncts;
+use crate::rules::subquery::InnerColumns;
 use crate::rules::subquery::Pulled;
 use crate::rules::subquery::Rewrite;
 use crate::rules::subquery::conditional;
 use crate::rules::subquery::correlation_key;
-use crate::rules::subquery::has_outer;
-use crate::rules::subquery::has_parent_reference;
+use crate::rules::subquery::decorrelate::global_agg_empty_defaults;
+use crate::rules::subquery::decorrelate::having_rejects_empty_group;
+use crate::rules::subquery::decorrelate::is_count_like;
+use crate::rules::subquery::decorrelate::scalar_project_null_on_empty;
+use crate::rules::subquery::decorrelate::scalar_project_passes_count;
+use crate::rules::subquery::is_subquery;
 use crate::rules::subquery::refers_to_left;
 use crate::rules::subquery::restore;
 use crate::support::bindings::resolved_col_ref;
@@ -48,9 +58,52 @@ use crate::support::bindings::same_physical_expr;
 use crate::support::bindings::substitute_by_id;
 use crate::support::bindings::wrap_filter;
 
-pub struct DependentJoin {
-    domain: LogicalPlan,
+/// Contextual contract from enclosing operators controlling when a correlated subtree may
+/// skip materializing the distinct outer binding domain `D`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PushContext {
+    /// Top of a `Scalar` subquery: missing groups pad naturally with `NULL` on the outer `Left`
+    /// join, and bare `COUNT`/`APPROX_COUNT_DISTINCT` maps `NULL -> 0` without `D`.
+    ScalarTop,
+    /// Top of `EXISTS`, `IN`, or `LATERAL`: allows direct predicate lift on top-level filters /
+    /// joins without `D`, while global aggregates still restore empty groups via `D`.
+    DirectTop,
+    /// Directly beneath a `HAVING` filter proven false/NULL on empty input or a `ScalarTop`
+    /// projection proven `NULL` on empty input: global aggregates may skip empty-group recovery.
+    EmptyDiscarded,
+    /// Inside an operator requiring explicit binding columns and exact per-binding multiplicity.
+    Nested,
+}
+
+enum DomainSource<'a> {
+    Eager(LogicalPlan),
+    Lazy {
+        outer: &'a mut LogicalPlan,
+        guard: Option<&'a Expr>,
+        domain_exprs: Vec<Expr>,
+        domain: Option<LogicalPlan>,
+    },
+}
+
+struct Pushed {
+    plan: LogicalPlan,
+    predicates: Vec<Expr>,
+    has_binding_cols: bool,
+    unique_on_keys: bool,
+    zero_on_empty: bool,
+}
+
+pub struct DependentJoin<'a> {
+    source: DomainSource<'a>,
     bindings: Vec<(Expr, Field)>,
+    bindings_named: bool,
+    rebound_nested: bool,
+    infallible: bool,
+    guarded: bool,
+}
+
+fn expr_reads_outer(e: &Expr) -> bool {
+    e.any_expr_with_subqueries(&mut |node| matches!(node, Expr::OuterColumn { .. }))
 }
 
 // Position of an expression relative to the boundary being eliminated: the scopes crossed on
@@ -127,8 +180,8 @@ fn collect_bindings(plan: &LogicalPlan) -> Vec<Expr> {
     out
 }
 
-/// Whether `plan` reads `source` from a nested query or lateral input, which predicate lifting
-/// cannot reach, or from the probe of an `IN` predicate.
+/// Whether `plan` reads `source` from a nested query or lateral input, which single-level
+/// unnesting cannot reach without first lowering the deeper boundary, or from an `IN` probe.
 pub(crate) fn has_deep_binding(plan: &LogicalPlan, source: &Schema) -> bool {
     let binds =
         |e: &Expr| matches!(e, Expr::OuterColumn { id, .. } if source.index_of_id(*id).is_some());
@@ -143,115 +196,46 @@ pub(crate) fn has_deep_binding(plan: &LogicalPlan, source: &Schema) -> bool {
     })
 }
 
-// A correlated global aggregate has a row for every binding, including those without input.
-// Predicate lifting supplies that row only above the join to the outer query, so an operator
-// that reads it any earlier needs the binding domain.
-fn yields_row_per_binding(plan: &LogicalPlan) -> bool {
-    match plan {
-        LogicalPlan::Aggregate {
-            group_exprs,
-            grouping_sets,
-            ..
-        } => group_exprs.is_empty() && grouping_sets.is_empty() && has_parent_reference(plan),
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Project { input, .. }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::WithCtes { body: input, .. } => yields_row_per_binding(input),
-        _ => false,
+type BindingSpec = (Vec<Expr>, Vec<(Expr, Field)>);
+
+fn collect_binding_spec(
+    outer_schema: &Schema,
+    inner: &LogicalPlan,
+) -> Result<BindingSpec, IrError> {
+    let mut exprs = Vec::new();
+    let mut bindings = Vec::new();
+    for reference in collect_bindings(inner) {
+        let Expr::OuterColumn { id, .. } = &reference else {
+            unreachable!()
+        };
+        let Some(slot) = outer_schema.index_of_id(*id) else {
+            // A LATERAL right input has its own binding at the same depth.
+            continue;
+        };
+        let expr = resolved_col_ref(outer_schema, slot)
+            .ok_or_else(|| IrError::invalid_plan("Ambiguous dependent join binding"))?;
+        let field = expr.to_field(outer_schema)?.with_id(next_column_id());
+        exprs.push(expr);
+        bindings.push((reference, field));
     }
+    if bindings.is_empty() {
+        return Err(IrError::invalid_sql("Unresolved dependent join binding"));
+    }
+    Ok((exprs, bindings))
 }
 
-// Lifting a predicate out of a join is sound only where every joined row survives, or where
-// it reads just the preserved input of a semi, anti, mark or single join.
-fn join_requires_domain(plan: &LogicalPlan) -> bool {
-    let LogicalPlan::Join {
-        left, right, kind, ..
-    } = plan
-    else {
-        return false;
-    };
-    match kind.non_asof_join_type() {
-        Some(JoinType::Inner | JoinType::Cross) => {
-            yields_row_per_binding(left) || yields_row_per_binding(right)
-        }
-        Some(JoinType::Left | JoinType::Right | JoinType::Full | JoinType::RightSemi) | None => {
-            has_parent_reference(plan)
-        }
-        Some(_) => {
-            yields_row_per_binding(left)
-                || has_parent_reference(right)
-                || plan.any_direct_expr(&mut has_outer)
-        }
-    }
-}
-
-impl DependentJoin {
-    #[stacksafe::stacksafe]
-    pub fn required(plan: &LogicalPlan, above_aggregate: bool) -> bool {
-        let aggregate = matches!(plan, LogicalPlan::Aggregate { .. });
-        if let LogicalPlan::Aggregate {
-            group_exprs,
-            aggr_exprs,
-            grouping_sets,
-            ..
-        } = plan
-            && (group_exprs.iter().chain(aggr_exprs).any(has_outer)
-                || (!grouping_sets.is_empty() && has_parent_reference(plan)))
-        {
-            return true;
-        }
-        if matches!(plan, LogicalPlan::Sort { exprs, .. } if exprs.iter().any(|key| has_outer(&key.expr)))
-        {
-            return true;
-        }
-        if matches!(plan, LogicalPlan::Project {exprs,..} if exprs.iter().any(has_outer)) {
-            return true;
-        }
-        if matches!(plan, LogicalPlan::Filter { input, predicate } if has_outer(predicate) && yields_row_per_binding(input))
-            || join_requires_domain(plan)
-        {
-            return true;
-        }
-        if (matches!(
-            plan,
-            LogicalPlan::Union { .. } | LogicalPlan::Window { .. } | LogicalPlan::Unnest { .. }
-        ) || (aggregate && above_aggregate))
-            && has_parent_reference(plan)
-        {
-            return true;
-        }
-        plan.children()
-            .into_iter()
-            .any(|p| Self::required(p, aggregate || above_aggregate))
-    }
-
+impl DependentJoin<'static> {
+    /// Builds an eager binding-domain eliminator (used by deep lateral lowering, correlated CTE
+    /// lifting, and direct unit tests).
     pub(crate) fn new(
         source: LogicalPlan,
         inner: &LogicalPlan,
-        rewrite: &mut Rewrite,
+        rewrite: &mut Rewrite<'_>,
     ) -> Result<Self, IrError> {
         let outer_schema = source.schema();
-        let mut exprs = Vec::new();
-        let mut bindings = Vec::new();
-        for reference in collect_bindings(inner) {
-            let Expr::OuterColumn { id, .. } = &reference else {
-                unreachable!()
-            };
-            let Some(slot) = outer_schema.index_of_id(*id) else {
-                // A LATERAL right input has its own binding at the same depth.
-                continue;
-            };
-            let expr = resolved_col_ref(&outer_schema, slot)
-                .ok_or_else(|| IrError::invalid_plan("Ambiguous dependent join binding"))?;
-            let field = expr
-                .to_named_field(&outer_schema, rewrite.fresh())?
-                .with_id(next_column_id());
-            exprs.push(expr);
-            bindings.push((reference, field));
-        }
-        if bindings.is_empty() {
-            return Err(IrError::invalid_sql("Unresolved dependent join binding"));
+        let (exprs, mut bindings) = collect_binding_spec(&outer_schema, inner)?;
+        for (_, field) in &mut bindings {
+            field.name = rewrite.fresh();
         }
         let schema = Schema::new(bindings.iter().map(|(_, f)| f.clone()).collect());
         let domain = LogicalPlan::distinct(LogicalPlan::Project {
@@ -259,10 +243,124 @@ impl DependentJoin {
             exprs,
             schema,
         });
-        Ok(Self { domain, bindings })
+        Ok(Self {
+            source: DomainSource::Eager(domain),
+            bindings,
+            bindings_named: true,
+            rebound_nested: false,
+            infallible: false,
+            guarded: true,
+        })
+    }
+
+    pub(crate) fn eliminate(
+        mut self,
+        plan: LogicalPlan,
+        rewrite: &mut Rewrite<'_>,
+    ) -> Result<Pulled, IrError> {
+        let pushed = self.push(plan, PushContext::Nested, rewrite)?;
+        Ok(Pulled {
+            plan: pushed.plan,
+            predicates: pushed.predicates,
+            unique_on_keys: false,
+            zero_on_empty: false,
+        })
+    }
+}
+
+impl<'a> DependentJoin<'a> {
+    /// Unified unnesting entry point shared by correlated subqueries and `LATERAL` joins.
+    ///
+    /// Pushes correlation top-down through `inner`, absorbing equi-correlation filters and
+    /// top-level direct predicate lifts without materializing `D = Distinct(outer)` whenever
+    /// structurally and semantically sound.
+    pub(crate) fn unnest(
+        outer: &'a mut LogicalPlan,
+        inner: LogicalPlan,
+        guard: Option<&'a Expr>,
+        ctx: PushContext,
+        rewrite: &mut Rewrite<'_>,
+    ) -> Result<Pulled, IrError> {
+        let outer_schema = outer.schema();
+        let (domain_exprs, bindings) = collect_binding_spec(&outer_schema, &inner)?;
+        let infallible = rewrite.plan_is_infallible(&inner);
+        let mut engine = Self {
+            source: DomainSource::Lazy {
+                outer,
+                guard,
+                domain_exprs,
+                domain: None,
+            },
+            bindings,
+            bindings_named: false,
+            rebound_nested: false,
+            infallible,
+            guarded: guard.is_some(),
+        };
+        let pushed = engine.push(inner, ctx, rewrite)?;
+        Ok(Pulled {
+            plan: pushed.plan,
+            predicates: pushed.predicates,
+            unique_on_keys: pushed.unique_on_keys && !engine.has_domain(),
+            zero_on_empty: pushed.zero_on_empty && !engine.has_domain(),
+        })
+    }
+
+    fn ensure_named(&mut self, rewrite: &mut Rewrite<'_>) {
+        if !self.bindings_named {
+            for (_, field) in &mut self.bindings {
+                field.name = rewrite.fresh();
+            }
+            self.bindings_named = true;
+        }
+    }
+
+    fn has_domain(&self) -> bool {
+        match &self.source {
+            DomainSource::Eager(_) => true,
+            DomainSource::Lazy { domain, .. } => domain.is_some(),
+        }
+    }
+
+    fn ensure_domain(&mut self, rewrite: &mut Rewrite<'_>) -> Result<LogicalPlan, IrError> {
+        self.ensure_named(rewrite);
+        match &mut self.source {
+            DomainSource::Eager(domain) => Ok(domain.clone()),
+            DomainSource::Lazy {
+                outer,
+                guard,
+                domain_exprs,
+                domain,
+            } => {
+                if let Some(d) = domain {
+                    return Ok(d.clone());
+                }
+                rewrite.share_outer(outer);
+                let filtered = wrap_filter((*outer).clone(), guard.cloned().into_iter().collect());
+                let schema = Schema::new(self.bindings.iter().map(|(_, f)| f.clone()).collect());
+                let built = LogicalPlan::distinct(LogicalPlan::Project {
+                    input: Box::new(filtered),
+                    exprs: domain_exprs.clone(),
+                    schema,
+                });
+                *domain = Some(built.clone());
+                Ok(built)
+            }
+        }
+    }
+
+    fn domain_predicates(&self) -> Vec<Expr> {
+        debug_assert!(self.bindings_named);
+        self.bindings
+            .iter()
+            .map(|(outer, field)| {
+                binary(outer.clone(), BinaryOp::IsNotDistinctFrom, col_ref(field))
+            })
+            .collect()
     }
 
     fn fields(&self) -> impl Iterator<Item = Field> + '_ {
+        debug_assert!(self.bindings_named);
         self.bindings.iter().map(|(_, f)| f.clone())
     }
 
@@ -271,41 +369,33 @@ impl DependentJoin {
         schema
     }
 
-    pub(crate) fn eliminate(
-        &self,
-        plan: LogicalPlan,
-        rewrite: &mut Rewrite,
-    ) -> Result<Pulled, IrError> {
-        let mut result = Pulled::plain(self.push(plan, rewrite)?);
-        result.predicates = self
-            .bindings
-            .iter()
-            .map(|(outer, field)| {
-                binary(outer.clone(), BinaryOp::IsNotDistinctFrom, col_ref(field))
-            })
-            .collect();
-        Ok(result)
-    }
-
     #[stacksafe::stacksafe]
-    fn rebind(&self, expr: Expr, scope: Scope) -> Result<Transformed<Expr>, IrError> {
+    fn rebind(
+        &mut self,
+        expr: Expr,
+        scope: Scope,
+        rewrite: &mut Rewrite<'_>,
+    ) -> Result<Transformed<Expr>, IrError> {
         transform_expr_up(expr, &mut |mut node| match &mut node {
             Expr::OuterColumn { depth, .. } if scope.reaches_boundary(*depth) => {
                 let original_depth = *depth;
                 *depth = 1;
-                let Some(field) = self
+                let Some(pos) = self
                     .bindings
                     .iter()
-                    .find_map(|(reference, f)| same_physical_expr(reference, &node).then_some(f))
+                    .position(|(reference, _)| same_physical_expr(reference, &node))
                 else {
                     if let Expr::OuterColumn { depth, .. } = &mut node {
                         *depth = original_depth;
                     }
                     return Ok(Transformed::no(node));
                 };
+                self.ensure_named(rewrite);
+                let field = &self.bindings[pos].1;
                 if scope.crossed == 0 {
                     return Ok(Transformed::yes(col_ref(field)));
                 }
+                self.rebound_nested = true;
                 Ok(Transformed::yes(Expr::OuterColumn {
                     id: field.id,
                     qualifier: field.qualifier.clone(),
@@ -318,7 +408,7 @@ impl DependentJoin {
             Expr::ScalarSubquery(q)
             | Expr::Exists { subquery: q, .. }
             | Expr::InSubquery { subquery: q, .. } => {
-                **q = self.rebind_plan(q.take(), scope.subquery())?;
+                **q = self.rebind_plan(q.take(), scope.subquery(), rewrite)?;
                 Ok(Transformed::yes(node))
             }
             _ => Ok(Transformed::no(node)),
@@ -326,19 +416,25 @@ impl DependentJoin {
     }
 
     #[stacksafe::stacksafe]
-    fn rebind_plan(&self, mut plan: LogicalPlan, scope: Scope) -> Result<LogicalPlan, IrError> {
+    fn rebind_plan(
+        &mut self,
+        mut plan: LogicalPlan,
+        scope: Scope,
+        rewrite: &mut Rewrite<'_>,
+    ) -> Result<LogicalPlan, IrError> {
         if let LogicalPlan::Join { left, right, .. } = &mut plan
             && refers_to_left(right, left)
         {
-            **left = self.rebind_plan(left.take(), scope)?;
-            **right = self.rebind_plan(right.take(), scope.lateral())?;
+            **left = self.rebind_plan(left.take(), scope, rewrite)?;
+            **right = self.rebind_plan(right.take(), scope.lateral(), rewrite)?;
         } else {
             plan = goose_ir::map_plan_children(plan, |child| {
-                self.rebind_plan(child, scope).map(Transformed::yes)
+                self.rebind_plan(child, scope, rewrite)
+                    .map(Transformed::yes)
             })?
             .data;
         }
-        Ok(transform_plan_exprs(plan, &mut |e| self.rebind(e, scope))?.data)
+        Ok(transform_plan_exprs(plan, &mut |e| self.rebind(e, scope, rewrite))?.data)
     }
 
     fn correlates(&self, plan: &LogicalPlan) -> bool {
@@ -351,36 +447,355 @@ impl DependentJoin {
 
     // Number the bindings when an operator accepts only plain equality keys. The number
     // identifies a binding with NULL components, which `=` on the components would drop.
-    fn numbered(&self, rewrite: &mut Rewrite) -> Result<(Self, Field), IrError> {
-        let mut domain = self.domain.clone();
+    fn numbered(
+        &mut self,
+        rewrite: &mut Rewrite<'_>,
+    ) -> Result<(DependentJoin<'static>, Field), IrError> {
+        let mut domain = self.ensure_domain(rewrite)?;
         let number = rewrite.identify_join_rows(&mut domain)?;
         let mut bindings = self.bindings.clone();
         bindings.push((col_ref(&number), number.clone()));
-        Ok((Self { domain, bindings }, number))
+        Ok((
+            DependentJoin {
+                source: DomainSource::Eager(domain),
+                bindings,
+                bindings_named: true,
+                rebound_nested: false,
+                infallible: false,
+                guarded: self.guarded,
+            },
+            number,
+        ))
     }
 
-    // Each operator returns its original visible columns, followed by the binding tuple.
+    /// Tries to absorb correlated predicates `corr` directly over an uncorrelated `base` plan
+    /// (with local filters `local`) without materializing `D = Distinct(outer)`.
+    ///
+    /// Handles both:
+    /// 1. Top-level direct predicate lift (`ScalarTop` / `DirectTop`), preserving non-equi
+    ///    residuals (e.g. TPC-H Q21, Sudoku `NOT EXISTS`, `GroupedMembership` `EXISTS`);
+    /// 2. Equi-correlation binding absorption (`outer_col OP inner_expr` covering all bindings),
+    ///    projecting each `inner_expr` directly as its binding field so upstream `Aggregate`,
+    ///    `Limit`, `Window`, `Project`, and `Join` operators run with zero domain CTEs.
+    fn try_absorb_base_filter(
+        &mut self,
+        base: LogicalPlan,
+        corr: &[Expr],
+        local: &[Expr],
+        ctx: PushContext,
+        rewrite: &mut Rewrite<'_>,
+    ) -> Result<Option<Pushed>, IrError> {
+        if self.has_domain() {
+            return Ok(None);
+        }
+        let allow_direct_lift = matches!(ctx, PushContext::ScalarTop | PushContext::DirectTop)
+            && !corr.iter().any(|c| c.any_expr(&mut is_subquery));
+        if allow_direct_lift {
+            let candidate = wrap_filter(base.clone(), local.to_vec());
+            let base_safe = self.infallible || rewrite.plan_is_infallible(&candidate);
+            if base_safe {
+                let schema = candidate.schema_ref();
+                let corr_infallible = self.infallible
+                    || corr
+                        .iter()
+                        .all(|c| expr_is_infallible_folded(c, &schema, true));
+                let direct_residual_safe =
+                    !self.guarded && !corr.iter().any(|c| correlation_key(c).is_some());
+                if corr_infallible || direct_residual_safe {
+                    return Ok(Some(Pushed {
+                        plan: candidate,
+                        predicates: corr.to_vec(),
+                        has_binding_cols: false,
+                        unique_on_keys: false,
+                        zero_on_empty: false,
+                    }));
+                }
+            }
+        }
+
+        if !self.infallible {
+            return Ok(None);
+        }
+        let base_schema = base.schema_ref();
+        let mut bound_inner: Vec<Option<(BinaryOp, Expr)>> = vec![None; self.bindings.len()];
+        let mut extra_local: Vec<Expr> = Vec::new();
+        for pred in corr {
+            let Some((outer_expr, op, inner_expr)) = correlation_key(pred) else {
+                return Ok(None);
+            };
+            let Some(pos) = self
+                .bindings
+                .iter()
+                .position(|(binding, _)| same_physical_expr(binding, &outer_expr))
+            else {
+                return Ok(None);
+            };
+            if !expr_is_infallible_folded(&inner_expr, &base_schema, true) {
+                return Ok(None);
+            }
+            let Ok(inner_dt) = inner_expr.data_type(&base_schema) else {
+                return Ok(None);
+            };
+            if inner_dt != self.bindings[pos].1.data_type {
+                return Ok(None);
+            }
+            if inner_expr.nullable(&base_schema)
+                && !self.bindings[pos].1.nullable
+                && self.rebound_nested
+            {
+                return Ok(None);
+            }
+            match &bound_inner[pos] {
+                None => bound_inner[pos] = Some((op, inner_expr)),
+                Some((existing_op, existing_expr)) => {
+                    if *existing_op != op {
+                        return Ok(None);
+                    }
+                    extra_local.push(binary(inner_expr, op, existing_expr.clone()));
+                }
+            }
+        }
+        if bound_inner.iter().any(Option::is_none) {
+            return Ok(None);
+        }
+
+        self.ensure_named(rewrite);
+        for ((_, field), bound) in self.bindings.iter_mut().zip(&bound_inner) {
+            let (_, inner_expr) = bound.as_ref().expect("checked all bindings covered");
+            field.nullable |= inner_expr.nullable(&base_schema);
+        }
+        let mut all_local = local.to_vec();
+        all_local.extend(extra_local);
+        let filtered = wrap_filter(base, all_local);
+        let original = filtered.schema();
+        let mut exprs: Vec<Expr> = original.fields.iter().map(col_ref).collect();
+        let mut predicates = Vec::with_capacity(self.bindings.len());
+        for ((outer_expr, field), bound) in self.bindings.iter().zip(bound_inner) {
+            let (op, inner_expr) = bound.expect("checked all bindings covered");
+            exprs.push(inner_expr);
+            predicates.push(binary(outer_expr.clone(), op, col_ref(field)));
+        }
+        let projected = LogicalPlan::Project {
+            input: Box::new(filtered),
+            exprs,
+            schema: self.extended(original),
+        };
+        Ok(Some(Pushed {
+            plan: projected,
+            predicates,
+            has_binding_cols: true,
+            unique_on_keys: false,
+            zero_on_empty: false,
+        }))
+    }
+
+    // Each operator returns its original visible columns, followed by the binding tuple
+    // (unless a top-level direct predicate lift returned `has_binding_cols = false`).
     #[stacksafe::stacksafe]
-    fn push(&self, plan: LogicalPlan, rewrite: &mut Rewrite) -> Result<LogicalPlan, IrError> {
+    fn push(
+        &mut self,
+        plan: LogicalPlan,
+        ctx: PushContext,
+        rewrite: &mut Rewrite<'_>,
+    ) -> Result<Pushed, IrError> {
         let original = plan.schema();
         if !self.correlates(&plan) {
-            return Ok(LogicalPlan::Join {
-                left: Box::new(plan),
-                right: Box::new(self.domain.clone()),
-                kind: goose_ir::JoinKind::Regular(JoinType::Cross),
-                condition: None,
-                schema: self.extended(original),
+            let domain = self.ensure_domain(rewrite)?;
+            return Ok(Pushed {
+                plan: LogicalPlan::Join {
+                    left: Box::new(plan),
+                    right: Box::new(domain),
+                    kind: goose_ir::JoinKind::Regular(JoinType::Cross),
+                    condition: None,
+                    schema: self.extended(original),
+                },
+                predicates: self.domain_predicates(),
+                has_binding_cols: true,
+                unique_on_keys: false,
+                zero_on_empty: false,
             });
         }
-        let reads_binding = plan.any_direct_expr(&mut has_outer);
-        let mut plan =
-            transform_plan_exprs(plan, &mut |expr| self.rebind(expr, Scope::default()))?.data;
+
+        // Flatten consecutive `Filter` layers (preserving inner-to-outer order) so stacked
+        // correlated filters over an uncorrelated base absorb in one step.
+        if let LogicalPlan::Filter { .. } = &plan {
+            let mut predicates_rev = Vec::new();
+            let mut cur = plan;
+            while let LogicalPlan::Filter { input, predicate } = &mut cur {
+                predicates_rev.push(predicate.take());
+                cur = input.take();
+            }
+            predicates_rev.reverse();
+            let mut conjuncts = Vec::new();
+            for p in predicates_rev {
+                let factored = factor_common_conjuncts(p)?.data;
+                conjuncts.extend(split_conjunction(factored));
+            }
+            if !self.correlates(&cur) {
+                let (corr, local): (Vec<_>, Vec<_>) =
+                    conjuncts.iter().cloned().partition(expr_reads_outer);
+                if let Some(absorbed) =
+                    self.try_absorb_base_filter(cur.clone(), &corr, &local, ctx, rewrite)?
+                {
+                    return Ok(absorbed);
+                }
+                let pred = combine_conjunction(conjuncts)
+                    .expect("correlated Filter has at least one conjunct");
+                let rebound = self.rebind(pred, Scope::default(), rewrite)?.data;
+                let child = self.push(cur, PushContext::Nested, rewrite)?;
+                return Ok(Pushed {
+                    plan: LogicalPlan::Filter {
+                        input: Box::new(child.plan),
+                        predicate: rebound,
+                    },
+                    predicates: child.predicates,
+                    has_binding_cols: true,
+                    unique_on_keys: false,
+                    zero_on_empty: false,
+                });
+            }
+            let has_corr_pred = conjuncts.iter().any(expr_reads_outer);
+            let combined = combine_conjunction(conjuncts).expect("non-empty Filter stack");
+            if !has_corr_pred {
+                let filter_safe = self.infallible
+                    || expr_is_infallible_folded(&combined, &cur.schema_ref(), true);
+                let child_ctx = if filter_safe
+                    && matches!(ctx, PushContext::ScalarTop | PushContext::DirectTop)
+                {
+                    if having_rejects_empty_group(&combined, &cur) {
+                        PushContext::EmptyDiscarded
+                    } else if global_agg_empty_defaults(&cur).is_some() {
+                        PushContext::Nested
+                    } else {
+                        ctx
+                    }
+                } else {
+                    PushContext::Nested
+                };
+                let child = self.push(cur, child_ctx, rewrite)?;
+                return Ok(Pushed {
+                    plan: LogicalPlan::Filter {
+                        input: Box::new(child.plan),
+                        predicate: combined,
+                    },
+                    predicates: child.predicates,
+                    has_binding_cols: child.has_binding_cols,
+                    unique_on_keys: child.unique_on_keys,
+                    zero_on_empty: false,
+                });
+            }
+            let rebound = self.rebind(combined, Scope::default(), rewrite)?.data;
+            let child = self.push(cur, PushContext::Nested, rewrite)?;
+            return Ok(Pushed {
+                plan: LogicalPlan::Filter {
+                    input: Box::new(child.plan),
+                    predicate: rebound,
+                },
+                predicates: child.predicates,
+                has_binding_cols: true,
+                unique_on_keys: child.unique_on_keys,
+                zero_on_empty: false,
+            });
+        }
+
+        // Inner/Cross join whose correlation lives solely in its join condition over two
+        // uncorrelated inputs is equivalent to a base Filter over that join.
+        if let LogicalPlan::Join {
+            ref left,
+            ref right,
+            kind: goose_ir::JoinKind::Regular(jt @ (JoinType::Inner | JoinType::Cross)),
+            condition: Some(_),
+            ..
+        } = plan
+            && !self.correlates(left)
+            && !self.correlates(right)
+        {
+            let mut plan = plan;
+            let LogicalPlan::Join {
+                left,
+                right,
+                condition,
+                schema,
+                ..
+            } = &mut plan
+            else {
+                unreachable!()
+            };
+            let cond = condition.take().expect("matched Some(_)");
+            let factored = factor_common_conjuncts(cond)?.data;
+            let (corr, local): (Vec<_>, Vec<_>) = split_conjunction(factored)
+                .into_iter()
+                .partition(expr_reads_outer);
+            let local_cond = combine_conjunction(local);
+            let base_kind = if jt == JoinType::Cross && local_cond.is_some() {
+                JoinType::Inner
+            } else {
+                jt
+            };
+            let base_join = LogicalPlan::Join {
+                left: Box::new(left.take()),
+                right: Box::new(right.take()),
+                kind: goose_ir::JoinKind::Regular(base_kind),
+                condition: local_cond,
+                schema: std::mem::replace(schema, Schema::empty()),
+            };
+            if let Some(absorbed) =
+                self.try_absorb_base_filter(base_join.clone(), &corr, &[], ctx, rewrite)?
+            {
+                return Ok(absorbed);
+            }
+            let rebound = self
+                .rebind(
+                    combine_conjunction(corr).expect("correlated join condition"),
+                    Scope::default(),
+                    rewrite,
+                )?
+                .data;
+            let child = self.push(base_join, PushContext::Nested, rewrite)?;
+            return Ok(Pushed {
+                plan: LogicalPlan::Filter {
+                    input: Box::new(child.plan),
+                    predicate: rebound,
+                },
+                predicates: child.predicates,
+                has_binding_cols: true,
+                unique_on_keys: false,
+                zero_on_empty: false,
+            });
+        }
+
+        let reads_binding = plan.any_direct_expr(&mut expr_reads_outer);
+        let mut plan = transform_plan_exprs(plan, &mut |expr| {
+            self.rebind(expr, Scope::default(), rewrite)
+        })?
+        .data;
         match &mut plan {
-            LogicalPlan::Filter { input, .. } | LogicalPlan::Sort { input, .. } => {
-                **input = self.push(input.take(), rewrite)?;
+            LogicalPlan::Sort { input, exprs } => {
+                let sort_safe = self.infallible
+                    || exprs
+                        .iter()
+                        .all(|s| expr_is_infallible_folded(&s.expr, &input.schema_ref(), true));
+                let child_ctx = if !reads_binding
+                    && sort_safe
+                    && matches!(ctx, PushContext::ScalarTop | PushContext::DirectTop)
+                {
+                    ctx
+                } else {
+                    PushContext::Nested
+                };
+                let child = self.push(input.take(), child_ctx, rewrite)?;
+                **input = child.plan;
+                return Ok(Pushed {
+                    plan,
+                    predicates: child.predicates,
+                    has_binding_cols: child.has_binding_cols,
+                    unique_on_keys: child.unique_on_keys,
+                    zero_on_empty: child.zero_on_empty,
+                });
             }
             LogicalPlan::Unnest { input, .. } => {
-                **input = self.push(input.take(), rewrite)?;
+                let child = self.push(input.take(), PushContext::Nested, rewrite)?;
+                **input = child.plan;
                 let schema = self.extended(original.clone());
                 let exprs = original
                     .fields
@@ -388,13 +803,29 @@ impl DependentJoin {
                     .map(col_ref)
                     .chain(self.fields().map(|f| col_ref(&f)))
                     .collect();
-                return Ok(LogicalPlan::Project {
-                    input: Box::new(plan),
-                    exprs,
-                    schema,
+                return Ok(Pushed {
+                    plan: LogicalPlan::Project {
+                        input: Box::new(plan),
+                        exprs,
+                        schema,
+                    },
+                    predicates: child.predicates,
+                    has_binding_cols: true,
+                    unique_on_keys: false,
+                    zero_on_empty: false,
                 });
             }
             LogicalPlan::Limit { input, skip, fetch } => {
+                if *fetch == Some(0) || *skip >= i64::MAX as usize {
+                    self.ensure_named(rewrite);
+                    return Ok(Pushed {
+                        plan: LogicalPlan::empty(self.extended(original)),
+                        predicates: self.domain_predicates(),
+                        has_binding_cols: true,
+                        unique_on_keys: false,
+                        zero_on_empty: false,
+                    });
+                }
                 if let LogicalPlan::Project { input: child, .. } = input.as_mut()
                     && matches!(**child, LogicalPlan::Sort { .. })
                 {
@@ -403,39 +834,115 @@ impl DependentJoin {
                         skip: *skip,
                         fetch: *fetch,
                     };
-                    return self.push(input.take(), rewrite);
+                    return self.push(input.take(), ctx, rewrite);
                 }
                 let (source, order) = if let LogicalPlan::Sort { input, exprs } = input.as_mut() {
                     for key in exprs.iter_mut() {
-                        key.expr = self.rebind(key.expr.take(), Scope::default())?.data;
+                        key.expr = self
+                            .rebind(key.expr.take(), Scope::default(), rewrite)?
+                            .data;
                     }
                     (input.take(), std::mem::take(exprs))
                 } else {
                     (input.take(), vec![])
                 };
-                let expanded = self.push(source, rewrite)?;
-                return rewrite.rank_limit(
-                    expanded,
+                let child = self.push(source, PushContext::Nested, rewrite)?;
+                let ranked = rewrite.rank_limit(
+                    child.plan,
                     self.fields().map(|f| col_ref(&f)).collect(),
                     order,
                     *skip,
                     *fetch,
-                );
+                )?;
+                return Ok(Pushed {
+                    plan: ranked,
+                    predicates: child.predicates,
+                    has_binding_cols: true,
+                    unique_on_keys: false,
+                    zero_on_empty: false,
+                });
             }
             LogicalPlan::Project {
                 input,
                 exprs,
                 schema,
             } => {
-                **input = self.push(input.take(), rewrite)?;
+                let proj_safe = self.infallible
+                    || exprs
+                        .iter()
+                        .all(|e| expr_is_infallible_folded(e, &input.schema_ref(), true));
+                let (child_ctx, passes_count) = if !reads_binding && proj_safe {
+                    if ctx == PushContext::ScalarTop && global_agg_empty_defaults(input).is_some() {
+                        if scalar_project_passes_count(exprs, input) {
+                            (PushContext::ScalarTop, true)
+                        } else if scalar_project_null_on_empty(exprs, input) {
+                            (PushContext::EmptyDiscarded, false)
+                        } else {
+                            (PushContext::Nested, false)
+                        }
+                    } else if matches!(ctx, PushContext::ScalarTop | PushContext::DirectTop) {
+                        (ctx, false)
+                    } else {
+                        (PushContext::Nested, false)
+                    }
+                } else {
+                    (PushContext::Nested, false)
+                };
+                let child = self.push(input.take(), child_ctx, rewrite)?;
+                if !child.has_binding_cols {
+                    let child_schema = child.plan.schema_ref();
+                    let mut rename = InnerColumns::new(&child_schema);
+                    let mut fields = std::mem::take(&mut schema.fields);
+                    for i in rename.required(&child.predicates)? {
+                        let e = rename.column(i)?;
+                        let f = e
+                            .to_named_field(&child_schema, rewrite.fresh())?
+                            .with_id(next_column_id());
+                        rename.replacements.insert(i, col_ref(&f));
+                        fields.push(f);
+                        exprs.push(e);
+                    }
+                    let predicates = child
+                        .predicates
+                        .into_iter()
+                        .map(|p| rename.substitute(p))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    *schema = Schema::new(fields.into_vec());
+                    **input = child.plan;
+                    return Ok(Pushed {
+                        plan,
+                        predicates,
+                        has_binding_cols: false,
+                        unique_on_keys: false,
+                        zero_on_empty: false,
+                    });
+                }
+                **input = child.plan;
                 exprs.extend(self.fields().map(|f| col_ref(&f)));
                 *schema = self.extended(original);
+                return Ok(Pushed {
+                    plan,
+                    predicates: child.predicates,
+                    has_binding_cols: true,
+                    unique_on_keys: child.unique_on_keys,
+                    zero_on_empty: passes_count && child.zero_on_empty,
+                });
             }
             LogicalPlan::Union { inputs, schema } => {
+                // Materialize `D` up front so every branch shares identical `IS NOT DISTINCT FROM`
+                // binding semantics.
+                let _ = self.ensure_domain(rewrite)?;
                 for branch in inputs {
-                    *branch = self.push(branch.take(), rewrite)?;
+                    *branch = self.push(branch.take(), PushContext::Nested, rewrite)?.plan;
                 }
                 *schema = self.extended(original);
+                return Ok(Pushed {
+                    plan,
+                    predicates: self.domain_predicates(),
+                    has_binding_cols: true,
+                    unique_on_keys: false,
+                    zero_on_empty: false,
+                });
             }
             LogicalPlan::Join {
                 left,
@@ -445,12 +952,19 @@ impl DependentJoin {
                 schema,
             } => {
                 let join_type = kind.schema_join_type();
+                let join_safe = !matches!(join_type, JoinType::Single)
+                    && (self.infallible
+                        || condition.as_ref().is_none_or(|c| {
+                            let merged = left.schema_ref().merge(&right.schema_ref());
+                            expr_is_infallible_folded(c, &merged, true)
+                        }));
                 // An uncorrelated input is the same for every binding. Carry the bindings on
                 // the other input alone unless this input has unmatched rows to pad per binding.
                 let bound_input = if refers_to_left(right, left) {
                     // A lateral input reads the bindings from the left row it is evaluated for.
-                    **right = self.rebind_plan(right.take(), Scope::default().lateral())?;
-                    Some(&mut *left)
+                    **right =
+                        self.rebind_plan(right.take(), Scope::default().lateral(), rewrite)?;
+                    Some((true, &mut *left))
                 } else if reads_binding {
                     None
                 } else if !self.correlates(right)
@@ -459,16 +973,24 @@ impl DependentJoin {
                         JoinType::Right | JoinType::Full | JoinType::RightSemi
                     )
                 {
-                    Some(&mut *left)
+                    Some((false, &mut *left))
                 } else if !self.correlates(left)
                     && matches!(kind.as_regular(), Some(JoinType::Inner | JoinType::Cross))
                 {
-                    Some(&mut *right)
+                    Some((false, &mut *right))
                 } else {
                     None
                 };
-                if let Some(input) = bound_input {
-                    **input = self.push(input.take(), rewrite)?;
+                if let Some((is_lateral, input)) = bound_input {
+                    let child_ctx = if is_lateral || !join_safe {
+                        PushContext::Nested
+                    } else if matches!(ctx, PushContext::ScalarTop | PushContext::DirectTop) {
+                        ctx
+                    } else {
+                        PushContext::Nested
+                    };
+                    let child = self.push(input.take(), child_ctx, rewrite)?;
+                    **input = child.plan;
                     let mut fields = join_type.output_columns(
                         left.schema().fields,
                         right.schema().fields,
@@ -478,16 +1000,38 @@ impl DependentJoin {
                         fields.extend(original.fields.last().cloned());
                     }
                     *schema = Schema::new(fields);
-                    return Ok(restore(plan, self.extended(original)));
+                    let out_plan = if child.has_binding_cols {
+                        restore(plan, self.extended(original))
+                    } else {
+                        plan
+                    };
+                    return Ok(Pushed {
+                        plan: out_plan,
+                        predicates: child.predicates,
+                        has_binding_cols: child.has_binding_cols,
+                        unique_on_keys: false,
+                        zero_on_empty: false,
+                    });
                 }
+                // Two-sided correlated join (or outer join with correlated condition): materialize
+                // `D` up front so both sides align on identical binding rows.
+                let _ = self.ensure_domain(rewrite)?;
                 let right_visible = right.schema();
-                let numbered = kind.is_asof().then(|| self.numbered(rewrite)).transpose()?;
-                let (domain, number) = match &numbered {
-                    Some((domain, number)) => (domain, Some(number)),
-                    None => (self, None),
-                };
-                let expanded_left = domain.push(left.take(), rewrite)?;
-                let expanded_right = domain.push(right.take(), rewrite)?;
+                let mut numbered = kind.is_asof().then(|| self.numbered(rewrite)).transpose()?;
+                let (expanded_left, expanded_right, domain_fields, number) =
+                    if let Some((domain, number)) = &mut numbered {
+                        let l = domain.push(left.take(), PushContext::Nested, rewrite)?.plan;
+                        let r = domain
+                            .push(right.take(), PushContext::Nested, rewrite)?
+                            .plan;
+                        let fields: Vec<Field> = domain.fields().collect();
+                        (l, r, fields, Some(number.clone()))
+                    } else {
+                        let l = self.push(left.take(), PushContext::Nested, rewrite)?.plan;
+                        let r = self.push(right.take(), PushContext::Nested, rewrite)?.plan;
+                        let fields: Vec<Field> = self.fields().collect();
+                        (l, r, fields, None)
+                    };
                 // Each side owns a separate copy of the binding fields. In a FULL join,
                 // an independent right row may be matched for one binding and padded for another.
                 let mut right_fields = right_visible.fields;
@@ -497,7 +1041,7 @@ impl DependentJoin {
                 // evaluates on pairs that belong to the same binding.
                 let mut conditions = Vec::new();
                 let mut output: Vec<_> = original.fields.iter().map(col_ref).collect();
-                for left_key in domain.fields() {
+                for left_key in domain_fields {
                     let mut right_key = left_key.clone().with_id(next_column_id());
                     right_key.name = rewrite.fresh();
                     let l = col_ref(&left_key);
@@ -505,7 +1049,7 @@ impl DependentJoin {
                     right_exprs.push(l.clone());
                     aliases.insert(left_key.column_id(), r.clone());
                     right_fields.push(right_key);
-                    if let Some(number) = number {
+                    if let Some(number) = &number {
                         if left_key.id == number.id {
                             conditions.push(l.eq(r));
                             continue;
@@ -556,10 +1100,16 @@ impl DependentJoin {
                     );
                 }
                 *schema = Schema::new(fields);
-                return Ok(LogicalPlan::Project {
-                    input: Box::new(plan),
-                    exprs: output,
-                    schema: self.extended(original),
+                return Ok(Pushed {
+                    plan: LogicalPlan::Project {
+                        input: Box::new(plan),
+                        exprs: output,
+                        schema: self.extended(original),
+                    },
+                    predicates: self.domain_predicates(),
+                    has_binding_cols: true,
+                    unique_on_keys: false,
+                    zero_on_empty: false,
                 });
             }
             LogicalPlan::Window {
@@ -568,7 +1118,8 @@ impl DependentJoin {
                 schema,
                 ..
             } => {
-                **input = self.push(input.take(), rewrite)?;
+                let child = self.push(input.take(), PushContext::Nested, rewrite)?;
+                **input = child.plan;
                 for window in window_exprs.iter_mut() {
                     window
                         .partition_by
@@ -577,7 +1128,13 @@ impl DependentJoin {
                 let mut fields = input.schema().fields.into_vec();
                 fields.extend_from_slice(&original.fields[original.len() - window_exprs.len()..]);
                 *schema = Schema::new(fields);
-                return Ok(restore(plan, self.extended(original)));
+                return Ok(Pushed {
+                    plan: restore(plan, self.extended(original)),
+                    predicates: child.predicates,
+                    has_binding_cols: true,
+                    unique_on_keys: false,
+                    zero_on_empty: false,
+                });
             }
             LogicalPlan::Aggregate {
                 input,
@@ -587,9 +1144,56 @@ impl DependentJoin {
                 schema,
                 default_groups,
             } => {
+                let global = group_exprs.is_empty() && grouping_sets.is_empty();
+                let can_skip_empty_restore = global
+                    && default_groups.is_empty()
+                    && (ctx == PushContext::EmptyDiscarded
+                        || (ctx == PushContext::ScalarTop && original.len() == 1));
+                let needs_domain_recovery =
+                    !default_groups.is_empty() || (global && !can_skip_empty_restore);
+                if needs_domain_recovery {
+                    // Materialize `D` before recursing so `input` filters under `D` and never
+                    // mixes `Eq`-absorbed nullable keys with `IS NOT DISTINCT FROM` recovery.
+                    let _ = self.ensure_domain(rewrite)?;
+                }
                 // Push the binding domain first so `empty_groups` shares the rebound input
                 // schema when grouping or aggregate expressions reference outer bindings.
-                **input = self.push(input.take(), rewrite)?;
+                let child = self.push(input.take(), PushContext::Nested, rewrite)?;
+                let mut absorbed_group_exprs: Option<Vec<Expr>> = None;
+                let mut child_plan = child.plan;
+                if !reads_binding
+                    && default_groups.is_empty()
+                    && let LogicalPlan::Project {
+                        input: base,
+                        exprs,
+                        schema: proj_schema,
+                    } = &mut child_plan
+                {
+                    let base_schema = base.schema_ref();
+                    let base_len = base_schema.len();
+                    let added_len = self.bindings.len();
+                    let passthrough_ok = exprs.len() == base_len + added_len
+                        && proj_schema.len() == exprs.len()
+                        && base_schema.fields.iter().enumerate().all(|(i, f)| {
+                            proj_schema.fields[i].column_id() == f.column_id()
+                                && exprs[i] == col_ref(f)
+                        })
+                        && self.bindings.iter().enumerate().all(|(j, (_, bf))| {
+                            proj_schema.fields[base_len + j].column_id() == bf.column_id()
+                        });
+                    if passthrough_ok
+                        && exprs[base_len..].iter().enumerate().all(|(idx, e)| {
+                            !group_exprs.iter().any(|g| same_physical_expr(g, e))
+                                && !exprs[base_len..base_len + idx]
+                                    .iter()
+                                    .any(|prev| same_physical_expr(prev, e))
+                        })
+                    {
+                        absorbed_group_exprs = Some(exprs.split_off(base_len));
+                        child_plan = base.take();
+                    }
+                }
+                **input = child_plan;
                 // Reuse the engine's empty-input finalization, including repeated empty
                 // grouping sets and the distinct set IDs generated by the binder.
                 let empty_groups = (!default_groups.is_empty()).then(|| LogicalPlan::Aggregate {
@@ -600,10 +1204,13 @@ impl DependentJoin {
                     aggr_exprs: aggr_exprs.clone(),
                     schema: original.clone(),
                 });
-                let global = group_exprs.is_empty() && grouping_sets.is_empty();
                 let group_count = group_exprs.len();
-                let added_len = self.fields().count();
-                group_exprs.extend(self.fields().map(|f| col_ref(&f)));
+                let added_len = self.bindings.len();
+                if let Some(binding_exprs) = absorbed_group_exprs {
+                    group_exprs.extend(binding_exprs);
+                } else {
+                    group_exprs.extend(self.fields().map(|f| col_ref(&f)));
+                }
                 for set in grouping_sets.iter_mut() {
                     set.keys.extend(group_count..group_count + added_len);
                 }
@@ -611,24 +1218,45 @@ impl DependentJoin {
                     .fields
                     .splice(group_count..group_count, self.fields());
                 if let Some(empty_groups) = empty_groups {
-                    return Ok(self.restore_grouping_sets(plan, empty_groups, original, rewrite));
+                    let restored =
+                        self.restore_grouping_sets(plan, empty_groups, original, rewrite)?;
+                    return Ok(Pushed {
+                        plan: restored,
+                        predicates: self.domain_predicates(),
+                        has_binding_cols: true,
+                        unique_on_keys: false,
+                        zero_on_empty: false,
+                    });
                 }
                 if global {
-                    let counts: Vec<_> = aggr_exprs
-                        .iter()
-                        .map(|a| {
-                            matches!(
-                                a,
-                                Expr::Aggregate {
-                                    func: AggFunc::Count | AggFunc::ApproxCountDistinct,
-                                    ..
-                                }
-                            )
-                        })
-                        .collect();
-                    return Ok(self.restore_missing_groups(plan, original, &counts, rewrite));
+                    if can_skip_empty_restore && !self.has_domain() {
+                        let zero_on_empty = ctx == PushContext::ScalarTop
+                            && aggr_exprs.first().is_some_and(is_count_like);
+                        return Ok(Pushed {
+                            plan: restore(plan, self.extended(original)),
+                            predicates: child.predicates,
+                            has_binding_cols: true,
+                            unique_on_keys: true,
+                            zero_on_empty,
+                        });
+                    }
+                    let counts: Vec<_> = aggr_exprs.iter().map(is_count_like).collect();
+                    let restored = self.restore_missing_groups(plan, original, &counts, rewrite)?;
+                    return Ok(Pushed {
+                        plan: restored,
+                        predicates: self.domain_predicates(),
+                        has_binding_cols: true,
+                        unique_on_keys: false,
+                        zero_on_empty: false,
+                    });
                 }
-                return Ok(restore(plan, self.extended(original)));
+                return Ok(Pushed {
+                    plan: restore(plan, self.extended(original)),
+                    predicates: child.predicates,
+                    has_binding_cols: true,
+                    unique_on_keys: false,
+                    zero_on_empty: false,
+                });
             }
             LogicalPlan::WithCtes { ctes, body } => {
                 if ctes.iter().any(|c| self.correlates(&c.plan)) {
@@ -636,7 +1264,15 @@ impl DependentJoin {
                         "Correlated CTE inside subquery is not supported",
                     ));
                 }
-                **body = self.push(body.take(), rewrite)?;
+                let child = self.push(body.take(), ctx, rewrite)?;
+                **body = child.plan;
+                return Ok(Pushed {
+                    plan,
+                    predicates: child.predicates,
+                    has_binding_cols: child.has_binding_cols,
+                    unique_on_keys: child.unique_on_keys,
+                    zero_on_empty: child.zero_on_empty,
+                });
             }
             _ => {
                 return Err(IrError::invalid_sql(
@@ -644,16 +1280,16 @@ impl DependentJoin {
                 ));
             }
         }
-        Ok(plan)
     }
 
     fn restore_grouping_sets(
-        &self,
+        &mut self,
         plan: LogicalPlan,
         empty_groups: LogicalPlan,
         original: Schema,
-        rewrite: &mut Rewrite,
-    ) -> LogicalPlan {
+        rewrite: &mut Rewrite<'_>,
+    ) -> Result<LogicalPlan, IrError> {
+        let domain = self.ensure_domain(rewrite)?;
         let schema = self.extended(original);
         let mut actual = restore(plan, schema.clone());
         rewrite.share_outer(&mut actual);
@@ -677,11 +1313,11 @@ impl DependentJoin {
             schema: Schema::new(fields),
         };
         let absent = LogicalPlan::Join {
-            left: Box::new(self.domain.clone()),
+            left: Box::new(domain.clone()),
             right: Box::new(seen),
             condition: combine_conjunction(conditions),
             kind: goose_ir::JoinKind::Regular(JoinType::LeftAnti),
-            schema: self.domain.schema(),
+            schema: domain.schema(),
         };
         let defaults = LogicalPlan::Join {
             left: Box::new(empty_groups),
@@ -690,19 +1326,20 @@ impl DependentJoin {
             kind: goose_ir::JoinKind::Regular(JoinType::Cross),
             schema: schema.clone(),
         };
-        LogicalPlan::Union {
+        Ok(LogicalPlan::Union {
             inputs: vec![actual, defaults],
             schema,
-        }
+        })
     }
 
     fn restore_missing_groups(
-        &self,
+        &mut self,
         plan: LogicalPlan,
         original: Schema,
         counts: &[bool],
-        rewrite: &mut Rewrite,
-    ) -> LogicalPlan {
+        rewrite: &mut Rewrite<'_>,
+    ) -> Result<LogicalPlan, IrError> {
+        let domain = self.ensure_domain(rewrite)?;
         let mut left_fields = Vec::new();
         let mut left_exprs = Vec::new();
         let mut keys = Vec::new();
@@ -719,7 +1356,7 @@ impl DependentJoin {
         }
         let left_schema = Schema::new(left_fields);
         let left = LogicalPlan::Project {
-            input: Box::new(self.domain.clone()),
+            input: Box::new(domain),
             exprs: left_exprs,
             schema: left_schema.clone(),
         };
@@ -752,314 +1389,10 @@ impl DependentJoin {
             })
             .collect();
         exprs.extend(left_schema.fields.iter().map(col_ref));
-        LogicalPlan::Project {
+        Ok(LogicalPlan::Project {
             input: Box::new(joined),
             exprs,
             schema: self.extended(original),
-        }
-    }
-}
-
-/// Returns `true` when `plan` has a non-equality correlation predicate below an `Aggregate` or
-/// `Limit`, requiring distinct outer bindings (`DependentJoin`) to group or partition per binding.
-#[stacksafe::stacksafe]
-fn needs_binding_domain(plan: &LogicalPlan, per_binding: bool) -> bool {
-    let per_binding = per_binding
-        || matches!(
-            plan,
-            LogicalPlan::Aggregate { .. } | LogicalPlan::Limit { .. }
-        );
-    if per_binding {
-        let needs = |predicate: &Expr, factor: bool| {
-            let factored;
-            let expr = if factor {
-                factored =
-                    crate::rules::predicate_pushdown::factor_common_conjuncts(predicate.clone())
-                        .map(|t| t.data)
-                        .unwrap_or_else(|_| predicate.clone());
-                &factored
-            } else {
-                predicate
-            };
-            goose_ir::split_conjunction_ref(expr)
-                .into_iter()
-                .any(|p| has_outer(p) && correlation_key(p).is_none())
-        };
-        match plan {
-            LogicalPlan::Filter { predicate, .. } if needs(predicate, true) => return true,
-            LogicalPlan::Join {
-                kind, condition, ..
-            } if condition.as_ref().is_some_and(|c| needs(c, false))
-                || kind.as_mark_in().is_some_and(|s| {
-                    (has_outer(&s.left_expr) || has_outer(&s.right_expr))
-                        && correlation_key(&s.left_expr.clone().eq(s.right_expr.clone())).is_none()
-                }) =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    plan.children()
-        .into_iter()
-        .any(|p| needs_binding_domain(p, per_binding))
-}
-
-/// Returns `true` when `plan` contains any equality correlation key that
-/// `split_correlation_predicates_in` would separate from residual predicates.
-#[stacksafe::stacksafe]
-fn has_any_correlation_key(plan: &LogicalPlan) -> bool {
-    let predicate_has_key = |predicate: &Expr| {
-        let factored = crate::rules::predicate_pushdown::factor_common_conjuncts(predicate.clone())
-            .map(|t| t.data)
-            .unwrap_or_else(|_| predicate.clone());
-        goose_ir::split_conjunction_ref(&factored)
-            .into_iter()
-            .any(|c| correlation_key(c).is_some())
-    };
-    let direct = match plan {
-        LogicalPlan::Filter { predicate, .. } => predicate_has_key(predicate),
-        LogicalPlan::Join {
-            condition: Some(cond),
-            ..
-        } => predicate_has_key(cond),
-        _ => false,
-    };
-    direct || plan.children().into_iter().any(has_any_correlation_key)
-}
-
-/// Returns `true` when `plan` is a correlated equality filter over an uncorrelated single-table
-/// grouped `SUM` subquery (the `EXISTS` mirror of `is_plain_grouped_sum_in_subquery`), so bare
-/// `JOIN` outer inputs keep `LeftSemi` unwrapped for `GroupedMembership` fusion.
-fn is_plain_grouped_sum_correlated_exists(mut plan: &LogicalPlan) -> bool {
-    while let LogicalPlan::Project { input, exprs, .. } = plan {
-        if exprs.iter().any(|e| !e.is_infallible()) {
-            return false;
-        }
-        plan = input;
-    }
-    let LogicalPlan::Filter { input, predicate } = plan else {
-        return false;
-    };
-    if has_parent_reference(input) {
-        return false;
-    }
-    let source = input.schema_ref();
-    if !crate::algebra::expr_is_infallible_folded(predicate, &source, true) {
-        return false;
-    }
-    let factored = crate::rules::predicate_pushdown::factor_common_conjuncts(predicate.clone())
-        .map(|t| t.data)
-        .unwrap_or_else(|_| predicate.clone());
-    if !goose_ir::split_conjunction_ref(&factored)
-        .into_iter()
-        .all(|c| correlation_key(c).is_some())
-    {
-        return false;
-    }
-    crate::rules::subquery::attach::is_plain_grouped_sum_in_subquery(input)
-}
-
-/// Returns `true` when direct predicate lifting (`Rewrite::pull`) cannot introduce out-of-domain
-/// evaluation errors for `plan`.
-///
-/// Compared with strict `plan_is_infallible_subquery_mut`, a correlated non-equi `Filter`
-/// conjunct that sits outside any `Aggregate`/`Limit`/`Window` and in a subquery with no
-/// equi-correlation keys (`under_key_consumer == false`) is lifted directly into the outer join's
-/// residual filter, so it only runs on active `(outer, inner)` pairs in original conjunct order.
-#[stacksafe::stacksafe]
-fn correlated_subquery_is_direct_lift_safe(
-    plan: &LogicalPlan,
-    under_key_consumer: bool,
-    scope: &mut crate::algebra::Scope,
-) -> bool {
-    if plan_is_infallible_subquery_mut(plan, scope) {
-        return true;
-    }
-    if under_key_consumer {
-        return false;
-    }
-    match plan {
-        LogicalPlan::WithCtes { ctes, body } => {
-            let mut undo = Vec::with_capacity(ctes.len());
-            let mut safe = true;
-            for def in ctes {
-                let prev = scope.remove(&def.id);
-                undo.push((def.id, prev));
-                let def_safe = plan_is_infallible_subquery_mut(&def.plan, scope);
-                safe &= def_safe;
-                if def_safe {
-                    scope.insert(
-                        def.id,
-                        goose_ir::properties::LogicalProperties {
-                            infallible: true,
-                            schema: Some(std::sync::Arc::new(def.plan.schema())),
-                            ..goose_ir::properties::LogicalProperties::default()
-                        },
-                    );
-                }
-            }
-            let body_safe = safe && correlated_subquery_is_direct_lift_safe(body, false, scope);
-            crate::algebra::restore_scope(scope, undo);
-            body_safe
-        }
-        LogicalPlan::Filter { input, predicate } => {
-            let source = input.schema_ref();
-            let factored =
-                crate::rules::predicate_pushdown::factor_common_conjuncts(predicate.clone())
-                    .map(|t| t.data)
-                    .unwrap_or_else(|_| predicate.clone());
-            let local_safe = goose_ir::split_conjunction_ref(&factored)
-                .into_iter()
-                .all(|c| {
-                    has_outer(c)
-                        || crate::algebra::expr_with_subqueries_infallible(c, &source, scope)
-                });
-            local_safe && correlated_subquery_is_direct_lift_safe(input, false, scope)
-        }
-        LogicalPlan::Project { input, exprs, .. } => {
-            let source = input.schema_ref();
-            exprs
-                .iter()
-                .all(|e| crate::algebra::expr_is_infallible_folded(e, &source, true))
-                && correlated_subquery_is_direct_lift_safe(input, false, scope)
-        }
-        LogicalPlan::Sort { input, exprs } => {
-            let source = input.schema_ref();
-            exprs
-                .iter()
-                .all(|s| crate::algebra::expr_is_infallible_folded(&s.expr, &source, true))
-                && correlated_subquery_is_direct_lift_safe(input, false, scope)
-        }
-        LogicalPlan::Join {
-            left,
-            right,
-            condition,
-            schema,
-            kind: goose_ir::JoinKind::Regular(join_type),
-        } if !matches!(join_type, JoinType::Single) => {
-            let ls = left.schema_ref();
-            let rs = right.schema_ref();
-            let cond_ok = condition.as_ref().is_none_or(|c| {
-                crate::algebra::infallibility::join_exprs_safe_with_output(
-                    &ls,
-                    &rs,
-                    Some(schema),
-                    Some(c),
-                ) || crate::algebra::expr_is_infallible_folded(c, &ls.merge(&rs), true)
-            });
-            cond_ok
-                && correlated_subquery_is_direct_lift_safe(left, false, scope)
-                && correlated_subquery_is_direct_lift_safe(right, false, scope)
-        }
-        _ => false,
-    }
-}
-
-impl Rewrite {
-    /// Decorrelates `inner` against `outer`, routing guarded-fallible, non-equi-grouped, and
-    /// structurally dependent subqueries through `DependentJoin` while keeping direct-lift-safe
-    /// subqueries on predicate lifting.
-    pub(crate) fn pull_for_outer(
-        &mut self,
-        outer: &mut LogicalPlan,
-        inner: LogicalPlan,
-        guard: Option<&Expr>,
-        outputs: Option<Vec<&Expr>>,
-    ) -> Result<Pulled, IrError> {
-        let skip_grouped_sum = guard.is_none()
-            && !matches!(outer, LogicalPlan::Filter { .. })
-            && is_plain_grouped_sum_correlated_exists(&inner);
-        let under_key_consumer = guard.is_some() || has_any_correlation_key(&inner);
-        let needs_dependent = DependentJoin::required(&inner, false)
-            || needs_binding_domain(&inner, false)
-            || (!skip_grouped_sum
-                && !correlated_subquery_is_direct_lift_safe(
-                    &inner,
-                    under_key_consumer,
-                    &mut self.safe_ctes,
-                ));
-        if needs_dependent {
-            self.share_outer(outer);
-            let source = wrap_filter(outer.clone(), guard.cloned().into_iter().collect());
-            return DependentJoin::new(source, &inner, self)?.eliminate(inner, self);
-        }
-        self.pull(inner, outputs)
-    }
-
-    /// Builds the 0-column, at-most-1-row Domain Gate:
-    /// `Limit(1, Project([], Filter(guard, outer)))` (or `Limit(1, Project([], outer))`).
-    ///
-    /// Emits 1 empty row when at least one active outer row satisfies `guard` (or `outer` is
-    /// non-empty), and 0 rows otherwise.
-    pub(crate) fn build_domain_gate(
-        &mut self,
-        outer: &mut LogicalPlan,
-        guard: Option<&Expr>,
-    ) -> LogicalPlan {
-        self.share_outer(outer);
-        let active = match guard {
-            Some(mask) => wrap_filter(outer.clone(), vec![mask.clone()]),
-            None => outer.clone(),
-        };
-        LogicalPlan::Limit {
-            input: Box::new(LogicalPlan::Project {
-                input: Box::new(active),
-                exprs: Vec::new(),
-                schema: Schema::empty(),
-            }),
-            skip: 0,
-            fetch: Some(1),
-        }
-    }
-
-    /// Gates an uncorrelated multi-row subquery plan (`IN`, quantified comparison, or volatile
-    /// shared source) by a 0-column 1-row Domain Gate via keyless `LeftSemi(_, gate)`.
-    ///
-    /// When `gate` produces 0 rows, execution short-circuits before evaluating `inner`; when
-    /// `gate` produces 1 row, `inner` runs normally and keeps its own empty-join short-circuiting.
-    pub(crate) fn gate_plan_with_domain(
-        &mut self,
-        inner: LogicalPlan,
-        mut gate: LogicalPlan,
-    ) -> LogicalPlan {
-        let semi = |node: LogicalPlan, g: LogicalPlan| {
-            let schema = node.schema();
-            LogicalPlan::Join {
-                left: Box::new(node),
-                right: Box::new(g),
-                kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
-                condition: None,
-                schema,
-            }
-        };
-        let mut has_internal_join = false;
-        let _ = inner.try_visit(&mut |p| {
-            if matches!(p, LogicalPlan::Join { .. }) {
-                has_internal_join = true;
-                return Err(());
-            }
-            Ok(())
-        });
-        if !has_internal_join {
-            return semi(inner, gate);
-        }
-        self.share_outer(&mut gate);
-        let gated = transform_plan_up_infallible(inner, &mut |node| {
-            if matches!(
-                node,
-                LogicalPlan::TableScan(_)
-                    | LogicalPlan::CteRef { .. }
-                    | LogicalPlan::Values { .. }
-                    | LogicalPlan::Aggregate { .. }
-                    | LogicalPlan::Window { .. }
-                    | LogicalPlan::Unnest { .. }
-            ) {
-                return Transformed::yes(semi(node, gate.clone()));
-            }
-            Transformed::no(node)
         })
-        .data;
-        semi(gated, gate)
     }
 }

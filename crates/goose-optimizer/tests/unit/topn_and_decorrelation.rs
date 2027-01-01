@@ -269,4 +269,36 @@ fn values_sum_overflow_guards_domain_while_infallible_sum_skips_guard() {
         !dec_tree.contains("WithCtes"),
         "Values SUM(Decimal(12,2)) is infallible and must skip DependentJoin domain CTE:\n{dec_tree}"
     );
+
+    let bounded_i64 = make_values(
+        DataType::Int64,
+        vec![
+            vec![ScalarValue::Int64(1), ScalarValue::Int64(100)],
+            vec![ScalarValue::Int64(2), ScalarValue::Int64(200)],
+        ],
+    );
+    let bounded_i64_tree =
+        decorrelate(correlated_sum_subquery_plan(bounded_i64, false)).display_tree();
+    assert!(
+        !bounded_i64_tree.contains("WithCtes"),
+        "bounded Values SUM(Int64) certified by sum_bounds must skip DependentJoin domain CTE:\n{bounded_i64_tree}"
+    );
+
+    let limited_i32_scan = LogicalPlan::Limit {
+        input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+            "fact",
+            Schema::new(vec![
+                Field::new("k", DataType::Int64, false).with_id(next_column_id()),
+                Field::new("v", DataType::Int32, false).with_id(next_column_id()),
+            ]),
+        ))),
+        skip: 0,
+        fetch: Some(100),
+    };
+    let limited_i32_tree =
+        decorrelate(correlated_sum_subquery_plan(limited_i32_scan, false)).display_tree();
+    assert!(
+        !limited_i32_tree.contains("WithCtes"),
+        "Limit(100) TableScan SUM(Int32) certified by sum_bounds must skip DependentJoin domain CTE:\n{limited_i32_tree}"
+    );
 }

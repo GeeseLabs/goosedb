@@ -45,8 +45,6 @@ use goose_ir::unary;
 
 use crate::algebra::Scope;
 use crate::algebra::expr_is_infallible_folded;
-use crate::algebra::expr_with_subqueries_infallible;
-use crate::algebra::plan_is_infallible_subquery_mut;
 use crate::rules::constant_folding::fold_expr;
 use crate::rules::inline_cte::topo_sort_ctes;
 use crate::rules::subquery::Kind;
@@ -274,7 +272,7 @@ fn simplify_case(mut node: Expr) -> Result<Transformed<Expr>, IrError> {
     })
 }
 
-impl Rewrite {
+impl Rewrite<'_> {
     pub(crate) fn lift_filter_conjunct(
         &mut self,
         mut base: LogicalPlan,
@@ -307,13 +305,12 @@ impl Rewrite {
 
     #[stacksafe::stacksafe]
     fn expr_is_subquery_infallible(&mut self, expr: &Expr, schema: &Schema) -> bool {
-        if expr_with_subqueries_infallible(expr, schema, &mut self.safe_ctes) {
+        if self.expr_with_subqueries_infallible(expr, schema) {
             return true;
         }
         match expr {
             Expr::ScalarSubquery(sub) => {
-                is_at_most_one_row_in_scope(sub, &self.safe_ctes)
-                    && plan_is_infallible_subquery_mut(sub, &mut self.safe_ctes)
+                is_at_most_one_row_in_scope(sub, &self.safe_ctes) && self.plan_is_infallible(sub)
             }
             Expr::Case {
                 operand,
@@ -624,7 +621,7 @@ impl Rewrite {
                     cte.plan = plan;
                     let max_rows =
                         is_at_most_one_row_in_scope(&cte.plan, &self.safe_ctes).then_some(1);
-                    if plan_is_infallible_subquery_mut(&cte.plan, &mut self.safe_ctes) {
+                    if self.plan_is_infallible(&cte.plan) {
                         mark_cte_safe(&mut self.safe_ctes, cte.id, cte.plan.schema(), max_rows);
                     } else if max_rows.is_some() {
                         self.safe_ctes.insert(
