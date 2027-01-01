@@ -702,7 +702,7 @@ pub mod operators {
             pub use crate::operators::hash_join::build::*;
         }
         pub mod filter {
-            pub use crate::operators::hash_join::filter::advisory::*;
+            pub use crate::operators::hash_join::advisory::*;
             pub use crate::operators::hash_join::filter::*;
         }
         pub mod lookup {

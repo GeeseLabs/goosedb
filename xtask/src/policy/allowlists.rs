@@ -307,7 +307,6 @@ pub const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
         0,
     ),
     ("crates/goose-exec/src/operators/limit.rs", 1, 0, 0),
-    ("crates/goose-exec/src/operators/not_in.rs", 1, 0, 0),
     ("crates/goose-exec/src/operators/project.rs", 1, 0, 0),
     ("crates/goose-exec/src/operators/sort/heap_topn.rs", 1, 0, 0),
     (
