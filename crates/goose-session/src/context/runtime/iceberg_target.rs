@@ -123,7 +123,11 @@ impl SessionContext {
             return Ok(None);
         }
         let credentials = self.mount_credentials(mount, &mount.source)?;
-        let catalog = S3CasCatalogAdapter::open(&mount.source, credentials.clone())?;
+        let catalog = S3CasCatalogAdapter::open_for_global(
+            self.global_context(),
+            &mount.source,
+            credentials.clone(),
+        )?;
         for id in mounted.read_table_ids() {
             let Some(loaded) = catalog.load_table(&id.namespace, &id.name)? else {
                 continue;
@@ -289,8 +293,12 @@ impl SessionContext {
                     let Some(entry) = self.load_iceberg_catalog_entry(&mounted).map_err(io)? else {
                         let credentials =
                             self.mount_credentials(mount, &mount.source).map_err(io)?;
-                        let catalog =
-                            S3CasCatalogAdapter::open(&mount.source, credentials).map_err(io)?;
+                        let catalog = S3CasCatalogAdapter::open_for_global(
+                            self.global_context(),
+                            &mount.source,
+                            credentials,
+                        )
+                        .map_err(io)?;
                         for id in mounted.read_table_ids() {
                             if let Some(CatalogTableEntry::Generic(loaded)) = catalog
                                 .load_table_entry(&id.namespace, &id.name)

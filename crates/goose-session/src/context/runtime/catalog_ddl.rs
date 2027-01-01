@@ -446,7 +446,13 @@ impl SessionContext {
         if mount.kind == MountKind::Iceberg
             && let Ok(catalog) = self
                 .mount_credentials(mount, &mount.source)
-                .and_then(|creds| S3CasCatalogAdapter::open(&mount.source, creds))
+                .and_then(|creds| {
+                    S3CasCatalogAdapter::open_for_global(
+                        self.global_context(),
+                        &mount.source,
+                        creds,
+                    )
+                })
             && mounted.read_table_ids().into_iter().any(|id| {
                 catalog
                     .discover(&id.namespace, &id.name)
@@ -490,8 +496,12 @@ impl SessionContext {
                     let credentials = self
                         .mount_credentials(mounted.mount, &mounted.mount.source)
                         .map_err(DataFrameError::from_io)?;
-                    let catalog = S3CasCatalogAdapter::open(&mounted.mount.source, credentials)
-                        .map_err(DataFrameError::from_io)?;
+                    let catalog = S3CasCatalogAdapter::open_for_global(
+                        self.global_context(),
+                        &mounted.mount.source,
+                        credentials,
+                    )
+                    .map_err(DataFrameError::from_io)?;
                     let mut loaded = None;
                     for id in mounted.read_table_ids() {
                         if let Some(found) = catalog

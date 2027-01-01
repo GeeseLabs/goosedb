@@ -140,7 +140,8 @@ pub(crate) fn table_format_and_read_only(
             );
             ctx.mount_credentials(mount, &mount.source)
                 .and_then(|creds| {
-                    goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                    goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open_for_global(
+                        ctx.global_context(),
                         &mount.source,
                         creds,
                     )
@@ -321,7 +322,8 @@ pub(crate) fn table_properties_rows(
             ))) = ctx
                 .mount_credentials(mount, &mount.source)
                 .and_then(|creds| {
-                    goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                    goose_lakehouse::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open_for_global(
+                        ctx.global_context(),
                         &mount.source,
                         creds,
                     )
