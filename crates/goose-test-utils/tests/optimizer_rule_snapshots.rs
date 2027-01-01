@@ -2692,13 +2692,33 @@ fn rule_min_max_length_fold() {
                 expect_fired: true,
             },
             RuleCase {
+                name: "positive_standalone_count_and_numeric_min_max",
+                sql: "SELECT COUNT(*), COUNT(id), MIN(id), MAX(id) FROM pages",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_mixed_count_length_and_numeric_fold",
+                sql: "SELECT COUNT(*), COUNT(url), MIN(LENGTH(url)), MAX(OCTET_LENGTH(url)), MIN(id), MAX(id) FROM pages",
+                expect_fired: true,
+            },
+            RuleCase {
                 name: "positive_filtered_partition_bound_voting_max",
                 sql: "SELECT MAX(LENGTH(url)), MAX(OCTET_LENGTH(url)) FROM pages WHERE id >= 2",
                 expect_fired: true,
             },
             RuleCase {
+                name: "positive_filtered_numeric_partition_bound_voting",
+                sql: "SELECT MAX(id) FROM pages WHERE id >= 2",
+                expect_fired: true,
+            },
+            RuleCase {
                 name: "negative_partial_bound_blocks_min_fold",
                 sql: "SELECT MIN(LENGTH(url)) FROM pages WHERE id >= 2",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_partial_bound_blocks_numeric_min_fold",
+                sql: "SELECT MIN(id) FROM pages WHERE id >= 2",
                 expect_fired: false,
             },
             RuleCase {

@@ -1,10 +1,23 @@
 ---
 source: crates/goose-test-utils/tests/optimizer_rule_snapshots.rs
+assertion_line: 492
 ---
 == positive_unfiltered_exact_length_fold
 SELECT MIN(LENGTH(url)), MAX(LENGTH(url)), MIN(OCTET_LENGTH(url)), MAX(OCTET_LENGTH(url)), COUNT(*) FROM pages
 ---- optimized
 Values: 1 rows, schema=[MIN(LENGTH(url)): Int32, MAX(LENGTH(url)): Int32, MIN(OCTET_LENGTH(url)): Int32, MAX(OCTET_LENGTH(url)): Int32, COUNT(*): Int64]
+
+
+== positive_standalone_count_and_numeric_min_max
+SELECT COUNT(*), COUNT(id), MIN(id), MAX(id) FROM pages
+---- optimized
+Values: 1 rows, schema=[COUNT(*): Int64, COUNT(id): Int64, MIN(id): Int32, MAX(id): Int32]
+
+
+== positive_mixed_count_length_and_numeric_fold
+SELECT COUNT(*), COUNT(url), MIN(LENGTH(url)), MAX(OCTET_LENGTH(url)), MIN(id), MAX(id) FROM pages
+---- optimized
+Values: 1 rows, schema=[COUNT(*): Int64, COUNT(url): Int64, MIN(LENGTH(url)): Int32, MAX(OCTET_LENGTH(url)): Int32, MIN(id): Int32, MAX(id): Int32]
 
 
 == positive_filtered_partition_bound_voting_max
@@ -13,12 +26,26 @@ SELECT MAX(LENGTH(url)), MAX(OCTET_LENGTH(url)) FROM pages WHERE id >= 2
 Values: 1 rows, schema=[MAX(LENGTH(url)): Int32, MAX(OCTET_LENGTH(url)): Int32]
 
 
+== positive_filtered_numeric_partition_bound_voting
+SELECT MAX(id) FROM pages WHERE id >= 2
+---- optimized
+Values: 1 rows, schema=[MAX(id): Int32]
+
+
 == negative_partial_bound_blocks_min_fold
 SELECT MIN(LENGTH(url)) FROM pages WHERE id >= 2
 ---- optimized
 Aggregate: groupBy=[[]], aggr=[[MIN(LENGTH(url))]]
 └─ Filter: (id >= 2)
    └─ TableScan: pages projection=[*], filters=[(id >= 2)]
+
+
+== negative_partial_bound_blocks_numeric_min_fold
+SELECT MIN(id) FROM pages WHERE id >= 2
+---- optimized
+Aggregate: groupBy=[[]], aggr=[[MIN(id)]]
+└─ Filter: (id >= 2)
+   └─ TableScan: pages projection=[id], filters=[(id >= 2)]
 
 
 == negative_mixed_avg_stays_scan

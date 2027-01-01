@@ -1,5 +1,6 @@
 ---
 source: crates/goose-test-utils/tests/optimizer_rule_snapshots.rs
+assertion_line: 492
 ---
 == positive_limit_pushes_into_unfiltered_table_scan
 SELECT k, qty
@@ -18,8 +19,7 @@ LIMIT 3
 Project: [k, COALESCE(qty, 0) AS qty_nz]
 └─ Limit: skip=0, fetch=Some(3)
    └─ Sort: [qty DESC NULLS LAST, k ASC NULLS LAST]
-      └─ Project: [k, qty]
-         └─ TableScan: fact projection=[k, qty]
+      └─ TableScan: fact projection=[k, qty]
 
 
 == positive_ordered_limit_bounds_union_all_branches
@@ -86,5 +86,4 @@ LIMIT 2
 Limit: skip=0, fetch=Some(2)
 └─ Project: [k, (100 % qty) AS rem]
    └─ Sort: [qty DESC NULLS LAST, k ASC NULLS LAST]
-      └─ Project: [k, qty]
-         └─ TableScan: fact projection=[k, qty]
+      └─ TableScan: fact projection=[k, qty]
