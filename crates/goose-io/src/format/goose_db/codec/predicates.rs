@@ -69,6 +69,7 @@ use crate::goose_db::codec::decode::DecodedPageOffsetsExt as _;
 use crate::goose_db::codec::decode::SharedDict;
 use crate::goose_db::codec::decode::bitmap_from_validity_mask;
 use crate::goose_db::codec::decode::decode_dict_codes;
+use crate::goose_db::codec::decode::decode_dict_rle_codes;
 use crate::goose_db::codec::decode::decode_dict_sub_column_page;
 use crate::goose_db::codec::decode::decode_null_header;
 use crate::goose_db::codec::decode::decode_page;
@@ -78,6 +79,7 @@ use crate::goose_db::codec::decode::decode_utf8_fsst_to_vector;
 use crate::goose_db::codec::decode::int_like_kind;
 use crate::goose_db::codec::decode::materialize_dict_vector;
 use crate::goose_db::codec::decode::select_dict_codes;
+use crate::goose_db::codec::decode::select_dict_rle_codes;
 use crate::goose_db::codec::decode::selection_from_words;
 use crate::goose_db::codec::encode::bit_slice;
 use crate::goose_db::codec::schema::FormatResultExt as _;
@@ -490,23 +492,38 @@ pub fn eval_page_predicates(
         }
     }
 
-    if encoding == PageEncoding::DictBitPack
+    if matches!(encoding, PageEncoding::DictBitPack | PageEncoding::DictRle)
         && let (Some(dict_vec), Some(mask)) = (ctx.dict, dict_match_mask)
     {
         let (nulls, body_start, all_null) = decode_null_header(raw, num_rows)?;
         if !all_null {
             let body = &raw[body_start..];
-            let sel = select_dict_codes(
-                body,
-                num_rows,
-                dict_vec.len(),
-                mask,
-                nulls.as_ref(),
-                initial_active,
-                &mut scratch.tmp_u64,
-            )?;
+            let sel = if encoding == PageEncoding::DictRle {
+                select_dict_rle_codes(
+                    body,
+                    num_rows,
+                    dict_vec.len(),
+                    mask,
+                    nulls.as_ref(),
+                    initial_active,
+                )?
+            } else {
+                select_dict_codes(
+                    body,
+                    num_rows,
+                    dict_vec.len(),
+                    mask,
+                    nulls.as_ref(),
+                    initial_active,
+                    &mut scratch.tmp_u64,
+                )?
+            };
             let vec = if need_output_vector && sel.active_count() > 0 {
-                let indices = decode_dict_codes(body, num_rows, dict_vec.len())?;
+                let indices = if encoding == PageEncoding::DictRle {
+                    decode_dict_rle_codes(body, num_rows, dict_vec.len())?
+                } else {
+                    decode_dict_codes(body, num_rows, dict_vec.len())?
+                };
                 Some(materialize_dict_vector(dict_vec, indices, nulls, false))
             } else {
                 None
@@ -576,19 +593,35 @@ pub(crate) fn eval_dict_sub_column_predicates(
     }
     if let Some(mask) = eval.dict_match_mask {
         let body = &raw[body_start..];
+        let is_rle = entry.encoding() == PageEncoding::DictRle;
         if !eval.need_output_vector {
-            let sel = select_dict_codes(
-                body,
-                num_rows,
-                dict.len(),
-                mask,
-                nulls.as_ref(),
-                eval.initial_active,
-                &mut scratch.tmp_u64,
-            )?;
+            let sel = if is_rle {
+                select_dict_rle_codes(
+                    body,
+                    num_rows,
+                    dict.len(),
+                    mask,
+                    nulls.as_ref(),
+                    eval.initial_active,
+                )?
+            } else {
+                select_dict_codes(
+                    body,
+                    num_rows,
+                    dict.len(),
+                    mask,
+                    nulls.as_ref(),
+                    eval.initial_active,
+                    &mut scratch.tmp_u64,
+                )?
+            };
             return Ok((sel, None));
         }
-        let codes = decode_dict_codes(body, num_rows, dict.len())?;
+        let codes = if is_rle {
+            decode_dict_rle_codes(body, num_rows, dict.len())?
+        } else {
+            decode_dict_codes(body, num_rows, dict.len())?
+        };
         let active_bits = eval.initial_active.and_then(SelectivityVector::bitmap);
         let sel = selection_from_words(select_unpacked_dict_codes_words(
             codes.as_slice(),

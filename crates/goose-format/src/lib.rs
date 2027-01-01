@@ -12,13 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Portable metadata, container framing, and column encodings for native `.goose` files.
+//! Portable metadata, container framing, and column encodings for native `.goose` files
+//! (`FILE_VERSION = 1`, magic `GOOSEDB1`).
+//!
+//! This crate intentionally maintains **zero internal `goose-*` dependencies** so the binary
+//! container format, `rkyv` `FooterEnvelope::V1` framing, `PGI1` page indexes, `GOF1` split
+//! offsets / nested child page spans, `goose.nested_tree.v1` column trees, and algebraic SIMD
+//! page codecs (`PforFastLanes1024`, `AlpFloat`, `DictBitPack`, `DictRle`, `Fsst`,
+//! `VariantShredded`) remain decoupled from engine IR, Arrow, and object-store I/O.
+//!
+//! For the complete byte-accurate wire specification—including `FileHeader` / `FileTrailer`
+//! fail-closed validation order, `FooterEnvelope` evolution contract, `StripeBatch`, `PGI1`,
+//! `GOF1`, `NullHeader`, sidecars (`DICT_ENTRIES_ZSTD`, `DICT_ENTRIES_FSST`, `FsstTable`),
+//! all `PageEncoding` values (`0..=13`), and `FILE_INCOMPAT_NESTED_TYPES`—see
+//! `docs/architecture/goose-format-spec.md` (and `docs/zh/architecture/goose-format-spec.md`).
 
 pub mod catalog;
 pub mod encoding;
 pub mod file;
 pub mod fsst;
 pub mod length_stats;
+pub mod nested_tree;
 pub mod paged;
 pub mod pruning;
 pub mod schema;
@@ -34,6 +48,10 @@ pub use length_stats::LENGTH_RANGE_PAYLOAD_BYTES;
 pub use length_stats::LENGTH_STATS_EXTENSION_KEY;
 pub use length_stats::LengthRange;
 pub use length_stats::MergedLengthStats;
+pub use nested_tree::ChildPageSpans;
+pub use nested_tree::NESTED_TREE_EXTENSION_KEY;
+pub use nested_tree::NestedTree;
+pub use nested_tree::OFFSETS_FLAG_CHILD_SPANS;
 
 pub const MAGIC: &[u8; 8] = b"GOOSEDB1";
 

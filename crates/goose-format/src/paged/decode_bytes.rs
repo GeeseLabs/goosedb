@@ -20,9 +20,13 @@ use std::borrow::Cow;
 use exn::Result;
 
 use crate::FormatError;
+use crate::fsst::FsstTable;
 use crate::paged::BitSlice;
 use crate::paged::ByteViewSink;
+use crate::paged::DICT_ENTRIES_FSST;
 use crate::paged::DICT_ENTRIES_ZSTD;
+use crate::paged::DICT_HEADER_COUNT_MASK;
+use crate::paged::DICT_HEADER_RESERVED_MASK;
 use crate::paged::INLINE_VIEW_MAX;
 use crate::paged::MAX_DICT_CARD;
 use crate::paged::MAX_ZSTD_DICT_ENTRY_BYTES;
@@ -66,25 +70,120 @@ fn inflate_dict_entries(src: &[u8]) -> Result<Vec<u8>, FormatError> {
     Ok(out)
 }
 
-/// Parses and optionally Zstd-inflates a dictionary sidecar header, returning `(entry_count,
-/// body)`.
-pub fn decode_dict_header(bytes: &[u8]) -> Result<(usize, Cow<'_, [u8]>), FormatError> {
+/// Encoding mode signaled by the 4-byte header of a `StreamKind::Dictionary` sidecar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DictSidecarEncoding {
+    Plain,
+    Zstd,
+    Fsst,
+}
+
+/// Parses and validates a dictionary sidecar header (including mutually exclusive `Zstd`/`Fsst`
+/// flags and zero reserved bits `0x3FFE_0000`), inflating Zstd payloads when flagged.
+pub fn decode_dict_header_kind(
+    bytes: &[u8],
+) -> Result<(usize, DictSidecarEncoding, Cow<'_, [u8]>), FormatError> {
     let Some((header, body)) = bytes.split_first_chunk::<4>() else {
         exn::bail!(FormatError::data_corruption("Truncated Goose dictionary"));
     };
     let header = u32::from_le_bytes(*header);
-    let count = (header & !DICT_ENTRIES_ZSTD) as usize;
+    if header & DICT_HEADER_RESERVED_MASK != 0 {
+        exn::bail!(FormatError::data_corruption(
+            "Unknown flag bits in Goose dictionary header"
+        ));
+    }
+    let is_zstd = (header & DICT_ENTRIES_ZSTD) != 0;
+    let is_fsst = (header & DICT_ENTRIES_FSST) != 0;
+    if is_zstd && is_fsst {
+        exn::bail!(FormatError::data_corruption(
+            "Mutually exclusive Zstd and FSST flags in Goose dictionary header"
+        ));
+    }
+    let count = (header & DICT_HEADER_COUNT_MASK) as usize;
     if count > MAX_DICT_CARD {
         exn::bail!(FormatError::data_corruption(
             "Goose dictionary exceeds max cardinality"
         ));
     }
-    let body = if header & DICT_ENTRIES_ZSTD == 0 {
-        Cow::Borrowed(body)
+    if is_fsst {
+        let offsets_bytes = count
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| {
+                FormatError::data_corruption("Goose FSST dictionary offsets overflow")
+            })?;
+        if body.len() < offsets_bytes {
+            exn::bail!(FormatError::data_corruption(
+                "Truncated Goose FSST dictionary offsets"
+            ));
+        }
+        let payload_len = body.len() - offsets_bytes;
+        let offsets_raw = &body[..offsets_bytes];
+        let mut prev = 0u32;
+        for (idx, chunk) in offsets_raw.as_chunks::<4>().0.iter().enumerate() {
+            let off = u32::from_le_bytes(*chunk);
+            if idx == 0 && off != 0 {
+                exn::bail!(FormatError::data_corruption(
+                    "Goose FSST dictionary offsets must start at 0"
+                ));
+            }
+            if off < prev || (off as usize) > payload_len {
+                exn::bail!(FormatError::data_corruption(
+                    "Non-monotonic or out-of-bounds Goose FSST dictionary offset"
+                ));
+            }
+            prev = off;
+        }
+        if prev as usize != payload_len {
+            exn::bail!(FormatError::data_corruption(
+                "Goose FSST dictionary final offset mismatch"
+            ));
+        }
+        return Ok((count, DictSidecarEncoding::Fsst, Cow::Borrowed(body)));
+    }
+    if is_zstd {
+        Ok((
+            count,
+            DictSidecarEncoding::Zstd,
+            Cow::Owned(inflate_dict_entries(body)?),
+        ))
     } else {
-        Cow::Owned(inflate_dict_entries(body)?)
-    };
+        Ok((count, DictSidecarEncoding::Plain, Cow::Borrowed(body)))
+    }
+}
+
+/// Parses and optionally Zstd-inflates a non-FSST dictionary sidecar header, returning
+/// `(entry_count, body)`. Rejects `DICT_ENTRIES_FSST` sidecars without an FSST table.
+pub fn decode_dict_header(bytes: &[u8]) -> Result<(usize, Cow<'_, [u8]>), FormatError> {
+    let (count, kind, body) = decode_dict_header_kind(bytes)?;
+    if kind == DictSidecarEncoding::Fsst {
+        exn::bail!(FormatError::data_corruption(
+            "FSST-compressed Goose dictionary requires an FSST symbol table"
+        ));
+    }
     Ok((count, body))
+}
+
+/// Iterates every entry of an FSST-compressed dictionary sidecar (`[offsets: u32 × (count +
+/// 1)][fsst_encoded_bytes]`), decoding each entry into a reusable scratch buffer.
+pub fn visit_dict_fsst_bytes(
+    body: &[u8],
+    count: usize,
+    fsst: &FsstTable,
+    mut on_entry: impl FnMut(&[u8]) -> Result<(), FormatError>,
+) -> Result<(), FormatError> {
+    let offsets_bytes = (count + 1) * 4;
+    let offsets = &body[..offsets_bytes];
+    let payload = &body[offsets_bytes..];
+    let mut scratch = Vec::with_capacity(256);
+    for i in 0..count {
+        let start = u32::from_le_bytes(offsets[i * 4..(i + 1) * 4].try_into().unwrap()) as usize;
+        let end =
+            u32::from_le_bytes(offsets[(i + 1) * 4..(i + 2) * 4].try_into().unwrap()) as usize;
+        let (decoded_len, _) = fsst.decode_into_padded(&payload[start..end], &mut scratch, 0)?;
+        on_entry(&scratch[..decoded_len])?;
+    }
+    Ok(())
 }
 
 /// Iterates length-prefixed byte entries of an inflated dictionary sidecar body.
@@ -885,15 +984,31 @@ impl<'a> DictBitPackPage<'a> {
 
 /// Validated random-access view over a byte/UTF-8 stripe dictionary sidecar
 /// (`StreamKind::Dictionary`).
+///
+/// Supports plain, `DICT_ENTRIES_ZSTD`, and `DICT_ENTRIES_FSST` sidecars. For `DICT_ENTRIES_FSST`,
+/// entries remain compressed in L2 cache and decode in O(1) by `dict_code` via
+/// [`Self::decode_entry`].
 #[derive(Clone, Debug)]
 pub struct DictBytesView<'a> {
     body: Cow<'a, [u8]>,
+    encoding: DictSidecarEncoding,
+    is_utf8: bool,
+    count: usize,
     spans: Vec<(u32, u32)>,
 }
 
 impl<'a> DictBytesView<'a> {
     pub fn parse(bytes: &'a [u8], is_utf8: bool) -> Result<Self, FormatError> {
-        let (count, body) = decode_dict_header(bytes)?;
+        let (count, encoding, body) = decode_dict_header_kind(bytes)?;
+        if encoding == DictSidecarEncoding::Fsst {
+            return Ok(Self {
+                body,
+                encoding,
+                is_utf8,
+                count,
+                spans: Vec::new(),
+            });
+        }
         let mut spans = Vec::with_capacity(count);
         let mut pos = 0usize;
         let slice = body.as_ref();
@@ -925,23 +1040,69 @@ impl<'a> DictBytesView<'a> {
                 "Trailing bytes in Goose dictionary sidecar"
             ));
         }
-        Ok(Self { body, spans })
+        Ok(Self {
+            body,
+            encoding,
+            is_utf8,
+            count,
+            spans,
+        })
+    }
+
+    #[inline]
+    pub fn encoding(&self) -> DictSidecarEncoding {
+        self.encoding
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.spans.len()
+        self.count
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.spans.is_empty()
+        self.count == 0
     }
 
+    /// Direct zero-copy slice for non-FSST dictionary entries (`None` if out of bounds or FSST).
     #[inline]
     pub fn get(&self, code: usize) -> Option<&[u8]> {
         let &(start, end) = self.spans.get(code)?;
         Some(&self.body[start as usize..end as usize])
+    }
+
+    /// O(1) single-entry random decode supporting both uncompressed/Zstd and `DICT_ENTRIES_FSST`
+    /// dictionary sidecars.
+    pub fn decode_entry<'b>(
+        &'b self,
+        code: usize,
+        fsst: Option<&FsstTable>,
+        scratch: &'b mut Vec<u8>,
+    ) -> Result<Option<&'b [u8]>, FormatError> {
+        if code >= self.count {
+            return Ok(None);
+        }
+        if self.encoding != DictSidecarEncoding::Fsst {
+            return Ok(self.get(code));
+        }
+        let tbl = fsst.ok_or_else(|| {
+            FormatError::data_corruption("FSST dictionary sidecar requires FsstTable")
+        })?;
+        let offsets_bytes = (self.count + 1) * 4;
+        let offsets = &self.body[..offsets_bytes];
+        let payload = &self.body[offsets_bytes..];
+        let start =
+            u32::from_le_bytes(offsets[code * 4..(code + 1) * 4].try_into().unwrap()) as usize;
+        let end = u32::from_le_bytes(offsets[(code + 1) * 4..(code + 2) * 4].try_into().unwrap())
+            as usize;
+        let (decoded_len, _) = tbl.decode_into_padded(&payload[start..end], scratch, 0)?;
+        let out = &scratch[..decoded_len];
+        if self.is_utf8 && std::str::from_utf8(out).is_err() {
+            exn::bail!(FormatError::data_corruption(
+                "Invalid UTF-8 in FSST Goose dictionary entry"
+            ));
+        }
+        Ok(Some(out))
     }
 }
 

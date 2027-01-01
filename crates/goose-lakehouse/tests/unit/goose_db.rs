@@ -59,7 +59,6 @@ use goose_format::test_utils::DATA_START;
 use goose_format::test_utils::FOOTER_CODEC_LZ4;
 use goose_format::test_utils::FOOTER_CODEC_NONE;
 use goose_format::test_utils::GooseFileFooter;
-use goose_format::test_utils::SUPPORTED_FILE_INCOMPAT_FEATURES;
 use goose_format::test_utils::SUPPORTED_FILE_RO_COMPAT_FEATURES;
 use goose_format::test_utils::StripeMeta;
 use goose_format::test_utils::StripeOptions;
@@ -198,7 +197,7 @@ fn rewrite_v3_footer(path: &Path, edit: impl FnOnce(&mut EditableFooter)) {
         footer_crc32: crc,
         footer_codec: codec,
         version: FILE_VERSION,
-        incompat_features: SUPPORTED_FILE_INCOMPAT_FEATURES,
+        incompat_features: 0,
         ro_compat_features: SUPPORTED_FILE_RO_COMPAT_FEATURES,
     };
     let mut out = raw[..data_end].to_vec();
@@ -220,7 +219,7 @@ fn rewrite_v3_raw_footer(path: &Path, raw_footer: &[u8]) {
         footer_crc32: crc32fast::hash(raw_footer),
         footer_codec: FOOTER_CODEC_NONE,
         version: FILE_VERSION,
-        incompat_features: SUPPORTED_FILE_INCOMPAT_FEATURES,
+        incompat_features: 0,
         ro_compat_features: SUPPORTED_FILE_RO_COMPAT_FEATURES,
     };
     let mut out = image[..data_end].to_vec();

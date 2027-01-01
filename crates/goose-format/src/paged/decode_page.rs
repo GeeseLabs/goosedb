@@ -26,6 +26,7 @@ use crate::paged::ByteViewSink;
 use crate::paged::ConstantRaw;
 use crate::paged::DecodedPageOffsets;
 use crate::paged::DecodedShreddedVariantPage;
+use crate::paged::DictRlePage;
 use crate::paged::IntKind;
 use crate::paged::PageDecodeScratch;
 use crate::paged::PageEncoding;
@@ -902,6 +903,19 @@ pub fn decode_page_with_output<O: PageDecodeOutput>(
             out.dict_codes(out_rows, nulls, narrow_i64, |dst| match active_rows {
                 None => decode_dict_codes_into(body, num_rows, dlen, dst),
                 Some(rows) => decode_dict_codes_selected_into(body, num_rows, dlen, rows, dst),
+            })
+        }
+        PageEncoding::DictRle => {
+            let dlen = dict_len.ok_or_else(|| {
+                FormatError::data_corruption("Missing dictionary for DictRle page")
+            })?;
+            let page = DictRlePage::parse_body(body, num_rows, dlen)?;
+            out.dict_codes(out_rows, nulls, narrow_i64, |dst| {
+                match active_rows {
+                    None => page.decode_all_into(dst),
+                    Some(rows) => page.decode_selected_into(rows, dst),
+                }
+                Ok(())
             })
         }
         PageEncoding::ForBitPack => {

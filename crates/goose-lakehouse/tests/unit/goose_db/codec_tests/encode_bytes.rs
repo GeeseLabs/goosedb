@@ -49,6 +49,7 @@ mod tests {
     use goose_lakehouse::test_utils::goose_db::codec::PagedColumnWriteResult;
     use goose_lakehouse::test_utils::goose_db::codec::SharedDict;
     use goose_lakehouse::test_utils::goose_db::codec::decode_dict_vector;
+    use goose_lakehouse::test_utils::goose_db::codec::decode_dict_vector_with_fsst;
     use goose_lakehouse::test_utils::goose_db::codec::decode_page;
     use goose_lakehouse::test_utils::goose_db::codec::eval_page_predicates;
     use goose_lakehouse::test_utils::goose_db::codec::precompute_dict_pred_mask;
@@ -75,7 +76,16 @@ mod tests {
 
         fn dict(&self) -> Option<Vector> {
             let span = self.result.meta.dict.as_ref()?;
-            Some(decode_dict_vector(self.span(span), &self.data_type, false).unwrap())
+            let fsst = self.fsst();
+            Some(
+                decode_dict_vector_with_fsst(
+                    self.span(span),
+                    &self.data_type,
+                    false,
+                    fsst.as_ref(),
+                )
+                .unwrap(),
+            )
         }
 
         fn fsst(&self) -> Option<FsstTable> {
@@ -311,7 +321,8 @@ mod tests {
             assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
         }
 
-        // A written clerk column stores the compressed sidecar and reads back every row.
+        // A written clerk column stores the FSST random-access compressed sidecar under Balanced
+        // and the ZSTD archival sidecar under CompactArchive, reading back every row verbatim.
         let rows: Vec<String> = (0..65_536)
             .map(|i| names[(i * 37) % 10_000].clone())
             .collect();
@@ -321,9 +332,31 @@ mod tests {
             [(PageEncoding::DictBitPack, PageCodec::None)]
         );
         let span = written.result.meta.dict.as_ref().unwrap();
-        assert!((span.compressed_len as usize) * 4 < raw.len());
+        assert!((span.compressed_len as usize) * 100 <= raw.len() * 85);
+        assert!(written.fsst().is_some());
         assert_eq!(written.dict().unwrap().len(), 10_000);
         assert_eq!(written.rows(), bytes_of(&rows));
+
+        let mut archival_out = Cursor::new(vec![0u8; 16]);
+        archival_out.set_position(16);
+        let logical_bytes = rows.iter().map(|s| s.len() as u64 + 16).sum();
+        let archival_res = write_bytes_column_with_pgi(
+            &mut archival_out,
+            rows.len(),
+            |i| rows[i].as_bytes(),
+            true,
+            None,
+            WriteColOpts {
+                logical_bytes,
+                encoding_choice: EncodingChoice::Auto,
+                codec_choice: CodecChoice::Auto,
+                profile: EncoderProfile::CompactArchive,
+                page_rows: PAGE_ROWS,
+            },
+        )
+        .unwrap();
+        let archival_span = archival_res.meta.dict.as_ref().unwrap();
+        assert!((archival_span.compressed_len as usize) * 4 < raw.len());
     }
 
     #[test]

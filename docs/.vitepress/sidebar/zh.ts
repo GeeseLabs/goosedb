@@ -170,7 +170,7 @@ export const sidebarZh: DefaultTheme.Sidebar = {
       text: '第四卷 · 存储与格式',
       items: [
         { text: '9. 存储、缓存与 I/O 调度', link: '/zh/architecture/storage' },
-        { text: '10. .goose 线协议规范 (EN)', link: '/architecture/goose-format-spec' },
+        { text: '10. .goose 线协议规范', link: '/zh/architecture/goose-format-spec' },
       ],
     },
     {

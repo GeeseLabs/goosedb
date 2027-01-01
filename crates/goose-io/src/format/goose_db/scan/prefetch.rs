@@ -41,7 +41,7 @@ use crate::goose_db::paged::PagedColumnMetaExt as _;
 #[cfg(feature = "test-utils")]
 use crate::goose_db::paged::SharedDict;
 #[cfg(feature = "test-utils")]
-use crate::goose_db::paged::decode_dict_vector;
+use crate::goose_db::paged::decode_dict_vector_with_fsst;
 use crate::goose_db::scan::GooseFilterStage;
 #[cfg(feature = "test-utils")]
 use crate::goose_db::scan::GooseTableSource;
@@ -369,16 +369,17 @@ impl GooseTableSource {
                         "Goose page index split-offsets flag disagrees with offsets block span"
                     ));
                 }
+                let fsst = match &raw_fsst[i] {
+                    Some(b) => Some(Arc::new(FsstTable::deserialize(b).into_io()?)),
+                    None => None,
+                };
                 let dict = match &raw_dict[i] {
-                    Some(b) => Some(SharedDict::from_vector(decode_dict_vector(
+                    Some(b) => Some(SharedDict::from_vector(decode_dict_vector_with_fsst(
                         b,
                         &field.data_type,
                         narrow_dec,
+                        fsst.as_deref(),
                     )?)),
-                    None => None,
-                };
-                let fsst = match &raw_fsst[i] {
-                    Some(b) => Some(Arc::new(FsstTable::deserialize(b).into_io()?)),
                     None => None,
                 };
                 let offsets = match raw_offsets[i].take() {

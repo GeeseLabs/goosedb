@@ -31,7 +31,6 @@ use crate::paged::BitSlice;
 use crate::paged::ByteViewSink;
 use crate::paged::INLINE_VIEW_MAX;
 use crate::paged::PageCodec;
-use crate::paged::PageCompressionPolicy;
 use crate::paged::SelectionWords;
 use crate::paged::bitpack::PageDecompressor;
 use crate::paged::bitpack::StripeDecomp;
@@ -43,6 +42,7 @@ use crate::paged::bitpack::encode_null_header_with;
 use crate::paged::bitpack::pack_u64_lanes;
 use crate::paged::bitpack::unpack_u64_lanes;
 use crate::paged::decode::fill_words_from_le_bytes;
+use crate::paged::encode::PageCompressionPolicy;
 use crate::paged::words_from_le_bytes;
 use crate::pruning::FormatCmpOp;
 use crate::pruning::FormatPredicate;
@@ -481,8 +481,8 @@ impl OffsetsBlock {
     }
 
     /// Returns the uncompressed raw bytes of `page_idx`, borrowing directly from `self.bytes`
-    /// when `codec == PageCodec::None` or decompressing into `decomp` scratch otherwise.
-    pub(crate) fn page_raw_slice<'a>(
+    /// when `codec == PageCodec::None` or decompressing into `decomp_ctx` scratch otherwise.
+    pub fn page_raw_slice<'a>(
         &'a self,
         page_idx: usize,
         decomp: &mut PageDecompressor,
@@ -493,6 +493,36 @@ impl OffsetsBlock {
         })?;
         let slice = &self.bytes[entry.rel_offset..entry.rel_offset + entry.compressed_len];
         decomp.decompress(slice, entry.uncompressed_len, entry.codec, decomp_ctx)
+    }
+
+    /// Returns an owned [`Bytes`] buffer holding the uncompressed `GOF1` record for `page_idx`,
+    /// zero-copy slicing `self.bytes` when stored uncompressed (`PageCodec::None`) so callers can
+    /// retain the record independently of `StripeDecomp` and parse it via `OffsetsPageView::parse`.
+    pub fn page_raw_bytes(
+        &self,
+        page_idx: usize,
+        decomp: &mut PageDecompressor,
+        decomp_ctx: &mut StripeDecomp,
+    ) -> Result<Bytes, FormatError> {
+        let entry = self.entries.get(page_idx).ok_or_else(|| {
+            FormatError::data_corruption("Goose offsets page index out of bounds")
+        })?;
+        let end = entry.rel_offset + entry.compressed_len;
+        if entry.codec == PageCodec::None {
+            if entry.compressed_len != entry.uncompressed_len {
+                exn::bail!(FormatError::data_corruption(
+                    "Uncompressed Goose offsets page length mismatch"
+                ));
+            }
+            return Ok(self.bytes.slice(entry.rel_offset..end));
+        }
+        let raw = decomp.decompress(
+            &self.bytes[entry.rel_offset..end],
+            entry.uncompressed_len,
+            entry.codec,
+            decomp_ctx,
+        )?;
+        Ok(Bytes::copy_from_slice(raw))
     }
 
     /// Parses a zero-copy borrowed view of page `page_idx` for O(1) tile checkpoint and single-row

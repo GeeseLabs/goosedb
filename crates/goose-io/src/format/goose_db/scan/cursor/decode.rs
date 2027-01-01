@@ -701,13 +701,14 @@ impl GooseMorselCursor {
                 meta.shared.dict.is_some(),
             )
         };
-        let can_dict_len = encoding == PageEncoding::DictBitPack
+        let can_dict_len = matches!(encoding, PageEncoding::DictBitPack | PageEncoding::DictRle)
             && has_dict
             && matches!(proj, ColumnProjection::ByteLen | ColumnProjection::CharLen);
         let can_null_header = proj == ColumnProjection::IsValid
             && matches!(
                 encoding,
                 PageEncoding::DictBitPack
+                    | PageEncoding::DictRle
                     | PageEncoding::Plain
                     | PageEncoding::ForBitPack
                     | PageEncoding::PforFastLanes1024

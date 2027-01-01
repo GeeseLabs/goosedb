@@ -22,6 +22,7 @@ use std::io::Write;
 use exn::Result;
 use hashcrew::xxhash::xxh3_64;
 
+use crate::EncoderProfile;
 use crate::FormatError;
 use crate::encoding::CodecChoice;
 use crate::encoding::DEFAULT_ZSTD_LEVEL;
@@ -31,6 +32,7 @@ use crate::fsst::encode_utf8_fsst_rows;
 use crate::io_error;
 use crate::length_stats::LengthRange;
 use crate::length_stats::utf8_continuation_bytes;
+use crate::paged::DICT_ENTRIES_FSST;
 use crate::paged::DICT_ENTRIES_ZSTD;
 use crate::paged::MAX_DICT_CARD;
 use crate::paged::MAX_MINMAX_BYTES;
@@ -46,6 +48,7 @@ use crate::paged::bitpack::compress_page;
 use crate::paged::bitpack::encode_null_header_with;
 use crate::paged::bitpack::pack_u64_lanes;
 use crate::paged::column_input::BitSlice;
+use crate::paged::dict_rle::try_encode_dict_rle_body;
 use crate::paged::encode::PageCompressionPolicy;
 use crate::paged::encode::PagePayload;
 use crate::paged::encode::PageSink;
@@ -212,6 +215,37 @@ pub fn encode_dict_sidecar(
     packed.extend_from_slice(&(raw_len as u32).to_le_bytes());
     packed.extend_from_slice(&frame);
     Ok(packed)
+}
+
+/// Encodes a byte/UTF-8 stripe dictionary sidecar using `DICT_ENTRIES_FSST` (`1 << 30`):
+/// `[header: u32 (count | DICT_ENTRIES_FSST)][offsets: u32 × (count + 1)][fsst_encoded_bytes]`.
+pub fn encode_dict_sidecar_fsst(
+    entries: &[&[u8]],
+    fsst: &FsstTable,
+) -> Result<Vec<u8>, FormatError> {
+    let count = u32::try_from(entries.len())
+        .map_err(|_| FormatError::overflow("Goose dictionary exceeds u32 entries"))?;
+    if entries.len() > MAX_DICT_CARD {
+        exn::bail!(FormatError::overflow(
+            "Goose dictionary exceeds max cardinality"
+        ));
+    }
+    let mut offsets: Vec<u32> = Vec::with_capacity(entries.len() + 1);
+    let mut encoded: Vec<u8> = Vec::new();
+    offsets.push(0);
+    for s in entries {
+        fsst.encode_one(s, &mut encoded);
+        let end = u32::try_from(encoded.len())
+            .map_err(|_| FormatError::overflow("Goose FSST dictionary exceeds 4 GiB"))?;
+        offsets.push(end);
+    }
+    let mut out = Vec::with_capacity(4 + offsets.len() * 4 + encoded.len());
+    out.extend_from_slice(&(count | DICT_ENTRIES_FSST).to_le_bytes());
+    for off in offsets {
+        out.extend_from_slice(&off.to_le_bytes());
+    }
+    out.extend_from_slice(&encoded);
+    Ok(out)
 }
 
 struct StringCodecChoice {
@@ -421,7 +455,7 @@ pub fn write_bytes_column<'a>(
         logical_bytes,
         encoding_choice,
         codec_choice,
-        profile: _profile,
+        profile,
         page_rows,
     } = opts;
     let avg_row_bytes = logical_bytes / num_rows.max(1) as u64;
@@ -435,6 +469,7 @@ pub fn write_bytes_column<'a>(
     let mut dict_entries: Option<Vec<&'a [u8]>> = None;
     let mut dict_codes: Option<Vec<u32>> = None;
     let mut dict_sidecar: Option<Vec<u8>> = None;
+    let mut fsst_table: Option<FsstTable> = None;
     let dict_zstd_level =
         (explicit_codec != Some(PageCodec::None)).then(|| zstd_level(codec_choice));
     let try_dict = matches!(
@@ -484,17 +519,60 @@ pub fn write_bytes_column<'a>(
             }
         }
         if fits && !dv.is_empty() {
-            let sidecar = encode_dict_sidecar(&dv, dict_zstd_level)?;
-            if !auto || dict_pays_off(dv.len(), sidecar.len(), valid_seen, num_rows, payload_bytes)
+            let raw_dict_len = 4 + dv.iter().map(|s| 4 + s.len()).sum::<usize>();
+            let prefer_random_access_dict =
+                explicit_codec.is_none() && profile != EncoderProfile::CompactArchive;
+            let mut sidecar: Option<Vec<u8>> = None;
+            let mut dict_fsst: Option<FsstTable> = None;
+            let mut fsst_tbl_len = 0usize;
+            if dict_zstd_level.is_some()
+                && dv.len() >= 16
+                && raw_dict_len >= MIN_ZSTD_DICT_ENTRY_BYTES
+                && let Some(tbl) = FsstTable::train(&dv)
+            {
+                let tbl_bytes_len = tbl.serialize().len();
+                let fsst_sidecar = encode_dict_sidecar_fsst(&dv, &tbl)?;
+                let fsst_total = fsst_sidecar.len().saturating_add(tbl_bytes_len);
+                if prefer_random_access_dict {
+                    if fsst_total * 100 <= raw_dict_len * 85 {
+                        sidecar = Some(fsst_sidecar);
+                        dict_fsst = Some(tbl);
+                        fsst_tbl_len = tbl_bytes_len;
+                    }
+                } else {
+                    let zstd_sidecar = encode_dict_sidecar(&dv, dict_zstd_level)?;
+                    if fsst_total < zstd_sidecar.len() {
+                        sidecar = Some(fsst_sidecar);
+                        dict_fsst = Some(tbl);
+                        fsst_tbl_len = tbl_bytes_len;
+                    } else {
+                        sidecar = Some(zstd_sidecar);
+                    }
+                }
+            }
+            let sidecar = match sidecar {
+                Some(s) => s,
+                None => encode_dict_sidecar(&dv, dict_zstd_level)?,
+            };
+            if !auto
+                || dict_pays_off(
+                    dv.len(),
+                    sidecar.len() + fsst_tbl_len,
+                    valid_seen,
+                    num_rows,
+                    payload_bytes,
+                )
             {
                 dict_entries = Some(dv);
                 dict_codes = Some(codes);
                 dict_sidecar = Some(sidecar);
+                if let Some(tbl) = dict_fsst {
+                    fsst_table = Some(tbl);
+                }
             }
         }
     }
 
-    let mut fsst_table: Option<FsstTable> = None;
     let mut zstd_dict: Option<Vec<u8>> = None;
     let (chosen_enc, chosen_codec) = if encoding_choice == EncodingChoice::Plain {
         (
@@ -855,10 +933,24 @@ pub fn write_bytes_column<'a>(
             (chosen_enc, chosen_codec, lr)
         } else {
             let _ = encode_nulls(len, nulls, page_start, &mut raw);
+            let mut page_enc_out = chosen_enc;
             let lr = match chosen_enc {
                 PageEncoding::DictBitPack => {
                     let page_codes = &dict_codes.as_ref().unwrap()[page_start..page_start + len];
-                    encode_dict_codes_body(page_codes, &mut raw);
+                    let max_code = page_codes.iter().copied().max().unwrap_or(0);
+                    let bw = bit_width_u64(u64::from(max_code));
+                    let bp_bytes = 1 + (len * usize::from(bw)).div_ceil(8);
+                    if try_encode_dict_rle_body(
+                        page_codes,
+                        nulls.is_some(),
+                        |i| nulls.is_none_or(|b| b.is_set(page_start + i)),
+                        bp_bytes,
+                        &mut raw,
+                    ) {
+                        page_enc_out = PageEncoding::DictRle;
+                    } else {
+                        encode_dict_codes_body(page_codes, &mut raw);
+                    }
                     let dl = dict_lens.as_deref().expect("dict entry lengths");
                     let mut min_b = u32::MAX;
                     let mut max_b = 0u32;
@@ -909,7 +1001,7 @@ pub fn write_bytes_column<'a>(
                     compute_page_length_range(page_start, len)?
                 }
             };
-            (chosen_enc, chosen_codec, lr)
+            (page_enc_out, chosen_codec, lr)
         };
         stripe_length_range = stripe_length_range.merge(page_length_range);
         let payload = PagePayload {

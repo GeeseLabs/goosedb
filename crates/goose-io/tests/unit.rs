@@ -24,6 +24,7 @@ mod unit {
     mod glob_hive;
     mod global;
     mod goose_fetch_rows;
+    mod goose_nested_and_dict_rle;
     mod http_client;
     mod io_channel;
     mod io_scheduler;

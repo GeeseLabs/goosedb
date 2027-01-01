@@ -23,6 +23,7 @@ mod column_input;
 mod decode;
 mod decode_bytes;
 mod decode_page;
+mod dict_rle;
 mod encode;
 mod encode_bytes;
 mod encode_scalar;
@@ -51,7 +52,6 @@ pub use self::bitpack::StripeDecomp;
 pub use self::bitpack::ValidityMask;
 pub use self::bitpack::bit_width_u64;
 pub use self::bitpack::compress_page;
-pub use self::bitpack::decode_null_header_mask;
 pub use self::bitpack::decode_null_header_raw;
 pub use self::bitpack::encode_null_header_with;
 pub use self::bitpack::low_bits_mask;
@@ -67,48 +67,45 @@ pub use self::column_input::ByteSliceAccessor;
 pub use self::column_input::ColumnInput;
 pub use self::column_input::IntKind;
 pub use self::column_input::VariantPageShredder;
-pub use self::column_input::WideI128Kind;
-pub use self::column_input::compute_logical_bytes;
 pub use self::decode::ByteViewSink;
 pub use self::decode::ConstantRaw;
 pub use self::decode::ForBitPackPage;
-pub use self::decode::INLINE_VIEW_MAX;
+pub(crate) use self::decode::INLINE_VIEW_MAX;
 pub use self::decode::PageDecodeScratch;
 pub use self::decode::PlainFixedPage;
 pub use self::decode::SelectionWords;
-pub use self::decode::check_packed_bytes;
-pub use self::decode::decode_constant_raw;
-pub use self::decode::decode_for_i64_into;
-pub use self::decode::decode_for_u64_into;
-pub use self::decode::decode_i64_delta_to_vec;
-pub use self::decode::decode_i64_for_to_vec;
-pub use self::decode::decode_i64_rle_to_vec;
+pub(crate) use self::decode::decode_constant_raw;
+pub(crate) use self::decode::decode_for_i64_into;
+pub(crate) use self::decode::decode_for_u64_into;
+pub(crate) use self::decode::decode_i64_delta_to_vec;
+pub(crate) use self::decode::decode_i64_rle_to_vec;
 pub use self::decode::decode_null_header_is_valid_out;
-pub use self::decode::decode_null_header_selected_words;
-pub use self::decode::decode_null_header_words;
-pub use self::decode::decode_plain_bool_words;
-pub use self::decode::decode_plain_fixed_into;
+pub(crate) use self::decode::decode_null_header_selected_words;
+pub(crate) use self::decode::decode_null_header_words;
+pub(crate) use self::decode::decode_plain_fixed_into;
 pub use self::decode::decompress_sub_block;
-pub use self::decode::fill_plain_bool_words;
+pub(crate) use self::decode::fill_plain_bool_words;
 pub use self::decode::fill_selected_words_from_le_bytes;
 pub use self::decode::fill_words_from_le_bytes;
 pub use self::decode::for_bitpack_header;
-pub use self::decode::gather_byte_stream_split_into;
-pub use self::decode::words_from_le_bytes;
+pub(crate) use self::decode::gather_byte_stream_split_into;
+pub(crate) use self::decode::words_from_le_bytes;
 pub use self::decode_bytes::DictBitPackPage;
 pub use self::decode_bytes::DictBytesView;
 pub use self::decode_bytes::DictI64View;
+pub use self::decode_bytes::DictSidecarEncoding;
 pub use self::decode_bytes::decode_dict_codes_into;
 pub use self::decode_bytes::decode_dict_codes_selected_into;
 pub use self::decode_bytes::decode_dict_header;
+pub use self::decode_bytes::decode_dict_header_kind;
 pub use self::decode_bytes::decode_dict_i64s;
-pub use self::decode_bytes::decode_plain_bytes_into;
-pub use self::decode_bytes::decode_plain_bytes_selected_into;
-pub use self::decode_bytes::dict_codes_body;
-pub use self::decode_bytes::parse_plain_bytes_header;
+pub(crate) use self::decode_bytes::decode_plain_bytes_into;
+pub(crate) use self::decode_bytes::decode_plain_bytes_selected_into;
+pub(crate) use self::decode_bytes::parse_plain_bytes_header;
 pub use self::decode_bytes::select_dict_codes_words;
 pub use self::decode_bytes::select_unpacked_dict_codes_words;
 pub use self::decode_bytes::visit_dict_bytes;
+pub use self::decode_bytes::visit_dict_fsst_bytes;
 pub use self::decode_bytes::visit_plain_bytes;
 pub use self::decode_page::IntSliceOut;
 pub use self::decode_page::PageDecodeOutput;
@@ -116,38 +113,34 @@ pub use self::decode_page::decode_byte_stream_split_with_output;
 pub use self::decode_page::decode_page_with_output;
 pub use self::decode_page::decode_pfor_with_output;
 pub use self::decode_page::decode_plain_bytes_owned_with_output;
-pub use self::decode_page::decode_plain_page_with_output;
 pub use self::decode_page::decode_utf8_fsst_with_output;
-pub use self::decode_page::int_kind_for_field;
+pub use self::dict_rle::DictRlePage;
+pub use self::dict_rle::MAX_DICT_RLE_RUNS;
+#[cfg(feature = "test-utils")]
 pub use self::encode::PageCompressionPolicy;
+#[cfg(feature = "test-utils")]
 pub use self::encode::PagePayload;
+#[cfg(feature = "test-utils")]
 pub use self::encode::PageSink;
-pub use self::encode::PageSinkSummary;
 pub use self::encode::PagedColumnWriteResult;
-pub use self::encode::StoredPage;
 pub use self::encode::WriteColOpts;
-pub use self::encode::codec_choice_to_page_codec;
-pub use self::encode::encode_byte_stream_split_body;
-pub use self::encode::page_len;
+pub(crate) use self::encode::page_len;
 pub use self::encode::sample_page_ranges;
 pub use self::encode::write_block_span;
 pub use self::encode::write_paged_column;
 #[cfg(feature = "test-utils")]
 pub use self::encode::write_paged_column_with_pgi;
-pub use self::encode::zstd_level;
-pub use self::encode_bytes::SPREAD_SAMPLE_MIN_ROWS;
 pub use self::encode_bytes::dict_pays_off;
 pub use self::encode_bytes::dict_prefix_too_distinct;
+#[cfg(feature = "test-utils")]
 pub use self::encode_bytes::encode_dict_codes_body;
 pub use self::encode_bytes::encode_dict_sidecar;
 #[cfg(feature = "test-utils")]
 pub use self::encode_bytes::encode_plain_page;
 pub use self::encode_bytes::encode_utf8_plain_body;
 pub use self::encode_bytes::spread_sample_too_distinct;
-pub use self::encode_bytes::write_bytes_column;
 #[cfg(feature = "test-utils")]
 pub use self::encode_bytes::write_bytes_column_with_pgi;
-pub use self::encode_scalar::write_u64_column;
 #[cfg(feature = "test-utils")]
 pub use self::encode_scalar::write_u64_column_with_pgi;
 pub use self::fastlanes::FL_BLOCK;
@@ -182,7 +175,10 @@ pub use self::int_like::encode_i64_for_body;
 pub use self::int_like::encode_i64_rle_body;
 pub use self::int_like::encode_u64_for_body;
 pub use self::offsets::DecodedPageOffsets;
+pub(crate) use self::offsets::OFFSETS_MAGIC;
+pub(crate) use self::offsets::OFFSETS_VERSION;
 pub use self::offsets::OffsetsBlock;
+#[cfg(feature = "test-utils")]
 pub use self::offsets::OffsetsBlockBuilder;
 pub use self::offsets::OffsetsBoolOut;
 pub use self::offsets::OffsetsLengthOut;
@@ -191,23 +187,18 @@ pub use self::offsets::PAGE_FLAG_TILE_PREFIX;
 pub use self::offsets_view::OffsetsPageView;
 pub use self::pfor::PforExceptionCursor;
 pub use self::pfor::PforPage;
-pub use self::pfor::decode_pfor_into;
-pub use self::pfor::decode_pfor_selected_into;
+pub(crate) use self::pfor::decode_pfor_into;
+pub(crate) use self::pfor::decode_pfor_selected_into;
 pub use self::pfor::encode_pfor_body;
-pub use self::pfor::eval_pfor_predicate_words;
+pub(crate) use self::pfor::eval_pfor_predicate_words;
 pub use self::variant::DecodedShredColumn;
 pub use self::variant::DecodedShredValues;
 pub use self::variant::DecodedShreddedVariantPage;
 pub use self::variant::ShredScalar;
-pub use self::variant::ShredTag;
-pub use self::variant::VARIANT_SHRED_MAX_COLUMNS;
 pub use self::variant::VARIANT_SHRED_MAX_ROWS;
-pub use self::variant::decode_shredded_variant_page;
+pub(crate) use self::variant::decode_shredded_variant_page;
 pub use self::variant::encode_shredded_variant_page;
 pub use self::variant::select_frequent_shred_fields;
-pub use self::zstd_dict::ZstdDictBudget;
-pub use self::zstd_dict::ZstdDictPageCompressor;
-pub use self::zstd_dict::train_zstd_dict;
 use crate::FormatError;
 pub use crate::length_stats::LENGTH_RANGE_PAYLOAD_BYTES;
 pub use crate::length_stats::LengthRange;
@@ -221,10 +212,18 @@ pub const PAGE_ROWS: usize = 4_096;
 pub const MAX_PAGE_SUB_BLOCK_BYTES: usize = 1 << 20;
 pub const MAX_DICT_CARD: usize = 65_536;
 /// Set in the leading entry count of a dictionary sidecar whose entries follow as
-/// `[raw_len: u32][Zstd frame]` instead of inline.
+/// `[raw_len: u32][Zstd frame]` instead of inline. Mutually exclusive with [`DICT_ENTRIES_FSST`].
 pub const DICT_ENTRIES_ZSTD: u32 = 1 << 31;
+/// Set in the leading entry count of a byte/UTF-8 dictionary sidecar whose entries follow as
+/// `[offsets: u32 × (count + 1)][fsst_encoded_bytes]` using the chunk's `StreamKind::FsstTable`.
+/// Mutually exclusive with [`DICT_ENTRIES_ZSTD`].
+pub const DICT_ENTRIES_FSST: u32 = 1 << 30;
+/// Reserved flag bits (`17..=29`) in the 4-byte dictionary sidecar header; must be zero.
+pub const DICT_HEADER_RESERVED_MASK: u32 = 0x3FFE_0000;
+/// Entry count bits (`0..=16`) in the 4-byte dictionary sidecar header (`<= MAX_DICT_CARD`).
+pub const DICT_HEADER_COUNT_MASK: u32 = 0x0001_FFFF;
 /// Largest raw entry payload a dictionary sidecar is compressed from.
-pub const MAX_ZSTD_DICT_ENTRY_BYTES: usize = 64 << 20;
+pub(crate) const MAX_ZSTD_DICT_ENTRY_BYTES: usize = 64 << 20;
 pub const PAGE_INDEX_MAGIC: &[u8; 4] = b"PGI1";
 pub const PAGE_INDEX_VERSION: u16 = 1;
 const PAGE_INDEX_HEADER_BYTES: usize = 16;
@@ -238,10 +237,10 @@ const STAT_KIND_SUB_BLOCKS: u8 = 2;
 const STAT_KIND_LENGTH_RANGE: u8 = 3;
 const SUB_BLOCK_ENTRY_BYTES: usize = 21;
 /// Byte-string min/max bounds longer than `MAX_MINMAX_BYTES` are truncated to a 64-byte prefix.
-pub const MAX_MINMAX_BYTES: usize = 64;
-pub const MINMAX_BYTES_TRUNC_LO: u8 = 1 << 0;
-pub const MINMAX_BYTES_TRUNC_HI: u8 = 1 << 1;
-pub const MAX_ZSTD_WINDOW_LOG: u32 = 22;
+pub(crate) const MAX_MINMAX_BYTES: usize = 64;
+pub(crate) const MINMAX_BYTES_TRUNC_LO: u8 = 1 << 0;
+pub(crate) const MINMAX_BYTES_TRUNC_HI: u8 = 1 << 1;
+pub(crate) const MAX_ZSTD_WINDOW_LOG: u32 = 22;
 
 #[derive(Clone, Debug)]
 pub struct PagedColumnMeta {
@@ -264,8 +263,30 @@ impl PagedColumnMeta {
     }
 
     pub fn validate_range(&self, data_start: u64, end: u64) -> Result<(), FormatError> {
-        if self.page_count == 0
-            || self.data_offset < data_start
+        self.validate_range_allow_empty(data_start, end, false)
+    }
+
+    pub fn validate_range_allow_empty(
+        &self,
+        data_start: u64,
+        end: u64,
+        allow_empty: bool,
+    ) -> Result<(), FormatError> {
+        if self.page_count == 0 {
+            if !allow_empty
+                || self.data_len != 0
+                || self.data_offset < data_start
+                || self.data_offset > end
+                || self.dict.is_some()
+                || self.fsst.is_some()
+                || self.zstd_dict.is_some()
+                || self.offsets.is_some()
+            {
+                exn::bail!(FormatError::data_corruption(
+                    "Invalid Goose paged column bounds"
+                ));
+            }
+        } else if self.data_offset < data_start
             || self
                 .data_offset
                 .checked_add(self.data_len)
@@ -344,6 +365,9 @@ pub enum PageEncoding {
     AlpFloat = 11,
     /// Typed object fields followed by a sparse residual plain Variant payload.
     VariantShredded = 12,
+    /// Clustered run-length dictionary codes (`[num_runs: u16][code_bw:
+    /// u8][0][run_ends][run_codes]`).
+    DictRle = 13,
 }
 
 impl PageEncoding {
@@ -359,6 +383,7 @@ impl PageEncoding {
                 | Self::Fsst
                 | Self::PforFastLanes1024
                 | Self::AlpFloat
+                | Self::DictRle
         )
     }
 
@@ -376,6 +401,7 @@ impl PageEncoding {
             10 => Self::PforFastLanes1024,
             11 => Self::AlpFloat,
             12 => Self::VariantShredded,
+            13 => Self::DictRle,
             _ => exn::bail!(FormatError::data_corruption(format!(
                 "Unknown Goose page encoding {v}"
             ))),

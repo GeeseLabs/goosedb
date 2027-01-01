@@ -5104,6 +5104,7 @@ mod differential_fuzzer {
                         PageEncoding::PforFastLanes1024 => "PforFastLanes1024",
                         PageEncoding::AlpFloat => "AlpFloat",
                         PageEncoding::VariantShredded => "VariantShredded",
+                        PageEncoding::DictRle => "DictRle",
                     };
                     *stats.encodings.entry(enc_name).or_default() += 1;
                     let codec_name = match p.codec() {

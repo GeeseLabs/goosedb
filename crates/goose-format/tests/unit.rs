@@ -16,6 +16,8 @@
 mod alp;
 #[path = "unit/container.rs"]
 mod container;
+#[path = "unit/dict_rle_and_nested_tree.rs"]
+mod dict_rle_and_nested_tree;
 #[path = "unit/paged/fastlanes.rs"]
 mod fastlanes;
 #[path = "unit/length_stats.rs"]

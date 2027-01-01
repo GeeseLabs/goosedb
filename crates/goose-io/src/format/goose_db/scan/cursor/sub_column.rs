@@ -412,12 +412,13 @@ pub(crate) fn eval_non_full_filter_page(
             &mut pooled.1,
         )
         .into_io()?;
-    let (sel, opt_vec) = if entry.encoding() == PageEncoding::DictBitPack
-        && matches!(
-            stage_proj,
-            ColumnProjection::ByteLen | ColumnProjection::CharLen
-        )
-        && let Some(dict) = shared.dict.as_ref()
+    let (sel, opt_vec) = if matches!(
+        entry.encoding(),
+        PageEncoding::DictBitPack | PageEncoding::DictRle
+    ) && matches!(
+        stage_proj,
+        ColumnProjection::ByteLen | ColumnProjection::CharLen
+    ) && let Some(dict) = shared.dict.as_ref()
     {
         eval_dict_sub_column_predicates(
             raw,
@@ -436,6 +437,7 @@ pub(crate) fn eval_non_full_filter_page(
         && matches!(
             entry.encoding(),
             PageEncoding::DictBitPack
+                | PageEncoding::DictRle
                 | PageEncoding::Plain
                 | PageEncoding::ForBitPack
                 | PageEncoding::PforFastLanes1024

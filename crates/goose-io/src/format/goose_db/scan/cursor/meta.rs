@@ -39,7 +39,7 @@ use crate::goose_db::paged::PageEncoding;
 use crate::goose_db::paged::PageIndex;
 use crate::goose_db::paged::PagedColumnMetaExt as _;
 use crate::goose_db::paged::SharedDict;
-use crate::goose_db::paged::decode_dict_vector;
+use crate::goose_db::paged::decode_dict_vector_with_fsst;
 use crate::goose_db::paged::page_pruned_by_length_predicates;
 use crate::goose_db::paged::page_pruned_by_predicates;
 use crate::goose_db::paged::precompute_dict_pred_mask;
@@ -373,17 +373,36 @@ impl GooseMorselCursor {
             ));
         }
         self.register_page_layout(&index)?;
+        // A valid FSST symbol table has at most 255 symbols of 1..=8 bytes (<= 2,296 bytes) and
+        // deserializes linearly in nanoseconds without encoder tables, so decode directly rather
+        // than paying BLAKE3 hashing and global decoded_cache mutex contention per stripe.
+        // Decode before `dict` so `DICT_ENTRIES_FSST` dictionaries can reference the chunk table.
+        let fsst = match &fsst_bytes {
+            Some(bytes) => Some(Arc::new(FsstTable::deserialize(bytes).into_io()?)),
+            None => None,
+        };
         let dict = if let Some(bytes) = dict_bytes {
             let values = if bytes.len() <= MIN_CACHED_DICT_BYTES {
-                decode_dict_vector(&bytes, &field_dt, narrow_dec)?
+                decode_dict_vector_with_fsst(&bytes, &field_dt, narrow_dec, fsst.as_deref())?
             } else {
                 let m = &self.morsel;
-                let context = (m.stripe_idx, m.needed_cols[col_i], &field_dt, narrow_dec);
+                let context = (
+                    m.stripe_idx,
+                    m.needed_cols[col_i],
+                    &field_dt,
+                    narrow_dec,
+                    fsst_bytes.as_deref(),
+                );
                 let key = Key::new(&m.location, m.file.file_len, &bytes, ("goose", context));
                 match Cache::<Vector>::current().get(key) {
                     Some(hit) => hit,
                     None => {
-                        let values = decode_dict_vector(&bytes, &field_dt, narrow_dec)?;
+                        let values = decode_dict_vector_with_fsst(
+                            &bytes,
+                            &field_dt,
+                            narrow_dec,
+                            fsst.as_deref(),
+                        )?;
                         crate::decoded_cache::insert_dictionary(key, &values);
                         values
                     }
@@ -392,13 +411,6 @@ impl GooseMorselCursor {
             Some(SharedDict::from_vector(values))
         } else {
             None
-        };
-        // A valid FSST symbol table has at most 255 symbols of 1..=8 bytes (<= 2,296 bytes) and
-        // deserializes linearly in nanoseconds without encoder tables, so decode directly rather
-        // than paying BLAKE3 hashing and global decoded_cache mutex contention per stripe.
-        let fsst = match &fsst_bytes {
-            Some(bytes) => Some(Arc::new(FsstTable::deserialize(bytes).into_io()?)),
-            None => None,
         };
         let offsets = match offsets_bytes {
             Some(bytes) => Some(Arc::new(
@@ -639,10 +651,12 @@ impl GooseMorselCursor {
             for (entry_idx, stage) in self.stages.iter().enumerate() {
                 if let Some(meta) = &self.cols[stage.local_col].meta {
                     let page = &meta.shared.index.pages[p_idx];
-                    let no_selected_code = page.encoding() == PageEncoding::DictBitPack
-                        && self.pred_dict_pages[entry_idx]
-                            .as_ref()
-                            .is_some_and(|pages| !pages[p_idx]);
+                    let no_selected_code = matches!(
+                        page.encoding(),
+                        PageEncoding::DictBitPack | PageEncoding::DictRle
+                    ) && self.pred_dict_pages[entry_idx]
+                        .as_ref()
+                        .is_some_and(|pages| !pages[p_idx]);
                     let stage_pruned = match stage.projection {
                         ColumnProjection::Full => {
                             no_selected_code
