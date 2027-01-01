@@ -116,5 +116,6 @@ pub use wire::RpcLane;
 pub use wire::ScanCreditEndpoint;
 #[cfg(feature = "test-utils")]
 pub use wire::SkewChunkSlice;
+pub use wire::StageEnvelope;
 pub use wire::WireMessage;
 pub(crate) use wire::incompatible_version;

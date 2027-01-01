@@ -73,38 +73,19 @@ pub(crate) fn stage_reply(
     socket: Option<ResultChannel>,
 ) -> (WireMessage, Option<ReplyGuard>) {
     let mut guard = None;
-    let finished = match (&state.observer, &msg) {
-        (
-            Some(observe),
-            WireMessage::RunStage {
-                job_id,
-                stage_id,
-                worker_id,
-                outgoing,
-                ..
-            },
-        ) => Some(observe(
-            *job_id,
-            *stage_id & !crate::cluster::PREPARED_STAGE,
-            *worker_id,
-            outgoing.as_ref().and_then(|out| out.attempt),
-        )),
-        (
-            Some(observe),
-            WireMessage::RunSinkStage {
-                job_id,
-                stage_id,
-                worker_id,
-                ..
-            },
-        ) => Some(observe(
-            *job_id,
-            *stage_id & !crate::cluster::PREPARED_STAGE,
-            *worker_id,
-            None,
-        )),
-        _ => None,
-    };
+    let finished = state.observer.as_ref().and_then(|observe| {
+        let stage = msg.stage_envelope()?;
+        let attempt = match &msg {
+            WireMessage::RunStage { outgoing, .. } => outgoing.as_ref().and_then(|out| out.attempt),
+            _ => None,
+        };
+        Some(observe(
+            stage.job_id,
+            stage.stage_id & !crate::cluster::PREPARED_STAGE,
+            stage.worker_id,
+            attempt,
+        ))
+    });
     let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         dispatch_worker_request(msg, state, shutdown, socket, &mut guard)
     }))
@@ -145,37 +126,35 @@ fn dispatch_worker_request(
     } else {
         None
     };
-    let job_stage = match &msg {
-        WireMessage::RunCompactionTaskV2 { job_id, .. } => {
-            match state.inbox.enter_stage(*job_id, false) {
-                Ok(guard) => Some(guard),
-                Err(e) => return WireMessage::error(e.code, e.message),
-            }
-        }
-        WireMessage::RunStage {
-            job_id, stage_id, ..
-        }
-        | WireMessage::RunSinkStage {
-            job_id, stage_id, ..
-        } => {
-            let require_open = stage_id & crate::cluster::PREPARED_STAGE != 0;
-            match state.inbox.enter_stage(*job_id, require_open) {
-                Ok(guard) => Some(guard),
-                Err(e) => return WireMessage::error(e.code, e.message),
-            }
-        }
-        _ => None,
-    };
-    let attempt = match &msg {
-        WireMessage::RunStage {
-            job_id, attempt, ..
-        } => match state.inbox.enter_attempt(*job_id, *attempt) {
+    let job_stage = if let Some(stage) = msg.stage_envelope() {
+        let require_open = stage.stage_id & crate::cluster::PREPARED_STAGE != 0;
+        match state.inbox.enter_stage(stage.job_id, require_open) {
             Ok(guard) => Some(guard),
             Err(e) => return WireMessage::error(e.code, e.message),
-        },
-        WireMessage::RunCompactionTaskV2 { job_id, .. }
-        | WireMessage::RunSinkStage { job_id, .. } => {
+        }
+    } else if let WireMessage::RunCompactionTaskV2 { job_id, .. } = &msg {
+        match state.inbox.enter_stage(*job_id, false) {
+            Ok(guard) => Some(guard),
+            Err(e) => return WireMessage::error(e.code, e.message),
+        }
+    } else {
+        None
+    };
+    let attempt = match &msg {
+        WireMessage::RunStage { stage, attempt, .. } => {
+            match state.inbox.enter_attempt(stage.job_id, *attempt) {
+                Ok(guard) => Some(guard),
+                Err(e) => return WireMessage::error(e.code, e.message),
+            }
+        }
+        WireMessage::RunCompactionTaskV2 { job_id, .. } => {
             match state.inbox.enter_attempt(*job_id, None) {
+                Ok(guard) => Some(guard),
+                Err(e) => return WireMessage::error(e.code, e.message),
+            }
+        }
+        WireMessage::RunSinkStage { stage, .. } => {
+            match state.inbox.enter_attempt(stage.job_id, None) {
                 Ok(guard) => Some(guard),
                 Err(e) => return WireMessage::error(e.code, e.message),
             }
@@ -234,27 +213,19 @@ fn dispatch_worker_request(
     {
         return WireMessage::error(ErrorCode::Cancelled, "Query deadline expired");
     }
-    let scan_budget = match &msg {
-        WireMessage::RunStage {
-            job_id,
-            stage_id,
-            worker_id,
-            num_workers,
-            ..
-        }
-        | WireMessage::RunSinkStage {
-            job_id,
-            stage_id,
-            worker_id,
-            num_workers,
-            ..
-        } => state
+    let scan_budget = match msg.stage_envelope() {
+        Some(stage) => state
             .inbox
-            .static_progress(*job_id)
+            .static_progress(stage.job_id)
             .expect("active stage owns job")
-            .with_stage_limit(msg.stage_scan_limit())
-            .with_scan_shard(*job_id, *stage_id, *worker_id, *num_workers),
-        _ => Default::default(),
+            .with_stage_limit(stage.max_scan_bytes)
+            .with_scan_shard(
+                stage.job_id,
+                stage.stage_id,
+                stage.worker_id,
+                stage.num_workers,
+            ),
+        None => Default::default(),
     };
     let scan_budget = match msg.stage_identity() {
         Some((job, _)) => scan_budget.with_remote_charge(state.inbox.scan_charge(job)),
@@ -475,33 +446,18 @@ fn dispatch_worker_request(
             reqs,
         ),
         stage @ (WireMessage::RunStage { .. } | WireMessage::RunSinkStage { .. }) => {
-            let origin = match &stage {
-                WireMessage::RunStage {
-                    job_id,
-                    stage_id,
-                    worker_id,
-                    outgoing,
-                    ..
-                } => goose_ir::ErrorContext {
-                    query_id: Some(job_id.to_string()),
-                    stage_id: Some(*stage_id),
-                    attempt: outgoing.as_ref().and_then(|o| o.attempt),
-                    worker_id: Some(format!("worker-{worker_id}")),
-                    operator: None,
+            let envelope = stage.stage_envelope().expect("stage carries envelope");
+            let origin = goose_ir::ErrorContext {
+                query_id: Some(envelope.job_id.to_string()),
+                stage_id: Some(envelope.stage_id),
+                attempt: match &stage {
+                    WireMessage::RunStage { outgoing, .. } => {
+                        outgoing.as_ref().and_then(|o| o.attempt)
+                    }
+                    _ => None,
                 },
-                WireMessage::RunSinkStage {
-                    job_id,
-                    stage_id,
-                    worker_id,
-                    ..
-                } => goose_ir::ErrorContext {
-                    query_id: Some(job_id.to_string()),
-                    stage_id: Some(*stage_id),
-                    attempt: None,
-                    worker_id: Some(format!("worker-{worker_id}")),
-                    operator: None,
-                },
-                _ => Default::default(),
+                worker_id: Some(format!("worker-{}", envelope.worker_id)),
+                operator: None,
             };
             let cancelled = attempt
                 .as_ref()

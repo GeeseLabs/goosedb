@@ -272,6 +272,21 @@ fn validate_split_policy(policy: &StageSplitPolicy) -> exn::Result<(), Distribut
     Ok(())
 }
 
+fn validate_stage_envelope(
+    stage: &mut crate::protocol::StageEnvelope,
+) -> exn::Result<(), DistributedError> {
+    validate_physical_plan(&stage.plan, 0)?;
+    for scan in &stage.stage_scans {
+        validate_schema(&scan.schema)?;
+    }
+    validate_incoming_exchanges(&stage.incoming_exchanges)?;
+    if let Some(policy) = &stage.split_policy {
+        validate_split_policy(policy)?;
+    }
+    validate_tenant(&mut stage.tenant)?;
+    Ok(())
+}
+
 pub(crate) fn validate_wire_message(msg: &mut WireMessage) -> exn::Result<(), DistributedError> {
     match msg {
         WireMessage::RunCompactionTaskV2 { tenant, .. } => validate_tenant(tenant)?,
@@ -289,13 +304,9 @@ pub(crate) fn validate_wire_message(msg: &mut WireMessage) -> exn::Result<(), Di
             }
         }
         WireMessage::RunStage {
+            stage,
             stream_results,
-            plan,
-            stage_scans,
             outgoing,
-            incoming_exchanges,
-            split_policy,
-            tenant,
             ..
         } => {
             if *stream_results && outgoing.is_some() {
@@ -303,36 +314,13 @@ pub(crate) fn validate_wire_message(msg: &mut WireMessage) -> exn::Result<(), Di
                     "An exchange producer cannot also stream root results"
                 ));
             }
-            validate_physical_plan(plan, 0)?;
-            for scan in stage_scans {
-                validate_schema(&scan.schema)?;
-            }
+            validate_stage_envelope(stage)?;
             if let Some(out) = outgoing {
                 validate_outgoing_exchange(out)?;
             }
-            validate_incoming_exchanges(incoming_exchanges)?;
-            if let Some(policy) = split_policy {
-                validate_split_policy(policy)?;
-            }
-            validate_tenant(tenant)?;
         }
-        WireMessage::RunSinkStage {
-            plan,
-            stage_scans,
-            incoming_exchanges,
-            split_policy,
-            tenant,
-            ..
-        } => {
-            validate_physical_plan(plan, 0)?;
-            for scan in stage_scans {
-                validate_schema(&scan.schema)?;
-            }
-            validate_incoming_exchanges(incoming_exchanges)?;
-            if let Some(policy) = split_policy {
-                validate_split_policy(policy)?;
-            }
-            validate_tenant(tenant)?;
+        WireMessage::RunSinkStage { stage, .. } => {
+            validate_stage_envelope(stage)?;
         }
         WireMessage::PreparePipelineStage { tenant, .. } => {
             validate_tenant(tenant)?;

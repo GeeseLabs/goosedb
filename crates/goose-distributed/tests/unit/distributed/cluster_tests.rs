@@ -100,29 +100,31 @@ fn prepared_consumer_rejects_replacement_at_the_same_address() {
         deadline: Default::default(),
     };
     let run = WireMessage::RunStage {
-        job_id: 81,
-        stage_id: stage,
-        worker_id: 0,
-        num_workers: 1,
-        plan: Arc::new(PhysicalPlan::ExchangeSource {
-            has_filter_or_reduction: false,
-            estimated_base_rows: None,
-            exchange_id: 7,
-            schema: goose_ir::Schema::empty(),
-        }),
-        incoming_exchanges: vec![super::IncomingExchangeSpec::assigned(7, 1, false, vec![0])],
-        incoming_shuffle: None,
-        incoming_object_store_exchanges: vec![],
+        stage: goose_distributed::protocol::StageEnvelope {
+            job_id: 81,
+            stage_id: stage,
+            worker_id: 0,
+            num_workers: 1,
+            plan: Arc::new(PhysicalPlan::ExchangeSource {
+                has_filter_or_reduction: false,
+                estimated_base_rows: None,
+                exchange_id: 7,
+                schema: goose_ir::Schema::empty(),
+            }),
+            incoming_exchanges: vec![super::IncomingExchangeSpec::assigned(7, 1, false, vec![0])],
+            incoming_shuffle: None,
+            incoming_object_store_exchanges: vec![],
+            stage_scans: Vec::new(),
+            split_policy: None,
+            deadline: Default::default(),
+            tenant: Default::default(),
+            max_scan_bytes: None,
+            memory_limit_bytes: None,
+        },
         outgoing: None,
         stream_results: false,
         attempt: None,
-        stage_scans: Vec::new(),
-        split_policy: None,
-        deadline: Default::default(),
         query_deadline: Default::default(),
-        tenant: Default::default(),
-        max_scan_bytes: None,
-        memory_limit_bytes: None,
     };
     rpc(&open_job).unwrap();
     assert!(
@@ -143,17 +145,12 @@ fn prepared_consumer_rejects_replacement_at_the_same_address() {
         .is_err()
     );
     let mut next = run.clone();
-    if let WireMessage::RunStage {
-        plan,
-        incoming_exchanges,
-        ..
-    } = &mut next
-    {
-        *plan = Arc::new(PhysicalPlan::EmptyRelation {
+    if let WireMessage::RunStage { stage, .. } = &mut next {
+        stage.plan = Arc::new(PhysicalPlan::EmptyRelation {
             produce_one_row: false,
             schema: goose_ir::Schema::empty(),
         });
-        incoming_exchanges.clear();
+        stage.incoming_exchanges.clear();
     }
     assert!(matches!(
         rpc(&next).unwrap(),
@@ -617,17 +614,17 @@ fn hash_cte_consumers_colocate_keys_after_stage_width_changes() {
         listeners.push(
             start_listener(listener, stop.clone(), false, move |msg| {
                 if let WireMessage::RunStage {
-                    outgoing,
-                    incoming_exchanges,
-                    num_workers,
-                    ..
+                    stage, outgoing, ..
                 } = &msg
                 {
                     let shared = |id: u64| id & SHARED_EXCHANGE != 0;
                     let writes = outgoing.as_ref().is_some_and(|o| shared(o.exchange_id));
-                    let reads = incoming_exchanges.iter().any(|s| shared(s.exchange_id));
+                    let reads = stage
+                        .incoming_exchanges
+                        .iter()
+                        .any(|s| shared(s.exchange_id));
                     dispatched.fetch_or(writes, Ordering::AcqRel);
-                    seen.lock().push((writes, reads, *num_workers));
+                    seen.lock().push((writes, reads, stage.num_workers));
                 }
                 handle_worker_request(msg, &st, &sh)
             })
@@ -1057,12 +1054,11 @@ fn direct_exchange_loss_retries_once_materialized_and_respects_cancellation() {
                 None,
                 move |msg, socket| {
                     if let WireMessage::RunStage {
-                        job_id,
-                        outgoing,
-                        incoming_exchanges,
-                        ..
+                        stage, outgoing, ..
                     } = &msg
                     {
+                        let job_id = &stage.job_id;
+                        let incoming_exchanges = &stage.incoming_exchanges;
                         let first = {
                             let mut jobs = jobs.lock();
                             if !jobs.contains(job_id) {
@@ -1475,8 +1471,8 @@ fn check_committed_producer_loss(width: usize, case: ProducerLoss) {
                 // evaluation keeps the same row count and duplicates, with visibly
                 // different keys so a mixed read cannot satisfy the result oracle.
                 if failed.load(Ordering::Acquire)
-                    && let WireMessage::RunStage { plan, .. } = &mut msg
-                    && let PhysicalPlan::Limit { input, .. } = Arc::make_mut(plan)
+                    && let WireMessage::RunStage { stage, .. } = &mut msg
+                    && let PhysicalPlan::Limit { input, .. } = Arc::make_mut(&mut stage.plan)
                     && let PhysicalPlan::Values { rows, .. } = input.as_mut()
                 {
                     for row in rows {

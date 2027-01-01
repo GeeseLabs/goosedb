@@ -175,6 +175,60 @@ where
     }
 }
 
+/// Shared execution envelope for [`WireMessage::RunStage`] and [`WireMessage::RunSinkStage`].
+#[derive(Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct StageEnvelope {
+    pub job_id: u64,
+    pub stage_id: u64,
+    pub worker_id: usize,
+    pub num_workers: usize,
+
+    pub plan: Arc<PhysicalPlan>,
+    pub stage_scans: Vec<EncodedStageScan>,
+
+    #[rkyv(with = rkyv::with::AsBox)]
+    pub incoming_shuffle: Option<ObjectStoreShuffleSpec>,
+    /// When non-empty alongside `incoming_shuffle: Some(..)`, restricts object-store reads to
+    /// the listed exchange IDs so a stage can mix offloaded and direct-TCP inputs.
+    pub incoming_object_store_exchanges: Vec<u64>,
+    pub incoming_exchanges: Vec<IncomingExchangeSpec>,
+
+    #[rkyv(with = rkyv::with::AsBox)]
+    pub split_policy: Option<StageSplitPolicy>,
+    #[rkyv(with = rkyv::with::AsBox)]
+    pub memory_limit_bytes: Option<u64>,
+    /// Bounds this attempt of the stage; a recovery attempt may end before the query.
+    #[rkyv(with = rkyv::with::AsBox)]
+    pub deadline: goose_vector::QueryDeadline,
+    #[rkyv(with = rkyv::with::AsBox)]
+    pub max_scan_bytes: Option<u64>,
+
+    pub tenant: goose_ir::TenantTag,
+}
+
+impl std::fmt::Debug for StageEnvelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StageEnvelope")
+            .field("job_id", &self.job_id)
+            .field("stage_id", &self.stage_id)
+            .field("worker_id", &self.worker_id)
+            .field("num_workers", &self.num_workers)
+            .field("stage_scans", &self.stage_scans)
+            .field("incoming_shuffle", &self.incoming_shuffle)
+            .field(
+                "incoming_object_store_exchanges",
+                &self.incoming_object_store_exchanges,
+            )
+            .field("incoming_exchanges", &self.incoming_exchanges)
+            .field("split_policy", &self.split_policy)
+            .field("memory_limit_bytes", &self.memory_limit_bytes)
+            .field("deadline", &self.deadline)
+            .field("max_scan_bytes", &self.max_scan_bytes)
+            .field("tenant", &self.tenant)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Coordinator and worker messages. Declaration order determines the rkyv wire tags.
 #[derive(Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum WireMessage {
@@ -220,38 +274,13 @@ pub enum WireMessage {
     StopResultStream,
 
     RunStage {
+        stage: StageEnvelope,
         stream_results: bool,
-        job_id: u64,
-        stage_id: u64,
-        worker_id: usize,
-        num_workers: usize,
-
-        plan: Arc<PhysicalPlan>,
-        stage_scans: Vec<EncodedStageScan>,
-
         outgoing: Option<Box<OutgoingExchange>>,
-        #[rkyv(with = rkyv::with::AsBox)]
-        incoming_shuffle: Option<ObjectStoreShuffleSpec>,
-        /// When non-empty alongside `incoming_shuffle: Some(..)`, restricts object-store reads to
-        /// the listed exchange IDs so a stage can mix offloaded and direct-TCP inputs.
-        incoming_object_store_exchanges: Vec<u64>,
-        incoming_exchanges: Vec<IncomingExchangeSpec>,
-
-        #[rkyv(with = rkyv::with::AsBox)]
-        split_policy: Option<StageSplitPolicy>,
-        #[rkyv(with = rkyv::with::AsBox)]
-        memory_limit_bytes: Option<u64>,
-        /// Bounds this attempt of the stage; a recovery attempt may end before the query.
-        #[rkyv(with = rkyv::with::AsBox)]
-        deadline: goose_vector::QueryDeadline,
         /// The query's own deadline. Shuffle transfers of the stage's output stop with it,
         /// never with an earlier attempt-specific `deadline`.
         #[rkyv(with = rkyv::with::AsBox)]
         query_deadline: goose_vector::QueryDeadline,
-        #[rkyv(with = rkyv::with::AsBox)]
-        max_scan_bytes: Option<u64>,
-
-        tenant: goose_ir::TenantTag,
         /// Identifies this execution of the fragment to [`Self::CancelAttempt`].
         #[rkyv(with = rkyv::with::AsBox)]
         attempt: Option<u64>,
@@ -327,33 +356,9 @@ pub enum WireMessage {
     },
 
     RunSinkStage {
-        job_id: u64,
-        stage_id: u64,
-        worker_id: usize,
-        num_workers: usize,
+        stage: StageEnvelope,
         run_id: String,
-
-        plan: Arc<PhysicalPlan>,
-        stage_scans: Vec<EncodedStageScan>,
         sink_credentials: Vec<goose_vector::WireGrantEntry>,
-
-        #[rkyv(with = rkyv::with::AsBox)]
-        incoming_shuffle: Option<ObjectStoreShuffleSpec>,
-        /// When non-empty alongside `incoming_shuffle: Some(..)`, restricts object-store reads to
-        /// the listed exchange IDs so a sink stage can mix offloaded and direct-TCP inputs.
-        incoming_object_store_exchanges: Vec<u64>,
-        incoming_exchanges: Vec<IncomingExchangeSpec>,
-
-        #[rkyv(with = rkyv::with::AsBox)]
-        split_policy: Option<StageSplitPolicy>,
-        #[rkyv(with = rkyv::with::AsBox)]
-        memory_limit_bytes: Option<u64>,
-        #[rkyv(with = rkyv::with::AsBox)]
-        deadline: goose_vector::QueryDeadline,
-        #[rkyv(with = rkyv::with::AsBox)]
-        max_scan_bytes: Option<u64>,
-
-        tenant: goose_ir::TenantTag,
     },
     SinkStageResult {
         #[rkyv(with = rkyv::with::AsBox)]
@@ -513,47 +518,19 @@ impl std::fmt::Debug for WireMessage {
             Self::ResultCredit => f.write_str("ResultCredit"),
             Self::StopResultStream => f.write_str("StopResultStream"),
             Self::RunStage {
+                stage,
                 stream_results,
-                job_id,
-                stage_id,
-                worker_id,
-                num_workers,
-                plan: _,
-                stage_scans,
                 outgoing,
-                incoming_shuffle,
-                incoming_object_store_exchanges,
-                incoming_exchanges,
-                split_policy,
-                memory_limit_bytes,
-                deadline,
                 query_deadline,
-                max_scan_bytes,
-                tenant,
                 attempt,
             } => f
                 .debug_struct("RunStage")
+                .field("stage", stage)
                 .field("stream_results", stream_results)
-                .field("job_id", job_id)
-                .field("stage_id", stage_id)
-                .field("worker_id", worker_id)
-                .field("num_workers", num_workers)
-                .field("stage_scans", stage_scans)
                 .field("outgoing", outgoing)
-                .field("incoming_shuffle", incoming_shuffle)
-                .field(
-                    "incoming_object_store_exchanges",
-                    incoming_object_store_exchanges,
-                )
-                .field("incoming_exchanges", incoming_exchanges)
-                .field("split_policy", split_policy)
-                .field("memory_limit_bytes", memory_limit_bytes)
-                .field("deadline", deadline)
                 .field("query_deadline", query_deadline)
-                .field("max_scan_bytes", max_scan_bytes)
-                .field("tenant", tenant)
                 .field("attempt", attempt)
-                .finish_non_exhaustive(),
+                .finish(),
             Self::StageResult {
                 task_path,
                 progress,
@@ -637,43 +614,15 @@ impl std::fmt::Debug for WireMessage {
                 .field("active_tasks", active_tasks)
                 .finish(),
             Self::RunSinkStage {
-                job_id,
-                stage_id,
-                worker_id,
-                num_workers,
+                stage,
                 run_id,
-                plan: _,
-                stage_scans,
                 sink_credentials,
-                incoming_shuffle,
-                incoming_object_store_exchanges,
-                incoming_exchanges,
-                split_policy,
-                memory_limit_bytes,
-                deadline,
-                max_scan_bytes,
-                tenant,
             } => f
                 .debug_struct("RunSinkStage")
-                .field("job_id", job_id)
-                .field("stage_id", stage_id)
-                .field("worker_id", worker_id)
-                .field("num_workers", num_workers)
+                .field("stage", stage)
                 .field("run_id", run_id)
-                .field("stage_scans", stage_scans)
                 .field("sink_credentials", &RedactedGrants(sink_credentials))
-                .field("incoming_shuffle", incoming_shuffle)
-                .field(
-                    "incoming_object_store_exchanges",
-                    incoming_object_store_exchanges,
-                )
-                .field("incoming_exchanges", incoming_exchanges)
-                .field("split_policy", split_policy)
-                .field("memory_limit_bytes", memory_limit_bytes)
-                .field("deadline", deadline)
-                .field("max_scan_bytes", max_scan_bytes)
-                .field("tenant", tenant)
-                .finish_non_exhaustive(),
+                .finish(),
             Self::SinkStageResult {
                 task_path,
                 progress,
@@ -799,30 +748,40 @@ impl WireMessage {
         }
     }
 
-    pub fn stage_tenant(&self) -> goose_ir::TenantTag {
+    /// Returns the shared execution envelope for [`Self::RunStage`] and [`Self::RunSinkStage`].
+    pub fn stage_envelope(&self) -> Option<&StageEnvelope> {
         match self {
-            Self::RunCompactionTaskV2 { tenant, .. }
-            | Self::RunStage { tenant, .. }
-            | Self::RunSinkStage { tenant, .. } => tenant.clone(),
-            _ => goose_ir::TenantTag::default(),
-        }
-    }
-
-    pub(crate) fn stage_scan_limit(&self) -> Option<u64> {
-        match self {
-            Self::RunStage { max_scan_bytes, .. } | Self::RunSinkStage { max_scan_bytes, .. } => {
-                *max_scan_bytes
-            }
+            Self::RunStage { stage, .. } | Self::RunSinkStage { stage, .. } => Some(stage),
             _ => None,
         }
     }
 
+    /// Returns a mutable reference to the shared execution envelope for [`Self::RunStage`] and
+    /// [`Self::RunSinkStage`].
+    pub fn stage_envelope_mut(&mut self) -> Option<&mut StageEnvelope> {
+        match self {
+            Self::RunStage { stage, .. } | Self::RunSinkStage { stage, .. } => Some(stage),
+            _ => None,
+        }
+    }
+
+    pub fn stage_tenant(&self) -> goose_ir::TenantTag {
+        if let Some(stage) = self.stage_envelope() {
+            return stage.tenant.clone();
+        }
+        match self {
+            Self::RunCompactionTaskV2 { tenant, .. } => tenant.clone(),
+            _ => goose_ir::TenantTag::default(),
+        }
+    }
+
     pub(crate) fn stage_deadline(&self) -> goose_vector::QueryDeadline {
+        if let Some(stage) = self.stage_envelope() {
+            return stage.deadline;
+        }
         match self {
             Self::RunCompactionTaskV2 { deadline, .. }
-            | Self::PreparePipelineStage { deadline, .. }
-            | Self::RunStage { deadline, .. }
-            | Self::RunSinkStage { deadline, .. } => *deadline,
+            | Self::PreparePipelineStage { deadline, .. } => *deadline,
             _ => Default::default(),
         }
     }
@@ -871,17 +830,14 @@ impl WireMessage {
     }
 
     pub(crate) fn stage_identity(&self) -> Option<(u64, u64)> {
+        if let Some(stage) = self.stage_envelope() {
+            return Some((stage.job_id, stage.stage_id));
+        }
         match self {
             Self::RunCompactionTaskV2 {
                 job_id, group_id, ..
             } => Some((*job_id, *group_id)),
             Self::CoalesceShuffleSegments { job_id, .. } => Some((*job_id, 0)),
-            Self::RunStage {
-                job_id, stage_id, ..
-            }
-            | Self::RunSinkStage {
-                job_id, stage_id, ..
-            } => Some((*job_id, *stage_id)),
             _ => None,
         }
     }
@@ -907,12 +863,8 @@ impl WireMessage {
     }
 
     fn stage_scans(&self) -> Option<&[EncodedStageScan]> {
-        match self {
-            Self::RunStage { stage_scans, .. } | Self::RunSinkStage { stage_scans, .. } => {
-                Some(stage_scans)
-            }
-            _ => None,
-        }
+        self.stage_envelope()
+            .map(|stage| stage.stage_scans.as_slice())
     }
 
     /// Splits this message's frame into bytes built for this send and slices it borrows, so
@@ -1238,13 +1190,12 @@ fn decode_stage_frame(frame: &[u8]) -> exn::Result<WireMessage, DistributedError
         .split_at_checked(control_len)
         .ok_or_else(truncated)?;
     let mut msg: WireMessage = decode_rkyv_bytes(control)?;
-    let (WireMessage::RunStage { stage_scans, .. } | WireMessage::RunSinkStage { stage_scans, .. }) =
-        &mut msg
-    else {
+    let Some(stage) = msg.stage_envelope_mut() else {
         exn::bail!(DistributedError::data_corruption(
             "Stage frame holds another message"
         ));
     };
+    let stage_scans = &mut stage.stage_scans;
     if stage_scans.len() != count {
         exn::bail!(DistributedError::data_corruption(
             "Stage frame payload count does not match its scans"

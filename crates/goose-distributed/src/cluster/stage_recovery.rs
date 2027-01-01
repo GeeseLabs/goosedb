@@ -180,14 +180,15 @@ impl Fragment {
     /// read, or guarantee that an order-sensitive producer chose the same rows.
     fn permits_local_replay(&self) -> bool {
         let WireMessage::RunStage {
-            plan,
+            stage,
             outgoing: Some(out),
-            split_policy,
             ..
         } = &*self.request
         else {
             return false;
         };
+        let plan = &stage.plan;
+        let split_policy = &stage.split_policy;
         if split_policy
             .as_ref()
             .is_some_and(|p| p.work_lease.as_ref().is_some_and(|l| !l.is_static))
@@ -812,10 +813,8 @@ impl<'a> StageRoster<'a> {
         let replay = kind.is_replay();
         let repeat = kind.is_repeat();
         let WireMessage::RunStage {
+            stage: envelope,
             outgoing,
-            worker_id,
-            num_workers,
-            split_policy,
             attempt: message_attempt,
             stream_results,
             ..
@@ -828,6 +827,9 @@ impl<'a> StageRoster<'a> {
                 )),
             );
         };
+        let worker_id = &envelope.worker_id;
+        let num_workers = &envelope.num_workers;
+        let split_policy = &mut envelope.split_policy;
         let instance = {
             let members = self.members.lock();
             if let Some(policy) = split_policy {
@@ -959,13 +961,18 @@ impl<'a> StageRoster<'a> {
         let replay = kind.is_replay();
         let dynamic_lease = matches!(
             template,
-            WireMessage::RunStage {
-                split_policy: Some(policy),
-                ..
-            } if policy.work_lease.as_ref().is_some_and(|l| !l.is_static)
+            WireMessage::RunStage { stage, .. }
+                if stage
+                    .split_policy
+                    .as_ref()
+                    .and_then(|policy| policy.work_lease.as_ref())
+                    .is_some_and(|l| !l.is_static)
         );
-        let live_input = matches!(template, WireMessage::RunStage { incoming_exchanges, .. }
-            if incoming_exchanges.iter().any(|input| input.pipelined));
+        let live_input = matches!(
+            template,
+            WireMessage::RunStage { stage, .. }
+                if stage.incoming_exchanges.iter().any(|input| input.pipelined)
+        );
         if replay && live_input {
             return Err(DistributedError::transport(
                 "Lost the committed output of a live exchange pair",
@@ -999,11 +1006,10 @@ impl<'a> StageRoster<'a> {
                 && (replay
                     || match template {
                         WireMessage::RunStage {
-                            incoming_exchanges,
-                            outgoing,
-                            ..
+                            stage, outgoing, ..
                         } => {
-                            incoming_exchanges
+                            stage
+                                .incoming_exchanges
                                 .iter()
                                 .any(|s| env.stages.exchange_has_local_chunks(s.exchange_id))
                                 || outgoing
@@ -1021,16 +1027,16 @@ impl<'a> StageRoster<'a> {
             workers.sort_by_key(|w| w != preferred);
             let mut message = template.clone();
             let WireMessage::RunStage {
-                incoming_exchanges,
-                incoming_shuffle,
-                deadline,
-                ..
+                stage: envelope, ..
             } = &mut message
             else {
                 return Err(DistributedError::internal(
                     "Replay requires a fixed logical fragment",
                 ));
             };
+            let incoming_exchanges = &mut envelope.incoming_exchanges;
+            let incoming_shuffle = &mut envelope.incoming_shuffle;
+            let deadline = &mut envelope.deadline;
             if pinned.is_none() {
                 let needs_overflow_store = self
                     .refresh_inputs(env, incoming_exchanges)
@@ -1111,9 +1117,8 @@ impl<'a> StageRoster<'a> {
                         continue;
                     }
                     let lost_input = match &message {
-                        WireMessage::RunStage {
-                            incoming_exchanges, ..
-                        } => incoming_exchanges
+                        WireMessage::RunStage { stage, .. } => stage
+                            .incoming_exchanges
                             .iter()
                             .flat_map(|s| &s.committed)
                             .map(|r| r.attempt)
@@ -1222,14 +1227,11 @@ impl<'a> StageRoster<'a> {
                 .stages
                 .check_aborted()
                 .and_then(|()| match &mut message {
-                    WireMessage::RunStage {
-                        incoming_exchanges,
-                        incoming_shuffle,
-                        ..
-                    } => {
-                        let needs_overflow = self.refresh_inputs(env, incoming_exchanges)?;
-                        if needs_overflow && incoming_shuffle.is_none() {
-                            *incoming_shuffle = env
+                    WireMessage::RunStage { stage, .. } => {
+                        let needs_overflow =
+                            self.refresh_inputs(env, &mut stage.incoming_exchanges)?;
+                        if needs_overflow && stage.incoming_shuffle.is_none() {
+                            stage.incoming_shuffle = env
                                 .shuffle_spec
                                 .cloned()
                                 .or_else(|| env.stages.auto_shuffle_spec.clone());
