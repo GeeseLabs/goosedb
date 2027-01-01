@@ -13,39 +13,49 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use asyncband::mutex::Mutex as AsyncMutex;
-use fastant::Instant;
+use goose_iceberg_catalog::AsyncLoadedView;
+use goose_iceberg_catalog::AsyncRestAuth;
+use goose_iceberg_catalog::AsyncRestClient;
 use goose_iceberg_catalog::CatalogStoreError;
 use goose_iceberg_catalog::CreateViewRequest;
 use goose_iceberg_catalog::ReplaceViewRequest;
+use goose_iceberg_catalog::async_io::BoxFuture;
+use goose_iceberg_catalog::async_io::Clock;
+use goose_iceberg_catalog::async_io::HttpIo;
+use goose_iceberg_catalog::async_io::HttpRequest;
+use goose_iceberg_catalog::async_io::HttpResponse;
+use goose_iceberg_catalog::async_io::RequestSigner;
+use goose_iceberg_catalog::async_io::SystemClock;
+pub use goose_iceberg_catalog::rest_protocol::CommitTableRequest;
 pub use goose_iceberg_catalog::rest_protocol::CommitTableResponse;
 pub use goose_iceberg_catalog::rest_protocol::CreateTableRequest;
 pub use goose_iceberg_catalog::rest_protocol::ListNamespacesResponse;
 pub use goose_iceberg_catalog::rest_protocol::ListTablesResponse;
 pub use goose_iceberg_catalog::rest_protocol::OAuthClientCredentials;
 pub use goose_iceberg_catalog::rest_protocol::RestCatalogConfig;
-use goose_iceberg_catalog::rest_protocol::RestHttpRequest;
 pub use goose_iceberg_catalog::rest_protocol::RestTableIdentifier as TableIdentifier;
+use goose_iceberg_catalog::rest_protocol::SigV4RejectionKind;
 use goose_iceberg_catalog::rest_protocol::{self};
 use goose_iceberg_spec::ViewMetadata;
-use goose_ir::ErrorCode;
-pub use rest_protocol::CommitTableRequest;
-use serde::Deserialize;
-use serde::Serialize;
+use parking_lot::Mutex;
 
 use crate::IoError;
 use crate::RestErrorDetail;
+use crate::aws_credentials::chain::Lease;
 use crate::http_client::catalog_request;
 use crate::http_client::validate_http_url;
-use crate::iceberg::writer::publish::is_definite_publish_rejection;
+use crate::iceberg::s3_cas_catalog::io_to_store_err;
+use crate::iceberg::s3_cas_catalog::store_kind_to_error_code;
 use crate::sigv4::Rejection;
 pub use crate::sigv4::SigV4Auth;
 use crate::sigv4::rejection;
+
 pub type LoadTableResponse = rest_protocol::LoadTableResponse<
     crate::credentials::ScopedGrant,
     crate::credentials::CredentialProperties,
@@ -57,6 +67,15 @@ pub type LoadTableResponse = rest_protocol::LoadTableResponse<
 pub struct LoadViewResponse {
     pub metadata_location: String,
     pub metadata: ViewMetadata,
+}
+
+impl From<AsyncLoadedView> for LoadViewResponse {
+    fn from(loaded: AsyncLoadedView) -> Self {
+        Self {
+            metadata_location: loaded.metadata_location,
+            metadata: loaded.metadata,
+        }
+    }
 }
 
 /// Authentication for a catalog endpoint. Credential material is kept out of diagnostics.
@@ -71,59 +90,342 @@ pub enum RestCatalogAuth {
     SigV4(SigV4Auth),
 }
 
-impl RestCatalogAuth {
-    fn kind(&self) -> rest_protocol::RestAuthKind {
-        match self {
-            Self::None => rest_protocol::RestAuthKind::None,
-            Self::Bearer(_) => rest_protocol::RestAuthKind::Bearer,
-            Self::BearerFile(_) => rest_protocol::RestAuthKind::BearerFile,
-            Self::OAuth2(_) => rest_protocol::RestAuthKind::OAuth2,
-            Self::SigV4(_) => rest_protocol::RestAuthKind::SigV4,
-        }
-    }
-}
-
 impl std::fmt::Debug for RestCatalogAuth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("RestCatalogAuth([redacted])")
     }
 }
 
-/// Cached OAuth2 bearer token state shared across clones of [`IcebergRestClient`].
+/// Single-flight OAuth2 token response cache used by [`GooseHttpIo`] so concurrent 401 waves
+/// coalesce into one token-endpoint refresh without interfering with TTL-based refreshes.
 #[derive(Default)]
-struct OAuthTokenState {
-    bearer_token: Option<String>,
-    expires_at: Option<Instant>,
+struct OAuthRefreshCache {
+    #[cfg(feature = "test-utils")]
+    primed: Option<HttpResponse>,
+    rejected_token: Option<String>,
+    refreshed_for_rejected: Option<(String, Option<u64>, HttpResponse)>,
 }
 
-impl OAuthTokenState {
-    fn needs_refresh(&self, now: Instant) -> bool {
-        match (&self.bearer_token, self.expires_at) {
-            (None, _) => true,
-            (Some(_), Some(exp)) => now >= exp,
-            (Some(_), None) => false,
+/// [`HttpIo`] bridge over `goose_io::http_client::catalog_request` enforcing [`HttpUrlPolicy`],
+/// recording structured [`RestErrorDetail`] for callers, and coalescing concurrent OAuth2 token
+/// refreshes.
+struct GooseHttpIo {
+    http_policy: crate::HttpUrlPolicy,
+    last_error_detail: Mutex<Option<RestErrorDetail>>,
+    oauth_lock: AsyncMutex<()>,
+    oauth_cache: Mutex<OAuthRefreshCache>,
+}
+
+impl GooseHttpIo {
+    fn new(http_policy: crate::HttpUrlPolicy) -> Self {
+        Self {
+            http_policy,
+            last_error_detail: Mutex::new(None),
+            oauth_lock: AsyncMutex::new(()),
+            oauth_cache: Mutex::new(OAuthRefreshCache::default()),
         }
+    }
+
+    fn is_oauth_token_request(req: &HttpRequest<'_>) -> bool {
+        req.method == "POST"
+            && req
+                .body
+                .is_some_and(|b| b.windows(29).any(|w| w == b"grant_type=client_credentials"))
+    }
+
+    fn bearer_token_header<'a>(headers: &'a [(&'a str, &'a str)]) -> Option<&'a str> {
+        headers.iter().find_map(|(k, v)| {
+            k.eq_ignore_ascii_case("authorization")
+                .then(|| v.strip_prefix("Bearer "))
+                .flatten()
+        })
+    }
+
+    fn take_last_error_detail(&self) -> Option<RestErrorDetail> {
+        self.last_error_detail.lock().take()
+    }
+
+    fn map_error(&self, err: CatalogStoreError) -> exn::Exn<IoError> {
+        let code = store_kind_to_error_code(err.kind());
+        let message = crate::redact_uri_in_text(err.message());
+        let io = IoError::new(code, message);
+        if let Some(detail) = self.take_last_error_detail()
+            && err.message().contains("Iceberg REST returned HTTP ")
+        {
+            return exn::Exn::new(detail).raise(io);
+        }
+        exn::Exn::new(io)
+    }
+
+    async fn send_raw(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        idempotent: bool,
+    ) -> Result<HttpResponse, CatalogStoreError> {
+        let resp = catalog_request(
+            method,
+            url,
+            body,
+            headers,
+            None,
+            self.http_policy,
+            idempotent,
+        )
+        .await
+        .map_err(io_to_store_err)?;
+        if !(200..300).contains(&resp.status) {
+            let detail = RestErrorDetail {
+                status: resp.status,
+                error_type: rest_protocol::extract_iceberg_error_type(&resp.body),
+            };
+            *self.last_error_detail.lock() = Some(detail);
+            if resp.status == 401
+                && let Some(tok) = Self::bearer_token_header(headers)
+            {
+                self.oauth_cache.lock().rejected_token = Some(tok.to_owned());
+            }
+        }
+        Ok(HttpResponse {
+            status: resp.status,
+            headers: resp.headers.into_iter().collect(),
+            body: resp.body,
+        })
     }
 }
 
-/// Async Apache Iceberg REST Catalog HTTP client (`GET /v1/config`, namespaces, tables) with
-/// static bearer tokens, auto-refreshing OAuth2 `client_credentials` sessions or AWS request
-/// signatures.
+impl HttpIo for GooseHttpIo {
+    fn send<'a>(
+        &'a self,
+        request: HttpRequest<'a>,
+    ) -> BoxFuture<'a, Result<HttpResponse, CatalogStoreError>> {
+        Box::pin(async move {
+            if Self::is_oauth_token_request(&request) {
+                let _guard = self.oauth_lock.lock().await;
+                let rejected_at_entry = {
+                    #[cfg(feature = "test-utils")]
+                    {
+                        if let Some(primed) = self.oauth_cache.lock().primed.take() {
+                            return Ok(primed);
+                        }
+                    }
+                    let now_ms = SystemClock.now_ms();
+                    let cache = self.oauth_cache.lock();
+                    if let (Some(rejected), Some((for_tok, exp_ms, resp))) =
+                        (&cache.rejected_token, &cache.refreshed_for_rejected)
+                        && rejected == for_tok
+                        && exp_ms.is_none_or(|exp| now_ms < exp)
+                    {
+                        return Ok(resp.clone());
+                    }
+                    cache.rejected_token.clone()
+                };
+                let resp = self
+                    .send_raw(
+                        request.method,
+                        request.url,
+                        request.headers,
+                        request.body,
+                        request.idempotent,
+                    )
+                    .await?;
+                if let (Some(rejected), Ok(parsed)) = (
+                    rejected_at_entry,
+                    rest_protocol::parse_oauth_token_response(
+                        resp.status,
+                        &resp.body,
+                        rest_protocol::DEFAULT_OAUTH_EXPIRY_SKEW,
+                    ),
+                ) {
+                    let exp_ms = parsed.effective_ttl.map(|ttl| {
+                        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+                        SystemClock.now_ms().saturating_add(ttl_ms)
+                    });
+                    self.oauth_cache.lock().refreshed_for_rejected =
+                        Some((rejected, exp_ms, resp.clone()));
+                }
+                return Ok(resp);
+            }
+            self.send_raw(
+                request.method,
+                request.url,
+                request.headers,
+                request.body,
+                request.idempotent,
+            )
+            .await
+        })
+    }
+}
+
+/// [`RequestSigner`] adapter over [`SigV4Auth`] preserving credential leasing and single-retry
+/// renewal on expired tokens or clock skew.
+struct SigV4RequestSigner {
+    auth: SigV4Auth,
+    lease: AsyncMutex<Option<Lease>>,
+}
+
+impl SigV4RequestSigner {
+    fn new(auth: SigV4Auth) -> Self {
+        Self {
+            auth,
+            lease: AsyncMutex::new(None),
+        }
+    }
+
+    async fn current_lease(&self) -> Result<Lease, CatalogStoreError> {
+        let mut guard = self.lease.lock().await;
+        if let Some(lease) = guard.as_ref() {
+            return Ok(lease.clone());
+        }
+        let lease = self.auth.lease().await.map_err(io_to_store_err)?;
+        *guard = Some(lease.clone());
+        Ok(lease)
+    }
+}
+
+impl RequestSigner for SigV4RequestSigner {
+    fn service(&self) -> &str {
+        &self.auth.service
+    }
+
+    fn prepare<'a>(&'a self) -> BoxFuture<'a, Result<(), CatalogStoreError>> {
+        Box::pin(async move {
+            let _ = self.current_lease().await?;
+            Ok(())
+        })
+    }
+
+    fn sign<'a>(
+        &'a self,
+        method: &'a str,
+        url: &'a str,
+        headers: &'a [(&'a str, &'a str)],
+        body: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<(String, String)>, CatalogStoreError>> {
+        Box::pin(async move {
+            let lease = self.current_lease().await?;
+            let signed = self
+                .auth
+                .sign(method, url, headers, body, &lease)
+                .await
+                .map_err(io_to_store_err)?;
+            Ok(signed.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+        })
+    }
+
+    fn classify_rejection(&self, response: &HttpResponse) -> Option<(String, SigV4RejectionKind)> {
+        let headers: HashMap<String, String> = response.headers.iter().cloned().collect();
+        let raw = crate::http_client::HttpResponse {
+            status: response.status,
+            headers,
+            body: response.body.clone(),
+        };
+        let (reason, kind) = rejection(&raw)?;
+        let mapped = match kind {
+            Rejection::Credential => SigV4RejectionKind::ExpiredCredentials,
+            Rejection::Clock => SigV4RejectionKind::ClockSkew,
+            Rejection::Final => SigV4RejectionKind::Final,
+        };
+        Some((reason.to_owned(), mapped))
+    }
+
+    fn renew<'a>(
+        &'a self,
+        kind: SigV4RejectionKind,
+    ) -> BoxFuture<'a, Result<bool, CatalogStoreError>> {
+        Box::pin(async move {
+            let mapped = match kind {
+                SigV4RejectionKind::ExpiredCredentials => Rejection::Credential,
+                SigV4RejectionKind::ClockSkew => Rejection::Clock,
+                SigV4RejectionKind::Final => Rejection::Final,
+            };
+            let mut guard = self.lease.lock().await;
+            let current = match guard.as_ref() {
+                Some(lease) => lease.clone(),
+                None => self.auth.lease().await.map_err(io_to_store_err)?,
+            };
+            match self
+                .auth
+                .renew(&current, mapped)
+                .await
+                .map_err(io_to_store_err)?
+            {
+                Some(renewed) => {
+                    *guard = Some(renewed);
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        })
+    }
+}
+
 #[derive(Clone)]
-pub struct IcebergRestClient {
+struct RestClientState {
     base_url: String,
     http_policy: crate::HttpUrlPolicy,
     auth: Arc<RestCatalogAuth>,
     delegated_expiry: Option<i64>,
     prefix: Option<String>,
     warehouse: Option<String>,
-    discovered_prefix: Arc<AsyncMutex<Option<String>>>,
-    oauth_token: Arc<AsyncMutex<OAuthTokenState>>,
+    http: Arc<GooseHttpIo>,
+    inner: AsyncRestClient,
+}
+
+/// Async Apache Iceberg REST Catalog HTTP client (`GET /v1/config`, namespaces, tables, views)
+/// backed by [`goose_iceberg_catalog::AsyncRestClient`].
+#[derive(Clone)]
+pub struct IcebergRestClient {
+    state: Arc<RestClientState>,
 }
 
 impl std::fmt::Debug for IcebergRestClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("IcebergRestClient([redacted])")
+    }
+}
+
+impl RestClientState {
+    fn build_inner(
+        base_url: &str,
+        http: Arc<GooseHttpIo>,
+        auth: &RestCatalogAuth,
+        prefix: Option<&str>,
+        warehouse: Option<&str>,
+    ) -> AsyncRestClient {
+        let async_auth = match auth {
+            RestCatalogAuth::None => AsyncRestAuth::None,
+            RestCatalogAuth::Bearer(tok) => AsyncRestAuth::Bearer(tok.clone()),
+            RestCatalogAuth::BearerFile(path) => AsyncRestAuth::BearerFile(path.clone()),
+            RestCatalogAuth::OAuth2(creds) => AsyncRestAuth::OAuth2(creds.clone()),
+            RestCatalogAuth::SigV4(sigv4) => {
+                AsyncRestAuth::SigV4(Arc::new(SigV4RequestSigner::new(sigv4.clone())))
+            }
+        };
+        let mut client = AsyncRestClient::new(base_url, http)
+            .with_clock(Arc::new(SystemClock))
+            .with_auth(async_auth);
+        if let Some(p) = prefix {
+            client = client.with_prefix(p);
+        }
+        if let Some(w) = warehouse {
+            client = client.with_warehouse(w);
+        }
+        client
+    }
+
+    fn rebuild(&mut self) {
+        self.http = Arc::new(GooseHttpIo::new(self.http_policy));
+        self.inner = Self::build_inner(
+            &self.base_url,
+            Arc::clone(&self.http),
+            &self.auth,
+            self.prefix.as_deref(),
+            self.warehouse.as_deref(),
+        );
     }
 }
 
@@ -133,29 +435,35 @@ impl IcebergRestClient {
         while base.ends_with('/') {
             base.pop();
         }
+        let http_policy = crate::HttpUrlPolicy::default();
+        let auth = Arc::new(RestCatalogAuth::None);
+        let http = Arc::new(GooseHttpIo::new(http_policy));
+        let inner = RestClientState::build_inner(&base, Arc::clone(&http), &auth, None, None);
         Self {
-            base_url: base,
-            http_policy: Default::default(),
-            auth: Arc::new(RestCatalogAuth::None),
-            delegated_expiry: None,
-            prefix: None,
-            warehouse: None,
-            discovered_prefix: Arc::new(AsyncMutex::new(None)),
-            oauth_token: Arc::new(AsyncMutex::new(OAuthTokenState::default())),
+            state: Arc::new(RestClientState {
+                base_url: base,
+                http_policy,
+                auth,
+                delegated_expiry: None,
+                prefix: None,
+                warehouse: None,
+                http,
+                inner,
+            }),
         }
     }
 
     pub fn with_auth(mut self, auth: RestCatalogAuth) -> Self {
-        self.auth = Arc::new(auth);
-        self.oauth_token = Arc::new(AsyncMutex::new(OAuthTokenState::default()));
-        self.discovered_prefix = Arc::new(AsyncMutex::new(None));
+        let st = Arc::make_mut(&mut self.state);
+        st.auth = Arc::new(auth);
+        st.rebuild();
         self
     }
 
     /// Authenticates as a verified caller whose identity `expires` at this Unix time.
     pub(crate) fn with_delegated_auth(self, auth: RestCatalogAuth, expires: u64) -> Self {
         let mut client = self.with_auth(auth);
-        client.delegated_expiry =
+        Arc::make_mut(&mut client.state).delegated_expiry =
             Some(i64::try_from(expires.saturating_mul(1000)).unwrap_or(i64::MAX));
         client
     }
@@ -180,268 +488,121 @@ impl IcebergRestClient {
     }
 
     pub fn with_http_policy(mut self, policy: crate::HttpUrlPolicy) -> Self {
-        self.http_policy = policy;
-        self.discovered_prefix = Arc::new(AsyncMutex::new(None));
+        let st = Arc::make_mut(&mut self.state);
+        st.http_policy = policy;
+        st.rebuild();
         self
     }
 
     pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.prefix = Some(prefix.into());
+        let st = Arc::make_mut(&mut self.state);
+        st.prefix = Some(prefix.into());
+        st.rebuild();
         self
     }
 
     /// Selects the warehouse passed to the catalog configuration endpoint.
     pub fn with_warehouse(mut self, warehouse: impl Into<String>) -> Self {
-        self.warehouse = Some(warehouse.into());
-        self.discovered_prefix = Arc::new(AsyncMutex::new(None));
+        let st = Arc::make_mut(&mut self.state);
+        st.warehouse = Some(warehouse.into());
+        st.rebuild();
         self
     }
 
     /// Validates the URL without requesting catalog data.
     pub fn validate_endpoint(&self) -> exn::Result<(), IoError> {
-        if self.base_url.contains(['?', '#']) {
-            exn::bail!(IoError::invalid_sql(
-                "Iceberg REST catalog URI must not contain a query or fragment"
-            ));
-        }
-        validate_http_url(&self.base_url)?;
-        self.http_policy.validate_http_url(&self.base_url)?;
+        self.state
+            .inner
+            .validate_endpoint()
+            .map_err(|e| self.state.http.map_error(e))?;
+        validate_http_url(&self.state.base_url)?;
+        self.state
+            .http_policy
+            .validate_http_url(&self.state.base_url)?;
         Ok(())
     }
 
     pub fn base_url(&self) -> &str {
-        &self.base_url
+        self.state.inner.base_url()
     }
 
     /// Whether this client signs requests for Amazon S3 Tables. That catalog assigns every
     /// table location itself, does not stage creations, and drops a table only with its data.
     pub fn is_s3_tables(&self) -> bool {
-        matches!(self.auth.as_ref(), RestCatalogAuth::SigV4(auth) if auth.service == "s3tables")
+        self.state.inner.is_s3_tables()
     }
 
+    #[cfg(feature = "test-utils")]
     pub(crate) async fn resolve_bearer_token(
         &self,
         failed_token: Option<&str>,
     ) -> exn::Result<(Option<String>, bool), IoError> {
-        let creds = match self.auth.as_ref() {
-            RestCatalogAuth::Bearer(token) => return Ok((Some(token.clone()), false)),
-            RestCatalogAuth::BearerFile(path) => return Ok((Some(read_bearer_file(path)?), false)),
-            RestCatalogAuth::OAuth2(creds) => creds,
-            RestCatalogAuth::None | RestCatalogAuth::SigV4(_) => return Ok((None, false)),
-        };
-        let mut session = self.oauth_token.lock().await;
-        let now = Instant::now();
-        // Only force-refresh on 401 if no concurrent caller already rotated the token while we
-        // waited on the session mutex (prevents N-way 401 refresh stampedes).
-        let force_refresh =
-            failed_token.is_some() && session.bearer_token.as_deref() == failed_token;
-        if force_refresh || session.needs_refresh(now) {
-            let (endpoint, req) = creds.build_token_request(&self.base_url);
-            let owned = req.headers(None);
-            let headers: Vec<_> = owned
-                .iter()
-                .map(|(key, value)| (*key, value.as_str()))
-                .collect();
-            let resp = catalog_request(
-                req.method,
-                &endpoint,
-                req.body.as_deref(),
-                &headers,
-                None,
-                self.http_policy,
-                req.idempotent_read,
-            )
-            .await?;
-            let parsed = rest_protocol::parse_oauth_token_response(
-                resp.status,
-                &resp.body,
-                rest_protocol::DEFAULT_OAUTH_EXPIRY_SKEW,
-            )
-            .map_err(|err| {
-                let code = crate::iceberg::s3_cas_catalog::store_kind_to_error_code(err.kind());
-                let msg = format!(
-                    "{} {}",
-                    err.message(),
-                    rest_protocol::oauth_token_remediation_hint(resp.status)
-                );
-                exn::Exn::new(IoError::new(code, msg))
-            })?;
-            let expires_at = parsed
-                .effective_ttl
-                .and_then(|ttl| Instant::now().checked_add(ttl));
-            session.bearer_token = Some(parsed.access_token.clone());
-            session.expires_at = expires_at;
-            return Ok((Some(parsed.access_token), true));
-        }
-        Ok((session.bearer_token.clone(), true))
-    }
-
-    async fn get_json<T: for<'de> Deserialize<'de>>(
-        &self,
-        path: &str,
-        delegate: bool,
-    ) -> exn::Result<T, IoError> {
-        let body = self.send(RestHttpRequest::get(path, delegate)).await?;
-        parse_response(&body)
-    }
-
-    /// Sends one catalog request and returns the body of a successful response. Only reads
-    /// are retried by the transport: a mutation may take effect before its response is lost.
-    async fn send(&self, request: RestHttpRequest) -> exn::Result<Vec<u8>, IoError> {
-        let method = request.method;
-        let path = &request.path;
-        let body = request.body.as_deref();
-        self.validate_endpoint()?;
-        let url = rest_protocol::RestRoutes::full_url(&self.base_url, path);
-        let (mut token, has_oauth) = self.resolve_bearer_token(None).await?;
-        let mut signer = match self.auth.as_ref() {
-            RestCatalogAuth::SigV4(auth) => Some((auth, auth.lease().await?)),
-            _ => None,
-        };
-        for attempt in 0..2 {
-            let owned = request.headers(token.as_deref());
-            let mut headers: Vec<_> = owned
-                .iter()
-                .map(|(key, value)| (*key, value.as_str()))
-                .collect();
-            let signature = match &signer {
-                Some((auth, lease)) => {
-                    auth.sign(method, &url, &headers, body.unwrap_or_default(), lease)
-                        .await?
+        match self.state.auth.as_ref() {
+            RestCatalogAuth::Bearer(token) => Ok((Some(token.clone()), false)),
+            RestCatalogAuth::BearerFile(path) => {
+                let tok = rest_protocol::read_bearer_token_file(path)
+                    .map_err(|err| IoError::auth_required(err.message().to_owned()))?;
+                Ok((Some(tok), false))
+            }
+            RestCatalogAuth::OAuth2(creds) => {
+                if let Some(failed) = failed_token {
+                    self.state.http.oauth_cache.lock().rejected_token = Some(failed.to_owned());
                 }
-                None => Vec::new(),
-            };
-            headers.extend(
-                signature
-                    .iter()
-                    .map(|(name, value)| (*name, value.as_str())),
-            );
-            let resp = catalog_request(
-                method,
-                &url,
-                body,
-                &headers,
-                None,
-                self.http_policy,
-                request.idempotent_read,
-            )
-            .await?;
-            if resp.status == 401 && has_oauth && attempt == 0 {
-                let (fresh, _) = self.resolve_bearer_token(token.as_deref()).await?;
-                token = fresh;
-                continue;
-            }
-            let rejected = signer.is_some().then(|| rejection(&resp)).flatten();
-            if let Some((auth, lease)) = &mut signer
-                && let Some((_, rejection)) = rejected
-                && attempt == 0
-                && let Some(renewed) = auth.renew(lease, rejection).await?
-            {
-                *lease = renewed;
-                continue;
-            }
-            if !(200..300).contains(&resp.status) {
-                let sigv4_ref = rejected.as_ref().map(|(reason, kind)| {
-                    let mapped = match kind {
-                        Rejection::Credential => {
-                            rest_protocol::SigV4RejectionKind::ExpiredCredentials
-                        }
-                        Rejection::Clock => rest_protocol::SigV4RejectionKind::ClockSkew,
-                        Rejection::Final => rest_protocol::SigV4RejectionKind::Final,
-                    };
-                    (*reason, mapped)
-                });
-                let auth_kind = if token.is_none() && signer.is_none() {
-                    rest_protocol::RestAuthKind::None
-                } else {
-                    self.auth.kind()
-                };
-                let err = rest_protocol::format_rest_http_error(
+                let (endpoint, req) = creds.build_token_request(&self.state.base_url);
+                let owned = req.headers(None);
+                let headers: Vec<(&str, &str)> =
+                    owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                let resp = self
+                    .state
+                    .http
+                    .send(HttpRequest {
+                        method: req.method,
+                        url: &endpoint,
+                        headers: &headers,
+                        body: req.body.as_deref(),
+                        idempotent: req.idempotent_read,
+                    })
+                    .await
+                    .map_err(|e| self.state.http.map_error(e))?;
+                let parsed = rest_protocol::parse_oauth_token_response(
                     resp.status,
-                    path,
                     &resp.body,
-                    auth_kind,
-                    self.warehouse.as_deref(),
-                    sigv4_ref,
-                );
-                let code = crate::iceberg::s3_cas_catalog::store_kind_to_error_code(err.kind());
-                let message = crate::redact_uri_in_text(err.message());
-                let detail = RestErrorDetail {
-                    status: resp.status,
-                    error_type: rest_protocol::extract_iceberg_error_type(&resp.body),
-                };
-                return Err(exn::Exn::new(detail).raise(IoError::new(code, message)));
+                    rest_protocol::DEFAULT_OAUTH_EXPIRY_SKEW,
+                )
+                .map_err(|err| {
+                    let code = store_kind_to_error_code(err.kind());
+                    let msg = format!(
+                        "{} {}",
+                        err.message(),
+                        rest_protocol::oauth_token_remediation_hint(resp.status)
+                    );
+                    exn::Exn::new(IoError::new(code, msg))
+                })?;
+                if (200..300).contains(&resp.status) {
+                    self.state.http.oauth_cache.lock().primed = Some(resp);
+                }
+                Ok((Some(parsed.access_token), true))
             }
-            return Ok(resp.body);
+            RestCatalogAuth::None | RestCatalogAuth::SigV4(_) => Ok((None, false)),
         }
-        Err(exn::Exn::new(IoError::auth_required(
-            "Iceberg REST authentication failed after token refresh",
-        )))
-    }
-
-    async fn fetch_config(&self) -> exn::Result<RestCatalogConfig, IoError> {
-        let path = rest_protocol::config_path(self.warehouse.as_deref());
-        self.get_json(&path, false).await
     }
 
     pub async fn get_config(&self) -> exn::Result<RestCatalogConfig, IoError> {
-        let config = self.fetch_config().await?;
-        if self.prefix.is_none() {
-            *self.discovered_prefix.lock().await = Some(config.advertised_prefix());
-        }
-        Ok(config)
-    }
-
-    async fn routes(&self) -> exn::Result<rest_protocol::RestRoutes, IoError> {
-        let prefix = if let Some(prefix) = &self.prefix {
-            prefix.clone()
-        } else {
-            let mut cached = self.discovered_prefix.lock().await;
-            if let Some(prefix) = cached.as_ref() {
-                prefix.clone()
-            } else {
-                let prefix = match self.fetch_config().await {
-                    Ok(config) => config.advertised_prefix(),
-                    Err(err) if err.code == ErrorCode::TableNotFound => String::new(),
-                    Err(err) => return Err(err),
-                };
-                *cached = Some(prefix.clone());
-                prefix
-            }
-        };
-        // S3 Tables advertises a percent-encoded ARN, and Glue a path of two segments.
-        // Both route on the prefix as it is.
-        let preserve_structured = matches!(self.auth.as_ref(), RestCatalogAuth::SigV4(_));
-        Ok(rest_protocol::RestRoutes::new(&prefix, preserve_structured))
-    }
-
-    async fn list_pages<T: for<'de> Deserialize<'de>, I>(
-        &self,
-        path: &str,
-        items: impl Fn(T) -> Vec<I>,
-    ) -> exn::Result<Vec<I>, IoError> {
-        let mut result = Vec::new();
-        let mut seen = BTreeSet::new();
-        let mut request = path.to_owned();
-        loop {
-            let page: rest_protocol::RestPage<T> = self.get_json(&request, false).await?;
-            result.extend(items(page.items));
-            let Some(next_req) =
-                rest_protocol::next_page_path(path, &mut seen, page.next_page_token)
-                    .map_err(|e| IoError::data_corruption(e.to_string()))?
-            else {
-                return Ok(result);
-            };
-            request = next_req;
-        }
+        self.validate_endpoint()?;
+        self.state
+            .inner
+            .get_config()
+            .await
+            .map_err(|e| self.state.http.map_error(e))
     }
 
     pub async fn list_namespaces(&self) -> exn::Result<Vec<Vec<String>>, IoError> {
-        let routes = self.routes().await?;
-        self.list_pages(&routes.namespaces_path(), |page: ListNamespacesResponse| {
-            page.namespaces
-        })
-        .await
+        self.validate_endpoint()?;
+        self.state
+            .inner
+            .list_namespaces()
+            .await
+            .map_err(|e| self.state.http.map_error(e))
     }
 
     /// Lists the namespaces directly below `parent`.
@@ -449,21 +610,21 @@ impl IcebergRestClient {
         &self,
         parent: &str,
     ) -> exn::Result<Vec<Vec<String>>, IoError> {
-        let routes = self.routes().await?;
-        self.list_pages(
-            &routes.child_namespaces_path(parent),
-            |page: ListNamespacesResponse| page.namespaces,
-        )
-        .await
+        self.validate_endpoint()?;
+        self.state
+            .inner
+            .list_child_namespaces(parent)
+            .await
+            .map_err(|e| self.state.http.map_error(e))
     }
 
     pub async fn list_tables(&self, namespace: &str) -> exn::Result<Vec<TableIdentifier>, IoError> {
-        let routes = self.routes().await?;
-        self.list_pages(
-            &routes.tables_path(namespace),
-            |page: ListTablesResponse| page.identifiers,
-        )
-        .await
+        self.validate_endpoint()?;
+        self.state
+            .inner
+            .list_tables(namespace)
+            .await
+            .map_err(|e| self.state.http.map_error(e))
     }
 
     pub async fn load_table(
@@ -471,9 +632,12 @@ impl IcebergRestClient {
         namespace: &str,
         table: &str,
     ) -> exn::Result<LoadTableResponse, IoError> {
-        let routes = self.routes().await?;
-        self.get_json(&routes.table_path(namespace, table), true)
+        self.validate_endpoint()?;
+        self.state
+            .inner
+            .load_table(namespace, table)
             .await
+            .map_err(|e| self.state.http.map_error(e))
     }
 
     /// Creates a namespace from its levels. An existing namespace is a conflict.
@@ -482,94 +646,55 @@ impl IcebergRestClient {
         levels: &[String],
         properties: &BTreeMap<String, String>,
     ) -> exn::Result<(), IoError> {
-        let routes = self.routes().await?;
-        let payload = rest_protocol::CreateNamespaceRequest {
-            namespace: levels.to_vec(),
-            properties: properties.clone(),
-        };
-        self.send(post(routes.namespaces_path(), &payload, false, false)?)
-            .await?;
-        Ok(())
+        self.validate_endpoint()?;
+        self.state
+            .inner
+            .create_namespace(levels, properties)
+            .await
+            .map_err(|e| self.state.http.map_error(e))
     }
 
     /// Drops an empty namespace.
     pub async fn drop_namespace(&self, namespace: &str) -> exn::Result<(), IoError> {
-        let routes = self.routes().await?;
-        self.send(RestHttpRequest::delete(
-            routes.namespace_path(namespace),
-            false,
-        ))
-        .await?;
-        Ok(())
+        self.validate_endpoint()?;
+        self.state
+            .inner
+            .drop_namespace(namespace)
+            .await
+            .map_err(|e| self.state.http.map_error(e))
     }
 
     /// Creates or stages a table and requests storage credentials for its location. When the
-    /// response to a creation is lost, the error is [`ErrorCode::CommitUnknown`].
+    /// response to a creation is lost, the error is [`goose_ir::ErrorCode::CommitUnknown`].
     pub async fn create_table(
         &self,
         namespace: &str,
         request: &CreateTableRequest,
     ) -> exn::Result<LoadTableResponse, IoError> {
-        let routes = self.routes().await?;
-        let path = routes.tables_path(namespace);
-        let http = post(path, request, true, !request.stage_create)?;
-        if http.is_publication {
-            self.publish(http).await
-        } else {
-            parse_response(&self.send(http).await?)
-        }
+        self.validate_endpoint()?;
+        self.state
+            .inner
+            .create_table(namespace, request)
+            .await
+            .map_err(|e| self.state.http.map_error(e))
     }
 
-    /// Sends one table commit. A failed requirement is an [`ErrorCode::CasConflict`]: the
+    /// Sends one table commit. A failed requirement is an [`goose_ir::ErrorCode::CasConflict`]: the
     /// catalog applied nothing, and the caller may rebase on the current table. Client,
     /// authorization and missing-table errors are final. Any failure that leaves the outcome
-    /// open is an [`ErrorCode::CommitUnknown`].
+    /// open is an [`goose_ir::ErrorCode::CommitUnknown`].
     pub async fn commit_table(
         &self,
         namespace: &str,
         table: &str,
         request: &CommitTableRequest,
     ) -> exn::Result<CommitTableResponse, IoError> {
-        let routes = self.routes().await?;
-        let path = routes.table_path(namespace, table);
-        let levels: Vec<String> = rest_protocol::split_namespace_key(namespace)
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        let wire = rest_protocol::CommitTableRequest {
-            identifier: Some(TableIdentifier {
-                namespace: levels,
-                name: table.to_owned(),
-            }),
-            requirements: request.requirements.clone(),
-            updates: request.updates.clone(),
-        };
-        self.publish(post(path, &wire, false, true)?).await
-    }
-
-    /// Posts a change that takes effect at most once and classifies its failures.
-    async fn publish<T: for<'de> Deserialize<'de>>(
-        &self,
-        request: RestHttpRequest,
-    ) -> exn::Result<T, IoError> {
-        // Obtain the credential first: a failure to do so sends no change.
-        self.resolve_bearer_token(None).await?;
-        if let RestCatalogAuth::SigV4(auth) = self.auth.as_ref() {
-            auth.lease().await?;
-        }
-        let response = self
-            .send(request)
+        self.validate_endpoint()?;
+        self.state
+            .inner
+            .commit_table(namespace, table, request)
             .await
-            .and_then(|body| parse_response(&body));
-        response.map_err(|error| {
-            if is_definite_publish_rejection(error.code) {
-                return error;
-            }
-            let detail = error.message.clone();
-            error.raise(IoError::commit_unknown(format!(
-                "Iceberg REST commit outcome unknown: {detail}"
-            )))
-        })
+            .map_err(|e| self.state.http.map_error(e))
     }
 
     /// Drops a table. `purge` asks the catalog to delete its files as well.
@@ -579,13 +704,12 @@ impl IcebergRestClient {
         table: &str,
         purge: bool,
     ) -> exn::Result<(), IoError> {
-        let routes = self.routes().await?;
-        self.send(RestHttpRequest::delete(
-            routes.drop_table_path(namespace, table, purge),
-            false,
-        ))
-        .await?;
-        Ok(())
+        self.validate_endpoint()?;
+        self.state
+            .inner
+            .drop_table(namespace, table, purge)
+            .await
+            .map_err(|e| self.state.http.map_error(e))
     }
 
     pub async fn rename_table(
@@ -593,22 +717,21 @@ impl IcebergRestClient {
         source: &TableIdentifier,
         destination: &TableIdentifier,
     ) -> exn::Result<(), IoError> {
-        let routes = self.routes().await?;
-        let payload = rest_protocol::RenameTableRequest {
-            source: source.clone(),
-            destination: destination.clone(),
-        };
-        self.send(post(routes.rename_table_path(), &payload, false, false)?)
-            .await?;
-        Ok(())
+        self.validate_endpoint()?;
+        self.state
+            .inner
+            .rename_table(source, destination)
+            .await
+            .map_err(|e| self.state.http.map_error(e))
     }
 
     pub async fn list_views(&self, namespace: &str) -> exn::Result<Vec<TableIdentifier>, IoError> {
-        let routes = self.routes().await?;
-        self.list_pages(&routes.views_path(namespace), |page: ListTablesResponse| {
-            page.identifiers
-        })
-        .await
+        self.validate_endpoint()?;
+        self.state
+            .inner
+            .list_views(namespace)
+            .await
+            .map_err(|e| self.state.http.map_error(e))
     }
 
     pub async fn load_view(
@@ -616,14 +739,13 @@ impl IcebergRestClient {
         namespace: &str,
         view: &str,
     ) -> exn::Result<LoadViewResponse, IoError> {
-        let routes = self.routes().await?;
-        let body = self
-            .send(RestHttpRequest::get(
-                routes.view_path(namespace, view),
-                false,
-            ))
-            .await?;
-        parse_view_response(&body)
+        self.validate_endpoint()?;
+        self.state
+            .inner
+            .load_view(namespace, view)
+            .await
+            .map(LoadViewResponse::from)
+            .map_err(|e| self.state.http.map_error(e))
     }
 
     /// Creates a view. The definition is validated locally before it is sent; the catalog
@@ -634,26 +756,13 @@ impl IcebergRestClient {
         view: &str,
         request: CreateViewRequest,
     ) -> exn::Result<LoadViewResponse, IoError> {
-        let routes = self.routes().await?;
-        let draft = rest_protocol::build_validated_view_draft(
-            crate::iceberg::writer::prepare::new_table_uuid(),
-            &self.base_url,
-            &request,
-        )
-        .map_err(invalid_view)?;
-        let payload = rest_protocol::CreateViewPayload {
-            name: view,
-            location: request.location.as_deref(),
-            schema: &request.schema,
-            view_version: draft
-                .current_version()
-                .map_err(|e| invalid_view(e.into()))?,
-            properties: &request.properties,
-        };
-        let response = self
-            .send(post(routes.views_path(namespace), &payload, false, false)?)
-            .await?;
-        parse_view_response(&response)
+        self.validate_endpoint()?;
+        self.state
+            .inner
+            .create_view(namespace, view, request)
+            .await
+            .map(LoadViewResponse::from)
+            .map_err(|e| self.state.http.map_error(e))
     }
 
     /// Appends a new version to a view with an `assert-view-uuid` requirement. An
@@ -664,50 +773,22 @@ impl IcebergRestClient {
         view: &str,
         request: ReplaceViewRequest,
     ) -> exn::Result<LoadViewResponse, IoError> {
-        let current = self.load_view(namespace, view).await?;
-        let levels: Vec<String> = rest_protocol::split_namespace_key(namespace)
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        let ident = TableIdentifier {
-            namespace: levels,
-            name: view.to_owned(),
-        };
-        let (_, payload) = rest_protocol::build_replace_view_commit(
-            &ident,
-            &current.metadata,
-            Some(&current.metadata_location),
-            request,
-        )
-        .map_err(|err| {
-            if err.is_conflict() {
-                IoError::cas_conflict(format!(
-                    "Iceberg REST view '{namespace}.{view}' changed since it was loaded"
-                ))
-            } else {
-                invalid_view(err)
-            }
-        })?;
-        let routes = self.routes().await?;
-        let response = self
-            .send(post(
-                routes.view_path(namespace, view),
-                &payload,
-                false,
-                false,
-            )?)
-            .await?;
-        parse_view_response(&response)
+        self.validate_endpoint()?;
+        self.state
+            .inner
+            .replace_view(namespace, view, request)
+            .await
+            .map(LoadViewResponse::from)
+            .map_err(|e| self.state.http.map_error(e))
     }
 
     pub async fn drop_view(&self, namespace: &str, view: &str) -> exn::Result<(), IoError> {
-        let routes = self.routes().await?;
-        self.send(RestHttpRequest::delete(
-            routes.view_path(namespace, view),
-            false,
-        ))
-        .await?;
-        Ok(())
+        self.validate_endpoint()?;
+        self.state
+            .inner
+            .drop_view(namespace, view)
+            .await
+            .map_err(|e| self.state.http.map_error(e))
     }
 
     pub async fn load_registration(
@@ -757,15 +838,20 @@ impl IcebergRestClient {
             prefix.clone(),
             loaded.config,
         )?;
-        let grants = match self.delegated_expiry {
+        let grants = match self.state.delegated_expiry {
             // The session falls back to the AWS role of the caller.
-            Some(_) if grants.is_empty() && matches!(*self.auth, RestCatalogAuth::SigV4(_)) => {
+            Some(_)
+                if grants.is_empty() && matches!(*self.state.auth, RestCatalogAuth::SigV4(_)) =>
+            {
                 grants
             }
             Some(expiry) => grants.for_delegated_table(&prefix, expiry)?,
             None => grants,
         };
-        Ok((location, grants.with_endpoint_policy(self.http_policy)))
+        Ok((
+            location,
+            grants.with_endpoint_policy(self.state.http_policy),
+        ))
     }
 }
 
@@ -808,37 +894,4 @@ pub(crate) fn normalize_metadata_location(location: &str) -> exn::Result<String,
         ));
     }
     Ok(path.to_string_lossy().into_owned())
-}
-
-fn parse_response<T: for<'de> Deserialize<'de>>(body: &[u8]) -> exn::Result<T, IoError> {
-    rest_protocol::decode_json_response(body)
-        .map_err(|e| IoError::data_corruption(e.to_string()).into())
-}
-
-fn parse_view_response(body: &[u8]) -> exn::Result<LoadViewResponse, IoError> {
-    let (metadata_location, metadata) = rest_protocol::decode_validated_view_response(body)
-        .map_err(|e| IoError::data_corruption(e.to_string()))?;
-    Ok(LoadViewResponse {
-        metadata_location,
-        metadata,
-    })
-}
-
-fn post<T: Serialize>(
-    path: String,
-    payload: &T,
-    delegate: bool,
-    publication: bool,
-) -> exn::Result<RestHttpRequest, IoError> {
-    RestHttpRequest::post_json(path, payload, delegate, publication)
-        .map_err(|e| IoError::internal(e.to_string()).into())
-}
-
-fn invalid_view(error: CatalogStoreError) -> IoError {
-    IoError::invalid_sql(format!("Invalid Iceberg view: {error}"))
-}
-
-fn read_bearer_file(path: &std::path::Path) -> exn::Result<String, IoError> {
-    rest_protocol::read_bearer_token_file(path)
-        .map_err(|err| IoError::auth_required(err.message().to_owned()).into())
 }
