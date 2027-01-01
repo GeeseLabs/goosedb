@@ -166,7 +166,7 @@ fn estimate_column_selectivity_composes_range_and_runtime_filter() {
     }];
     let sel_range =
         estimate_column_selectivity(&range_only, &DataType::Int64, true, Some(&stats), None);
-    assert!((sel_range - 0.5).abs() < 0.05, "sel_range={sel_range}");
+    assert!((0.45..=0.55).contains(&sel_range), "sel_range={sel_range}");
 
     // Composing an Int runtime filter [500, 600] narrows selectivity well below the range-only 50%.
     let rf = RuntimeFilter::from_int_domain("k", &DataType::Int64, 500, 600, None, 0.1).unwrap();
