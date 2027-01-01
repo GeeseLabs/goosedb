@@ -240,9 +240,7 @@ pub fn assert_converges_bound(plan: &LogicalPlan) {
 
 pub mod algebra {
     pub use crate::algebra::BoundLookup;
-    pub use crate::algebra::BoundsCache;
     pub use crate::algebra::CteBlockAnalysis;
-    pub use crate::algebra::IntBound;
     pub use crate::algebra::Scope;
     pub use crate::algebra::column_bounds;
 }

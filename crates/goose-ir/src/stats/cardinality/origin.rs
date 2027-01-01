@@ -15,10 +15,12 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use crate::BinaryOp;
 use crate::ColumnId;
 use crate::Expr;
 use crate::JoinType;
 use crate::LogicalPlan;
+use crate::Schema;
 use crate::StatisticsProvider;
 use crate::TableScanSpec;
 use crate::split_conjunction_ref;
@@ -26,6 +28,10 @@ use crate::stats::Estimate;
 use crate::stats::Provenance;
 use crate::stats::cardinality::DEFAULT_BASE_ROWS;
 use crate::stats::estimate_predicate_selectivity;
+use crate::stats::reduction::InputNode;
+use crate::stats::reduction::ReductionInput;
+use crate::stats::reduction::base_rows;
+use crate::stats::reduction::selectivity;
 
 /// Marginal key domain through direct projections, or parent-column NDV estimate
 /// for single-input-column deterministic expressions (e.g. `DATE_TRUNC('month', d)`).
@@ -489,7 +495,10 @@ fn group_expression_origin<'a>(
             let Expr::Column { id, .. } = col else {
                 return GroupKeyOrigin::Unknown;
             };
-            resolve_group_column_origin(p, *id, ctes)
+            let Some((input, inner, scoped)) = resolve_projected_col_id(p, *id, ctes) else {
+                return GroupKeyOrigin::Unknown;
+            };
+            group_expression_origin(input, inner, &scoped)
         }
         SingleColumnExpr::Derived(col) => match group_expression_origin(p, col, ctes) {
             GroupKeyOrigin::Constant => GroupKeyOrigin::Constant,
@@ -502,52 +511,148 @@ fn group_expression_origin<'a>(
     }
 }
 
+/// Which distinct-value scope [`column_id_ndv`] tracks across joins and filters.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColumnNdvMode {
+    /// Distinct values stored in the source, restricted only by literal predicates.
+    Source,
+    /// Also bounded by the rows that survive the filters.
+    Surviving,
+    /// `Surviving` for the smaller side of each join and `Source` for the scan spine, whose
+    /// filters the caller applies to the combined key.
+    Composite,
+}
+
+fn resolve_schema_col_id(expr: &Expr, schema: &Schema) -> Option<ColumnId> {
+    let Expr::Column { id, .. } = expr else {
+        return None;
+    };
+    if id.is_bound() {
+        return Some(*id);
+    }
+    let resolved = schema
+        .field(crate::properties::column_slot(expr, schema)?)
+        .column_id();
+    resolved.is_bound().then_some(resolved)
+}
+
+/// Check `ColumnId` identity on each predicate before counting its literals so a filter above
+/// a join never collides two different columns that share the same display name.
 #[stacksafe::stacksafe]
-fn resolve_group_column_origin<'a>(
-    p: &'a LogicalPlan,
+pub(crate) fn literal_domain_for_id(
+    predicate: &Expr,
     id: ColumnId,
-    ctes: &HashMap<u64, &'a LogicalPlan>,
-) -> GroupKeyOrigin<'a> {
-    match p {
-        LogicalPlan::Project {
-            input,
-            exprs,
-            schema,
-        } => {
-            let Some(i) = schema.index_of_id(id) else {
-                return GroupKeyOrigin::Unknown;
+    resolve: &impl Fn(&Expr) -> Option<ColumnId>,
+) -> Option<u64> {
+    let column = match predicate {
+        Expr::BinaryExpr {
+            op, left, right, ..
+        } if op.is_logical() => {
+            let l = literal_domain_for_id(left, id, resolve);
+            let r = literal_domain_for_id(right, id, resolve);
+            return if *op == BinaryOp::And {
+                l.into_iter().chain(r).min()
+            } else {
+                Some(l?.saturating_add(r?))
             };
-            let Some(expr) = exprs.get(i) else {
-                return GroupKeyOrigin::Unknown;
-            };
-            group_expression_origin(input, expr, ctes)
         }
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. } => resolve_group_column_origin(input, id, ctes),
-        LogicalPlan::WithCtes { ctes: defs, body } => {
-            let mut scoped = ctes.clone();
-            for def in defs {
-                scoped.insert(def.id, &def.plan);
+        Expr::BinaryExpr { left, right, .. } if matches!(**left, Expr::Literal(_)) => right,
+        Expr::BinaryExpr { left, .. } => left,
+        Expr::InList { expr, .. } => expr,
+        _ => return None,
+    };
+    match column.as_ref() {
+        Expr::Column { name, .. } if resolve(column) == Some(id) => {
+            crate::stats::literal_domain(predicate, name)
+        }
+        _ => None,
+    }
+}
+
+/// Shared `ColumnId` NDV lineage estimator over any [`ReductionInput`] plan representation.
+#[stacksafe::stacksafe]
+pub(crate) fn column_id_ndv<P: ReductionInput>(
+    plan: &P,
+    id: ColumnId,
+    stats: &dyn StatisticsProvider,
+    mode: ColumnNdvMode,
+) -> Option<u64> {
+    if !id.is_bound() {
+        return None;
+    }
+    let surviving = || {
+        let rows = base_rows(plan, stats, false)? as f64 * selectivity(plan, stats);
+        (rows > 0.0).then(|| rows.ceil() as u64)
+    };
+    let surviving = (mode == ColumnNdvMode::Surviving).then(surviving).flatten();
+    match plan.node() {
+        InputNode::Scan(spec) => {
+            let slot = spec.schema.index_of_id(id)?;
+            if !spec.scan_fields.is_empty() {
+                if !spec
+                    .scan_fields
+                    .iter()
+                    .any(|sf| sf.projection == crate::ColumnProjection::Full && sf.col == slot)
+                {
+                    return None;
+                }
+            } else if spec.projection.as_ref().is_some_and(|p| !p.contains(&slot)) {
+                return None;
             }
-            resolve_group_column_origin(body, id, &scoped)
+            stats
+                .distinct_estimate(&spec.table_name, &spec.schema.field(slot).name)
+                .map(Estimate::costing_value)
+                .into_iter()
+                .chain(
+                    spec.filters
+                        .iter()
+                        .filter_map(|e| literal_domain_for_id(e, id, &|c| plan.bare_column(c))),
+                )
+                .chain(surviving)
+                .min()
         }
-        LogicalPlan::CteRef { id: cte_id, schema } => {
-            let mut scope = ctes.clone();
-            let Some(def) = scope.remove(cte_id) else {
-                return GroupKeyOrigin::Unknown;
-            };
-            let Some(pos) = schema.index_of_id(id) else {
-                return GroupKeyOrigin::Unknown;
-            };
-            let def_schema = def.schema_ref();
-            let Some(field) = def_schema.fields.get(pos) else {
-                return GroupKeyOrigin::Unknown;
-            };
-            resolve_group_column_origin(def, field.column_id(), &scope)
+        InputNode::Filter(input, predicate) => column_id_ndv(input, id, stats, mode)
+            .into_iter()
+            .chain(literal_domain_for_id(predicate, id, &|c| {
+                input.bare_column(c)
+            }))
+            .chain(surviving)
+            .min(),
+        InputNode::Project(input, exprs, schema) | InputNode::Aggregate(input, exprs, schema) => {
+            let source = input.bare_column(exprs.get(schema.index_of_id(id)?)?)?;
+            column_id_ndv(input, source, stats, mode)
         }
-        _ => resolve_column_origin(p, id, ctes)
-            .map_or(GroupKeyOrigin::Unknown, GroupKeyOrigin::Direct),
+        InputNode::Exchange(input) => column_id_ndv(input, id, stats, mode),
+        InputNode::Join(left, right, _) => {
+            let (source, other) = match (
+                left.output_schema().index_of_id(id),
+                right.output_schema().index_of_id(id),
+            ) {
+                (Some(_), None) => (left, right),
+                (None, Some(_)) => (right, left),
+                _ => return None,
+            };
+            let smaller = || {
+                base_rows(source, stats, false)
+                    .zip(base_rows(other, stats, false))
+                    .is_some_and(|(source, other)| source < other)
+            };
+            let mode = if mode == ColumnNdvMode::Composite && smaller() {
+                ColumnNdvMode::Surviving
+            } else {
+                mode
+            };
+            column_id_ndv(source, id, stats, mode).or_else(|| base_rows(source, stats, true))
+        }
+        InputNode::Union(inputs, schema) if !inputs.is_empty() => {
+            let slot = schema.index_of_id(id)?;
+            inputs.iter().try_fold(0u64, |total, input| {
+                let schema = input.output_schema();
+                let field = schema.fields.get(slot)?;
+                Some(total.saturating_add(column_id_ndv(input, field.column_id(), stats, mode)?))
+            })
+        }
+        _ => None,
     }
 }
 
@@ -667,33 +772,47 @@ impl ColumnOrigin<'_> {
                 sel,
             ));
         }
-        // Tighten column min/max bounds and null_count when lower filters directly bound it.
+        // Tighten column min/max bounds, null_count, and nan_count via ObservedDomain::intersect.
+        let rows_u64 = total_rows
+            .unwrap_or(rows)
+            .max(1.0)
+            .ceil()
+            .max(column.null_count.unwrap_or(0) as f64) as u64;
+        let col_dt = column
+            .min_value
+            .as_ref()
+            .or(column.max_value.as_ref())
+            .map(crate::ScalarValue::data_type);
+        let mut observed: Option<crate::domain::ObservedDomain> = None;
         for (pred, schema) in &self.col_filters {
             if let Some((_, dom)) = crate::domain::ProvenDomain::from_predicate(pred, schema) {
                 if !dom.may_be_null() {
                     column.null_count = Some(0);
                 }
-                if let (Some(first), Some(last)) = (dom.ranges().first(), dom.ranges().last()) {
-                    if let Some(lo) = first.start().value()
-                        && column.min_value.as_ref().is_none_or(|cur| {
-                            lo.data_type() == cur.data_type()
-                                && lo
-                                    .sql_partial_cmp(cur)
-                                    .is_some_and(std::cmp::Ordering::is_gt)
-                        })
-                    {
-                        column.min_value = Some(lo.clone());
-                    }
-                    if let Some(hi) = last.end().value()
-                        && column.max_value.as_ref().is_none_or(|cur| {
-                            hi.data_type() == cur.data_type()
-                                && hi
-                                    .sql_partial_cmp(cur)
-                                    .is_some_and(std::cmp::Ordering::is_lt)
-                        })
-                    {
-                        column.max_value = Some(hi.clone());
-                    }
+                if col_dt.as_ref().is_some_and(|dt| dt != dom.data_type()) {
+                    continue;
+                }
+                let obs = observed.get_or_insert_with(|| {
+                    crate::domain::ObservedDomain::from_stats(dom.data_type(), &column, rows_u64)
+                });
+                if obs.data_type() == dom.data_type() {
+                    *obs = obs.intersect(&dom.to_observed());
+                }
+            }
+        }
+        if let Some(obs) = observed {
+            if !obs.may_be_null() {
+                column.null_count = Some(0);
+            }
+            if obs.data_type().is_float() && !obs.may_be_nan() {
+                column.nan_count = Some(0);
+            }
+            if let Some((lo, hi)) = obs.hull_bounds() {
+                if let Some(lo) = lo {
+                    column.min_value = Some(lo.clone());
+                }
+                if let Some(hi) = hi {
+                    column.max_value = Some(hi.clone());
                 }
             }
         }
@@ -726,7 +845,9 @@ pub(crate) fn resolve_column_origin<'a>(
             let domain = spec
                 .filters
                 .iter()
-                .filter_map(|f| crate::stats::literal_domain(f, col_name))
+                .filter_map(|f| {
+                    literal_domain_for_id(f, target_id, &|e| resolve_schema_col_id(e, &spec.schema))
+                })
                 .min();
             Some(ColumnOrigin {
                 tuple_scan: Some(spec),
@@ -792,7 +913,9 @@ pub(crate) fn resolve_column_origin<'a>(
                 origin.domain = origin
                     .domain
                     .into_iter()
-                    .chain(crate::stats::literal_domain(predicate, &field.name))
+                    .chain(literal_domain_for_id(predicate, key, &|e| {
+                        resolve_schema_col_id(e, &schema)
+                    }))
                     .min();
             }
             Some(origin)

@@ -387,13 +387,45 @@ pub fn combine_conjunctive_selectivities(rates: &mut [f64]) -> f64 {
     acc.clamp(0.0, 1.0)
 }
 
+/// Expected distinct buckets hit when drawing `draws` tuples from `buckets` equally sized
+/// buckets, using Yao without-replacement occupancy when `population` is known and at least
+/// `buckets`, or Cardenas with-replacement occupancy otherwise.
+pub(crate) fn without_replacement_occupancy(
+    buckets: f64,
+    draws: f64,
+    population: Option<f64>,
+) -> f64 {
+    if !buckets.is_finite() || buckets <= 0.0 || !draws.is_finite() || draws <= 0.0 {
+        return 0.0;
+    }
+    if buckets <= 1.0 {
+        return buckets;
+    }
+    if let Some(n) = population.filter(|n| n.is_finite() && *n > 0.0) {
+        if draws >= n {
+            return buckets;
+        }
+        let b = n / buckets;
+        if b >= 1.0 {
+            if draws >= n - b {
+                return buckets;
+            }
+            let frac = (draws / n).clamp(0.0, 1.0 - f64::EPSILON);
+            let hit = -(b * (-frac).ln_1p()).exp_m1();
+            return buckets * hit.clamp(0.0, 1.0);
+        }
+    }
+    let hit = -(draws * (-1.0 / buckets).ln_1p()).exp_m1();
+    buckets * hit.clamp(0.0, 1.0)
+}
+
 /// Decay a column's distinct value count after filtering to `selected_rows` out of `total_rows`
 /// (and optional direct range selectivity `col_selectivity` on the column itself) using the
-/// Cardenas / Yao occupancy model.
+/// shared Cardenas / Yao occupancy model.
 ///
 /// - When `col_selectivity` is provided (`0.0 < s <= 1.0`), the column's own value domain first
 ///   contracts proportionally to `s` (`d_eff = (d * s).clamp(1.0, d)`).
-/// - Then Cardenas / Yao occupancy computes the expected surviving distinct values when
+/// - Then [`without_replacement_occupancy`] computes the expected surviving distinct values when
 ///   `selected_rows` tuples are drawn from the remaining domain.
 fn cardenas_distinct_count(
     distinct: u64,
@@ -401,11 +433,8 @@ fn cardenas_distinct_count(
     selected_rows: Option<f64>,
     col_selectivity: Option<f64>,
 ) -> u64 {
-    if distinct == 0 {
-        return 0;
-    }
-    if distinct == 1 {
-        return 1;
+    if distinct <= 1 {
+        return distinct;
     }
     let d_base = distinct as f64;
     let d_domain = match col_selectivity {
@@ -424,38 +453,13 @@ fn cardenas_distinct_count(
         return 1;
     }
     let k = k_raw.max(1.0);
-    let expected = if let Some(n_raw) = total_rows.filter(|n| n.is_finite() && *n > 0.0) {
-        let n_eff = match col_selectivity {
+    let population = total_rows
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .map(|n_raw| match col_selectivity {
             Some(s) if s.is_finite() && s > 0.0 => (n_raw * s.min(1.0)).max(1.0),
             _ => n_raw,
-        };
-        if k >= n_eff {
-            d_domain
-        } else if d_domain <= 1.0 {
-            1.0
-        } else {
-            // Yao without-replacement occupancy when bucket size `b = n_eff / d_domain >= 1`,
-            // falling back smoothly to Cardenas occupancy `d * (1 - (1 - 1/d)^k)`.
-            let b = n_eff / d_domain;
-            if b >= 1.0 {
-                if k >= n_eff - b {
-                    d_domain
-                } else {
-                    let frac = (k / n_eff).clamp(0.0, 1.0 - f64::EPSILON);
-                    let hit = -(b * (-frac).ln_1p()).exp_m1();
-                    d_domain * hit.clamp(0.0, 1.0)
-                }
-            } else {
-                let hit = -(k * (-1.0 / d_domain).ln_1p()).exp_m1();
-                d_domain * hit.clamp(0.0, 1.0)
-            }
-        }
-    } else if d_domain <= 1.0 {
-        1.0
-    } else {
-        let hit = -(k * (-1.0 / d_domain).ln_1p()).exp_m1();
-        d_domain * hit.clamp(0.0, 1.0)
-    };
+        });
+    let expected = without_replacement_occupancy(d_domain, k, population);
     (expected.min(k).round() as u64).clamp(1, distinct)
 }
 
@@ -610,6 +614,35 @@ pub fn composite_join_domain(
     (comp_l.min(comp_r), comp_l.max(comp_r), comp_r)
 }
 
+/// Returns `true` when `parent` is a filtered unique/primary-key relation whose full key
+/// domain strictly exceeds the foreign-key child's active key domain (`child_ndv`).
+pub(crate) fn is_filtered_superset_pk(
+    parent: CardinalityEstimate,
+    parent_ndv: f64,
+    child_ndv: f64,
+) -> bool {
+    parent_ndv >= 0.95 * parent.base_rows
+        && parent.est_rows < parent.base_rows
+        && child_ndv < parent_ndv
+}
+
+/// Effective join-key domain for a potentially filtered superset primary-key relation.
+///
+/// Clamps `parent_ndv` to `parent.est_rows` only when those surviving rows fit inside the
+/// active foreign-key domain (`parent.est_rows < child_ndv`), so capped single-row-group FK
+/// NDV estimates do not erase dimension filter selectivity.
+pub(crate) fn effective_filtered_pk_domain(
+    parent: CardinalityEstimate,
+    parent_ndv: f64,
+    child_ndv: f64,
+) -> f64 {
+    if is_filtered_superset_pk(parent, parent_ndv, child_ndv) && parent.est_rows < child_ndv {
+        parent_ndv.min(parent.est_rows.max(1.0))
+    } else {
+        parent_ndv
+    }
+}
+
 pub fn estimate_join_cardinality_with_ndvs(
     l: CardinalityEstimate,
     r: CardinalityEstimate,
@@ -635,39 +668,13 @@ pub fn estimate_join_cardinality_with_ndvs(
     // (`d0 * d1^0.5 * d2^0.25 ...`) capped by each side's base row count so
     // composite foreign-key joins (e.g. `(partkey, suppkey)`) do not explode
     // while still respecting correlation on non-unique attributes.
-    //
-    // When a foreign-key side has a strictly narrower active key domain than a
-    // filtered unique/primary-key dimension (e.g. 5 years of `store_sales` dates
-    // vs. a 200-year `date_dim` calendar filtered to 1 year), dividing by the
-    // unfiltered dimension NDV assumes most filtered dimension keys fall outside
-    // the fact table's active range and underestimates the join by an order of
-    // magnitude. Clamp the filtered PK side's domain to its surviving rows only
-    // when those surviving rows fit inside the active FK domain (`est_rows < nl`),
-    // so capped single-row-group FK NDV estimates do not erase dimension filter
-    // selectivity.
     let mut known_pairs: Vec<(f64, f64)> = key_ndvs
         .iter()
         .filter_map(|(left, right)| {
             let nl = (*left)? as f64;
             let nr = (*right)? as f64;
-            let nl_eff = if nl >= 0.95 * l.base_rows
-                && l.est_rows < l.base_rows
-                && l.est_rows < nr
-                && nr < nl
-            {
-                nl.min(l.est_rows.max(1.0))
-            } else {
-                nl
-            };
-            let nr_eff = if nr >= 0.95 * r.base_rows
-                && r.est_rows < r.base_rows
-                && r.est_rows < nl
-                && nl < nr
-            {
-                nr.min(r.est_rows.max(1.0))
-            } else {
-                nr
-            };
+            let nl_eff = effective_filtered_pk_domain(l, nl, nr);
+            let nr_eff = effective_filtered_pk_domain(r, nr, nl);
             Some((nl_eff, nr_eff))
         })
         .collect();

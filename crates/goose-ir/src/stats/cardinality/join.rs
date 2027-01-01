@@ -32,12 +32,9 @@ pub fn foreign_key_overlap(
     parent_ndv: u64,
     uniform: f64,
 ) -> Option<f64> {
-    if de.est_rows >= de.base_rows || fe.base_rows <= de.base_rows {
-        return None;
-    }
     let parent = parent_ndv as f64;
     let child = child_ndv.max(1) as f64;
-    if parent < de.base_rows * 0.95 || child >= parent {
+    if fe.base_rows <= de.base_rows || !crate::stats::is_filtered_superset_pk(de, parent, child) {
         return None;
     }
     let overlap = (fe.est_rows * (de.est_rows / child).min(1.0)).max(uniform);

@@ -29,6 +29,8 @@ use crate::stats::RowEstimate;
 pub use crate::stats::cardinality::join::foreign_key_overlap;
 use crate::stats::cardinality::join::join_rows;
 pub use crate::stats::cardinality::join::join_rows_with_split;
+pub(crate) use crate::stats::cardinality::origin::ColumnNdvMode;
+pub(crate) use crate::stats::cardinality::origin::column_id_ndv;
 pub use crate::stats::cardinality::origin::distinct_tuple_bound;
 pub use crate::stats::cardinality::origin::equi_join_key_domain;
 use crate::stats::cardinality::origin::group_bound;

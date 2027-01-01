@@ -61,30 +61,7 @@ pub fn scan_bounds(expr: &Expr, schema: &Schema) -> Vec<Expr> {
     for arm in disjunction_arms(expr) {
         let mut ranges = BTreeMap::<usize, ProvenDomain>::new();
         for term in split_conjunction_ref(arm) {
-            // Keep inclusive scan hints at the original literal, even for strict cuts.
-            let adjusted;
-            let pred = match term {
-                Expr::BinaryExpr {
-                    left,
-                    op: op @ (BinaryOp::Gt | BinaryOp::Lt),
-                    right,
-                    data_type,
-                } => {
-                    adjusted = Expr::BinaryExpr {
-                        left: left.clone(),
-                        op: if *op == BinaryOp::Gt {
-                            BinaryOp::GtEq
-                        } else {
-                            BinaryOp::LtEq
-                        },
-                        right: right.clone(),
-                        data_type: data_type.clone(),
-                    };
-                    &adjusted
-                }
-                _ => term,
-            };
-            if let Some((i, d)) = ProvenDomain::from_predicate(pred, schema) {
+            if let Some((i, d)) = ProvenDomain::from_predicate_inclusive(term, schema) {
                 let d = widen_domain(d, MAX_DOMAIN_RANGES);
                 ranges
                     .entry(i)
@@ -106,25 +83,19 @@ pub fn scan_bounds(expr: &Expr, schema: &Schema) -> Vec<Expr> {
     }
     let mut out = Vec::new();
     for (idx, domain) in common.unwrap_or_default() {
-        let (Some(first), Some(last)) = (domain.ranges().first(), domain.ranges().last()) else {
-            continue;
-        };
         if domain.may_be_null() {
             continue;
         }
-        let all = ProvenDomain::all(domain.data_type().clone());
+        let Some((lo, hi)) = domain.hull_bounds() else {
+            continue;
+        };
         let Some(col) = crate::properties::resolved_col_ref(schema, idx) else {
             continue;
         };
-        if let Some(v) = first.start().value()
-            && first.start() != all.ranges()[0].start()
-        {
+        if let Some(v) = lo {
             out.push(col.clone().gte(Expr::Literal(v.clone())));
         }
-        if !domain.may_be_nan()
-            && let Some(v) = last.end().value()
-            && last.end() != all.ranges()[0].end()
-        {
+        if let Some(v) = hi {
             out.push(col.lte(Expr::Literal(v.clone())));
         }
     }

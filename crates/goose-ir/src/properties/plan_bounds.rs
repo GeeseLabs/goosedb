@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Certified integer column bounds across logical plans, shared by logical
-//! optimization and physical planning.
+//! Certified numeric (integer and decimal) column bounds across logical plans,
+//! memoized structurally by `(PlanId, ScopeId)` in [`PlanMemo`] and shared by
+//! logical optimization and physical planning.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use crate::AggFunc;
 use crate::BinaryOp;
@@ -28,47 +30,24 @@ use crate::StatisticsProvider;
 use crate::WindowExpr;
 use crate::WindowFunc;
 use crate::domain::ProvenDomain;
+use crate::memo::CteEnv;
+use crate::memo::PlanId;
+use crate::memo::PlanMemo;
+use crate::memo::ScopeId;
 use crate::properties::NumericBound;
 use crate::properties::SchemaSlotIndex;
+use crate::properties::bounds::scalar_domain;
 use crate::properties::checked_integer_bound;
 use crate::properties::column_slot;
-use crate::properties::cte_replay_slots;
 use crate::properties::equal_slots;
 use crate::properties::expr_numeric_bound;
 use crate::split_conjunction_ref;
-use crate::stats::cardinality::estimate_with_evidence;
 
-pub type IntBound = (i128, i128);
-
-/// Bounds enclose non-null values only. Caches misses as well as proofs, and
-/// drops a node's entire bucket when a mutable rewrite takes or replaces it.
-#[derive(Default)]
-pub struct BoundsCache {
-    producer_schemas: HashMap<usize, Schema>,
-    replay_slots: HashMap<usize, Vec<Option<usize>>>,
-    bounds: HashMap<usize, HashMap<usize, Option<IntBound>>>,
-    filter_bounds: HashMap<usize, HashMap<usize, IntBound>>,
-}
-
-impl BoundsCache {
-    pub fn forget_node(&mut self, ptr: usize) {
-        self.producer_schemas.remove(&ptr);
-        self.replay_slots.remove(&ptr);
-        self.bounds.remove(&ptr);
-        self.filter_bounds.remove(&ptr);
-    }
-
-    #[cfg(feature = "test-utils")]
-    pub fn cached_slot_count(&self) -> usize {
-        self.bounds.values().map(HashMap::len).sum()
-    }
-}
-
-/// Read-only scoped view over a [`BoundsCache`] for immutable region walks.
+/// Read-only scoped view over a [`PlanMemo`] for immutable region walks.
 pub struct BoundLookup<'a> {
     stats: Option<&'a dyn StatisticsProvider>,
     ctes: &'a HashMap<u64, &'a LogicalPlan>,
-    cache: RefCell<BoundsCache>,
+    memo: RefCell<PlanMemo>,
 }
 
 impl<'a> BoundLookup<'a> {
@@ -79,7 +58,7 @@ impl<'a> BoundLookup<'a> {
         Self {
             stats,
             ctes,
-            cache: RefCell::default(),
+            memo: RefCell::new(PlanMemo::new()),
         }
     }
 
@@ -89,93 +68,87 @@ impl<'a> BoundLookup<'a> {
             slot,
             self.ctes,
             self.stats,
-            &mut self.cache.borrow_mut(),
+            &mut self.memo.borrow_mut(),
         )
-        .map(|(lo, hi)| NumericBound::Integer(lo, hi))
     }
 
     #[cfg(feature = "test-utils")]
     pub fn cached_slot_count(&self) -> usize {
-        self.cache.borrow().cached_slot_count()
+        self.memo.borrow().certified_bound_slot_count()
     }
 }
 
-fn single_slot(expr: &Expr, resolve: impl Fn(&Expr) -> Option<usize>) -> Option<usize> {
-    let mut found = None;
-    let invalid = expr.any_expr(&mut |e| {
-        if !matches!(e, Expr::Column { .. }) {
-            return false;
-        }
-        let Some(i) = resolve(e) else { return true };
-        found.replace(i).is_some_and(|prior| prior != i)
+fn collect_cte_refs(plan: &LogicalPlan, out: &mut Vec<u64>) {
+    if let LogicalPlan::CteRef { id, .. } = plan {
+        out.push(*id);
+    }
+    let Ok(()) = plan.try_for_each_child(|child| {
+        collect_cte_refs(child, out);
+        Ok::<_, std::convert::Infallible>(())
     });
-    (!invalid).then_some(found).flatten()
 }
 
-fn filter_slot_restriction(
-    plan_ptr: usize,
-    predicate: &Expr,
-    input: &LogicalPlan,
-    index: usize,
-    cache: &mut BoundsCache,
-) -> Option<IntBound> {
-    cache
-        .filter_bounds
-        .entry(plan_ptr)
-        .or_insert_with(|| {
-            let schema_cow = input.schema_ref();
-            let schema = schema_cow.as_ref();
-            let mut terms = Vec::new();
-            let mut stack = vec![predicate];
-            while let Some(e) = stack.pop() {
-                match e {
-                    Expr::BinaryExpr {
-                        left,
-                        op: BinaryOp::And,
-                        right,
-                        ..
-                    } => {
-                        stack.push(right);
-                        stack.push(left);
-                    }
-                    leaf => terms.push(leaf),
-                }
+/// Order flat CTE definitions so producers precede consumers (breaking ties by ascending CTE id).
+fn order_definitions<'a>(
+    definitions: &HashMap<u64, &'a LogicalPlan>,
+) -> Vec<(u64, &'a LogicalPlan)> {
+    let mut sorted: Vec<(u64, &'a LogicalPlan)> =
+        definitions.iter().map(|(&id, &p)| (id, p)).collect();
+    sorted.sort_unstable_by_key(|(id, _)| *id);
+    if sorted.len() <= 1 {
+        return sorted;
+    }
+    let mut visited = HashSet::with_capacity(sorted.len());
+    let mut ordered = Vec::with_capacity(sorted.len());
+    fn visit<'a>(
+        id: u64,
+        definitions: &HashMap<u64, &'a LogicalPlan>,
+        visited: &mut HashSet<u64>,
+        ordered: &mut Vec<(u64, &'a LogicalPlan)>,
+    ) {
+        if !visited.insert(id) {
+            return;
+        }
+        let Some(&plan) = definitions.get(&id) else {
+            return;
+        };
+        let mut refs = Vec::new();
+        collect_cte_refs(plan, &mut refs);
+        refs.sort_unstable();
+        refs.dedup();
+        for dep in refs {
+            if dep != id && definitions.contains_key(&dep) {
+                visit(dep, definitions, visited, ordered);
             }
-            let fast_index =
-                (terms.len() > 8 && schema.len() > 16).then(|| SchemaSlotIndex::new(schema));
-            let mut slot_hulls: HashMap<usize, IntBound> = HashMap::new();
-            for term in terms {
-                let resolved = if let Some(idx) = &fast_index {
-                    let Some(col_slot) = single_slot(term, |e| idx.unique_slot(e)) else {
-                        continue;
-                    };
-                    let field = schema.field(col_slot);
-                    if !field.data_type.is_integer() {
-                        continue;
-                    }
-                    let mini = Schema::new(vec![field.clone()]);
-                    ProvenDomain::from_predicate(term, &mini).map(|(_, d)| (col_slot, d))
-                } else {
-                    ProvenDomain::from_predicate(term, schema)
-                };
-                let Some((col_slot, domain)) = resolved else {
-                    continue;
-                };
-                if let Some(NumericBound::Integer(lo, hi)) = domain.to_numeric_bound() {
-                    slot_hulls
-                        .entry(col_slot)
-                        .and_modify(|(cur_lo, cur_hi)| {
-                            *cur_lo = (*cur_lo).max(lo);
-                            *cur_hi = (*cur_hi).min(hi);
-                        })
-                        .or_insert((lo, hi));
-                }
-            }
-            slot_hulls.retain(|_, (lo, hi)| lo <= hi);
-            slot_hulls
-        })
-        .get(&index)
-        .copied()
+        }
+        ordered.push((id, plan));
+    }
+    for (id, _) in &sorted {
+        visit(*id, definitions, &mut visited, &mut ordered);
+    }
+    ordered
+}
+
+fn with_definitions_scope<R>(
+    definitions: &HashMap<u64, &LogicalPlan>,
+    memo: &mut PlanMemo,
+    f: impl FnOnce(ScopeId, &CteEnv<'_>, &mut PlanMemo) -> R,
+) -> R {
+    if definitions.is_empty() {
+        return f(ScopeId::EMPTY, &CteEnv::empty(), memo);
+    }
+    let empty_env = CteEnv::empty();
+    let ordered = order_definitions(definitions);
+    let mut scope = ScopeId::EMPTY;
+    let mut defs = Vec::with_capacity(ordered.len());
+    for (cte_id, def_plan) in ordered {
+        let def_id = memo.intern(def_plan);
+        let def_scope = memo.mask_scope(scope, cte_id);
+        defs.push((cte_id, def_id, def_scope, def_plan));
+        scope = memo.extend_scope(scope, cte_id, def_id, def_scope);
+    }
+    let env = CteEnv::push_defs(&empty_env, defs);
+    f(scope, &env, memo)
 }
 
 pub fn expr_bounds(
@@ -183,41 +156,101 @@ pub fn expr_bounds(
     input: &LogicalPlan,
     definitions: &HashMap<u64, &LogicalPlan>,
     stats: Option<&dyn StatisticsProvider>,
-    cache: &mut BoundsCache,
-) -> Option<IntBound> {
-    let cell = RefCell::new(cache);
-    match expr_numeric_bound(expr, &input.schema_ref(), false, &|col_slot| {
-        column_bounds(input, col_slot, definitions, stats, &mut cell.borrow_mut())
-            .map(|(lo, hi)| NumericBound::Integer(lo, hi))
-    })? {
-        NumericBound::Integer(lo, hi) => Some((lo, hi)),
-        NumericBound::Decimal(..) => None,
-    }
+    memo: &mut PlanMemo,
+) -> Option<NumericBound> {
+    with_definitions_scope(definitions, memo, |scope, env, memo| {
+        expr_bounds_in_scope(expr, input, scope, env, stats, memo)
+    })
 }
 
-#[stacksafe::stacksafe]
+pub fn expr_bounds_in_scope(
+    expr: &Expr,
+    input: &LogicalPlan,
+    scope: ScopeId,
+    env: &CteEnv<'_>,
+    stats: Option<&dyn StatisticsProvider>,
+    memo: &mut PlanMemo,
+) -> Option<NumericBound> {
+    let input_id = memo.intern(input);
+    expr_bounds_by_id(expr, input, input_id, scope, env, stats, memo)
+}
+
+fn expr_bounds_by_id(
+    expr: &Expr,
+    input: &LogicalPlan,
+    input_id: PlanId,
+    scope: ScopeId,
+    env: &CteEnv<'_>,
+    stats: Option<&dyn StatisticsProvider>,
+    memo: &mut PlanMemo,
+) -> Option<NumericBound> {
+    let schema = memo.schema_of(input_id);
+    let cell = RefCell::new(memo);
+    expr_numeric_bound(expr, &schema, true, &|col_slot| {
+        column_bounds_by_id(
+            input,
+            input_id,
+            col_slot,
+            scope,
+            env,
+            stats,
+            &mut cell.borrow_mut(),
+        )
+    })
+}
+
 pub fn column_bounds(
     plan: &LogicalPlan,
     index: usize,
     definitions: &HashMap<u64, &LogicalPlan>,
     stats: Option<&dyn StatisticsProvider>,
-    cache: &mut BoundsCache,
-) -> Option<IntBound> {
-    let ptr = std::ptr::from_ref(plan) as usize;
-    let bucket = cache.bounds.entry(ptr).or_default();
-    if let Some(&cached) = bucket.get(&index) {
+    memo: &mut PlanMemo,
+) -> Option<NumericBound> {
+    with_definitions_scope(definitions, memo, |scope, env, memo| {
+        column_bounds_in_scope(plan, index, scope, env, stats, memo)
+    })
+}
+
+pub fn column_bounds_in_scope(
+    plan: &LogicalPlan,
+    index: usize,
+    scope: ScopeId,
+    env: &CteEnv<'_>,
+    stats: Option<&dyn StatisticsProvider>,
+    memo: &mut PlanMemo,
+) -> Option<NumericBound> {
+    let plan_id = memo.intern(plan);
+    column_bounds_by_id(plan, plan_id, index, scope, env, stats, memo)
+}
+
+#[stacksafe::stacksafe]
+fn column_bounds_by_id(
+    plan: &LogicalPlan,
+    plan_id: PlanId,
+    index: usize,
+    scope: ScopeId,
+    env: &CteEnv<'_>,
+    stats: Option<&dyn StatisticsProvider>,
+    memo: &mut PlanMemo,
+) -> Option<NumericBound> {
+    if let Some(cached) = memo.cached_bound(plan_id, scope, index) {
         return cached;
     }
-    bucket.insert(index, None);
-    let result =
-        exact_column_bound(plan, index, definitions, stats, cache).filter(|(lo, hi)| lo <= hi);
-    cache.bounds.get_mut(&ptr)?.insert(index, result);
+    // Reserve the slot before recursing to guard against cyclic references.
+    memo.set_bound(plan_id, scope, index, None);
+    let cached_prop_bound = memo
+        .cached_properties_ref(plan_id, scope)
+        .and_then(|props| props.domain(index))
+        .and_then(ProvenDomain::to_numeric_bound);
+    let derived = exact_column_bound(plan, plan_id, index, scope, env, stats, memo);
+    let result = intersect_bounds(derived, cached_prop_bound);
+    memo.set_bound(plan_id, scope, index, result);
     result
 }
 
-fn intersect_bounds(a: Option<IntBound>, b: Option<IntBound>) -> Option<IntBound> {
+fn intersect_bounds(a: Option<NumericBound>, b: Option<NumericBound>) -> Option<NumericBound> {
     match (a, b) {
-        (Some((a, b)), Some((c, d))) => Some((a.max(c), b.min(d))),
+        (Some(x), Some(y)) => x.intersect(y),
         (a, b) => a.or(b),
     }
 }
@@ -225,51 +258,47 @@ fn intersect_bounds(a: Option<IntBound>, b: Option<IntBound>) -> Option<IntBound
 fn join_source<'a>(
     kind: JoinType,
     left: &'a LogicalPlan,
+    left_id: PlanId,
+    left_len: usize,
     right: &'a LogicalPlan,
+    right_id: PlanId,
     index: usize,
-) -> Option<(&'a LogicalPlan, usize)> {
+) -> Option<(&'a LogicalPlan, PlanId, usize)> {
     if kind == JoinType::RightSemi {
-        return Some((right, index));
+        return Some((right, right_id, index));
     }
-    let width = left.schema_ref().len();
-    if index < width {
-        Some((left, index))
+    if index < left_len {
+        Some((left, left_id, index))
     } else if matches!(
         kind,
         JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark | JoinType::LeftMarkIn
     ) {
         None
     } else {
-        Some((right, index - width))
+        Some((right, right_id, index - left_len))
     }
 }
 
+#[stacksafe::stacksafe]
 fn exact_column_bound(
     plan: &LogicalPlan,
+    plan_id: PlanId,
     index: usize,
-    definitions: &HashMap<u64, &LogicalPlan>,
+    scope: ScopeId,
+    env: &CteEnv<'_>,
     stats: Option<&dyn StatisticsProvider>,
-    cache: &mut BoundsCache,
-) -> Option<IntBound> {
-    let child = |input: &LogicalPlan, i, cache: &mut BoundsCache| {
-        column_bounds(input, i, definitions, stats, cache)
+    memo: &mut PlanMemo,
+) -> Option<NumericBound> {
+    let child = |input: &LogicalPlan, child_id: PlanId, i: usize, memo: &mut PlanMemo| {
+        column_bounds_by_id(input, child_id, i, scope, env, stats, memo)
     };
     match plan {
         LogicalPlan::Values { rows, schema } => {
             let ty = &schema.fields.get(index)?.data_type;
-            let mut range: Option<IntBound> = None;
-            for row in rows {
-                let value = row.get(index)?;
-                if value.is_null() {
-                    continue;
-                }
-                if value.data_type() != *ty {
-                    return None;
-                }
-                let n = value.as_integer()?;
-                range = Some(range.map_or((n, n), |(lo, hi)| (lo.min(n), hi.max(n))));
+            if rows.is_empty() || !rows.iter().all(|row| index < row.len()) {
+                return None;
             }
-            range
+            scalar_domain(ty, rows.iter().map(|row| &row[index]))?.to_numeric_bound()
         }
         LogicalPlan::TableScan(spec) => {
             // Scan filters are advisory. Only the source can certify a bound.
@@ -297,22 +326,32 @@ fn exact_column_bound(
                 return None;
             }
             let (lo, hi) = stats.integer_bounds(&spec.table_name, &field.name)?;
-            match checked_integer_bound(lo, hi, &field.data_type)? {
-                NumericBound::Integer(lo, hi) => Some((lo, hi)),
-                NumericBound::Decimal(..) => None,
-            }
+            checked_integer_bound(lo, hi, &field.data_type)
         }
         LogicalPlan::Filter { input, predicate } => {
-            let ptr = std::ptr::from_ref(plan) as usize;
-            let restriction = filter_slot_restriction(ptr, predicate, input, index, cache);
-            intersect_bounds(child(input, index, cache), restriction)
+            let input_id = memo.child_ids_of(plan_id)[0];
+            let pred_bounds = memo.filter_pred_bounds(plan_id, predicate, input_id);
+            let restriction = pred_bounds.domains.get(&index).copied();
+            let peers: Vec<usize> = pred_bounds
+                .equivalences
+                .iter()
+                .find(|class| class.contains(&index))
+                .map(|class| class.iter().copied().filter(|&s| s != index).collect())
+                .unwrap_or_default();
+            let mut bound = intersect_bounds(child(input, input_id, index, memo), restriction);
+            for peer in peers {
+                bound = intersect_bounds(bound, child(input, input_id, peer, memo));
+            }
+            bound
         }
         LogicalPlan::Project { input, exprs, .. } => {
+            let input_id = memo.child_ids_of(plan_id)[0];
             let expr = exprs.get(index)?;
-            if let Some(i) = column_slot(expr, &input.schema_ref()) {
-                child(input, i, cache)
+            let input_schema = memo.schema_of(input_id);
+            if let Some(i) = column_slot(expr, &input_schema) {
+                child(input, input_id, i, memo)
             } else {
-                expr_bounds(expr, input, definitions, stats, cache)
+                expr_bounds_by_id(expr, input, input_id, scope, env, stats, memo)
             }
         }
         LogicalPlan::Aggregate {
@@ -323,8 +362,9 @@ fn exact_column_bound(
             default_groups,
             ..
         } if default_groups.is_empty() && grouping_sets.is_empty() => {
+            let input_id = memo.child_ids_of(plan_id)[0];
             if let Some(expr) = group_exprs.get(index) {
-                return expr_bounds(expr, input, definitions, stats, cache);
+                return expr_bounds_by_id(expr, input, input_id, scope, env, stats, memo);
             }
             let Expr::Aggregate { func, args, .. } = aggr_exprs.get(index - group_exprs.len())?
             else {
@@ -332,9 +372,12 @@ fn exact_column_bound(
             };
             match (func, args.as_slice()) {
                 (AggFunc::Min | AggFunc::Max, [arg]) => {
-                    expr_bounds(arg, input, definitions, stats, cache)
+                    expr_bounds_by_id(arg, input, input_id, scope, env, stats, memo)
                 }
-                (AggFunc::Count, _) => Some((0, row_bound(input, stats)?)),
+                (AggFunc::Count, _) => Some(NumericBound::Integer(
+                    0,
+                    row_bound(input, input_id, scope, env, stats, memo)?,
+                )),
                 _ => None,
             }
         }
@@ -344,9 +387,10 @@ fn exact_column_bound(
             partition_limit,
             ..
         } => {
-            let inputs = input.schema_ref().len();
+            let input_id = memo.child_ids_of(plan_id)[0];
+            let inputs = memo.schema_of(input_id).len();
             if index < inputs {
-                return child(input, index, cache);
+                return child(input, input_id, index, memo);
             }
             let func = window_exprs.get(index - inputs)?.func;
             if func.is_rank() {
@@ -354,16 +398,20 @@ fn exact_column_bound(
                     .filter(|_| WindowExpr::prefix_function(window_exprs) == Some(func));
                 let upper = limit
                     .map(|n| n as i128)
-                    .or_else(|| row_bound(input, stats))?;
-                Some((1, upper))
+                    .or_else(|| row_bound(input, input_id, scope, env, stats, memo))?;
+                Some(NumericBound::Integer(1, upper))
             } else if func == WindowFunc::Count {
-                Some((0, row_bound(input, stats)?))
+                Some(NumericBound::Integer(
+                    0,
+                    row_bound(input, input_id, scope, env, stats, memo)?,
+                ))
             } else {
                 None
             }
         }
         LogicalPlan::Sort { input, .. } | LogicalPlan::Limit { input, .. } => {
-            child(input, index, cache)
+            let input_id = memo.child_ids_of(plan_id)[0];
+            child(input, input_id, index, memo)
         }
         LogicalPlan::Join {
             left,
@@ -373,12 +421,23 @@ fn exact_column_bound(
             ..
         } => {
             let join_type = kind.non_asof_join_type()?;
-            let (input, i) = join_source(join_type, left, right, index)?;
-            let mut bound = child(input, i, cache);
+            let child_ids = memo.child_ids_of(plan_id);
+            let (left_id, right_id) = (child_ids[0], child_ids[1]);
+            let left_schema = memo.schema_of(left_id);
+            let (input, input_id, i) = join_source(
+                join_type,
+                left,
+                left_id,
+                left_schema.len(),
+                right,
+                right_id,
+                index,
+            )?;
+            let mut bound = child(input, input_id, i, memo);
             if join_type == JoinType::LeftSemi
                 && let Some(expr) = condition
             {
-                let (ls, rs) = (left.schema_ref(), right.schema_ref());
+                let right_schema = memo.schema_of(right_id);
                 for term in split_conjunction_ref(expr) {
                     if let Expr::BinaryExpr {
                         left: l,
@@ -386,47 +445,47 @@ fn exact_column_bound(
                         right: r,
                         ..
                     } = term
-                        && let Some((l_idx, r_idx)) =
-                            equal_slots(l, r, &ls, &rs).or_else(|| equal_slots(r, l, &ls, &rs))
+                        && let Some((l_idx, r_idx)) = equal_slots(l, r, &left_schema, &right_schema)
+                            .or_else(|| equal_slots(r, l, &left_schema, &right_schema))
                         && l_idx == i
                     {
-                        bound = intersect_bounds(bound, child(right, r_idx, cache));
+                        bound = intersect_bounds(bound, child(right, right_id, r_idx, memo));
                     }
                 }
             }
             bound
         }
         LogicalPlan::Union { inputs, .. } => {
-            let mut inputs = inputs.iter();
-            let first = child(inputs.next()?, index, cache)?;
-            inputs.try_fold(first, |(lo, hi), branch| {
-                let (a, b) = child(branch, index, cache)?;
-                Some((lo.min(a), hi.max(b)))
+            let child_ids = memo.child_ids_of(plan_id).to_vec();
+            let mut iter = inputs.iter().zip(child_ids);
+            let (first_plan, first_id) = iter.next()?;
+            let first = child(first_plan, first_id, index, memo)?;
+            iter.try_fold(first, |acc, (branch, branch_id)| {
+                acc.union(child(branch, branch_id, index, memo)?)
             })
         }
         LogicalPlan::WithCtes { ctes, body } => {
-            let mut local = definitions.clone();
-            for def in ctes {
-                if local.insert(def.id, &def.plan).is_some() {
+            let child_ids = memo.child_ids_of(plan_id).to_vec();
+            let mut cur_scope = scope;
+            let mut defs: Vec<(u64, PlanId, ScopeId, &LogicalPlan)> =
+                Vec::with_capacity(ctes.len());
+            for (def, &def_id) in ctes.iter().zip(&child_ids) {
+                if defs.iter().any(|(id, ..)| *id == def.id) {
                     return None;
                 }
+                let def_scope = memo.mask_scope(cur_scope, def.id);
+                defs.push((def.id, def_id, def_scope, &def.plan));
+                cur_scope = memo.extend_scope(cur_scope, def.id, def_id, def_scope);
             }
-            column_bounds(body, index, &local, stats, cache)
+            let body_id = *child_ids.last()?;
+            let scoped_env = CteEnv::push_defs(env, defs);
+            column_bounds_by_id(body, body_id, index, cur_scope, &scoped_env, stats, memo)
         }
-        LogicalPlan::CteRef { id, schema } => {
-            let def = *definitions.get(id)?;
-            let slots = cache
-                .replay_slots
-                .entry(std::ptr::from_ref(plan) as usize)
-                .or_insert_with(|| {
-                    let producer = cache
-                        .producer_schemas
-                        .entry(std::ptr::from_ref(def) as usize)
-                        .or_insert_with(|| def.schema());
-                    cte_replay_slots(producer, schema)
-                });
-            let source = (*slots.get(index)?)?;
-            child(def, source, cache)
+        LogicalPlan::CteRef { id: cte_id, schema } => {
+            let (def_id, def_scope) = memo.resolve_cte(scope, *cte_id)?;
+            let (def_plan, def_env) = env.resolve(def_id, def_scope)?;
+            let source = memo.cte_replay_slot(plan_id, def_id, schema, index)?;
+            column_bounds_by_id(def_plan, def_id, source, def_scope, def_env, stats, memo)
         }
         _ => None,
     }
@@ -498,8 +557,20 @@ pub fn is_bounded_int_equality(
         })
 }
 
-fn row_bound(input: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Option<i128> {
-    let rows = estimate_with_evidence(input, stats, &HashMap::new(), |_| None);
+fn row_bound(
+    input: &LogicalPlan,
+    input_id: PlanId,
+    scope: ScopeId,
+    env: &CteEnv<'_>,
+    stats: Option<&dyn StatisticsProvider>,
+    memo: &mut PlanMemo,
+) -> Option<i128> {
+    let rows = memo
+        .cached_row_estimate(input_id, scope)
+        .unwrap_or_else(|| {
+            let cte_plans = memo.cte_plan_map(scope, env);
+            memo.row_estimate_with_ctes(input, scope, stats, &cte_plans)
+        });
     let limit = rows.output.upper_bound()?;
     (0.0..(1_u64 << 53) as f64)
         .contains(&limit)

@@ -13,8 +13,7 @@
 // limitations under the License.
 
 pub use goose_ir::properties::BoundLookup;
-pub use goose_ir::properties::BoundsCache;
 #[cfg(feature = "test-utils")]
-pub use goose_ir::properties::IntBound;
 pub use goose_ir::properties::column_bounds;
-pub(crate) use goose_ir::properties::expr_bounds;
+pub(crate) use goose_ir::properties::column_bounds_in_scope;
+pub(crate) use goose_ir::properties::expr_bounds_in_scope;

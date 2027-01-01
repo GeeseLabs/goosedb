@@ -20,7 +20,6 @@
 
 use std::borrow::Cow;
 
-use crate::BinaryOp;
 use crate::ColumnId;
 use crate::Expr;
 use crate::JoinKind;
@@ -30,9 +29,10 @@ use crate::Schema;
 use crate::StatisticsProvider;
 use crate::TableScanSpec;
 use crate::stats::Estimate;
+use crate::stats::cardinality::ColumnNdvMode;
 use crate::stats::cardinality::DEFAULT_BASE_ROWS;
+use crate::stats::cardinality::column_id_ndv;
 use crate::stats::estimate_predicate_selectivity;
-use crate::stats::literal_domain;
 use crate::stats::scan_cardinality;
 
 /// The parts of an operator that decide how many rows and distinct keys leave it.
@@ -321,24 +321,13 @@ pub fn selectivity<P: ReductionInput>(plan: &P, stats: &dyn StatisticsProvider) 
     factor * fraction
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Domain {
-    /// Distinct values stored in the source, restricted only by literal predicates.
-    Source,
-    /// Also bounded by the rows that survive the filters.
-    Surviving,
-    /// `Surviving` for the smaller side of each join and `Source` for the scan spine, whose
-    /// filters the caller applies to the combined key.
-    Composite,
-}
-
 /// Distinct values of a direct output column before row filters apply.
 pub fn key_ndv<P: ReductionInput>(
     plan: &P,
     id: ColumnId,
     stats: &dyn StatisticsProvider,
 ) -> Option<u64> {
-    column_domain(plan, id, stats, Domain::Source)
+    column_id_ndv(plan, id, stats, ColumnNdvMode::Source)
 }
 
 /// Distinct values of one column of a composite key. A joined dimension contributes no more
@@ -348,121 +337,14 @@ pub fn composite_key_ndv<P: ReductionInput>(
     id: ColumnId,
     stats: &dyn StatisticsProvider,
 ) -> Option<u64> {
-    column_domain(plan, id, stats, Domain::Composite)
-}
-
-/// Check identity on each predicate before using the scan estimator to count its literals.
-/// A filter above a join can constrain different columns with the same display name.
-fn literal_cap<P: ReductionInput>(plan: &P, predicate: &Expr, id: ColumnId) -> Option<u64> {
-    let column = match predicate {
-        Expr::BinaryExpr {
-            op, left, right, ..
-        } if op.is_logical() => {
-            let l = literal_cap(plan, left, id);
-            let r = literal_cap(plan, right, id);
-            return if *op == BinaryOp::And {
-                l.into_iter().chain(r).min()
-            } else {
-                Some(l?.saturating_add(r?))
-            };
-        }
-        Expr::BinaryExpr { left, right, .. } if matches!(**left, Expr::Literal(_)) => right,
-        Expr::BinaryExpr { left, .. } => left,
-        Expr::InList { expr, .. } => expr,
-        _ => return None,
-    };
-    match column.as_ref() {
-        Expr::Column { name, .. } if plan.bare_column(column) == Some(id) => {
-            literal_domain(predicate, name)
-        }
-        _ => None,
-    }
-}
-
-fn column_domain<P: ReductionInput>(
-    plan: &P,
-    id: ColumnId,
-    stats: &dyn StatisticsProvider,
-    domain: Domain,
-) -> Option<u64> {
-    if !id.is_bound() {
-        return None;
-    }
-    let surviving = || {
-        let rows = base_rows(plan, stats, false)? as f64 * selectivity(plan, stats);
-        (rows > 0.0).then(|| rows.ceil() as u64)
-    };
-    let surviving = (domain == Domain::Surviving).then(surviving).flatten();
-    match plan.node() {
-        InputNode::Scan(spec) => {
-            let slot = spec.schema.index_of_id(id)?;
-            if !spec.scan_fields.is_empty() {
-                if !spec
-                    .scan_fields
-                    .iter()
-                    .any(|sf| sf.projection == crate::ColumnProjection::Full && sf.col == slot)
-                {
-                    return None;
-                }
-            } else if spec.projection.as_ref().is_some_and(|p| !p.contains(&slot)) {
-                return None;
-            }
-            stats
-                .distinct_estimate(&spec.table_name, &spec.schema.field(slot).name)
-                .map(Estimate::costing_value)
-                .into_iter()
-                .chain(spec.filters.iter().filter_map(|e| literal_cap(plan, e, id)))
-                .chain(surviving)
-                .min()
-        }
-        InputNode::Filter(input, predicate) => column_domain(input, id, stats, domain)
-            .into_iter()
-            .chain(literal_cap(input, predicate, id))
-            .chain(surviving)
-            .min(),
-        InputNode::Project(input, exprs, schema) | InputNode::Aggregate(input, exprs, schema) => {
-            let source = input.bare_column(exprs.get(schema.index_of_id(id)?)?)?;
-            column_domain(input, source, stats, domain)
-        }
-        InputNode::Exchange(input) => column_domain(input, id, stats, domain),
-        InputNode::Join(left, right, _) => {
-            let (source, other) = match (
-                left.output_schema().index_of_id(id),
-                right.output_schema().index_of_id(id),
-            ) {
-                (Some(_), None) => (left, right),
-                (None, Some(_)) => (right, left),
-                _ => return None,
-            };
-            let smaller = || {
-                base_rows(source, stats, false)
-                    .zip(base_rows(other, stats, false))
-                    .is_some_and(|(source, other)| source < other)
-            };
-            let domain = if domain == Domain::Composite && smaller() {
-                Domain::Surviving
-            } else {
-                domain
-            };
-            column_domain(source, id, stats, domain).or_else(|| base_rows(source, stats, true))
-        }
-        InputNode::Union(inputs, schema) if !inputs.is_empty() => {
-            let slot = schema.index_of_id(id)?;
-            inputs.iter().try_fold(0u64, |total, input| {
-                let schema = input.output_schema();
-                let field = schema.fields.get(slot)?;
-                Some(total.saturating_add(column_domain(input, field.column_id(), stats, domain)?))
-            })
-        }
-        _ => None,
-    }
+    column_id_ndv(plan, id, stats, ColumnNdvMode::Composite)
 }
 
 /// Groups left after a filter keeps `rows` of `base` source rows holding `groups` keys. A key
 /// with `n/d` occurrences survives with probability `1 - (1 - f)^(n/d)`.
 pub fn surviving_groups(groups: f64, rows: f64, base: f64) -> f64 {
     if rows < base && groups < base {
-        -groups * ((-rows / base).ln_1p() * (base / groups)).exp_m1()
+        crate::stats::without_replacement_occupancy(groups, rows, Some(base))
     } else {
         groups
     }
