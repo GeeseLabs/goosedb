@@ -24,6 +24,7 @@ use super::Compress;
 use super::TileBlock;
 use super::TileInst;
 use super::TileProgram;
+use super::join::ProbePlan;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
 use crate::primitives::lane_ir::LaneLowerer;
@@ -34,10 +35,10 @@ use crate::primitives::pipeline::pipeline_source_schema;
 
 pub(crate) fn step_output_schema(cur: &Schema, step: &StreamStep) -> Option<Schema> {
     match step {
-        StreamStep::RuntimeFilter { .. }
-        | StreamStep::Filter { .. }
-        | StreamStep::Limit { .. }
-        | StreamStep::CandidateJoin(_) => Some(cur.clone()),
+        StreamStep::RuntimeFilter { .. } | StreamStep::Filter { .. } | StreamStep::Limit { .. } => {
+            Some(cur.clone())
+        }
+        StreamStep::CandidateJoin(join) => Some(join.output_schema().as_ref().clone()),
         StreamStep::NotIn(op) => Some(op.output_schema().clone()),
         StreamStep::Project { op, .. } => Some(op.output_schema.as_ref().clone()),
         StreamStep::AggregateInputs(op) => Some(op.output_schema.as_ref().clone()),
@@ -81,7 +82,7 @@ impl TileCompiler {
                         | StreamStep::Project { .. }
                         | StreamStep::RowNumbers { .. }
                         | StreamStep::Limit { .. }
-                )
+                ) || ProbePlan::eligible(step)
             };
             let step = if eligible(&first) {
                 let mut run = vec![first];
@@ -124,8 +125,44 @@ impl TileCompiler {
         let Some(mut program) = Self::lower(input, &steps, host) else {
             return Err(steps);
         };
-        program.steps = steps.into_boxed_slice();
+        for (i, op) in steps.iter().enumerate() {
+            if let StreamStep::HashJoinProbe {
+                table,
+                output_schema,
+                ..
+            } = op
+                && matches!(
+                    table.join_type,
+                    goose_ir::JoinType::Right | goose_ir::JoinType::Full
+                )
+                && i + 1 < steps.len()
+            {
+                let Some(mut suffix) = Self::lower(
+                    Arc::clone(output_schema),
+                    &steps[i + 1..],
+                    program.host.clone(),
+                ) else {
+                    return Err(steps);
+                };
+                suffix.first = i + 1;
+                program.tails.push((i, Box::new(suffix)));
+            }
+        }
+        program.steps = steps.into();
+        for (_, suffix) in &mut program.tails {
+            suffix.steps = program.steps.clone();
+        }
         Ok(Box::new(program))
+    }
+
+    /// A source can replace an input schema at execution (for example
+    /// during partition replay). Share stateful steps with the stage and
+    /// bind the actual descriptor before the first counter or visit.
+    pub(super) fn rebind(plan: &TileProgram, input: Arc<Schema>) -> Option<TileProgram> {
+        let mut bound = Self::lower(input, plan.steps(), plan.host.clone())?;
+        bound.steps = plan.steps.clone();
+        bound.first = plan.first;
+        Some(bound)
     }
 
     fn lower(
@@ -144,6 +181,9 @@ impl TileCompiler {
         let mut threshold = 0.0_f64;
         let mut dict_prefix = None;
         let mut external = Vec::new();
+        let mut row_number_regs = Vec::new();
+        let mut probes = Vec::new();
+        let mut tables = Vec::new();
         let mut single = None;
         let mut may_compress = false;
 
@@ -151,6 +191,39 @@ impl TileCompiler {
             let start = lowerer.insts_len();
             let mut count = false;
             match op {
+                StreamStep::ElidedJoinProject {
+                    left_indices,
+                    output_schema,
+                    ..
+                } => {
+                    super::join::project(&mut lowerer, left_indices.as_deref())?;
+                    schema = output_schema.clone();
+                }
+                StreamStep::HashJoinProbe { .. }
+                | StreamStep::NotIn(_)
+                | StreamStep::CandidateJoin(_)
+                    if ProbePlan::eligible(op) =>
+                {
+                    let plan = ProbePlan::lower(
+                        step,
+                        op,
+                        &mut lowerer,
+                        &mut schema,
+                        &mut tables,
+                        &mut external,
+                    )?;
+                    let end = plan.residual.start;
+                    if start < end {
+                        block.insts.push(TileInst::Evaluate { start, end });
+                    }
+                    block.insts.push(TileInst::Probe {
+                        index: probes.len(),
+                    });
+                    block.insts.push(TileInst::CountActive { step });
+                    probes.push(plan);
+                    may_compress = true;
+                    continue;
+                }
                 StreamStep::RuntimeFilter { col_slots, .. } => {
                     let slots = col_slots
                         .iter()
@@ -198,7 +271,12 @@ impl TileCompiler {
                 StreamStep::Project { op, .. } => {
                     if may_compress
                         && prefix.is_none()
-                        && lowerer.env.iter().all(|s| !matches!(s, EnvSlot::Value(_)))
+                        && row_number_regs.is_empty()
+                        && !probes.iter().any(|p| p.keeps_build(steps))
+                        && lowerer
+                            .env
+                            .iter()
+                            .all(|s| !matches!(s, EnvSlot::Value(_) | EnvSlot::Build { .. }))
                     {
                         // Fixed reads can bypass on dense input. Other cached
                         // values belong to the previous lane domain.
@@ -213,6 +291,7 @@ impl TileCompiler {
                 StreamStep::RowNumbers { schema: output, .. } => {
                     let reg = lowerer.append_row_number()?;
                     external.push((start, reg));
+                    row_number_regs.push(reg);
                     block.insts.push(TileInst::AssignRowNumber {
                         step,
                         dst: PhysReg(0),
@@ -238,6 +317,35 @@ impl TileCompiler {
                 block.insts.push(TileInst::CountActive { step });
             }
         }
+        // A non-native diagnostic may have to reconstruct a single row
+        // after the last use of a build expression. Keep only its handle
+        // through the last fallible expression, never a gathered payload.
+        if let Some(last) = steps.iter().rposition(|s| {
+            matches!(
+                s,
+                StreamStep::Project { .. }
+                    | StreamStep::Filter { .. }
+                    | StreamStep::HashJoinProbe { .. }
+            )
+        }) {
+            for probe in &probes {
+                if probe.step < last
+                    && probe.keeps_build(steps)
+                    && let Some(r) = probe.slot
+                {
+                    external.push((lowerer.insts_len(), r));
+                }
+            }
+        }
+        let mut outputs = Vec::new();
+        for slot in &lowerer.env {
+            if let EnvSlot::Build { table_id, slot, .. } = *slot
+                && !outputs.contains(&(table_id, slot))
+            {
+                external.push((lowerer.insts_len(), slot));
+                outputs.push((table_id, slot));
+            }
+        }
         let mut projection = match single {
             Some(projection) => projection,
             None => LaneProjection::from_chain(lowerer, &schema)?,
@@ -247,14 +355,21 @@ impl TileCompiler {
                 .program
                 .allocate(&mut projection.lane_outputs, &external, cut)?;
         let wide = projection.program.wide_regs();
-        let mut numbers = external.iter();
+        for plan in &mut probes {
+            plan.relocate(&allocation.map);
+        }
+        let build_outputs = outputs
+            .into_iter()
+            .map(|(table, slot)| (table, allocation.map[slot.0 as usize]))
+            .collect();
+        let mut numbers = row_number_regs.iter();
         for inst in prefix
             .iter_mut()
             .chain(std::iter::once(&mut block))
             .flat_map(|b| &mut b.insts)
         {
             if let TileInst::AssignRowNumber { dst, .. } = inst {
-                *dst = allocation.map[numbers.next()?.1.0 as usize];
+                *dst = allocation.map[numbers.next()?.0 as usize];
             }
         }
         let (entry, compress) = match prefix {
@@ -271,6 +386,9 @@ impl TileCompiler {
         };
         Some(TileProgram {
             entry,
+            probes,
+            tables,
+            build_outputs,
             compress,
             projection,
             wide,
@@ -278,7 +396,9 @@ impl TileCompiler {
             dict_prefix,
             compaction_threshold: threshold,
             output_schema: schema,
-            steps: Box::default(),
+            steps: Arc::default(),
+            first: 0,
+            tails: Vec::new(),
             host,
         })
     }

@@ -30,7 +30,6 @@ pub(crate) mod join_emit;
 pub(crate) mod merge_join;
 pub(crate) mod not_in;
 pub(crate) mod ordered_agg;
-pub(crate) mod semi_filter;
 pub mod subquery_join;
 pub(crate) mod witness;
 pub(crate) mod witness_groups;

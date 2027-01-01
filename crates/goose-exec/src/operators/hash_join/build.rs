@@ -902,6 +902,7 @@ impl HashJoinTable {
                 build_batch,
                 tuple_store: tuple_store_opt,
                 right_col_map,
+                has_duplicate_keys: build_key_exprs.is_empty() && n > 1,
                 index: None,
                 composite_bloom: None,
                 range: None,
@@ -1006,6 +1007,7 @@ impl HashJoinTable {
         };
         let index = (!lookup.is_all_null_single_int()).then_some(lookup);
         let matchable = index.as_ref().map_or(0, Lookup::matchable_rows);
+        let has_duplicate_keys = index.as_ref().is_some_and(Lookup::has_duplicate_keys);
         let unmatched_build =
             (join_type == JoinType::RightSemi).then(|| AtomicUsize::new(matchable));
         let total_table_bytes = payload_bytes.saturating_add(
@@ -1051,6 +1053,7 @@ impl HashJoinTable {
             rf_pool: memory_pool,
             build_key_col,
             index,
+            has_duplicate_keys,
             composite_bloom,
             matched_build,
             unmatched_build,

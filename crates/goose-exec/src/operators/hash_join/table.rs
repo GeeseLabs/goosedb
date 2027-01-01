@@ -224,6 +224,9 @@ pub struct HashJoinTable {
     pub(crate) probe_pool: Option<Arc<MemoryPool>>,
     pub(crate) residual: crate::operators::exchange::PreparedFilter,
     pub right_col_map: Option<Vec<usize>>,
+    /// More than one matching row is possible. A failed uniqueness proof
+    /// must take the expanding path, never discard a potential match.
+    pub has_duplicate_keys: bool,
     pub index: Option<Lookup>,
     pub(crate) range: Option<range_join::RangeIndex>,
     pub(crate) composite_bloom: Option<filter::CompositeBloomFilter>,

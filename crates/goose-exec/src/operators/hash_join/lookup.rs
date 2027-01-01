@@ -166,6 +166,60 @@ pub struct SaltedTable<E> {
     pub(crate) entries: Vec<E>,
 }
 
+impl<E: Sync> SaltedTable<E> {
+    /// Check only colliding buckets. Limit the comparison work on adversarial
+    /// skew: an unproven key domain must use the multi-match cursor.
+    fn unique_by(&self, equal: impl Fn(&E, &E) -> bool + Sync) -> bool {
+        let check_range = |start_slot: usize, end_slot: usize, mut budget: usize| -> bool {
+            for slot in start_slot..end_slot {
+                let word = self.directory[slot];
+                if word == 0 {
+                    continue;
+                }
+                let raw_len = (word & 0xFFFF) as u32;
+                if raw_len <= 1 {
+                    continue;
+                }
+                let (start, end) = resolve_bucket_range(word, slot, &self.overflow_lens);
+                let bucket = &self.entries[start..end];
+                for i in 0..bucket.len() {
+                    let first = &bucket[i];
+                    for other in &bucket[i + 1..] {
+                        let Some(left) = budget.checked_sub(1) else {
+                            return false;
+                        };
+                        budget = left;
+                        if equal(first, other) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        };
+        let slots = self.directory.len();
+        if slots < crate::operators::hash_join::PARALLEL_INIT_MIN_ELEMS {
+            return check_range(0, slots, self.entries.len().max(1024));
+        }
+        let workers = MorselThreadPool::current().num_workers().max(1);
+        let chunk = slots.div_ceil(workers).max(1);
+        let num_chunks = slots.div_ceil(chunk);
+        let non_unique = std::sync::atomic::AtomicBool::new(false);
+        MorselThreadPool::current().scope(num_chunks, &|ci| {
+            if non_unique.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let start = ci * chunk;
+            let end = (start + chunk).min(slots);
+            let budget = self.entries.len().div_ceil(num_chunks).max(1024);
+            if !check_range(start, end, budget) {
+                non_unique.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        !non_unique.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 impl<E> SaltedTable<E> {
     fn approx_memory_bytes(&self) -> usize {
         self.directory
@@ -459,6 +513,40 @@ impl Lookup {
         self.unique_single_int.get().is_some()
     }
 
+    /// Only matchable keys contribute. Compare packed keys directly and
+    /// verify hash collisions in the original typed domain for generic keys.
+    /// This does not trigger the deferred aggregate-key selection cache.
+    pub(crate) fn has_duplicate_keys(&self) -> bool {
+        match &self.storage {
+            Storage::Empty => false,
+            Storage::NullOnly | Storage::All => self.matchable_rows > 1,
+            Storage::Direct { next, .. } => !next.is_empty(),
+            Storage::IntBitset {
+                words,
+                null_matches,
+                ..
+            } => {
+                self.matchable_rows
+                    > words.iter().map(|w| w.count_ones() as usize).sum::<usize>()
+                        + usize::from(*null_matches)
+            }
+            Storage::DomainU64 { table, .. } => !table.unique_by(|a, b| a.key == b.key),
+            Storage::DomainU128 { table, .. } => !table.unique_by(|a, b| a.key == b.key),
+            Storage::Generic { table } => !table.unique_by(|a, b| {
+                a.hash == b.hash
+                    && self.keys.iter().enumerate().all(|(i, k)| {
+                        equal_value_with_nulls(
+                            k,
+                            a.row_id as usize,
+                            k,
+                            b.row_id as usize,
+                            self.is_null_safe_key(i),
+                        )
+                    })
+            }),
+        }
+    }
+
     /// Prove uniqueness of matching integer keys. Hash collisions do not imply
     /// duplicate keys; abandon this optional proof if comparisons exceed O(rows).
     pub fn unique_integer_type(&self) -> Option<DataType> {
@@ -474,53 +562,7 @@ impl Lookup {
             else {
                 return false;
             };
-            let check_range = |start_slot: usize, end_slot: usize, mut budget: usize| -> bool {
-                for slot in start_slot..end_slot {
-                    let word = table.directory[slot];
-                    if word == 0 {
-                        continue;
-                    }
-                    let raw_len = (word & 0xFFFF) as u32;
-                    if raw_len <= 1 {
-                        continue;
-                    }
-                    let (start, end) = resolve_bucket_range(word, slot, &table.overflow_lens);
-                    let bucket = &table.entries[start..end];
-                    for i in 0..bucket.len() {
-                        let k = bucket[i].key;
-                        for other in &bucket[i + 1..] {
-                            let Some(left) = budget.checked_sub(1) else {
-                                return false;
-                            };
-                            budget = left;
-                            if other.key == k {
-                                return false;
-                            }
-                        }
-                    }
-                }
-                true
-            };
-            let slots = table.directory.len();
-            if slots < crate::operators::hash_join::PARALLEL_INIT_MIN_ELEMS {
-                return check_range(0, slots, self.rows.max(1024));
-            }
-            let workers = MorselThreadPool::current().num_workers().max(1);
-            let chunk = slots.div_ceil(workers).max(1);
-            let num_chunks = slots.div_ceil(chunk);
-            let non_unique = std::sync::atomic::AtomicBool::new(false);
-            MorselThreadPool::current().scope(num_chunks, &|ci| {
-                if non_unique.load(std::sync::atomic::Ordering::Relaxed) {
-                    return;
-                }
-                let start = ci * chunk;
-                let end = (start + chunk).min(slots);
-                let budget = self.rows.div_ceil(num_chunks).max(1024);
-                if !check_range(start, end, budget) {
-                    non_unique.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-            });
-            !non_unique.load(std::sync::atomic::Ordering::Relaxed)
+            table.unique_by(|a, b| a.key == b.key)
         });
         unique.then_some(dt)
     }
@@ -646,12 +688,10 @@ impl Lookup {
         }
     }
 
-    #[cfg(feature = "test-utils")]
     pub fn is_direct_int(&self) -> bool {
         matches!(self.storage, Storage::Direct { .. })
     }
 
-    #[cfg(feature = "test-utils")]
     pub fn is_unique_direct(&self) -> bool {
         self.unique_direct_info().is_some()
     }

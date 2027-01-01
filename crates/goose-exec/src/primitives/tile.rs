@@ -17,7 +17,10 @@
 //! Expression ranges share the lane interpreter and its checked input contract.
 
 mod compiler;
+mod join;
 mod materialize;
+mod probe;
+mod replay;
 mod runner;
 pub(super) mod source;
 
@@ -40,6 +43,9 @@ use crate::primitives::lane_ir::operators::LaneProjection;
 /// monotone between steps, even when a scalar expression nests mask scopes.
 #[derive(Debug)]
 enum TileInst {
+    Probe {
+        index: usize,
+    },
     Evaluate {
         start: usize,
         end: usize,
@@ -75,6 +81,9 @@ struct Compress {
 
 pub struct TileProgram {
     entry: TileBlock,
+    probes: Vec<join::ProbePlan>,
+    tables: Vec<Arc<crate::operators::hash_join::HashJoinTable>>,
+    build_outputs: Vec<(u16, PhysReg)>,
     compress: Option<Compress>,
     projection: LaneProjection,
     wide: usize,
@@ -82,17 +91,49 @@ pub struct TileProgram {
     dict_prefix: Option<usize>,
     compaction_threshold: f64,
     output_schema: Arc<Schema>,
-    steps: Box<[StreamStep]>,
+    steps: Arc<[StreamStep]>,
+    first: usize,
+    /// A build-side outer row starts immediately after the join. Each
+    /// suffix shares the same counters and build tables with the main run.
+    tails: Vec<(usize, Box<TileProgram>)>,
     host: Option<Arc<GlobalContext>>,
 }
 
 impl TileProgram {
+    fn steps(&self) -> &[StreamStep] {
+        &self.steps[self.first..]
+    }
+
+    pub(crate) fn outer_tails(&self) -> impl Iterator<Item = (&StreamStep, Option<&TileProgram>)> {
+        self.steps().iter().enumerate().filter_map(|(i, step)| {
+            let StreamStep::HashJoinProbe { table, .. } = step else {
+                return None;
+            };
+            if !matches!(
+                table.join_type,
+                goose_ir::JoinType::Right | goose_ir::JoinType::Full
+            ) {
+                return None;
+            }
+            let suffix = self
+                .tails
+                .iter()
+                .find(|(join, _)| *join == i)
+                .map(|(_, p)| p.as_ref());
+            Some((step, suffix))
+        })
+    }
+
+    pub(crate) fn has_hash_probe(&self) -> bool {
+        !self.tables.is_empty()
+    }
+
     pub(crate) fn input_metrics(&self) -> &OperatorMetrics {
-        self.steps[0].profile_label().1
+        self.steps()[0].profile_label().1
     }
 
     pub(crate) fn metrics(&self) -> &OperatorMetrics {
-        self.steps
+        self.steps()
             .last()
             .expect("non-empty tile program")
             .profile_label()
@@ -100,16 +141,19 @@ impl TileProgram {
     }
 
     pub(crate) fn has_row_numbers(&self) -> bool {
-        self.steps
+        self.steps()
             .iter()
             .any(|s| matches!(s, StreamStep::RowNumbers { .. }))
     }
 
     fn changes_cardinality(&self) -> bool {
-        self.steps.iter().any(|s| {
+        self.steps().iter().any(|s| {
             matches!(
                 s,
                 StreamStep::Filter { .. }
+                    | StreamStep::HashJoinProbe { .. }
+                    | StreamStep::CandidateJoin(_)
+                    | StreamStep::NotIn(_)
                     | StreamStep::RuntimeFilter { .. }
                     | StreamStep::Limit { .. }
             )
@@ -117,15 +161,23 @@ impl TileProgram {
     }
 
     pub(crate) fn has_limit(&self) -> bool {
-        self.steps
-            .iter()
-            .any(|s| matches!(s, StreamStep::Limit { .. }))
+        self.steps().iter().any(|s| {
+            matches!(
+                s,
+                StreamStep::Limit { .. }
+                    | StreamStep::HashJoinProbe {
+                        early_stop: true,
+                        ..
+                    }
+            )
+        })
     }
 
     pub(crate) fn exhausted(&self) -> bool {
-        self.steps
+        self.steps()
             .iter()
-            .any(|s| matches!(s, StreamStep::Limit { op, .. } if op.is_exhausted()))
+            .any(|s| matches!(s, StreamStep::Limit { op, .. } if op.is_exhausted())
+              || matches!(s,StreamStep::HashJoinProbe{table,early_stop:true,..} if table.is_right_semi_exhausted()))
     }
 
     #[cfg(feature = "test-utils")]
@@ -137,17 +189,20 @@ impl TileProgram {
     }
 
     pub(crate) fn profile_node(&self, child: ExecutionProfileNode) -> ExecutionProfileNode {
-        self.steps
+        self.steps()
             .iter()
             .fold(child, |child, step| step_profile_node(step, child))
     }
 
     fn record(&self, mut input: u64, counts: &[u64], wall_ns: u64, avg_bytes: Option<u64>) {
-        for (i, step) in self.steps.iter().enumerate() {
+        for (i, step) in self.steps().iter().enumerate() {
             let metrics = step.profile_label().1;
             let output = match step {
                 StreamStep::Filter { .. }
                 | StreamStep::Limit { .. }
+                | StreamStep::HashJoinProbe { .. }
+                | StreamStep::CandidateJoin(_)
+                | StreamStep::NotIn(_)
                 | StreamStep::RuntimeFilter { .. } => counts[i],
                 _ => input,
             };
@@ -158,13 +213,13 @@ impl TileProgram {
                 metrics.add_batches_out(1);
             }
             if let Some(width) = avg_bytes
-                && i + 1 < self.steps.len()
+                && i + 1 < self.steps().len()
             {
                 let bytes = width.saturating_mul(output);
                 metrics.add_output_bytes(bytes);
-                self.steps[i + 1].profile_label().1.add_bytes_in(bytes);
+                self.steps()[i + 1].profile_label().1.add_bytes_in(bytes);
             }
-            if output == 0 || i + 1 == self.steps.len() {
+            if output == 0 || i + 1 == self.steps().len() {
                 metrics.add_wall_ns(wall_ns);
                 break;
             }

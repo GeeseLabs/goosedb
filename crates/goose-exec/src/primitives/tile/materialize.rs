@@ -36,6 +36,7 @@ pub(super) struct BatchMaterialize<'a> {
     max_rows: usize,
     len: usize,
     indices: Option<KeptIndicesBuf>,
+    build_indices: Vec<KeptIndicesBuf>,
     columns: Option<Vec<LaneMaterializer>>,
     scratch: EvalScratchGuard,
 }
@@ -43,7 +44,7 @@ pub(super) struct BatchMaterialize<'a> {
 impl<'a> BatchMaterialize<'a> {
     pub(super) fn new(plan: &'a TileProgram, batch: &RowVector) -> exn::Result<Self, ExecError> {
         let max_rows = plan
-            .steps
+            .steps()
             .iter()
             .fold(batch.active_rows(), |cap, step| match step {
                 StreamStep::Limit { op, .. } => op.fetch.map_or(cap, |n| cap.min(n)),
@@ -60,9 +61,25 @@ impl<'a> BatchMaterialize<'a> {
         } else {
             None
         };
+        let build_indices = if plan.build_outputs.is_empty() {
+            Vec::new()
+        } else {
+            scratch
+                .try_reserve_additional(
+                    max_rows
+                        .saturating_mul(size_of::<u32>())
+                        .saturating_mul(plan.build_outputs.len()),
+                )
+                .map_err(ExecError::from_vector)?;
+            plan.build_outputs
+                .iter()
+                .map(|_| KeptIndicesBuf::take_sized(max_rows))
+                .collect()
+        };
         Ok(Self {
             plan,
             max_rows,
+            build_indices,
             len: 0,
             indices,
             columns: None,
@@ -77,7 +94,10 @@ impl<'a> BatchMaterialize<'a> {
     ) -> exn::Result<(), ExecError> {
         let mask = slice.active_mask;
         let projection = &self.plan.projection;
-        if projection.lane_outputs.is_empty() && slice.sel.is_none() {
+        if projection.lane_outputs.is_empty()
+            && slice.sel.is_none()
+            && self.build_indices.is_empty()
+        {
             self.len += match &mut self.indices {
                 Some(rows) => compact_tile_mask(
                     mask,
@@ -129,6 +149,12 @@ impl<'a> BatchMaterialize<'a> {
                 column.append_tile(self.len, mask, lanes, tile, spec.reg)?;
             }
         }
+        for ((_, reg), rows) in self.plan.build_outputs.iter().zip(&mut self.build_indices) {
+            let src = &tile.regs.lo[usize::from(reg.0)];
+            for (i, row) in rows.0[self.len..self.len + count].iter_mut().enumerate() {
+                *row = src[lanes.map_or(i, |l| usize::from(l[i]))] as u32;
+            }
+        }
         if let Some(rows) = &mut self.indices {
             let dst = &mut rows.0[self.len..self.len + count];
             if let (Some(indices), None) = (slice.sel, lanes) {
@@ -167,11 +193,22 @@ impl<'a> BatchMaterialize<'a> {
         } else {
             (self.len, None)
         };
-        let cols = projection.assemble(
+        let cols = projection.assemble_with_build(
             rows,
             batch,
             indices.filter(|_| selection.is_none()),
+            None,
             self.columns.unwrap_or_default(),
+            |table_id, field| {
+                let i = self
+                    .plan
+                    .build_outputs
+                    .iter()
+                    .position(|(id, _)| *id == table_id)
+                    .expect("live build handle");
+                self.plan.tables[usize::from(table_id)]
+                    .gather_field(usize::from(field), &self.build_indices[i].0[..rows])
+            },
         )?;
         let mut output = RowVector::new_with_rows(self.plan.output_schema.clone(), cols, rows)
             .map_err(ExecError::from_vector)?;

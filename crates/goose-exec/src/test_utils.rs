@@ -702,6 +702,7 @@ pub mod operators {
             pub use crate::operators::hash_join::build::*;
         }
         pub mod filter {
+            pub use crate::operators::hash_join::advisory::*;
             pub use crate::operators::hash_join::filter::*;
         }
         pub mod lookup {
@@ -758,9 +759,6 @@ pub mod operators {
         ) -> Option<exn::Result<Vec<goose_vector::Vector>, crate::ExecError>> {
             project.lane_project.get()?.as_ref()?.try_eval(batch)
         }
-    }
-    pub mod semi_filter {
-        pub use crate::operators::semi_filter::*;
     }
     pub mod sort {
         pub use crate::operators::ordering::compare_vector_row_to_scalar;

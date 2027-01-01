@@ -200,7 +200,7 @@ pub fn build(
     );
     Ok((
         source,
-        Some(StreamStep::CandidateJoin(Box::new(CandidateJoin::new(
+        Some(StreamStep::CandidateJoin(Arc::new(CandidateJoin::new(
             crate::operators::witness::WitnessJoinSpec {
                 index,
                 semi: *join_type == JoinType::LeftSemi,

@@ -68,6 +68,14 @@ pub(in crate::primitives) enum EnvSlot {
         base_slot: usize,
         data_type: DataType,
     },
+    /// A projected build column. Keep the row handle through filters and
+    /// projections until a scalar expression or terminal sink consumes it.
+    Build {
+        table_id: u16,
+        slot: Reg,
+        field: u16,
+        data_type: DataType,
+    },
     /// Constant scalar value (materialized on demand without emitting unused register loads).
     Constant {
         value: ScalarValue,
@@ -351,16 +359,16 @@ impl LaneLowerer {
                 && let Some(bound) = self.env.get(*idx)
             {
                 if node.output_type == DataType::Utf8 {
-                    let EnvSlot::BaseCol { .. } = bound else {
+                    let (EnvSlot::BaseCol { .. } | EnvSlot::Build { .. }) = bound else {
                         return None;
                     };
                     next_env.push(bound.clone());
                     continue;
                 }
                 let matches = match bound {
-                    EnvSlot::BaseCol { data_type, .. } | EnvSlot::Constant { data_type, .. } => {
-                        *data_type == node.output_type
-                    }
+                    EnvSlot::BaseCol { data_type, .. }
+                    | EnvSlot::Build { data_type, .. }
+                    | EnvSlot::Constant { data_type, .. } => *data_type == node.output_type,
                     EnvSlot::Value(v) => v.data_type == node.output_type,
                 };
                 if matches {
@@ -431,9 +439,9 @@ impl LaneLowerer {
                 && let Some(bound) = self.env.get(idx)
             {
                 let matches = match bound {
-                    EnvSlot::BaseCol { data_type, .. } | EnvSlot::Constant { data_type, .. } => {
-                        data_type == out_dt
-                    }
+                    EnvSlot::BaseCol { data_type, .. }
+                    | EnvSlot::Build { data_type, .. }
+                    | EnvSlot::Constant { data_type, .. } => data_type == out_dt,
                     EnvSlot::Value(v) => &v.data_type == out_dt,
                 };
                 if matches {
@@ -480,6 +488,31 @@ impl LaneLowerer {
     fn lower_str_column(&mut self, slot: usize, max_bytes: u8) -> Option<LoweredVal> {
         if max_bytes > 12 {
             return None;
+        }
+        if let EnvSlot::Build {
+            table_id,
+            slot,
+            field,
+            data_type: DataType::Utf8,
+        } = *self.env.get(slot)?
+        {
+            if max_bytes > 7 {
+                return None;
+            }
+            let dst = self.alloc_reg(LaneType::U64)?;
+            self.emit(LaneInst::GatherTuple {
+                dst,
+                table_id,
+                slot,
+                field,
+                ty: LaneType::U64,
+                pack: Some(max_bytes),
+            });
+            return Some(LoweredVal {
+                reg: dst,
+                lane_ty: LaneType::U64,
+                data_type: DataType::Utf8,
+            });
         }
         let EnvSlot::BaseCol {
             base_slot,
@@ -613,6 +646,30 @@ impl LaneLowerer {
     fn lower_column(&mut self, slot_idx: usize, dt: &DataType) -> Option<LoweredVal> {
         match self.env.get(slot_idx)?.clone() {
             EnvSlot::Value(bound) => (bound.data_type == *dt).then_some(bound),
+            EnvSlot::Build {
+                table_id,
+                slot,
+                field,
+                data_type,
+            } => {
+                if data_type != *dt {
+                    return None;
+                }
+                let (dst, lane_ty) = self.alloc_typed_reg(dt)?;
+                self.emit(LaneInst::GatherTuple {
+                    dst,
+                    table_id,
+                    slot,
+                    field,
+                    ty: lane_ty,
+                    pack: None,
+                });
+                Some(LoweredVal {
+                    reg: dst,
+                    lane_ty,
+                    data_type,
+                })
+            }
             EnvSlot::Constant { value, data_type } => {
                 if data_type != *dt {
                     return None;

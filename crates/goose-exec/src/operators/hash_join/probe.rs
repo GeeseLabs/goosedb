@@ -360,14 +360,21 @@ impl HashJoinTable {
 
     #[inline]
     fn mark_right_semi_row(&self, build_row: usize) {
+        self.claim_first_build_visit(build_row);
+    }
+
+    /// Publish exactly one copy of a right-semi match across drivers.
+    #[inline]
+    pub(crate) fn claim_first_build_visit(&self, build_row: usize) -> bool {
         let flag = &self.matched_build[build_row];
-        if !flag.load(Ordering::Relaxed)
-            && !flag.swap(true, Ordering::AcqRel)
-            && let Some(rem) = &self.unmatched_build
-        {
+        if flag.load(Ordering::Relaxed) || flag.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        if let Some(rem) = &self.unmatched_build {
             let prev = rem.fetch_sub(1, Ordering::AcqRel);
             debug_assert!(prev > 0, "RightSemi unmatched_build underflow");
         }
+        true
     }
 
     #[cfg(feature = "test-utils")]

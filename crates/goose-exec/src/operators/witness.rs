@@ -27,10 +27,8 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::BloomFilter;
 use goose_vector::FlatVector;
-use goose_vector::MutableBitmap;
 use goose_vector::RowVector;
 use goose_vector::RuntimeFilter;
-use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
 use crate::ProfileOperatorKind as Kind;
@@ -421,33 +419,23 @@ impl CandidateJoin {
         }
     }
 
-    pub(crate) fn filter(&self, mut batch: RowVector) -> Option<RowVector> {
-        let start = Instant::now();
+    pub(crate) fn output_schema(&self) -> &Arc<Schema> {
+        &self.output
+    }
+
+    pub(crate) fn columns(&self) -> (usize, usize, Option<&[usize]>) {
         let spec = &self.index.spec;
-        let mut keep = MutableBitmap::with_capacity(batch.num_rows);
-        for row in 0..batch.num_rows {
-            let active = batch.selection.as_ref().is_none_or(|s| s.is_selected(row));
-            let matches = active
-                && integer(batch.column(spec.left_key), row)
-                    .and_then(|key| self.index.groups.get(&key))
-                    .zip(integer(batch.column(spec.left_value), row))
-                    .is_some_and(|(group, value)| group.matches(value, spec.comparison));
-            keep.push(active && matches == self.semi);
-        }
-        self.metrics.add_rows_in(batch.active_rows() as u64);
-        self.metrics.add_batches_in(1);
-        batch = batch.with_selection(SelectivityVector::from_bitmap(keep.freeze()));
-        let n = batch.active_rows();
-        if n != 0 {
-            if let Some(cols) = &self.projection {
-                batch.columns = cols.iter().map(|i| batch.column(*i).clone()).collect();
-            }
-            batch.schema = Arc::clone(&self.output);
-            self.metrics.add_rows_out(n as u64);
-            self.metrics.add_batches_out(1);
-        }
-        self.metrics.add_wall_ns(start.elapsed().as_nanos() as u64);
-        (n != 0).then_some(batch)
+        (spec.left_key, spec.left_value, self.projection.as_deref())
+    }
+
+    #[inline]
+    pub(crate) fn accepts(&self, key: Option<i64>, value: Option<i64>) -> bool {
+        let comparison = self.index.spec.comparison;
+        let matched = key
+            .and_then(|k| self.index.groups.get(&k))
+            .zip(value)
+            .is_some_and(|(group, v)| group.matches(v, comparison));
+        matched == self.semi
     }
 
     pub(crate) fn profile(&self, child: ExecutionProfileNode) -> ExecutionProfileNode {

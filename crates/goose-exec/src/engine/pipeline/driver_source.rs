@@ -270,113 +270,126 @@ pub(crate) fn emit_unmatched_right_rows<'a>(
     ordered: bool,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(), ExecError> {
-    for (idx, step) in steps.iter().enumerate() {
-        let StreamStep::HashJoinProbe {
-            table,
-            probe_schema,
-            output_schema,
-            output_projection,
-            ..
-        } = step
-        else {
-            continue;
+    for (idx, stage) in steps.iter().enumerate() {
+        let outer = match stage {
+            StreamStep::Tile(program) => program.outer_tails().collect::<Vec<_>>(),
+            StreamStep::HashJoinProbe { .. } => vec![(stage, None)],
+            _ => continue,
         };
-        if !crate::operators::hash_join::emits_build_after_probe(table.join_type) {
-            continue;
-        }
-        let tail = &steps[idx + 1..];
-        let size = ctx.config.batch_size.max(1);
-        let rows = table.matched_build.len();
-        let batches = rows.div_ceil(size);
-        // Unordered driver-local sinks (including Union branches targeting them) can
-        // consume disjoint unmatched build ranges and execute tail steps in parallel.
-        // Keep positional operations and order-sensitive reductions in build order.
-        let parallel_reduction = kind.supports_parallel_unmatched()
-            && !ordered
-            && !kind.branch_ordered()
-            && !tail.iter().any(|s| {
-                matches!(s, StreamStep::Limit { .. } | StreamStep::RowNumbers { .. })
-                    || matches!(s, StreamStep::Tile(p) if p.has_limit() || p.has_row_numbers())
-            });
-        // A tiny probe can finish with a single driver sink even when the
-        // unmatched build side spans many morsels. Extra local group tables can
-        // duplicate every group, so reuse the admitted states under a hard cap.
-        let max_drivers = if ctx
-            .memory_pool
-            .as_ref()
-            .is_none_or(|pool| !pool.is_constrained())
-        {
-            ctx.config.num_drivers
-        } else {
-            sinks.len()
-        };
-        let workers = MorselThreadPool::effective_workers(rows, 8, max_drivers).min(batches);
-        if parallel_reduction && workers > 1 {
-            for d in sinks.len()..workers {
-                sinks.push(build_driver_sink(kind, d, workers, ctx, &table.metrics)?);
+        for (step, suffix) in outer {
+            let StreamStep::HashJoinProbe {
+                table,
+                probe_schema,
+                output_schema,
+                output_projection,
+                ..
+            } = step
+            else {
+                continue;
+            };
+            if !crate::operators::hash_join::emits_build_after_probe(table.join_type) {
+                continue;
             }
-            let slots: Vec<_> = sinks
-                .drain(..workers)
-                .map(|sink| Mutex::new(Some(sink)))
-                .collect();
-            let next_batch = std::sync::atomic::AtomicUsize::new(0);
-            let restored = schedule_sink_drivers(
-                kind,
-                workers,
-                &|d| {
-                    Ok(SinkDriverState {
-                        sink: slots[d].lock().take().expect("prepared driver sink"),
-                        scratches: (0..tail.len())
-                            .map(|_| JoinProbeScratch::default())
-                            .collect(),
-                        cursor: (),
-                        blocked: None,
-                        has_open_claim: false,
-                    })
-                },
-                &|driver| {
-                    ctx.check_cancelled()?;
-                    if kind.branch_done() {
-                        return Ok(false);
-                    }
-                    let i = next_batch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if i >= batches {
-                        return Ok(false);
-                    }
-                    let start = i * size;
-                    if let Some(batch) = table.unmatched_right_batch(
-                        start..(start + size).min(rows),
+            let tail = &steps[idx + 1..];
+            let feed = |batch, scratches: &mut [JoinProbeScratch], sink: &mut DriverSink<'a>| {
+                let batch = if let Some(program) = suffix {
+                    let Some(out) = program.process(batch, &|| ctx.check_cancelled())? else {
+                        return Ok(());
+                    };
+                    out
+                } else {
+                    batch
+                };
+                apply_steps_and_feed(batch, tail, scratches, sink, ctx)
+            };
+            let size = ctx.config.batch_size.max(1);
+            let rows = table.matched_build.len();
+            let batches = rows.div_ceil(size);
+            // Unordered driver-local sinks (including Union branches targeting them) can
+            // consume disjoint unmatched build ranges and execute tail steps in parallel.
+            // Keep positional operations and order-sensitive reductions in build order.
+            let parallel_reduction = kind.supports_parallel_unmatched()
+                && !suffix.is_some_and(|p| p.has_limit() || p.has_row_numbers())
+                && !ordered
+                && !kind.branch_ordered()
+                && !tail.iter().any(|s| {
+                    matches!(s, StreamStep::Limit { .. } | StreamStep::RowNumbers { .. })
+                        || matches!(s, StreamStep::Tile(p) if p.has_limit() || p.has_row_numbers())
+                });
+            // A tiny probe can finish with a single driver sink even when the
+            // unmatched build side spans many morsels. Extra local group tables can
+            // duplicate every group, so reuse the admitted states under a hard cap.
+            let max_drivers = if ctx
+                .memory_pool
+                .as_ref()
+                .is_none_or(|pool| !pool.is_constrained())
+            {
+                ctx.config.num_drivers
+            } else {
+                sinks.len()
+            };
+            let workers = MorselThreadPool::effective_workers(rows, 8, max_drivers).min(batches);
+            if parallel_reduction && workers > 1 {
+                for d in sinks.len()..workers {
+                    sinks.push(build_driver_sink(kind, d, workers, ctx, &table.metrics)?);
+                }
+                let slots: Vec<_> = sinks
+                    .drain(..workers)
+                    .map(|sink| Mutex::new(Some(sink)))
+                    .collect();
+                let next_batch = std::sync::atomic::AtomicUsize::new(0);
+                let restored = schedule_sink_drivers(
+                    kind,
+                    workers,
+                    &|d| {
+                        Ok(SinkDriverState {
+                            sink: slots[d].lock().take().expect("prepared driver sink"),
+                            scratches: (0..tail.len())
+                                .map(|_| JoinProbeScratch::default())
+                                .collect(),
+                            cursor: (),
+                            blocked: None,
+                            has_open_claim: false,
+                        })
+                    },
+                    &|driver| {
+                        ctx.check_cancelled()?;
+                        if kind.branch_done() {
+                            return Ok(false);
+                        }
+                        let i = next_batch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= batches {
+                            return Ok(false);
+                        }
+                        let start = i * size;
+                        if let Some(batch) = table.unmatched_right_batch(
+                            start..(start + size).min(rows),
+                            probe_schema,
+                            output_schema,
+                            output_projection.as_ref(),
+                        )? {
+                            feed(batch, &mut driver.scratches, &mut driver.sink)?;
+                        }
+                        Ok(true)
+                    },
+                )?;
+                sinks.splice(..0, restored);
+            } else {
+                let sink = &mut sinks[0];
+                emit_after_drivers(kind, || {
+                    let mut scratches = (0..tail.len())
+                        .map(|_| JoinProbeScratch::default())
+                        .collect::<Vec<_>>();
+                    table.for_each_unmatched_right(
                         probe_schema,
                         output_schema,
                         output_projection.as_ref(),
-                    )? {
-                        apply_steps_and_feed(
-                            batch,
-                            tail,
-                            &mut driver.scratches,
-                            &mut driver.sink,
-                            ctx,
-                        )?;
-                    }
-                    Ok(true)
-                },
-            )?;
-            sinks.splice(..0, restored);
-        } else {
-            let sink = &mut sinks[0];
-            emit_after_drivers(kind, || {
-                let mut scratches = (0..tail.len())
-                    .map(|_| JoinProbeScratch::default())
-                    .collect::<Vec<_>>();
-                table.for_each_unmatched_right(
-                    probe_schema,
-                    output_schema,
-                    output_projection.as_ref(),
-                    size,
-                    || ctx.check_cancelled(),
-                    |batch| apply_steps_and_feed(batch, tail, &mut scratches, sink, ctx),
-                )
-            })?;
+                        size,
+                        || ctx.check_cancelled(),
+                        |batch| feed(batch, &mut scratches, sink),
+                    )
+                })?;
+            }
         }
     }
     Ok(())
