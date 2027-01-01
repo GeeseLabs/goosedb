@@ -18,6 +18,7 @@ use std::collections::HashSet;
 use goose_ir::AggFunc;
 use goose_ir::ColumnId;
 use goose_ir::Expr;
+use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
@@ -31,6 +32,7 @@ use goose_ir::memo::PlanFeatures;
 use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
 use goose_ir::memo::ScopeId;
+use goose_ir::properties::SchemaSlotIndex;
 use goose_ir::properties::column_slot;
 use goose_ir::split_conjunction_ref;
 use goose_ir::transform_plan_down_infallible;
@@ -74,10 +76,12 @@ impl OptimizerRule for JoinReductions {
                 {
                     return Ok((Transformed::yes(q), None));
                 }
-                if let Some(q) = crate::support::membership::place(&p, stats) {
+                if let Some(q) = crate::support::membership::place(&p, stats, memo, scope, env) {
                     return Ok((Transformed::yes(q), None));
                 }
-                if let Some(q) = crate::support::outer_aggregate::place(&p, stats) {
+                if let Some(q) =
+                    crate::support::outer_aggregate::place(&p, child_ids, stats, memo, scope, env)
+                {
                     return Ok((Transformed::yes(q), None));
                 }
                 Ok((Transformed::no(p), Some(node_id)))
@@ -92,12 +96,302 @@ impl OptimizerRule for JoinReductions {
             return Ok((res.data, res.transformed, Some(mid_id)));
         }
         let outer = transform_plan_down_infallible(res.data, &mut crate::support::outer::rewrite);
-        let out_id = if outer.transformed {
+        let after_outer_id = if outer.transformed {
+            memo.intern(&outer.data)
+        } else {
+            mid_id
+        };
+        let (final_plan, elim_changed) = if memo
+            .features_of(after_outer_id)
+            .intersects(PlanFeatures::HAS_NON_INNER_JOIN.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER))
+        {
+            eliminate_unneeded_outer_joins(outer.data, memo)?
+        } else {
+            (outer.data, false)
+        };
+        let any_changed = res.transformed || outer.transformed || elim_changed;
+        let out_id = if outer.transformed || elim_changed {
             None
         } else {
             Some(mid_id)
         };
-        Ok((outer.data, outer.transformed || res.transformed, out_id))
+        Ok((final_plan, any_changed, out_id))
+    }
+}
+
+fn bound_schema_ids(schema: &Schema) -> HashSet<ColumnId> {
+    schema
+        .fields
+        .iter()
+        .map(Field::column_id)
+        .filter(|id| id.is_bound())
+        .collect()
+}
+
+fn add_expr_ids<'a>(out: &mut HashSet<ColumnId>, exprs: impl IntoIterator<Item = &'a Expr>) {
+    for expr in exprs {
+        expr.referenced_column_ids(out);
+    }
+}
+
+/// Eliminate `Left` / `Right` outer joins whose nullable side contributes no columns required
+/// by any enclosing operator and whose equi-join keys form a proven unique key on the nullable
+/// side (under full CTE-aware `PlanMemo` properties).
+fn eliminate_unneeded_outer_joins(
+    plan: LogicalPlan,
+    memo: &mut PlanMemo,
+) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+    let required = bound_schema_ids(&plan.schema_ref());
+    let env = CteEnv::empty();
+    eliminate_outer_in(plan, &required, ScopeId::EMPTY, &env, memo)
+}
+
+#[stacksafe::stacksafe]
+fn eliminate_outer_in(
+    mut plan: LogicalPlan,
+    required: &HashSet<ColumnId>,
+    scope: ScopeId,
+    env: &CteEnv<'_>,
+    memo: &mut PlanMemo,
+) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+    match &mut plan {
+        LogicalPlan::Filter { input, predicate } => {
+            let mut child_req = if predicate.contains_subquery() {
+                bound_schema_ids(&input.schema_ref())
+            } else {
+                required.clone()
+            };
+            predicate.referenced_column_ids(&mut child_req);
+            let (new_input, changed) =
+                eliminate_outer_in(input.take(), &child_req, scope, env, memo)?;
+            **input = new_input;
+            Ok((plan, changed))
+        }
+        LogicalPlan::Sort { input, exprs } => {
+            let mut child_req = required.clone();
+            add_expr_ids(&mut child_req, exprs.iter().map(|s| &s.expr));
+            let (new_input, changed) =
+                eliminate_outer_in(input.take(), &child_req, scope, env, memo)?;
+            **input = new_input;
+            Ok((plan, changed))
+        }
+        LogicalPlan::Limit { input, .. } => {
+            let (new_input, changed) =
+                eliminate_outer_in(input.take(), required, scope, env, memo)?;
+            **input = new_input;
+            Ok((plan, changed))
+        }
+        LogicalPlan::Project { input, exprs, .. } => {
+            let mut child_req = HashSet::new();
+            if exprs.iter().any(Expr::contains_subquery) {
+                child_req = bound_schema_ids(&input.schema_ref());
+            } else {
+                add_expr_ids(&mut child_req, exprs.iter());
+            }
+            let (new_input, changed) =
+                eliminate_outer_in(input.take(), &child_req, scope, env, memo)?;
+            **input = new_input;
+            Ok((plan, changed))
+        }
+        LogicalPlan::Aggregate {
+            input,
+            group_exprs,
+            aggr_exprs,
+            ..
+        } => {
+            let mut child_req = HashSet::new();
+            if group_exprs
+                .iter()
+                .chain(aggr_exprs.iter())
+                .any(Expr::contains_subquery)
+            {
+                child_req = bound_schema_ids(&input.schema_ref());
+            } else {
+                add_expr_ids(&mut child_req, group_exprs.iter().chain(aggr_exprs.iter()));
+            }
+            let (new_input, changed) =
+                eliminate_outer_in(input.take(), &child_req, scope, env, memo)?;
+            **input = new_input;
+            Ok((plan, changed))
+        }
+        LogicalPlan::Window {
+            input,
+            window_exprs,
+            schema,
+            ..
+        } => {
+            let mut child_req = required.clone();
+            add_expr_ids(
+                &mut child_req,
+                window_exprs.iter().flat_map(|w| w.expressions()),
+            );
+            let (new_input, changed) =
+                eliminate_outer_in(input.take(), &child_req, scope, env, memo)?;
+            if changed {
+                let win_start = schema.len().saturating_sub(window_exprs.len());
+                let mut fields = new_input.schema().fields.into_vec();
+                fields.extend_from_slice(&schema.fields[win_start..]);
+                *schema = Schema::new(fields);
+            }
+            **input = new_input;
+            Ok((plan, changed))
+        }
+        LogicalPlan::Unnest {
+            input,
+            exprs,
+            outer_on,
+            ..
+        } => {
+            let mut child_req = required.clone();
+            add_expr_ids(&mut child_req, exprs.iter().chain(outer_on.iter()));
+            let (new_input, changed) =
+                eliminate_outer_in(input.take(), &child_req, scope, env, memo)?;
+            **input = new_input;
+            Ok((plan, changed))
+        }
+        LogicalPlan::Join {
+            left,
+            right,
+            kind,
+            condition,
+            schema,
+        } => {
+            if let goose_ir::JoinKind::Regular(join_type @ (JoinType::Left | JoinType::Right)) =
+                kind
+            {
+                let ls_ref = left.schema_ref();
+                let rs_ref = right.schema_ref();
+                let preserve_left = *join_type == JoinType::Left;
+                let (kept, other, nullable): (&Schema, &Schema, &LogicalPlan) = if preserve_left {
+                    (&ls_ref, &rs_ref, right.as_ref())
+                } else {
+                    (&rs_ref, &ls_ref, left.as_ref())
+                };
+                let kept_index = SchemaSlotIndex::new(kept);
+                let other_index = SchemaSlotIndex::new(other);
+                if required.iter().all(|&k| {
+                    kept_index.first_by_id(k).is_some() && other_index.first_by_id(k).is_none()
+                }) && condition.as_ref().is_none_or(Expr::is_deterministic_scalar)
+                    && nullable.volatility() != goose_ir::Volatility::Volatile
+                {
+                    let (on, _) = goose_ir::split_join_condition_with(
+                        condition.as_ref(),
+                        &ls_ref,
+                        &rs_ref,
+                        |_| true,
+                    );
+                    let keys = on
+                        .iter()
+                        .map(|(l, r)| {
+                            let (key, unique) = if preserve_left { (l, r) } else { (r, l) };
+                            if key.data_type(kept).ok()? != unique.data_type(other).ok()? {
+                                return None;
+                            }
+                            other_index.unique_slot(unique)
+                        })
+                        .collect::<Option<Vec<_>>>();
+                    if let Some(k) = keys {
+                        let null_id = memo.intern(nullable);
+                        let facts = memo.properties_with_env(nullable, null_id, scope, env);
+                        if facts.unique_on(&k) {
+                            drop(ls_ref);
+                            drop(rs_ref);
+                            let preserved = if preserve_left {
+                                left.take()
+                            } else {
+                                right.take()
+                            };
+                            let (final_preserved, _) =
+                                eliminate_outer_in(preserved, required, scope, env, memo)?;
+                            return Ok((final_preserved, true));
+                        }
+                    }
+                }
+            }
+            let (left_req, right_req) = {
+                let ls_ref = left.schema_ref();
+                let rs_ref = right.schema_ref();
+                kind.input_columns((&ls_ref, &rs_ref), condition.as_ref(), required)
+            };
+            let (new_left, lc) = eliminate_outer_in(left.take(), &left_req, scope, env, memo)?;
+            let (new_right, rc) = eliminate_outer_in(right.take(), &right_req, scope, env, memo)?;
+            let changed = lc || rc;
+            if changed {
+                let ls = new_left.schema();
+                let rs = new_right.schema();
+                let new_schema = match kind {
+                    goose_ir::JoinKind::Asof(asof) => Schema::new(
+                        JoinType::from(asof.join_type).output_columns(ls.fields, rs.fields, |f| {
+                            f.nullable = true;
+                        }),
+                    ),
+                    _ => {
+                        let join_type = kind
+                            .non_asof_join_type()
+                            .expect("non-asof join kind has join type");
+                        let mut fields =
+                            join_type.output_columns(ls.fields, rs.fields, |f| f.nullable = true);
+                        if join_type.appends_subquery_value() {
+                            fields.extend(schema.fields.last().cloned());
+                        }
+                        Schema::new(fields)
+                    }
+                };
+                *schema = new_schema;
+            }
+            **left = new_left;
+            **right = new_right;
+            Ok((plan, changed))
+        }
+        LogicalPlan::WithCtes { ctes, body } => {
+            let mut changed = false;
+            let mut cur_scope = scope;
+            let mut def_meta: Vec<(u64, PlanId, ScopeId)> = Vec::with_capacity(ctes.len());
+            for i in 0..ctes.len() {
+                let (prev, rest) = ctes.split_at_mut(i);
+                let cte = &mut rest[0];
+                let def_scope = memo.mask_scope(cur_scope, cte.id);
+                let prev_defs: Vec<_> = prev
+                    .iter()
+                    .zip(&def_meta)
+                    .map(|(p, &(cid, pid, pscope))| (cid, pid, pscope, &p.plan))
+                    .collect();
+                let cte_env = CteEnv::push_defs(env, prev_defs);
+                let cte_req = bound_schema_ids(&cte.plan.schema_ref());
+                let (new_plan, c) =
+                    eliminate_outer_in(cte.plan.take(), &cte_req, def_scope, &cte_env, memo)?;
+                changed |= c;
+                let def_id = memo.intern(&new_plan);
+                def_meta.push((cte.id, def_id, def_scope));
+                cur_scope = memo.extend_scope(cur_scope, cte.id, def_id, def_scope);
+                cte.plan = new_plan;
+            }
+            let all_defs: Vec<_> = ctes
+                .iter()
+                .zip(&def_meta)
+                .map(|(c, &(cid, pid, pscope))| (cid, pid, pscope, &c.plan))
+                .collect();
+            let body_env = CteEnv::push_defs(env, all_defs);
+            let (new_body, bc) =
+                eliminate_outer_in(body.take(), required, cur_scope, &body_env, memo)?;
+            changed |= bc;
+            **body = new_body;
+            Ok((plan, changed))
+        }
+        LogicalPlan::Union { inputs, .. } => {
+            let mut changed = false;
+            for branch in inputs.iter_mut() {
+                let branch_req = bound_schema_ids(&branch.schema_ref());
+                let (new_branch, c) =
+                    eliminate_outer_in(branch.take(), &branch_req, scope, env, memo)?;
+                changed |= c;
+                *branch = new_branch;
+            }
+            Ok((plan, changed))
+        }
+        LogicalPlan::TableScan(_) | LogicalPlan::Values { .. } | LogicalPlan::CteRef { .. } => {
+            Ok((plan, false))
+        }
     }
 }
 

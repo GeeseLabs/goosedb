@@ -32,8 +32,10 @@
 //!   `LeftMark`, `LeftMarkIn`, `MarkIn`) and every unwrapped dimension join is non-expanding on its
 //!   join key, the redundant outer `Aggregate` above the dimension join is omitted.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 
+use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
@@ -46,12 +48,16 @@ use goose_ir::StatisticsProvider;
 use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::join_condition;
+use goose_ir::memo::CteEnv;
 use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
+use goose_ir::memo::ScopeId;
 use goose_ir::next_column_id;
-use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::column_slot;
+use goose_ir::properties::is_substitutable_eq_type;
+use goose_ir::split_conjunction_ref;
 use goose_ir::split_join_condition;
+use goose_ir::stats::cardinality::distinct_tuple_bound;
 use goose_ir::stats::reduction::ReductionInput;
 use goose_ir::stats::reduction::base_rows;
 use goose_ir::stats::reduction::composite_key_ndv;
@@ -66,16 +72,81 @@ use crate::OptimizerRule;
 use crate::support::bindings::has_unique_bound_ids;
 use crate::support::bindings::is_duplicate_insensitive_join_right;
 use crate::support::bindings::is_grouping_only_aggregate;
+use crate::support::bindings::is_positional_distinct_aggregate;
 use crate::support::bindings::schemas_disjoint_bound_ids;
 use crate::support::bindings::total;
 
 pub struct EagerDistinctPushdown;
+
+fn is_null_safe_intersect_join(plan: &LogicalPlan) -> bool {
+    let LogicalPlan::Join {
+        kind: JoinKind::Regular(JoinType::LeftSemi),
+        condition: Some(condition),
+        ..
+    } = plan
+    else {
+        return false;
+    };
+    split_conjunction_ref(condition).into_iter().all(|term| {
+        matches!(
+            term,
+            Expr::BinaryExpr {
+                op: BinaryOp::IsNotDistinctFrom,
+                ..
+            }
+        )
+    })
+}
+
+fn try_shrink_intersect_input(
+    input: &mut LogicalPlan,
+    stats: &dyn StatisticsProvider,
+    memo: &mut PlanMemo,
+    scope: ScopeId,
+    cte_plans: &HashMap<u64, &LogicalPlan>,
+) -> bool {
+    if matches!(
+        input,
+        LogicalPlan::Aggregate {
+            default_groups,
+            grouping_sets,
+            ..
+        } if default_groups.is_empty() && grouping_sets.is_empty()
+    ) || matches!(input, LogicalPlan::Window { .. })
+        || !input
+            .schema_ref()
+            .fields
+            .iter()
+            .all(|f| is_substitutable_eq_type(&f.data_type))
+    {
+        return false;
+    }
+    let Some(groups) = distinct_tuple_bound(input, stats) else {
+        return false;
+    };
+    // A separate hash pass must at least halve the rows retained and rehashed by the semi join.
+    // Unknown domains keep the old plan.
+    if memo
+        .row_estimate_with_ctes(input, scope, Some(stats), cte_plans)
+        .cardinality()
+        .est_rows
+        > 2.0 * groups as f64
+    {
+        *input = LogicalPlan::distinct(input.take());
+        true
+    } else {
+        false
+    }
+}
 
 #[stacksafe::stacksafe]
 fn rewrite_eager_distinct(
     mut node: LogicalPlan,
     dup_insensitive: bool,
     stats: &dyn StatisticsProvider,
+    memo: &mut PlanMemo,
+    scope: ScopeId,
+    env: &CteEnv<'_>,
 ) -> Result<Transformed<LogicalPlan>, IrError> {
     let mut changed = false;
     match &mut node {
@@ -88,8 +159,9 @@ fn rewrite_eager_distinct(
         } => {
             let right_insensitive = is_duplicate_insensitive_join_right(kind, condition.as_ref());
             let left_insensitive = right_insensitive && dup_insensitive;
-            let l = rewrite_eager_distinct(left.take(), left_insensitive, stats)?;
-            let r = rewrite_eager_distinct(right.take(), right_insensitive, stats)?;
+            let l = rewrite_eager_distinct(left.take(), left_insensitive, stats, memo, scope, env)?;
+            let r =
+                rewrite_eager_distinct(right.take(), right_insensitive, stats, memo, scope, env)?;
             changed |= l.transformed || r.transformed;
             **left = l.data;
             **right = r.data;
@@ -97,33 +169,133 @@ fn rewrite_eager_distinct(
         LogicalPlan::Project { input, exprs, .. } => {
             let child_insensitive =
                 dup_insensitive && exprs.iter().all(Expr::is_deterministic_scalar);
-            let child = rewrite_eager_distinct(input.take(), child_insensitive, stats)?;
+            let child =
+                rewrite_eager_distinct(input.take(), child_insensitive, stats, memo, scope, env)?;
             changed |= child.transformed;
             **input = child.data;
         }
         LogicalPlan::Filter { input, predicate } => {
             let child_insensitive = dup_insensitive && predicate.is_deterministic_scalar();
-            let child = rewrite_eager_distinct(input.take(), child_insensitive, stats)?;
+            let child =
+                rewrite_eager_distinct(input.take(), child_insensitive, stats, memo, scope, env)?;
             changed |= child.transformed;
             **input = child.data;
         }
         LogicalPlan::WithCtes { ctes, body } => {
-            for cte in ctes.iter_mut() {
-                let d = rewrite_eager_distinct(cte.plan.take(), false, stats)?;
+            let mut cur_scope = scope;
+            let mut def_meta: Vec<(u64, PlanId, ScopeId)> = Vec::with_capacity(ctes.len());
+            for i in 0..ctes.len() {
+                let (prev, rest) = ctes.split_at_mut(i);
+                let cte = &mut rest[0];
+                let def_scope = memo.mask_scope(cur_scope, cte.id);
+                let prev_defs: Vec<_> = prev
+                    .iter()
+                    .zip(&def_meta)
+                    .map(|(p, &(cid, pid, pscope))| (cid, pid, pscope, &p.plan))
+                    .collect();
+                let cte_env = CteEnv::push_defs(env, prev_defs);
+                let d = rewrite_eager_distinct(
+                    cte.plan.take(),
+                    false,
+                    stats,
+                    memo,
+                    def_scope,
+                    &cte_env,
+                )?;
                 changed |= d.transformed;
+                let def_id = memo.intern(&d.data);
+                def_meta.push((cte.id, def_id, def_scope));
+                cur_scope = memo.extend_scope(cur_scope, cte.id, def_id, def_scope);
                 cte.plan = d.data;
             }
-            let b = rewrite_eager_distinct(body.take(), dup_insensitive, stats)?;
+            let all_defs: Vec<_> = ctes
+                .iter()
+                .zip(&def_meta)
+                .map(|(c, &(cid, pid, pscope))| (cid, pid, pscope, &c.plan))
+                .collect();
+            let body_env = CteEnv::push_defs(env, all_defs);
+            let b = rewrite_eager_distinct(
+                body.take(),
+                dup_insensitive,
+                stats,
+                memo,
+                cur_scope,
+                &body_env,
+            )?;
             changed |= b.transformed;
             **body = b.data;
         }
         _ => {
             let t = goose_ir::tree::try_map_plan_children(node.take(), |child| {
-                rewrite_eager_distinct(child, false, stats)
+                rewrite_eager_distinct(child, false, stats, memo, scope, env)
             })?;
             changed |= t.transformed;
             node = t.data;
         }
+    }
+
+    // Folded `IntersectInputs` Case 1: outer `Aggregate(distinct)` wrapping a desugared
+    // null-safe `INTERSECT` `LeftSemi` join. Shrink highly repetitive inputs before the semi
+    // join, immediately pushing any newly introduced `DISTINCT` below inner dimension joins.
+    if is_positional_distinct_aggregate(&node)
+        && let LogicalPlan::Aggregate {
+            input,
+            group_exprs,
+            schema,
+            ..
+        } = &mut node
+        && is_null_safe_intersect_join(input)
+    {
+        let cte_plans = if scope == ScopeId::EMPTY {
+            HashMap::new()
+        } else {
+            memo.cte_plan_map(scope, env)
+        };
+        let LogicalPlan::Join { left, right, .. } = input.as_mut() else {
+            unreachable!()
+        };
+        let right_changed = try_shrink_intersect_input(right, stats, memo, scope, &cte_plans);
+        let left_changed = try_shrink_intersect_input(left, stats, memo, scope, &cte_plans);
+        drop(cte_plans);
+        if right_changed {
+            let r = rewrite_eager_distinct(right.take(), true, stats, memo, scope, env)?;
+            **right = r.data;
+        }
+        if left_changed {
+            let l = rewrite_eager_distinct(left.take(), dup_insensitive, stats, memo, scope, env)?;
+            **left = l.data;
+            let exprs = std::mem::take(group_exprs);
+            let out_schema = std::mem::replace(schema, Schema::empty());
+            return Ok(Transformed::yes(LogicalPlan::Project {
+                input: Box::new(input.take()),
+                exprs,
+                schema: out_schema,
+            }));
+        }
+        changed |= right_changed;
+    }
+
+    // Folded `IntersectInputs` Case 2: bare desugared `INTERSECT` `LeftSemi` join whose
+    // outer `Aggregate(distinct)` was already elided. The right build side is existential-only.
+    if is_null_safe_intersect_join(&node)
+        && let LogicalPlan::Join { right, .. } = &mut node
+    {
+        let cte_plans = if scope == ScopeId::EMPTY {
+            HashMap::new()
+        } else {
+            memo.cte_plan_map(scope, env)
+        };
+        let right_changed = try_shrink_intersect_input(right, stats, memo, scope, &cte_plans);
+        drop(cte_plans);
+        if right_changed {
+            let r = rewrite_eager_distinct(right.take(), true, stats, memo, scope, env)?;
+            **right = r.data;
+            return Ok(Transformed::yes(node));
+        }
+        return Ok(Transformed {
+            data: node,
+            transformed: changed,
+        });
     }
 
     let LogicalPlan::Aggregate {
@@ -147,8 +319,14 @@ fn rewrite_eager_distinct(
             transformed: changed,
         });
     }
-    let Some((mut pushed, dim_non_expanding)) =
-        push_distinct_below_join(input.as_ref(), group_exprs.as_slice(), stats)?
+    let Some((mut pushed, dim_non_expanding)) = push_distinct_below_join(
+        input.as_ref(),
+        group_exprs.as_slice(),
+        stats,
+        memo,
+        scope,
+        env,
+    )?
     else {
         return Ok(Transformed {
             data: node,
@@ -208,12 +386,13 @@ impl OptimizerRule for EagerDistinctPushdown {
         plan: LogicalPlan,
         root_id: PlanId,
         stats: Option<&dyn StatisticsProvider>,
-        _memo: &mut PlanMemo,
+        memo: &mut PlanMemo,
     ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
         let Some(stats) = stats else {
             return Ok((plan, false, Some(root_id)));
         };
-        let result = rewrite_eager_distinct(plan, false, stats)?;
+        let env = CteEnv::empty();
+        let result = rewrite_eager_distinct(plan, false, stats, memo, ScopeId::EMPTY, &env)?;
         let out_id = (!result.transformed).then_some(root_id);
         Ok((result.data, result.transformed, out_id))
     }
@@ -261,6 +440,9 @@ fn push_distinct_below_join(
     input: &LogicalPlan,
     groups: &[Expr],
     stats: &dyn StatisticsProvider,
+    memo: &mut PlanMemo,
+    scope: ScopeId,
+    env: &CteEnv<'_>,
 ) -> Result<Option<(LogicalPlan, bool)>, IrError> {
     if !matches!(
         input,
@@ -385,7 +567,8 @@ fn push_distinct_below_join(
         }
     }
 
-    let fact_props = LogicalProperties::derive(fact);
+    let fact_id = memo.intern(fact);
+    let fact_props = memo.properties_with_env(fact, fact_id, scope, env);
     if fact_props.unique_keys.unique_on_exprs(&keys, &fs) {
         return Ok(None);
     }
@@ -393,7 +576,11 @@ fn push_distinct_below_join(
     let mut key_fields = Vec::with_capacity(keys.len());
     let mut seen_ids = HashSet::new();
     for k in &keys {
-        let mut field = k.to_field(&fs)?;
+        let mut field = if let Some(slot) = column_slot(k, &fs) {
+            fs.field(slot).clone()
+        } else {
+            k.to_field(&fs)?
+        };
         if !field.column_id().is_bound() {
             field = field.with_id(next_column_id());
         }
@@ -460,7 +647,9 @@ fn push_distinct_below_join(
         .iter()
         .map(|(l, r)| if swapped { l.clone() } else { r.clone() })
         .collect();
-    let cur_dim_non_expanding = LogicalProperties::derive(dim)
+    let dim_id = memo.intern(dim);
+    let cur_dim_non_expanding = memo
+        .properties_with_env(dim, dim_id, scope, env)
         .unique_keys
         .unique_on_exprs(&dim_join_keys, &ds)
         || (dim_join_keys.len() == 1
@@ -473,36 +662,61 @@ fn push_distinct_below_join(
                     })
             }));
 
-    let (dedup_fact, inner_non_expanding) = match push_distinct_below_join(fact, &keys, stats)? {
-        Some((pushed, inner_ok)) => (pushed, inner_ok),
-        None if cheaper => (
-            LogicalPlan::Aggregate {
-                default_groups: Vec::new(),
-                input: Box::new(fact.clone()),
-                group_exprs: keys,
-                grouping_sets: Vec::new(),
-                aggr_exprs: Vec::new(),
-                schema: Schema::new(key_fields),
-            },
-            true,
-        ),
-        None => return Ok(None),
-    };
+    let (dedup_fact, inner_non_expanding) =
+        match push_distinct_below_join(fact, &keys, stats, memo, scope, env)? {
+            Some((pushed, inner_ok)) => (pushed, inner_ok),
+            None if cheaper => (
+                LogicalPlan::Aggregate {
+                    default_groups: Vec::new(),
+                    input: Box::new(fact.clone()),
+                    group_exprs: keys,
+                    grouping_sets: Vec::new(),
+                    aggr_exprs: Vec::new(),
+                    schema: Schema::new(key_fields),
+                },
+                true,
+            ),
+            None => return Ok(None),
+        };
     let dim_non_expanding = cur_dim_non_expanding && inner_non_expanding;
 
     let dedup_schema = dedup_fact.schema();
-    let (new_left, new_right) = if swapped {
-        (dim.clone(), dedup_fact)
+    let only_dim_outputs = output_slots
+        .iter()
+        .all(|s| matches!(s, OutputSlot::Expr(_)));
+    let fact_is_unique_agg = matches!(dedup_fact, LogicalPlan::Aggregate { .. });
+    let (new_join, join_schema) = if only_dim_outputs && fact_is_unique_agg {
+        // `dedup_fact` is grouped on its exact join keys (at most one match per `dim` row)
+        // and contributes zero output columns, so `LeftSemi(dim, dedup_fact)` is strictly
+        // bag-equivalent to `Inner` and exposes direct semi-join / membership-filter execution.
+        let semi_keys = if swapped {
+            join_keys
+        } else {
+            join_keys.into_iter().map(|(l, r)| (r, l)).collect()
+        };
+        let semi = LogicalPlan::Join {
+            left: Box::new(dim.clone()),
+            right: Box::new(dedup_fact),
+            kind: JoinKind::Regular(JoinType::LeftSemi),
+            condition: join_condition(semi_keys, None),
+            schema: ds.clone(),
+        };
+        (semi, ds)
     } else {
-        (dedup_fact, dim.clone())
-    };
-    let join_schema = new_left.schema().merge(&new_right.schema_ref());
-    let new_join = LogicalPlan::Join {
-        left: Box::new(new_left),
-        right: Box::new(new_right),
-        kind: JoinKind::Regular(JoinType::Inner),
-        condition: join_condition(join_keys, None),
-        schema: join_schema.clone(),
+        let (new_left, new_right) = if swapped {
+            (dim.clone(), dedup_fact)
+        } else {
+            (dedup_fact, dim.clone())
+        };
+        let join_schema = new_left.schema().merge(&new_right.schema_ref());
+        let inner = LogicalPlan::Join {
+            left: Box::new(new_left),
+            right: Box::new(new_right),
+            kind: JoinKind::Regular(JoinType::Inner),
+            condition: join_condition(join_keys, None),
+            schema: join_schema.clone(),
+        };
+        (inner, join_schema)
     };
 
     let exprs: Vec<Expr> = output_slots

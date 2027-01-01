@@ -55,7 +55,6 @@ Limit: skip=0, fetch=Some(5)
 [main iter 1] LimitPushdown (unchanged) -- why-not: 2 Limit node(s) already at lowest valid pushdown boundary
 [main iter 1] RedundantElimination (unchanged)
 [pre-reorder iter 2] GroupedMembership (unchanged)
-[pre-reorder iter 2] IntersectInputs (unchanged)
 [pre-reorder iter 2] CommonSubplans (unchanged)
 [pre-reorder iter 2] ProjectionPruning (unchanged)
 [pre-reorder iter 2] RedundantElimination (unchanged)

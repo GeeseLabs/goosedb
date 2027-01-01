@@ -128,27 +128,6 @@ pub(crate) fn prune_node(
     Ok((plan, changed))
 }
 
-#[stacksafe::stacksafe]
-fn contains_left_or_right_join(plan: &LogicalPlan) -> bool {
-    if matches!(
-        plan,
-        LogicalPlan::Join {
-            kind: goose_ir::JoinKind::Regular(JoinType::Left | JoinType::Right),
-            ..
-        }
-    ) {
-        return true;
-    }
-    let mut found = false;
-    let Ok(()) = plan.try_for_each_child(|child| {
-        if !found && contains_left_or_right_join(child) {
-            found = true;
-        }
-        Ok::<_, std::convert::Infallible>(())
-    });
-    found
-}
-
 fn prune_node_with_memo(
     plan: LogicalPlan,
     required: &HashSet<ColumnId>,
@@ -166,21 +145,9 @@ fn prune_node_with_memo(
         // without cloning or rebuilding the plan tree.
         collect_cte_uses_memo(&plan, required, &mut uses, root_id, Some(memo))?;
     }
-    let track_cte_facts = match features {
-        Some(f)
-            if !f.intersects(
-                PlanFeatures::HAS_NON_INNER_JOIN.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER),
-            ) =>
-        {
-            false
-        }
-        _ => contains_left_or_right_join(&plan),
-    };
     let state = PruneState {
         uses: uses.slots,
         projections: HashMap::new(),
-        scope: ScopeId::EMPTY,
-        track_cte_facts,
     };
     prune_with_id(plan, required, &state, root_id, memo)
 }
@@ -228,8 +195,6 @@ struct PruneState {
     uses: HashMap<u64, HashSet<usize>>,
     /// Producer width before pruning and the slots it retained.
     projections: HashMap<u64, (usize, Vec<usize>)>,
-    scope: ScopeId,
-    track_cte_facts: bool,
 }
 
 fn window_keep_flags(
@@ -1030,81 +995,6 @@ fn prune_inner(
                 prune_join_input(left.take(), &left_req, uses, lid, memo)?;
             let (new_right, rc, next_rid) =
                 prune_join_input(right.take(), &right_req, uses, rid, memo)?;
-            if !lc
-                && !rc
-                && orig_id.is_some()
-                && !matches!(join_type, JoinType::Left | JoinType::Right)
-            {
-                **left = new_left;
-                **right = new_right;
-                return Ok((plan, false, orig_id));
-            }
-            if matches!(join_type, JoinType::Left | JoinType::Right) {
-                let ls_arc = next_lid.map(|nl| memo.schema_of(nl));
-                let rs_arc = next_rid.map(|nr| memo.schema_of(nr));
-                let ls_ref = match &ls_arc {
-                    Some(s) => std::borrow::Cow::Borrowed(s.as_ref()),
-                    None => new_left.schema_ref(),
-                };
-                let rs_ref = match &rs_arc {
-                    Some(s) => std::borrow::Cow::Borrowed(s.as_ref()),
-                    None => new_right.schema_ref(),
-                };
-                let preserve_left = join_type == JoinType::Left;
-                let (kept, other, nullable, null_id): (
-                    &Schema,
-                    &Schema,
-                    &LogicalPlan,
-                    Option<PlanId>,
-                ) = if preserve_left {
-                    (&ls_ref, &rs_ref, &new_right, next_rid)
-                } else {
-                    (&rs_ref, &ls_ref, &new_left, next_lid)
-                };
-                let kept_index = slot_index(kept);
-                let other_index = slot_index(other);
-                if required.iter().all(|&k| {
-                    kept_index.first_by_id(k).is_some() && other_index.first_by_id(k).is_none()
-                }) && condition.as_ref().is_none_or(Expr::is_deterministic_scalar)
-                    && nullable.volatility() != goose_ir::Volatility::Volatile
-                {
-                    let (on, _) = goose_ir::split_join_condition_with(
-                        condition.as_ref(),
-                        &ls_ref,
-                        &rs_ref,
-                        |_| true,
-                    );
-                    let keys = on
-                        .iter()
-                        .map(|(l, r)| {
-                            let (key, unique) = if preserve_left { (l, r) } else { (r, l) };
-                            if key.data_type(kept).ok()? != unique.data_type(other).ok()? {
-                                return None;
-                            }
-                            other_index.unique_slot(unique)
-                        })
-                        .collect::<Option<Vec<_>>>();
-                    if keys.is_some_and(|k| {
-                        let facts = if let Some(nid) = null_id {
-                            memo.properties_for_id_ref(nullable, nid, uses.scope)
-                        } else {
-                            memo.properties_ref(nullable, uses.scope)
-                        };
-                        facts.unique_on(&k)
-                    }) {
-                        drop(ls_ref);
-                        drop(rs_ref);
-                        let (preserved, pres_id) = if preserve_left {
-                            (new_left, next_lid)
-                        } else {
-                            (new_right, next_rid)
-                        };
-                        let (pruned, _, out_id) =
-                            prune_with_id(preserved, required, uses, pres_id, memo)?;
-                        return Ok((pruned, true, out_id));
-                    }
-                }
-            }
             if !lc && !rc && orig_id.is_some() {
                 **left = new_left;
                 **right = new_right;
@@ -1163,13 +1053,6 @@ fn prune_inner(
             let mut new_cids: Vec<PlanId> = Vec::with_capacity(num_ctes + 1);
             let mut all_ids = orig_id.is_some();
             for (idx, cte) in ctes.iter_mut().enumerate() {
-                let outer_scope = local.scope;
-                let def_scope = if local.track_cte_facts {
-                    memo.mask_scope(outer_scope, cte.id)
-                } else {
-                    outer_scope
-                };
-                local.scope = def_scope;
                 local.projections.remove(&cte.id);
                 let def_orig = child_ids.as_ref().and_then(|ids| ids.get(idx).copied());
                 let original = match def_orig {
@@ -1196,14 +1079,6 @@ fn prune_inner(
                     };
                     child_id = child_id.map(|cid| memo.intern_with_children(&child, &[cid]));
                     changed = true;
-                }
-                if local.track_cte_facts {
-                    let def_id = child_id.unwrap_or_else(|| memo.intern(&child));
-                    child_id = Some(def_id);
-                    let _ = memo.properties_for_id(&child, def_id, def_scope);
-                    local.scope = memo.extend_scope(outer_scope, cte.id, def_id, def_scope);
-                } else {
-                    local.scope = outer_scope;
                 }
                 if let Some(cid) = child_id {
                     new_cids.push(cid);

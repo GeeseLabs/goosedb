@@ -20,7 +20,6 @@ use goose_ir::ColumnId;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
-use goose_ir::StatisticsProvider;
 use goose_ir::stats::CardinalityEstimate;
 use goose_ir::stats::Estimate;
 use goose_ir::stats::JoinCostModel;
@@ -28,7 +27,6 @@ use goose_ir::stats::Provenance;
 use goose_ir::stats::RowEstimate;
 use goose_ir::stats::cardinality::JoinEstimate;
 use goose_ir::stats::cardinality::equi_join_key_domain;
-use goose_ir::stats::cardinality::estimate_with_evidence;
 use goose_ir::stats::cardinality::foreign_key_overlap;
 use goose_ir::stats::cardinality::key_domain;
 use goose_ir::stats::cardinality::key_range;
@@ -41,9 +39,11 @@ use goose_ir::stats::join_step_work;
 
 use crate::rules::join_reorder::Context;
 use crate::rules::join_reorder::EquiEdge;
+use crate::rules::join_reorder::ExchangeStrategy;
 use crate::rules::join_reorder::FactorModel;
 use crate::rules::join_reorder::FanoutEdge;
 use crate::rules::join_reorder::JoinCost;
+use crate::rules::join_reorder::JoinReorder;
 use crate::rules::join_reorder::KeyExpansion;
 use crate::rules::join_reorder::KeyLookup;
 use crate::rules::join_reorder::PairFactor;
@@ -135,105 +135,282 @@ impl SubsetSource {
     }
 }
 
-impl JoinCost {
-    pub fn join(self, right: Self, kind: JoinType, ndvs: &[(Option<u64>, Option<u64>)]) -> Self {
-        let mut rows = estimate_join_cardinality_with_ndvs(
-            self.rows,
-            right.rows,
-            kind,
-            ndvs.len(),
-            ndvs,
-            None,
-        );
-        // One measured endpoint gives an average fanout estimate, not a hard
-        // bound under skew. Use the strongest such direction, retaining any
-        // more selective estimate based on complete NDV pairs.
-        if kind == JoinType::Inner
-            && let Some(domain) = ndvs.iter().filter_map(|&(a, b)| a.xor(b)).max()
-        {
-            let pairs = (self.rows.est_rows * right.rows.est_rows / domain as f64).max(1.);
-            rows.est_rows = if ndvs.iter().any(|(a, b)| a.is_some() && b.is_some()) {
-                rows.est_rows.min(pairs)
-            } else {
-                pairs
-            };
-        }
-        Self {
-            work: self.work
-                + right.work
-                + join_step_work(self.rows.est_rows, right.rows.est_rows, rows.est_rows),
-            rows,
-        }
-    }
-
-    fn filtered(mut self, predicate: &Expr) -> Self {
-        self.rows.est_rows =
-            (self.rows.est_rows * estimate_predicate_selectivity(predicate)).max(1.);
-        self
-    }
+/// Input descriptor for one side of a pairwise distributed exchange cost calculation.
+pub(crate) struct StepExchangeInput<'a> {
+    pub rows: f64,
+    pub width: usize,
+    pub hash_keys: &'a [ColumnId],
+    pub join_keys: &'a [ColumnId],
 }
 
-/// Opacity limits enumeration only. Charge all three plans for the work inside
-/// retained joins, applying each residual after counting its candidate pairs.
-#[stacksafe::stacksafe]
-pub(crate) fn join_plan_cost(
+/// Shared distributed exchange byte estimator and output hash-key propagation used by
+/// [`evaluate_join_plan_cost`] and hypergraph DP enumeration.
+pub(crate) fn step_exchange_bytes(
+    left: StepExchangeInput<'_>,
+    right: StepExchangeInput<'_>,
+    allow_left_broadcast: bool,
+    pool: JoinReorder,
+) -> (u64, Vec<ColumnId>) {
+    if pool.workers <= 1 {
+        return (0, Vec::new());
+    }
+    let l_bytes = goose_ir::stats::estimated_bytes(left.rows, left.width);
+    let r_bytes = goose_ir::stats::estimated_bytes(right.rows, right.width);
+    let l_aligned = !left.hash_keys.is_empty()
+        && !left.join_keys.is_empty()
+        && left.join_keys.iter().any(|k| left.hash_keys.contains(k));
+    let r_aligned = !right.hash_keys.is_empty()
+        && !right.join_keys.is_empty()
+        && right.join_keys.iter().any(|k| right.hash_keys.contains(k));
+    let (strategy, cost) = pool.choose_exchange(
+        l_bytes,
+        r_bytes,
+        l_aligned,
+        r_aligned,
+        allow_left_broadcast,
+        false,
+    );
+    let out_keys = match strategy {
+        ExchangeStrategy::BroadcastRight => left.hash_keys.to_vec(),
+        ExchangeStrategy::BroadcastLeft => right.hash_keys.to_vec(),
+        ExchangeStrategy::Repartition => {
+            if allow_left_broadcast {
+                let mut keys = left.join_keys.to_vec();
+                for k in right.join_keys {
+                    if !keys.contains(k) {
+                        keys.push(*k);
+                    }
+                }
+                keys
+            } else {
+                left.join_keys.to_vec()
+            }
+        }
+    };
+    (cost, out_keys)
+}
+
+pub(crate) fn estimate_directional_join_rows(
+    probe_rows: CardinalityEstimate,
+    build_rows: CardinalityEstimate,
+    kind: JoinType,
+    ndvs: &[(Option<u64>, Option<u64>)],
+) -> CardinalityEstimate {
+    let mut rows =
+        estimate_join_cardinality_with_ndvs(probe_rows, build_rows, kind, ndvs.len(), ndvs, None);
+    // One measured endpoint gives an average fanout estimate, not a hard bound under skew.
+    // Use the strongest such direction, retaining any more selective estimate based on complete
+    // NDV pairs.
+    if kind == JoinType::Inner
+        && let Some(domain) = ndvs.iter().filter_map(|&(a, b)| a.xor(b)).max()
+    {
+        let pairs = (probe_rows.est_rows * build_rows.est_rows / domain as f64).max(1.);
+        rows.est_rows = if ndvs.iter().any(|(a, b)| a.is_some() && b.is_some()) {
+            rows.est_rows.min(pairs)
+        } else {
+            pairs
+        };
+    }
+    rows
+}
+
+fn estimate_pair_rows(
+    left: (&LogicalPlan, RowEstimate),
+    right: (&LogicalPlan, RowEstimate),
+    kind: JoinType,
+    on: &[(Expr, Expr)],
+    cx: Context<'_>,
+    ctes: &HashMap<u64, &LogicalPlan>,
+) -> CardinalityEstimate {
+    let (left, probe_src) = left;
+    let (right, build_src) = right;
+    let probe_rows = probe_src.cardinality();
+    let build_rows = build_src.cardinality();
+    let ndvs: Vec<_> = on
+        .iter()
+        .map(|(a, b)| {
+            (
+                equi_join_key_domain(left, a, cx.stats, ctes),
+                equi_join_key_domain(right, b, cx.stats, ctes),
+            )
+        })
+        .collect();
+    let mut rows = estimate_directional_join_rows(probe_rows, build_rows, kind, &ndvs);
+    if kind == JoinType::Inner && !on.is_empty() && cx.stats.is_some() {
+        let edges: Vec<EquiEdge> = on
+            .iter()
+            .map(|(l, r)| EquiEdge {
+                left_leaf: 0,
+                right_leaf: 1,
+                left_expr: l.clone(),
+                right_expr: r.clone(),
+            })
+            .collect();
+        let pair_leaves = [left.clone(), right.clone()];
+        let pair_ests = [probe_rows, build_rows];
+        let pair_sources = [probe_src, build_src];
+        let pricing = price_join_pairs(
+            &pair_leaves,
+            &pair_ests,
+            &pair_sources,
+            &edges,
+            cx,
+            ctes,
+            false,
+        );
+        let has_measured_fanout = pricing
+            .factors
+            .iter()
+            .any(|f| matches!(f.model, FactorModel::ManyToMany | FactorModel::Composite));
+        if has_measured_fanout {
+            let mut closed = Vec::new();
+            let input = SubsetPricingInput {
+                ests: &pair_ests,
+                edges: &edges,
+                pricing: &pricing,
+                residuals: &[],
+                check_cycles: false,
+                track_priced_keys: false,
+            };
+            rows.est_rows = price_subset_mask_rows(0b11, &input, &mut closed).rows;
+        }
+    }
+    rows
+}
+
+/// Unified `Context`-backed join plan cost evaluator using `PlanMemo`, `PairPricing`,
+/// `JoinCostModel::estimate_step_cost`, and distributed exchange pricing.
+pub(crate) fn evaluate_join_plan_cost(
     plan: &LogicalPlan,
-    stats: Option<&dyn StatisticsProvider>,
+    cx: Context<'_>,
     ctes: &HashMap<u64, &LogicalPlan>,
     estimates: &HashMap<u64, RowEstimate>,
 ) -> JoinCost {
-    let child = |p| join_plan_cost(p, stats, ctes, estimates);
-    match plan {
-        LogicalPlan::Join {
-            left,
-            right,
-            condition,
-            kind: goose_ir::JoinKind::Regular(kind @ (JoinType::Inner | JoinType::Cross)),
-            ..
-        } => {
-            let build_schema = right.schema_ref();
-            let (on, filter) =
-                split_reorder_condition(condition.as_ref(), &left.schema_ref(), &build_schema);
-            let ndvs = on
-                .iter()
-                .map(|(a, b)| {
-                    (
-                        equi_join_key_domain(left, a, stats, ctes),
-                        equi_join_key_domain(right, b, stats, ctes),
-                    )
-                })
-                .collect::<Vec<_>>();
-            let probe = child(left);
-            let build = child(right);
-            let (probe_rows, build_rows) = (probe.rows.est_rows, build.rows.est_rows);
-            let mut cost = probe.join(build, *kind, &ndvs);
-            if let Some(p) = filter {
-                cost = cost.filtered(&p);
-            }
-            // The row work above examines every candidate pair. Only surviving
-            // rows materialize, and a product without equality keys has no hash table.
-            if !on.is_empty() {
-                cost.work += JoinCostModel::default().memory_work(
-                    build_rows,
-                    build_schema.nominal_row_bytes(),
-                    probe_rows,
-                    cost.rows.est_rows * plan.schema_ref().nominal_row_bytes() as f64,
+    #[stacksafe::stacksafe]
+    fn eval(
+        plan: &LogicalPlan,
+        cx: Context<'_>,
+        ctes: &HashMap<u64, &LogicalPlan>,
+        estimates: &HashMap<u64, RowEstimate>,
+    ) -> (JoinCost, RowEstimate, Vec<ColumnId>) {
+        match plan {
+            LogicalPlan::Join {
+                left,
+                right,
+                condition,
+                kind: goose_ir::JoinKind::Regular(kind @ (JoinType::Inner | JoinType::Cross)),
+                ..
+            } => {
+                let probe_schema = left.schema_ref();
+                let build_schema = right.schema_ref();
+                let (on, filter) =
+                    split_reorder_condition(condition.as_ref(), &probe_schema, &build_schema);
+                let (probe, probe_src, l_hash) = eval(left, cx, ctes, estimates);
+                let (build, build_src, r_hash) = eval(right, cx, ctes, estimates);
+                let (probe_rows, build_rows) = (probe.rows.est_rows, build.rows.est_rows);
+                let cand =
+                    estimate_pair_rows((left, probe_src), (right, build_src), *kind, &on, cx, ctes);
+                let mut out_rows = cand;
+                if let Some(p) = &filter {
+                    out_rows.est_rows =
+                        (out_rows.est_rows * estimate_predicate_selectivity(p)).max(1.);
+                }
+                let mut left_join_keys = Vec::with_capacity(on.len());
+                let mut right_join_keys = Vec::with_capacity(on.len());
+                for (l, r) in &on {
+                    if let Some(id) = column_id(l)
+                        && !left_join_keys.contains(&id)
+                    {
+                        left_join_keys.push(id);
+                    }
+                    if let Some(id) = column_id(r)
+                        && !right_join_keys.contains(&id)
+                    {
+                        right_join_keys.push(id);
+                    }
+                }
+                let probe_width = probe_schema.nominal_row_bytes();
+                let build_width = build_schema.nominal_row_bytes();
+                let out_width = plan.schema_ref().nominal_row_bytes();
+                let (net, out_hash) = step_exchange_bytes(
+                    StepExchangeInput {
+                        rows: probe_rows,
+                        width: probe_width,
+                        hash_keys: &l_hash,
+                        join_keys: &left_join_keys,
+                    },
+                    StepExchangeInput {
+                        rows: build_rows,
+                        width: build_width,
+                        hash_keys: &r_hash,
+                        join_keys: &right_join_keys,
+                    },
+                    *kind == JoinType::Inner,
+                    cx.pool,
                 );
+                let model = JoinCostModel::default();
+                let step_work = if on.is_empty() {
+                    // Cross product has no hash table; charge candidate pairs plus exchange work.
+                    join_step_work(probe_rows, build_rows, cand.est_rows) + model.exchange_work(net)
+                } else {
+                    // Charge hash-join build/probe/materialization + exchange via the unified
+                    // `estimate_step_cost`, adding residual candidate checks when `filter` drops
+                    // pairs produced by the equality keys.
+                    model.estimate_step_cost(
+                        probe_rows,
+                        build_rows,
+                        build_width,
+                        out_rows.est_rows,
+                        out_width,
+                        net,
+                    ) + (cand.est_rows - out_rows.est_rows).max(0.0)
+                };
+                let src = RowEstimate {
+                    base: Estimate::Point {
+                        value: out_rows.base_rows,
+                        source: Provenance::UniformJoin,
+                    },
+                    output: Estimate::Point {
+                        value: out_rows.est_rows,
+                        source: Provenance::UniformJoin,
+                    },
+                };
+                (
+                    JoinCost {
+                        work: probe.work + build.work + step_work,
+                        rows: out_rows,
+                    },
+                    src,
+                    out_hash,
+                )
             }
-            cost
+            LogicalPlan::Project { input, .. } => eval(input, cx, ctes, estimates),
+            LogicalPlan::Filter { input, predicate }
+                if !matches!(input.as_ref(), LogicalPlan::TableScan(_)) =>
+            {
+                let (mut cost, mut src, hash_keys) = eval(input, cx, ctes, estimates);
+                cost.rows.est_rows =
+                    (cost.rows.est_rows * estimate_predicate_selectivity(predicate)).max(1.);
+                src.output = Estimate::Point {
+                    value: cost.rows.est_rows,
+                    source: Provenance::PredicateDefault,
+                };
+                (cost, src, hash_keys)
+            }
+            _ => {
+                let src = cx.estimate(plan, ctes, estimates);
+                (
+                    JoinCost {
+                        work: 0.,
+                        rows: src.cardinality(),
+                    },
+                    src,
+                    Vec::new(),
+                )
+            }
         }
-        LogicalPlan::Project { input, .. } => child(input),
-        LogicalPlan::Filter { input, predicate }
-            if !matches!(input.as_ref(), LogicalPlan::TableScan(_)) =>
-        {
-            child(input).filtered(predicate)
-        }
-        _ => JoinCost {
-            work: 0.,
-            rows: estimate_with_evidence(plan, stats, estimates, |id| ctes.get(&id).copied())
-                .cardinality(),
-        },
     }
+    eval(plan, cx, ctes, estimates).0
 }
 
 impl std::fmt::Display for FactorModel {

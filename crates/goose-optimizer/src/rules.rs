@@ -20,7 +20,6 @@ pub(crate) mod equivalence;
 pub(crate) mod existential;
 pub(crate) mod grouped_membership;
 pub(crate) mod inline_cte;
-pub(crate) mod intersect_inputs;
 pub(crate) mod join_reductions;
 pub(crate) mod join_reorder;
 pub(crate) mod limit_pushdown;

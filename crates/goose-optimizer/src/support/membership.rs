@@ -13,6 +13,7 @@
 // limitations under the License.
 
 //! Order a membership test and an inner join using the same preference in both directions.
+use std::collections::HashMap;
 use std::collections::HashSet;
 
 use goose_ir::Expr;
@@ -21,7 +22,9 @@ use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
 use goose_ir::col_ref;
-use goose_ir::stats::cardinality::estimate_cardinality;
+use goose_ir::memo::CteEnv;
+use goose_ir::memo::PlanMemo;
+use goose_ir::memo::ScopeId;
 
 use crate::support::bindings::column_at;
 use crate::support::bindings::column_id;
@@ -30,16 +33,31 @@ use crate::support::bindings::slot;
 use crate::support::bindings::split_join_condition_infallible;
 use crate::support::bindings::total;
 
+struct CostCtx<'a, 'p> {
+    stats: Option<&'a dyn StatisticsProvider>,
+    memo: &'a mut PlanMemo,
+    scope: ScopeId,
+    ctes: &'a HashMap<u64, &'p LogicalPlan>,
+}
+
+impl CostCtx<'_, '_> {
+    fn estimate(&mut self, plan: &LogicalPlan) -> goose_ir::stats::CardinalityEstimate {
+        self.memo
+            .row_estimate_with_ctes(plan, self.scope, self.stats, self.ctes)
+            .cardinality()
+    }
+}
+
 fn inner_first(
     probe: &LogicalPlan,
     dim: &LogicalPlan,
     build: &LogicalPlan,
     ty: JoinType,
-    stats: Option<&dyn StatisticsProvider>,
+    cx: &mut CostCtx<'_, '_>,
 ) -> bool {
-    let d = estimate_cardinality(dim, stats);
-    let b = estimate_cardinality(build, stats);
-    let a = estimate_cardinality(probe, stats);
+    let d = cx.estimate(dim);
+    let b = cx.estimate(build);
+    let a = cx.estimate(probe);
     let inner = (d.est_rows / d.base_rows.max(1.))
         .min(d.est_rows / a.est_rows.max(1.))
         .min(1.);
@@ -51,8 +69,26 @@ fn inner_first(
     };
     inner < membership
 }
-pub fn place(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Option<LogicalPlan> {
-    if let Some(ordered) = order_adjacent(p, stats) {
+
+pub fn place(
+    p: &LogicalPlan,
+    stats: Option<&dyn StatisticsProvider>,
+    memo: &mut PlanMemo,
+    scope: ScopeId,
+    env: &CteEnv<'_>,
+) -> Option<LogicalPlan> {
+    let ctes = if scope == ScopeId::EMPTY {
+        HashMap::new()
+    } else {
+        memo.cte_plan_map(scope, env)
+    };
+    let mut cx = CostCtx {
+        stats,
+        memo,
+        scope,
+        ctes: &ctes,
+    };
+    if let Some(ordered) = order_adjacent(p, &mut cx) {
         return Some(ordered);
     }
     if let LogicalPlan::Join {
@@ -68,17 +104,17 @@ pub fn place(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Option<
             &right.schema_ref(),
         )
     {
-        push(left, right, &on, *ty, stats)
+        push(left, right, &on, *ty, &mut cx)
     } else {
-        commute(p, stats)
+        commute(p, &mut cx)
     }
 }
 
 /// Place the more selective of two adjacent filtered `LeftSemi`/`LeftAnti`
 /// joins next to their shared probe input. Leave unfiltered membership joins
 /// untouched so witness-filter ordering stays strictly behavior-preserving.
-fn order_adjacent(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Option<LogicalPlan> {
-    stats?;
+fn order_adjacent(p: &LogicalPlan, cx: &mut CostCtx<'_, '_>) -> Option<LogicalPlan> {
+    cx.stats?;
     let LogicalPlan::Join {
         left,
         right: outer_r,
@@ -120,8 +156,8 @@ fn order_adjacent(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Op
         return None;
     }
     // Compare both survivals against the same base probe for monotone convergence.
-    let probe_rows = estimate_cardinality(probe, stats).est_rows.max(1.0);
-    let inner_surv = estimate_cardinality(left, stats).est_rows / probe_rows;
+    let probe_rows = cx.estimate(probe).est_rows.max(1.0);
+    let inner_surv = cx.estimate(left).est_rows / probe_rows;
     let swapped = LogicalPlan::Join {
         left: probe.clone(),
         right: outer_r.clone(),
@@ -129,7 +165,7 @@ fn order_adjacent(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Op
         kind: goose_ir::JoinKind::Regular(*outer_ty),
         schema: schema.clone(),
     };
-    if estimate_cardinality(&swapped, stats).est_rows / probe_rows >= inner_surv {
+    if cx.estimate(&swapped).est_rows / probe_rows >= inner_surv {
         return None;
     }
     Some(LogicalPlan::Join {
@@ -146,7 +182,7 @@ fn push(
     build: &LogicalPlan,
     on: &[(Expr, Expr)],
     ty: JoinType,
-    stats: Option<&dyn StatisticsProvider>,
+    cx: &mut CostCtx<'_, '_>,
 ) -> Option<LogicalPlan> {
     if on.is_empty() {
         return None;
@@ -182,7 +218,7 @@ fn push(
                 let src = exprs.get(i)?;
                 matches!(src, Expr::Column { .. }).then(|| src.clone())
             })?;
-            if let Some(pushed) = push(input, build, &keys, ty, stats) {
+            if let Some(pushed) = push(input, build, &keys, ty, cx) {
                 return probe.with_new_children(vec![pushed]).ok();
             }
             // Pulling a non-widening column-only projection above a membership join never
@@ -215,11 +251,10 @@ fn push(
                 else {
                     continue;
                 };
-                if inner_first(side, other, build, ty, stats) {
+                if inner_first(side, other, build, ty, cx) {
                     continue;
                 }
-                let filtered =
-                    push(side, build, &keys, ty, stats).unwrap_or_else(|| join(side, keys));
+                let filtered = push(side, build, &keys, ty, cx).unwrap_or_else(|| join(side, keys));
                 let children = if is_left {
                     vec![filtered, (**other).clone()]
                 } else {
@@ -233,7 +268,23 @@ fn push(
     }
 }
 
-pub fn commute(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Option<LogicalPlan> {
+#[cfg(feature = "test-utils")]
+pub(crate) fn commute_with_stats(
+    p: &LogicalPlan,
+    stats: Option<&dyn StatisticsProvider>,
+) -> Option<LogicalPlan> {
+    let mut memo = PlanMemo::new();
+    let ctes = HashMap::new();
+    let mut cx = CostCtx {
+        stats,
+        memo: &mut memo,
+        scope: ScopeId::EMPTY,
+        ctes: &ctes,
+    };
+    commute(p, &mut cx)
+}
+
+fn commute(p: &LogicalPlan, cx: &mut CostCtx<'_, '_>) -> Option<LogicalPlan> {
     let LogicalPlan::Join {
         left,
         right,
@@ -286,7 +337,7 @@ pub fn commute(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Optio
         {
             continue;
         }
-        if !inner_first(a, dim, b, *ty, stats) {
+        if !inner_first(a, dim, b, *ty, cx) {
             continue;
         }
         let mut keys_seen = HashSet::new();

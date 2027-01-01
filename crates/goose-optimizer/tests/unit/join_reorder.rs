@@ -1533,15 +1533,12 @@ fn disconnected_rewrite_must_be_strictly_cheaper() {
 
 #[test]
 fn directional_cost_uses_the_strongest_measured_endpoint() {
-    let input = || JoinCost {
-        work: 0.,
-        rows: CardinalityEstimate {
-            base_rows: 10_000.,
-            est_rows: 10_000.,
-        },
+    let input = CardinalityEstimate {
+        base_rows: 10_000.,
+        est_rows: 10_000.,
     };
     let pairs = |keys: &[(Option<u64>, Option<u64>)]| {
-        input().join(input(), JoinType::Inner, keys).rows.est_rows
+        estimate_directional_join_rows(input, input, JoinType::Inner, keys).est_rows
     };
     assert_eq!(pairs(&[(Some(1), None)]), 100_000_000.);
     assert_eq!(pairs(&[(None, Some(1))]), 100_000_000.);

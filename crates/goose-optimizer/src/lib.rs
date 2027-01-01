@@ -102,7 +102,6 @@ pub enum BuiltinRuleId {
     LimitPushdown,
     RedundantElimination,
     GroupedMembership,
-    IntersectInputs,
     PreReorderCommonSubplans,
     CommonSubplans,
     EagerDistinctPushdown,
@@ -137,16 +136,12 @@ impl BuiltinRuleId {
             }
             Self::JoinReductions
             | Self::ExistentialSelfJoin
-            | Self::IntersectInputs
+            | Self::EagerDistinctPushdown
             | Self::JoinReorder => features.intersects(PlanFeatures::HAS_JOIN),
             Self::PredicatePushdown => features
                 .intersects(PlanFeatures::HAS_FILTER.union(PlanFeatures::HAS_JOIN_CONDITION)),
             Self::GroupedMembership | Self::MinMaxLengthFold => {
                 features.intersects(PlanFeatures::HAS_AGGREGATE)
-            }
-            Self::EagerDistinctPushdown => {
-                features.contains(PlanFeatures::HAS_AGGREGATE)
-                    && features.contains(PlanFeatures::HAS_INNER_OR_CROSS_JOIN)
             }
             Self::SubqueryDecorrelation
             | Self::ConstantFolding
@@ -311,7 +306,6 @@ const POST_LAYOUT_COMMON_SUBPLANS: rules::common_subplans::CommonSubplans =
 
 const PRE_REORDER_STRUCTURAL_RULES: &[&dyn OptimizerRule] = &[
     &rules::grouped_membership::GroupedMembership,
-    &rules::intersect_inputs::IntersectInputs,
     &PRE_REORDER_COMMON_SUBPLANS,
 ];
 
@@ -998,8 +992,8 @@ impl<'a, F: FnMut(RuleEvent<'_>) -> bool> PassRunner<'a, F> {
         if halted {
             return Ok((plan, current_id, next_iter, true));
         }
-        // Stage 3: structural PreReorder rules (GroupedMembership, IntersectInputs, non-join
-        // CommonSubplans), followed by one Main cleanup of the simplifications they expose.
+        // Stage 3: structural PreReorder rules (GroupedMembership, non-join CommonSubplans),
+        // followed by one Main cleanup of the simplifications they expose.
         if self.optimizer.topology.is_some() {
             let (next, pre_changed, _, halted) = self.apply_rules(
                 plan,

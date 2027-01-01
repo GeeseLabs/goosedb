@@ -429,7 +429,17 @@ impl OptimizerRule for InlineCte {
                     let mut repeats_cheaply = || {
                         let mut reads = filtered.remove(&cte.id).unwrap_or_default();
                         reads.resize(count, ConsumerRead::EVERY_ROW);
-                        stats.is_none_or(|s| sharing::repeats_cheaply(&cte_plan, &reads, s))
+                        stats.is_none_or(|s| {
+                            let rows = memo
+                                .row_estimate_with_ctes(
+                                    &cte_plan,
+                                    goose_ir::memo::ScopeId::EMPTY,
+                                    Some(s),
+                                    &HashMap::new(),
+                                )
+                                .cardinality();
+                            sharing::repeats_cheaply_with_rows(&cte_plan, rows, &reads, s)
+                        })
                     };
                     if !cte.materialized
                         && (count == 1
