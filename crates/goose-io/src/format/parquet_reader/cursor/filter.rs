@@ -24,6 +24,7 @@ use goose_parquet::pruning::page_index::offset_range;
 use crate::IoError;
 use crate::object_store::CoalesceOptions;
 use crate::parquet_decoder::CachedFilterCol;
+use crate::parquet_decoder::FilterColumnOptions;
 use crate::parquet_decoder::MorselWindow;
 use crate::parquet_decoder::dictionary_may_match;
 use crate::parquet_decoder::filter_column_morsel_with_loader;
@@ -153,7 +154,13 @@ impl ParquetMorselCursor {
         let idx = stage.col_idx;
         let dt = &self.morsel.full_schema.field(idx).data_type;
         let column = self.meta.row_group(self.morsel.row_group_idx).column(idx);
-        let matched = dictionary_may_match(column, dt, &stage.preds, dictionary.data())?;
+        let matched = dictionary_may_match(
+            column,
+            dt,
+            &stage.preds,
+            dictionary.data(),
+            self.io.container_memory(),
+        )?;
         if let Some(f) = self.morsel.filter_feedback.as_deref() {
             f.record_dict_probe(idx, !matched);
         }
@@ -343,7 +350,10 @@ impl ParquetMorselCursor {
                 active: active_ref,
             },
             &stage_preds,
-            keep_values,
+            FilterColumnOptions {
+                keep_values,
+                memory: self.io.container_memory(),
+            },
             |start, len| self.load_resident_or_local(idx, active_ref, start, len, sparse_ref),
         )?;
         let Some((new_active, cached_opt)) = outcome else {

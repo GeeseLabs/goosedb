@@ -136,8 +136,7 @@ impl CachingObjectStore {
             let Some(credit) = acquire(self.refill.bytes.clone(), bytes, deadline).await else {
                 break;
             };
-            let mut charge =
-                crate::local_io::IoMemoryCharge::new(goose_vector::ContainerMemory::current());
+            let mut charge = crate::local_io::IoMemoryCharge::new(self.io.container_memory());
             if charge.grow_to(bytes, "Object cache refill").is_err() {
                 break;
             }

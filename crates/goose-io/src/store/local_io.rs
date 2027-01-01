@@ -413,6 +413,10 @@ impl IoMemoryCharge {
         Self { budget, bytes: 0 }
     }
 
+    pub fn memory(&self) -> Option<goose_vector::ContainerMemory> {
+        self.budget.clone()
+    }
+
     pub fn shrink_to(&mut self, bytes: usize) {
         if let Some(budget) = &self.budget {
             let release = self.bytes.saturating_sub(bytes);

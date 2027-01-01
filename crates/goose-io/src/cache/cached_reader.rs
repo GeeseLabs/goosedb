@@ -677,10 +677,9 @@ fn load_range_with_small_chunks(
     if let Some(chunks) = small_chunks.filter(|chunks| chunks.remaining(start) == Some(len)) {
         let mut recent = chunks.recent.lock();
         *recent = None;
-        if let Some(lease) = goose_vector::ContainerMemory::try_retain_buffer(
-            goose_vector::ContainerMemory::current(),
-            len,
-        ) {
+        if let Some(lease) =
+            goose_vector::ContainerMemory::try_retain_buffer(reader.io.container_memory(), len)
+        {
             *recent = Some((start, bytes.clone(), lease));
         }
     }

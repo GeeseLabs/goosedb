@@ -164,7 +164,10 @@ impl AlignedChunkBuf {
         }
     }
 
-    pub(crate) fn acquire(min_len: usize) -> exn::Result<Self, IoError> {
+    pub(crate) fn acquire(
+        min_len: usize,
+        budget: Option<goose_vector::ContainerMemory>,
+    ) -> exn::Result<Self, IoError> {
         let cap = align_up_usize(min_len.max(DIRECT_ALIGN), DIRECT_ALIGN)
             .ok_or_else(|| IoError::overflow("Aligned buffer size overflow"))?;
         if cap > isize::MAX as usize - DIRECT_ALIGN {
@@ -192,7 +195,7 @@ impl AlignedChunkBuf {
             return Ok(Self {
                 ptr,
                 cap: idle_cap,
-                budget: goose_vector::ContainerMemory::current(),
+                budget,
             });
         }
 
@@ -203,11 +206,7 @@ impl AlignedChunkBuf {
         let Some(ptr) = NonNull::new(raw) else {
             handle_alloc_error(layout);
         };
-        Ok(Self {
-            ptr,
-            cap,
-            budget: goose_vector::ContainerMemory::current(),
-        })
+        Ok(Self { ptr, cap, budget })
     }
 
     pub(crate) fn as_mut_ptr(&mut self) -> *mut u8 {

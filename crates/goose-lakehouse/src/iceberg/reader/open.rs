@@ -732,6 +732,7 @@ impl IcebergTableSource {
         let statistics = snapshot
             .filter(|_| allowed_keys.is_none() && !for_compaction)
             .map(|snapshot| statistics::SnapshotStatistics::new(snapshot.snapshot_id, &metadata));
+        let delete_cache = LazyDeleteCache::new(io.container_memory());
         Ok(Self {
             host,
             io,
@@ -765,7 +766,7 @@ impl IcebergTableSource {
             delete_manifest_indices,
             allowed_keys,
             manifest_cache: RwLock::new(HashMap::new()),
-            delete_cache: RwLock::new(LazyDeleteCache::default()),
+            delete_cache: RwLock::new(delete_cache),
             footer_cache: RwLock::new(ParquetFooterCache::default()),
             goose_cache: RwLock::new(GooseFileCache::default()),
             resolved_dirs: ResolvedDirs::default(),

@@ -184,7 +184,8 @@ fn disk_spill_runtime_lz4_compression_crc32_and_raii_cleanup() {
             .cgroup_memory_limit_bytes(Some(512 << 20))
             .build();
         let _guard = host.enter();
-        let container = goose_vector::ContainerMemory::current().expect("512 MiB container budget");
+        let container = goose_vector::ContainerMemory::current_for_host(&host)
+            .expect("512 MiB container budget");
         let ws = container.spill_workspace();
         let spill_limit = ws.total_bytes();
         assert!(spill_limit >= 16 << 20);
@@ -234,8 +235,8 @@ fn disk_spill_runtime_lz4_compression_crc32_and_raii_cleanup() {
             .build();
         let _guard = host.enter();
         assert_eq!(host.cgroup_memory_limit_bytes(), None);
-        let container =
-            goose_vector::ContainerMemory::current().expect("16 GiB host exposes ContainerMemory");
+        let container = goose_vector::ContainerMemory::current_for_host(&host)
+            .expect("16 GiB host exposes ContainerMemory");
         assert!(container.limit() > (8 << 30));
         let ws = container.spill_workspace();
         let data_before = container.data_active();

@@ -220,14 +220,12 @@ impl ReadBudget {
         }
     }
 
-    pub fn current() -> Self {
+    pub fn current_with_memory(host_budget: Option<crate::ContainerMemory>) -> Self {
         let query = ACTIVE.with(|slot| slot.borrow().last().map(|s| Arc::clone(&s.tracker)));
-        let host = if query.is_none() {
-            crate::ContainerMemory::current()
-        } else {
-            None
-        };
-        Self { query, host }
+        Self {
+            host: if query.is_none() { host_budget } else { None },
+            query,
+        }
     }
 
     pub fn reserve(

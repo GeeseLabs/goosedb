@@ -62,8 +62,8 @@ use crate::iceberg::compact::partition_specs_map;
 use crate::iceberg::compact::retry_overtaken;
 use crate::iceberg::compact::validate_maintenance_layout;
 use crate::iceberg::compact::write_snapshot_manifests;
-use crate::iceberg::deletion_vector::read_puffin_deletion_vector;
-use crate::iceberg::deletion_vector::read_puffin_deletion_vector_from_store;
+use crate::iceberg::deletion_vector::read_puffin_deletion_vector_from_store_with_budget;
+use crate::iceberg::deletion_vector::read_puffin_deletion_vector_with_budget;
 use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
@@ -1151,9 +1151,24 @@ fn existing_dv_from<'a>(
             .content_size_in_bytes
             .ok_or_else(|| IoError::data_corruption("Deletion vector lacks size"))?;
         let dv_key = backend.resolve_key(base_uri, &df.file_path)?;
-        let decoded = match backend.store_ref() {
-            Some(store) => read_puffin_deletion_vector_from_store(store, &dv_key, offset, size)?,
-            None => read_puffin_deletion_vector(Path::new(&dv_key), offset, size)?,
+        let decoded = match backend {
+            CompactBackend::Remote { io, obj_store, .. } => {
+                read_puffin_deletion_vector_from_store_with_budget(
+                    obj_store,
+                    &dv_key,
+                    offset,
+                    size,
+                    &io.read_budget(),
+                )?
+            }
+            CompactBackend::Local(_) => read_puffin_deletion_vector_with_budget(
+                Path::new(&dv_key),
+                offset,
+                size,
+                &goose_vector::eval_memory::ReadBudget::current_for_host(
+                    &crate::object_store::ambient_host(),
+                ),
+            )?,
         };
         if u64::try_from(df.record_count) != Ok(decoded.len())
             || decoded.max().is_some_and(|max_pos| max_pos >= record_count)

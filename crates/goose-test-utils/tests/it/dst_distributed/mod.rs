@@ -271,7 +271,7 @@ fn simulate(scenario: &Scenario) -> Report {
         IoGlobalContext::default().with_spill_governor(governor.clone()),
     ));
     let _host = host.enter();
-    let container = ContainerMemory::current().unwrap();
+    let container = ContainerMemory::current_for_host(&host).unwrap();
     let workspace = container.spill_workspace();
     workspace.enable_trace();
 

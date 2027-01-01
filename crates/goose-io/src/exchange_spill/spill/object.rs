@@ -211,7 +211,11 @@ impl ObjectStoreSpillRuntime {
         } else {
             Arc::new(WorkerUploadSlots::new(policy.max_worker_uploads))
         };
-        let budget = Arc::new(QueryUploadBudget::new(policy, worker_slots));
+        let budget = Arc::new(QueryUploadBudget::new(
+            policy,
+            worker_slots,
+            io.container_memory(),
+        ));
         let governor = io.spill_governor().clone();
         Self {
             shared: Arc::new(ObjectSpillShared {
@@ -299,7 +303,11 @@ impl ObjectStoreSpillRuntime {
         let file_prefix = format!("{}/{safe_tag}_{file_seq}", self.shared.prefix);
         self.shared.files_created.fetch_add(1, Ordering::Relaxed);
         self.shared.open_writers.fetch_add(1, Ordering::AcqRel);
-        let spill_workspace = goose_vector::ContainerMemory::current().map(|b| b.spill_workspace());
+        let spill_workspace = self
+            .shared
+            .io
+            .container_memory()
+            .map(|b| b.spill_workspace());
         Ok(ObjectSpillFileWriter {
             shared: Arc::clone(&self.shared),
             file_prefix,

@@ -346,6 +346,7 @@ impl ParquetMorselCursor {
                         col: col_idx,
                         dt,
                     }),
+                    self.io.container_memory(),
                 )?
                 else {
                     return Ok(None);
@@ -464,6 +465,7 @@ impl ParquetMorselCursor {
                     col: idx,
                     dt,
                 }),
+                self.io.container_memory(),
             )?;
             match gathered {
                 Some(v) => {
@@ -604,6 +606,7 @@ impl ParquetMorselCursor {
                             col: col_idx,
                             dt: &dt,
                         }),
+                        self.io.container_memory(),
                     )?
                     .map(|v| (start, v));
                 }

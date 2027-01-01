@@ -527,12 +527,14 @@ fn large_footer_uses_lz4_and_round_trips() {
         let host = goose_ir::GlobalContext::isolated()
             .cgroup_memory_limit_bytes(Some(64 << 10))
             .build();
-        let _scope = host.enter();
         let err = GooseFileView::open_from_tail_with_reserve(
             bytes.len() as u64,
             tail_56,
             |_, _| panic!("oversized decompression must be rejected before fetching"),
-            |n| goose_vector::eval_memory::ReadBudget::current().reserve(n, "Goose footer"),
+            |n| {
+                goose_vector::eval_memory::ReadBudget::current_for_host(&host)
+                    .reserve(n, "Goose footer")
+            },
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);

@@ -4738,6 +4738,7 @@ fn iceberg_nested_equality_delete_uses_evolved_field_ids() {
 #[test]
 fn puffin_bitmap_reservation_rolls_back_on_rejection() {
     use goose_lakehouse::iceberg::decode_deletion_vector_v1;
+    use goose_lakehouse::iceberg::decode_deletion_vector_v1_for_host;
     use goose_lakehouse::iceberg::encode_deletion_vector_v1;
 
     let blob = encode_deletion_vector_v1(&(0..8192).step_by(2).collect::<Vec<_>>()).unwrap();
@@ -4763,14 +4764,18 @@ fn puffin_bitmap_reservation_rolls_back_on_rejection() {
     let host = goose_ir::GlobalContext::isolated()
         .cgroup_memory_limit_bytes(Some(128 << 10))
         .build();
-    let _scope = host.enter();
-    let memory = goose_vector::ContainerMemory::current().unwrap();
+    let memory = goose_vector::ContainerMemory::current_for_host(&host).unwrap();
     let held = memory.data_limit() - blob.len() + 1;
     memory.try_reserve(held, "other readers").unwrap();
-    let err = decode_deletion_vector_v1(&blob).unwrap_err();
+    let err = decode_deletion_vector_v1_for_host(&blob, &host).unwrap_err();
     assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
     assert_eq!(memory.data_active(), held);
     memory.release(held);
-    assert_eq!(decode_deletion_vector_v1(&blob).unwrap().len(), 4096);
+    assert_eq!(
+        decode_deletion_vector_v1_for_host(&blob, &host)
+            .unwrap()
+            .len(),
+        4096
+    );
     assert_eq!(memory.data_active(), 0);
 }

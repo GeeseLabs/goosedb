@@ -229,6 +229,7 @@ pub struct IoGlobalContext {
     spill_governor: Arc<crate::spill::governor::SpillGovernor>,
     spill_upload_slots: Arc<crate::spill::object::WorkerUploadSlots>,
     stripe_encode_threads: Arc<AtomicUsize>,
+    container_memory: Option<goose_vector::ContainerMemory>,
 }
 
 impl Default for IoGlobalContext {
@@ -285,6 +286,7 @@ impl IoGlobalContext {
                 crate::spill::object::SpillUploadPolicy::for_host(host).max_worker_uploads,
             )),
             stripe_encode_threads: Arc::new(AtomicUsize::new(0)),
+            container_memory: goose_vector::ContainerMemory::current_for_host(host),
         }
     }
 }
@@ -351,6 +353,14 @@ impl IoGlobalContext {
     /// concurrent sink writers share one `<= available_parallelism()` thread budget.
     pub fn stripe_encode_threads(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.stripe_encode_threads)
+    }
+
+    pub fn container_memory(&self) -> Option<goose_vector::ContainerMemory> {
+        self.container_memory.clone()
+    }
+
+    pub fn read_budget(&self) -> goose_vector::eval_memory::ReadBudget {
+        goose_vector::eval_memory::ReadBudget::current_with_memory(self.container_memory.clone())
     }
 
     async fn admit_read(

@@ -79,7 +79,7 @@ pub fn gather_payload_column(
     dt: &DataType,
     window: MorselWindow<'_>,
 ) -> exn::Result<Option<Vector>, IoError> {
-    gather_payload_column_with_loader(rg_meta, col_idx, dt, window, |start, len| {
+    gather_payload_column_with_loader(rg_meta, col_idx, dt, window, None, |start, len| {
         pread.read_column_chunk(start, len)
     })
 }
@@ -91,12 +91,13 @@ pub(crate) fn gather_payload_column_with_loader<F>(
     col_idx: usize,
     dt: &DataType,
     window: MorselWindow<'_>,
+    memory: Option<goose_vector::ContainerMemory>,
     load_chunk: F,
 ) -> exn::Result<Option<Vector>, IoError>
 where
     F: FnOnce(u64, usize) -> exn::Result<ColumnChunkSlice, IoError>,
 {
-    gather_payload_column_cached(rg_meta, col_idx, dt, window, load_chunk, None)
+    gather_payload_column_cached(rg_meta, col_idx, dt, window, load_chunk, None, memory)
 }
 
 /// The storage layer owns cache identity and admission. A hit bypasses both
@@ -116,6 +117,7 @@ pub fn gather_payload_column_cached<F>(
     window: MorselWindow<'_>,
     load_chunk: F,
     cache: Option<&dyn DictionaryCache>,
+    memory: Option<goose_vector::ContainerMemory>,
 ) -> exn::Result<Option<Vector>, IoError>
 where
     F: FnOnce(u64, usize) -> exn::Result<ColumnChunkSlice, IoError>,
@@ -140,7 +142,7 @@ where
     }
 
     let chunk_slice = load_column_chunk_slice(col_meta, load_chunk)?;
-    gather_payload_column_from_chunk(chunk_slice, rg_meta, col_meta, dt, window, cache)
+    gather_payload_column_from_chunk(chunk_slice, rg_meta, col_meta, dt, window, cache, memory)
 }
 
 fn gather_payload_column_from_chunk(
@@ -150,6 +152,7 @@ fn gather_payload_column_from_chunk(
     dt: &DataType,
     window: MorselWindow<'_>,
     cache: Option<&dyn DictionaryCache>,
+    memory: Option<goose_vector::ContainerMemory>,
 ) -> exn::Result<Option<Vector>, IoError> {
     if let Some(storage) = parquet_integer_storage(dt) {
         return gather_payload_column_from_chunk(
@@ -159,6 +162,7 @@ fn gather_payload_column_from_chunk(
             &storage,
             window,
             cache,
+            memory,
         )?
         .map(|vector| decode_parquet_integer(vector, dt))
         .transpose();
@@ -194,7 +198,7 @@ fn gather_payload_column_from_chunk(
     let expected_out = active_rows.map_or(morsel_rows, |a| a.len());
     let is_fixed = crate::schema::is_direct_fixed_storage(col_meta.column_descr(), dt);
 
-    let mut scratch_guard = ScratchGuard::acquire();
+    let mut scratch_guard = ScratchGuard::acquire(memory.clone());
     let scratch = &mut scratch_guard.0;
 
     let mut dict_state = GatherDictState::None;
@@ -255,6 +259,7 @@ fn gather_payload_column_from_chunk(
                         &storage,
                         window,
                         cache,
+                        memory.clone(),
                     )?
                     .map(|v| decimal::widen(v, p, s))
                     .transpose()

@@ -76,6 +76,20 @@ pub fn read_puffin_deletion_vector(
     content_offset: i64,
     content_size_in_bytes: i64,
 ) -> exn::Result<RoaringTreemap, IoError> {
+    read_puffin_deletion_vector_with_budget(
+        path,
+        content_offset,
+        content_size_in_bytes,
+        &ReadBudget::current_with_memory(None),
+    )
+}
+
+pub(crate) fn read_puffin_deletion_vector_with_budget(
+    path: &Path,
+    content_offset: i64,
+    content_size_in_bytes: i64,
+    memory: &ReadBudget,
+) -> exn::Result<RoaringTreemap, IoError> {
     let bounds = puffin::validate_dv_bounds(content_offset, content_size_in_bytes)
         .map_err(|e| IoError::data_corruption(e.to_string()))?;
     let mut file = AdmittedFile::open(path).map_err(|e| {
@@ -98,8 +112,8 @@ pub fn read_puffin_deletion_vector(
             "Truncated Puffin file",
         )));
     }
-    let _input = ReadBudget::current().reserve(bounds.size, "Puffin deletion vector input")?;
-    let _bitmap = ReadBudget::current().reserve(
+    let _input = memory.reserve(bounds.size, "Puffin deletion vector input")?;
+    let _bitmap = memory.reserve(
         bounds.size.max(size_of::<RoaringTreemap>()),
         "Puffin deletion bitmap",
     )?;
@@ -194,16 +208,38 @@ pub fn read_puffin_deletion_vector_from_store(
     content_offset: i64,
     content_size_in_bytes: i64,
 ) -> exn::Result<RoaringTreemap, IoError> {
+    read_puffin_deletion_vector_from_store_with_budget(
+        store,
+        key,
+        content_offset,
+        content_size_in_bytes,
+        &ReadBudget::current_with_memory(None),
+    )
+}
+
+pub(crate) fn read_puffin_deletion_vector_from_store_with_budget(
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+    content_offset: i64,
+    content_size_in_bytes: i64,
+    memory: &ReadBudget,
+) -> exn::Result<RoaringTreemap, IoError> {
     let store = Arc::clone(store);
     let key = key.to_owned();
     let deadline = crate::object_store::io_deadline();
-    let memory = ReadBudget::current();
+    let fetch_memory = memory.clone();
     let (blob, _input) =
         crate::run_io(crate::object_store::before_deadline(deadline, async move {
-            fetch_puffin_dv_blob_async(&memory, &store, &key, content_offset, content_size_in_bytes)
-                .await
+            fetch_puffin_dv_blob_async(
+                &fetch_memory,
+                &store,
+                &key,
+                content_offset,
+                content_size_in_bytes,
+            )
+            .await
         }))?;
-    decode_deletion_vector_v1(&blob)
+    Ok(decode_puffin_dv_blob(&blob, memory)?.0)
 }
 
 pub(crate) fn validate_puffin_tail(
@@ -225,7 +261,14 @@ pub fn encode_deletion_vector_v1(sorted_positions: &[u64]) -> exn::Result<Vec<u8
 
 /// Decodes an Apache Iceberg v3 `deletion-vector-v1` binary blob into a compact [`RoaringTreemap`].
 pub fn decode_deletion_vector_v1(blob: &[u8]) -> exn::Result<RoaringTreemap, IoError> {
-    Ok(decode_puffin_dv_blob(blob, &ReadBudget::current())?.0)
+    Ok(decode_puffin_dv_blob(blob, &ReadBudget::current_with_memory(None))?.0)
+}
+
+pub fn decode_deletion_vector_v1_for_host(
+    blob: &[u8],
+    host: &goose_ir::GlobalContext,
+) -> exn::Result<RoaringTreemap, IoError> {
+    Ok(decode_puffin_dv_blob(blob, &ReadBudget::current_for_host(host))?.0)
 }
 
 pub(crate) fn decode_puffin_dv_blob(

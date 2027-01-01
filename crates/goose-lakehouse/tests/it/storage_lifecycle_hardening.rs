@@ -39,8 +39,8 @@ use goose_vector::SpillWriterCharge;
 use goose_vector::Vector;
 use goose_vector::check_trace_quiescent;
 
-fn assert_released() {
-    let pool = ContainerMemory::current().unwrap();
+fn assert_released(host: &GlobalContext) {
+    let pool = ContainerMemory::current_for_host(host).unwrap();
     assert_eq!(pool.data_active(), 0, "data pool leaked bytes");
     let ws = pool.spill_workspace();
     assert_eq!(ws.writer_bytes(), 0, "spill writer buffer leaked bytes");
@@ -84,23 +84,23 @@ fn spill_owners_release_buffers_and_file_charges() {
         }
         drop(reader);
         assert_eq!(runtime.account().total_accounted_bytes(), 0);
-        assert_released();
+        assert_released(&host);
     }
     let mut writer = runtime.create_disk_spill_file("abandoned").unwrap();
     writer.write_batch(&batch).unwrap();
-    let pool = ContainerMemory::current().unwrap();
+    let pool = ContainerMemory::current_for_host(&host).unwrap();
     let ws = pool.spill_workspace();
     assert!(ws.writer_bytes() > 0);
     drop(writer);
     assert_eq!(runtime.account().total_accounted_bytes(), 0);
-    assert_released();
+    assert_released(&host);
     // Fill the entire dedicated spill workspace with writer buffers; opening another writer fails.
     let mut pressure = SpillWriterCharge::new(Some(Arc::clone(&ws)));
     pressure.grow_to(ws.total_bytes(), "pressure").unwrap();
     let denied = runtime.create_disk_spill_file("denied");
     assert_eq!(denied.err().unwrap().code, ErrorCode::MemoryLimitExceeded);
     drop(pressure);
-    assert_released();
+    assert_released(&host);
 }
 
 #[test]
@@ -141,7 +141,7 @@ fn prefetch_releases_on_last_owner_and_failed_demand() {
             assert!(result.is_err());
         }
         assert_eq!(budget.prefetch_resident_bytes(), 0);
-        assert_released();
+        assert_released(&host);
     }
 }
 
@@ -159,14 +159,14 @@ fn malformed_inputs_fail_without_retaining_memory() {
     };
     let native = file("bad.goose", b"GOOSEDB1\0\0");
     assert!(GooseFile::open_location(native.to_str().unwrap(), Default::default()).is_err());
-    assert_released();
+    assert_released(&host);
     for bytes in [
         b"PAR1".as_slice(),
         b"PAR1\xff\xff\xff\xffPAR1",
         b"PAR1\0\0\0\0FAIL",
     ] {
         assert!(ParquetTableSource::from_bytes("bad", bytes.into()).is_err());
-        assert_released();
+        assert_released(&host);
     }
     let avro = file("bad.avro", b"Obj\x01\x02\x16avro.schema");
     assert!(
@@ -178,10 +178,10 @@ fn malformed_inputs_fail_without_retaining_memory() {
         )
         .is_err()
     );
-    assert_released();
+    assert_released(&host);
     let csv = file("bad.csv", b"id,txt\n1,ok\n2,\"never closed\n3,x\n");
     assert!(TextTableSource::open_paths("bad", vec![csv]).is_err());
-    assert_released();
+    assert_released(&host);
     for json in ["[1]", r#"{"id":1}"#] {
         let mut data = goose_ir::variant::parse_json(json)
             .unwrap()
@@ -190,7 +190,7 @@ fn malformed_inputs_fail_without_retaining_memory() {
         let trailer = data.len() - 16;
         data[trailer..trailer + 4].fill(0xff);
         assert!(VariantValue::from_bytes(&data).is_err());
-        assert_released();
+        assert_released(&host);
     }
 }
 
@@ -204,7 +204,7 @@ fn concurrent_metered_spill_encoders_survive_tight_container_workspace() {
         .cgroup_memory_limit_bytes(Some(16 << 20))
         .build();
     let _scope = host.enter();
-    let pool = ContainerMemory::current().unwrap();
+    let pool = ContainerMemory::current_for_host(&host).unwrap();
     let ws = pool.spill_workspace();
     ws.enable_trace();
     let operator_fill = pool.data_limit();
@@ -293,7 +293,7 @@ fn concurrent_metered_spill_encoders_survive_tight_container_workspace() {
     check_trace_quiescent(&ws.take_trace()).unwrap();
     pool.release(operator_fill);
     assert_eq!(runtime.account().total_accounted_bytes(), 0);
-    assert_released();
+    assert_released(&host);
 }
 
 #[cfg(target_os = "linux")]
@@ -307,7 +307,7 @@ fn large_non_cgroup_host_keeps_128kib_async_spill_and_steps_down_to_compact_work
     let _scope = host.enter();
     assert_eq!(host.cgroup_memory_limit_bytes(), None);
 
-    let pool = ContainerMemory::current().unwrap();
+    let pool = ContainerMemory::current_for_host(&host).unwrap();
     assert!(pool.limit() > (8 << 30));
     let ws = pool.spill_workspace();
     ws.enable_trace();
@@ -360,7 +360,7 @@ fn large_non_cgroup_host_keeps_128kib_async_spill_and_steps_down_to_compact_work
 
     pool.release(data_limit);
     assert_eq!(runtime.account().total_accounted_bytes(), 0);
-    assert_released();
+    assert_released(&host);
 }
 
 #[test]
