@@ -60,7 +60,6 @@ use crate::operators::hash_agg::exec::agg_entry_bytes;
 use crate::operators::hash_agg::numeric::wide_decimal::SMALL_DECIMAL_GROUPS as SMALL_GROUP_LIMIT;
 use crate::operators::hash_agg::spill::AggSpillCoordinator;
 use crate::operators::hash_agg::table::I64AggTable;
-use crate::primitives::fused_filter_project::step_output_schema;
 use crate::primitives::key_pack::KeyPackLayout;
 use crate::primitives::key_pack::PackedKey;
 use crate::primitives::key_pack::PackedKeyKind;
@@ -94,6 +93,7 @@ use crate::primitives::scatter_agg::ingest_tile_grouped_128;
 use crate::primitives::scatter_agg::required_arg_lane_type;
 use crate::primitives::scatter_agg::scatter_agg_ordered;
 use crate::primitives::span::HostBatchView;
+use crate::primitives::tile::step_output_schema;
 use crate::spill_arbiter::CheckCancelled;
 use crate::spill_arbiter::SpillWork;
 

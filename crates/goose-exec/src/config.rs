@@ -452,6 +452,9 @@ pub struct ExecutionConfig {
     pub num_drivers: usize,
     pub morsel_size: usize,
     pub batch_size: usize,
+    /// Maximum operators per tile program. Set to one to materialize at
+    /// every operator boundary while using the same expression kernels.
+    pub max_fused_steps: usize,
     pub hash_partitions: usize,
     pub compaction_threshold: f64,
     pub worker_inbox_limit_bytes: usize,
@@ -540,6 +543,7 @@ impl std::fmt::Debug for ExecutionConfig {
             .field("num_drivers", &self.num_drivers)
             .field("morsel_size", &self.morsel_size)
             .field("batch_size", &self.batch_size)
+            .field("max_fused_steps", &self.max_fused_steps)
             .field("hash_partitions", &self.hash_partitions)
             .field("compaction_threshold", &self.compaction_threshold)
             .field("worker_inbox_limit_bytes", &self.worker_inbox_limit_bytes)
@@ -721,6 +725,7 @@ impl ExecutionConfig {
             num_drivers: cpus,
             morsel_size: 65_536,
             batch_size: 4_096,
+            max_fused_steps: usize::MAX,
             hash_partitions: cpus
                 .saturating_mul(HASH_PARTITIONS_PER_DRIVER)
                 .next_power_of_two()

@@ -13,12 +13,12 @@
 // limitations under the License.
 
 //! End-to-end correctness and parity tests for Track 1B:
-//! 1. Late-fused `StreamStep::FusedFilterProject` (`Filter+ -> Project` single-pass evaluation,
-//!    dictionary pass-through & fast path, `NotIn -> Filter -> Project` mark-column schema
-//!    tracking, error propagation, `EvalScratchGuard` OOM handling, and `FilterExec -> ProjectExec`
-//!    profile tree restoration).
-//! 2. `HashAggMode::Partial -> Final` multi-driver parity with `FusedFilterProject` upstream and
-//!    defensive empty-global partial emit coverage.
+//! 1. Late-fused `StreamStep::Tile` (`Filter+ -> Project` single-pass evaluation, dictionary
+//!    pass-through & fast path, `NotIn -> Filter -> Project` mark-column schema tracking, error
+//!    propagation, `EvalScratchGuard` OOM handling, and `FilterExec -> ProjectExec` profile tree
+//!    restoration).
+//! 2. `HashAggMode::Partial -> Final` multi-driver parity with `TileProgram` upstream and defensive
+//!    empty-global partial emit coverage.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -754,7 +754,7 @@ fn fused_filter_project_dictionary_passthrough_and_single_col_fast_path() {
         assert!(Arc::ptr_eq(&d.values, &dict_vals));
     }
 
-    // Single-column dictionary filter (takes LaneFilterEval O(dict_size) fast path).
+    // Single-column dictionary filter (takes TilePredicate O(dict_size) fast path).
     let dict_filter_plan = PhysicalPlan::Project {
         input: Box::new(PhysicalPlan::Filter {
             input: Box::new(PhysicalPlan::Scan {
@@ -1393,7 +1393,7 @@ fn fused_filter_project_after_not_in_mark_step_parity_and_profile() {
     assert_eq!(sql_par.len(), rows_par.len());
 
     // Regression check: constant-only filter predicate (`filter_used_cols.is_empty()`) must not
-    // panic during `FusedFilterProjectOp::try_compile`.
+    // panic during `TileCompiler::compile`.
     let const_pred_plan = PhysicalPlan::Project {
         input: Box::new(PhysicalPlan::Filter {
             input: Box::new(PhysicalPlan::Scan {
@@ -1417,7 +1417,7 @@ fn fused_filter_project_after_not_in_mark_step_parity_and_profile() {
 }
 
 #[test]
-#[ignore = "release A/B benchmark for Track 1B FusedFilterProject"]
+#[ignore = "release A/B benchmark for Track 1B TileProgram"]
 fn bench_track1b_release() {
     use fastant::Instant;
 

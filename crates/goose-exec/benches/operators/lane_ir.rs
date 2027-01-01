@@ -595,8 +595,8 @@ mod aggregate {
 
 mod chain {
     use goose_exec::test_utils::operators::filter::FilterOp;
-    use goose_exec::test_utils::primitives::fused_filter_project::ChainStep;
-    use goose_exec::test_utils::primitives::fused_filter_project::FusedChainHarness;
+    use goose_exec::test_utils::primitives::tile::ChainStep;
+    use goose_exec::test_utils::primitives::tile::TileHarness;
     use goose_ir::GlobalContext;
     use goose_ir::col;
     use goose_test_kit::fixtures::batches_to_rows;
@@ -803,9 +803,8 @@ mod chain {
         let schema = &batch.schema;
 
         let unfused_steps = build_steps(shape, schema);
-        let fused_op =
-            FusedChainHarness::try_compile(schema.clone(), build_steps(shape, schema), host)
-                .expect("chain shape must fuse");
+        let fused_op = TileHarness::try_compile(schema.clone(), build_steps(shape, schema), host)
+            .expect("chain shape must fuse");
 
         let expected = eval_unfused(&unfused_steps, batch.clone()).expect("non-empty output");
         let actual = fused_op

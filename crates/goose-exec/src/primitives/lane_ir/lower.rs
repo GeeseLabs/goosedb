@@ -16,6 +16,7 @@
 //! `LaneLowerer` for expressions and `keys` for aggregate key layouts.
 
 mod cast;
+mod flow;
 mod host;
 mod keys;
 mod literal;
@@ -299,7 +300,7 @@ impl LaneLowerer {
                 self.insts[start..]
                     .iter()
                     .filter_map(|inst| match inst {
-                        LaneInst::EmitMask { src } => Some(*src),
+                        LaneInst::EmitMask { src, .. } => Some(*src),
                         _ => None,
                     })
                     .collect(),
@@ -320,7 +321,11 @@ impl LaneLowerer {
             };
         }
         let src = self.lower_filter_mask(region, id, None)?;
-        self.emit(LaneInst::EmitMask { src });
+        self.emit(LaneInst::EmitMask {
+            src,
+            compare: None,
+            metric_slot: None,
+        });
         Some(())
     }
 
@@ -1340,9 +1345,6 @@ impl LaneLowerer {
 
     /// Inspect the filter prefix before projection loads can add more columns.
     pub(in crate::primitives) fn simple_filter_column(&self) -> Option<usize> {
-        if self.insts.len() > 5 {
-            return None;
-        }
         let mut cols = self.loaded_columns().chain(self.loaded_vec_columns());
         let first = cols.next()?;
         cols.all(|col| col == first).then_some(first)

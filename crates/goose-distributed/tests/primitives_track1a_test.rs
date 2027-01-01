@@ -15,7 +15,7 @@
 //! Targeted correctness and allocation-reuse regressions for Track 1A:
 //! - `HostBatchView` per-thread scratch reuse (`spans`, `_backings`, `sel`) and strict backing
 //!   release on `Drop` (including nested views and early `None` exits).
-//! - `LaneFilterEval` `out_indices` reuse + `LaneProjectEval` multi-batch parity with canonical
+//! - `TilePredicate` `out_indices` reuse + `LaneProjectEval` multi-batch parity with canonical
 //!   expression evaluation under dense/sparse selections, NULLs, and error fallback.
 //! - Filter, projection and aggregate fusion over unqualified memory scans.
 //! - Fused aggregate replay when the memory pool denies hash table growth.
@@ -195,7 +195,7 @@ fn collect_rows(schema: &Schema, batches: &[RowVector]) -> Vec<Vec<ScalarValue>>
 #[test]
 fn multi_batch_chained_filter_and_project_matches_canonical_evaluator() {
     // 16 batches of 2,048 rows (32,768 rows total) with NULLs and chained sparse/dense filters
-    // to exercise `LaneFilterEval::out_indices` reuse, `HostBatchScratch`, and `RawAligned` TLS
+    // to exercise `TilePredicate::out_indices` reuse, `HostBatchScratch`, and `RawAligned` TLS
     // slabs end-to-end.
     let batches: Vec<RowVector> = (0..16)
         .map(|i| make_test_batch(i as i64 * 2_048, 2_048, false))
@@ -214,7 +214,7 @@ fn multi_batch_chained_filter_and_project_matches_canonical_evaluator() {
     ]);
 
     // Filter 1 (dense -> sparse, < 25% pass): c >= 13 (4/17 ~= 23.5% pass, so Filter 2 & 3
-    // receive a sparse `SelectivityVector` and hit `LaneFilterEval`'s `sel_indices` +
+    // receive a sparse `SelectivityVector` and hit `TilePredicate`'s `sel_indices` +
     // `out_indices` TLS reuse path).
     let f1 = PhysicalPlan::Filter {
         input: Box::new(PhysicalPlan::Scan {
@@ -362,7 +362,7 @@ fn unqualified_scan_fuses_filter_project_and_grouping() {
             .filter_map(|s| s.strip_prefix("op "))
             .collect();
         // HashAggregate would also appear if the fused sink replayed its input.
-        assert_eq!(ops, ["FusedFilterProject 3", "FusedPrimitivesAgg 3"]);
+        assert_eq!(ops, ["TileProgram 3", "FusedPrimitivesAgg 3"]);
         return;
     }
     assert!(
@@ -377,7 +377,7 @@ fn unqualified_scan_fuses_filter_project_and_grouping() {
                         "Filter"
                             | "Project"
                             | "HashAggregate"
-                            | "FusedFilterProject"
+                            | "TileProgram"
                             | "FusedPrimitivesAgg"
                     )
                 {

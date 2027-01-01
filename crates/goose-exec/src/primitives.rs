@@ -16,7 +16,7 @@
 //!
 //! Start at [`lane_ir::lower`] for binding checked DAG nodes to registers and
 //! [`lane_ir::operators`] for projecting those registers into output columns.
-//! [`fused_filter_project`] and [`pipeline`] connect the same tile evaluator to
+//! [`tile`] and [`pipeline`] connect the same tile evaluator to
 //! physical operators and own replay on unsupported input or errors.
 //!
 //! - [`span`]: `#[repr(C)]` plain-old-data column, batch, error-bitmap, and 128/192-bit fixed-point
@@ -35,7 +35,6 @@
 //!   seamless fallback to general `HashAggExec`.
 
 pub(crate) mod compact;
-pub(crate) mod fused_filter_project;
 pub(crate) mod hash;
 pub(crate) mod key_pack;
 pub(crate) mod lane_ir;
@@ -45,4 +44,5 @@ pub(crate) mod radix_scatter;
 pub(crate) mod scatter_agg;
 pub(crate) mod scatter_agg_acc;
 pub(crate) mod span;
+pub(crate) mod tile;
 pub(crate) mod tuple_arena;

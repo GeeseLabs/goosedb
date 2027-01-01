@@ -1195,7 +1195,7 @@ pub mod primitives {
             mat.into_vector(n)
         }
 
-        /// Lowers `predicate` through `LaneFilterEval::try_compile` and evaluates it directly via
+        /// Lowers `predicate` through `TilePredicate::try_compile` and evaluates it directly via
         /// `LaneProgram` (asserting 100% lowering coverage).
         pub fn eval_lane_filter_host(
             predicate: &goose_ir::Expr,
@@ -1275,27 +1275,28 @@ pub mod primitives {
                 .map_err(crate::ExecError::from_vector)
         }
     }
-    pub mod fused_filter_project {
+    pub mod tile {
         use std::sync::Arc;
 
         use goose_ir::Schema;
         use goose_vector::RowVector;
 
+        use crate::engine::steps::StreamStep;
         use crate::error::ExecError;
         use crate::metrics::ExecutionProfileNode;
         use crate::operators::filter::FilterOp;
         use crate::operators::project::ProjectOp;
-        use crate::primitives::fused_filter_project::FusedFilterProjectOp;
-        use crate::primitives::fused_filter_project::FusedStep;
+        use crate::primitives::tile::TileCompiler;
+        use crate::primitives::tile::TileProgram;
 
         pub enum ChainStep {
             Filter { op: FilterOp, name: String },
             Project { op: ProjectOp, name: String },
         }
 
-        pub struct FusedChainHarness(Box<FusedFilterProjectOp>);
+        pub struct TileHarness(Box<TileProgram>);
 
-        impl FusedChainHarness {
+        impl TileHarness {
             pub fn try_compile(
                 input_schema: Arc<Schema>,
                 steps: Vec<ChainStep>,
@@ -1304,17 +1305,17 @@ pub mod primitives {
                 let internal = steps
                     .into_iter()
                     .map(|s| match s {
-                        ChainStep::Filter { op, name } => FusedStep::Filter { op, name },
-                        ChainStep::Project { op, name } => FusedStep::Project { op, name },
+                        ChainStep::Filter { op, name } => StreamStep::Filter { op, name },
+                        ChainStep::Project { op, name } => StreamStep::Project { op, name },
                     })
                     .collect();
-                FusedFilterProjectOp::try_compile_chain(input_schema, internal, Some(host))
+                TileCompiler::compile(input_schema, internal, Some(host))
                     .ok()
                     .map(Self)
             }
 
             pub fn process(&self, batch: RowVector) -> exn::Result<Option<RowVector>, ExecError> {
-                self.0.process(batch)
+                self.0.process(batch, &|| Ok(()))
             }
 
             pub fn profile_node(&self, child: ExecutionProfileNode) -> ExecutionProfileNode {

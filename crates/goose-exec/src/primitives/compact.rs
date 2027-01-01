@@ -49,19 +49,16 @@ pub(crate) fn decode_mask_lanes(mask: u64, out: &mut [u8; 64]) -> usize {
         }
         return count;
     }
-    let mut tmp = [0u8; 72];
     let mut p = 0usize;
     for byte_idx in 0..8usize {
         let byte = ((mask >> (byte_idx * 8)) & 0xFF) as usize;
         let lut = COMPACT_LUT[byte];
-        let base = (byte_idx as u8) * 8;
-        let slot: &mut [u8; 8] = (&mut tmp[p..p + 8]).try_into().unwrap();
-        for j in 0..8 {
-            slot[j] = base + lut[j];
-        }
+        // Before group i at most 8*i lanes have been written. All eight
+        // bytes fit, and adding a base of at most 56 cannot carry.
+        let base = (byte_idx as u64) * 0x0808_0808_0808_0808;
+        out[p..p + 8].copy_from_slice(&(u64::from_ne_bytes(lut) + base).to_ne_bytes());
         p += byte.count_ones() as usize;
     }
-    out[..p].copy_from_slice(&tmp[..p]);
     p
 }
 

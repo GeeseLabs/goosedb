@@ -133,7 +133,7 @@ impl UnnestOp {
         }
     }
 
-    fn output_schema_for(&self, input_schema: &Arc<Schema>) -> Arc<Schema> {
+    pub(crate) fn output_schema_for(&self, input_schema: &Arc<Schema>) -> Arc<Schema> {
         let (cached_in, cached_out) = self.cached_output_schema.get_or_init(|| {
             let mut schema = input_schema.as_ref().clone();
             schema.fields.extend(self.fields.iter().cloned());

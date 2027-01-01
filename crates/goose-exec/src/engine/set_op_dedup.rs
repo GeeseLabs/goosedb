@@ -295,7 +295,7 @@ pub struct SetOpDedup {
     join_type: JoinType,
     out_left_slots: Vec<usize>,
     identity_output: bool,
-    agg_schema: Arc<Schema>,
+    pub(crate) agg_schema: Arc<Schema>,
     host: Option<Arc<GlobalContext>>,
     pool: Option<Arc<MemoryPool>>,
     pub(crate) join_metrics: Arc<OperatorMetrics>,

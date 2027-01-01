@@ -21,8 +21,8 @@ use goose_exec::metrics::OperatorMetrics;
 use goose_exec::test_utils::ext::MemoryPoolTestExt;
 use goose_exec::test_utils::operators::filter::FilterOp;
 use goose_exec::test_utils::operators::project::ProjectOp;
-use goose_exec::test_utils::primitives::fused_filter_project::ChainStep;
-use goose_exec::test_utils::primitives::fused_filter_project::FusedChainHarness;
+use goose_exec::test_utils::primitives::tile::ChainStep;
+use goose_exec::test_utils::primitives::tile::TileHarness;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
@@ -37,6 +37,7 @@ use goose_ir::col;
 use goose_ir::lit;
 use goose_ir::scalar_fn;
 use goose_test_kit::fixtures::batches_to_rows;
+use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
@@ -227,7 +228,7 @@ fn filter_filter_chain_matches_unfused_and_preserves_metrics() {
         let unfused_steps = make_steps();
         let expected = run_unfused(&unfused_steps, batch.clone());
 
-        let fused = FusedChainHarness::try_compile(schema.clone(), make_steps(), host.clone())
+        let fused = TileHarness::try_compile(schema.clone(), make_steps(), host.clone())
             .expect("Filter -> Filter must fuse");
         let actual = fused.process(batch).unwrap();
 
@@ -291,7 +292,7 @@ fn project_filter_chain_keeps_computed_values_in_registers() {
         let unfused_steps = make_steps(pred.clone());
         let expected = run_unfused(&unfused_steps, batch.clone());
 
-        let fused = FusedChainHarness::try_compile(schema.clone(), make_steps(pred), host.clone())
+        let fused = TileHarness::try_compile(schema.clone(), make_steps(pred), host.clone())
             .expect("Project -> Filter must fuse");
         let actual = fused.process(batch).unwrap();
 
@@ -344,9 +345,8 @@ fn project_project_chain_handles_passthrough_constants_and_try_capture() {
     let batch = make_base_batch(140);
     let unfused_const = make_const_steps();
     let expected_const = run_unfused(&unfused_const, batch.clone());
-    let fused_const =
-        FusedChainHarness::try_compile(schema.clone(), make_const_steps(), host.clone())
-            .expect("pure pass-through Project -> Project must fuse");
+    let fused_const = TileHarness::try_compile(schema.clone(), make_const_steps(), host.clone())
+        .expect("pure pass-through Project -> Project must fuse");
     assert_eq!(
         fused_const.program_stats().0,
         0,
@@ -410,7 +410,7 @@ fn project_project_chain_handles_passthrough_constants_and_try_capture() {
     for input in variants {
         let unfused_steps = make_try_steps();
         let expected = run_unfused(&unfused_steps, input.clone());
-        let fused = FusedChainHarness::try_compile(schema.clone(), make_try_steps(), host.clone())
+        let fused = TileHarness::try_compile(schema.clone(), make_try_steps(), host.clone())
             .expect("Project -> Project(TRY) must fuse");
         let actual = fused.process(input).unwrap();
         assert_rows_eq(actual, expected);
@@ -495,7 +495,7 @@ fn interleaved_four_step_chain_preserves_semantics_profile_and_memory() {
     let expected = run_unfused(&unfused_steps, batch.clone());
 
     let pool = MemoryPool::new(8 << 20);
-    let fused = FusedChainHarness::try_compile(schema.clone(), make_steps(), host)
+    let fused = TileHarness::try_compile(schema.clone(), make_steps(), host)
         .expect("4-step Filter -> Project -> Filter -> Project must fuse");
     let actual = {
         let _scope = pool.enter_eval_memory_scope();
@@ -534,7 +534,7 @@ fn prefilter_and_dropped_project_errors_still_fire_in_fused_chain() {
     .unwrap();
 
     // Case 1: Project1(x, 100 DIV y) -> Filter1(x > 1000) -> Project2(x)
-    let fused_pfp = FusedChainHarness::try_compile(
+    let fused_pfp = TileHarness::try_compile(
         schema.clone(),
         vec![
             ChainStep::Project {
@@ -574,7 +574,7 @@ fn prefilter_and_dropped_project_errors_still_fire_in_fused_chain() {
     assert_eq!(err.code, ErrorCode::DivisionByZero);
 
     // Case 2: Project1(x, 100 DIV y) -> Project2(x) (no filters, bad column dropped)
-    let fused_pp = FusedChainHarness::try_compile(
+    let fused_pp = TileHarness::try_compile(
         schema.clone(),
         vec![
             ChainStep::Project {
@@ -603,4 +603,271 @@ fn prefilter_and_dropped_project_errors_still_fire_in_fused_chain() {
         .process(batch)
         .expect_err("dropped fallible column in Project1 must still fire");
     assert_eq!(err.code, ErrorCode::DivisionByZero);
+}
+
+#[test]
+fn live_tile_storage_is_bounded_by_expression_width() {
+    let host = GlobalContext::isolated().build();
+    let _guard = host.enter();
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true)]));
+    for depth in [8, 64, 320] {
+        let steps = (0..depth)
+            .map(|_| ChainStep::Project {
+                op: ProjectOp::new_compiled(
+                    vec![binary(col("x"), BinaryOp::Add, lit(1_i64))],
+                    &schema,
+                    schema.clone(),
+                    OperatorMetrics::new_arc(),
+                ),
+                name: "Project".into(),
+            })
+            .collect();
+        let program = TileHarness::try_compile(schema.clone(), steps, host.clone()).unwrap();
+        // Each addition needs only the input, a shared constant and a distinct destination.
+        let (_, registers) = program.program_stats();
+        assert!(
+            registers <= 3,
+            "{depth} additions retained {registers} registers"
+        );
+        for n in [1, 63, 64, 65, 257] {
+            let values: Vec<_> = (0..n)
+                .map(|i| {
+                    if i % 7 == 0 {
+                        ScalarValue::Null(DataType::Int64)
+                    } else {
+                        ScalarValue::Int64(i)
+                    }
+                })
+                .collect();
+            let batch = RowVector::new(
+                schema.clone(),
+                vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
+            )
+            .unwrap();
+            let output = program.process(batch).unwrap().unwrap();
+            for (i, row) in batches_to_rows(&[output]).iter().enumerate() {
+                let expected = if i % 7 == 0 {
+                    ScalarValue::Null(DataType::Int64)
+                } else {
+                    ScalarValue::Int64(i as i64 + depth)
+                };
+                assert_eq!(row, &[expected]);
+            }
+        }
+    }
+}
+
+#[test]
+fn compressed_tiles_rebind_live_reads_and_faults_to_original_rows() {
+    use ScalarValue::Int64;
+    let host = GlobalContext::isolated().build();
+    let _guard = host.enter();
+    let schema = Arc::new(Schema::from_fields([
+        Field::new("id", DataType::Int64, false),
+        Field::new("k", DataType::Int64, false),
+    ]));
+    let output = Arc::new(Schema::from_fields([
+        Field::new("k", DataType::Int64, false),
+        Field::new("sum", DataType::Int64, false),
+        Field::new("ratio", DataType::Int64, false),
+    ]));
+    let program = |fault_at: i64| {
+        let steps = vec![
+            ChainStep::Filter {
+                op: FilterOp::new_compiled(
+                    binary(col("k"), BinaryOp::Gt, lit(0_i64)),
+                    &schema,
+                    0.5,
+                    OperatorMetrics::new_arc(),
+                ),
+                name: "Filter".into(),
+            },
+            ChainStep::Project {
+                op: ProjectOp::new_compiled(
+                    vec![
+                        col("k"),
+                        col("k") + col("id"),
+                        binary(lit(357_i64), BinaryOp::IntDiv, col("id") - lit(fault_at)),
+                    ],
+                    &schema,
+                    output.clone(),
+                    OperatorMetrics::new_arc(),
+                ),
+                name: "Project".into(),
+            },
+        ];
+        TileHarness::try_compile(schema.clone(), steps, host.clone()).unwrap()
+    };
+    let run = program(1);
+    let key = |i: usize| {
+        if i.is_multiple_of(7) || (i / 64) % 17 == 13 {
+            (i % 3) as i64 + 1
+        } else {
+            0
+        }
+    };
+    for n in [65, 513, 959, 1931, 67] {
+        let ids: Vec<_> = (0..n).map(|i| Int64(i as i64)).collect();
+        for dict in [false, true] {
+            let keys = if dict {
+                Vector::from_dictionary(
+                    AlignedBuffer::from_fn(n, |i| key(i) as u32),
+                    Vector::from_scalars(
+                        &DataType::Int64,
+                        &[Int64(0), Int64(1), Int64(2), Int64(3)],
+                    )
+                    .unwrap(),
+                    None,
+                )
+                .unwrap()
+            } else {
+                let values: Vec<_> = (0..n).map(|i| Int64(key(i))).collect();
+                Vector::from_scalars(&DataType::Int64, &values).unwrap()
+            };
+            let batch = RowVector::new(
+                schema.clone(),
+                vec![Vector::from_scalars(&DataType::Int64, &ids).unwrap(), keys],
+            )
+            .unwrap();
+            for stride in [1, 2, 5] {
+                let active: Vec<_> = (0..n).map(|i| i % stride == 0).collect();
+                let selected = batch
+                    .clone()
+                    .with_selection(SelectivityVector::from_bitmap(Bitmap::from_bools(&active)));
+                let rows: Vec<_> = (0..n).filter(|&i| active[i] && key(i) > 0).collect();
+                let expected: Vec<_> = rows
+                    .iter()
+                    .map(|&i| {
+                        let id = i as i64;
+                        vec![Int64(key(i)), Int64(key(i) + id), Int64(357 / (id - 1))]
+                    })
+                    .collect();
+                let out = run.process(selected.clone()).unwrap().unwrap();
+                assert_eq!(batches_to_rows(std::slice::from_ref(&out)), expected);
+                if dict {
+                    let (Vector::Dictionary(before), Vector::Dictionary(after)) =
+                        (&batch.columns[1], &out.columns[0])
+                    else {
+                        panic!("lost dictionary on pass-through")
+                    };
+                    assert!(Arc::ptr_eq(&before.values, &after.values));
+                }
+                let last = *rows.last().unwrap() as i64;
+                let err = program(last).process(selected).unwrap_err();
+                assert_eq!(err.code, ErrorCode::DivisionByZero);
+            }
+        }
+    }
+}
+
+#[test]
+fn integer_predicate_masks_cover_the_sign_boundary_and_nulls() {
+    use ScalarValue::Boolean;
+    let host = GlobalContext::isolated().build();
+    let _guard = host.enter();
+    let words = [0, 1, i64::MAX as u64, 1 << 63, u64::MAX - 1, u64::MAX];
+    let ops = [
+        BinaryOp::Eq,
+        BinaryOp::NotEq,
+        BinaryOp::Lt,
+        BinaryOp::LtEq,
+        BinaryOp::Gt,
+        BinaryOp::GtEq,
+    ];
+    for ty in [DataType::Int64, DataType::UInt64] {
+        let schema = Arc::new(Schema::from_fields([
+            Field::nullable("a", ty.clone()),
+            Field::nullable("b", ty.clone()),
+        ]));
+        let output = Schema::new(
+            (0..ops.len())
+                .map(|i| Field::nullable(format!("p{i}"), DataType::Boolean))
+                .collect(),
+        );
+        let program = TileHarness::try_compile(
+            schema.clone(),
+            vec![ChainStep::Project {
+                op: ProjectOp::new_compiled(
+                    ops.into_iter()
+                        .map(|op| binary(col("a"), op, col("b")))
+                        .collect(),
+                    &schema,
+                    Arc::new(output),
+                    OperatorMetrics::new_arc(),
+                ),
+                name: "Comparisons".into(),
+            }],
+            host.clone(),
+        )
+        .unwrap();
+        let encode = |value| {
+            if ty == DataType::UInt64 {
+                ScalarValue::UInt64(value)
+            } else {
+                ScalarValue::Int64(value as i64)
+            }
+        };
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..259 {
+            let a = words[i % 6];
+            let b = words[(i / 6) % 6];
+            let nullable = i % 11 == 0;
+            left.push(if nullable {
+                ScalarValue::Null(ty.clone())
+            } else {
+                encode(a)
+            });
+            right.push(encode(b));
+            let ord = if ty == DataType::UInt64 {
+                a.cmp(&b)
+            } else {
+                (a as i64).cmp(&(b as i64))
+            };
+            expected.push(if nullable {
+                vec![ScalarValue::Null(DataType::Boolean); 6]
+            } else {
+                vec![
+                    Boolean(ord.is_eq()),
+                    Boolean(!ord.is_eq()),
+                    Boolean(ord.is_lt()),
+                    Boolean(ord.is_le()),
+                    Boolean(ord.is_gt()),
+                    Boolean(ord.is_ge()),
+                ]
+            });
+        }
+        let input = RowVector::new(
+            schema,
+            vec![
+                Vector::from_scalars(&ty, &left).unwrap(),
+                Vector::from_scalars(&ty, &right).unwrap(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            batches_to_rows(&[program.process(input.clone()).unwrap().unwrap()]),
+            expected
+        );
+        for (op, word) in ops.into_iter().zip(words) {
+            let make = || {
+                vec![ChainStep::Filter {
+                    op: FilterOp::new_compiled(
+                        binary(col("a"), op, Expr::Literal(encode(word))),
+                        &input.schema,
+                        0.75,
+                        OperatorMetrics::new_arc(),
+                    ),
+                    name: "Immediate".into(),
+                }]
+            };
+            let mask =
+                TileHarness::try_compile(input.schema.clone(), make(), host.clone()).unwrap();
+            assert_rows_eq(
+                mask.process(input.clone()).unwrap(),
+                run_unfused(&make(), input.clone()),
+            );
+        }
+    }
 }

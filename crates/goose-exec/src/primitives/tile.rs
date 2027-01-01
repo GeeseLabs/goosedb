@@ -1,0 +1,174 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Stage-local programs for streaming steps. Read [compiler] for lowering,
+//! [runner] for the morsel lifetime and [materialize] for the output boundary.
+//! Expression ranges share the lane interpreter and its checked input contract.
+
+mod compiler;
+mod materialize;
+mod runner;
+pub(super) mod source;
+
+use std::sync::Arc;
+
+pub(crate) use compiler::TileCompiler;
+pub(crate) use compiler::step_output_schema;
+use goose_ir::GlobalContext;
+use goose_ir::Schema;
+
+use crate::engine::steps::StreamStep;
+use crate::engine::steps::step_profile_node;
+use crate::metrics::ExecutionProfileNode;
+use crate::metrics::OperatorMetrics;
+use crate::primitives::lane_ir::allocation::PhysReg;
+use crate::primitives::lane_ir::allocation::ResidualLoad;
+use crate::primitives::lane_ir::operators::LaneProjection;
+
+/// All instructions in a block preserve lane identity. Mask changes are
+/// monotone between steps, even when a scalar expression nests mask scopes.
+#[derive(Debug)]
+enum TileInst {
+    Evaluate {
+        start: usize,
+        end: usize,
+    },
+    EvalRuntimeFilter {
+        step: usize,
+        slots: Box<[Option<usize>]>,
+    },
+    AssignRowNumber {
+        step: usize,
+        dst: PhysReg,
+    },
+    TruncateActivePrefix {
+        step: usize,
+    },
+    CountActive {
+        step: usize,
+    },
+}
+
+#[derive(Default)]
+struct TileBlock {
+    insts: Vec<TileInst>,
+}
+
+/// The only values live across this connector are source row handles.
+/// Base columns are read on demand in the consumer's row domain.
+struct Compress {
+    min_fill: usize,
+    residuals: Box<[ResidualLoad]>,
+    consumer: TileBlock,
+}
+
+pub struct TileProgram {
+    entry: TileBlock,
+    compress: Option<Compress>,
+    projection: LaneProjection,
+    wide: usize,
+    extra_masks: usize,
+    dict_prefix: Option<usize>,
+    compaction_threshold: f64,
+    output_schema: Arc<Schema>,
+    steps: Box<[StreamStep]>,
+    host: Option<Arc<GlobalContext>>,
+}
+
+impl TileProgram {
+    pub(crate) fn input_metrics(&self) -> &OperatorMetrics {
+        self.steps[0].profile_label().1
+    }
+
+    pub(crate) fn metrics(&self) -> &OperatorMetrics {
+        self.steps
+            .last()
+            .expect("non-empty tile program")
+            .profile_label()
+            .1
+    }
+
+    pub(crate) fn has_row_numbers(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|s| matches!(s, StreamStep::RowNumbers { .. }))
+    }
+
+    fn changes_cardinality(&self) -> bool {
+        self.steps.iter().any(|s| {
+            matches!(
+                s,
+                StreamStep::Filter { .. }
+                    | StreamStep::RuntimeFilter { .. }
+                    | StreamStep::Limit { .. }
+            )
+        })
+    }
+
+    pub(crate) fn has_limit(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|s| matches!(s, StreamStep::Limit { .. }))
+    }
+
+    pub(crate) fn exhausted(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|s| matches!(s, StreamStep::Limit { op, .. } if op.is_exhausted()))
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn program_stats(&self) -> (usize, usize) {
+        (
+            self.projection.program.insts.len(),
+            self.projection.program.num_regs(),
+        )
+    }
+
+    pub(crate) fn profile_node(&self, child: ExecutionProfileNode) -> ExecutionProfileNode {
+        self.steps
+            .iter()
+            .fold(child, |child, step| step_profile_node(step, child))
+    }
+
+    fn record(&self, mut input: u64, counts: &[u64], wall_ns: u64, avg_bytes: Option<u64>) {
+        for (i, step) in self.steps.iter().enumerate() {
+            let metrics = step.profile_label().1;
+            let output = match step {
+                StreamStep::Filter { .. }
+                | StreamStep::Limit { .. }
+                | StreamStep::RuntimeFilter { .. } => counts[i],
+                _ => input,
+            };
+            metrics.add_rows_in(input);
+            metrics.add_batches_in(1);
+            if output != 0 {
+                metrics.add_rows_out(output);
+                metrics.add_batches_out(1);
+            }
+            if let Some(width) = avg_bytes
+                && i + 1 < self.steps.len()
+            {
+                let bytes = width.saturating_mul(output);
+                metrics.add_output_bytes(bytes);
+                self.steps[i + 1].profile_label().1.add_bytes_in(bytes);
+            }
+            if output == 0 || i + 1 == self.steps.len() {
+                metrics.add_wall_ns(wall_ns);
+                break;
+            }
+            input = output;
+        }
+    }
+}

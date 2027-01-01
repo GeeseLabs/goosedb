@@ -12,9 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Single-column `O(|dict|)` dictionary-preserving projection helpers for [`LaneProjection`],
-//! supporting both single-output and split multi-output projections without flattening
-//! dictionary-encoded inputs.
+//! Compile independent dictionary outputs and evaluate their value domains.
 
 use std::sync::Arc;
 
@@ -57,123 +55,67 @@ struct SingleColDictOutput {
 /// Optional split plan for multi-output projections containing one or more single-column
 /// dictionary-eligible outputs alongside other outputs (e.g. `[UPPER(dict_col), a + b]`).
 #[derive(Clone, Debug)]
-pub(in crate::primitives::lane_ir) struct DictOutputSplit {
+pub(in crate::primitives::lane_ir) struct DictionaryOutputs {
     dict_outputs: Vec<SingleColDictOutput>,
     remainder: Option<(Vec<usize>, Box<LaneProjection>)>,
     has_fallible_rem: bool,
     fallible_dict_count: usize,
 }
 
-fn record_slot(only_col: &mut Option<usize>, slot: usize) -> bool {
-    match *only_col {
-        None => {
-            *only_col = Some(slot);
-            true
-        }
-        Some(prev) => prev == slot,
-    }
+/// Bind a dictionary's checked value domain once. Only codes reachable
+/// from active rows can participate in a fallible expression. Outer NULLs
+/// have their own semantics and must never be used as array indices.
+pub(super) struct DictionaryDomain {
+    pub batch: RowVector,
+    pub active: Option<SelectivityVector>,
+    validity: Option<Bitmap>,
+    _codes: Option<EvalScratchGuard>,
 }
 
-fn record_subblock(only_col: &mut Option<usize>, sub: &DagBlock) -> bool {
-    if sub.has_volatile() {
-        return false;
+impl DictionaryDomain {
+    pub fn bind(
+        schema: &Arc<Schema>,
+        col: usize,
+        dict: &DictionaryVector,
+        selection: Option<&SelectivityVector>,
+        infallible: bool,
+    ) -> exn::Result<Self, ExecError> {
+        let mask = selection
+            .filter(|s| !s.is_all_selected())
+            .and_then(SelectivityVector::bitmap);
+        let mut codes = EvalScratchGuard::default();
+        let (validity, active) = if mask.is_none() && infallible {
+            (dict.nulls.clone(), None)
+        } else {
+            codes
+                .try_reserve_total(bitmap_bytes(dict.values.len()))
+                .map_err(ExecError::from_vector)?;
+            let (validity, used) = dict.active_codes(mask);
+            (
+                validity,
+                (!used.all_set()).then(|| SelectivityVector::from_bitmap(used)),
+            )
+        };
+        Ok(Self {
+            batch: synthetic_single_col_batch(schema, col, dict.values.to_vector())?,
+            // The temporary code bitmap is gone for an all-selected
+            // domain. Release its charge before allocating the outputs.
+            _codes: active.is_some().then_some(codes),
+            active,
+            validity,
+        })
     }
-    for &slot in &sub.used_slots {
-        if !record_slot(only_col, slot) {
-            return false;
-        }
-    }
-    true
-}
 
-fn collect_node_cols(
-    block: &DagBlock,
-    id: usize,
-    visited: &mut [bool],
-    only_col: &mut Option<usize>,
-) -> bool {
-    if visited[id] {
-        return true;
+    fn into_validity(self) -> Option<Bitmap> {
+        self.validity
     }
-    visited[id] = true;
-    let node = &block.nodes[id];
-    match node.op.as_ref() {
-        Op::Column(slot) => {
-            if !record_slot(only_col, *slot) {
-                return false;
-            }
-        }
-        Op::AdjustedDecimalProduct(adj) => {
-            if !record_slot(only_col, adj.slot) {
-                return false;
-            }
-        }
-        Op::ShortPrefixIn(matcher, sub) => {
-            if !record_slot(only_col, matcher.slot) || !record_subblock(only_col, sub) {
-                return false;
-            }
-        }
-        Op::Guard(_, sub) | Op::Try(sub) => {
-            if !record_subblock(only_col, sub) {
-                return false;
-            }
-        }
-        Op::Coalesce(blocks) => {
-            for sub in blocks {
-                if !record_subblock(only_col, sub) {
-                    return false;
-                }
-            }
-        }
-        Op::Case {
-            operand,
-            branches,
-            otherwise,
-            ..
-        } => {
-            let blocks = operand
-                .iter()
-                .chain(branches.iter().flat_map(|(w, t)| [w, t]))
-                .chain(otherwise.iter());
-            for sub in blocks {
-                if !record_subblock(only_col, sub) {
-                    return false;
-                }
-            }
-        }
-        Op::ScalarFn(entry) => {
-            if !entry.func.is_deterministic() {
-                return false;
-            }
-        }
-        Op::Literal(_)
-        | Op::Unary(_)
-        | Op::Binary(_)
-        | Op::Cast(_)
-        | Op::IsNull(_)
-        | Op::NullIfValidity(_)
-        | Op::Between { .. }
-        | Op::VariantFieldPath(_, _)
-        | Op::InList(_)
-        | Op::LiteralIn(_)
-        | Op::CompiledLike(_)
-        | Op::CompiledRegex(_) => {}
-    }
-    for &input in &node.inputs {
-        if !collect_node_cols(block, input, visited, only_col) {
-            return false;
-        }
-    }
-    true
-}
 
-fn single_col_for_node(block: &DagBlock, id: usize) -> Option<usize> {
-    let mut visited = vec![false; block.nodes.len()];
-    let mut only_col = None;
-    if collect_node_cols(block, id, &mut visited, &mut only_col) {
-        only_col
-    } else {
-        None
+    pub fn null_row(schema: &Arc<Schema>, col: usize) -> exn::Result<RowVector, ExecError> {
+        synthetic_single_col_batch(
+            schema,
+            col,
+            Vector::new_null(schema.field(col).data_type.clone(), 1),
+        )
     }
 }
 
@@ -222,7 +164,7 @@ fn compile_subset_projection(
     )))
 }
 
-impl DictOutputSplit {
+impl DictionaryOutputs {
     /// Builds a split dictionary projection when a multi-output projection has at least one
     /// single-column output that can preserve dictionary encoding. Fallible dictionary outputs
     /// are only accepted at runtime when their `O(|dict|)` evaluation succeeds with zero SQL
@@ -245,14 +187,13 @@ impl DictOutputSplit {
             lane_node_specs.iter().enumerate()
         {
             if inactive_val.is_none()
-                && let Some(col_idx) = single_col_for_node(block, *node_id)
                 && let Some(proj) = compile_subset_projection(
                     bound,
                     block,
                     Arc::clone(input_schema),
                     &[(*node_id, out_dt.clone(), *infallible)],
                 )
-                && proj.single_col == Some(col_idx)
+                && let Some(col_idx) = proj.single_col
             {
                 dict_outputs.push(SingleColDictOutput {
                     lane_idx,
@@ -330,124 +271,53 @@ impl DictOutputSplit {
             }
         };
 
-        // Count how many fallible outputs will NOT run via `try_eval_dictionary_vec` on this
-        // batch. At most one non-dictionary fallible unit (`remainder` OR a single flat fallible
-        // split output) may remain after Phase 1; if two or more fallible units would run outside
-        // `try_eval_dictionary_vec`, fall back immediately to lockstep tile evaluation.
-        let mut flat_fallible_idx: Option<usize> = None;
-        let mut flat_fallible_count = 0usize;
-        for (i, d) in self.dict_outputs.iter().enumerate() {
-            if !d.infallible && is_qualifying_dict(d.col_idx).is_none() {
-                flat_fallible_idx = Some(i);
-                flat_fallible_count += 1;
-            }
-        }
-        if (self.has_fallible_rem && flat_fallible_count >= 1) || flat_fallible_count >= 2 {
-            return None;
-        }
-
-        let eval_mark = goose_vector::eval_memory::held_bytes();
-        let rollback = |lane_vecs: Vec<Option<Vector>>| {
-            drop(lane_vecs);
-            let delta = goose_vector::eval_memory::held_bytes().saturating_sub(eval_mark);
-            if delta != 0 {
-                goose_vector::eval_memory::release_eval_bytes(delta);
-            }
-        };
-
-        let mut lane_vecs: Vec<Option<Vector>> = vec![None; parent.lane_outputs.len()];
-
-        // Phase 1: Prove zero SQL errors on every qualifying-dictionary fallible output in
-        // `O(|dict|)` time. Any SQL error or non-null-preserving fallback returns `None` here
-        // when another fallible output exists so the parent re-runs all outputs in lockstep tile
-        // order without distorting error precedence.
-        for (i, d) in self.dict_outputs.iter().enumerate() {
-            if d.infallible || flat_fallible_idx == Some(i) {
-                continue;
-            }
-            let dict = is_qualifying_dict(d.col_idx).expect("qualifying dict checked above");
-            match d
-                .proj
-                .try_eval_dictionary_vec(batch, d.col_idx, dict, partial_mask)
-            {
-                Some(Ok(vec)) => {
-                    lane_vecs[d.lane_idx] = Some(vec);
-                }
-                Some(Err(err)) => {
-                    rollback(lane_vecs);
-                    return Some(Err(err));
-                }
-                None if multiple_fallible => {
-                    rollback(lane_vecs);
-                    return None;
-                }
-                None => match d
-                    .proj
-                    .eval_resolved(batch, active, preserve_dictionaries, true)
+        // Each speculative result owns its charge until every fallible
+        // dictionary expression has succeeded. Replay in original tile order
+        // if two fallible expressions would both need row evaluation.
+        let mark = goose_vector::eval_memory::held_bytes();
+        let mut lane_vecs = vec![None; parent.lane_outputs.len()];
+        let mut row_fallback = None;
+        let attempt = (|| {
+            for d in self.dict_outputs.iter().filter(|d| !d.infallible) {
+                if let Some(dict) = is_qualifying_dict(d.col_idx)
+                    && let Some(result) =
+                        d.proj
+                            .try_eval_dictionary_vec(batch, d.col_idx, dict, partial_mask)
                 {
-                    Ok(mut cols) => {
-                        lane_vecs[d.lane_idx] = Some(cols.pop().expect("single dict output"));
-                    }
-                    Err(err) => {
-                        rollback(lane_vecs);
-                        return Some(Err(err));
-                    }
-                },
-            }
-        }
-
-        // Phase 2: Evaluate the sole remaining fallible unit (either `remainder` in lockstep, or
-        // the single flat fallible split output when `remainder` is infallible/empty). Every
-        // other fallible output already proved zero SQL errors across all active rows.
-        if let Some(i) = flat_fallible_idx {
-            let d = &self.dict_outputs[i];
-            match d
-                .proj
-                .eval_resolved(batch, active, preserve_dictionaries, true)
-            {
-                Ok(mut cols) => {
-                    lane_vecs[d.lane_idx] = Some(cols.pop().expect("single dict output"));
-                }
-                Err(err) => {
-                    rollback(lane_vecs);
-                    return Some(Err(err));
+                    lane_vecs[d.lane_idx] = Some(result?);
+                } else if multiple_fallible && (self.has_fallible_rem || row_fallback.is_some()) {
+                    return Ok(false);
+                } else {
+                    row_fallback = Some(d);
                 }
             }
-        }
-        if let Some((rem_indices, rem_proj)) = &self.remainder {
-            let rem_cols = match rem_proj.eval_resolved(batch, active, preserve_dictionaries, true)
-            {
-                Ok(cols) => cols,
-                Err(err) => {
-                    rollback(lane_vecs);
-                    return Some(Err(err));
-                }
-            };
-            for (&lane_idx, vec) in rem_indices.iter().zip(rem_cols) {
-                lane_vecs[lane_idx] = Some(vec);
+            if let Some(d) = row_fallback {
+                lane_vecs[d.lane_idx] = d
+                    .proj
+                    .eval_resolved(batch, active, preserve_dictionaries, true)?
+                    .pop();
             }
-        }
-
-        // Phase 3: Evaluate infallible single-column dictionary outputs last.
-        for d in self.dict_outputs.iter().filter(|d| d.infallible) {
-            let res = if let Some(dict) = is_qualifying_dict(d.col_idx)
-                && let Some(res) =
-                    d.proj
-                        .try_eval_dictionary_vec(batch, d.col_idx, dict, partial_mask)
-            {
-                res
-            } else {
-                d.proj
-                    .eval_resolved(batch, active, preserve_dictionaries, true)
-                    .map(|mut cols| cols.pop().expect("single dict output"))
-            };
-            match res {
-                Ok(vec) => lane_vecs[d.lane_idx] = Some(vec),
-                Err(err) => {
-                    rollback(lane_vecs);
-                    return Some(Err(err));
+            if let Some((indices, proj)) = &self.remainder {
+                let cols = proj.eval_resolved(batch, active, preserve_dictionaries, true)?;
+                for (&idx, col) in indices.iter().zip(cols) {
+                    lane_vecs[idx] = Some(col);
                 }
             }
+            for d in self.dict_outputs.iter().filter(|d| d.infallible) {
+                lane_vecs[d.lane_idx] = d
+                    .proj
+                    .eval_resolved(batch, active, preserve_dictionaries, true)?
+                    .pop();
+            }
+            Ok(true)
+        })();
+        if !matches!(attempt, Ok(true)) {
+            drop(lane_vecs);
+            let bytes = goose_vector::eval_memory::held_bytes().saturating_sub(mark);
+            if bytes != 0 {
+                goose_vector::eval_memory::release_eval_bytes(bytes);
+            }
+            return attempt.err().map(Err);
         }
 
         let resolved: Vec<Vector> = lane_vecs
@@ -457,7 +327,7 @@ impl DictOutputSplit {
         match parent.assemble_vectors(num_rows, batch, None, inactive_bm, resolved) {
             Ok(cols) => Some(Ok(cols)),
             Err(err) => {
-                let delta = goose_vector::eval_memory::held_bytes().saturating_sub(eval_mark);
+                let delta = goose_vector::eval_memory::held_bytes().saturating_sub(mark);
                 if delta != 0 {
                     goose_vector::eval_memory::release_eval_bytes(delta);
                 }
@@ -494,15 +364,10 @@ impl LaneProjection {
         let active_bm = partial_mask.and_then(SelectivityVector::bitmap);
 
         if dict.nulls.is_some() {
-            let null_col = Vector::new_null(
-                self.program.input_schema.field(col_idx).data_type.clone(),
-                1,
-            );
-            let null_batch =
-                match synthetic_single_col_batch(&self.program.input_schema, col_idx, null_col) {
-                    Ok(b) => b,
-                    Err(e) => return Some(Err(e)),
-                };
+            let null_batch = match DictionaryDomain::null_row(&self.program.input_schema, col_idx) {
+                Ok(b) => b,
+                Err(e) => return Some(Err(e)),
+            };
             match self.eval_temp_scalars(&null_batch) {
                 Ok(v) if v[0].is_null() => {}
                 Ok(_) => return None,
@@ -518,45 +383,28 @@ impl LaneProjection {
         {
             return Some(Err(ExecError::from_vector(err)));
         }
-        let mut used_guard = EvalScratchGuard::default();
-        let (out_nulls, used_sel) = if active_bm.is_none() && self.all_infallible {
-            (dict.nulls.clone(), None)
-        } else {
-            if let Err(err) = used_guard.try_reserve_total(bitmap_bytes(dict_len)) {
-                return Some(Err(ExecError::from_vector(err)));
-            }
-            let (out_nulls, used_codes) = dict.active_codes(active_bm);
-            let used_sel =
-                (!used_codes.all_set()).then(|| SelectivityVector::from_bitmap(used_codes));
-            if used_sel.is_none() {
-                used_guard = EvalScratchGuard::default();
-            }
-            (out_nulls, used_sel)
-        };
-        let dict_batch = match synthetic_single_col_batch(
+        let domain = match DictionaryDomain::bind(
             &self.program.input_schema,
             col_idx,
-            dict.values.to_vector(),
+            dict,
+            partial_mask,
+            self.all_infallible,
         ) {
-            Ok(b) => b,
-            Err(e) => return Some(Err(e)),
+            Ok(domain) => domain,
+            Err(err) => return Some(Err(err)),
         };
-        let mats = match self.eval_tiles_mats(&dict_batch, used_sel.as_ref(), true) {
+        let mut mats = match self.eval_tiles_mats(&domain.batch, domain.active.as_ref(), true) {
             Ok(m) => m,
             Err(err) if !is_non_sql_abort(err.code) => return None,
             Err(err) => return Some(Err(err)),
         };
-        drop(used_sel);
-        drop(used_guard);
-
-        let mut dict_vecs = Vec::with_capacity(mats.len());
-        for (spec, mat) in self.lane_outputs.iter().zip(mats) {
-            match mat.into_vector_with_inactive(dict_len, &spec.data_type, None) {
-                Ok(v) => dict_vecs.push(v),
+        let out_nulls = domain.into_validity();
+        let mat = mats.pop().expect("single lane output");
+        let out_entries =
+            match mat.into_vector_with_inactive(dict_len, &self.lane_outputs[0].data_type, None) {
+                Ok(v) => v,
                 Err(err) => return Some(Err(err)),
-            }
-        }
-        let out_entries = dict_vecs.pop().expect("single lane output");
+            };
         let projected = if let Vector::Constant(cv) = &out_entries {
             if cv.value().is_null() {
                 Vector::new_null(self.lane_outputs[0].data_type.clone(), num_rows)

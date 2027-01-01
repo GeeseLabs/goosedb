@@ -20,14 +20,15 @@
 //! is carried as a 64-bit validity bitmask per SSA register and runtime arithmetic/cast
 //! errors are recorded into a 64-byte-aligned `err_bits` bitmap for host inspection.
 
-pub(crate) mod dict_project;
+pub(crate) mod allocation;
+pub(crate) mod dictionary;
 pub(crate) mod eval;
-pub(crate) mod filter_eval;
 pub(crate) mod host_call;
 pub(crate) mod load;
 pub(crate) mod lower;
 pub(crate) mod materializer;
 pub(crate) mod operators;
+pub(crate) mod predicate;
 pub(crate) mod vec_materializer;
 
 use std::sync::Arc;
@@ -37,7 +38,6 @@ pub(crate) use eval::eval_tile_masked_with_bounds;
 pub(crate) use eval::eval_tile_masked_with_host;
 #[cfg(feature = "test-utils")]
 pub use eval::run_program_batch;
-pub(crate) use filter_eval::LaneFilterEval;
 use goose_function::FuncRegistry;
 use goose_function::FunctionError;
 use goose_ir::BinaryOp;
@@ -52,6 +52,7 @@ pub use host_call::TileHostEnv;
 pub use host_call::TileVecFile;
 pub use lower::LaneLowerer;
 pub(crate) use operators::LaneProjectEval;
+pub(crate) use predicate::TilePredicate;
 
 use crate::error::ExecError;
 use crate::expr_compile::prepare::BoundSlot;
@@ -383,7 +384,14 @@ pub enum LaneInst {
     },
     /// Apply boolean predicate register `src` to the tile's active mask (`active &= valid & val`).
     /// Subsequent instructions only check errors on surviving active lanes.
-    EmitMask { src: Reg },
+    /// The last conjunct can count survivors before physical register reuse.
+    EmitMask {
+        src: Reg,
+        /// A terminal integer comparison can feed the mask directly without
+        /// materializing a broadcast literal or a boolean destination.
+        compare: Option<(CmpOp, u64, LaneType)>,
+        metric_slot: Option<u16>,
+    },
 
     /// Save the current `active_mask` on the mask stack and narrow it using
     /// register `src` under `mode`, preventing dead branches (`CASE`/`AND`/`OR`/`COALESCE`)
@@ -512,6 +520,15 @@ impl LaneProgram {
         usize::from(slot)
     }
 
+    pub(in crate::primitives) fn constant_inputs(&self, batch: &RowVector) -> bool {
+        let constant = |i| matches!(batch.columns.get(i), Some(Vector::Constant(_)));
+        self.used_cols
+            .iter()
+            .enumerate()
+            .all(|(col, &used)| !used || constant(col))
+            && self.loaded_vec_cols.iter().copied().all(constant)
+    }
+
     pub(crate) fn all_loaded_cols(&self) -> Vec<usize> {
         let mut cols: Vec<usize> = self
             .used_cols
@@ -569,14 +586,17 @@ pub const WIDE_DEC64_BOUND: u64 = u64::MAX;
 
 /// Reusable per-driver scratch register file for 64-lane CPU tile execution
 /// (allocated once per driver, zero allocations per batch/tile).
-pub struct TileRegisterFile {
+#[repr(align(64))]
+pub struct TileFrame {
     pub lo: Vec<[u64; TILE_LANES]>,
     pub hi: Vec<[i64; TILE_LANES]>,
     pub valid: Vec<u64>,
     pub dec64_bound: Vec<u64>,
 }
 
-impl TileRegisterFile {
+pub use TileFrame as TileRegisterFile;
+
+impl TileFrame {
     #[inline(always)]
     pub fn is_dec64(&self, reg: usize) -> bool {
         (self.dec64_bound[reg] as i64) >= 0
@@ -625,10 +645,12 @@ impl TileRegisterFile {
     }
 
     #[inline]
-    pub fn ensure_regs(&mut self, num_regs: usize) {
+    pub(super) fn ensure_layout(&mut self, num_regs: usize, wide: usize) {
+        if self.hi.len() < wide {
+            self.hi.resize(wide, [0i64; TILE_LANES]);
+        }
         if self.lo.len() < num_regs {
             self.lo.resize(num_regs, [0u64; TILE_LANES]);
-            self.hi.resize(num_regs, [0i64; TILE_LANES]);
             self.valid.resize(num_regs, 0);
             self.dec64_bound.resize(num_regs, WIDE_DEC64_BOUND);
         }
@@ -644,6 +666,14 @@ pub(crate) struct TileSlice<'a> {
     pub active_mask: u64,
 }
 
+impl TileSlice<'_> {
+    #[inline]
+    pub(in crate::primitives) fn row_id(&self, lane: usize) -> u32 {
+        let pos = self.base_idx + lane;
+        self.sel.map_or(pos as u32, |rows| rows[pos])
+    }
+}
+
 /// Result of evaluating one 64-lane tile.
 #[derive(Clone, Copy, Debug)]
 pub struct TileOutcome {
@@ -653,11 +683,23 @@ pub struct TileOutcome {
     pub error_mask: u64,
     /// First error kind encountered in this tile (if `error_mask != 0`).
     pub error_kind: KernelErrorKind,
-    // SSA destination and lane when the first fault retained its operands.
+    // A physical slot may have several definitions. Only the instruction
+    // that stopped the tile can read its still-live input operands.
     fault_witness: Option<(Reg, u8)>,
+    fault_pc: Option<u32>,
 }
 
 impl TileOutcome {
+    pub(in crate::primitives) fn overflow(mask: u64) -> Self {
+        Self {
+            active_mask: mask,
+            error_mask: mask,
+            error_kind: KernelErrorKind::Overflow,
+            fault_witness: None,
+            fault_pc: None,
+        }
+    }
+
     /// Recover the ordinary diagnostic for the first live fault, returning exact host callout
     /// errors captured in `vecs` directly when present.
     #[cold]
@@ -694,9 +736,13 @@ impl TileOutcome {
         regs: &TileRegisterFile,
     ) -> Option<exn::Exn<ExecError>> {
         let (failed, lane) = self.fault_witness?;
-        if usize::from(failed.0) >= program.direct_fault_regs {
+        let candidates = if let Some(pc) = self.fault_pc {
+            std::slice::from_ref(program.insts.get(pc as usize)?)
+        } else if usize::from(failed.0) < program.direct_fault_regs {
+            program.insts.as_slice()
+        } else {
             return None;
-        }
+        };
         let expected = match self.error_kind {
             KernelErrorKind::DivisionByZero => ErrorCode::DivisionByZero,
             KernelErrorKind::Overflow
@@ -705,8 +751,8 @@ impl TileOutcome {
             _ => return None,
         };
 
-        // A lowered register has a single definition. Masked branches cannot
-        // overwrite its operands, even if the tile exits at a later EmitMask.
+        // Virtual definitions are immutable. Physical operands are read
+        // immediately before any later instruction can reuse their slots.
         let lane = usize::from(lane);
         let read = |reg: Reg| {
             let i = usize::from(reg.0);
@@ -745,7 +791,7 @@ impl TileOutcome {
             (err.code == expected).then(|| ExecError::from_function(err))
         };
         let cast = |arg: Vector, target| diagnostic(registry.eval_cast(&arg, None, &target));
-        for inst in &program.insts {
+        for inst in candidates {
             let (op, lhs, rhs) = match *inst {
                 LaneInst::Add64 { dst, lhs, rhs, .. } if dst == failed => (BinaryOp::Add, lhs, rhs),
                 LaneInst::Sub64 { dst, lhs, rhs, .. } if dst == failed => (BinaryOp::Sub, lhs, rhs),
