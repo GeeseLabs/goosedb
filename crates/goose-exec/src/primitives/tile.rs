@@ -95,6 +95,7 @@ pub struct TileProgram {
     build_outputs: Vec<(u16, PhysReg)>,
     compress: Option<Compress>,
     projection: LaneProjection,
+    standalone_project: bool,
     wide: usize,
     extra_masks: usize,
     dict_prefix: Option<usize>,

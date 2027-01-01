@@ -701,10 +701,7 @@ impl TileProgram {
         }
         let simple =
             program.insts.is_empty() && !self.changes_cardinality() && !self.has_row_numbers();
-        if simple
-            || (matches!(self.steps(), [StreamStep::Project { .. }])
-                && self.projection.encoded_domain(&batch))
-        {
+        if simple || (self.standalone_project && self.projection.encoded_domain(&batch)) {
             if !program.matches_input(&batch) {
                 return self.unbound(batch, driver, may_rebind);
             }
@@ -877,23 +874,13 @@ impl TileProgram {
         if self.steps().is_empty() {
             return emit(batch);
         }
-        if let Some(bound) = TileCompiler::rebind(self, batch.schema.clone()) {
-            return bound.feed(batch, None, check, |out| {
-                emit(out)?;
-                Ok(ControlFlow::Continue(()))
-            });
-        }
-        let mut driver = Dispatch {
-            check,
-            pairs: None,
-            stopped: false,
-            tiles: 0,
-            sink: TileSink::BatchMaterialize(&mut |_| unreachable!("unbound")),
-        };
-        if let Some(out) = self.unbound(batch, &mut driver, false)? {
+        // The sink's argument range is outside the producer blocks. A
+        // materializing dispatch runs the same prefix without evaluating
+        // that range or compiling a new program for every fallback batch.
+        self.feed(batch, None, check, |out| {
             emit(out)?;
-        }
-        Ok(())
+            Ok(ControlFlow::Continue(()))
+        })
     }
 
     /// Rebind expressions against an unexpected input layout before taking

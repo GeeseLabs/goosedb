@@ -1045,7 +1045,7 @@ fn first_lane_fault_keeps_its_own_operator_and_operands() {
         )
         .unwrap();
         let plan = lane_ir::aggregate_plan(&Arc::new(agg), &schema).unwrap();
-        let (out, error, _) = evaluate(&plan.program, &malformed);
+        let (out, error, _) = evaluate(plan.program(), &malformed);
         assert_eq!(out.error_mask, 1);
         assert!(error.is_none(), "{indices:?}");
     }

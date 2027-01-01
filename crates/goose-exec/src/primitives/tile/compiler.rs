@@ -465,6 +465,7 @@ impl TileCompiler {
             }
         }
         external.extend(row_number_regs.iter().map(|&r| (lowerer.insts_len(), r)));
+        let standalone_project = single.is_some();
         let mut projection = match single {
             Some(projection) => projection,
             None => LaneProjection::from_chain(lowerer, &schema)?,
@@ -522,6 +523,7 @@ impl TileCompiler {
             build_outputs,
             compress,
             projection,
+            standalone_project,
             wide,
             extra_masks: allocation.extra_masks,
             dict_prefix,

@@ -28,7 +28,8 @@ use crate::planner::PhysicalPlan;
 use crate::planner::cardinality::Catalog;
 use crate::planner::filter_lineage::FusedNotInPlan;
 use crate::planner::grouping::lineage::Hop;
-use crate::planner::grouping::lineage::single_integer_inner_plan_keys;
+use crate::planner::grouping::lineage::integer_probe_slot;
+use crate::planner::grouping::lineage::is_single_int_key_type;
 use crate::planner::grouping::lineage::slots;
 use crate::planner::grouping::lineage::trace;
 use crate::planner::properties::join_input_slots;
@@ -71,13 +72,11 @@ pub struct DictColumnPlan {
     pub right_col: usize,
     /// Column slot path `[join_slot, after_step_0, ..., input_slot]`.
     pub route: Vec<usize>,
-    /// Offsets within `steps[join_idx + 1 ..]` whose join tables must be verified unique.
-    pub suffix_join_offsets: Vec<usize>,
     pub estimate: usize,
     pub inline_estimate: usize,
 }
 
-/// Planner-computed dictionary encoding opportunities for one single-integer inner join
+/// Planner-computed dictionary encoding opportunities for one integer-keyed inner join
 /// along a `HashAgg(Single | Partial)` spine.
 #[derive(Debug, Clone)]
 pub struct DictJoinPlan {
@@ -146,15 +145,38 @@ fn collect_dict_spine(mut plan: &PhysicalPlan) -> Vec<SpinePlanStep<'_>> {
     rev
 }
 
+/// A build key must be independent of the encoded UTF-8 field. On later
+/// probes the carried label may not participate in any equality comparison.
+fn integer_join(
+    join_type: JoinType,
+    on: &[(Expr, Expr)],
+    null_equals_null: &[bool],
+    build: &Schema,
+    carried: Option<(&Schema, usize)>,
+) -> bool {
+    join_type == JoinType::Inner
+        && !on.is_empty()
+        && !null_equals_null.iter().any(|&v| v)
+        && on.iter().all(|(probe, key)| {
+            let Some(i) = column_slot(key, build) else {
+                return false;
+            };
+            let ty = &build.field(i).data_type;
+            is_single_int_key_type(ty)
+                && carried.is_none_or(|(schema, slot)| {
+                    integer_probe_slot(probe, schema, ty).is_some_and(|i| i != slot)
+                })
+        })
+}
+
 fn payload_route<'a>(
     suffix: &'a [SpinePlanStep<'a>],
     mut schema: &'a Schema,
     mut slot: usize,
-) -> Option<(Vec<usize>, Vec<usize>, Vec<DictSuffixStep>)> {
+) -> Option<(Vec<usize>, Vec<DictSuffixStep>)> {
     let mut route_slots = vec![slot];
-    let mut suffix_joins = Vec::new();
     let mut suffix_steps = Vec::with_capacity(suffix.len());
-    for (step_idx, step) in suffix.iter().enumerate() {
+    for step in suffix {
         match step {
             SpinePlanStep::Filter(predicate) => {
                 if reads_slot(predicate, schema, slot) {
@@ -183,7 +205,7 @@ fn payload_route<'a>(
                         Some(Hop::Project {
                             exprs,
                             output,
-                            allow_computed: false,
+                            allow_computed: true,
                         })
                     },
                 )?;
@@ -193,6 +215,13 @@ fn payload_route<'a>(
                     .filter(|(_, origin)| **origin == Some(slot));
                 let next = outputs.next()?.0;
                 if outputs.next().is_some() {
+                    return None;
+                }
+                if exprs
+                    .iter()
+                    .enumerate()
+                    .any(|(i, expr)| i != next && reads_slot(expr, schema, slot))
+                {
                     return None;
                 }
                 if column_slot(&goose_ir::col_ref(schema.field(slot)), schema) != Some(slot) {
@@ -225,15 +254,13 @@ fn payload_route<'a>(
                     return None;
                 }
                 let build_schema = right.schema();
-                let (_, probe_key) = single_integer_inner_plan_keys(
+                if !integer_join(
                     *join_type,
                     on,
                     null_equals_null,
-                    schema,
                     &build_schema,
-                )?;
-                let probe_key = probe_key?;
-                if probe_key == slot {
+                    Some((schema, slot)),
+                ) {
                     return None;
                 }
                 let (next_schema, columns) = trace(
@@ -257,7 +284,6 @@ fn payload_route<'a>(
                 if outputs.next().is_some() {
                     return None;
                 }
-                suffix_joins.push(step_idx);
                 suffix_steps.push(DictSuffixStep::HashJoinProbe {
                     probe_schema,
                     output_schema: out_schema.clone(),
@@ -268,7 +294,7 @@ fn payload_route<'a>(
             }
         }
     }
-    Some((route_slots, suffix_joins, suffix_steps))
+    Some((route_slots, suffix_steps))
 }
 
 /// Estimate uses of the payload at its originating hash probe, before later joins.
@@ -325,7 +351,7 @@ fn probe_rows(
     }
 }
 
-/// Formal planning pass: analyzes single-integer inner joins in `input` to identify all Utf8
+/// Formal planning pass: analyzes integer-keyed inner joins in `input` to identify all Utf8
 /// build payload columns eligible for dictionary-encoded grouping and pre-computes catalog
 /// probe-row estimates.
 pub fn plan_dictionary_joins(
@@ -381,15 +407,7 @@ pub fn plan_dictionary_joins(
         };
         let probe_schema = left.schema();
         let build_schema = right.schema();
-        if single_integer_inner_plan_keys(
-            *join_type,
-            on,
-            null_equals_null,
-            &probe_schema,
-            &build_schema,
-        )
-        .is_none()
-        {
+        if !integer_join(*join_type, on, null_equals_null, &build_schema, None) {
             continue;
         }
         let suffix = &spine[step_idx + 1..];
@@ -411,8 +429,7 @@ pub fn plan_dictionary_joins(
             {
                 continue;
             }
-            let Some((route, suffix_join_offsets, steps_desc)) =
-                payload_route(suffix, join_out_schema, join_slot)
+            let Some((route, steps_desc)) = payload_route(suffix, join_out_schema, join_slot)
             else {
                 continue;
             };
@@ -451,7 +468,6 @@ pub fn plan_dictionary_joins(
                 group_slot,
                 right_col,
                 route,
-                suffix_join_offsets,
                 estimate,
                 inline_estimate,
             });
