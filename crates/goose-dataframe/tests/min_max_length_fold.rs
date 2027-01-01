@@ -447,3 +447,277 @@ fn end_to_end_min_max_length_fold_a4_and_a5_parity_and_zero_io() {
         );
     }
 }
+
+#[test]
+fn end_to_end_metadata_agg_fold_count_numeric_and_mixed_parity_and_zero_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("flag", DataType::Boolean, true),
+        Field::new("u64_col", DataType::UInt64, true),
+        Field::new("f64_clean", DataType::Float64, true),
+        Field::new("f64_nan", DataType::Float64, true),
+        Field::new("d32", DataType::Date32, true),
+        Field::new("ts", DataType::TimestampMicros, true),
+        Field::new("dec_narrow", DataType::Decimal(10, 2), true),
+        Field::new("dec_wide", DataType::Decimal(30, 6), true),
+        Field::new("s", DataType::Utf8, true),
+        Field::new("all_null_num", DataType::Int64, true),
+    ]));
+
+    let build_batch = |ids: &[i64], inject_nan: bool| -> RowVector {
+        let n = ids.len();
+        let id_vec = Vector::from_scalars(
+            &DataType::Int64,
+            &ids.iter()
+                .map(|&v| ScalarValue::Int64(v))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let flag_vec = Vector::from_scalars(
+            &DataType::Boolean,
+            &ids.iter()
+                .map(|&v| {
+                    if v % 7 == 0 {
+                        ScalarValue::Null(DataType::Boolean)
+                    } else {
+                        ScalarValue::Boolean(v % 2 == 0)
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let u64_vec = Vector::from_scalars(
+            &DataType::UInt64,
+            &ids.iter()
+                .map(|&v| ScalarValue::UInt64(u64::MAX - (v as u64)))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let f64_clean_vec = Vector::from_scalars(
+            &DataType::Float64,
+            &ids.iter()
+                .map(|&v| {
+                    if v % 9 == 0 {
+                        ScalarValue::Null(DataType::Float64)
+                    } else {
+                        ScalarValue::Float64((v as f64) * 0.5 - 10.0)
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let f64_nan_vec = Vector::from_scalars(
+            &DataType::Float64,
+            &ids.iter()
+                .enumerate()
+                .map(|(i, &v)| {
+                    if inject_nan && i == 0 {
+                        ScalarValue::Float64(f64::NAN)
+                    } else if v % 5 == 0 {
+                        ScalarValue::Null(DataType::Float64)
+                    } else {
+                        ScalarValue::Float64(v as f64)
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let d32_vec = Vector::from_scalars(
+            &DataType::Date32,
+            &ids.iter()
+                .map(|&v| ScalarValue::Date32(19_000 + v as i32))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let ts_vec = Vector::from_scalars(
+            &DataType::TimestampMicros,
+            &ids.iter()
+                .map(|&v| ScalarValue::TimestampMicros(1_700_000_000_000_000 + v * 1_000))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let dec_narrow_vec = Vector::from_scalars(
+            &DataType::Decimal(10, 2),
+            &ids.iter()
+                .map(|&v| ScalarValue::Decimal128(i128::from(v) * 125 - 5_000, 10, 2))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let dec_wide_vec = Vector::from_scalars(
+            &DataType::Decimal(30, 6),
+            &ids.iter()
+                .map(|&v| {
+                    ScalarValue::Decimal128(
+                        i128::from(v) * 1_000_000_000_000_000_000i128 - 500_000_000_000_000_000i128,
+                        30,
+                        6,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let s_vec = Vector::from_scalars(
+            &DataType::Utf8,
+            &ids.iter()
+                .map(|&v| {
+                    if v % 6 == 0 {
+                        ScalarValue::Null(DataType::Utf8)
+                    } else {
+                        ScalarValue::Utf8("x".repeat(((v.abs() % 15) + 1) as usize))
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let all_null_vec = Vector::from_scalars(
+            &DataType::Int64,
+            &vec![ScalarValue::Null(DataType::Int64); n],
+        )
+        .unwrap();
+        RowVector::new(
+            Arc::clone(&schema),
+            vec![
+                id_vec,
+                flag_vec,
+                u64_vec,
+                f64_clean_vec,
+                f64_nan_vec,
+                d32_vec,
+                ts_vec,
+                dec_narrow_vec,
+                dec_wide_vec,
+                s_vec,
+                all_null_vec,
+            ],
+        )
+        .unwrap()
+    };
+
+    let b0 = build_batch(&(0..64).collect::<Vec<_>>(), true);
+    let b1 = build_batch(&(100..164).collect::<Vec<_>>(), false);
+    let f1 = dir.path().join("num_part1.goose");
+    let f2 = dir.path().join("num_part2.goose");
+    let f_empty = dir.path().join("num_empty.goose");
+    write_goose_stripes(&f1, &schema, std::slice::from_ref(&b0));
+    write_goose_stripes(&f2, &schema, std::slice::from_ref(&b1));
+    write_goose_stripes(&f_empty, &schema, &[]);
+
+    let combined = RowVector::concat(Arc::clone(&schema), &[b0, b1]).unwrap();
+    let mem_src = Arc::new(MemoryTableSource::new(
+        "n_mem",
+        (*schema).clone(),
+        vec![combined],
+    ));
+    let empty_mem = Arc::new(MemoryTableSource::new("ne_mem", (*schema).clone(), vec![]));
+    let goose_src = Arc::new(
+        GooseTableSource::open_locations(
+            "n_goose",
+            vec![
+                f1.to_string_lossy().to_string(),
+                f2.to_string_lossy().to_string(),
+            ],
+            goose_io::credentials::StorageCredentials::default(),
+        )
+        .unwrap(),
+    );
+    let empty_goose = Arc::new(
+        GooseFile::open_location(
+            &f_empty.to_string_lossy(),
+            goose_io::credentials::StorageCredentials::default(),
+        )
+        .unwrap()
+        .open_table("ne_goose"),
+    );
+
+    let mut ctx = SessionContext::new();
+    ctx.register_table("n_mem", mem_src as Arc<dyn TableSource>);
+    ctx.register_table("n_goose", Arc::clone(&goose_src) as Arc<dyn TableSource>);
+    ctx.register_table("ne_mem", empty_mem as Arc<dyn TableSource>);
+    ctx.register_table("ne_goose", Arc::clone(&empty_goose) as Arc<dyn TableSource>);
+
+    let folded_queries = [
+        // B1: standalone COUNT(*), COUNT(1), COUNT(col), all-NULL COUNT
+        "SELECT COUNT(*) FROM {t}",
+        "SELECT COUNT(*), COUNT(1), COUNT(s), COUNT(f64_clean), COUNT(f64_nan), COUNT(all_null_num) FROM {t}",
+        // B2: numeric/value MIN/MAX across every exact fixed-width type + all-NULL
+        "SELECT MIN(id), MAX(id), MIN(flag), MAX(flag), MIN(u64_col), MAX(u64_col), \
+                MIN(f64_clean), MAX(f64_clean), MIN(d32), MAX(d32), MIN(ts), MAX(ts), \
+                MIN(dec_narrow), MAX(dec_narrow), MIN(dec_wide), MAX(dec_wide), \
+                MIN(all_null_num), MAX(all_null_num) FROM {t}",
+        // B4: mixed COUNT + length extrema + numeric extrema in one ValuesExec
+        "SELECT COUNT(*), COUNT(s), MIN(LENGTH(s)), MAX(OCTET_LENGTH(s)), \
+                MIN(id), MAX(id), MIN(dec_wide), MAX(f64_clean) FROM {t}",
+        // B3: filtered numeric MIN/MAX and filtered COUNT(*) via partition-bound voting
+        "SELECT MIN(id), MAX(id), COUNT(*) FROM {t} WHERE id >= 100",
+        "SELECT MAX(id), MAX(ts) FROM {t} WHERE id >= 32",
+        "SELECT MIN(f64_clean), MAX(f64_clean), COUNT(f64_clean) FROM {t} WHERE f64_clean IS NOT NULL",
+        // Pruned NaN stripe 0 -> clean stripe 1 folds f64_nan safely!
+        "SELECT MIN(f64_nan), MAX(f64_nan) FROM {t} WHERE id >= 100",
+    ];
+    for tmpl in folded_queries {
+        let g_sql = tmpl.replace("{t}", "n_goose");
+        let m_sql = tmpl.replace("{t}", "n_mem");
+        let explain = explain_text(&mut ctx, &g_sql);
+        assert!(
+            explain.contains("ValuesExec") && !explain.contains("MorselScanExec"),
+            "expected metadata-only ValuesExec fold for `{g_sql}`, got:\n{explain}"
+        );
+        let before = goose_src.scan_metrics().bytes_read;
+        let g_rows = eval_rows(&mut ctx, &g_sql);
+        assert_eq!(
+            goose_src.scan_metrics().bytes_read - before,
+            0,
+            "expected 0 scan I/O bytes for `{g_sql}`"
+        );
+        assert_eq!(g_rows, eval_rows(&mut ctx, &m_sql), "parity for `{g_sql}`");
+    }
+
+    // Zero-row table folds standalone COUNT(*) -> 0 and numeric MIN/MAX -> NULL.
+    let empty_sql =
+        "SELECT COUNT(*), COUNT(id), MIN(id), MAX(dec_wide), MIN(f64_clean) FROM ne_goose";
+    let empty_explain = explain_text(&mut ctx, empty_sql);
+    assert!(
+        empty_explain.contains("ValuesExec") && !empty_explain.contains("MorselScanExec"),
+        "expected ValuesExec for empty table:\n{empty_explain}"
+    );
+    assert_eq!(
+        eval_rows(&mut ctx, empty_sql),
+        eval_rows(
+            &mut ctx,
+            "SELECT COUNT(*), COUNT(id), MIN(id), MAX(dec_wide), MIN(f64_clean) FROM ne_mem"
+        )
+    );
+    assert_eq!(empty_goose.scan_metrics().bytes_read, 0);
+
+    // Negative / fallback queries MUST stay on MorselScanExec with exact parity.
+    let fallback_queries = [
+        // NaN-tainted float stripe 0 cannot fold MIN/MAX
+        "SELECT MIN(f64_nan), MAX(f64_nan) FROM {t}",
+        // Direct Utf8 MIN/MAX (string bounds may be truncated past 64B)
+        "SELECT MIN(s), MAX(s) FROM {t}",
+        // Partial filter blocks COUNT(*) and MIN(id)
+        "SELECT COUNT(*) FROM {t} WHERE id >= 32",
+        "SELECT MIN(id) FROM {t} WHERE id >= 32",
+        // Bound-alone never folds
+        "SELECT MAX(id) FROM {t} WHERE id = 5",
+        // Mixed non-foldable aggregate / DISTINCT / GROUP BY
+        "SELECT MIN(id), SUM(id) FROM {t}",
+        "SELECT COUNT(DISTINCT id) FROM {t}",
+        "SELECT flag, MIN(id), COUNT(*) FROM {t} GROUP BY flag ORDER BY flag",
+    ];
+    for tmpl in fallback_queries {
+        let g_sql = tmpl.replace("{t}", "n_goose");
+        let m_sql = tmpl.replace("{t}", "n_mem");
+        let explain = explain_text(&mut ctx, &g_sql);
+        assert!(
+            explain.contains("MorselScanExec"),
+            "expected scan fallback (MorselScanExec) for `{g_sql}`, got:\n{explain}"
+        );
+        assert_eq!(
+            eval_rows(&mut ctx, &g_sql),
+            eval_rows(&mut ctx, &m_sql),
+            "fallback parity mismatch for `{g_sql}`"
+        );
+    }
+}

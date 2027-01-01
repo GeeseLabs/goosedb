@@ -56,11 +56,24 @@ fn scan_rebinding_preserves_layout_and_predicates() {
     );
     assert_eq!(scan.filters, std::slice::from_ref(predicate));
 
+    // Rebasing an alias qualifier onto a scan preserves the qualifier and rebinds predicates.
+    let mut qualified_output = output.clone();
+    qualified_output.fields[0].qualifier = Some("other".into());
+    let (qualified_plan, qualified_changed) = RedundantElimination
+        .optimize(project(qualified_output.clone()))
+        .unwrap();
+    assert!(qualified_changed);
+    assert_eq!(qualified_plan.schema(), qualified_output);
+    assert_eq!(
+        qualified_plan.schema().field(0).qualifier.as_deref(),
+        Some("other")
+    );
+    assert!(matches!(qualified_plan, LogicalPlan::Filter { .. }));
+
     for change in [
         |s: &mut Schema| s.fields.swap(0, 1),
         |s: &mut Schema| s.fields[0].name = "renamed".into(),
         |s: &mut Schema| s.fields[0].nullable = false,
-        |s: &mut Schema| s.fields[0].qualifier = Some("other".into()),
         |s: &mut Schema| s.fields[0].data_type = DataType::Int32,
     ] {
         let mut schema = output.clone();
@@ -431,7 +444,6 @@ fn union_alignment_and_alias_fusion_keep_visible_ids() {
         schema: output.clone(),
     });
     assert_eq!(result.schema(), output);
-    assert!(
-        matches!(&result,LogicalPlan::Project {input,..} if matches!(input.as_ref(), LogicalPlan::TableScan(_)))
-    );
+    assert_eq!(result.schema().field(0).qualifier.as_deref(), Some("out"));
+    assert!(matches!(&result, LogicalPlan::TableScan(_)));
 }

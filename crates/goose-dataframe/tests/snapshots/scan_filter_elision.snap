@@ -30,5 +30,4 @@ SELECT id, v FROM (SELECT id, v FROM events LIMIT 5) t WHERE id = 10
 ProjectExec: [10 AS id, v]
 └─ FilterExec: (id = 10)
    └─ LimitExec: skip=0, fetch=5
-      └─ ProjectExec: [id, v]
-         └─ MorselScanExec: events projection=[id, v], limit=5
+      └─ MorselScanExec: events projection=[id, v], limit=5

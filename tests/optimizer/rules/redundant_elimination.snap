@@ -1,5 +1,6 @@
 ---
 source: crates/goose-test-utils/tests/optimizer_rule_snapshots.rs
+assertion_line: 492
 ---
 == positive_merge_adjacent_infallible_projections
 SELECT t.k, COALESCE(t.x, 0) AS y
@@ -18,8 +19,7 @@ ORDER BY t.qty DESC NULLS LAST, t.k NULLS LAST
 ---- optimized
 Sort: [qty DESC NULLS LAST, k ASC NULLS LAST]
 └─ Sort: [k ASC NULLS LAST]
-   └─ Project: [k, qty]
-      └─ TableScan: fact projection=[k, qty]
+   └─ TableScan: fact projection=[k, qty]
 
 
 == positive_drop_redundant_distinct_above_group_by_key
@@ -40,8 +40,7 @@ LIMIT 2
 Limit: skip=0, fetch=Some(2)
 └─ Limit: skip=0, fetch=Some(4)
    └─ Sort: [id ASC NULLS LAST]
-      └─ Project: [id, val]
-         └─ TableScan: metrics projection=[id, val]
+      └─ TableScan: metrics projection=[id, val]
 
 
 == negative_multi_use_non_trivial_projection_not_duplicated

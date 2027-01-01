@@ -686,3 +686,91 @@ finally:
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn input_alias_elides_project_for_sub_column_pushed_agg_and_metadata_fold() {
+    let home = CliFixture::new();
+    let root = &home.0;
+    let file = root.join("t.goose");
+    let file_str = file.to_string_lossy().to_string();
+
+    let copy = goose(root)
+        .args([
+            "-c",
+            &format!(
+                "COPY (SELECT i AS id, repeat('x', 10) AS s FROM range(1000) r(i)) \
+                 TO '{file_str}' WITH (FORMAT GOOSE, OVERWRITE TRUE)"
+            ),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        copy.status.success(),
+        "COPY failed:\nstderr={}",
+        String::from_utf8_lossy(&copy.stderr)
+    );
+
+    let run_explain = |args: &[&str]| -> String {
+        let out = goose(root).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "EXPLAIN failed for {args:?}:\nstderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    let input_arg = format!("t={file_str}");
+
+    // 1. SubColumnProjection (`s:CharLen`) and zero ProjectExec under `--input`.
+    let explain_len = run_explain(&[
+        "--input",
+        &input_arg,
+        "-c",
+        "EXPLAIN SELECT AVG(LENGTH(s)) FROM t",
+    ]);
+    assert!(
+        explain_len.contains("s:CharLen") && !explain_len.contains("ProjectExec"),
+        "expected s:CharLen without ProjectExec under --input:\n{explain_len}"
+    );
+
+    // 2. Filtered numeric MIN/MAX keeps HashAggExec directly over MorselScanExec (no ProjectExec).
+    let explain_filtered_agg = run_explain(&[
+        "--input",
+        &input_arg,
+        "-c",
+        "EXPLAIN SELECT MIN(id), MAX(id) FROM t WHERE id % 2 = 0",
+    ]);
+    assert!(
+        explain_filtered_agg.contains("HashAggExec")
+            && explain_filtered_agg.contains("MorselScanExec")
+            && !explain_filtered_agg.contains("ProjectExec"),
+        "expected direct HashAggExec -> MorselScanExec without ProjectExec:\n{explain_filtered_agg}"
+    );
+
+    // 3. Unfiltered COUNT(*) + numeric MIN/MAX folds straight to ValuesExec (0 scan morsels).
+    let explain_folded = run_explain(&[
+        "--input",
+        &input_arg,
+        "-c",
+        "EXPLAIN SELECT MIN(id), MAX(id), COUNT(*) FROM t",
+    ]);
+    assert!(
+        explain_folded.contains("ValuesExec")
+            && !explain_folded.contains("MorselScanExec")
+            && !explain_folded.contains("ProjectExec"),
+        "expected metadata ValuesExec fold without scan or ProjectExec:\n{explain_folded}"
+    );
+    let res = report(
+        root,
+        &[
+            "--format",
+            "json",
+            "--input",
+            &input_arg,
+            "-c",
+            "SELECT MIN(id), MAX(id), COUNT(*) FROM t",
+        ],
+    );
+    assert_eq!(res["rows"], json!([[0, 999, 1000]]));
+}

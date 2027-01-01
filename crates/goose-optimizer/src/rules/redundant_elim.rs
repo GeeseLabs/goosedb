@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use goose_ir::ColumnId;
@@ -129,24 +130,41 @@ fn try_merge_projects(
     Some(merged)
 }
 
-fn rebind_columns(expr: &mut Expr, bindings: &HashMap<ColumnId, ColumnId>) {
-    crate::support::bindings::rebind_expr_ids(expr, |id| bindings.get(&id).map(|&new| (new, None)));
+struct ColumnRebind {
+    new_id: ColumnId,
+    new_qualifier: Option<Option<String>>,
 }
 
-/// Self-joins can assign fresh IDs to a scan's outputs. Move those bindings
-/// down to their producer, keeping both pushed and residual predicates in sync.
+fn rebind_columns(expr: &mut Expr, bindings: &HashMap<ColumnId, ColumnRebind>) {
+    crate::support::bindings::rebind_expr_ids(expr, |id| {
+        bindings
+            .get(&id)
+            .map(|rb| (rb.new_id, rb.new_qualifier.clone()))
+    });
+}
+
+/// Self-joins and alias views can assign fresh IDs and qualifiers to a scan's outputs.
+/// Move those bindings down to their producer, keeping both pushed and residual predicates in sync.
 #[stacksafe::stacksafe]
 fn rebase_scan(
     plan: &mut LogicalPlan,
     source: &Schema,
-    bindings: &HashMap<ColumnId, ColumnId>,
+    bindings: &HashMap<ColumnId, ColumnRebind>,
 ) -> bool {
     let rebind = |schema: &mut Schema| {
         for field in &mut schema.fields {
-            if let Some(id) = bindings.get(&field.column_id()) {
-                field.id = *id;
+            if let Some(rb) = bindings.get(&field.column_id()) {
+                field.id = rb.new_id;
+                if let Some(ref qual) = rb.new_qualifier {
+                    field.qualifier = qual.clone();
+                }
             }
         }
+    };
+    let no_id_collision = |schema: &Schema| {
+        bindings
+            .iter()
+            .all(|(&old_id, rb)| rb.new_id == old_id || schema.index_of_id(rb.new_id).is_none())
     };
     match plan {
         LogicalPlan::Filter { input, predicate } => {
@@ -157,11 +175,11 @@ fn rebase_scan(
         }
         LogicalPlan::TableScan(scan) => {
             if scan.projected_schema() != *source
+                || !scan.scan_fields.is_empty()
+                || !scan.filter_scan_fields.is_empty()
                 || scan.filters.iter().any(Expr::contains_subquery)
                 || scan.schema.fields.iter().any(|f| !f.column_id().is_bound())
-                || bindings
-                    .values()
-                    .any(|&id| scan.schema.index_of_id(id).is_some())
+                || !no_id_collision(&scan.schema)
             {
                 return false;
             }
@@ -171,12 +189,7 @@ fn rebase_scan(
             }
         }
         // A projection below an alias owns its output IDs independently of its inputs.
-        LogicalPlan::Project { schema, .. }
-            if schema == source
-                && bindings
-                    .values()
-                    .all(|&id| schema.index_of_id(id).is_none()) =>
-        {
+        LogicalPlan::Project { schema, .. } if schema == source && no_id_collision(schema) => {
             rebind(schema)
         }
         _ => return false,
@@ -199,6 +212,7 @@ fn rebase_project(
         return false;
     }
     let mut bindings = HashMap::new();
+    let mut target_ids = HashSet::new();
     let mut next = 0;
     for (expr, field) in exprs.iter().zip(&output.fields) {
         let Some(i) = column_slot(expr, source) else {
@@ -209,20 +223,28 @@ fn rebase_project(
             || src.name != field.name
             || src.data_type != field.data_type
             || src.nullable != field.nullable
-            || (field.qualifier.is_some() && field.qualifier != src.qualifier)
         {
             return false;
         }
         next = i + 1;
-        if src.id != field.id {
+        let new_qualifier = (field.qualifier.is_some() && field.qualifier != src.qualifier)
+            .then(|| field.qualifier.clone());
+        if src.id != field.id || new_qualifier.is_some() {
             if !src.column_id().is_bound()
                 || !field.column_id().is_bound()
+                || !target_ids.insert(field.column_id())
                 || slot(&col_ref(field), output).is_none()
                 || slot(&col_ref(src), source) != Some(i)
             {
                 return false;
             }
-            bindings.insert(src.column_id(), field.column_id());
+            bindings.insert(
+                src.column_id(),
+                ColumnRebind {
+                    new_id: field.column_id(),
+                    new_qualifier,
+                },
+            );
         }
     }
     if bindings.is_empty() || !rebase_scan(input, source, &bindings) {
@@ -687,7 +709,11 @@ impl OptimizerRule for RedundantElimination {
                         }
                     }
                     let mut owned_input_schema: Option<Schema> = None;
-                    if *schema != *visible && rebase_project(input, &visible, exprs, schema) {
+                    let needs_rebase = *schema != *visible
+                        || schema.fields.iter().zip(&visible.fields).any(|(dst, src)| {
+                            dst.qualifier.is_some() && dst.qualifier != src.qualifier
+                        });
+                    if needs_rebase && rebase_project(input, &visible, exprs, schema) {
                         owned_input_schema = Some(input.schema());
                         cur_child_id = None;
                         changed = true;

@@ -12,17 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Metadata-only folding for ungrouped `MIN/MAX(LENGTH(...))` and `MIN/MAX(OCTET_LENGTH(...))`
-//! aggregates over immutable exact length statistics (A4) and partition-bound voting (A5).
+//! Metadata-only folding for ungrouped `COUNT(*)`, `COUNT(col)`, `MIN/MAX(col)` over exact
+//! numeric/value column summaries, `MIN/MAX(LENGTH/OCTET_LENGTH(...))` over immutable exact
+//! length statistics (A4), and partition-bound voting (A5 / B1-B4).
 //!
 //! Runs in `PostLayout` directly before [`crate::rules::SubColumnProjection`]:
-//! - When exact table-level length stats (A4) or per-partition `PartitionFold` bound voting (A5)
-//!   prove the exact aggregate result without scanning, the entire `Aggregate` subtree is replaced
-//!   by a one-row `LogicalPlan::Values { schema, rows: vec![values] }` preserving exact output
-//!   names, types, and `ColumnId`s (`io_bytes == 0`, zero scan morsels).
-//! - Whenever any uncertainty remains (missing/legacy stats, `!exact`, deletes, fallible filters,
-//!   bound-alone partitions, grouped aggregates, or mixed non-foldable aggregates), the plan is
-//!   left untouched so downstream `SubColumnProjection` lowers the scan to `ByteLen`/`CharLen`.
+//! - When exact table-level length stats (A4) or per-partition bound voting (A5 / B1-B4) prove the
+//!   exact aggregate result without scanning, the entire `Aggregate` subtree is replaced by a
+//!   one-row `LogicalPlan::Values { schema, rows: vec![values] }` preserving exact output names,
+//!   types, and `ColumnId`s (`io_bytes == 0`, zero scan morsels).
+//! - Whenever any uncertainty remains (missing/legacy stats, `!exact`, NaN-tainted floats, deletes,
+//!   fallible filters, bound-alone partitions, grouped aggregates, or mixed non-foldable
+//!   aggregates), the plan is left untouched so downstream `SubColumnProjection` or scan-level
+//!   pushed aggregation handles it safely.
 
 mod partition_eval;
 mod vote;
@@ -54,8 +56,9 @@ use crate::OptimizerRule;
 use crate::algebra::infallibility::expr_is_infallible_folded;
 use crate::rules::min_max_length_fold::vote::fold_with_partitions;
 
-/// Folds ungrouped `MIN`/`MAX` over `LENGTH` / `OCTET_LENGTH` into a one-row `Values` node when
-/// exact persisted length summaries or partition-bound voting prove the result without scanning.
+/// Folds ungrouped `COUNT`, numeric/value `MIN`/`MAX`, and `MIN`/`MAX` over `LENGTH` /
+/// `OCTET_LENGTH` into a one-row `Values` node when exact persisted summaries or partition-bound
+/// voting prove the result without scanning.
 pub struct MinMaxLengthFold;
 
 impl MinMaxLengthFold {
@@ -95,10 +98,26 @@ pub(crate) enum LenMetric {
 
 #[derive(Debug, Clone)]
 pub(crate) enum FoldAgg {
-    MinLen { col_name: String, metric: LenMetric },
-    MaxLen { col_name: String, metric: LenMetric },
+    MinLen {
+        col_name: String,
+        metric: LenMetric,
+    },
+    MaxLen {
+        col_name: String,
+        metric: LenMetric,
+    },
+    MinVal {
+        col_name: String,
+        data_type: DataType,
+    },
+    MaxVal {
+        col_name: String,
+        data_type: DataType,
+    },
     CountStar,
-    CountCol { col_name: String },
+    CountCol {
+        col_name: String,
+    },
 }
 
 pub(crate) struct ExtractedScan<'a> {
@@ -150,12 +169,6 @@ fn try_fold_aggregate(plan: &LogicalPlan, stats: &dyn StatisticsProvider) -> Opt
 
     let extracted = extract_scan_input(input)?;
     let aggs = classify_aggr_exprs(aggr_exprs, &extracted)?;
-    if !aggs
-        .iter()
-        .any(|a| matches!(a, FoldAgg::MinLen { .. } | FoldAgg::MaxLen { .. }))
-    {
-        return None;
-    }
 
     let values = if extracted.filters.is_empty() {
         fold_unfiltered(&extracted, &aggs, stats)
@@ -304,18 +317,50 @@ fn substitute_expr(expr: Expr, subst: &HashMap<ColumnId, Expr>) -> Expr {
     .data
 }
 
+/// Returns `true` when persisted stripe/table min/max bounds for `dt` are exact (never
+/// truncated or lossy; float NaN safety is enforced separately per partition via `nan_count`).
+fn is_exact_foldable_value_type(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Date32
+            | DataType::TimestampMicros
+            | DataType::Decimal(_, _)
+    )
+}
+
+/// Resolves a scan-level `Expr::Column` back to its base column index, name, and `DataType`.
+/// Uses `spec.schema` directly so both projected columns and unprojected `spec.filters` resolve.
+pub(crate) fn resolve_scan_col_with_index<'a>(
+    expr: &Expr,
+    spec: &'a TableScanSpec,
+) -> Option<(usize, &'a str, &'a DataType)> {
+    let Expr::Column { id, .. } = expr else {
+        return None;
+    };
+    let base_idx = spec.schema.index_of_id(*id)?;
+    let field = spec.schema.fields.get(base_idx)?;
+    Some((base_idx, field.name.as_str(), &field.data_type))
+}
+
 /// Resolves a scan-level `Expr::Column` back to its base table column name and `DataType`.
 /// Uses `spec.schema` directly so both projected columns and unprojected `spec.filters` resolve.
 pub(crate) fn resolve_scan_col<'a>(
     expr: &Expr,
     spec: &'a TableScanSpec,
 ) -> Option<(&'a str, &'a DataType)> {
-    let Expr::Column { id, .. } = expr else {
-        return None;
-    };
-    let base_idx = spec.schema.index_of_id(*id)?;
-    let field = spec.schema.fields.get(base_idx)?;
-    Some((field.name.as_str(), &field.data_type))
+    let (_, name, dt) = resolve_scan_col_with_index(expr, spec)?;
+    Some((name, dt))
 }
 
 pub(crate) fn extract_length_call<'a>(
@@ -361,17 +406,39 @@ fn classify_aggr_exprs(aggr_exprs: &[Expr], extracted: &ExtractedScan<'_>) -> Op
         }
         match func {
             AggFunc::Min | AggFunc::Max => {
-                if args.len() != 1 || *data_type != DataType::Int32 {
+                if args.len() != 1 {
                     return None;
                 }
                 let arg = substitute_expr(args[0].clone(), &extracted.subst);
-                let (col_name, metric) = extract_length_call(&arg, extracted.spec)?;
-                let col_name = col_name.to_owned();
-                out.push(if *func == AggFunc::Min {
-                    FoldAgg::MinLen { col_name, metric }
+                if *data_type == DataType::Int32
+                    && let Some((col_name, metric)) = extract_length_call(&arg, extracted.spec)
+                {
+                    let col_name = col_name.to_owned();
+                    out.push(if *func == AggFunc::Min {
+                        FoldAgg::MinLen { col_name, metric }
+                    } else {
+                        FoldAgg::MaxLen { col_name, metric }
+                    });
+                } else if let Some((col_name, col_dt)) = resolve_scan_col(&arg, extracted.spec)
+                    && col_dt == data_type
+                    && is_exact_foldable_value_type(col_dt)
+                {
+                    let col_name = col_name.to_owned();
+                    let data_type = data_type.clone();
+                    out.push(if *func == AggFunc::Min {
+                        FoldAgg::MinVal {
+                            col_name,
+                            data_type,
+                        }
+                    } else {
+                        FoldAgg::MaxVal {
+                            col_name,
+                            data_type,
+                        }
+                    });
                 } else {
-                    FoldAgg::MaxLen { col_name, metric }
-                });
+                    return None;
+                }
             }
             AggFunc::Count => {
                 if *data_type != DataType::Int64 {
@@ -401,12 +468,23 @@ fn classify_aggr_exprs(aggr_exprs: &[Expr], extracted: &ExtractedScan<'_>) -> Op
     Some(out)
 }
 
-/// A4 fast path: answers unfiltered aggregates directly from table-level exact `ColumnLengthStats`.
+/// A4 fast path: answers unfiltered length (+ count) aggregates directly from table-level exact
+/// `ColumnLengthStats`. Queries requiring numeric/value bounds or standalone `COUNT` fall through
+/// to [`fold_with_partitions`] so exact delete/pre-prune guards are enforced per partition.
 fn fold_unfiltered(
     extracted: &ExtractedScan<'_>,
     aggs: &[FoldAgg],
     stats: &dyn StatisticsProvider,
 ) -> Option<Vec<ScalarValue>> {
+    if !aggs
+        .iter()
+        .any(|a| matches!(a, FoldAgg::MinLen { .. } | FoldAgg::MaxLen { .. }))
+        || aggs
+            .iter()
+            .any(|a| matches!(a, FoldAgg::MinVal { .. } | FoldAgg::MaxVal { .. }))
+    {
+        return None;
+    }
     let table = &extracted.spec.table_name;
     let mut exact_total_rows: Option<u64> = None;
     let mut len_cache: HashMap<&str, ColumnLengthStats> = HashMap::new();
@@ -448,6 +526,7 @@ fn fold_unfiltered(
                 let s = len_cache.get(col_name.as_str())?;
                 row.push(fold_extremum_from_summary(*s, *metric, false)?);
             }
+            FoldAgg::MinVal { .. } | FoldAgg::MaxVal { .. } => return None,
             FoldAgg::CountStar => {
                 let total = exact_total_rows?;
                 row.push(ScalarValue::Int64(i64::try_from(total).ok()?));
