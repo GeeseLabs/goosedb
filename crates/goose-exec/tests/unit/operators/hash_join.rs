@@ -132,6 +132,67 @@ fn charged(
     )
 }
 
+#[test]
+fn build_cardinality_counts_only_sql_matching_keys() {
+    use ScalarValue::Int64;
+    let null = ScalarValue::Null(DataType::Int64);
+    for duplicate in [false, true] {
+        for null_safe in [false, true] {
+            for sparse in [false, true] {
+                let first = if sparse { i64::MIN } else { 1 };
+                let keys = [
+                    Int64(first),
+                    Int64(2),
+                    Int64(if duplicate { first } else { 3 }),
+                    null.clone(),
+                    null.clone(),
+                ];
+                let schema = Arc::new(Schema::from_fields([Field::nullable("k", DataType::Int64)]));
+                for kind in [JoinType::Left, JoinType::LeftSemi] {
+                    let ht = pooled(
+                        vec![scalar_batch(schema.clone(), &[&keys])],
+                        &[col("k")],
+                        kind,
+                        (None, 1),
+                        None,
+                        &[null_safe],
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        ht.has_duplicate_keys,
+                        duplicate || null_safe,
+                        "{kind:?} sparse={sparse} null_safe={null_safe}"
+                    );
+                }
+            }
+        }
+        for ty in [DataType::Int32, DataType::Int64, DataType::Utf8] {
+            let payload = |x| match ty {
+                DataType::Int32 => ScalarValue::Int32(x as i32),
+                DataType::Int64 => Int64(x),
+                _ => ScalarValue::Utf8(format!("a common prefix for {x}").into()),
+            };
+            let schema = Arc::new(Schema::from_fields([
+                Field::new("k", DataType::Int64, false),
+                Field::new("v", ty.clone(), false),
+            ]));
+            let a = [Int64(i64::MIN), Int64(i64::MAX), Int64(i64::MIN)];
+            let b = [
+                payload(i64::MAX),
+                payload(i64::MIN),
+                payload(if duplicate { i64::MAX } else { 7 }),
+            ];
+            let ht = table(
+                vec![scalar_batch(schema.clone(), &[&a, &b])],
+                schema,
+                &[col("k"), col("v")],
+                JoinType::Inner,
+            );
+            assert_eq!(ht.has_duplicate_keys, duplicate, "{ty:?}");
+        }
+    }
+}
+
 fn assert_oom<T>(result: exn::Result<T, ExecError>) {
     let code = result.err().expect("memory limit").code;
     assert_eq!(code, goose_ir::ErrorCode::MemoryLimitExceeded);

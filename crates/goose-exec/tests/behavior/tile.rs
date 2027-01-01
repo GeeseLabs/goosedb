@@ -157,3 +157,116 @@ fn sparse_limit_and_row_number_preserve_survivor_order_and_faults() {
         }
     }
 }
+
+#[test]
+fn probe_visits_are_after_the_residual_and_before_downstream_filters() {
+    use goose_ir::JoinType;
+    let ls = Schema::from_fields([Field::new("probe", DataType::Int64, false)]).with_global_ids();
+    let rs = Schema::from_fields([
+        Field::new("key", DataType::Int64, false),
+        Field::new("value", DataType::Int64, false),
+        Field::new("label", DataType::Utf8, false),
+    ])
+    .with_global_ids();
+    let probe = col_ref(ls.field(0));
+    let key = col_ref(rs.field(0));
+    let value = col_ref(rs.field(1));
+    let label = |k| ScalarValue::Utf8(format!("long variable payload for {k}").into());
+    let null = || ScalarValue::Null(DataType::Int64);
+    let catalog = Default::default();
+    for kind in [
+        JoinType::Right,
+        JoinType::Full,
+        JoinType::Left,
+        JoinType::Inner,
+        JoinType::RightSemi,
+    ] {
+        let schema = Schema::new(kind.output_columns(
+            ls.fields.to_vec(),
+            rs.fields.iter().cloned(),
+            |field| field.nullable = true,
+        ));
+        let join = PhysicalPlan::HashJoin {
+            left: Box::new(PhysicalPlan::Values {
+                schema: ls.clone(),
+                rows: (0..321).map(|i| vec![Int64(i % 4)]).collect(),
+            }),
+            right: Box::new(PhysicalPlan::Values {
+                schema: rs.clone(),
+                rows: (1..=4)
+                    .map(|k| vec![Int64(k), Int64(k * 10), label(k)])
+                    .collect(),
+            }),
+            build_side: Default::default(),
+            join_type: kind,
+            on: vec![(probe.clone(), key.clone())],
+            null_equals_null: vec![false],
+            filter: Some(value.clone().gt(lit(10_i64))),
+            schema,
+            output_projection: (kind == JoinType::RightSemi).then(|| (vec![], vec![0, 1, 2])),
+        };
+        // Key 1 fails this join's residual. Key 2 matches but is filtered
+        // downstream, so it must not return as an unmatched build row.
+        let allowed = if kind == JoinType::RightSemi {
+            key.clone()
+        } else {
+            probe.clone()
+        };
+        let plan = PhysicalPlan::Filter {
+            input: Box::new(join),
+            predicate: binary(
+                goose_ir::is_null(allowed.clone()),
+                BinaryOp::Or,
+                binary(allowed, BinaryOp::NotEq, lit(2_i64)),
+            ),
+        };
+        let mut expected = Vec::new();
+        if kind == JoinType::RightSemi {
+            expected.push(vec![Int64(3), Int64(30), label(3)]);
+        } else {
+            for i in 0..321 {
+                let k = i % 4;
+                if k == 3 {
+                    expected.push(vec![Int64(k), Int64(k), Int64(k * 10), label(k)]);
+                } else if k < 2 && matches!(kind, JoinType::Left | JoinType::Full) {
+                    expected.push(vec![
+                        Int64(k),
+                        null(),
+                        null(),
+                        ScalarValue::Null(DataType::Utf8),
+                    ]);
+                }
+            }
+            if matches!(kind, JoinType::Right | JoinType::Full) {
+                for k in [1, 4] {
+                    expected.push(vec![null(), Int64(k), Int64(k * 10), label(k)]);
+                }
+            }
+        }
+        let sorted = |rows: Vec<Vec<ScalarValue>>| {
+            let mut rows = rows
+                .into_iter()
+                .map(|r| format!("{r:?}"))
+                .collect::<Vec<_>>();
+            rows.sort_unstable();
+            rows
+        };
+        let expected = sorted(expected);
+        for max in [1, usize::MAX] {
+            let mut cfg = ExecutionConfig::default()
+                .with_num_drivers(3)
+                .with_batch_size(65);
+            cfg.max_fused_steps = max;
+            let pool = MemoryPool::new(16 << 20);
+            let ctx = ExecutionContext::local(&cfg, &catalog).with_memory_pool(pool.clone());
+            let (out, _) = execute_physical_plan(&plan, &ctx).unwrap();
+            assert_eq!(
+                sorted(batches_to_rows(&out)),
+                expected,
+                "{kind:?} max={max}"
+            );
+            drop(out);
+            assert_eq!(pool.reserved_bytes(), 0);
+        }
+    }
+}
