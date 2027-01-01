@@ -1012,8 +1012,11 @@ async fn local_parquet_and_stage_scans_leave_process_cache_unopened() {
         cache_memory_bytes: 96 << 20,
         ..Default::default()
     };
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let _host = host.enter();
     let cache = Arc::new(
-        goose_io::CachingObjectStore::open(
+        goose_io::CachingObjectStore::open_for_host(
+            Arc::clone(&host),
             &cache_dir,
             &settings,
             Arc::new(goose_io::LocalFileStore::default()),
@@ -1021,7 +1024,8 @@ async fn local_parquet_and_stage_scans_leave_process_cache_unopened() {
         .await
         .unwrap(),
     );
-    goose_io::caching::install_process_cache(cache.clone()).unwrap();
+    let io = goose_io::IoGlobalContext::of(&host);
+    goose_io::caching::install_process_cache_in(&io, cache.clone()).unwrap();
 
     // 1. Direct local ParquetTableSource::open.
     let src = ParquetTableSource::open("sales", vec![parquet_path.clone()]).unwrap();
@@ -1084,7 +1088,9 @@ async fn local_parquet_and_stage_scans_leave_process_cache_unopened() {
     assert_eq!(stats.peak_disk_bytes, 0);
     assert!(!cache_dir.exists(), "local scans must not open disk cache");
 
-    goose_io::caching::close_process_cache().await.unwrap();
+    goose_io::caching::close_process_cache_in(&io)
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1103,8 +1109,11 @@ async fn local_snapshot_reuses_and_invalidates_on_in_place_rewrite_with_process_
         cache_memory_bytes: 96 << 20,
         ..Default::default()
     };
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let _host = host.enter();
     let cache = Arc::new(
-        goose_io::CachingObjectStore::open(
+        goose_io::CachingObjectStore::open_for_host(
+            Arc::clone(&host),
             &cache_dir,
             &settings,
             Arc::new(goose_io::LocalFileStore::default()),
@@ -1112,7 +1121,8 @@ async fn local_snapshot_reuses_and_invalidates_on_in_place_rewrite_with_process_
         .await
         .unwrap(),
     );
-    goose_io::caching::install_process_cache(cache.clone()).unwrap();
+    let io = goose_io::IoGlobalContext::of(&host);
+    goose_io::caching::install_process_cache_in(&io, cache.clone()).unwrap();
 
     let read_all_rows = |src: &dyn TableSource| -> Vec<Vec<goose_ir::ScalarValue>> {
         let (morsels, _) = src
@@ -1235,5 +1245,7 @@ async fn local_snapshot_reuses_and_invalidates_on_in_place_rewrite_with_process_
     assert_eq!(stats.peak_disk_bytes, 0);
     assert!(!cache_dir.exists(), "local scans must not open disk cache");
 
-    goose_io::caching::close_process_cache().await.unwrap();
+    goose_io::caching::close_process_cache_in(&io)
+        .await
+        .unwrap();
 }

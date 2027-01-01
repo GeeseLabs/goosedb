@@ -113,8 +113,8 @@ pub(crate) async fn write_error_detail(mut body: opendal::HttpBody) -> String {
     .unwrap_or_default()
 }
 
-pub(crate) fn ambient_host() -> Arc<goose_ir::GlobalContext> {
-    crate::caching::ambient_host()
+pub(crate) fn default_host() -> Arc<goose_ir::GlobalContext> {
+    crate::object_store::default_host()
 }
 
 pub(crate) async fn send_admitted_for_host<
@@ -182,7 +182,7 @@ pub(crate) async fn send_admitted_for_host<
 /// Waits after failed attempt `attempt`, at least for `floor`. The jitter spreads clients that
 /// failed together.
 pub async fn retry_backoff(floor: Duration, attempt: usize) {
-    let host = ambient_host();
+    let host = default_host();
     retry_backoff_for_host(&host, floor, attempt).await;
 }
 
@@ -317,7 +317,7 @@ impl OpenDalObjectStore {
 
     /// Creates a URI-routing OpenDAL object store parameterized with scoped [`StorageCredentials`].
     pub fn with_credentials(credentials: StorageCredentials) -> Self {
-        Self::with_credentials_for_host(ambient_host(), credentials)
+        Self::with_credentials_for_host(default_host(), credentials)
     }
 
     /// Creates a URI-routing OpenDAL object store bound to `host` and parameterized with
@@ -359,7 +359,7 @@ impl OpenDalObjectStore {
     /// Reserved strictly for Iceberg table maintenance (`OPTIMIZE` / `EXPIRE SNAPSHOTS` /
     /// `REWRITE MANIFESTS` / `REMOVE ORPHANS`).
     pub fn with_credentials_for_maintain(credentials: StorageCredentials) -> Self {
-        Self::with_credentials_for_maintain_for_host(ambient_host(), credentials)
+        Self::with_credentials_for_maintain_for_host(default_host(), credentials)
     }
 
     pub fn with_credentials_for_maintain_for_host(
@@ -377,7 +377,7 @@ impl OpenDalObjectStore {
         root_uri: impl Into<String>,
         credentials: StorageCredentials,
     ) -> exn::Result<Self, IoError> {
-        Self::from_uri_for_maintain_for_host(ambient_host(), root_uri, credentials)
+        Self::from_uri_for_maintain_for_host(default_host(), root_uri, credentials)
     }
 
     pub fn from_uri_for_maintain_for_host(
@@ -403,7 +403,7 @@ impl OpenDalObjectStore {
         root_uri: impl Into<String>,
         credentials: StorageCredentials,
     ) -> exn::Result<Self, IoError> {
-        Self::from_uri_for_host(ambient_host(), root_uri, credentials)
+        Self::from_uri_for_host(default_host(), root_uri, credentials)
     }
 
     /// Creates an OpenDAL object store bound to `host`, validated for `root_uri`, and configured
@@ -445,7 +445,8 @@ impl OpenDalObjectStore {
     }
 
     async fn admit(&self, bytes: u64) -> exn::Result<crate::io_scheduler::ObjectIoPermit, IoError> {
-        let request = IoRequestContext::for_poll().await;
+        let io = crate::IoGlobalContext::of(&self.host);
+        let request = IoRequestContext::for_poll_or_host(&self.host, &io).await;
         crate::io_scheduler::acquire_transfer(
             &self.queue,
             &self.slots,
@@ -473,7 +474,8 @@ impl OpenDalObjectStore {
         url: &str,
         bytes: u64,
     ) -> exn::Result<crate::io_scheduler::ObjectIoPermit, IoError> {
-        let request = IoRequestContext::for_poll().await;
+        let io = crate::IoGlobalContext::of(&self.host);
+        let request = IoRequestContext::for_poll_or_host(&self.host, &io).await;
         let budget = &request.budget;
         let limits = if budget.read_limits().is_some() {
             budget.read_limiters(&read_limit_scope(&self.host, url)?)

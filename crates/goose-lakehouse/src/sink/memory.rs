@@ -262,7 +262,7 @@ pub(crate) fn shared_iceberg_write_layout(
     key: Option<IcebergLayoutKey>,
     resolve: impl FnOnce() -> exn::Result<IcebergWriteLayout, IoError>,
 ) -> exn::Result<IcebergWriteLayout, IoError> {
-    let host = crate::object_store::ambient_host();
+    let host = crate::object_store::default_host();
     let lh = crate::LakehouseGlobalContext::of(&host);
     shared_iceberg_write_layout_in(&lh, key, resolve)
 }

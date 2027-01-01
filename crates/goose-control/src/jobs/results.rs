@@ -196,7 +196,8 @@ impl Results {
             .is_none_or(|lease| lease.ensure_held().is_ok());
         if still_held && let Some(store) = self.remote.clone() {
             let uri = result_uri(&store, id);
-            let _ = goose_io::run_io(async move { store.delete_object(&uri).await });
+            let host = Arc::clone(&store.host);
+            let _ = goose_io::run_io_on(&host, async move { store.delete_object(&uri).await });
         }
         for target in [&self.cache, &self.ephemeral_cache] {
             let mut cache = target.lock();

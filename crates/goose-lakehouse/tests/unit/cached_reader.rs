@@ -36,8 +36,6 @@ use goose_io::IoError;
 use goose_io::LocationPolicy;
 use goose_io::ObjectReadMetadata;
 use goose_io::ObjectStore;
-use goose_io::caching::close_process_cache;
-use goose_io::caching::install_process_cache;
 use goose_io::credentials::StorageCredentials;
 use goose_io::test_utils::cached_reader::*;
 use goose_ir::ErrorCode;
@@ -625,8 +623,11 @@ async fn local_public_constructor_leaves_process_cache_unopened() {
     let local = dir.join("fixture");
     std::fs::write(&local, b"local").unwrap();
     let cache_dir = dir.join("cache");
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let _host = host.enter();
     let cache = Arc::new(
-        CachingObjectStore::open(
+        CachingObjectStore::open_for_host(
+            Arc::clone(&host),
             &cache_dir,
             &cache_settings(),
             Arc::new(ProbeStore::default()),
@@ -634,7 +635,8 @@ async fn local_public_constructor_leaves_process_cache_unopened() {
         .await
         .unwrap(),
     );
-    install_process_cache(cache.clone()).unwrap();
+    let io = goose_io::IoGlobalContext::of(&host);
+    goose_io::caching::install_process_cache_in(&io, cache.clone()).unwrap();
     let reader = goose_lakehouse::open_cached_reader_with_secrets(
         local.to_str().unwrap(),
         &SecretRegistry::default(),
@@ -656,7 +658,9 @@ async fn local_public_constructor_leaves_process_cache_unopened() {
     assert_eq!(stats.startup_mode, "Unopened");
     assert_eq!(stats.peak_disk_bytes, 0);
     assert!(!cache_dir.exists());
-    close_process_cache().await.unwrap();
+    goose_io::caching::close_process_cache_in(&io)
+        .await
+        .unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

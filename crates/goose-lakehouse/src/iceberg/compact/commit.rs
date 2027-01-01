@@ -89,7 +89,7 @@ pub fn cleanup_aborted_remote_compaction(
     credentials: &StorageCredentials,
 ) {
     cleanup_aborted_remote_compaction_in(
-        &crate::object_store::ambient_io(),
+        &crate::object_store::default_io(),
         location,
         base_snapshot_id,
         run_id,
@@ -130,16 +130,16 @@ pub fn cleanup_aborted_remote_compaction_in(
     }
     let st = store.clone();
     let prefix_c = prefix.clone();
-    if let Ok(entries) =
-        crate::object_store::run_cleanup_io(async move { st.list_entries(&prefix_c, true).await })
-    {
+    if let Ok(entries) = crate::object_store::run_cleanup_io_on(&store.host, async move {
+        st.list_entries(&prefix_c, true).await
+    }) {
         for entry in entries {
             if !entry.is_dir {
                 let st = store.clone();
                 let uri = entry.uri;
-                let _ = crate::object_store::run_cleanup_io(
-                    async move { st.delete_object(&uri).await },
-                );
+                let _ = crate::object_store::run_cleanup_io_on(&store.host, async move {
+                    st.delete_object(&uri).await
+                });
             }
         }
     }
@@ -900,7 +900,9 @@ fn ingest_compacted_output(
                 let uri = data_uri.clone();
                 // A failed upload may still have stored the object.
                 guard.track_remote_uri(data_uri.clone());
-                crate::run_io(async move { st.write_all(&uri, bytes).await })?;
+                crate::object_store::run_io_on(&store.host, async move {
+                    st.write_all(&uri, bytes).await
+                })?;
                 (data_uri, footer_stats, file_len)
             }
         }

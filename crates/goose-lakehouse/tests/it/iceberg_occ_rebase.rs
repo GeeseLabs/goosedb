@@ -717,6 +717,8 @@ fn optimize_rebase_matches_reference_oracle_across_interleaved_dml_and_clone_rep
 
 #[test]
 fn pinned_groups_and_cow_workers_need_no_manifest_reads() {
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let _host_guard = host.enter();
     let dir = tempfile::tempdir().unwrap();
     let table = dir.path().join("tbl");
     for i in 0..8 {

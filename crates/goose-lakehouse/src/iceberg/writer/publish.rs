@@ -17,6 +17,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use crate::IoError;
@@ -204,7 +205,7 @@ pub fn move_file(src: &Path, dst: &Path) -> exn::Result<(), IoError> {
 }
 
 pub(crate) fn current_timestamp_ms() -> i64 {
-    current_timestamp_ms_for_host(&crate::object_store::ambient_host())
+    current_timestamp_ms_for_host(&crate::object_store::default_host())
 }
 
 pub(crate) fn current_timestamp_ms_for_host(host: &goose_ir::GlobalContext) -> i64 {
@@ -230,19 +231,26 @@ pub(crate) fn publish_remote_metadata_cas(
 ) -> RemoteMetadataPublish {
     let meta_bytes = bytes::Bytes::from(meta_bytes);
     let write_res = {
+        let host = Arc::clone(&store.host);
         let store = store.clone();
         let meta_uri = meta_uri.to_owned();
         let meta_bytes = meta_bytes.clone();
-        crate::run_io(async move { store.write_if_not_exists(&meta_uri, meta_bytes).await })
+        crate::object_store::run_io_on(&host, async move {
+            store.write_if_not_exists(&meta_uri, meta_bytes).await
+        })
     };
     let Err(error) = write_res else {
         return RemoteMetadataPublish::Committed;
     };
 
     let read_res = {
+        let host = Arc::clone(&store.host);
         let store = store.clone();
         let meta_uri = meta_uri.to_owned();
-        crate::object_store::run_cleanup_io(async move { store.read_all(&meta_uri).await })
+        crate::object_store::run_cleanup_io_on(
+            &host,
+            async move { store.read_all(&meta_uri).await },
+        )
     };
     match read_res {
         Ok(current) if current == meta_bytes => RemoteMetadataPublish::Committed,
@@ -294,9 +302,14 @@ pub(crate) fn write_remote_version_hint(
     version: u64,
 ) {
     let hint_uri = child_uri(publish_root, "metadata/version-hint.text");
+    let host = Arc::clone(&store.host);
     let store = store.clone();
     let payload = version.to_string().into_bytes();
-    let _ = crate::run_io(async move { store.write_all(&hint_uri, payload).await });
+    let _ =
+        crate::object_store::run_io_on(
+            &host,
+            async move { store.write_all(&hint_uri, payload).await },
+        );
 }
 
 pub(crate) fn write_remote_metadata_and_hint(
@@ -307,8 +320,9 @@ pub(crate) fn write_remote_metadata_and_hint(
     prior_meta_log: Option<(i64, String)>,
     artifacts: Option<&mut RemoteCommitArtifacts>,
 ) -> exn::Result<String, IoError> {
+    let io = crate::IoGlobalContext::of(&store.host);
     write_remote_metadata_and_hint_in(
-        &crate::object_store::ambient_io(),
+        &io,
         store,
         publish_root,
         metadata,

@@ -122,10 +122,13 @@ fn probe_limit(host: &goose_ir::GlobalContext) -> Arc<Semaphore> {
 }
 
 /// Release the listing permit before probing versions, which take their own permits.
-fn listing_permit(limit: &Arc<Semaphore>) -> OwnedSemaphorePermit {
+fn listing_permit(
+    host: &Arc<goose_ir::GlobalContext>,
+    limit: &Arc<Semaphore>,
+) -> OwnedSemaphorePermit {
     match limit.clone().try_acquire_owned(1) {
         Some(permit) => permit,
-        None => goose_io::run_io(limit.clone().acquire_owned(1)),
+        None => goose_io::run_io_on(host, limit.clone().acquire_owned(1)),
     }
 }
 
@@ -253,18 +256,23 @@ pub(crate) fn metadata_stamp(location: &Path) -> exn::Result<(String, u64, u64),
     file_stamp(path)
 }
 pub(crate) fn metadata_stamp_location(
+    host: &Arc<goose_ir::GlobalContext>,
     probes: Option<&Arc<Semaphore>>,
     location: &str,
     store: Option<&Arc<dyn goose_io::ObjectStore>>,
     credentials: &goose_io::credentials::StorageCredentials,
 ) -> exn::Result<Option<(String, u64, u64)>, ControlError> {
     if goose_io::is_remote_uri(location) {
-        let _permit = probes.map(listing_permit);
+        let _permit = probes.map(|limit| listing_permit(host, limit));
         let meta_key = if location.trim_end_matches('/').ends_with(".json") {
             location.to_owned()
         } else {
-            let od = goose_io::OpenDalObjectStore::from_uri(location, credentials.clone())
-                .map_err(ControlError::from_io)?;
+            let od = goose_io::OpenDalObjectStore::from_uri_for_host(
+                Arc::clone(host),
+                location,
+                credentials.clone(),
+            )
+            .map_err(ControlError::from_io)?;
             let Some((_, uri, _)) =
                 goose_lakehouse::iceberg::metadata::find_latest_metadata_location_in_store(
                     &od, location,
@@ -277,12 +285,16 @@ pub(crate) fn metadata_stamp_location(
         };
         let st = match store {
             Some(s) => Arc::clone(s),
-            None => goose_io::open_store_for_location(&meta_key, credentials.clone())
-                .map_err(ControlError::from_io)?,
+            None => goose_io::open_store_for_location_for_host(
+                Arc::clone(host),
+                &meta_key,
+                credentials.clone(),
+            )
+            .map_err(ControlError::from_io)?,
         };
         let ver = {
             let meta_key_ref = meta_key.clone();
-            goose_io::run_io(async move { st.version(&meta_key_ref).await })
+            goose_io::run_io_on(host, async move { st.version(&meta_key_ref).await })
                 .map_err(ControlError::from_io)?
         };
         return Ok(ver.map(|(len, v)| (meta_key, len, v)));
@@ -322,7 +334,7 @@ pub fn stamp_probe_concurrency_for_host(host: &goose_ir::GlobalContext) -> usize
 type ObjectVersion = exn::Result<Option<(u64, u64)>, goose_io::IoError>;
 
 pub(crate) fn parquet_location_stamps(
-    host: &goose_ir::GlobalContext,
+    host: &Arc<goose_ir::GlobalContext>,
     locations: &[String],
     credentials: &goose_io::credentials::StorageCredentials,
 ) -> exn::Result<Option<Vec<FileStamp>>, ControlError> {
@@ -330,20 +342,21 @@ pub(crate) fn parquet_location_stamps(
 }
 
 pub(crate) fn parquet_stamps_with_limit(
-    host: &goose_ir::GlobalContext,
+    host: &Arc<goose_ir::GlobalContext>,
     probes: Option<&Arc<Semaphore>>,
     locations: &[String],
     credentials: &goose_io::credentials::StorageCredentials,
 ) -> exn::Result<Option<Vec<FileStamp>>, ControlError> {
     location_stamps_with_limit(host, probes, locations, |first| {
-        goose_io::open_store_for_location(first, credentials.clone()).map_err(ControlError::from_io)
+        goose_io::open_store_for_location_for_host(Arc::clone(host), first, credentials.clone())
+            .map_err(ControlError::from_io)
     })
 }
 
 /// Stamps `locations` in sorted order, or `None` when a remote object has no version. The
 /// remote objects are read through one store, opened for the first of them.
 pub fn location_stamps(
-    host: &goose_ir::GlobalContext,
+    host: &Arc<goose_ir::GlobalContext>,
     locations: &[String],
     open_store: impl FnOnce(&str) -> exn::Result<Arc<dyn goose_io::ObjectStore>, ControlError>,
 ) -> exn::Result<Option<Vec<FileStamp>>, ControlError> {
@@ -351,7 +364,7 @@ pub fn location_stamps(
 }
 
 pub fn location_stamps_with_limit(
-    host: &goose_ir::GlobalContext,
+    host: &Arc<goose_ir::GlobalContext>,
     probes: Option<&Arc<Semaphore>>,
     locations: &[String],
     open_store: impl FnOnce(&str) -> exn::Result<Arc<dyn goose_io::ObjectStore>, ControlError>,
@@ -393,13 +406,13 @@ pub fn location_stamps_with_limit(
 /// holds a permit of [`probe_limit`], so a dataset of many files waits for a few round trips
 /// instead of one per file and tables refreshed together stay within one limit.
 fn object_versions(
-    host: &goose_ir::GlobalContext,
+    host: &Arc<goose_ir::GlobalContext>,
     limit: Arc<Semaphore>,
     store: Arc<dyn goose_io::ObjectStore>,
     locations: Vec<String>,
 ) -> Vec<ObjectVersion> {
     let window = stamp_probe_concurrency_for_host(host);
-    goose_io::run_io(async move {
+    goose_io::run_io_on(host, async move {
         let (store, limit) = (&store, &limit);
         let mut waiting = locations.iter().enumerate().map(|(index, location)| {
             let probe: goose_io::BoxFuture<'_, ObjectVersion> = Box::pin(async move {
@@ -512,12 +525,12 @@ impl ControlCatalog {
                     .iter()
                     .any(|loc| goose_io::is_remote_uri(loc) || goose_io::contains_glob(loc))
                 {
+                    let host = Arc::clone(self.read_session().global_context());
                     let expanded = {
-                        let _permit = probes.map(listing_permit);
+                        let _permit = probes.map(|limit| listing_permit(&host, limit));
                         goose_io::expand_parquet_locations(roots, credentials)
                             .map_err(ControlError::from_io)?
                     };
-                    let host = Arc::clone(self.read_session().global_context());
                     let current = parquet_stamps_with_limit(&host, probes, &expanded, credentials)?;
                     if current.is_some() && current == *files {
                         return Ok(None);
@@ -561,15 +574,21 @@ impl ControlCatalog {
                 metadata,
                 credentials,
             } => {
+                let host = Arc::clone(self.read_session().global_context());
                 let probe_store = if goose_io::is_remote_uri(&r.location) {
                     Some(
-                        goose_io::open_store_for_location(&r.location, credentials.clone())
-                            .map_err(ControlError::from_io)?,
+                        goose_io::open_store_for_location_for_host(
+                            Arc::clone(&host),
+                            &r.location,
+                            credentials.clone(),
+                        )
+                        .map_err(ControlError::from_io)?,
                     )
                 } else {
                     None
                 };
                 let current_stamp = metadata_stamp_location(
+                    &host,
                     probes,
                     &r.location,
                     probe_store.as_ref(),

@@ -370,7 +370,11 @@ impl SessionContext {
                             && let Some(store) = self.view_store(mount).map_err(io)?
                         {
                             for id in mounted.read_table_ids() {
-                                if store.load(&id).map_err(io)?.is_some() {
+                                if store
+                                    .load(self.global_context(), &id)
+                                    .map_err(io)?
+                                    .is_some()
+                                {
                                     exn::bail!(DataFrameError::invalid_sql(format!(
                                         "View '{name}' does not support OPTIMIZE"
                                     )));

@@ -99,7 +99,7 @@ impl DirectSeenTracker {
 /// rest of this runtime. Local scans then read through `PreadFile`.
 #[cfg(feature = "test-utils")]
 pub fn uring_unavailable() -> bool {
-    let io = crate::object_store::ambient_io();
+    let io = crate::object_store::default_io();
     uring_unavailable_in(&io)
 }
 
@@ -359,7 +359,7 @@ impl PooledUring {
     ) -> Option<Self> {
         let host = match &shared_strategy_cache {
             Some(cache) => Arc::clone(&cache.host),
-            None => crate::object_store::ambient_host(),
+            None => crate::object_store::default_host(),
         };
         let io = match &shared_strategy_cache {
             Some(cache) => Arc::clone(&cache.io),

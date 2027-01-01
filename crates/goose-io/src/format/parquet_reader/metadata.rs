@@ -56,7 +56,7 @@ pub fn load_remote_files<'a>(
     options: &crate::ObjectStoreScanOptions,
     footer_only: bool,
 ) -> exn::Result<Vec<CachedParquetFile>, IoError> {
-    let host = crate::parquet_reader::ambient_host();
+    let host = crate::parquet_reader::default_host();
     let io = crate::IoGlobalContext::of(&host);
     load_remote_files_for_host(&host, &io, store, keys, listed_sizes, options, footer_only)
 }
@@ -211,7 +211,7 @@ pub fn try_map<T: Sync, R: Send + Sync, S>(
     scratch: impl Fn() -> S + Sync,
     map: impl Fn(&T, &mut S) -> exn::Result<R, IoError> + Sync,
 ) -> exn::Result<Vec<R>, IoError> {
-    let host = crate::parquet_reader::ambient_host();
+    let host = crate::parquet_reader::default_host();
     try_map_for_host(&host, items, workers, scratch, map)
 }
 
@@ -390,7 +390,7 @@ pub fn read_local_with_exactness(
     interrupt: crate::parquet_reader::Interrupt<'_>,
 ) -> exn::Result<ParsedFooter, IoError> {
     read_local_with_exactness_in(
-        &crate::parquet_reader::ambient_io(),
+        &crate::parquet_reader::default_io(),
         pread,
         path,
         scratch,
@@ -491,7 +491,7 @@ pub fn load_single_parquet_file(
     footer_only: bool,
 ) -> exn::Result<CachedParquetFile, IoError> {
     load_single_parquet_file_with_in(
-        &crate::parquet_reader::ambient_io(),
+        &crate::parquet_reader::default_io(),
         key,
         store,
         known_size,
@@ -755,7 +755,7 @@ pub fn load_parquet_metadata_and_tail_with_len(
     footer_only: bool,
     listed_len: Option<u64>,
 ) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
-    let io = crate::parquet_reader::ambient_io();
+    let io = crate::parquet_reader::default_io();
     load_parquet_metadata_and_tail_with_len_in(&io, store, key, footer_only, listed_len)
 }
 
@@ -865,7 +865,7 @@ pub fn decode_parquet_footer_metadata(
     listed_len: Option<u64>,
     raw: RawParquetFooter,
 ) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
-    let io = crate::parquet_reader::ambient_io();
+    let io = crate::parquet_reader::default_io();
     decode_parquet_footer_metadata_with_cache(io.decoded.metadata(), key, listed_len, raw)
 }
 

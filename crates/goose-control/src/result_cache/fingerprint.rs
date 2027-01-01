@@ -15,6 +15,7 @@
 //! Alpha-normalized plan fingerprinting, policy/schema hashing, and key computation.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use goose_ir::ColumnId;
 use goose_ir::Expr;
@@ -530,7 +531,7 @@ fn hash_access_policy(h: &mut blake3::Hasher, policy: Option<&crate::CatalogAcce
 impl CacheProbe {
     /// Phase 2 (lock-free): resolves any pending filesystem/object-store stamps
     /// and hashes all identity, policy, session, plan, and source fingerprints.
-    pub(crate) fn compute_key(self, host: &goose_ir::GlobalContext) -> Option<ResultCacheKey> {
+    pub(crate) fn compute_key(self, host: &Arc<goose_ir::GlobalContext>) -> Option<ResultCacheKey> {
         let mut source_fps = Vec::with_capacity(self.sources.len());
         for (name, probe) in self.sources {
             let fp = resolve_source_probe(host, probe)?;

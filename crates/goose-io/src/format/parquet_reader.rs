@@ -104,12 +104,12 @@ use crate::table_source::ParquetMorsel;
 use crate::table_source::ScanPlanStats;
 use crate::table_source::TableSource;
 
-pub(crate) fn ambient_host() -> Arc<goose_ir::GlobalContext> {
-    crate::caching::ambient_host()
+pub(crate) fn default_host() -> Arc<goose_ir::GlobalContext> {
+    crate::object_store::default_host()
 }
 
-pub(crate) fn ambient_io() -> Arc<crate::IoGlobalContext> {
-    crate::IoGlobalContext::of(&ambient_host())
+pub(crate) fn default_io() -> Arc<crate::IoGlobalContext> {
+    crate::object_store::default_io()
 }
 
 pub struct ParquetTableSource {
@@ -141,7 +141,7 @@ pub struct ParquetTableSource {
 impl ParquetTableSource {
     /// Opens an in-memory Parquet buffer without touching the local filesystem or disk cache.
     pub fn from_bytes(name: impl Into<String>, bytes: bytes::Bytes) -> exn::Result<Self, IoError> {
-        Self::from_bytes_for_host(ambient_host(), name, bytes)
+        Self::from_bytes_for_host(default_host(), name, bytes)
     }
 
     pub fn from_bytes_for_host(
@@ -161,7 +161,7 @@ impl ParquetTableSource {
     }
 
     pub fn open(name: impl Into<String>, paths: Vec<PathBuf>) -> exn::Result<Self, IoError> {
-        Self::open_for_host(ambient_host(), name, paths)
+        Self::open_for_host(default_host(), name, paths)
     }
 
     pub fn open_for_host(
@@ -245,7 +245,7 @@ impl ParquetTableSource {
         hive_partitioning: bool,
     ) -> exn::Result<Self, IoError> {
         Self::open_locations_with_hive_for_host(
-            ambient_host(),
+            default_host(),
             name,
             locations,
             credentials,
@@ -281,7 +281,7 @@ impl ParquetTableSource {
         hive_partitioning: bool,
     ) -> exn::Result<Self, IoError> {
         Self::open_expanded_locations_for_host(
-            ambient_host(),
+            default_host(),
             name,
             expanded,
             listed_sizes,
@@ -354,7 +354,7 @@ impl ParquetTableSource {
         hive_partitioning: bool,
     ) -> exn::Result<Self, IoError> {
         Self::open_expanded_for_host(
-            ambient_host(),
+            default_host(),
             name,
             expanded,
             listed_sizes,
@@ -503,7 +503,7 @@ impl ParquetTableSource {
         store: Arc<dyn ObjectStore>,
         opts: ObjectStoreScanOptions,
     ) -> exn::Result<Self, IoError> {
-        Self::open_keys_with_object_store_for_host(ambient_host(), name, keys, store, opts)
+        Self::open_keys_with_object_store_for_host(default_host(), name, keys, store, opts)
     }
 
     pub fn open_keys_with_object_store_for_host(

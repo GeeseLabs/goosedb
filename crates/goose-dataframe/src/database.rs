@@ -403,7 +403,7 @@ impl Database {
             );
             let io = goose_io::IoGlobalContext::of(&global);
             let cache_host = Arc::clone(&global);
-            let cache = goose_io::run_io(async move {
+            let cache = goose_io::run_io_for_host(&global, &io, async move {
                 CachingObjectStore::open_for_host(
                     cache_host,
                     &dir_owned,
@@ -510,8 +510,10 @@ impl Drop for Database {
         let io = goose_io::IoGlobalContext::of(&self.global);
         io.spill_governor().drain_cleanup();
         if self.owns_cache {
-            let _scope = self.global.enter();
-            let _ = goose_io::run_io(async move { close_process_cache_in(&io).await });
+            let io_run = Arc::clone(&io);
+            let _ = goose_io::run_io_for_host(&self.global, &io_run, async move {
+                close_process_cache_in(&io).await
+            });
         }
     }
 }

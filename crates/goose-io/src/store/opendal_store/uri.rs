@@ -298,7 +298,7 @@ fn decode_cloud_rel_key(raw_rel: &str, full_uri: &str) -> exn::Result<String, Io
 
 #[cfg(feature = "test-utils")]
 pub fn parse_location(key: &str) -> exn::Result<ParsedLocation, IoError> {
-    parse_location_for_host(&crate::opendal_store::ambient_host(), key)
+    parse_location_for_host(&crate::opendal_store::default_host(), key)
 }
 
 pub fn parse_location_for_host(
@@ -430,7 +430,7 @@ pub(crate) fn remote_uri_from_key(base: &str, key: &str) -> String {
 
 /// Returns a canonical storage URI using the same key representation as object listings.
 pub fn canonicalize_remote_uri(uri: &str) -> exn::Result<String, IoError> {
-    canonicalize_remote_uri_for_host(&crate::opendal_store::ambient_host(), uri)
+    canonicalize_remote_uri_for_host(&crate::opendal_store::default_host(), uri)
 }
 
 pub fn canonicalize_remote_uri_for_host(

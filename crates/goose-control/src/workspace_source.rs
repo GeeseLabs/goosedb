@@ -238,6 +238,8 @@ impl WorkspaceSource for RemoteWorkspaceSource {
     fn load_if_changed(&self, last_etag: Option<&str>) -> exn::Result<WorkspaceLoad, ControlError> {
         let source = self.clone();
         let previous = last_etag.map(str::to_owned);
-        goose_io::run_io(async move { source.load_if_changed_async(previous.as_deref()).await })
+        goose_io::run_io_on(&self.store.host, async move {
+            source.load_if_changed_async(previous.as_deref()).await
+        })
     }
 }

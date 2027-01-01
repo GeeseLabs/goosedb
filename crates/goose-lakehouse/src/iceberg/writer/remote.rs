@@ -154,7 +154,7 @@ impl IcebergTableWriter {
         options: &SinkOptions,
         credentials: &StorageCredentials,
     ) -> exn::Result<IcebergCommitResult, IoError> {
-        let (host, io) = crate::object_store::ambient_host_and_io();
+        let (host, io) = crate::object_store::default_host_and_io();
         let (mode, error_if_exists) = commit_mode(write_mode);
         validate_format_version(options.effective_iceberg_format_version())?;
         let staged_fallback_fmt = staged_files
@@ -407,7 +407,10 @@ impl IcebergTableWriter {
                     let uri_for_write = uri.clone();
                     // A failed upload may still have stored the object.
                     attempt_artifacts.push(uri);
-                    crate::run_io(async move { store.write_all(&uri_for_write, bytes).await })?;
+                    let host = Arc::clone(&store.host);
+                    crate::object_store::run_io_on(&host, async move {
+                        store.write_all(&uri_for_write, bytes).await
+                    })?;
                     Ok(len)
                 },
             )?;
@@ -900,9 +903,12 @@ fn cleanup_uncommitted_remote_staged(
         if live_keys.contains(&normalized) {
             continue;
         }
+        let host = Arc::clone(&store.host);
         let store = Arc::clone(store);
         let key = uri.to_owned();
-        let _ = crate::object_store::run_cleanup_io(async move { store.delete_object(&key).await });
+        let _ = crate::object_store::run_cleanup_io_on(&host, async move {
+            store.delete_object(&key).await
+        });
     }
 }
 
@@ -965,9 +971,12 @@ fn upload_staged_files<'a>(
         let data_uri = child_uri(base_uri, &data_rel);
         artifacts.push(data_uri.clone());
         {
+            let host = Arc::clone(&store.host);
             let store = store.clone();
             let uri_for_write = data_uri.clone();
-            crate::run_io(async move { store.write_all(&uri_for_write, bytes).await })?;
+            crate::object_store::run_io_on(&host, async move {
+                store.write_all(&uri_for_write, bytes).await
+            })?;
         }
         committed_files.push(PathBuf::from(&data_uri));
         uploaded_files.push(UploadedStagedFile {

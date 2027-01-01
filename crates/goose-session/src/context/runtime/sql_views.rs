@@ -66,6 +66,7 @@ pub(crate) enum Store {
 impl Store {
     pub(crate) fn load(
         &self,
+        host: &Arc<goose_ir::GlobalContext>,
         id: &TableIdentifier,
     ) -> exn::Result<Option<(ViewMetadata, Option<String>)>, IoError> {
         let loaded = match self {
@@ -75,7 +76,7 @@ impl Store {
             Self::Rest(c) => {
                 let c = c.clone();
                 let id = id.clone();
-                return match goose_io::run_io(async move {
+                return match goose_io::run_io_on(host, async move {
                     c.load_view(&id.namespace.join("\x1f"), &id.name).await
                 }) {
                     Ok(v) => Ok(Some((v.metadata, Some(v.metadata_location)))),
@@ -88,6 +89,7 @@ impl Store {
     }
     fn publish(
         self,
+        host: &Arc<goose_ir::GlobalContext>,
         id: TableIdentifier,
         req: CreateViewRequest,
         etag: Option<String>,
@@ -108,7 +110,7 @@ impl Store {
                     c.replace_view_with_origin(&id.namespace, &id.name, r, origin)?;
                 }
                 Self::Rest(c) => {
-                    goose_io::run_io(async move {
+                    goose_io::run_io_on(host, async move {
                         c.replace_view(&id.namespace.join("\x1f"), &id.name, r)
                             .await
                     })?;
@@ -121,7 +123,7 @@ impl Store {
                     c.create_view_with_origin(&id.namespace, &id.name, req, origin)?;
                 }
                 Self::Rest(c) => {
-                    goose_io::run_io(async move {
+                    goose_io::run_io_on(host, async move {
                         c.create_view(&id.namespace.join("\x1f"), &id.name, req)
                             .await
                     })?;
@@ -132,6 +134,7 @@ impl Store {
     }
     pub(crate) fn remove(
         self,
+        host: &Arc<goose_ir::GlobalContext>,
         id: TableIdentifier,
         etag: Option<String>,
         origin: &goose_ir::WriteOriginWire,
@@ -144,11 +147,9 @@ impl Store {
                     .ok_or_else(|| IoError::cas_conflict("Missing view revision"))?,
                 origin,
             ),
-            Self::Rest(c) => {
-                goose_io::run_io(
-                    async move { c.drop_view(&id.namespace.join("\x1f"), &id.name).await },
-                )
-            }
+            Self::Rest(c) => goose_io::run_io_on(host, async move {
+                c.drop_view(&id.namespace.join("\x1f"), &id.name).await
+            }),
         }
     }
 }
@@ -204,7 +205,7 @@ impl SessionContext {
         };
         let ids = mounted.read_table_ids();
         for id in &ids {
-            if store.load(id)?.is_some() {
+            if store.load(self.global_context(), id)?.is_some() {
                 exn::bail!(IoError::invalid_sql(format!(
                     "'{name}' is a view, use DROP VIEW"
                 )));
@@ -234,7 +235,8 @@ impl SessionContext {
     pub(crate) fn view_store(&self, m: &MountSpec) -> exn::Result<Option<Store>, IoError> {
         m.check_caller(self.caller.as_ref())?;
         Ok(Some(match m.kind {
-            MountKind::Iceberg => Store::Cas(Box::new(S3CasCatalogAdapter::open(
+            MountKind::Iceberg => Store::Cas(Box::new(S3CasCatalogAdapter::open_for_global(
+                self.global_context(),
                 &m.source,
                 self.mount_credentials(m, &m.source)?,
             )?)),
@@ -283,7 +285,9 @@ impl SessionContext {
                             Store::Cas(c) => c.list_views(&parts),
                             Store::Rest(c) => {
                                 let c = c.clone();
-                                match goose_io::run_io(async move { c.list_views(&n).await }) {
+                                match goose_io::run_io_on(self.global_context(), async move {
+                                    c.list_views(&n).await
+                                }) {
                                     Ok(ids) => Ok(ids.into_iter().map(|id| id.name).collect()),
                                     Err(e) if optional_endpoint(&e) => Ok(Vec::new()),
                                     Err(e) => Err(e),
@@ -329,7 +333,7 @@ impl SessionContext {
             }
             let ns_parts = [ns.clone()];
             let id = directory_table_id(Some(&ns_parts), &name);
-            let Ok(Some((md, _))) = store.load(&id) else {
+            let Ok(Some((md, _))) = store.load(self.global_context(), &id) else {
                 continue;
             };
             if !md.properties.is_empty() {
@@ -536,7 +540,7 @@ impl SessionContext {
         let Some(store) = self.view_store(m)? else {
             return Ok(None);
         };
-        Ok(store.load(id)?.map(|(md, _)| md))
+        Ok(store.load(self.global_context(), id)?.map(|(md, _)| md))
     }
 
     pub(crate) fn catalog_view_exists(&self, name: &str) -> exn::Result<bool, IoError> {
@@ -1004,12 +1008,16 @@ impl SessionContext {
             {
                 exn::bail!(exists());
             }
-            let mut current = store.load(&id).map_err(DataFrameError::from_io)?;
+            let mut current = store
+                .load(self.global_context(), &id)
+                .map_err(DataFrameError::from_io)?;
             if current.is_none()
                 && create.is_none()
                 && let Some(fallback) = mounted.fallback_table_id()
             {
-                current = store.load(&fallback).map_err(DataFrameError::from_io)?;
+                current = store
+                    .load(self.global_context(), &fallback)
+                    .map_err(DataFrameError::from_io)?;
                 if current.is_some() {
                     id = fallback;
                 }
@@ -1023,7 +1031,7 @@ impl SessionContext {
             if create.is_none() {
                 if let Some((_, etag)) = current {
                     store
-                        .remove(id, etag, &self.write_origin)
+                        .remove(self.global_context(), id, etag, &self.write_origin)
                         .map_err(DataFrameError::from_io)?;
                     return Ok(dropped);
                 }
@@ -1122,7 +1130,7 @@ impl SessionContext {
             .with_default_catalog(alias)
             .with_properties(properties);
             store
-                .publish(id, req, expected, &self.write_origin)
+                .publish(self.global_context(), id, req, expected, &self.write_origin)
                 .map_err(DataFrameError::from_io)?;
         } else {
             let schema = schema.with_qualifier(&key);

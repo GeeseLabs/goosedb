@@ -47,7 +47,7 @@ pub fn plan_data_compaction(
     table_dir: &Path,
     config: &DataCompactionConfig,
 ) -> exn::Result<DataCompactionPlan, IoError> {
-    let io = crate::object_store::ambient_io();
+    let io = crate::object_store::default_io();
     plan_with_backend(
         &io,
         &CompactBackend::Local(table_dir.to_path_buf()),
@@ -65,7 +65,7 @@ pub fn plan_data_compaction_location(
     config: &DataCompactionConfig,
     credentials: &StorageCredentials,
 ) -> exn::Result<DataCompactionPlan, IoError> {
-    let io = crate::object_store::ambient_io();
+    let io = crate::object_store::default_io();
     if !is_remote_uri(location) {
         let local = local_path_from_location(location)?;
         credentials
@@ -104,7 +104,7 @@ pub fn plan_data_compaction_catalog(
     config: &DataCompactionConfig,
     credentials: &StorageCredentials,
 ) -> exn::Result<DataCompactionPlan, IoError> {
-    let io = crate::object_store::ambient_io();
+    let io = crate::object_store::default_io();
     let base_uri = location.trim_end_matches('/').to_owned();
     let backend = CompactBackend::from_catalog_in(
         std::sync::Arc::clone(&io),
@@ -310,7 +310,7 @@ fn plan_with_backend(
         base_schema_id: meta.current_schema_id,
         base_metadata_location: Some(loaded_table.prev_meta_uri),
         _pin: Some(SnapshotPin::register(
-            &crate::LakehouseGlobalContext::of(&crate::object_store::ambient_host()),
+            &crate::LakehouseGlobalContext::of(&crate::object_store::default_host()),
             meta,
             snapshot,
             credentials,

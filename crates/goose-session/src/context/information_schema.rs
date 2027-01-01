@@ -611,10 +611,12 @@ impl SessionContext {
                     MountKind::IcebergRest => {
                         let client =
                             mount.rest_client_for(self.runtime.secrets(), self.caller.as_ref())?;
-                        goose_io::run_io(async move { client.list_namespaces().await })?
-                            .into_iter()
-                            .map(|parts| parts.join("."))
-                            .collect()
+                        goose_io::run_io_on(self.global_context(), async move {
+                            client.list_namespaces().await
+                        })?
+                        .into_iter()
+                        .map(|parts| parts.join("."))
+                        .collect()
                     }
                     MountKind::Sample if mount.sample().is_none() => SampleDataset::ALL
                         .into_iter()

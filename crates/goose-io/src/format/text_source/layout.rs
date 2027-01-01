@@ -126,7 +126,7 @@ pub fn sample_text_layout(
         Err(err) if err.code == goose_ir::ErrorCode::TableNotFound => return Ok(None),
         Err(err) => return Err(err),
     };
-    let host = crate::text_source::ambient_host();
+    let host = crate::text_source::default_host();
     sample_text_layout_from_expanded(&host, location, &expanded, format, options, credentials)
 }
 
@@ -149,7 +149,7 @@ pub fn sample_text_layout_from_keys(
             scan_root: Some(location.to_owned()),
         })
         .collect();
-    let host = crate::text_source::ambient_host();
+    let host = crate::text_source::default_host();
     sample_text_layout_from_expanded(&host, location, &expanded, format, options, credentials)
 }
 

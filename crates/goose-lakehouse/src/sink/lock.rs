@@ -49,7 +49,7 @@ pub(crate) const STAGING_DIR_PREFIX: &str = ".goose-tmp-";
 
 /// Generates a unique run ID for staging directories and append-safe shard filenames.
 pub fn new_run_id() -> String {
-    new_run_id_for_host(&crate::object_store::ambient_host())
+    new_run_id_for_host(&crate::object_store::default_host())
 }
 
 pub fn new_run_id_for_host(host: &goose_ir::GlobalContext) -> String {
@@ -157,7 +157,7 @@ pub(crate) fn lock_dataset_target(
     config: &SinkConfig,
     outcomes: &[crate::sink::DriverSinkOutcome],
 ) -> exn::Result<SinkTargetLock, IoError> {
-    let lh = crate::LakehouseGlobalContext::of(&crate::object_store::ambient_host());
+    let lh = crate::LakehouseGlobalContext::of(&crate::object_store::default_host());
     lock_dataset_target_in(&lh, config, outcomes)
 }
 
@@ -343,7 +343,7 @@ pub(crate) fn raw_staging_dir_for_location(target_location: &str, run_id: &str) 
 /// Computes a sibling staging directory path on the same filesystem as `target_path`
 /// so atomic renames never cross mount points and never pollute `target_path` on error.
 pub fn staging_dir_for(target_path: &Path, run_id: &str) -> PathBuf {
-    let host = crate::object_store::ambient_host();
+    let host = crate::object_store::default_host();
     let lh = crate::LakehouseGlobalContext::of(&host);
     staging_dir_for_in(&host, &lh, target_path, run_id)
 }
@@ -418,7 +418,7 @@ fn directory_inventory(target: &Path) -> exn::Result<Arc<Inventory>, IoError> {
 
 /// Best-effort cleanup of a temporary staging directory.
 pub fn cleanup_staging_dir(staging_dir: &Path) {
-    let lh = crate::LakehouseGlobalContext::of(&crate::object_store::ambient_host());
+    let lh = crate::LakehouseGlobalContext::of(&crate::object_store::default_host());
     cleanup_staging_dir_in(&lh, staging_dir);
 }
 

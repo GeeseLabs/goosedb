@@ -56,7 +56,7 @@ use crate::sink::lock::validate_staging_dir_location;
 /// Pre-validates a remote object-storage sink on the coordinator before launching workers so
 /// conflicts and schema mismatches fail fast before any worker uploads objects.
 pub fn prepare_remote_sink(config: &SinkConfig, schema: &Schema) -> exn::Result<(), IoError> {
-    let (host, io) = crate::object_store::ambient_host_and_io();
+    let (host, io) = crate::object_store::default_host_and_io();
     prepare_remote_sink_in(&host, &io, config, schema)
 }
 
@@ -194,7 +194,7 @@ pub fn prepare_remote_sink_in(
 /// Best-effort cleanup of remote staged objects written by workers for an aborted or cancelled
 /// sink run before commit.
 pub fn cleanup_aborted_remote_sink(config: &SinkConfig, run_id: &str) {
-    let (host, io) = crate::object_store::ambient_host_and_io();
+    let (host, io) = crate::object_store::default_host_and_io();
     let lh = crate::LakehouseGlobalContext::of(&host);
     cleanup_aborted_remote_sink_in(&host, &io, &lh, config, run_id);
 }
@@ -345,7 +345,7 @@ pub fn commit_sink(
     schema: &Schema,
     outcomes: Vec<DriverSinkOutcome>,
 ) -> exn::Result<SinkCommitSummary, IoError> {
-    let (host, io) = crate::object_store::ambient_host_and_io();
+    let (host, io) = crate::object_store::default_host_and_io();
     commit_sink_in(&host, &io, config, schema, outcomes)
 }
 
@@ -783,6 +783,7 @@ fn commit_iceberg_remote(
 
     // Transfer rollback ownership of worker-uploaded files into `commit_parquet_files_location`.
     precommit_guard.disarm();
+    let _host_guard = host.enter();
     let commit_res = IcebergTableWriter::commit_parquet_files_location_with_options(
         target_location,
         schema,

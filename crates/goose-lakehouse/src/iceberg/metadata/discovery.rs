@@ -16,6 +16,7 @@
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use goose_iceberg_spec::SpecError;
 pub(crate) use goose_iceberg_spec::child_mapping_key;
@@ -142,9 +143,12 @@ pub(crate) fn remote_metadata_names(
     prefix: &str,
 ) -> exn::Result<Vec<String>, IoError> {
     let entries = {
+        let host = Arc::clone(&store.host);
         let store = store.clone();
         let prefix = prefix.to_owned();
-        match crate::run_io(async move { store.list_entries(&prefix, false).await }) {
+        match crate::object_store::run_io_on(&host, async move {
+            store.list_entries(&prefix, false).await
+        }) {
             Ok(entries) => entries,
             Err(e)
                 if e.code == goose_ir::ErrorCode::TableNotFound
@@ -247,9 +251,10 @@ pub fn find_latest_metadata_location_in_store(
 ) -> exn::Result<Option<(u64, String, IcebergTableMetadata)>, IoError> {
     let trimmed = table_location.trim_end_matches('/');
     let read = |uri: &str| -> exn::Result<Option<_>, IoError> {
+        let host = Arc::clone(&store.host);
         let store = store.clone();
         let uri = uri.to_owned();
-        match crate::run_io(async move { store.read_all(&uri).await }) {
+        match crate::object_store::run_io_on(&host, async move { store.read_all(&uri).await }) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => Ok(None),
             Err(e) => Err(e),
@@ -304,9 +309,11 @@ pub fn find_latest_metadata_location_in_store(
             IoError::data_corruption(format!("Invalid Iceberg version hint {hint_path}: {e}"))
         })?;
     let load = |uri: &str| {
+        let host = Arc::clone(&store.host);
         let store = store.clone();
         let uri_owned = uri.to_owned();
-        let bytes = crate::run_io(async move { store.read_all(&uri_owned).await })?;
+        let bytes =
+            crate::object_store::run_io_on(&host, async move { store.read_all(&uri_owned).await })?;
         parse(&bytes, uri)
     };
     let selected = select_metadata_file(

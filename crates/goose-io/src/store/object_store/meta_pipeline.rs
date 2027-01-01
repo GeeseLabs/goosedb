@@ -46,7 +46,7 @@ const MAX_DECODE_WORKERS: usize = 32;
 const MAX_LOCAL_METADATA_WORKERS: usize = 64;
 
 pub fn metadata_decode_threads(work_hint: usize) -> usize {
-    metadata_decode_threads_for_host(&crate::object_store::ambient_host(), work_hint)
+    metadata_decode_threads_for_host(&crate::object_store::default_host(), work_hint)
 }
 
 pub(crate) fn metadata_decode_threads_for_host(host: &GlobalContext, work_hint: usize) -> usize {
@@ -56,7 +56,7 @@ pub(crate) fn metadata_decode_threads_for_host(host: &GlobalContext, work_hint: 
 }
 
 pub(crate) fn local_metadata_threads(work_hint: usize) -> usize {
-    local_metadata_threads_for_host(&crate::object_store::ambient_host(), work_hint)
+    local_metadata_threads_for_host(&crate::object_store::default_host(), work_hint)
 }
 
 pub(crate) fn local_metadata_threads_for_host(host: &GlobalContext, work_hint: usize) -> usize {

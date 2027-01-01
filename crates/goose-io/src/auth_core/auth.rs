@@ -489,7 +489,7 @@ impl JwtVerifier {
         match &self.host {
             Some(host) => self.verify_caller_for_host(host, token).await,
             None => {
-                let host = crate::caching::ambient_host();
+                let host = crate::object_store::default_host();
                 self.verify_caller_for_host(&host, token).await
             }
         }

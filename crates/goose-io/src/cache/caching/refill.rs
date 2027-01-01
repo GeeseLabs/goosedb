@@ -174,73 +174,82 @@ impl CachingObjectStore {
         let bypasses = self.bypasses.clone();
         let circuit_breaker = self.circuit_breaker.clone();
         let fills_suspended = self.fills_suspended.clone();
-        drop(crate::object_store::spawn_io(async move {
-            let _slot = slot;
-            let _charge = charge;
-            let _credit = credit;
-            // Release the completed flights and their backing allocations before
-            // returning the slot that warm close uses as its completion barrier.
-            let entries = staged;
-            if fills_suspended.load(Ordering::Acquire) {
-                bypasses.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            let Some(_cb_permit) = circuit_breaker.try_enter() else {
-                bypasses.fetch_add(1, Ordering::Relaxed);
-                return;
-            };
-            // cache2 rejects mutations during drain. Keep the group visible to
-            // overlapping readers until it reaches L2 or publication is abandoned.
-            let _publish = refill.publish.lock().await;
-            let Ok(_disk) = tier
-                .device
-                .get()
-                .expect("open cache device")
-                .acquire_async(size as u64)
-                .await
-            else {
-                bypasses.fetch_add(1, Ordering::Relaxed);
-                return;
-            };
-            let cache = &tier.opened.get().expect("open scan tier").0;
-            let mut accepted = false;
-            for (leader, bytes) in &entries {
-                if fills_suspended.load(Ordering::Acquire) || circuit_breaker.is_open() {
+        drop(
+            Arc::new(crate::object_store::IoRequestContext::for_io(Arc::clone(
+                &self.io,
+            )))
+            .spawn_io(async move {
+                let _slot = slot;
+                let _charge = charge;
+                let _credit = credit;
+                // Release the completed flights and their backing allocations before
+                // returning the slot that warm close uses as its completion barrier.
+                let entries = staged;
+                if fills_suspended.load(Ordering::Acquire) {
                     bypasses.fetch_add(1, Ordering::Relaxed);
-                    break;
+                    return;
                 }
-                let mut result = cache.put_l2(&leader.key, bytes);
-                for _ in 0..3 {
-                    if !result.as_ref().is_err_and(|e| {
-                        matches!(
-                            e.kind(),
-                            cache2::ErrorKind::Overloaded | cache2::ErrorKind::Busy
-                        )
-                    }) {
+                let Some(_cb_permit) = circuit_breaker.try_enter() else {
+                    bypasses.fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                // cache2 rejects mutations during drain. Keep the group visible to
+                // overlapping readers until it reaches L2 or publication is abandoned.
+                let _publish = refill.publish.lock().await;
+                let Ok(_disk) = tier
+                    .device
+                    .get()
+                    .expect("open cache device")
+                    .acquire_async(size as u64)
+                    .await
+                else {
+                    bypasses.fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                let cache = &tier.opened.get().expect("open scan tier").0;
+                let mut accepted = false;
+                for (leader, bytes) in &entries {
+                    if fills_suspended.load(Ordering::Acquire) || circuit_breaker.is_open() {
+                        bypasses.fetch_add(1, Ordering::Relaxed);
                         break;
                     }
-                    // Region rotation may reject the next record until the
-                    // preceding writes reach disk. Retry in this bounded
-                    // background task, after the triggering scan has its bytes.
-                    if cache.drain().await.is_err() {
-                        break;
+                    let mut result = cache.put_l2(&leader.key, bytes);
+                    for _ in 0..3 {
+                        if !result.as_ref().is_err_and(|e| {
+                            matches!(
+                                e.kind(),
+                                cache2::ErrorKind::Overloaded | cache2::ErrorKind::Busy
+                            )
+                        }) {
+                            break;
+                        }
+                        // Region rotation may reject the next record until the
+                        // preceding writes reach disk. Retry in this bounded
+                        // background task, after the triggering scan has its bytes.
+                        if cache.drain().await.is_err() {
+                            break;
+                        }
+                        result = cache.put_l2(&leader.key, bytes);
                     }
-                    result = cache.put_l2(&leader.key, bytes);
-                }
-                match result {
-                    Ok(_) => {
-                        circuit_breaker.record_success();
-                        accepted = true;
+                    match result {
+                        Ok(_) => {
+                            circuit_breaker.record_success();
+                            accepted = true;
+                        }
+                        Err(err) => {
+                            Self::count_cache_error(&bypasses, &circuit_breaker, "put", &err)
+                        }
                     }
-                    Err(err) => Self::count_cache_error(&bypasses, &circuit_breaker, "put", &err),
                 }
-            }
-            if accepted {
-                match cache.drain().await {
-                    Ok(()) => circuit_breaker.record_success(),
-                    Err(err) => Self::count_cache_error(&bypasses, &circuit_breaker, "drain", &err),
+                if accepted {
+                    match cache.drain().await {
+                        Ok(()) => circuit_breaker.record_success(),
+                        Err(err) => {
+                            Self::count_cache_error(&bypasses, &circuit_breaker, "drain", &err)
+                        }
+                    }
                 }
-            }
-        }));
+            }),
+        );
     }
 }

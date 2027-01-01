@@ -69,8 +69,8 @@ pub use self::validate::LintWarning;
 pub use self::validate::TrustPosture;
 use crate::mounts::MountKind;
 
-pub(crate) fn ambient_host() -> std::sync::Arc<goose_ir::GlobalContext> {
-    crate::caching::ambient_host()
+pub(crate) fn default_host() -> std::sync::Arc<goose_ir::GlobalContext> {
+    crate::object_store::default_host()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

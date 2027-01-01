@@ -93,12 +93,12 @@ pub(crate) const SCHEMA_SAMPLE_FILES: usize = 8;
 const STDIN_MAX_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const CSV_SCAN_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
-pub(crate) fn ambient_host() -> Arc<goose_ir::GlobalContext> {
-    crate::caching::ambient_host()
+pub(crate) fn default_host() -> Arc<goose_ir::GlobalContext> {
+    crate::object_store::default_host()
 }
 
-pub(crate) fn ambient_io() -> Arc<crate::IoGlobalContext> {
-    crate::IoGlobalContext::of(&ambient_host())
+pub(crate) fn default_io() -> Arc<crate::IoGlobalContext> {
+    crate::object_store::default_io()
 }
 
 /// Streaming, parallel RFC 4180 CSV/TSV and NDJSON/JSONL [`TableSource`].
@@ -136,7 +136,7 @@ impl TextTableSource {
         credentials: StorageCredentials,
     ) -> exn::Result<Self, IoError> {
         Self::open_locations_with_options_for_host(
-            ambient_host(),
+            default_host(),
             name,
             locations,
             forced_format,
@@ -196,7 +196,7 @@ impl TextTableSource {
         credentials: StorageCredentials,
     ) -> exn::Result<Self, IoError> {
         Self::open_locations_with_schema_for_host(
-            ambient_host(),
+            default_host(),
             name,
             locations,
             forced_format,
@@ -376,7 +376,7 @@ impl TextTableSource {
         format: Option<TextFormat>,
         options: TextScanOptions,
     ) -> exn::Result<Self, IoError> {
-        Self::open_input_bytes_for_host(ambient_host(), name, bytes, format, options)
+        Self::open_input_bytes_for_host(default_host(), name, bytes, format, options)
     }
 
     pub fn open_input_bytes_for_host(
@@ -682,7 +682,7 @@ impl TextTableSource {
         stripe_bytes: u64,
     ) -> exn::Result<Self, IoError> {
         Self::open_expanded_with_options_for_host(
-            ambient_host(),
+            default_host(),
             name,
             expanded,
             forced_format,

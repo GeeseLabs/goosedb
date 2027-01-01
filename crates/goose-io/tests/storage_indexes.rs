@@ -67,6 +67,8 @@ fn write(path: &Path, name: &str, groups: usize, position: BloomFilterPosition) 
 
 #[test]
 fn parsed_footer_reuses_only_the_current_version() {
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let _host_guard = host.enter();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("value.parquet");
     let store = Arc::new(SimulatedObjectStore::new(simulated_store::unthrottled()));
@@ -195,6 +197,8 @@ fn batch_index_reads_across_row_groups() {
 
 #[test]
 fn dense_dictionary_reuses_values_until_payload_changes() {
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let _host_guard = host.enter();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("dictionary.parquet");
     let write_values = |first: &str| {

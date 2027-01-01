@@ -76,7 +76,10 @@ async fn arrow_and_http_terminators_require_successful_publication() {
         let (client, server) = tokio::join!(client, listener.accept());
         let mut client = client.unwrap();
         let (mut server, _) = server.unwrap();
-        let stream = Arc::new(LiveArrow::new(Arc::default()));
+        let stream = Arc::new(LiveArrow::new(
+            goose_ir::GlobalContext::builder_from_host().build(),
+            Arc::default(),
+        ));
         let producer = stream.clone();
         let worker = std::thread::spawn(move || {
             let started = producer.start_empty(&goose_ir::Schema::new(vec![]));

@@ -52,7 +52,7 @@ pub fn compile_auth(
     auth: &AuthSpec,
     posture: &TrustPosture,
 ) -> exn::Result<Option<SecretSpec>, IoError> {
-    let host = crate::workspace::ambient_host();
+    let host = crate::workspace::default_host();
     compile_auth_for_host(&host, name, auth, posture)
 }
 

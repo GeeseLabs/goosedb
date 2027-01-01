@@ -81,7 +81,7 @@ impl DecodedCaches {
     }
 
     pub fn current() -> Self {
-        crate::caching::ambient_io().decoded.clone()
+        crate::object_store::default_io().decoded.clone()
     }
 
     pub fn metadata(&self) -> &Arc<Cache<Arc<ParquetMetaData>>> {

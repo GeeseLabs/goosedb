@@ -55,7 +55,7 @@ impl ParquetTableSource {
         credentials: crate::credentials::StorageCredentials,
     ) -> exn::Result<Arc<Self>, IoError> {
         Self::from_stage_scan_for_host(
-            crate::parquet_reader::ambient_host(),
+            crate::parquet_reader::default_host(),
             name,
             scan,
             footer_blobs,
@@ -399,7 +399,7 @@ pub(crate) fn validate_physical_hive_consistency(
 
 #[cfg(feature = "test-utils")]
 pub(crate) fn synthetic_parquet_table_source(cached: CachedParquetFile) -> ParquetTableSource {
-    let host = crate::parquet_reader::ambient_host();
+    let host = crate::parquet_reader::default_host();
     let io = crate::IoGlobalContext::of(&host);
     let object_store_opts = ObjectStoreScanOptions::default_for_host(&host);
     let schema = cached.file_schema.clone();

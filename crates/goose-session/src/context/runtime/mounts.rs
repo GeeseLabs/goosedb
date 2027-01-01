@@ -180,7 +180,7 @@ impl SessionContext {
                     let client = client.clone();
                     let ns_owned = identifier.namespace.join("\x1f");
                     let table_owned = identifier.name;
-                    let found = goose_io::run_io(async move {
+                    let found = goose_io::run_io_on(self.global_context(), async move {
                         client.load_registration(&ns_owned, &table_owned).await
                     });
                     let (location, grants) = match found {
@@ -378,7 +378,7 @@ impl SessionContext {
                     let client = client.clone();
                     let ns_owned = identifier.namespace.join("\x1f");
                     let table_owned = identifier.name;
-                    match goose_io::run_io(async move {
+                    match goose_io::run_io_on(self.global_context(), async move {
                         client.load_registration(&ns_owned, &table_owned).await
                     }) {
                         Ok(value) => {
@@ -431,15 +431,15 @@ impl SessionContext {
             && self.active_directory_namespace(mount) != Some("default")
         {
             if goose_io::is_remote_uri(&candidate) {
-                let store = goose_io::OpenDalObjectStore::from_uri(
+                let store = goose_io::OpenDalObjectStore::from_uri_for_host(
+                    Arc::clone(self.global_context()),
                     &candidate,
                     self.mount_credentials(mount, &candidate)?,
                 )?;
                 let candidate_owned = candidate.clone();
-                let entries =
-                    goose_io::run_io(
-                        async move { store.list_entries(&candidate_owned, false).await },
-                    );
+                let entries = goose_io::run_io_on(self.global_context(), async move {
+                    store.list_entries(&candidate_owned, false).await
+                });
                 match entries {
                     Ok(list) if !list.is_empty() => return Ok(Some(candidate)),
                     Ok(_) => return Ok(None),
@@ -585,12 +585,15 @@ impl SessionContext {
             let candidate = format!("{location}.{extension}");
             if goose_io::is_remote_uri(&candidate) {
                 use goose_io::ObjectStore;
-                let store = goose_io::OpenDalObjectStore::from_uri(
+                let store = goose_io::OpenDalObjectStore::from_uri_for_host(
+                    Arc::clone(self.global_context()),
                     &candidate,
                     self.mount_credentials(mount, &candidate)?,
                 )?;
                 let candidate_check = candidate.clone();
-                match goose_io::run_io(async move { store.file_len(&candidate_check).await }) {
+                match goose_io::run_io_on(self.global_context(), async move {
+                    store.file_len(&candidate_check).await
+                }) {
                     Ok(_) => return open(&candidate).map(Some),
                     Err(err) if err.code == ErrorCode::TableNotFound => {}
                     Err(err) => return Err(err),
@@ -921,16 +924,15 @@ impl SessionContext {
                     }
                 };
                 if goose_io::is_remote_uri(root) {
-                    let store = goose_io::OpenDalObjectStore::from_uri(
+                    let store = goose_io::OpenDalObjectStore::from_uri_for_host(
+                        Arc::clone(self.global_context()),
                         root,
                         self.mount_credentials(mount, root)?,
                     )?;
                     let root_owned = root.to_owned();
-                    for entry in
-                        goose_io::run_io(
-                            async move { store.list_entries(&root_owned, false).await },
-                        )?
-                    {
+                    for entry in goose_io::run_io_on(self.global_context(), async move {
+                        store.list_entries(&root_owned, false).await
+                    })? {
                         if entry.is_dir && self.is_active_namespace_root(mount, &entry.uri)? {
                             continue;
                         }
@@ -992,15 +994,18 @@ impl SessionContext {
                     vec![namespace.to_owned()]
                 } else {
                     let client_ns = client.clone();
-                    goose_io::run_io(async move { client_ns.list_namespaces().await })?
-                        .into_iter()
-                        .map(|parts| parts.join("\x1f"))
-                        .collect()
+                    goose_io::run_io_on(self.global_context(), async move {
+                        client_ns.list_namespaces().await
+                    })?
+                    .into_iter()
+                    .map(|parts| parts.join("\x1f"))
+                    .collect()
                 };
                 for ns in namespaces {
                     let client_tbl = client.clone();
-                    for ident in goose_io::run_io(async move { client_tbl.list_tables(&ns).await })?
-                    {
+                    for ident in goose_io::run_io_on(self.global_context(), async move {
+                        client_tbl.list_tables(&ns).await
+                    })? {
                         names.insert((ident.name, ident.namespace.join("\x1f")));
                     }
                 }

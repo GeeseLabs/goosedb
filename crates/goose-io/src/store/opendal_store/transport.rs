@@ -42,7 +42,7 @@ use crate::object_store::Upload;
 
 #[cfg(feature = "test-utils")]
 pub fn retry_after(headers: &http::HeaderMap) -> Option<Duration> {
-    retry_after_for_host(&crate::opendal_store::ambient_host(), headers)
+    retry_after_for_host(&crate::opendal_store::default_host(), headers)
 }
 
 pub(crate) fn retry_after_for_host(

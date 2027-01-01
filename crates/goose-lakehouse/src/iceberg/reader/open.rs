@@ -171,7 +171,7 @@ impl IcebergTableSource {
         let selector = snapshot_id
             .map(IcebergSnapshotSelector::SnapshotId)
             .unwrap_or(IcebergSnapshotSelector::Current);
-        let (host, io) = crate::object_store::ambient_host_and_io();
+        let (host, io) = crate::object_store::default_host_and_io();
         Self::open_local_metadata_at_for_host(host, io, name, table_dir, metadata, selector)
     }
 
@@ -204,7 +204,7 @@ impl IcebergTableSource {
         table_dir: impl AsRef<Path>,
         snapshot_id: Option<i64>,
     ) -> exn::Result<Self, IoError> {
-        let (host, io) = crate::object_store::ambient_host_and_io();
+        let (host, io) = crate::object_store::default_host_and_io();
         Self::open_for_host(host, io, name, table_dir, snapshot_id)
     }
 
@@ -229,7 +229,7 @@ impl IcebergTableSource {
         table_dir: impl AsRef<Path>,
         selector: IcebergSnapshotSelector,
     ) -> exn::Result<Self, IoError> {
-        let (host, io) = crate::object_store::ambient_host_and_io();
+        let (host, io) = crate::object_store::default_host_and_io();
         Self::open_at_for_host(host, io, name, table_dir, selector)
     }
 
@@ -273,7 +273,7 @@ impl IcebergTableSource {
         meta_path: impl AsRef<Path>,
         selector: IcebergSnapshotSelector,
     ) -> exn::Result<Self, IoError> {
-        let (host, io) = crate::object_store::ambient_host_and_io();
+        let (host, io) = crate::object_store::default_host_and_io();
         Self::open_metadata_file_at_for_host(host, io, name, meta_path, selector)
     }
 
@@ -313,7 +313,7 @@ impl IcebergTableSource {
         snapshot_id: Option<i64>,
         credentials: crate::credentials::StorageCredentials,
     ) -> exn::Result<Self, IoError> {
-        let (host, io) = crate::object_store::ambient_host_and_io();
+        let (host, io) = crate::object_store::default_host_and_io();
         Self::open_location_for_host(host, io, name, location, snapshot_id, credentials)
     }
 
@@ -340,7 +340,7 @@ impl IcebergTableSource {
         selector: IcebergSnapshotSelector,
         credentials: crate::credentials::StorageCredentials,
     ) -> exn::Result<Self, IoError> {
-        let (host, io) = crate::object_store::ambient_host_and_io();
+        let (host, io) = crate::object_store::default_host_and_io();
         Self::open_location_at_for_host(host, io, name, location, selector, credentials)
     }
 
@@ -427,7 +427,7 @@ impl IcebergTableSource {
                 "Remote Iceberg table metadata cannot point to a local location"
             ));
         }
-        let (host, io) = crate::object_store::ambient_host_and_io();
+        let (host, io) = crate::object_store::default_host_and_io();
         Self::from_metadata_filtered(IcebergOpenContext {
             host,
             io,
@@ -451,7 +451,7 @@ impl IcebergTableSource {
         store: Arc<dyn ObjectStore>,
         credentials: crate::credentials::StorageCredentials,
     ) -> exn::Result<Self, IoError> {
-        let (host, io) = crate::object_store::ambient_host_and_io();
+        let (host, io) = crate::object_store::default_host_and_io();
         Self::open_with_store_for_host(
             host,
             io,
@@ -497,7 +497,7 @@ impl IcebergTableSource {
         store: Arc<dyn ObjectStore>,
         credentials: crate::credentials::StorageCredentials,
     ) -> exn::Result<Self, IoError> {
-        let (host, io) = crate::object_store::ambient_host_and_io();
+        let (host, io) = crate::object_store::default_host_and_io();
         Self::open_with_store_at_for_host(
             host,
             io,
@@ -541,7 +541,7 @@ impl IcebergTableSource {
         metadata: IcebergTableMetadata,
     ) -> exn::Result<Self, IoError> {
         Self::open_loaded_metadata_at_for_host(
-            crate::object_store::ambient_host_and_io(),
+            crate::object_store::default_host_and_io(),
             name,
             metadata_location,
             selector,
@@ -594,7 +594,7 @@ impl IcebergTableSource {
         allowed_keys: &HashSet<PathBuf>,
         storage_credentials: crate::credentials::StorageCredentials,
     ) -> exn::Result<Self, IoError> {
-        let (host, io) = crate::object_store::ambient_host_and_io();
+        let (host, io) = crate::object_store::default_host_and_io();
         let allowed: HashSet<String> = allowed_keys
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
@@ -622,7 +622,7 @@ impl IcebergTableSource {
         store: Option<Arc<dyn ObjectStore>>,
         storage_credentials: crate::credentials::StorageCredentials,
     ) -> exn::Result<Self, IoError> {
-        let (host, io) = crate::object_store::ambient_host_and_io();
+        let (host, io) = crate::object_store::default_host_and_io();
         Self::from_metadata_filtered(IcebergOpenContext {
             host,
             io,

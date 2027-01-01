@@ -159,7 +159,7 @@ pub fn load_from_path(
     profile: Option<&str>,
     posture: TrustPosture,
 ) -> exn::Result<LoadedWorkspace, IoError> {
-    let host = crate::workspace::ambient_host();
+    let host = crate::workspace::default_host();
     load_from_path_for_host(&host, path, profile, posture)
 }
 
@@ -180,7 +180,7 @@ pub fn load_with_sources(
     profile: Option<&str>,
     posture: TrustPosture,
 ) -> exn::Result<(LoadedWorkspace, BTreeMap<String, String>), IoError> {
-    let host = crate::workspace::ambient_host();
+    let host = crate::workspace::default_host();
     load_with_sources_for_host(&host, path, profile, posture)
 }
 
@@ -307,7 +307,7 @@ fn load(
 }
 
 pub fn discover_in_dir(dir: impl AsRef<Path>) -> exn::Result<Option<PathBuf>, IoError> {
-    let host = crate::workspace::ambient_host();
+    let host = crate::workspace::default_host();
     discover_in_dir_for_host(&host, dir)
 }
 

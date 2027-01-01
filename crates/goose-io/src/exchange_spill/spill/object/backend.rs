@@ -62,7 +62,7 @@ pub struct OpenDalSpillBackend {
 
 impl OpenDalSpillBackend {
     pub fn open(root_uri: &str, credentials: StorageCredentials) -> exn::Result<Self, IoError> {
-        let (host, io) = crate::object_store::ambient_host_and_io();
+        let (host, io) = crate::object_store::default_host_and_io();
         Self::open_for_host(host, io, root_uri, credentials)
     }
 
@@ -85,7 +85,7 @@ impl OpenDalSpillBackend {
     }
 
     pub fn from_store(store: Arc<OpenDalObjectStore>) -> Self {
-        let (host, io) = crate::object_store::ambient_host_and_io();
+        let (host, io) = crate::object_store::default_host_and_io();
         Self::from_store_for_host(host, io, store)
     }
 

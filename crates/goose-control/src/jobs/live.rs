@@ -161,9 +161,10 @@ pub struct LiveArrow {
     pub rows: AtomicUsize,
     pub bytes: AtomicUsize,
     cancel: Arc<AtomicBool>,
+    host: Arc<goose_ir::GlobalContext>,
 }
 impl LiveArrow {
-    pub fn new(cancel: Arc<AtomicBool>) -> Self {
+    pub fn new(host: Arc<goose_ir::GlobalContext>, cancel: Arc<AtomicBool>) -> Self {
         let (send, recv) = asyncband::mpsc::bounded(2);
         Self {
             writer: Default::default(),
@@ -179,6 +180,7 @@ impl LiveArrow {
             rows: Default::default(),
             bytes: Default::default(),
             cancel,
+            host,
         }
     }
     pub(crate) async fn wait_ready(&self) {
@@ -272,10 +274,11 @@ impl LiveArrow {
                 .as_ref()
                 .map(Arc::downgrade)
                 .ok_or_else(|| ControlError::cancelled("Result stream closed"))?;
+            let runtime = crate::jobs::runtime(&self.host);
             let output = Writer {
                 send,
                 cancel: self.cancel.clone(),
-                runtime: crate::jobs::runtime(),
+                runtime,
                 finalizing: self.finalizing.clone(),
             };
             let failed = |e: crate::jobs::PageError| ControlError::internal(e.to_string());

@@ -75,7 +75,7 @@ impl Device {
     }
 
     fn for_kind(metadata: &Metadata, spill: bool) -> Self {
-        Self::for_kind_in(&crate::caching::ambient_io(), metadata, spill)
+        Self::for_kind_in(&crate::object_store::default_io(), metadata, spill)
     }
 
     fn for_kind_in(io: &IoGlobalContext, metadata: &Metadata, spill: bool) -> Self {

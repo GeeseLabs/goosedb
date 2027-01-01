@@ -78,7 +78,7 @@ impl TieredSpillRuntime {
         account: Arc<QuerySpillAccount>,
         cancelled: Option<Arc<AtomicBool>>,
     ) -> exn::Result<Option<Self>, IoError> {
-        let (host, io) = crate::object_store::ambient_host_and_io();
+        let (host, io) = crate::object_store::default_host_and_io();
         Self::open_for_host(
             host,
             io,

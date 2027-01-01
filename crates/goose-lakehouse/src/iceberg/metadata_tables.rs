@@ -242,7 +242,7 @@ impl IcebergTableSource {
         kind: IcebergMetadataTable,
         credentials: crate::credentials::StorageCredentials,
     ) -> exn::Result<Arc<dyn TableSource>, IoError> {
-        let host = crate::object_store::ambient_host();
+        let host = crate::object_store::default_host();
         Self::open_metadata_table_location_for_host(
             &host,
             canonical_name,

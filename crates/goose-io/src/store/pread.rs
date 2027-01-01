@@ -615,7 +615,7 @@ impl PreadFile {
         path: &Path,
         pool: Arc<parking_lot::Mutex<FdPool>>,
     ) -> exn::Result<Self, IoError> {
-        let io = crate::caching::ambient_io();
+        let io = crate::object_store::default_io();
         Self::open_with_device(
             path,
             pool,
@@ -625,7 +625,7 @@ impl PreadFile {
     }
 
     fn open_for_kind(path: &Path, spill: bool) -> exn::Result<Self, IoError> {
-        let io = crate::caching::ambient_io();
+        let io = crate::object_store::default_io();
         Self::open_in_context(&io, path, FdPool::of(&io), spill)
     }
 
@@ -691,7 +691,7 @@ impl PreadFile {
     }
 
     pub fn from_file(file: Arc<File>) -> exn::Result<Self, IoError> {
-        let io = crate::caching::ambient_io();
+        let io = crate::object_store::default_io();
         Self::from_file_for_context(&io, file)
     }
 

@@ -152,7 +152,7 @@ impl ObjectStoreSpillRuntime {
         credentials: StorageCredentials,
         account: Arc<QuerySpillAccount>,
     ) -> exn::Result<Self, IoError> {
-        let (host, io) = crate::object_store::ambient_host_and_io();
+        let (host, io) = crate::object_store::default_host_and_io();
         Self::open_for_host(host, io, root_uri, credentials, account)
     }
 
@@ -188,7 +188,7 @@ impl ObjectStoreSpillRuntime {
         policy: SpillUploadPolicy,
         cancelled: Option<Arc<AtomicBool>>,
     ) -> Self {
-        let (host, io) = crate::object_store::ambient_host_and_io();
+        let (host, io) = crate::object_store::default_host_and_io();
         Self::with_backend_for_host(host, io, root_uri, backend, account, policy, cancelled)
     }
 

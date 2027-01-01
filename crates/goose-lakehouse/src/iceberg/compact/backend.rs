@@ -138,7 +138,7 @@ impl CompactBackend {
         location: &str,
         credentials: &StorageCredentials,
     ) -> exn::Result<Self, IoError> {
-        Self::from_location_in(crate::object_store::ambient_io(), location, credentials)
+        Self::from_location_in(crate::object_store::default_io(), location, credentials)
     }
 
     pub(crate) fn from_location_in(
@@ -174,7 +174,7 @@ impl CompactBackend {
         credentials: &StorageCredentials,
     ) -> exn::Result<Self, IoError> {
         Self::from_catalog_in(
-            crate::object_store::ambient_io(),
+            crate::object_store::default_io(),
             location,
             target,
             credentials,
@@ -699,7 +699,7 @@ impl<'a> ManifestWriteGuard<'a> {
         artifacts: RemoteCommitArtifacts,
         catalog: Option<CatalogBase>,
     ) -> Self {
-        Self::remote_in(crate::object_store::ambient_io(), store, artifacts, catalog)
+        Self::remote_in(crate::object_store::default_io(), store, artifacts, catalog)
     }
 
     pub(crate) fn remote_in(
@@ -788,7 +788,9 @@ impl<'a> ManifestWriteGuard<'a> {
                 let uri = manifest_uri.clone();
                 // A failed upload may still have stored the object.
                 artifacts.push(manifest_uri.clone());
-                crate::run_io(async move { st.write_all(&uri, bytes).await })?;
+                crate::object_store::run_io_on(&store.host, async move {
+                    st.write_all(&uri, bytes).await
+                })?;
                 len
             }
         };
@@ -833,7 +835,9 @@ impl<'a> ManifestWriteGuard<'a> {
                 let st = Arc::clone(store);
                 let uri = ml_uri.clone();
                 artifacts.push(ml_uri.clone());
-                crate::run_io(async move { st.write_all(&uri, ml_bytes).await })?;
+                crate::object_store::run_io_on(&store.host, async move {
+                    st.write_all(&uri, ml_bytes).await
+                })?;
             }
         }
         Ok(ml_uri)

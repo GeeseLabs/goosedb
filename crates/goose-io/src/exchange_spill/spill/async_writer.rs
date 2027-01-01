@@ -48,7 +48,7 @@ pub(crate) struct SpillIoPool {
 
 impl SpillIoPool {
     pub(crate) fn new() -> Self {
-        Self::for_host(&crate::object_store::ambient_host())
+        Self::for_host(&crate::object_store::default_host())
     }
 
     pub(crate) fn for_host(host: &GlobalContext) -> Self {

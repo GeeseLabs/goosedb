@@ -50,7 +50,7 @@ fn write(level: log::Level, name: &str, fields: impl FnOnce() -> Value) {
     if !log::log_enabled!(target: TARGET, level) {
         return;
     }
-    write_for_host(&crate::caching::ambient_host(), level, name, fields);
+    write_for_host(&crate::object_store::default_host(), level, name, fields);
 }
 
 fn write_for_host(

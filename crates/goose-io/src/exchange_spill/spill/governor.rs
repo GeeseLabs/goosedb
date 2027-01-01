@@ -167,7 +167,7 @@ impl Default for SpillGovernor {
 
 impl SpillGovernor {
     pub fn new(policy: SpillCapacityPolicy, probe: Arc<dyn SpillVolumeProbe>) -> Self {
-        Self::new_for_host(crate::object_store::ambient_host(), policy, probe)
+        Self::new_for_host(crate::object_store::default_host(), policy, probe)
     }
 
     pub fn for_host(host: Arc<GlobalContext>) -> Self {

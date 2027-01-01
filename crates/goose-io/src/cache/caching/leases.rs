@@ -256,7 +256,7 @@ impl LazyTier {
         // The task owns the lock through publication so a retry cannot race that recovery.
         let tier = Arc::clone(self);
         let handle = self.io.runtime().handle().clone();
-        let request = crate::object_store::IoRequestContext::for_poll().await;
+        let request = crate::object_store::IoRequestContext::for_poll_or_io(&self.io).await;
         request
             .spawn_io(async move {
                 let _opening = opening;

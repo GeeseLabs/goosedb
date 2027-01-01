@@ -181,7 +181,7 @@ impl DiskSpillRuntime {
         spill_root: impl Into<PathBuf>,
         account: Arc<QuerySpillAccount>,
     ) -> Self {
-        let (host, io) = crate::object_store::ambient_host_and_io();
+        let (host, io) = crate::object_store::default_host_and_io();
         Self::new_with_account_for_host(host, io, spill_root, account)
     }
 
@@ -253,7 +253,7 @@ impl DiskSpillRuntime {
     /// Reclaims scratch directories left by interrupted processes. Other processes can
     /// keep using the same root. Unrecognized entries and live leases stay untouched.
     pub fn reclaim_orphans(root: &Path) -> std::io::Result<()> {
-        let io = crate::object_store::ambient_io();
+        let io = crate::object_store::default_io();
         Self::reclaim_orphans_in(&io, root)
     }
 

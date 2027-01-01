@@ -421,7 +421,7 @@ impl GooseFileWriter {
         mode: SinkWriteMode,
     ) -> Result<Self, IoError> {
         Self::create_with_options_in(
-            &crate::object_store::ambient_io(),
+            &crate::object_store::default_io(),
             path,
             schema,
             options,
@@ -535,7 +535,7 @@ impl<W> GooseFragment<W> {
 impl<W: Write> GooseFragment<W> {
     #[cfg(feature = "test-utils")]
     pub fn new(out: W, schema: &Schema, options: &GooseWriteOptions) -> Result<Self, IoError> {
-        Self::new_in(&crate::object_store::ambient_io(), out, schema, options)
+        Self::new_in(&crate::object_store::default_io(), out, schema, options)
     }
 
     pub fn new_in(
@@ -566,7 +566,7 @@ impl<W: Write> GooseFragment<W> {
         field_ids: &[i32],
     ) -> Result<Self, IoError> {
         Self::new_with_field_ids_in(
-            &crate::object_store::ambient_io(),
+            &crate::object_store::default_io(),
             out,
             schema,
             options,

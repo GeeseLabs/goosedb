@@ -127,9 +127,9 @@ pub struct JobManager {
     last_prune_ms: AtomicU64,
 }
 
-fn runtime() -> tokio::runtime::Handle {
+pub(crate) fn runtime(host: &goose_ir::GlobalContext) -> tokio::runtime::Handle {
     tokio::runtime::Handle::try_current()
-        .unwrap_or_else(|_| goose_io::io_runtime().handle().clone())
+        .unwrap_or_else(|_| goose_io::io_runtime_for_host(host).handle().clone())
 }
 
 impl JobManager {
@@ -143,6 +143,7 @@ impl JobManager {
             options.max_inline_result_bytes,
             options.max_cached_result_bytes,
         );
+        let coordinator_id = goose_io::new_run_id_for_host(&global);
         Self::with_results(
             global,
             ids,
@@ -150,7 +151,7 @@ impl JobManager {
             options,
             results,
             uploads::Uploads::default(),
-            goose_io::new_run_id(),
+            coordinator_id,
             None,
         )
     }
@@ -459,7 +460,10 @@ impl JobManager {
         let preflight = budget.with_stage_limit(scan_limit);
         let publication = Arc::new(Mutex::new(()));
         let output = if streaming {
-            ActiveOutput::Stream(Arc::new(live::LiveArrow::new(flag.clone())))
+            ActiveOutput::Stream(Arc::new(live::LiveArrow::new(
+                self.global_context(),
+                flag.clone(),
+            )))
         } else {
             ActiveOutput::Buffered
         };
@@ -608,7 +612,7 @@ impl JobManager {
             let pool = control.cancel_pool.clone();
             let tenant = req.tenant.clone();
             let id = job.job_id.clone();
-            runtime()
+            runtime(&control.global)
                 .spawn(control.global.scope(async move {
                     if let Some(stream) = stream {
                         stream.wait_ready().await;
