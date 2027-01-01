@@ -1302,7 +1302,7 @@ pub(crate) fn build_pipeline_source<'plan>(
                         rank.map(|rank| (rank.fetch, rank.order)),
                     )? {
                         crate::engine::grouping::GroupingOutput::Complete(rows, profile) => {
-                            (rows, profile)
+                            (rows, *profile)
                         }
                         crate::engine::grouping::GroupingOutput::Pipeline(source, mut prefix) => {
                             prefix.append(steps);

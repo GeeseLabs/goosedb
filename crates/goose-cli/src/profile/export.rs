@@ -492,6 +492,11 @@ fn report_to_profile_v1(
         mem_samples,
         lanes,
         summary: Some(profile_v1::ProfileSummary {
+            pipelines: report
+                .profile
+                .as_ref()
+                .map(|root| root.pipelines.clone())
+                .unwrap_or_default(),
             status: "succeeded".to_owned(),
             wall_ms: report.wall_ms,
             error: None,

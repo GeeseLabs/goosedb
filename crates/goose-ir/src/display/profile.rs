@@ -82,7 +82,7 @@ pub(crate) fn render(root: &ExplainNode) -> String {
     for child in children {
         child.write_tree(&mut out, &render_operator);
     }
-    for key in ["task_tails", "sink_summary"] {
+    for key in ["pipelines", "task_tails", "sink_summary"] {
         out.push_str(root.get_attr(key).unwrap_or_default());
     }
     if let Some(violations) = root.get_metric("bound_violations") {
@@ -127,18 +127,30 @@ fn render_operator(node: &ExplainNode, pad: &TreePrefix, out: &mut String) {
             None => writeln!(out, "{heading}").unwrap(),
         }
         let get = |key| metric(node, key);
-        writeln!(
-            out,
-            "{prefix}rows in {}   out {}   operator wall {} ms",
-            count(get("rows_in")),
-            count(get("rows_out")),
-            get("wall_ms")
-        )
-        .unwrap();
         let unit = |key, unit| {
             node.get_metric(key)
                 .map_or_else(|| "—".into(), |v| format!("{v} {unit}"))
         };
+        writeln!(
+            out,
+            "{prefix}rows in {}   out {}   operator wall {}",
+            count(get("rows_in")),
+            count(get("rows_out")),
+            unit("wall_ms", "ms")
+        )
+        .unwrap();
+        if let Some(id) = node.get_attr("pipeline_id") {
+            write!(
+                out,
+                "{prefix}Pipeline {id}   sampled fused CPU {}",
+                unit("sampled_fused_cpu_ms", "ms")
+            )
+            .unwrap();
+            if let Some(pct) = node.get_metric("sampled_fused_cpu_pct") {
+                write!(out, " ({pct}%)").unwrap();
+            }
+            out.push('\n');
+        }
         write!(
             out,
             "{prefix}self CPU {}   CPU/row {}",

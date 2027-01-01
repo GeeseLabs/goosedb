@@ -416,7 +416,7 @@ impl<'a> Morsel<'a> {
             .vecs
             .as_ref()
             .map(|_| goose_vector::eval_memory::held_bytes());
-        let out = self.expressions(plan.residual.clone(), tile);
+        let out = self.expressions::<false>(plan.residual.clone(), tile);
         let _release = TileEvalRelease(mark.map_or(0, |m| {
             goose_vector::eval_memory::held_bytes().saturating_sub(m)
         }));
@@ -470,6 +470,9 @@ impl<'a> Morsel<'a> {
                     true,
                     driver,
                 )?;
+                if self.clock.sampling {
+                    self.clock.enter(plan.step);
+                }
             }
         } else {
             let code = &program.projection.program;
@@ -514,6 +517,9 @@ impl<'a> Morsel<'a> {
                         true,
                         driver,
                     )?;
+                    if self.clock.sampling {
+                        self.clock.enter(plan.step);
+                    }
                 } else if let Some(vecs) = &mut self.vecs {
                     vecs.clear_tile();
                 }

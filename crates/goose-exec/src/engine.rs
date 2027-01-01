@@ -156,6 +156,7 @@ fn finish_physical_profile(
         .map(|rt| (rt.bytes_spilled(), rt.files_created()))
         .unwrap_or((0, 0));
     let mut profile = ExecutionProfile {
+        pipelines: Vec::new(),
         shuffle: None,
         task_tails: None,
         missing_shuffle_workers: Vec::new(),
@@ -171,6 +172,7 @@ fn finish_physical_profile(
         aqe: Default::default(),
         speculation: Default::default(),
     };
+    profile.collect_pipelines();
     profile.spilled_bytes = profile.aggregate_spilled_bytes();
     profile.spill_files = profile.aggregate_spill_files();
     profile

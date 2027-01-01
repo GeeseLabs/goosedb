@@ -413,6 +413,7 @@ fn finalize_execution_profile_ns(
         tails
     });
     let mut profile = ExecutionProfile {
+        pipelines: Vec::new(),
         task_tails,
         shuffle: None,
         missing_shuffle_workers: Vec::new(),

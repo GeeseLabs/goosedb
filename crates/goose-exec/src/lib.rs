@@ -72,6 +72,8 @@ pub use metrics::ExecutionProfile;
 pub use metrics::ExecutionProfileNode;
 pub use metrics::MetricsSnapshot;
 pub use metrics::OperatorMetrics;
+pub use metrics::PipelineId;
+pub use metrics::PipelineProfile;
 pub use metrics::ProfileHashAggMode;
 pub use metrics::ProfileOperatorKind;
 pub use metrics::ProfileRuntimeFilterMeta;

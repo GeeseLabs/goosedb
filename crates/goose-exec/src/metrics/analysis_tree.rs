@@ -114,6 +114,11 @@ pub fn build(
         };
         result.children.push(tree.node(root));
     }
+    if !profile.pipelines.is_empty() {
+        profile.write_pipelines(&mut out);
+        result = result.attr("pipelines", &out);
+        out.clear();
+    }
     if let Some(tails) = &profile.task_tails {
         for (id, stage) in &tails.stages {
             let ratio = stage
@@ -215,12 +220,27 @@ impl Tree<'_, '_> {
         }
         .attr("id", id)
         .optional("plan_id", m.plan_id)
+        .optional("pipeline_id", m.pipeline_id.map(|id| id.0))
         .optional("detail", detail);
         result.metric("rows_in", m.rows_in);
         result.metric("active_reserved_bytes", m.active_reserved_bytes);
         result.metric("peak_reserved_bytes", m.peak_reserved_bytes);
         result.metric("rows_out", m.rows_out);
-        result.metric("wall_ms", format!("{:.3}", m.wall_time_ns as f64 / 1e6));
+        if m.wall_time_ns != 0 || m.pipeline_id.is_none() {
+            result.metric("wall_ms", format!("{:.3}", m.wall_time_ns as f64 / 1e6));
+        }
+        if let Some(ns) = m.sampled_fused_cpu_ns {
+            result.metric("sampled_fused_cpu_ms", format!("{:.3}", ns as f64 / 1e6));
+            if let Some(id) = m.pipeline_id
+                && let Some(p) = self.profile.pipelines.get(usize::from(id.0))
+                && p.compute_cpu_ns != 0
+            {
+                result.metric(
+                    "sampled_fused_cpu_pct",
+                    format!("{:.2}", 100.0 * ns as f64 / p.compute_cpu_ns as f64),
+                );
+            }
+        }
         if let Some(cost) = local_cost(m, goose_ir::timeline::operator_cost) {
             let rows = if node.children.is_empty() {
                 m.rows_out

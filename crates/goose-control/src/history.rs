@@ -82,7 +82,12 @@ pub struct MetricsDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_id: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_fused_cpu_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schedule: Option<Box<OutputScheduleDto>>,
+    #[serde(default, skip_serializing_if = "unmeasured_wall")]
     pub wall_time_ms: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_timing: Option<ScanTimingDto>,
@@ -186,8 +191,51 @@ pub struct QueryTimingDto {
     pub post_exec_ns: u64,
 }
 
+fn unmeasured_wall(wall: &f64) -> bool {
+    *wall == 0.0
+}
+
+/// One fused stage. A missing CPU clock is distinct from an observed zero.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineDto {
+    pub id: u16,
+    pub operator_ids: Vec<u32>,
+    pub num_blocks: u8,
+    pub num_phys_regs: u8,
+    pub driver_scratch_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_cpu_ns: Option<u64>,
+    pub compute_wall_ns: u64,
+    pub input_rows: u64,
+    pub compress_bypass_tiles: u64,
+    pub compress_packed_tiles: u64,
+    pub tiles: u64,
+    pub sampled_tiles: u64,
+}
+
+impl From<&goose_exec::PipelineProfile> for PipelineDto {
+    fn from(p: &goose_exec::PipelineProfile) -> Self {
+        Self {
+            id: p.id.0,
+            operator_ids: p.operator_ids.iter().map(|id| id.as_u32()).collect(),
+            num_blocks: p.num_blocks,
+            num_phys_regs: p.num_phys_regs,
+            driver_scratch_bytes: p.driver_scratch_bytes,
+            compute_cpu_ns: p.cpu_observed.then_some(p.compute_cpu_ns),
+            compute_wall_ns: p.compute_wall_ns,
+            input_rows: p.input_rows,
+            compress_bypass_tiles: p.compress_bypass_tiles,
+            compress_packed_tiles: p.compress_packed_tiles,
+            tiles: p.tiles,
+            sampled_tiles: p.sampled_tiles,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileNodeDto {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pipelines: Vec<PipelineDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query_timing_ns: Option<QueryTimingDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -357,6 +405,8 @@ pub fn now_epoch_ms() -> u64 {
 pub fn metrics_to_dto(m: &MetricsSnapshot) -> MetricsDto {
     MetricsDto {
         plan_id: m.plan_id.map(|id| id.as_u32()),
+        pipeline_id: m.pipeline_id.map(|id| id.0),
+        sampled_fused_cpu_ns: m.sampled_fused_cpu_ns,
         wall_time_ms: (m.wall_time_ns as f64) / 1_000_000.0,
         output_schedule: m.output_schedule.as_ref().map(|t| {
             Box::new(OutputScheduleDto {
@@ -417,6 +467,7 @@ pub fn metrics_to_dto(m: &MetricsSnapshot) -> MetricsDto {
 pub fn execution_profile_to_dto(profile: &ExecutionProfile) -> Option<ProfileNodeDto> {
     let mut stages: std::collections::HashMap<_, _> = profile.exchange_profiles.iter().collect();
     let mut root = build_profile_tree(profile.root.as_ref()?, &mut stages);
+    root.pipelines = profile.pipelines.iter().map(PipelineDto::from).collect();
     root.query_timing_ns = profile.query_timing.map(|t| QueryTimingDto {
         planning_ns: t.planning_ns,
         open_job_ns: t.open_job_ns,
@@ -498,6 +549,7 @@ fn build_profile_tree(
         children.push(build_profile_tree(stage, stages));
     }
     ProfileNodeDto {
+        pipelines: Vec::new(),
         query_timing_ns: None,
         stage_memory: Vec::new(),
         omitted_stage_memory_count: 0,

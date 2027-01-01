@@ -708,7 +708,7 @@ pub(crate) fn execute_grouping_filtered_inner<'plan>(
     if let Some(sink_dicts) = keep_dictionaries {
         *sink_dicts = dictionaries;
     }
-    Ok(GroupingOutput::Complete(out_batches, profile))
+    Ok(GroupingOutput::Complete(out_batches, Box::new(profile)))
 }
 
 /// Bucket ownership of the exchanges read by one aggregate input. Another input of
@@ -754,7 +754,7 @@ fn execute_ordered_agg_branch<'plan>(
         metrics: metrics.snapshot(),
         children: vec![child_prof],
     };
-    Ok(GroupingOutput::Complete(out, node))
+    Ok(GroupingOutput::Complete(out, Box::new(node)))
 }
 
 #[inline(never)]

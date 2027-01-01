@@ -37,6 +37,7 @@ use serde_json::Value;
 use crate::JobRecord;
 use crate::JobState;
 use crate::history::MetricsDto;
+use crate::history::PipelineDto;
 use crate::history::ProfileNodeDto;
 use crate::history::QueryTimingDto;
 use crate::history::RboTraceDto;
@@ -311,6 +312,8 @@ pub struct ProfileCompaction {
 /// Terminal query summary record (`"t": "summary"`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProfileSummary {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pipelines: Vec<PipelineDto>,
     pub status: String,
     pub wall_ms: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -798,7 +801,7 @@ pub fn flatten_profile_tree(
             kind,
             label,
             table: None,
-            pipeline: None,
+            pipeline: node.metrics.pipeline_id.map(usize::from),
             stage_id: None,
             local_operator_ids: node.local_operator_ids.clone(),
         });
@@ -872,6 +875,11 @@ pub fn reconstruct_profile_tree(
             .map(|m| m.metrics.clone())
             .unwrap_or_default();
         ProfileNodeDto {
+            pipelines: if is_root {
+                summary.pipelines.clone()
+            } else {
+                Vec::new()
+            },
             query_timing_ns: if is_root {
                 summary.query_timing_ns
             } else {
@@ -969,6 +977,11 @@ pub fn from_job_record(job: &JobRecord, redacted: bool) -> ProfileDocument {
         mem_samples: Vec::new(),
         lanes: Vec::new(),
         summary: Some(ProfileSummary {
+            pipelines: job
+                .profile
+                .as_ref()
+                .map(|root| root.pipelines.clone())
+                .unwrap_or_default(),
             status,
             wall_ms: job.wall_ms,
             error: if redacted {
