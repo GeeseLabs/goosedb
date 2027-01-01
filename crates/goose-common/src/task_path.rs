@@ -165,7 +165,18 @@ struct Clock {
     cpu: Option<u64>,
     sample: Sample,
 }
-thread_local! {static CLOCK: RefCell<Option<Clock>> = const { RefCell::new(None) };}
+// Both views of a wait are independent performance counters. There is
+// no operator handle, plan identity or execution context in the samples.
+struct Counters {
+    path: Option<Clock>,
+    operator: Option<OperatorClock>,
+}
+
+thread_local! {static CLOCK: RefCell<Counters> = const { RefCell::new(Counters{path:None,operator:None}) };}
+
+fn replace_path(next: Option<Clock>) -> Option<Clock> {
+    CLOCK.with_borrow_mut(|c| std::mem::replace(&mut c.path, next))
+}
 
 impl Clock {
     fn current_ns(&self) -> u64 {
@@ -207,7 +218,7 @@ impl Attempt {
         let now = host.monotonic_ns();
         let cpu = host.thread_cpu_time_ns();
         Self(
-            CLOCK.replace(Some(Clock {
+            replace_path(Some(Clock {
                 host,
                 state: State::Running,
                 now_ns: None,
@@ -224,7 +235,7 @@ impl Attempt {
         let now = now_ns();
         let cpu = host.thread_cpu_time_ns();
         Self(
-            CLOCK.replace(Some(Clock {
+            replace_path(Some(Clock {
                 host,
                 state: State::Running,
                 now_ns: Some(now_ns),
@@ -238,7 +249,7 @@ impl Attempt {
     }
 
     pub fn finish(self) -> Sample {
-        let mut clock = CLOCK.take().expect("active attempt clock");
+        let mut clock = replace_path(None).expect("active attempt clock");
         clock.tick(State::Running);
         clock.sample.worker_wall_ns = clock.since.saturating_sub(clock.started);
         clock.sample
@@ -246,45 +257,196 @@ impl Attempt {
 }
 impl Drop for Attempt {
     fn drop(&mut self) {
-        CLOCK.set(self.0.take());
+        replace_path(self.0.take());
     }
 }
 
 /// Classify a synchronous interval only while this thread services a profiled fragment.
+/// Standalone work on every driver, independent of the single sampled
+/// critical path. The wall duration includes explicit waits.
+#[derive(Clone, Copy, Debug)]
+pub struct OperatorTime {
+    pub wall_ns: u64,
+    pub cpu_ns: Option<u64>,
+    pub waits: Sample,
+}
+
+impl Default for OperatorTime {
+    fn default() -> Self {
+        Self {
+            wall_ns: 0,
+            cpu_ns: Some(0),
+            waits: Sample::default(),
+        }
+    }
+}
+
+impl OperatorTime {
+    fn merge(&mut self, other: Self) {
+        self.wall_ns = self.wall_ns.saturating_add(other.wall_ns);
+        self.cpu_ns = self
+            .cpu_ns
+            .zip(other.cpu_ns)
+            .map(|(a, b)| a.saturating_add(b));
+        self.waits.merge(other.waits);
+    }
+}
+
+struct OperatorClock {
+    source: NowSource,
+    state: State,
+    start: u64,
+    cpu: Option<u64>,
+    since: u64,
+    time: OperatorTime,
+}
+impl OperatorClock {
+    fn resume(&mut self) {
+        self.start = self.source.now_ns();
+        self.since = self.start;
+        self.cpu = self.source.cpu_ns();
+    }
+    fn stop(&mut self) {
+        let end = self.source.now_ns();
+        self.time.wall_ns = self
+            .time
+            .wall_ns
+            .saturating_add(end.saturating_sub(self.start));
+        self.time.cpu_ns = self
+            .cpu
+            .zip(self.source.cpu_ns())
+            .zip(self.time.cpu_ns)
+            .map(|((a, b), n)| n.saturating_add(b.saturating_sub(a)));
+        self.tick(self.state, end);
+    }
+    fn tick(&mut self, next: State, now: u64) {
+        if let State::Waiting(reason) = self.state {
+            self.time
+                .waits
+                .add_wait(reason, now.saturating_sub(self.since));
+        }
+        self.state = next;
+        self.since = now;
+    }
+}
+
+impl NowSource {
+    fn cpu_ns(&self) -> Option<u64> {
+        match self {
+            Self::Host(host) => host.thread_cpu_time_ns(),
+            Self::Fn(_) => None,
+        }
+    }
+}
+
+/// Measures an exclusive interval. Its parent is suspended for the
+/// duration, even if the parent was already waiting. Timers never carry
+/// an operator identity between threads.
 #[must_use]
-pub struct Interval(Option<State>, PhantomData<Rc<()>>);
+pub struct OperatorTimer(Option<OperatorClock>, PhantomData<Rc<()>>);
+impl OperatorTimer {
+    pub fn begin(host: Option<Arc<crate::GlobalContext>>) -> Self {
+        let source = host
+            .map(NowSource::Host)
+            .or_else(|| CLOCK.with_borrow(|c| c.path.as_ref().map(Clock::now_source)))
+            .unwrap_or(NowSource::Fn(crate::GlobalContext::host_monotonic_ns));
+        Self::begin_source(source)
+    }
+    fn begin_source(source: NowSource) -> Self {
+        let scope = Self::suspend();
+        let mut clock = OperatorClock {
+            source,
+            state: State::Running,
+            start: 0,
+            cpu: None,
+            since: 0,
+            time: OperatorTime::default(),
+        };
+        clock.resume();
+        CLOCK.with_borrow_mut(|c| c.operator = Some(clock));
+        scope
+    }
+    pub fn suspend() -> Self {
+        let mut prior = CLOCK.with_borrow_mut(|c| c.operator.take());
+        if let Some(parent) = &mut prior {
+            parent.stop();
+        }
+        Self(prior, PhantomData)
+    }
+    /// End the current interval. The caller owns its metrics and
+    /// decides whether to publish this measurement.
+    pub fn finish(self) -> OperatorTime {
+        let mut clock = CLOCK
+            .with_borrow_mut(|c| c.operator.take())
+            .expect("active operator timer");
+        clock.stop();
+        clock.time
+    }
+}
+impl Drop for OperatorTimer {
+    fn drop(&mut self) {
+        if let Some(parent) = &mut self.0 {
+            parent.resume();
+        }
+        CLOCK.with_borrow_mut(|c| c.operator = self.0.take());
+    }
+}
+
+#[must_use]
+pub struct Interval {
+    path: Option<State>,
+    operator: Option<State>,
+    local: PhantomData<Rc<()>>,
+}
+#[inline]
+fn begin_wait(reason: Wait, only_running: bool) -> Interval {
+    CLOCK.with_borrow_mut(|c| {
+        let eligible = |state: State| !only_running || state == State::Running;
+        let path = c.path.as_mut().filter(|t| eligible(t.state)).map(|t| {
+            let prior = t.state;
+            t.tick(State::Waiting(reason));
+            prior
+        });
+        let operator = c.operator.as_mut().filter(|t| eligible(t.state)).map(|t| {
+            let prior = t.state;
+            t.tick(State::Waiting(reason), t.source.now_ns());
+            prior
+        });
+        Interval {
+            path,
+            operator,
+            local: PhantomData,
+        }
+    })
+}
+
 #[inline]
 pub fn wait(reason: Wait) -> Interval {
-    let prior = CLOCK.take().map(|mut c| {
-        let prior = c.state;
-        c.tick(State::Waiting(reason));
-        CLOCK.set(Some(c));
-        prior
-    });
-    Interval(prior, PhantomData)
+    begin_wait(reason, false)
 }
-/// Classify a wait only when the active clock is in `Running`, preserving enclosing waits
-/// (e.g. `Wait::Spill` around a `pread` call).
+/// Classify a wait only when the active clock is running, preserving enclosing waits.
 #[inline]
 pub fn wait_if_running(reason: Wait) -> Interval {
-    let is_running = CLOCK.with_borrow(|slot| {
-        slot.as_ref()
-            .is_some_and(|c| matches!(c.state, State::Running))
-    });
-    if !is_running {
-        return Interval(None, PhantomData);
-    }
-    wait(reason)
+    begin_wait(reason, true)
 }
 impl Drop for Interval {
     #[inline]
     fn drop(&mut self) {
-        if let Some(prior) = self.0
-            && let Some(mut c) = CLOCK.take()
-        {
-            c.tick(prior);
-            CLOCK.set(Some(c));
+        if self.path.is_none() && self.operator.is_none() {
+            return;
         }
+        CLOCK.with_borrow_mut(|c| {
+            if let Some(prior) = self.path
+                && let Some(t) = &mut c.path
+            {
+                t.tick(prior);
+            }
+            if let Some(prior) = self.operator
+                && let Some(t) = &mut c.operator
+            {
+                t.tick(prior, t.source.now_ns());
+            }
+        });
     }
 }
 
@@ -373,6 +535,8 @@ impl ScopeHandle {
 /// the recorded path, even when its quanta migrate between pool threads.
 pub struct Fork {
     outer: Option<Clock>,
+    operator: OperatorTimer,
+    driver_times: Mutex<OperatorTime>,
     drivers: usize,
     measured: Option<Arc<Mutex<ScopeMeasurement>>>,
     // The outer clock must be restored on the thread that detached it.
@@ -383,10 +547,11 @@ pub struct Branch<'a> {
     host: Option<&'a Arc<crate::GlobalContext>>,
     now: Option<fn() -> u64>,
     measured: Option<&'a Mutex<ScopeMeasurement>>,
+    operator: Option<(&'a NowSource, &'a Mutex<OperatorTime>)>,
 }
 impl Fork {
     pub fn detach(drivers: usize) -> Self {
-        let outer = CLOCK.take().map(|mut c| {
+        let outer = replace_path(None).map(|mut c| {
             c.tick(c.state);
             c
         });
@@ -395,6 +560,8 @@ impl Fork {
             .map(|_| Arc::new(Mutex::new(ScopeMeasurement::default())));
         Self {
             outer,
+            operator: OperatorTimer::suspend(),
+            driver_times: Mutex::new(OperatorTime::default()),
             drivers,
             measured,
             same_thread: PhantomData,
@@ -405,6 +572,11 @@ impl Fork {
             host: self.outer.as_ref().map(|c| &c.host),
             now: self.outer.as_ref().and_then(|c| c.now_ns),
             measured: self.measured.as_deref(),
+            operator: self
+                .operator
+                .0
+                .as_ref()
+                .map(|c| (&c.source, &self.driver_times)),
         }
     }
     pub fn handle(&self) -> Option<ScopeHandle> {
@@ -435,6 +607,17 @@ impl Branch<'_> {
     }
 
     pub fn run<T>(&self, driver: usize, work: impl FnOnce() -> T) -> T {
+        if let Some((source, totals)) = self.operator {
+            let timer = OperatorTimer::begin_source(source.clone());
+            let result = self.run_path(driver, work);
+            let time = timer.finish();
+            totals.lock().unwrap_or_else(|p| p.into_inner()).merge(time);
+            return result;
+        }
+        self.run_path(driver, work)
+    }
+
+    fn run_path<T>(&self, driver: usize, work: impl FnOnce() -> T) -> T {
         if driver != 0 {
             return work();
         }
@@ -464,6 +647,14 @@ impl Branch<'_> {
 }
 impl Drop for Fork {
     fn drop(&mut self) {
+        if let Some(parent) = &mut self.operator.0 {
+            parent.time.merge(
+                *self
+                    .driver_times
+                    .get_mut()
+                    .unwrap_or_else(|p| p.into_inner()),
+            );
+        }
         if let (Some(mut c), Some(measured)) = (self.outer.take(), self.measured.as_ref()) {
             let drop_now = c.current_ns();
             let sums = measured.lock().unwrap_or_else(|p| p.into_inner());
@@ -495,7 +686,7 @@ impl Drop for Fork {
             c.sample.merge(sub);
             c.since = drop_now;
             c.cpu = c.host.thread_cpu_time_ns();
-            CLOCK.set(Some(c));
+            replace_path(Some(c));
         }
     }
 }

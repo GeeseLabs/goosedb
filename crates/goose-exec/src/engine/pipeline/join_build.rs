@@ -326,6 +326,10 @@ pub fn build_one_join(
             (batches.into_batches()?, result.profile, None, None)
         };
 
+    let _phase = join_metrics.phase(
+        crate::metrics::phase::Phase::Build,
+        ctx.config.host.as_ref(),
+    );
     if can_elide
         && let Some(elided) =
             ctx.config

@@ -47,6 +47,7 @@ fn a_native_single_driver_pull_never_creates_the_worker_pool() {
             scratches: Vec::new(),
             cursor: (),
             blocked: None,
+            suspended: None,
             has_open_claim: false,
         })
     };

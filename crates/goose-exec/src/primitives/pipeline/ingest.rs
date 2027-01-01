@@ -397,7 +397,7 @@ impl AggregateDriver {
     pub(crate) fn ingest(
         &mut self,
         batch: RowVector,
-        lanes: Option<(HostBatchView, u64)>,
+        lanes: Option<HostBatchView>,
         flow_bytes: Option<u64>,
         check: CheckCancelled<'_>,
     ) -> exn::Result<(), ExecError> {
@@ -407,7 +407,7 @@ impl AggregateDriver {
     pub(super) fn ingest_terminal(
         &mut self,
         batch: RowVector,
-        lanes: Option<(HostBatchView, u64)>,
+        lanes: Option<HostBatchView>,
         flow_bytes: Option<u64>,
         check: CheckCancelled<'_>,
         mut stream: Option<&mut StreamOutput<'_>>,
@@ -415,7 +415,7 @@ impl AggregateDriver {
         let Some(plan) = self.lanes.clone() else {
             return self.ingest_ordinary(&batch, flow_bytes);
         };
-        let Some((view, start)) = lanes else {
+        let Some(view) = lanes else {
             if batch.active_rows() == 0 {
                 return Ok(());
             }
@@ -478,7 +478,6 @@ impl AggregateDriver {
         }
         let remainder = result?;
         let metrics = &self.exec.metrics;
-        metrics.add_wall_ns(crate::pool::monotonic_ns(plan.host.as_deref()).saturating_sub(start));
         if rows != 0 {
             metrics.add_rows_in(rows);
             if remainder.is_none() {

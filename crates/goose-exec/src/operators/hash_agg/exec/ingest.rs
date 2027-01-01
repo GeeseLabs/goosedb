@@ -713,6 +713,9 @@ impl HashAggExec {
         allow_promote: bool,
         mut retained: Option<&mut MemoryReservation>,
     ) -> exn::Result<Ingest, ExecError> {
+        let _phase = self
+            .metrics
+            .phase(crate::metrics::phase::Phase::Ingest, None);
         let t0 = Instant::now();
         let active_n = batch.active_rows();
         if record_input_metrics {

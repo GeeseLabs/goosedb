@@ -133,6 +133,10 @@ pub(crate) fn run_sort(
         unreachable!()
     };
     let _flow_op = crate::flow::enter_op(&metrics);
+    let merge = metrics.phase(
+        crate::metrics::phase::Phase::Merge,
+        ctx.config.host.as_ref(),
+    );
     let out = finish_sort_states_for_output(
         states,
         FinishSortParams {
@@ -150,6 +154,7 @@ pub(crate) fn run_sort(
         },
         output,
     )?;
+    drop(merge);
     let node_prof = ExecutionProfileNode {
         kind: Kind::Sort,
         rf_meta: Default::default(),
@@ -208,6 +213,10 @@ pub(crate) fn execute_ordered_topn(
         unreachable!()
     };
     let _flow_op = crate::flow::enter_op(&metrics);
+    let merge = metrics.phase(
+        crate::metrics::phase::Phase::Merge,
+        ctx.config.host.as_ref(),
+    );
     let out_batches = merge_topn_states(
         states,
         FinishSortParams {
@@ -224,6 +233,7 @@ pub(crate) fn execute_ordered_topn(
             metrics: &metrics,
         },
     )?;
+    drop(merge);
     let node_prof = ExecutionProfileNode {
         kind: Kind::TopN,
         rf_meta: Default::default(),

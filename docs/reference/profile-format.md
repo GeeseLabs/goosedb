@@ -34,6 +34,10 @@ For fused operators, `header.nodes[].pipeline` and `summary.operators[node_id].p
 
 `compute_wall_ns` sums the drivers’ measured intervals, excluding time spent delivering output downstream. With a thread CPU clock, `compute_cpu_ns` gives the corresponding CPU total. Every 64th tile contributes relative timings for the operators in that loop. `sampled_fused_cpu_ns` estimates an operator’s share of the measured total based on these samples. Compare `sampled_tiles` with `tiles` when interpreting short runs. Missing measurements are omitted.
 
+## Standalone phases
+
+`summary.operators[node_id].phases` records work outside fused loops in nanoseconds. For example, joins distinguish `build_cpu_ns` and `probe_cpu_ns`. Aggregates distinguish `ingest_cpu_ns` and `finalize_cpu_ns`. The CPU fields break down `self_cpu_ns`. Waits such as `wait_credit_ns` and `wait_spill_ns` are included in `wall_time_ns`. Adding these waits to wall time would count them twice. CPU fields are omitted if a contributing thread could not read its CPU clock.
+
 ## Operator memory
 
 The final record stores per-operator metrics in `summary.operators`, keyed by the string node ID from the header. `active_reserved_bytes` counts outstanding reservations at snapshot time. `peak_reserved_bytes` is the high-water mark of bytes charged concurrently to that operator. A shared buffer remains charged to its original owner until the last reader releases it. Worker replicas report their largest peak. Peaks can occur at different times, so adding them does not give a query peak.

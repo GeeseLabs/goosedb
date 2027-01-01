@@ -414,7 +414,13 @@ pub(crate) fn run_table_source<'a>(
         let sequence = scan_sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _morsel =
             goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Morsel { id: sequence });
-        let _scan = source_metrics.enter_compute("Scan", || 0);
+        let _scan = (
+            source_metrics.phase(
+                crate::metrics::phase::Phase::Source,
+                ctx.config.host.as_ref(),
+            ),
+            source_metrics.enter_compute("Scan", || 0),
+        );
         let mut timer = ScanReadTimer::for_optional_host(ctx.host(), sequence);
         let (headroom, read_rows) = compute_scan_headroom_and_rows(ScanHeadroomInput {
             target_bytes,
@@ -567,7 +573,13 @@ pub(crate) fn run_table_source<'a>(
         active.timer.start();
         match &mut active.reader {
             MorselReader::Cursor(cursor) => {
-                let scan = source_metrics.enter_compute("Scan", || 0);
+                let scan = (
+                    source_metrics.phase(
+                        crate::metrics::phase::Phase::Source,
+                        ctx.config.host.as_ref(),
+                    ),
+                    source_metrics.enter_compute("Scan", || 0),
+                );
                 let scope = active
                     .eval_tracker
                     .as_ref()
@@ -604,12 +616,24 @@ pub(crate) fn run_table_source<'a>(
                 // A callback source cannot resume. Process each batch in place and
                 // stop the decoder as soon as the consumer finishes or fails.
                 let mut failure = None;
-                let mut scan = Some(source_metrics.enter_compute("Scan", || 0));
+                let mut scan = Some((
+                    source_metrics.phase(
+                        crate::metrics::phase::Phase::Source,
+                        ctx.config.host.as_ref(),
+                    ),
+                    source_metrics.enter_compute("Scan", || 0),
+                ));
                 let mut emit = |batch| {
                     source_metrics.add_wall_ns(active.timer.stop());
                     drop(scan.take());
                     failure = feed(batch, None).err();
-                    scan = Some(source_metrics.enter_compute("Scan", || 0));
+                    scan = Some((
+                        source_metrics.phase(
+                            crate::metrics::phase::Phase::Source,
+                            ctx.config.host.as_ref(),
+                        ),
+                        source_metrics.enter_compute("Scan", || 0),
+                    ));
                     active.timer.start();
                     Ok(failure.is_none() && !stopped())
                 };
@@ -670,8 +694,13 @@ pub(crate) fn run_table_source<'a>(
                             let _deadline = ctx.config.query_deadline.enter();
                             let _budget = budget.enter();
                             let started = ProfileStart::now();
-                            let claim =
-                                cursor.next(*driver, capacity, &|| ctx.check_cancelled().is_err());
+                            let claim = {
+                                let _phase = source_metrics.phase(
+                                    crate::metrics::phase::Phase::Source,
+                                    ctx.config.host.as_ref(),
+                                );
+                                cursor.next(*driver, capacity, &|| ctx.check_cancelled().is_err())
+                            };
                             let ns = started.elapsed_ns();
                             source_metrics.add_wall_ns(ns);
                             source_metrics.record_claim_ns(ns);

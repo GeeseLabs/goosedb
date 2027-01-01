@@ -467,6 +467,10 @@ pub(crate) fn finalize_aggregate(
             .collect();
         return finalize_standard_grouping_states(exec, spill_coord, pairs, nonowner_global, ctx);
     };
+    let _phase = exec.metrics.phase(
+        crate::metrics::phase::Phase::Finalize,
+        ctx.config.host.as_ref(),
+    );
     let any_ordinary = outcomes
         .iter()
         .any(|o| matches!(o, AggregateOutcome::Ordinary(..)));

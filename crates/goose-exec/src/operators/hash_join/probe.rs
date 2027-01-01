@@ -501,6 +501,9 @@ impl HashJoinTable {
         stop: impl Fn() -> bool,
         emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
+        let _phase = self
+            .metrics
+            .phase(crate::metrics::phase::Phase::Probe, self.host.as_ref());
         let t0 = monotonic_ns(self.host.as_deref());
         let active_in = probe_batch.active_rows();
         self.metrics.add_rows_in(active_in as u64);
@@ -512,8 +515,12 @@ impl HashJoinTable {
             return Ok(());
         }
 
+        let mut emit_batch = emit_batch;
         let output = ProbeOutput {
-            emit: emit_batch,
+            emit: |batch| {
+                let _pause = goose_ir::task_path::OperatorTimer::suspend();
+                emit_batch(batch)
+            },
             stop: &stop,
         };
         if let Some(range) = &self.range {

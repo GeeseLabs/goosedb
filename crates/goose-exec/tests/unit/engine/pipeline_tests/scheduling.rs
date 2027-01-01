@@ -44,6 +44,7 @@ fn first_driver_error_retires_siblings() {
             scratches: Vec::new(),
             cursor: driver,
             blocked: None,
+            suspended: None,
             has_open_claim: false,
         })
     };

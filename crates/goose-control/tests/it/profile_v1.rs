@@ -61,6 +61,11 @@ fn profile_v1_ndjson_roundtrip_and_forward_compat() {
             plan_id: Some(8),
             pipeline_id: Some(2),
             sampled_fused_cpu_ns: Some(123456),
+            phases: [
+                ("finalize_cpu_ns".into(), 202),
+                ("wait_spill_ns".into(), 17),
+            ]
+            .into(),
             active_reserved_bytes: 512,
             peak_reserved_bytes: 32768,
             spilled_bytes: 1234,
@@ -203,6 +208,9 @@ fn profile_v1_ndjson_roundtrip_and_forward_compat() {
     assert!(rebuilt.children[0].pipelines.is_empty());
     assert_eq!(rebuilt.metrics.pipeline_id, Some(2));
     assert_eq!(rebuilt.metrics.sampled_fused_cpu_ns, Some(123456));
+    assert_eq!(rebuilt.metrics.phases["finalize_cpu_ns"], 202);
+    assert_eq!(rebuilt.metrics.phases["wait_spill_ns"], 17);
+    assert!(!rebuilt.metrics.phases.contains_key("ingest_cpu_ns"));
     assert_eq!(rebuilt.metrics.active_reserved_bytes, 512);
     assert_eq!(rebuilt.metrics.peak_reserved_bytes, 32768);
     assert_eq!(rebuilt.metrics.spilled_bytes, 1234);

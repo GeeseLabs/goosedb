@@ -401,6 +401,10 @@ impl<'a> DriverPartialAgg<'a> {
 
     fn flush(&mut self, ctx: &ExecutionContext<'_>) -> exn::Result<(), ExecError> {
         let started = Instant::now();
+        let _phase = self.exec.metrics.phase(
+            crate::metrics::phase::Phase::Finalize,
+            ctx.config.host.as_ref(),
+        );
         let state = std::mem::replace(&mut self.state, self.exec.new_driver_state());
         let mut flush_reservation = std::mem::replace(
             &mut self.reservation,

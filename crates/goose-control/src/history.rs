@@ -85,6 +85,8 @@ pub struct MetricsDto {
     pub pipeline_id: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampled_fused_cpu_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub phases: std::collections::BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schedule: Option<Box<OutputScheduleDto>>,
     #[serde(default, skip_serializing_if = "unmeasured_wall")]
@@ -407,7 +409,14 @@ pub fn metrics_to_dto(m: &MetricsSnapshot) -> MetricsDto {
         plan_id: m.plan_id.map(|id| id.as_u32()),
         pipeline_id: m.pipeline_id.map(|id| id.0),
         sampled_fused_cpu_ns: m.sampled_fused_cpu_ns,
-        wall_time_ms: (m.wall_time_ns as f64) / 1_000_000.0,
+        phases: m
+            .phases
+            .iter()
+            .flat_map(|p| p.fields())
+            .map(|(name, ns)| (name.to_owned(), ns))
+            .collect(),
+        wall_time_ms: m.phases.as_ref().map_or(m.wall_time_ns, |p| p.wall_time_ns) as f64
+            / 1_000_000.0,
         output_schedule: m.output_schedule.as_ref().map(|t| {
             Box::new(OutputScheduleDto {
                 runs: t.runs,

@@ -170,3 +170,58 @@ fn rest_breakdown_waits_preserve_enclosing_spill_and_track_worker_wall() {
     assert_eq!(sample.breakdown.pool_queue_wait_ns, 17);
     assert_eq!(sample.breakdown.exchange_finish_ns, 19);
 }
+
+#[test]
+fn operator_waits_follow_nested_scopes_and_do_not_consume_path_samples() {
+    static NOW: AtomicU64 = AtomicU64::new(0);
+    let attempt = Attempt::begin_for_host(GlobalContext::current(), || NOW.load(Ordering::Relaxed));
+    let outer = OperatorTimer::begin(None);
+    {
+        let _spill = wait(Wait::Spill);
+        NOW.fetch_add(9, Ordering::Relaxed);
+        let _nested = wait_if_running(Wait::ScanIo);
+        NOW.fetch_add(7, Ordering::Relaxed);
+        {
+            let inner = OperatorTimer::begin(None);
+            {
+                let _in = wait_if_running(Wait::Input);
+                NOW.fetch_add(11, Ordering::Relaxed);
+                let _credit = wait(Wait::Credit);
+                NOW.fetch_add(13, Ordering::Relaxed);
+            }
+            let time = inner.finish();
+            assert_eq!(time.waits.phases, [0, 11, 13, 0]);
+            assert_eq!(time.wall_ns, 24);
+        }
+        NOW.fetch_add(3, Ordering::Relaxed);
+    }
+    let time = outer.finish();
+    assert_eq!(time.waits.phases, [0, 0, 0, 19]);
+    assert_eq!(time.waits.breakdown.scan_io_ns, 0);
+    assert_eq!(time.wall_ns, 19);
+    // The path's enclosing spill includes the input wait and excludes
+    // the explicit credit wait, regardless of the nested operator.
+    assert_eq!(attempt.finish().phases, [0, 0, 13, 30]);
+}
+
+#[test]
+fn operator_totals_follow_all_quanta_while_path_follows_one_driver() {
+    static NOW: AtomicU64 = AtomicU64::new(0);
+    let attempt = Attempt::begin_for_host(GlobalContext::current(), || NOW.load(Ordering::Relaxed));
+    let outer = OperatorTimer::begin(None);
+    NOW.fetch_add(2, Ordering::Relaxed);
+    {
+        let fork = Fork::detach(2);
+        for (driver, n) in [(0, 3), (1, 5), (0, 11)] {
+            fork.branch().run(driver, || {
+                let _credit = wait(Wait::Credit);
+                NOW.fetch_add(n, Ordering::Relaxed);
+            });
+        }
+    }
+    NOW.fetch_add(7, Ordering::Relaxed);
+    let time = outer.finish();
+    assert_eq!(time.wall_ns, 28);
+    assert_eq!(time.waits.phases, [0, 0, 19, 0]);
+    assert_eq!(attempt.finish().phases[2], 14);
+}

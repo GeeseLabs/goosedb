@@ -733,7 +733,7 @@ pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Peers must agree on the derived `rkyv` control layout and the stage frame layout. Every
 /// control and stage frame ends with this tag.
-const WORKER_LAYOUT: [u8; 4] = *b"XARO";
+const WORKER_LAYOUT: [u8; 4] = *b"XARP";
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(

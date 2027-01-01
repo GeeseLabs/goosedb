@@ -57,6 +57,8 @@ pub struct SinkDriverState<'a, S> {
     pub scratches: Vec<JoinProbeScratch>,
     pub cursor: S,
     pub blocked: Option<DriverBlock>,
+    /// Wait begun on the thread that parked this continuation.
+    pub suspended: Option<(goose_ir::task_path::Wait, u64)>,
     // A leased scan must acknowledge its claimed indices even after a sibling reaches LIMIT.
     pub has_open_claim: bool,
 }
@@ -78,18 +80,38 @@ pub(crate) fn run_sink_driver_tasks_quanta<'a, S: Send>(
                 .collect(),
             cursor: cursor(driver),
             blocked: None,
+            suspended: None,
             has_open_claim: false,
         })
     };
+    let host = ctx.host();
     let more = |state: &mut SinkDriverState<'a, S>| {
+        if let Some((reason, start)) = state.suspended.take() {
+            metrics.record_wait(
+                reason,
+                crate::pool::monotonic_ns(host.as_deref()).saturating_sub(start),
+            );
+        }
         if !state.has_open_claim && (pipeline_limit_exhausted(steps) || sink_kind.branch_done()) {
             return Ok(false);
         }
-        advance(state)
+        let pending = advance(state)?;
+        if pending && let Some(blocked) = &state.blocked {
+            use goose_ir::task_path::Wait;
+
+            use crate::pool::DriverBlockKind;
+            let reason = match blocked.kind {
+                DriverBlockKind::ScanIo => Wait::ScanIo,
+                DriverBlockKind::ExchangeInput => Wait::Input,
+                DriverBlockKind::OutputCredit => Wait::Credit,
+                DriverBlockKind::SinkIo => Wait::ExchangeFinish,
+            };
+            state.suspended = Some((reason, crate::pool::monotonic_ns(host.as_deref())));
+        }
+        Ok(pending)
     };
-    let host = ctx.host();
     schedule_on(
-        host,
+        host.clone(),
         |host| {
             host.map(|h| MorselThreadPool::current_or_for_host(h).for_tenant(&ctx.config.tenant))
                 .or_else(|| {

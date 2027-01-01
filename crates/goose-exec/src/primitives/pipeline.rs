@@ -927,7 +927,7 @@ impl AggregateDriver {
     pub(crate) fn lane_input(
         &self,
         batch: &RowVector,
-    ) -> exn::Result<Option<(HostBatchView, u64)>, ExecError> {
+    ) -> exn::Result<Option<HostBatchView>, ExecError> {
         self.check_poison()?;
         let Some(plan) = self.lanes.as_deref() else {
             return Ok(None);
@@ -935,11 +935,10 @@ impl AggregateDriver {
         if batch.active_rows() == 0 || matches!(self.state, DriverStateKind::Ordinary(_)) {
             return Ok(None);
         }
-        let start = crate::pool::monotonic_ns(plan.host.as_deref());
-        Ok(
-            HostBatchView::from_row_vector_for_program(batch, plan.program())
-                .map(|view| (view, start)),
-        )
+        Ok(HostBatchView::from_row_vector_for_program(
+            batch,
+            plan.program(),
+        ))
     }
 
     pub(crate) fn evict(

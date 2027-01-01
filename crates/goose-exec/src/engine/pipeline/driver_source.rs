@@ -206,9 +206,14 @@ pub(crate) fn run_exchange_stream_source<'a>(
         |state| {
             ctx.check_cancelled()?;
             let t_read = Instant::now();
+            let exchange = source_metrics.phase(
+                crate::metrics::phase::Phase::Exchange,
+                ctx.config.host.as_ref(),
+            );
             let signal = stream.input_signal();
             let observed = signal.map(|s| s.generation());
             let next = stream.poll_batch()?;
+            drop(exchange);
             source_metrics.add_wall_ns(t_read.elapsed().as_nanos() as u64);
 
             let mut rb = match next {
@@ -370,6 +375,7 @@ pub(crate) fn emit_unmatched_right_rows<'a>(
                                 .collect(),
                             cursor: (),
                             blocked: None,
+                            suspended: None,
                             has_open_claim: false,
                         })
                     },

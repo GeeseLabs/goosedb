@@ -18,6 +18,7 @@
 pub(crate) mod analysis_tree;
 pub(crate) mod cardinality;
 pub mod flow;
+pub(crate) mod phase;
 pub(crate) mod pipeline;
 pub(crate) mod position;
 pub mod shuffle;
@@ -34,6 +35,7 @@ pub use cardinality::CardinalitySummary;
 use goose_ir::PlanId;
 use goose_ir::display::ExplainFormat;
 use goose_ir::display::ExplainNode;
+pub use phase::PhaseTimes;
 pub use pipeline::PipelineId;
 pub use pipeline::PipelineProfile;
 
@@ -176,6 +178,7 @@ pub(crate) struct OperatorSpan {
 pub struct OperatorMetrics {
     pub(crate) join_id: u64,
     plan_id: std::sync::OnceLock<PlanId>,
+    phases: parking_lot::Mutex<Option<Box<PhaseTimes>>>,
     pipeline: std::sync::OnceLock<Arc<pipeline::PipelineCounters>>,
     profile_id: std::sync::OnceLock<u64>,
     flow_op: AtomicU32,
@@ -351,6 +354,7 @@ impl OperatorMetrics {
     pub fn snapshot(&self) -> MetricsSnapshot {
         MetricsSnapshot {
             plan_id: self.plan_id(),
+            phases: self.phases.lock().clone(),
             pipeline: self.pipeline.get().map(|c| c.snapshot()),
             pipeline_id: None,
             sampled_fused_cpu_ns: None,
@@ -467,6 +471,7 @@ pub struct MetricsSnapshot {
     pub pipeline: Option<Box<PipelineProfile>>,
     pub pipeline_id: Option<PipelineId>,
     pub sampled_fused_cpu_ns: Option<u64>,
+    pub phases: Option<Box<PhaseTimes>>,
     pub output_schedule: Option<Box<OutputSchedule>>,
     /// Locally observed physical instances contributing to this execution node.
     #[rkyv(with = rkyv::with::Skip)]
@@ -516,6 +521,9 @@ impl MetricsSnapshot {
                     && (m.rows_in != 0 || m.rows_out != 0 || m.wall_time_ns != 0))
         }
         self.plan_id = self.plan_id.or(other.plan_id);
+        if let Some(intervals) = &other.phases {
+            self.phases.get_or_insert_default().merge_from(intervals);
+        }
         if let Some(profile) = &other.pipeline {
             match &mut self.pipeline {
                 Some(own) => own.merge_from(profile),
@@ -959,7 +967,16 @@ impl ExecutionProfile {
         if let Some(ns) = m.sampled_fused_cpu_ns {
             result.metric("sampled_fused_cpu_ms", format!("{:.3}", ns as f64 / 1e6));
         }
-        if m.wall_time_ns != 0 || m.pipeline_id.is_none() {
+        if let Some(phases) = &m.phases {
+            phases.render(
+                &mut result,
+                if node.children.is_empty() {
+                    m.rows_out
+                } else {
+                    m.rows_in
+                },
+            );
+        } else if m.wall_time_ns != 0 || m.pipeline_id.is_none() {
             result.metric("wall_ms", format!("{:.3}", m.wall_time_ns as f64 / 1e6));
         }
         if m.scan_timing.recorded() {

@@ -35,6 +35,10 @@ source: /reference/profile-format
 
 `compute_wall_ns` 累计各驱动的实测时长，扣除向下游交付输出的耗时。有线程 CPU 时钟时，`compute_cpu_ns` 给出相应的 CPU 总耗时。循环每 64 个 Tile 采样一次算子间相对耗时，`sampled_fused_cpu_ns` 据此估算单个算子分摊的 CPU 时间。解读较短的查询时，可对照 `sampled_tiles` 和 `tiles`。没有测量值时相应字段会省略。
 
+## 独立执行阶段
+
+`summary.operators[node_id].phases` 以纳秒记录融合循环外的工作。例如，连接分别记录 `build_cpu_ns` 和 `probe_cpu_ns`，聚合分别记录 `ingest_cpu_ns` 和 `finalize_cpu_ns`。各阶段的 CPU 耗时共同构成 `self_cpu_ns`。`wall_time_ns` 已包含 `wait_credit_ns`、`wait_spill_ns` 等等待时间，再将它们相加会重复计时。如果有参与执行的线程无法读取 CPU 时钟，记录会省略相应的 CPU 字段。
+
 ## 算子内存
 
 末行 `summary.operators` 以首行的字符串节点 ID 为键。`active_reserved_bytes` 记录采样时尚未释放的预留字节数，`peak_reserved_bytes` 记录该算子同时持有的最大预留字节数。共享缓冲区一直计入原算子，直到最后一个读者释放它。多个工作节点的副本取其中最大的峰值。不同算子可以在不同时刻达到峰值，直接相加无法得出查询峰值。

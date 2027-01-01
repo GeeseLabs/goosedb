@@ -946,12 +946,28 @@ pub(crate) fn feed_sink_with_bytes(
         }
         DriverSink::HashAggStreamingPartial(agg) => agg.consume(batch, ctx)?,
         DriverSink::TopN(st, topn_m) => {
+            let _phase = topn_m.phase(
+                crate::metrics::phase::Phase::Ingest,
+                ctx.config.host.as_ref(),
+            );
             topn_m.add_rows_in(batch.active_rows() as u64);
             topn_m.add_batches_in(1);
             st.ingest_with(&batch, ctx.effective_cancelled(), ctx.parent_cancelled)?;
         }
-        DriverSink::Sort(st) => st.ingest(batch)?,
-        DriverSink::SpillableSort(_, state, _) => state.lock().ingest(batch)?,
+        DriverSink::Sort(st) => {
+            let _phase = st.metrics.phase(
+                crate::metrics::phase::Phase::Ingest,
+                ctx.config.host.as_ref(),
+            );
+            st.ingest(batch)?;
+        }
+        DriverSink::SpillableSort(_, state, metrics) => {
+            let _phase = metrics.phase(
+                crate::metrics::phase::Phase::Ingest,
+                ctx.config.host.as_ref(),
+            );
+            state.lock().ingest(batch)?;
+        }
         DriverSink::GraceBuild(collector) => {
             let overhead = donor.as_ref().map_or(0, |charge| charge.bytes());
             collector.ingest_batch_checking(batch, overhead, &|| ctx.check_cancelled())?;

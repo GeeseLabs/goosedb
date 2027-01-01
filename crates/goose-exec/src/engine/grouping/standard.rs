@@ -339,6 +339,10 @@ pub(crate) fn finalize_standard_grouping_states(
     nonowner_global: bool,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<BatchStream, ExecError> {
+    let _phase = agg_exec.metrics.phase(
+        crate::metrics::phase::Phase::Finalize,
+        ctx.config.host.as_ref(),
+    );
     let coordinated = spill_coord.filter(|c| c.handles_finalization(&state_pairs));
     let out_batches = if let Some(coord) = coordinated {
         coord.finalize(

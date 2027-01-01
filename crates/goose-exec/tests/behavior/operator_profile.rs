@@ -96,6 +96,7 @@ fn profile_owns_the_build_groups_scan_and_sort_scratch_across_drivers() {
             }
         };
         let config = ExecutionConfig::default()
+            .with_host(goose_ir::GlobalContext::builder_from_host().build())
             .with_num_drivers(drivers)
             .with_batch_size(4096);
         let pool = MemoryPool::new(128 << 20);
@@ -126,6 +127,34 @@ fn profile_owns_the_build_groups_scan_and_sort_scratch_across_drivers() {
             }
         });
         assert_eq!(owners, 4);
+        for id in [0, 1, 2, 4] {
+            let op = profile.operator(goose_ir::PlanId::new(id)).unwrap();
+            let phase = op
+                .metrics
+                .phases
+                .as_deref()
+                .unwrap_or_else(|| panic!("no phase on {}", op.operator));
+            assert!(phase.wall_time_ns > 0, "{phase:?}");
+            if ctx
+                .config
+                .host
+                .as_ref()
+                .and_then(|host| host.thread_cpu_time_ns())
+                .is_some()
+            {
+                assert!(phase.self_cpu_ns.is_some(), "{phase:?}");
+            }
+            if id == 2 {
+                assert_eq!(phase.build_cpu_ns, phase.self_cpu_ns);
+                assert!(
+                    phase.probe_cpu_ns.is_none(),
+                    "fused probe must not be reported as exact"
+                );
+            }
+            if id == 1 && phase.self_cpu_ns.is_some() {
+                assert!(phase.finalize_cpu_ns.is_some(), "{phase:?}");
+            }
+        }
         // The build opens first. Its identity still follows the entire
         // probe subtree, including Filter when it is fused with the join.
         let mut rows_by_id = Vec::new();
@@ -175,6 +204,21 @@ fn profile_owns_the_build_groups_scan_and_sort_scratch_across_drivers() {
             text.contains("Pipeline ") && text.contains("sampled fused CPU"),
             "{text}"
         );
+        if profile
+            .operator(join_id)
+            .unwrap()
+            .metrics
+            .phases
+            .as_ref()
+            .unwrap()
+            .build_cpu_ns
+            .is_some()
+        {
+            for label in ["Source CPU", "Build CPU", "Finalize CPU", "Merge CPU"] {
+                assert!(text.contains(label), "{text}");
+            }
+            assert!(!text.contains("Probe CPU"), "{text}");
+        }
         // Reuse the stage twice. Worker-local IDs and CPU weights must
         // follow the new occurrence, even with an empty peer.
         let mut remote = goose_exec::ExecutionProfile {

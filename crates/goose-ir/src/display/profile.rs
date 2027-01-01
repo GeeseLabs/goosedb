@@ -158,6 +158,19 @@ fn render_operator(node: &ExplainNode, pad: &TreePrefix, out: &mut String) {
             unit("cpu_per_row_ns", "ns")
         )
         .unwrap();
+        for (key, label) in [
+            ("source_cpu_ms", "Source"),
+            ("build_cpu_ms", "Build"),
+            ("probe_cpu_ms", "Probe"),
+            ("ingest_cpu_ms", "Ingest"),
+            ("finalize_cpu_ms", "Finalize"),
+            ("merge_cpu_ms", "Merge"),
+            ("exchange_cpu_ms", "Exchange"),
+        ] {
+            if let Some(value) = node.get_metric(key) {
+                write!(out, "   {label} CPU {value} ms").unwrap();
+            }
+        }
         let mut waiting = false;
         for (key, value) in metrics {
             if let Some(reason) = key

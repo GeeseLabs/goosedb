@@ -226,7 +226,16 @@ impl Tree<'_, '_> {
         result.metric("active_reserved_bytes", m.active_reserved_bytes);
         result.metric("peak_reserved_bytes", m.peak_reserved_bytes);
         result.metric("rows_out", m.rows_out);
-        if m.wall_time_ns != 0 || m.pipeline_id.is_none() {
+        if let Some(phases) = &m.phases {
+            phases.render(
+                &mut result,
+                if node.children.is_empty() {
+                    m.rows_out
+                } else {
+                    m.rows_in
+                },
+            );
+        } else if m.wall_time_ns != 0 || m.pipeline_id.is_none() {
             result.metric("wall_ms", format!("{:.3}", m.wall_time_ns as f64 / 1e6));
         }
         if let Some(ns) = m.sampled_fused_cpu_ns {
@@ -241,7 +250,10 @@ impl Tree<'_, '_> {
                 );
             }
         }
-        if let Some(cost) = local_cost(m, goose_ir::timeline::operator_cost) {
+        if m.phases.is_none()
+            && m.pipeline_id.is_none()
+            && let Some(cost) = local_cost(m, goose_ir::timeline::operator_cost)
+        {
             let rows = if node.children.is_empty() {
                 m.rows_out
             } else {

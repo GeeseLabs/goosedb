@@ -279,6 +279,7 @@ impl<'a, 'b, 'ctx> CrossJoinFanout<'a, 'b, 'ctx> {
                         .collect(),
                     cursor: (),
                     blocked: None,
+                    suspended: None,
                     has_open_claim: false,
                 })
             },
