@@ -13,57 +13,21 @@
 // limitations under the License.
 
 mod tests {
-    use std::sync::Barrier;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
-    use goose_lakehouse::test_utils::goose_db::codec::EncodeThreads;
     use goose_lakehouse::test_utils::goose_db::codec::column_type_compatible;
 
     #[test]
-    fn concurrent_stripe_writers_share_one_encoder_budget() {
-        const BUDGET: usize = 8;
-        const WRITERS: usize = 16;
-        let active = AtomicUsize::new(0);
-        let peak = AtomicUsize::new(0);
-        let held = Barrier::new(WRITERS);
-        let counts = std::thread::scope(|scope| {
-            let writers: Vec<_> = (0..WRITERS)
-                .map(|_| {
-                    scope.spawn(|| {
-                        let threads = EncodeThreads::acquire(&active, BUDGET, 3);
-                        peak.fetch_max(active.load(Ordering::Acquire), Ordering::AcqRel);
-                        // Every writer holds its threads at once.
-                        held.wait();
-                        threads.count()
-                    })
-                })
-                .collect();
-            writers
-                .into_iter()
-                .map(|writer| writer.join().unwrap())
-                .collect::<Vec<_>>()
+    fn host_parallel_scope_caps_workers_and_runs_serially_under_simulation() {
+        let host = goose_ir::GlobalContext::builder_from_host()
+            .parallelism(2)
+            .build();
+        let called = AtomicUsize::new(0);
+        host.run_parallel_scoped(8, &|_| {
+            called.fetch_add(1, Ordering::Relaxed);
         });
-        assert!(peak.load(Ordering::Acquire) <= BUDGET);
-        // Two writers get three threads, a third gets the remaining two, and the rest encode
-        // on their own threads.
-        let mut counts = counts;
-        counts.sort_unstable();
-        assert_eq!(counts[WRITERS - 3..], [2, 3, 3]);
-        assert!(counts[..WRITERS - 3].iter().all(|&count| count == 0));
-        assert_eq!(active.load(Ordering::Acquire), 0);
-
-        // A lone writer gets every thread it wants, and a panic returns them.
-        let lone = EncodeThreads::acquire(&active, BUDGET, BUDGET);
-        assert_eq!(lone.count(), BUDGET);
-        assert_eq!(EncodeThreads::acquire(&active, BUDGET, BUDGET).count(), 0);
-        drop(lone);
-        let unwound = std::panic::catch_unwind(|| {
-            let _threads = EncodeThreads::acquire(&active, BUDGET, BUDGET);
-            panic!("encode failed");
-        });
-        assert!(unwound.is_err());
-        assert_eq!(active.load(Ordering::Acquire), 0);
+        assert_eq!(called.load(Ordering::Relaxed), 2);
     }
 
     #[test]

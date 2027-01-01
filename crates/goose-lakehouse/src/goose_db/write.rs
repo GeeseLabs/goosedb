@@ -15,8 +15,6 @@
 //! Single-table immutable `.goose` v3 writers and write-option conversions.
 
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::fs::OpenOptions;
 use std::io::Cursor;
 use std::io::Write;
 use std::path::Path;
@@ -44,7 +42,6 @@ use crate::goose_db::codec::schema::goose_schema_from_ir;
 use crate::goose_db::codec::schema::ir_profile_from_format;
 use crate::goose_db::io_error;
 use crate::sink::SinkWriteMode;
-use crate::sink::new_run_id;
 
 /// Engine-level write options for `.goose` files, bridging `goose_ir::SinkOptions` and
 /// `goose_ir::ParquetEncoderProfile` (`EncoderProfile`) to standalone `goose_format::WriteOptions`.
@@ -311,74 +308,6 @@ pub(crate) fn empty_goose_file_bytes(
     Ok(cursor.into_inner())
 }
 
-struct TemporaryFile(PathBuf);
-
-impl TemporaryFile {
-    fn create(path: &Path) -> Result<(File, Self), IoError> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(io_error)?;
-        }
-        let staging = path.with_file_name(format!(".goose-tmp-{}.goose", new_run_id()));
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&staging)
-            .map_err(io_error)?;
-        Ok((file, Self(staging)))
-    }
-
-    fn publish(self, path: &Path, mode: SinkWriteMode) -> Result<(), IoError> {
-        let device = crate::local_io::Device::for_parent(path).map_err(io_error)?;
-        let _publish = device.acquire(0).map_err(|e| (*e).clone())?;
-        if let Ok(meta) = std::fs::symlink_metadata(path)
-            && meta.file_type().is_symlink()
-        {
-            exn::bail!(IoError::access_denied(format!(
-                "Refusing to replace symlink '{}' with a Goose file",
-                path.display()
-            )));
-        }
-        match mode {
-            SinkWriteMode::Overwrite => {
-                std::fs::rename(&self.0, path).map_err(io_error)?;
-            }
-            SinkWriteMode::ErrorIfExists => {
-                if path.try_exists().map_err(io_error)? {
-                    exn::bail!(IoError::cas_conflict(format!(
-                        "Goose file '{}' already exists",
-                        path.display()
-                    )));
-                }
-                std::fs::hard_link(&self.0, path).map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::AlreadyExists {
-                        IoError::cas_conflict(format!(
-                            "Goose file '{}' already exists",
-                            path.display()
-                        ))
-                    } else {
-                        io_error(e)
-                    }
-                })?;
-                let _ = std::fs::remove_file(&self.0);
-            }
-            SinkWriteMode::Append => {
-                exn::bail!(IoError::invalid_sql(
-                    "Cannot APPEND to a single .goose file; use OVERWRITE or a directory target"
-                ));
-            }
-        }
-        crate::local_io::sync_parent_dir(path).map_err(io_error)?;
-        Ok(())
-    }
-}
-
-impl Drop for TemporaryFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 /// Streaming writer for an immutable local single-table `.goose` v3 file.
 ///
 /// Rows stream into a temporary sibling file and are published atomically on
@@ -388,7 +317,7 @@ pub struct GooseFileWriter {
     inner: FormatFileWriter<crate::local_io::AdmittedFile>,
     path: PathBuf,
     mode: SinkWriteMode,
-    staging: TemporaryFile,
+    staging: crate::local_io::AtomicSiblingFile,
 }
 
 impl GooseFileWriter {
@@ -453,10 +382,11 @@ impl GooseFileWriter {
             )));
         }
         let resolved_sort_keys = resolve_sort_keys(schema, sort_keys)?;
-        let (file, staging) = TemporaryFile::create(&path)?;
+        let (file, staging) =
+            crate::local_io::AtomicSiblingFile::create(&path).map_err(io_error)?;
         let admitted = crate::local_io::AdmittedFile::new(file).map_err(io_error)?;
         let parallelism = io.available_parallelism();
-        let active_threads = io.stripe_encode_threads();
+        let parallel_scope = io.host().parallel_scope();
         let inner = FormatFileWriter::new(
             admitted,
             schema,
@@ -464,7 +394,7 @@ impl GooseFileWriter {
             resolved_sort_keys,
             BTreeMap::new(),
         )?
-        .with_parallelism(parallelism, Some(active_threads));
+        .with_parallelism(parallelism, Some(parallel_scope));
         Ok(Self {
             inner,
             path,
@@ -485,7 +415,35 @@ impl GooseFileWriter {
         let (mut admitted, receipt) = self.inner.finish()?;
         admitted.with_device(0, |raw| raw.sync_all().map_err(io_error))?;
         drop(admitted);
-        self.staging.publish(&self.path, self.mode)?;
+        let replace = match self.mode {
+            SinkWriteMode::Overwrite => true,
+            SinkWriteMode::ErrorIfExists => false,
+            SinkWriteMode::Append => {
+                exn::bail!(IoError::invalid_sql(
+                    "Cannot APPEND to a single .goose file; use OVERWRITE or a directory target"
+                ));
+            }
+        };
+        self.staging.publish(&self.path, replace).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                IoError::cas_conflict(format!(
+                    "Goose file '{}' already exists",
+                    self.path.display()
+                ))
+            } else if e.kind() == std::io::ErrorKind::PermissionDenied
+                && self
+                    .path
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                IoError::access_denied(format!(
+                    "Refusing to replace symlink '{}' with a Goose file",
+                    self.path.display()
+                ))
+            } else {
+                io_error(e)
+            }
+        })?;
         crate::caching::invalidate_process_cache_version(&self.path.to_string_lossy());
         Ok(GooseWriteSummary {
             rows: receipt.rows,
@@ -545,7 +503,7 @@ impl<W: Write> GooseFragment<W> {
         options: &GooseWriteOptions,
     ) -> Result<Self, IoError> {
         let parallelism = io.available_parallelism();
-        let active_threads = io.stripe_encode_threads();
+        let parallel_scope = io.host().parallel_scope();
         let inner = FormatFileWriter::new_stream(
             out,
             schema,
@@ -553,7 +511,7 @@ impl<W: Write> GooseFragment<W> {
             Vec::new(),
             BTreeMap::new(),
         )?
-        .with_parallelism(parallelism, Some(active_threads));
+        .with_parallelism(parallelism, Some(parallel_scope));
         Ok(Self { inner })
     }
 
@@ -583,7 +541,7 @@ impl<W: Write> GooseFragment<W> {
         field_ids: &[i32],
     ) -> Result<Self, IoError> {
         let parallelism = io.available_parallelism();
-        let active_threads = io.stripe_encode_threads();
+        let parallel_scope = io.host().parallel_scope();
         let inner = FormatFileWriter::new_stream(
             out,
             schema,
@@ -591,7 +549,7 @@ impl<W: Write> GooseFragment<W> {
             Vec::new(),
             BTreeMap::new(),
         )?
-        .with_parallelism(parallelism, Some(active_threads))
+        .with_parallelism(parallelism, Some(parallel_scope))
         .with_assigned_field_ids(field_ids)?;
         Ok(Self { inner })
     }

@@ -165,27 +165,38 @@ impl GooseTableSource {
         }
         let mut order: Vec<usize> = (0..probes.len()).collect();
         order.sort_by_key(|&i| (probes[i].1, probes[i].0, probes[i].2.offset));
-        // `(file_idx, stripe position, offset, length)` of each request, and the request of each
-        // probe.
-        let mut reads: Vec<(usize, usize, u64, usize)> = Vec::new();
-        let mut probe_read = vec![0usize; probes.len()];
-        for &i in &order {
-            let (pos, file_idx, span, ..) = &probes[i];
-            let gap = self.coalesce_gap_for(&self.files[*file_idx].reader, false);
-            let start = span.offset;
-            let end = start.saturating_add(u64::from(span.compressed_len));
-            match reads.last_mut() {
-                Some((last_file, last_pos, offset, len))
-                    if *last_file == *file_idx
-                        && *last_pos == *pos
-                        && start <= (*offset + *len as u64).saturating_add(gap)
-                        && end - *offset <= MAX_BLOOM_READ_BATCH_BYTES as u64 =>
-                {
-                    *len = (*len).max((end - *offset) as usize);
-                }
-                _ => reads.push((*file_idx, *pos, start, (end - start) as usize)),
+        // Coalesce per-(file_idx, stripe position) probe spans via `CoalescedReadPlan`.
+        let mut reads: Vec<(usize, u64, usize)> = Vec::new();
+        let mut probe_plans: Vec<(
+            usize,
+            usize,
+            goose_io::coalesce::CoalescedReadPlan,
+            Vec<usize>,
+        )> = Vec::new();
+        let mut i = 0usize;
+        while i < order.len() {
+            let file_idx = probes[order[i]].1;
+            let pos = probes[order[i]].0;
+            let gap = self.coalesce_gap_for(&self.files[file_idx].reader, false);
+            let policy = goose_io::coalesce::CoalescePolicy::gap_bounded(
+                gap,
+                MAX_BLOOM_READ_BATCH_BYTES as u64,
+            );
+            let mut group_probes = Vec::new();
+            let mut group_spans = Vec::new();
+            while i < order.len() && probes[order[i]].1 == file_idx && probes[order[i]].0 == pos {
+                let probe_idx = order[i];
+                let span = &probes[probe_idx].2;
+                group_probes.push(probe_idx);
+                group_spans.push((span.offset, span.compressed_len as usize));
+                i += 1;
             }
-            probe_read[i] = reads.len() - 1;
+            let plan = goose_io::coalesce::CoalescedReadPlan::build(&group_spans, policy)?;
+            let base = reads.len();
+            for phys in plan.physical_ranges() {
+                reads.push((file_idx, phys.start, phys.len));
+            }
+            probe_plans.push((base, plan.physical_ranges().len(), plan, group_probes));
         }
         let mut buffers = Vec::with_capacity(reads.len());
         let mut rest = &reads[..];
@@ -196,7 +207,7 @@ impl GooseTableSource {
             let mut wave_bytes = 0usize;
             let count = rest
                 .iter()
-                .take_while(|(f, _, _, len)| {
+                .take_while(|(f, _, len)| {
                     if *f != file_idx {
                         return false;
                     }
@@ -207,8 +218,7 @@ impl GooseTableSource {
                 .max(1);
             let (wave, tail) = rest.split_at(count);
             rest = tail;
-            let ranges: Vec<(u64, usize)> =
-                wave.iter().map(|&(_, _, off, len)| (off, len)).collect();
+            let ranges: Vec<(u64, usize)> = wave.iter().map(|&(_, off, len)| (off, len)).collect();
             let opened = &self.files[file_idx];
             // Remote reads of the wave's ranges are requested concurrently.
             let (filters, bytes_read) =
@@ -220,17 +230,20 @@ impl GooseTableSource {
                 .fetch_add(bytes_read, Ordering::Relaxed);
             buffers.extend(filters);
         }
-        for ((pos, _, span, local_col, preds), &read) in probes.iter().zip(&probe_read) {
-            let (_, _, offset, _) = reads[read];
-            let at = (span.offset - offset) as usize;
-            let Some(filter) = buffers[read].get(at..at + span.compressed_len as usize) else {
-                exn::bail!(IoError::data_corruption("Short Goose Bloom filter read"));
-            };
-            if !pruned[*pos]
-                && span.verify(filter).is_ok()
-                && bloom_excludes(filter, &schema.field(*local_col).data_type, preds)
-            {
-                pruned[*pos] = true;
+        for (base, count, plan, group_probes) in probe_plans {
+            let group_bufs = &buffers[base..base + count];
+            let filters = plan.scatter(group_bufs)?;
+            for (filter, probe_idx) in filters.into_iter().zip(group_probes) {
+                let (pos, _, span, local_col, preds) = &probes[probe_idx];
+                if filter.len() != span.compressed_len as usize {
+                    exn::bail!(IoError::data_corruption("Short Goose Bloom filter read"));
+                }
+                if !pruned[*pos]
+                    && span.verify(&filter).is_ok()
+                    && bloom_excludes(&filter, &schema.field(*local_col).data_type, preds)
+                {
+                    pruned[*pos] = true;
+                }
             }
         }
         Ok(pruned)

@@ -251,16 +251,8 @@ pub(crate) fn try_map_for_host<T: Sync, R: Send + Sync, S>(
         }
     };
     let deadline = crate::object_store::io_deadline();
-    std::thread::scope(|scope| {
-        for _ in 1..workers {
-            let work = &work;
-            let host = Arc::clone(host);
-            scope.spawn(move || {
-                let _host = host.enter();
-                let _deadline = deadline.replace();
-                work();
-            });
-        }
+    host.run_parallel_scoped(workers, &|_| {
+        let _deadline = deadline.replace();
         work();
     });
     if let Some(err) = first_error.into_inner() {

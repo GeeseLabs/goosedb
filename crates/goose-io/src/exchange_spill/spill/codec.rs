@@ -413,52 +413,63 @@ where
     Ok(written)
 }
 
-/// Coalesces consecutive wire-chunk blocks within the same group (`seg_idx` or `()`) up to
-/// `max_gap` / `max_span`, reads each coalesced span once, and verifies per-chunk CRC32s.
+/// Coalesces consecutive monotonic wire-chunk blocks within the same group (`seg_idx` or `()`)
+/// up to `max_gap` / `max_span` using [`crate::coalesce::CoalescedReadPlan`], reads each
+/// coalesced span once, and verifies per-chunk CRC32s.
 pub(crate) fn read_coalesced_wire_chunks<G: Copy + Eq>(
     items: &[(G, ChunkIndex)],
     max_gap: u64,
     max_span: u64,
     mut read_span: impl FnMut(G, u64, usize) -> exn::Result<Vec<u8>, IoError>,
 ) -> exn::Result<Vec<WireChunkSpan>, IoError> {
+    let policy = crate::coalesce::CoalescePolicy::gap_bounded(max_gap, max_span);
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < items.len() {
-        let (group, first) = items[pos];
-        let span_start = first.file_offset;
-        let mut span_end = first
+        let group = items[pos].0;
+        let mut run_end = pos + 1;
+        let mut prev_end = items[pos]
+            .1
             .file_offset
-            .saturating_add(u64::from(first.compressed_len));
-        let mut end = pos + 1;
-        while end < items.len() {
-            let (next_group, next) = items[end];
-            if next_group != group {
-                break;
-            }
-            let next_end = next
+            .saturating_add(u64::from(items[pos].1.compressed_len));
+        while run_end < items.len()
+            && items[run_end].0 == group
+            && items[run_end].1.file_offset >= prev_end
+        {
+            prev_end = items[run_end]
+                .1
                 .file_offset
-                .saturating_add(u64::from(next.compressed_len));
-            if next.file_offset < span_end
-                || next.file_offset - span_end > max_gap
-                || next_end.saturating_sub(span_start) > max_span
-            {
-                break;
+                .saturating_add(u64::from(items[run_end].1.compressed_len));
+            run_end += 1;
+        }
+        let run = &items[pos..run_end];
+        let spans: Vec<(u64, usize)> = run
+            .iter()
+            .map(|&(_, b)| (b.file_offset, b.compressed_len as usize))
+            .collect();
+        let plan = crate::coalesce::CoalescedReadPlan::build(&spans, policy)?;
+        let mut item_idx = 0usize;
+        for phys in plan.physical_ranges() {
+            let phys_end = phys.start.saturating_add(phys.len as u64);
+            let buf = read_span(group, phys.start, phys.len)?;
+            let mut ranges = Vec::new();
+            while item_idx < run.len() {
+                let block = run[item_idx].1;
+                let block_end = block
+                    .file_offset
+                    .saturating_add(u64::from(block.compressed_len));
+                if block.file_offset < phys.start || block_end > phys_end {
+                    break;
+                }
+                let rel = (block.file_offset - phys.start) as usize;
+                let len = block.uncompressed_len as usize;
+                verify_wire_chunk(&buf[rel..rel + len], block.crc32)?;
+                ranges.push(rel..rel + len);
+                item_idx += 1;
             }
-            span_end = next_end;
-            end += 1;
+            out.push(WireChunkSpan { bytes: buf, ranges });
         }
-        let span_len = usize::try_from(span_end - span_start)
-            .map_err(|_| IoError::overflow("Coalesced spill read span overflow"))?;
-        let buf = read_span(group, span_start, span_len)?;
-        let mut ranges = Vec::with_capacity(end - pos);
-        for &(_, block) in &items[pos..end] {
-            let rel = (block.file_offset - span_start) as usize;
-            let len = block.uncompressed_len as usize;
-            verify_wire_chunk(&buf[rel..rel + len], block.crc32)?;
-            ranges.push(rel..rel + len);
-        }
-        out.push(WireChunkSpan { bytes: buf, ranges });
-        pos = end;
+        pos = run_end;
     }
     Ok(out)
 }

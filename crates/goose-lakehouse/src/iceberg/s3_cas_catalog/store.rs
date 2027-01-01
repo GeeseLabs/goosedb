@@ -521,39 +521,15 @@ impl CasObjectStore for OpenDalCasStore {
         if keys.is_empty() {
             return Ok(());
         }
-        if keys.len() == 1 {
-            return self.delete(&keys[0]).map_err(S3CasError::from);
-        }
         for key in keys {
             self.validate_object_path(key).map_err(S3CasError::from)?;
         }
-        let width = crate::ObjectStoreScanOptions::default_for_host(&self.host)
-            .io_concurrency
-            .max(1);
-        for wave in keys.chunks(width) {
-            let store = self.store.clone();
-            let batch = wave.to_vec();
-            run_io_for_host(&self.host, &self.io, async move {
-                let deletes = batch
-                    .iter()
-                    .map(|key| -> crate::BoxFuture<'_, exn::Result<(), IoError>> {
-                        let store = &store;
-                        Box::pin(async move {
-                            match store.delete_object(key).await {
-                                Ok(()) => Ok(()),
-                                Err(err) if err.code == ErrorCode::TableNotFound => Ok(()),
-                                Err(err) => Err(err),
-                            }
-                        })
-                    })
-                    .collect();
-                crate::object_store::JoinAllResults::new(deletes)
-                    .await
-                    .map(|_| ())
-            })
-            .map_err(|err| S3CasError::from(io_to_store_err(err)))?;
-        }
-        Ok(())
+        let store = self.store.clone();
+        let keys = keys.to_vec();
+        run_io_for_host(&self.host, &self.io, async move {
+            store.delete_objects_batch(&keys).await
+        })
+        .map_err(|err| S3CasError::from(io_to_store_err(err)))
     }
 
     fn list_prefix(&self, prefix: &str) -> StoreResult<Vec<String>> {
@@ -638,38 +614,25 @@ pub fn retry_windows_transient_op<T, E, State>(
 }
 
 #[cfg(windows)]
-fn windows_retry_sleep(delay: std::time::Duration) {
-    std::thread::sleep(delay);
-}
+use crate::local_io::windows_fs_retry_sleep as windows_retry_sleep;
 
-fn persist_temp_file(
-    tmp: tempfile::NamedTempFile,
-    path: &Path,
-    replace: bool,
-) -> std::io::Result<()> {
+fn publish_atomic_bytes(path: &Path, bytes: &[u8], replace: bool) -> std::io::Result<()> {
+    let write_and_publish = || -> std::io::Result<()> {
+        let (mut file, staging) = crate::local_io::AtomicSiblingFile::create(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        staging.publish(path, replace)
+    };
     #[cfg(not(windows))]
     {
-        if replace {
-            tmp.persist(path).map(|_| ()).map_err(|e| e.error)
-        } else {
-            tmp.persist_noclobber(path).map(|_| ()).map_err(|e| e.error)
-        }
+        write_and_publish()
     }
     #[cfg(windows)]
     {
         retry_windows_transient_op(
-            tmp,
-            |current| {
-                let res = if replace {
-                    current.persist(path)
-                } else {
-                    current.persist_noclobber(path)
-                };
-                match res {
-                    Ok(_) => Ok(()),
-                    Err(e) => Err((e.file, e.error)),
-                }
-            },
+            (),
+            |()| write_and_publish().map_err(|e| ((), e)),
             is_transient_windows_fs_error,
             windows_retry_sleep,
         )
@@ -759,87 +722,29 @@ fn local_cas_shard(path: &Path) -> usize {
     digest(&SHA256, path.as_os_str().as_encoded_bytes()).as_ref()[0] as usize
 }
 
-/// Acquires an exclusive advisory lock on `lock_path`, retrying on Unix if the locked inode was
-/// unlinked or replaced while waiting so cross-process `flock` mutual exclusion holds across
-/// lock-file cleanup.
+/// Acquires an exclusive advisory lock on `lock_path`, delegating inode verification and
+/// symlink rejection to [`crate::local_io::acquire_inode_verified_lock`].
 fn acquire_local_cas_lock(lock_path: &Path) -> StoreResult<File> {
-    loop {
-        if lock_path.is_symlink() {
-            return Err(CatalogStoreError::access_denied("invalid catalog lock"));
-        }
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(lock_path)?;
-        lock.lock()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let fd_meta = lock.metadata()?;
-            match fs::symlink_metadata(lock_path) {
-                Ok(path_meta)
-                    if !path_meta.file_type().is_symlink()
-                        && path_meta.dev() == fd_meta.dev()
-                        && path_meta.ino() == fd_meta.ino() =>
-                {
-                    return Ok(lock);
-                }
-                Ok(path_meta) if path_meta.file_type().is_symlink() => {
-                    return Err(CatalogStoreError::access_denied("invalid catalog lock"));
-                }
-                Ok(_) => continue,
-                Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            return Ok(lock);
-        }
+    if lock_path.is_symlink() {
+        return Err(CatalogStoreError::access_denied("invalid catalog lock"));
     }
+    crate::local_io::acquire_inode_verified_lock(lock_path).map_err(|e| {
+        if e.kind() == ErrorKind::PermissionDenied {
+            CatalogStoreError::access_denied("invalid catalog lock")
+        } else {
+            e.into()
+        }
+    })
 }
 
 /// Safely removes `lock_path` only while holding a non-blocking exclusive lock on that exact
 /// inode and confirming `data_path` no longer exists.
 fn try_cleanup_local_lock_file(data_path: &Path, lock_path: &Path) {
-    if data_path.exists() || lock_path.is_symlink() {
-        return;
-    }
-    let Ok(lock) = File::options().read(true).write(true).open(lock_path) else {
-        return;
-    };
-    if lock.try_lock().is_err() {
-        return;
-    }
-    if data_path.exists() {
-        return;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let Ok(fd_meta) = lock.metadata() else {
-            return;
-        };
-        let Ok(path_meta) = fs::symlink_metadata(lock_path) else {
-            return;
-        };
-        if path_meta.file_type().is_symlink()
-            || path_meta.dev() != fd_meta.dev()
-            || path_meta.ino() != fd_meta.ino()
-        {
-            return;
-        }
-        let _ = remove_file_resilient(lock_path);
-    }
-    #[cfg(not(unix))]
-    {
-        drop(lock);
-        if !data_path.exists() && !lock_path.is_symlink() {
-            let _ = remove_file_resilient(lock_path);
-        }
-    }
+    crate::local_io::try_cleanup_lock_file(
+        lock_path,
+        || !data_path.exists(),
+        remove_file_resilient,
+    );
 }
 
 /// Removes the advisory `.{name}.lock` sidecar for a dropped local CAS pointer file once the
@@ -1002,11 +907,8 @@ impl LocalFsCasStore {
         }
         let tag = if let Some(bytes) = bytes {
             self.pointer_writes.record(key);
-            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-            tmp.write_all(bytes)?;
-            tmp.as_file().sync_all()?;
             if expected.is_some() {
-                persist_temp_file(tmp, &path, true)
+                publish_atomic_bytes(&path, bytes, true)
                     .map_err(CatalogStoreError::from)
                     .map_err(|e| {
                         e.with_context_msg(format!(
@@ -1014,7 +916,7 @@ impl LocalFsCasStore {
                             path.display()
                         ))
                     })?;
-            } else if let Err(e) = persist_temp_file(tmp, &path, false) {
+            } else if let Err(e) = publish_atomic_bytes(&path, bytes, false) {
                 if e.kind() == ErrorKind::AlreadyExists {
                     return Ok(ConditionalWrite::PreconditionFailed);
                 }
@@ -1034,13 +936,11 @@ impl LocalFsCasStore {
         } else {
             return Ok(ConditionalWrite::PreconditionFailed);
         };
-        crate::local_io::sync_parent_dir(&path)?;
         Ok(ConditionalWrite::Written { etag: tag })
     }
 
     /// Writes an immutable write-once object (unique UUID data/manifest/metadata file) using
-    /// atomic exclusive link (`persist_noclobber`) without emitting a persistent `.{name}.lock`
-    /// sidecar file on disk.
+    /// atomic exclusive link without emitting a persistent `.{name}.lock` sidecar file on disk.
     fn put_immutable(&self, key: &str, bytes: &[u8]) -> StoreResult<()> {
         let path = self.path(key)?;
         let policy = self.credentials.location_policy();
@@ -1049,19 +949,9 @@ impl LocalFsCasStore {
         } else {
             policy.check_write_path(key).map_err(io_to_store_err)?;
         }
-        let parent = path
-            .parent()
-            .ok_or_else(|| CatalogStoreError::invalid_input("missing parent"))?;
         let _guard = self.lh.services.cas_shards[local_cas_shard(&path)].lock();
-        fs::create_dir_all(parent)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        tmp.write_all(bytes)?;
-        tmp.as_file().sync_all()?;
-        match persist_temp_file(tmp, &path, false) {
-            Ok(()) => {
-                crate::local_io::sync_parent_dir(&path)?;
-                Ok(())
-            }
+        match publish_atomic_bytes(&path, bytes, false) {
+            Ok(()) => Ok(()),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 if read_bytes_resilient(&path)? != bytes {
                     return Err(CatalogStoreError::conflict(

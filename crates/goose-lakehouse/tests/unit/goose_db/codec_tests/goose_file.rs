@@ -842,8 +842,8 @@ fn large_page_rows_fsst_sub_blocks_stay_compressed() {
     // batches.
     let multi_schema = sample_schema();
     let multi_batch = make_batch(&multi_schema, 0, 4_096);
+    let host = goose_ir::GlobalContext::builder_from_host().build();
     let encode_parallel = |parallelism: usize| {
-        let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut writer = GooseFileWriter::new_stream(
             Vec::new(),
             &multi_schema,
@@ -852,11 +852,9 @@ fn large_page_rows_fsst_sub_blocks_stay_compressed() {
             BTreeMap::new(),
         )
         .unwrap()
-        .with_parallelism(parallelism, Some(std::sync::Arc::clone(&active)));
+        .with_parallelism(parallelism, Some(host.parallel_scope()));
         writer.write_batch(&multi_batch).unwrap();
-        let bytes = writer.finish().unwrap().0;
-        assert_eq!(active.load(std::sync::atomic::Ordering::SeqCst), 0);
-        bytes
+        writer.finish().unwrap().0
     };
     assert_eq!(encode_parallel(1), encode_parallel(4));
 }

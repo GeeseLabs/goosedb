@@ -1025,7 +1025,7 @@ pub fn parse_hive_timestamp_micros(raw: &str) -> Option<i64> {
 
 /// Parses a non-null Hive partition path string strictly into `dt`, returning `None` when the
 /// string cannot represent a valid value of `dt` (including `Null` and unsupported nested types).
-pub(crate) fn parse_typed_hive_value(raw: &str, dt: &DataType) -> Option<ScalarValue> {
+pub fn parse_typed_hive_value(raw: &str, dt: &DataType) -> Option<ScalarValue> {
     let parsed = match dt {
         DataType::Null => return None,
         DataType::Boolean => {

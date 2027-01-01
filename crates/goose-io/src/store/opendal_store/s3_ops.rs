@@ -1115,6 +1115,73 @@ impl OpenDalObjectStore {
         }
     }
 
+    /// Deletes a batch of objects with bounded host-configured concurrency, treating already-absent
+    /// objects (`TableNotFound`) as deleted. Stops after the first failing wave and returns the
+    /// first error.
+    pub async fn delete_objects_batch(&self, keys: &[String]) -> exn::Result<(), IoError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        if keys.len() == 1 {
+            return match self.delete_object(&keys[0]).await {
+                Ok(()) => Ok(()),
+                Err(e) if e.code == ErrorCode::TableNotFound => Ok(()),
+                Err(e) => Err(e),
+            };
+        }
+        let width = crate::ObjectStoreScanOptions::default_for_host(&self.host)
+            .io_concurrency
+            .max(1);
+        for wave in keys.chunks(width) {
+            let deletes = wave
+                .iter()
+                .map(|key| -> crate::BoxFuture<'_, exn::Result<(), IoError>> {
+                    Box::pin(async move {
+                        match self.delete_object(key).await {
+                            Ok(()) => Ok(()),
+                            Err(e) if e.code == ErrorCode::TableNotFound => Ok(()),
+                            Err(e) => Err(e),
+                        }
+                    })
+                })
+                .collect();
+            crate::object_store::JoinAllResults::new(deletes).await?;
+        }
+        Ok(())
+    }
+
+    /// Best-effort batched deletion with bounded concurrency: attempts every key (even when
+    /// earlier keys fail) and returns a per-key boolean indicating whether each object was
+    /// deleted or already absent.
+    pub async fn delete_objects_best_effort(&self, keys: &[String]) -> Vec<bool> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let width = crate::ObjectStoreScanOptions::default_for_host(&self.host)
+            .io_concurrency
+            .max(1);
+        let mut outcomes = Vec::with_capacity(keys.len());
+        for wave in keys.chunks(width) {
+            let deletes = wave
+                .iter()
+                .map(|key| -> crate::BoxFuture<'_, exn::Result<bool, IoError>> {
+                    Box::pin(async move {
+                        Ok(match self.delete_object(key).await {
+                            Ok(()) => true,
+                            Err(e) if e.code == ErrorCode::TableNotFound => true,
+                            Err(_) => false,
+                        })
+                    })
+                })
+                .collect();
+            match crate::object_store::JoinAllResults::new(deletes).await {
+                Ok(results) => outcomes.extend(results),
+                Err(_) => outcomes.extend(std::iter::repeat_n(false, wave.len())),
+            }
+        }
+        outcomes
+    }
+
     /// Recursively deletes all objects under `prefix_uri`.
     pub async fn delete_prefix(&self, prefix_uri: &str) -> exn::Result<usize, IoError> {
         let _invalidate = InvalidateCacheLease::Prefix(&self.io, prefix_uri);
@@ -1123,14 +1190,13 @@ impl OpenDalObjectStore {
             Err(e) if e.code == ErrorCode::TableNotFound => return Ok(0),
             Err(e) => return Err(e),
         };
-        let mut deleted = 0usize;
-        for entry in entries {
-            if entry.is_dir {
-                continue;
-            }
-            self.delete_object(&entry.uri).await?;
-            deleted += 1;
-        }
+        let uris: Vec<String> = entries
+            .into_iter()
+            .filter(|entry| !entry.is_dir)
+            .map(|entry| entry.uri)
+            .collect();
+        let deleted = uris.len();
+        self.delete_objects_batch(&uris).await?;
         Ok(deleted)
     }
 

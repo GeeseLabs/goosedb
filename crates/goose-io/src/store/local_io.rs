@@ -14,11 +14,18 @@
 
 use std::fs::File;
 use std::fs::Metadata;
+use std::fs::OpenOptions;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::io::Write;
 use std::io::{self};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use goose_ir::TenantTag;
@@ -250,6 +257,186 @@ pub fn sync_parent_dir(path: &std::path::Path) -> io::Result<()> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+/// Opens a private regular advisory lock file without following symlinks on Unix.
+pub fn open_lock_file(path: &Path) -> io::Result<File> {
+    if path.symlink_metadata().is_ok_and(|meta| !meta.is_file()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Lock entry must be a regular file",
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+/// Returns `true` when `path` still refers to the same underlying file object as `file`.
+pub fn lock_entry_matches(file: &File, path: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        let opened = file.metadata()?;
+        let linked = path.symlink_metadata()?;
+        Ok(linked.is_file() && opened.ino() == linked.ino() && opened.dev() == linked.dev())
+    }
+    #[cfg(windows)]
+    {
+        if !path.symlink_metadata()?.is_file() {
+            return Ok(false);
+        }
+        Ok(crate::windows_file::file_handle_identity(file)?
+            == crate::windows_file::file_handle_identity(&File::open(path)?)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, path);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Advisory lock identity verification is unavailable",
+        ))
+    }
+}
+
+/// Sleeps briefly between retries for transient Windows filesystem sharing/delete-pending errors.
+#[cfg(windows)]
+pub fn windows_fs_retry_sleep(delay: std::time::Duration) {
+    std::thread::sleep(delay);
+}
+
+/// Acquires an exclusive advisory lock on `lock_path`, retrying if another holder unlinked or
+/// replaced the lock inode while waiting (or briefly held a Windows delete-pending handle).
+pub fn acquire_inode_verified_lock(lock_path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    let mut delete_pending_retries = 0u32;
+    loop {
+        let file = match open_lock_file(lock_path) {
+            Ok(file) => file,
+            #[cfg(windows)]
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    && delete_pending_retries < 250 =>
+            {
+                delete_pending_retries += 1;
+                windows_fs_retry_sleep(std::time::Duration::from_millis(2));
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        file.lock()?;
+        match lock_entry_matches(&file, lock_path) {
+            Ok(true) => return Ok(file),
+            Ok(false) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            #[cfg(windows)]
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    && delete_pending_retries < 250 =>
+            {
+                drop(file);
+                delete_pending_retries += 1;
+                windows_fs_retry_sleep(std::time::Duration::from_millis(2));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Best-effort removal of `lock_path` only while holding a non-blocking exclusive lock on that
+/// exact inode and after `should_remove()` confirms the protected resource is absent.
+pub fn try_cleanup_lock_file(
+    lock_path: &Path,
+    should_remove: impl FnOnce() -> bool,
+    remove_file: impl FnOnce(&Path) -> io::Result<()>,
+) {
+    if !should_remove() || lock_path.is_symlink() {
+        return;
+    }
+    let Ok(lock) = OpenOptions::new().read(true).write(true).open(lock_path) else {
+        return;
+    };
+    if lock.try_lock().is_err() {
+        return;
+    }
+    if !lock_entry_matches(&lock, lock_path).unwrap_or(false) {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let _ = remove_file(lock_path);
+        drop(lock);
+    }
+    #[cfg(not(unix))]
+    {
+        drop(lock);
+        if !lock_path.is_symlink() {
+            let _ = remove_file(lock_path);
+        }
+    }
+}
+
+/// Sibling temporary file staged in the target's parent directory for atomic publication.
+/// Dropping without publishing removes the temporary file without touching the destination.
+pub struct AtomicSiblingFile {
+    temp_path: PathBuf,
+}
+
+impl AtomicSiblingFile {
+    /// Creates parent directories as needed and opens a unique exclusive sibling staging file
+    /// next to `target`.
+    pub fn create(target: &Path) -> io::Result<(File, Self)> {
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let temp_path = sibling_temp_path(target)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        Ok((file, Self { temp_path }))
+    }
+
+    /// Publishes the staged file to `target` (replacing any existing file when `replace` is true,
+    /// or failing with [`io::ErrorKind::AlreadyExists`] when `replace` is false) and syncs the
+    /// parent directory. Rejects replacing a symlink target.
+    pub fn publish(self, target: &Path, replace: bool) -> io::Result<()> {
+        let device = Device::for_parent(target)?;
+        let _permit = device
+            .acquire(0)
+            .map_err(|e| io::Error::other((*e).clone()))?;
+        if let Ok(meta) = std::fs::symlink_metadata(target)
+            && meta.file_type().is_symlink()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("Refusing to replace symlink '{}'", target.display()),
+            ));
+        }
+        if replace {
+            std::fs::rename(&self.temp_path, target)?;
+        } else {
+            if target.try_exists()? {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("Target '{}' already exists", target.display()),
+                ));
+            }
+            std::fs::hard_link(&self.temp_path, target)?;
+            let _ = std::fs::remove_file(&self.temp_path);
+        }
+        sync_parent_dir(target)
+    }
+}
+
+impl Drop for AtomicSiblingFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.temp_path);
+    }
 }
 
 /// Acquires a device slot for each actual file transfer, including BufWriter flushes.

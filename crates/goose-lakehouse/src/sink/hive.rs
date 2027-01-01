@@ -19,7 +19,6 @@ use goose_ir::PartitionTransform;
 use goose_ir::PartitionTransformExt;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_ir::parse_date32;
 
 use crate::IoError;
 use crate::adaptive_encoder::ParquetEncodeReport;
@@ -88,75 +87,7 @@ pub(crate) fn parse_partition_string_to_scalar(
     dt: &DataType,
 ) -> exn::Result<ScalarValue, IoError> {
     match dt {
-        DataType::Boolean => raw.parse::<bool>().map(ScalarValue::Boolean).map_err(|_| {
-            exn::Exn::new(IoError::invalid_sql(format!(
-                "Invalid boolean partition value '{raw}'"
-            )))
-        }),
-        DataType::Int32 => raw.parse::<i32>().map(ScalarValue::Int32).map_err(|_| {
-            exn::Exn::new(IoError::invalid_sql(format!(
-                "Invalid Int32 partition value '{raw}'"
-            )))
-        }),
-        DataType::Int64 => raw.parse::<i64>().map(ScalarValue::Int64).map_err(|_| {
-            exn::Exn::new(IoError::invalid_sql(format!(
-                "Invalid Int64 partition value '{raw}'"
-            )))
-        }),
-        DataType::Float32 => raw.parse::<f32>().map(ScalarValue::Float32).map_err(|_| {
-            exn::Exn::new(IoError::invalid_sql(format!(
-                "Invalid Float32 partition value '{raw}'"
-            )))
-        }),
-        DataType::Decimal(p, s) => {
-            goose_ir::decimal::parse(raw, *p, *s).map_err(|e| exn::Exn::new(IoError::from(e)))
-        }
-        DataType::Float64 => raw.parse::<f64>().map(ScalarValue::Float64).map_err(|_| {
-            exn::Exn::new(IoError::invalid_sql(format!(
-                "Invalid Float64 partition value '{raw}'"
-            )))
-        }),
-        DataType::Utf8 => Ok(ScalarValue::Utf8(raw.to_string())),
-        DataType::Binary => raw
-            .strip_prefix(r"\x")
-            .ok_or_else(|| IoError::invalid_sql("Expected a hexadecimal binary partition value"))
-            .and_then(|hex| goose_ir::types::decode_hex(hex).map_err(IoError::from))
-            .map(ScalarValue::Binary)
-            .map_err(Into::into),
-        DataType::Int8 => raw.parse::<i8>().map(ScalarValue::Int8).map_err(|_| {
-            IoError::invalid_sql(format!("Invalid Int8 partition value '{raw}'")).into()
-        }),
-        DataType::Int16 => raw.parse::<i16>().map(ScalarValue::Int16).map_err(|_| {
-            IoError::invalid_sql(format!("Invalid Int16 partition value '{raw}'")).into()
-        }),
-        DataType::UInt8 => raw.parse::<u8>().map(ScalarValue::UInt8).map_err(|_| {
-            IoError::invalid_sql(format!("Invalid UInt8 partition value '{raw}'")).into()
-        }),
-        DataType::UInt16 => raw.parse::<u16>().map(ScalarValue::UInt16).map_err(|_| {
-            IoError::invalid_sql(format!("Invalid UInt16 partition value '{raw}'")).into()
-        }),
-        DataType::UInt32 => raw.parse::<u32>().map(ScalarValue::UInt32).map_err(|_| {
-            IoError::invalid_sql(format!("Invalid UInt32 partition value '{raw}'")).into()
-        }),
-        DataType::UInt64 => raw.parse::<u64>().map(ScalarValue::UInt64).map_err(|_| {
-            IoError::invalid_sql(format!("Invalid UInt64 partition value '{raw}'")).into()
-        }),
-        DataType::Date32 => parse_date32(raw)
-            .map(ScalarValue::Date32)
-            .or_else(|_| raw.parse::<i32>().map(ScalarValue::Date32))
-            .map_err(|_| {
-                exn::Exn::new(IoError::invalid_sql(format!(
-                    "Invalid Date32 partition value '{raw}'"
-                )))
-            }),
-        DataType::TimestampMicros => crate::glob_hive::parse_hive_timestamp_micros(raw)
-            .or_else(|| raw.parse::<i64>().ok())
-            .map(ScalarValue::TimestampMicros)
-            .ok_or_else(|| {
-                exn::Exn::new(IoError::invalid_sql(format!(
-                    "Invalid TimestampMicros partition value '{raw}'"
-                )))
-            }),
+        DataType::Null => Ok(ScalarValue::Null(DataType::Null)),
         DataType::Variant => goose_ir::variant::parse_json(raw)
             .map(ScalarValue::Variant)
             .map_err(|e| {
@@ -164,10 +95,14 @@ pub(crate) fn parse_partition_string_to_scalar(
                     "Invalid Variant partition value '{raw}': {e}"
                 )))
             }),
-        DataType::Null => Ok(ScalarValue::Null(DataType::Null)),
-        _ => exn::bail!(IoError::invalid_sql(format!(
-            "Unsupported partition type {dt}"
-        ))),
+        DataType::Decimal(p, s) => {
+            goose_ir::decimal::parse(raw, *p, *s).map_err(|e| exn::Exn::new(IoError::from(e)))
+        }
+        _ => crate::glob_hive::parse_typed_hive_value(raw, dt).ok_or_else(|| {
+            exn::Exn::new(IoError::invalid_sql(format!(
+                "Invalid {dt} partition value '{raw}'"
+            )))
+        }),
     }
 }
 
