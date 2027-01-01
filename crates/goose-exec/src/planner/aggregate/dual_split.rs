@@ -14,12 +14,8 @@
 
 //! Costed M:N dual-side split pre-aggregation over equi-joins.
 
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
-use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
@@ -30,7 +26,6 @@ use goose_ir::Schema;
 use goose_ir::col_ref;
 use goose_ir::next_column_id;
 use goose_ir::stats::reduction::ReductionInput;
-use goose_vector::TableSource;
 
 use crate::error::ExecError;
 use crate::operators::hash_agg::HashAggMode;
@@ -41,7 +36,7 @@ use crate::planner::aggregate::eager::EagerCostCtx;
 use crate::planner::aggregate::eager::agg_expr;
 use crate::planner::aggregate::eager::total_argument;
 use crate::planner::cardinality::fact_rows as rows;
-use crate::planner::cardinality::key_ndv;
+use crate::planner::cardinality::key_ndv_with_stats;
 use crate::planner::cardinality::selectivity;
 use crate::planner::properties;
 
@@ -91,48 +86,6 @@ fn mul_expr(left: Expr, right: Expr, data_type: DataType) -> Expr {
         op: goose_ir::BinaryOp::Mul,
         right: Box::new(right),
         data_type,
-    }
-}
-
-pub(crate) fn side_key_ndv(
-    side: &PhysicalPlan,
-    id: ColumnId,
-    catalog: &HashMap<String, Arc<dyn TableSource>>,
-    stats: Option<&dyn goose_ir::StatisticsProvider>,
-) -> Option<u64> {
-    key_ndv(side, id, catalog).or_else(|| goose_ir::stats::reduction::key_ndv(side, id, stats?))
-}
-
-fn estimate_side_groups(
-    side: &PhysicalPlan,
-    side_rows: f64,
-    keys: &[Expr],
-    catalog: &HashMap<String, Arc<dyn TableSource>>,
-    stats: Option<&dyn goose_ir::StatisticsProvider>,
-) -> f64 {
-    if keys.is_empty() {
-        return 1.0;
-    }
-    let mut prod = 1.0_f64;
-    let mut known = false;
-    for k in keys {
-        if !expr_has_columns(k) {
-            known = true;
-            continue;
-        }
-        if let Some(id) = side.bare_column(k)
-            && let Some(ndv) = side_key_ndv(side, id, catalog, stats)
-        {
-            prod = (prod * (ndv.max(1) as f64)).min(side_rows);
-            known = true;
-        } else {
-            return side_rows;
-        }
-    }
-    if known {
-        prod.max(1.0).min(side_rows)
-    } else {
-        side_rows
     }
 }
 
@@ -522,8 +475,12 @@ pub(crate) fn try_dual_side_split(
     };
     let l_rows = (l_base as f64 * selectivity(&left, catalog, stats)).max(1.0);
     let r_rows = (r_base as f64 * selectivity(&right, catalog, stats)).max(1.0);
-    let l_groups = estimate_side_groups(&left, l_rows, &l_keys, catalog, stats);
-    let r_groups = estimate_side_groups(&right, r_rows, &r_keys, catalog, stats);
+    let l_groups = goose_ir::stats::cardinality::strict_grouped_rows(&l_keys, l_rows, |k| {
+        key_ndv_with_stats(&left, left.bare_column(k)?, catalog, stats)
+    });
+    let r_groups = goose_ir::stats::cardinality::strict_grouped_rows(&r_keys, r_rows, |k| {
+        key_ndv_with_stats(&right, right.bare_column(k)?, catalog, stats)
+    });
 
     // Require meaningful compression on at least both sides (M:N pattern).
     if l_groups >= l_rows * 0.85 || r_groups >= r_rows * 0.85 {

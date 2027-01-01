@@ -4394,7 +4394,7 @@ fn partial_before_join_counts_unmatched_input_keys() {
 #[test]
 fn logical_reduction_weights_match_the_physical_cost_profile() {
     assert_eq!(
-        eager::reduction_weights(CostProfile::default()),
+        CostProfile::default().reduction_weights(),
         goose_ir::stats::reduction::ReductionWeights::default()
     );
 }

@@ -411,9 +411,11 @@ pub(crate) fn should_flip_local_join(
     right: size::PlanSizeEstimate,
 ) -> bool {
     let base_cost = |build: size::PlanSizeEstimate, probe: size::PlanSizeEstimate| -> f64 {
-        build.est_bytes as f64
-            + build.est_rows * goose_ir::stats::HASH_ENTRY_OVERHEAD_BYTES as f64
-            + probe.est_rows * crate::planner::CostProfile::PROBE_ROW_BYTES
+        crate::planner::CostProfile::local_join_orientation_cost(
+            build.est_bytes,
+            build.est_rows,
+            probe.est_rows,
+        )
     };
     // Row-count estimates alone can make a wide relation the build side even
     // when retaining the grouped keys and measures costs less.
@@ -806,17 +808,10 @@ pub(crate) fn map_preferred_to_join_side(
     // probe subtree onto a low-NDV column such as a boolean or small enum.
     if dropped_any {
         let min_ndv = (num_workers as u64).saturating_mul(8).max(64);
-        let mut ndv = 1u64;
-        for expr in &mapped {
-            let Ok(dt) = expr.data_type(probe_schema) else {
-                return Vec::new();
-            };
-            let Some(domain) = sizes.preferred_key_domain(probe_plan, expr, &dt) else {
-                return Vec::new();
-            };
-            ndv = ndv.saturating_mul(domain);
-        }
-        if ndv < min_ndv {
+        if !sizes.keys_meet_ndv(
+            mapped.iter().map(|expr| (probe_plan, expr, probe_schema)),
+            min_ndv,
+        ) {
             return Vec::new();
         }
     }
@@ -885,27 +880,15 @@ pub(crate) fn preferred_join_indices(
         return Some((sub_idx, true));
     }
     let min_ndv = (num_workers as u64).saturating_mul(8).max(64);
-    let mut ndv = 1u64;
-    let mut allow_repart = true;
-    for &i in &sub_idx {
-        let (plan, key, key_schema) = if matches!(join_type, JoinType::Right | JoinType::RightSemi)
-        {
-            (right, &exchange_keys[i].1, r_schema)
-        } else {
-            (left, &exchange_keys[i].0, l_schema)
-        };
-        let Ok(dt) = key.data_type(key_schema) else {
-            allow_repart = false;
-            break;
-        };
-        let Some(domain) = sizes.preferred_key_domain(plan, key, &dt) else {
-            allow_repart = false;
-            break;
-        };
-        ndv = ndv.saturating_mul(domain);
-    }
-    if ndv < min_ndv {
-        allow_repart = false;
-    }
+    let allow_repart = sizes.keys_meet_ndv(
+        sub_idx.iter().map(|&i| {
+            if matches!(join_type, JoinType::Right | JoinType::RightSemi) {
+                (right, &exchange_keys[i].1, r_schema)
+            } else {
+                (left, &exchange_keys[i].0, l_schema)
+            }
+        }),
+        min_ndv,
+    );
     Some((sub_idx, allow_repart))
 }

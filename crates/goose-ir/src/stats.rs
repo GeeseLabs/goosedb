@@ -13,7 +13,14 @@
 // limitations under the License.
 
 mod bounds;
+mod cost;
 mod evidence;
+pub use cost::CostProfile;
+pub use cost::ExchangeStrategy;
+pub use cost::JoinCostModel;
+pub use cost::JoinExchangeInputs;
+pub use cost::PhysicalCost;
+pub use cost::join_step_work;
 pub use evidence::Estimate;
 pub use evidence::Provenance;
 pub mod cardinality;

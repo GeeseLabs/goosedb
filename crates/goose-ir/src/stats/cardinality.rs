@@ -30,12 +30,15 @@ pub use crate::stats::cardinality::join::foreign_key_overlap;
 use crate::stats::cardinality::join::join_rows;
 pub use crate::stats::cardinality::join::join_rows_with_split;
 pub use crate::stats::cardinality::origin::distinct_tuple_bound;
+pub use crate::stats::cardinality::origin::equi_join_key_domain;
 use crate::stats::cardinality::origin::group_bound;
 use crate::stats::cardinality::origin::group_key_domain_with_stats;
 pub use crate::stats::cardinality::origin::key_domain;
 use crate::stats::cardinality::origin::key_domain_with_stats;
 pub use crate::stats::cardinality::origin::key_ndv_expr_with_ctes;
 pub use crate::stats::cardinality::origin::key_range;
+pub use crate::stats::cardinality::origin::partition_key_domain;
+pub use crate::stats::cardinality::origin::partition_keys_meet_ndv;
 use crate::stats::cardinality::origin::resolve_column_origin;
 pub use crate::stats::cardinality::origin::source_column;
 use crate::stats::estimate_predicate_selectivity;
@@ -181,6 +184,32 @@ pub fn grouped_rows(keys: &[Expr], rows: f64, ndv: impl FnMut(&Expr) -> Option<u
         return 1.0;
     }
     crate::stats::estimate_group_count(rows, &keys.iter().map(ndv).collect::<Vec<_>>())
+}
+
+/// Conservative grouped-row estimate that falls back to `rows` (never a 0.35 guess)
+/// when any non-constant grouping key has an unknown distinct count.
+pub fn strict_grouped_rows(
+    keys: &[Expr],
+    rows: f64,
+    mut ndv: impl FnMut(&Expr) -> Option<u64>,
+) -> f64 {
+    if keys.is_empty() {
+        return 1.0;
+    }
+    let mut prod = 1.0_f64;
+    let mut known = false;
+    for key in keys {
+        if !key.any_expr(&mut |node| matches!(node, Expr::Column { .. })) {
+            known = true;
+            continue;
+        }
+        let Some(d) = ndv(key) else {
+            return rows;
+        };
+        prod = (prod * (d.max(1) as f64)).min(rows);
+        known = true;
+    }
+    if known { prod.max(1.0).min(rows) } else { rows }
 }
 
 /// Exact cardinality of literal inputs.

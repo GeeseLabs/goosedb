@@ -1337,4 +1337,86 @@ mod tests {
         ))));
         assert!(!enforced(&project(base)));
     }
+
+    #[test]
+    fn unique_on_closes_over_functional_deps_and_equivalences() {
+        let mut props = LogicalProperties {
+            unique_keys: UniqueKeySet::one(vec![1]),
+            ..Default::default()
+        };
+        assert!(!props.unique_on(&[0]));
+        assert!(props.unique_on(&[1]));
+
+        // FD 0 -> 1 implies [0] determines unique key [1].
+        props.functional_deps.insert(vec![0], vec![1]);
+        assert!(props.unique_on(&[0]));
+        assert!(!props.unique_on(&[2]));
+
+        // Equivalence 2 = 0 transitively closes [2] -> {2, 0, 1}, covering [1].
+        props.equivalences.push(vec![0, 2]);
+        assert!(props.unique_on(&[2]));
+        assert!(!props.unique_on(&[3]));
+
+        // Constant slot 4 + composite unique key [1, 4] is covered by [0] alone.
+        props.unique_keys = UniqueKeySet::one(vec![1, 4]);
+        assert!(!props.unique_on(&[0]));
+        props.constants.insert(4, ScalarValue::Int64(42));
+        assert!(props.unique_on(&[0]));
+    }
+
+    #[test]
+    fn bounded_int_equality_certifies_bounded_offset_keys() {
+        use std::collections::HashMap;
+
+        struct BoundedStats;
+        impl StatisticsProvider for BoundedStats {
+            fn table_stats(&self, _table: &str) -> Option<TableStatistics> {
+                None
+            }
+
+            fn integer_bounds(&self, table: &str, col: &str) -> Option<(i128, i128)> {
+                match (table, col) {
+                    ("l", "x") => Some((0, 1_000)),
+                    _ => None,
+                }
+            }
+        }
+
+        let ls = integers(&["x", "u"]);
+        let rs = integers(&["y"]);
+        let left = LogicalPlan::TableScan(TableScanSpec::new("l", ls.clone()));
+        let right = LogicalPlan::TableScan(TableScanSpec::new("r", rs.clone()));
+        let ctes = HashMap::new();
+        let lookup = BoundLookup::new(Some(&BoundedStats), &ctes);
+
+        // l.x + 1 = r.y is certified because l.x is bounded in [0, 1000].
+        let bounded_eq = binary(
+            binary(c(&ls, "x"), BinaryOp::Add, lit(1_i64)),
+            BinaryOp::Eq,
+            c(&rs, "y"),
+        );
+        assert!(is_bounded_int_equality(
+            &bounded_eq,
+            &left,
+            &ls,
+            &right,
+            &rs,
+            &lookup
+        ));
+
+        // l.u + 1 = r.y is rejected because l.u has no integer bounds.
+        let unbounded_eq = binary(
+            binary(c(&ls, "u"), BinaryOp::Add, lit(1_i64)),
+            BinaryOp::Eq,
+            c(&rs, "y"),
+        );
+        assert!(!is_bounded_int_equality(
+            &unbounded_eq,
+            &left,
+            &ls,
+            &right,
+            &rs,
+            &lookup
+        ));
+    }
 }

@@ -23,9 +23,11 @@ use goose_ir::LogicalPlan;
 use goose_ir::StatisticsProvider;
 use goose_ir::stats::CardinalityEstimate;
 use goose_ir::stats::Estimate;
+use goose_ir::stats::JoinCostModel;
 use goose_ir::stats::Provenance;
 use goose_ir::stats::RowEstimate;
 use goose_ir::stats::cardinality::JoinEstimate;
+use goose_ir::stats::cardinality::equi_join_key_domain;
 use goose_ir::stats::cardinality::estimate_with_evidence;
 use goose_ir::stats::cardinality::foreign_key_overlap;
 use goose_ir::stats::cardinality::key_domain;
@@ -35,7 +37,9 @@ use goose_ir::stats::cardinality::uncertain_join;
 use goose_ir::stats::estimate_join_cardinality_with_ndvs;
 use goose_ir::stats::estimate_predicate_selectivity;
 use goose_ir::stats::extra_key_selectivity;
+use goose_ir::stats::join_step_work;
 
+use crate::rules::join_reorder::Context;
 use crate::rules::join_reorder::EquiEdge;
 use crate::rules::join_reorder::FactorModel;
 use crate::rules::join_reorder::FanoutEdge;
@@ -131,147 +135,6 @@ impl SubsetSource {
     }
 }
 
-/// Hash join work in units of one cache-resident probe. Widths are decoded
-/// bytes from `Schema::nominal_row_bytes` (including 24 for Utf8, 32 for Variant).
-#[derive(Clone, Copy, Debug)]
-pub struct JoinCostModel {
-    pub llc_bytes: usize,
-    pub entry_overhead: usize,
-    pub copy_per_byte: f64,
-    pub network_per_byte: f64,
-    pub miss_penalty: f64,
-}
-
-impl Default for JoinCostModel {
-    fn default() -> Self {
-        Self {
-            llc_bytes: 32 * 1024 * 1024,
-            entry_overhead: goose_ir::stats::HASH_ENTRY_OVERHEAD_BYTES,
-            // Budget one probe unit per cache line copied and up to five per random lookup.
-            copy_per_byte: 1. / 64.,
-            // Network shuffle across workers (serialize + transport + deserialize) is ~8x
-            // heavier per byte than local RAM copy.
-            network_per_byte: 1. / 8.,
-            miss_penalty: 4.,
-        }
-    }
-}
-
-impl JoinCostModel {
-    /// Converts distributed network exchange bytes into the same cache-line probe units
-    /// used by [`Self::estimate_hash_join_cost`].
-    #[inline]
-    pub fn exchange_work(self, exchange_bytes: u64) -> f64 {
-        if exchange_bytes == 0 {
-            return 0.;
-        }
-        let network_per_byte = clamp_non_negative(self.network_per_byte);
-        if network_per_byte == 0. {
-            0.
-        } else {
-            network_per_byte * exchange_bytes as f64
-        }
-    }
-
-    /// Price an equijoin step in unified cache-resident probe units, including real build-side
-    /// memory footprint, output materialization bytes, and optional distributed exchange traffic.
-    pub fn estimate_step_cost(
-        self,
-        probe_rows: f64,
-        build_rows: f64,
-        build_row_bytes: usize,
-        output_rows: f64,
-        output_row_bytes: usize,
-        exchange_bytes: u64,
-    ) -> f64 {
-        self.estimate_hash_join_cost(
-            build_rows,
-            build_row_bytes,
-            probe_rows,
-            output_rows,
-            output_row_bytes,
-        ) + self.exchange_work(exchange_bytes)
-    }
-
-    /// Price an equijoin. Probe payload is streamed and charged only when emitted.
-    pub fn estimate_hash_join_cost(
-        self,
-        build_rows: f64,
-        build_row_bytes: usize,
-        probe_rows: f64,
-        output_rows: f64,
-        output_row_bytes: usize,
-    ) -> f64 {
-        let build_rows = clamp_non_negative(build_rows);
-        let probe_rows = clamp_non_negative(probe_rows);
-        let output_rows = clamp_non_negative(output_rows);
-        let output_bytes = if output_rows == 0. || output_row_bytes == 0 {
-            0.
-        } else {
-            output_rows * output_row_bytes as f64
-        };
-        join_step_work(probe_rows, build_rows, output_rows)
-            + self.memory_work(build_rows, build_row_bytes, probe_rows, output_bytes)
-    }
-
-    fn memory_work(
-        self,
-        build_rows: f64,
-        build_row_bytes: usize,
-        probe_rows: f64,
-        output_bytes: f64,
-    ) -> f64 {
-        let build_rows = clamp_non_negative(build_rows);
-        let probe_rows = clamp_non_negative(probe_rows);
-        let output_bytes = clamp_non_negative(output_bytes);
-        let copy_per_byte = clamp_non_negative(self.copy_per_byte);
-        let miss_penalty = clamp_non_negative(self.miss_penalty);
-        let payload = if build_rows == 0. || build_row_bytes == 0 {
-            0.
-        } else {
-            build_rows * build_row_bytes as f64
-        };
-        let entry_bytes = if build_rows == 0. || self.entry_overhead == 0 {
-            0.
-        } else {
-            build_rows * self.entry_overhead as f64
-        };
-        let footprint = payload + entry_bytes;
-        let cache = self.llc_bytes.max(1) as f64;
-        // Guard against `Inf / Inf = NaN` when an extreme cardinality estimate overflows `f64`.
-        let miss = if footprint <= cache {
-            0.
-        } else if (footprint + cache).is_finite() {
-            (footprint - cache) / (footprint + cache)
-        } else {
-            1.
-        };
-        let copy_work = if copy_per_byte == 0. || (payload == 0. && output_bytes == 0.) {
-            0.
-        } else {
-            copy_per_byte * (payload + output_bytes)
-        };
-        // Inserting a build row is the same random access as looking one up,
-        // so a table larger than the cache is not free to fill.
-        let accesses = probe_rows + build_rows;
-        let miss_work = if miss_penalty == 0. || accesses == 0. || miss == 0. {
-            0.
-        } else {
-            miss_penalty * accesses * miss
-        };
-        copy_work + miss_work
-    }
-}
-
-#[inline]
-fn clamp_non_negative(value: f64) -> f64 {
-    if value.is_nan() || value <= 0. {
-        0.
-    } else {
-        value
-    }
-}
-
 impl JoinCost {
     pub fn join(self, right: Self, kind: JoinType, ndvs: &[(Option<u64>, Option<u64>)]) -> Self {
         let mut rows = estimate_join_cardinality_with_ndvs(
@@ -310,19 +173,6 @@ impl JoinCost {
     }
 }
 
-pub(crate) fn join_domain(
-    plan: &LogicalPlan,
-    key: &Expr,
-    stats: Option<&dyn StatisticsProvider>,
-    ctes: &HashMap<u64, &LogicalPlan>,
-) -> Option<u64> {
-    key_domain(plan, key, ctes, |t, c| {
-        stats?.equi_join_distinct_estimate(t, c)
-    })?
-    .point()
-    .filter(|&n| n > 0)
-}
-
 /// Opacity limits enumeration only. Charge all three plans for the work inside
 /// retained joins, applying each residual after counting its candidate pairs.
 #[stacksafe::stacksafe]
@@ -348,8 +198,8 @@ pub(crate) fn join_plan_cost(
                 .iter()
                 .map(|(a, b)| {
                     (
-                        join_domain(left, a, stats, ctes),
-                        join_domain(right, b, stats, ctes),
+                        equi_join_key_domain(left, a, stats, ctes),
+                        equi_join_key_domain(right, b, stats, ctes),
                     )
                 })
                 .collect::<Vec<_>>();
@@ -519,24 +369,13 @@ pub(crate) fn price_join_pairs(
     estimates: &[CardinalityEstimate],
     sources: &[RowEstimate],
     edges: &[EquiEdge],
-    stats: Option<&dyn StatisticsProvider>,
+    cx: Context<'_>,
     cte_plans: &HashMap<u64, &LogicalPlan>,
     capture: bool,
 ) -> PairPricing {
+    let stats = cx.stats;
     let domain_sizes = equivalent::domain_sizes(leaves, edges, estimates);
-    let mut cte_props = HashMap::with_capacity(cte_plans.len());
-    let mut cte_ids: Vec<u64> = cte_plans.keys().copied().collect();
-    cte_ids.sort_unstable();
-    for id in cte_ids {
-        if let Some(plan) = cte_plans.get(&id) {
-            let props = goose_ir::properties::LogicalProperties::in_scope(plan, &cte_props);
-            cte_props.insert(id, props);
-        }
-    }
-    let leaf_props: Vec<goose_ir::properties::LogicalProperties> = leaves
-        .iter()
-        .map(|leaf| goose_ir::properties::LogicalProperties::in_scope(leaf, &cte_props))
-        .collect();
+    let leaf_props = cx.leaf_properties(leaves, cte_plans);
     let mut risks = Vec::new();
     let mut expansions = Vec::new();
     let mut lookups = Vec::new();
@@ -1097,10 +936,4 @@ pub(crate) fn price_subsets_with_residuals(
         }
     }
     (neighbors, rows, origins)
-}
-
-/// The local cost ignores delivery, so a single winner per subset suffices.
-pub(crate) fn join_step_work(probe: f64, build: f64, pairs: f64) -> f64 {
-    const BUILD_PROBE_UNITS: f64 = 2.75;
-    probe + BUILD_PROBE_UNITS * build + pairs
 }

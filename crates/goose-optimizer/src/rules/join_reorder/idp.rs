@@ -176,7 +176,7 @@ pub(crate) fn idp_tree(
         return crate::rules::join_reorder::greedy_tree(ests, edges, cx.trace);
     }
 
-    let pricing = price_join_pairs(leaves, ests, sources, edges, cx.stats, cte_plans, false);
+    let pricing = price_join_pairs(leaves, ests, sources, edges, cx, cte_plans, false);
     let cost_model = JoinCostModel::default();
 
     let mut active: Vec<ActiveNode> = (0..n)

@@ -33,7 +33,6 @@ use goose_ir::split_conjunction_ref;
 use goose_ir::stats::reduction::CACHED_DIMENSION_ROWS;
 use goose_ir::stats::reduction::JoinReduction;
 use goose_ir::stats::reduction::ReductionInput;
-use goose_ir::stats::reduction::ReductionWeights;
 use goose_ir::stats::reduction::surviving_groups;
 use goose_ir::stats::reduction::unfiltered_dimension;
 use goose_ir::transform_expr_up;
@@ -46,13 +45,11 @@ use crate::planner::CostProfile;
 use crate::planner::PhysicalPlan;
 pub(crate) use crate::planner::aggregate::dual_split::DualSplitAgg;
 pub(crate) use crate::planner::aggregate::dual_split::DualSplitJoin;
-use crate::planner::aggregate::dual_split::side_key_ndv;
 pub(crate) use crate::planner::aggregate::dual_split::try_dual_side_split;
 use crate::planner::cardinality::fact_rows as rows;
 use crate::planner::cardinality::key_ndv;
+use crate::planner::cardinality::key_ndv_with_stats;
 use crate::planner::cardinality::selectivity;
-use crate::planner::cost_profile::COST_SCALE_MILLI;
-use crate::planner::cost_profile::PHYSICAL_STATE_WEIGHT;
 use crate::planner::properties::inline_projection;
 
 /// Shared catalog, statistics, cost profile, and memory budget for eager pre-aggregation.
@@ -62,21 +59,6 @@ pub(crate) struct EagerCostCtx<'a> {
     pub(crate) stats: Option<&'a dyn goose_ir::StatisticsProvider>,
     pub(crate) profile: CostProfile,
     pub(crate) memory_limit: Option<usize>,
-}
-
-/// Express the physical cost profile in the units of the shared reduction estimate.
-pub fn reduction_weights(profile: CostProfile) -> ReductionWeights {
-    let relative = |milli: u32| f64::from(milli) / COST_SCALE_MILLI as f64;
-    let state = relative(profile.hash_agg_state_per_byte_milli);
-    let retained = PHYSICAL_STATE_WEIGHT as f64;
-    ReductionWeights {
-        scan: relative(profile.scan_per_byte_milli),
-        probe: relative(profile.hash_probe_per_byte_milli),
-        group_input: relative(profile.hash_agg_input_per_byte_milli),
-        group_state: state + retained,
-        compact_group_state: state / 4.0 + retained,
-        spill: relative(profile.spill_state_penalty_milli),
-    }
 }
 
 fn expand(
@@ -700,10 +682,10 @@ pub(crate) fn join_with_cost(
             let (fe, de) = if swapped { (rk, lk) } else { (lk, rk) };
             let f_ndv = fact
                 .bare_column(fe)
-                .and_then(|id| side_key_ndv(fact, id, catalog, stats));
+                .and_then(|id| key_ndv_with_stats(fact, id, catalog, stats));
             let d_ndv = dim
                 .bare_column(de)
-                .and_then(|id| side_key_ndv(dim, id, catalog, stats));
+                .and_then(|id| key_ndv_with_stats(dim, id, catalog, stats));
             (f_ndv, d_ndv)
         })
         .collect();
@@ -864,7 +846,7 @@ pub(crate) fn join_with_cost(
             cached_dimension: dim_base_rows <= CACHED_DIMENSION_ROWS as f64,
             memory_limit,
         }
-        .is_cheaper(reduction_weights(profile));
+        .is_cheaper(profile.reduction_weights());
     // A wide outer join may have no cheap grouping of its own, while a join
     // further down can aggregate on a narrow foreign key. Allow multi-hop
     // recursion for algebraically decomposable aggregates with total arguments.

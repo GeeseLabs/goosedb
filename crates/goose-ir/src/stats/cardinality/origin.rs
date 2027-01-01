@@ -39,6 +39,69 @@ pub fn key_ndv_expr_with_ctes(
         .map(crate::stats::Estimate::costing_value)
 }
 
+/// Measured non-zero point distinct count of an equijoin key from `equi_join_distinct_estimate`.
+pub fn equi_join_key_domain(
+    plan: &LogicalPlan,
+    key: &Expr,
+    stats: Option<&dyn StatisticsProvider>,
+    ctes: &HashMap<u64, &LogicalPlan>,
+) -> Option<u64> {
+    key_domain(plan, key, ctes, |t, c| {
+        stats?.equi_join_distinct_estimate(t, c)
+    })?
+    .point()
+    .filter(|&n| n > 0)
+}
+
+/// Partitioning key domain with a conservative `sqrt(table_rows)` upper-bound fallback for
+/// non-Boolean columns lacking distinct-count metadata, and a 3-value cap for Booleans.
+pub fn partition_key_domain(
+    plan: &LogicalPlan,
+    key: &Expr,
+    dt: &crate::DataType,
+    stats: &dyn StatisticsProvider,
+    ctes: &HashMap<u64, &LogicalPlan>,
+) -> Option<u64> {
+    let estimate = key_domain(plan, key, ctes, |table, col| {
+        stats.distinct_estimate(table, col).or_else(|| {
+            if *dt == crate::DataType::Boolean {
+                return None;
+            }
+            let rows = stats.table_stats(table)?.num_rows?.costing_value();
+            let fallback = (rows as f64).sqrt().floor() as u64;
+            (fallback > 0).then_some(Estimate::Upper {
+                limit: fallback,
+                source: Provenance::Unspecified,
+            })
+        })
+    })?;
+    let mut domain = estimate.costing_value();
+    if *dt == crate::DataType::Boolean {
+        domain = domain.min(3);
+    }
+    Some(domain)
+}
+
+/// Returns `true` when the joint partitioning domain of `keys` reaches `min_ndv`.
+pub fn partition_keys_meet_ndv<'a>(
+    keys: impl IntoIterator<Item = (&'a LogicalPlan, &'a Expr, &'a crate::Schema)>,
+    min_ndv: u64,
+    stats: &dyn StatisticsProvider,
+    ctes: &HashMap<u64, &LogicalPlan>,
+) -> bool {
+    let mut ndv = 1u64;
+    for (plan, key, schema) in keys {
+        let Ok(dt) = key.data_type(schema) else {
+            return false;
+        };
+        let Some(domain) = partition_key_domain(plan, key, &dt, stats, ctes) else {
+            return false;
+        };
+        ndv = ndv.saturating_mul(domain);
+    }
+    ndv >= min_ndv
+}
+
 /// Propagate NDV evidence through direct column lineage. A literal predicate
 /// gives a hard cap even when the source only supplied a statistical interval.
 /// Range or non-equality filters decay the source NDV via the Cardenas/Yao model

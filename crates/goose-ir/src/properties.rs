@@ -51,6 +51,7 @@ pub use plan_bounds::column_bounds;
 pub use plan_bounds::expr_bounds;
 #[cfg(feature = "test-utils")]
 pub use plan_bounds::filter_bounds_test_counters;
+pub use plan_bounds::is_bounded_int_equality;
 #[cfg(feature = "test-utils")]
 pub use plan_bounds::reset_bounds_test_counters;
 pub use slot::OrderKey;
@@ -575,7 +576,27 @@ impl LogicalProperties {
     }
 
     pub fn unique_on(&self, slots: &[usize]) -> bool {
-        self.max_rows.is_some_and(|n| n <= 1) || self.unique_keys.unique_on(slots)
+        if self.max_rows.is_some_and(|n| n <= 1) || self.unique_keys.unique_on(slots) {
+            return true;
+        }
+        if self.unique_keys.0.is_empty()
+            || (self.constants.is_empty()
+                && self.equivalences.is_empty()
+                && self.functional_deps.is_empty())
+        {
+            return false;
+        }
+        let closed = self.functional_deps.closure(
+            slots,
+            &self.constants,
+            &self.equivalences,
+            None,
+            false,
+            0,
+        );
+        self.unique_keys
+            .iter()
+            .any(|key| key.iter().all(|slot| closed.contains(slot)))
     }
 
     pub fn ordered_on(&self, keys: &[SortExpr], schema: &Schema) -> bool {

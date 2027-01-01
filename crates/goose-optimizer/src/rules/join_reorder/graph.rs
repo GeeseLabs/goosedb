@@ -30,7 +30,7 @@ use crate::rules::join_reorder::Candidate;
 use crate::rules::join_reorder::Context;
 use crate::rules::join_reorder::EquiEdge;
 use crate::rules::join_reorder::PlanNodes;
-use crate::rules::join_reorder::cost::join_domain;
+use crate::rules::join_reorder::join_domain;
 use crate::rules::join_reorder::reorder;
 use crate::rules::join_reorder::reorder_component;
 use crate::rules::join_reorder::split_reorder_condition;
