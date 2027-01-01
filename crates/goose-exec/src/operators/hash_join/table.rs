@@ -20,12 +20,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::Schema;
-use goose_vector::Bitmap;
-use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use parking_lot::Mutex;
 
@@ -133,47 +130,6 @@ pub fn alloc_unmatched_flags(len: usize, workers: usize) -> Vec<AtomicBool> {
         return (0..len).map(|_| AtomicBool::new(false)).collect();
     }
     parallel_init(len, workers, || AtomicBool::new(false))
-}
-
-pub(crate) enum DirectIntKey<'a> {
-    I8(&'a [i8], Option<&'a Bitmap>),
-    I16(&'a [i16], Option<&'a Bitmap>),
-    I32(&'a [i32], Option<&'a Bitmap>),
-    I64(&'a [i64], Option<&'a Bitmap>),
-
-    U8(&'a [u8], Option<&'a Bitmap>),
-    U16(&'a [u16], Option<&'a Bitmap>),
-    U32(&'a [u32], Option<&'a Bitmap>),
-}
-
-impl<'a> DirectIntKey<'a> {
-    pub(crate) fn from_flat(flat: &'a FlatVector, build_dt: &DataType) -> Option<Self> {
-        if !crate::primitives::key_pack::i64_domain_compatible(&flat.data_type(), build_dt) {
-            return None;
-        }
-        match flat {
-            FlatVector::Int8 { values, nulls } => Some(Self::I8(values.as_slice(), nulls.as_ref())),
-            FlatVector::Int16 { values, nulls } => {
-                Some(Self::I16(values.as_slice(), nulls.as_ref()))
-            }
-            FlatVector::Int32 { values, nulls } | FlatVector::Date32 { values, nulls } => {
-                Some(Self::I32(values.as_slice(), nulls.as_ref()))
-            }
-            FlatVector::Int64 { values, nulls } | FlatVector::TimestampMicros { values, nulls } => {
-                Some(Self::I64(values.as_slice(), nulls.as_ref()))
-            }
-            FlatVector::UInt8 { values, nulls } => {
-                Some(Self::U8(values.as_slice(), nulls.as_ref()))
-            }
-            FlatVector::UInt16 { values, nulls } => {
-                Some(Self::U16(values.as_slice(), nulls.as_ref()))
-            }
-            FlatVector::UInt32 { values, nulls } => {
-                Some(Self::U32(values.as_slice(), nulls.as_ref()))
-            }
-            _ => None,
-        }
-    }
 }
 
 /// Reusable per-driver scratch buffers for `HashJoinTable::probe_with_scratch`,

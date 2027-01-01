@@ -18,7 +18,6 @@ use std::sync::Arc;
 use fastant::Instant;
 use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::JoinType;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 use goose_vector::RuntimeFilter;
@@ -673,27 +672,16 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
                 None => return Ok(()),
             },
             StreamStep::AggregateInputs(op) => batch = op.process(batch)?,
-            // A VALUES source or a replay can deliver more rows than the
-            // configured probe batch. Bound the input before evaluating
-            // the program so an early stop also skips subsequent chunks.
-            StreamStep::Tile(op)
-                if op.has_hash_probe() && batch.active_rows() > ctx.config.batch_size.max(1) =>
-            {
-                let mut emit = emit;
-                let cap = ctx.config.batch_size.max(1);
-                for start in (0..batch.num_rows).step_by(cap) {
-                    if op.exhausted() || exhausted() {
-                        break;
-                    }
-                    ctx.check_cancelled()?;
-                    let chunk = batch.slice(start, cap.min(batch.num_rows - start));
-                    if let Some(out) = op.process(chunk, &|| ctx.check_cancelled())?
-                        && emit(out)?.is_break()
-                    {
-                        break;
-                    }
+            StreamStep::Tile(op) if op.expands() => {
+                if let Some(fanout) = cross_fanout
+                    && fanout.try_probe_cross(op, &batch, tail)?
+                {
+                    return Ok(());
                 }
-                return Ok(());
+                return op.feed(batch, None, &|| ctx.check_cancelled(), emit);
+            }
+            StreamStep::Tile(op) if op.probe_chunk(batch.active_rows()).is_some() => {
+                return op.feed(batch, None, &|| ctx.check_cancelled(), emit);
             }
             StreamStep::Tile(op) => match op.process(batch, &|| ctx.check_cancelled())? {
                 Some(b) => batch = b,
@@ -707,7 +695,7 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
                 output_projection,
                 batch_size,
                 ..
-            } => {
+            } if table.range.is_some() => {
                 let (cur_slice, rest_scratches) = join_scratches[idx..].split_at_mut(1);
                 let spec = ProbeSpec {
                     probe_keys,
@@ -716,14 +704,6 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
                     output_projection: output_projection.as_ref(),
                     batch_size: *batch_size,
                 };
-                if let Some(fanout) = cross_fanout
-                    && table.range.is_none()
-                    && (table.join_type == JoinType::Cross
-                        || (table.join_type == JoinType::Inner && probe_keys.is_empty()))
-                    && fanout.try_probe_cross(table, &batch, &spec, &steps[idx + 1..])?
-                {
-                    return Ok(());
-                }
                 table.probe_with_scratch_until(
                     &batch,
                     &spec,
@@ -755,10 +735,35 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
                     ctx,
                 );
             }
-            StreamStep::CandidateJoin(_) | StreamStep::NotIn(_) => {
+            StreamStep::HashJoinProbe { .. }
+            | StreamStep::CandidateJoin(_)
+            | StreamStep::NotIn(_) => {
                 // Some non-streaming sources provide their physical schema
                 // only with their first batch. Bind that batch here too.
                 let probe = match step {
+                    StreamStep::HashJoinProbe {
+                        table,
+                        probe_keys,
+                        residual_filter,
+                        probe_schema,
+                        output_schema,
+                        output_projection,
+                        batch_size,
+                        early_stop,
+                        name,
+                        right_profile,
+                    } => StreamStep::HashJoinProbe {
+                        table: table.clone(),
+                        probe_keys: probe_keys.clone(),
+                        residual_filter: residual_filter.clone(),
+                        probe_schema: probe_schema.clone(),
+                        output_schema: output_schema.clone(),
+                        output_projection: output_projection.clone(),
+                        batch_size: *batch_size,
+                        early_stop: *early_stop,
+                        name: name.clone(),
+                        right_profile: right_profile.clone(),
+                    },
                     StreamStep::CandidateJoin(join) => StreamStep::CandidateJoin(join.clone()),
                     StreamStep::NotIn(join) => StreamStep::NotIn(join.clone()),
                     _ => unreachable!(),
@@ -768,11 +773,8 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
                     vec![probe],
                     ctx.host(),
                 )
-                .map_err(|_| ExecError::type_mismatch("Cannot bind membership probe columns"))?;
-                let Some(out) = program.process(batch, &|| ctx.check_cancelled())? else {
-                    return Ok(());
-                };
-                batch = out;
+                .map_err(|_| ExecError::type_mismatch("Cannot bind join probe columns"))?;
+                return program.feed(batch, None, &|| ctx.check_cancelled(), emit);
             }
             StreamStep::ElidedJoinProject {
                 left_indices,

@@ -3975,7 +3975,12 @@ fn cross_join_probe_range_matches_full_probe_across_tile_boundaries() {
     };
 
     for join_type in [JoinType::Cross, JoinType::Inner] {
-        let ht = table(vec![build.clone()], build_schema.clone(), &[], join_type);
+        let ht = Arc::new(table(
+            vec![build.clone()],
+            build_schema.clone(),
+            &[],
+            join_type,
+        ));
         for residual in [None, Some(&filter)] {
             let expected = collect_pairs(
                 &ht.probe_chunks(&probe, &[], residual, &out_schema, Some(&projection), 5)
@@ -3998,6 +4003,7 @@ fn cross_join_probe_range_matches_full_probe_across_tile_boundaries() {
                         start..end,
                         || false,
                         |batch| {
+                            assert!((1..=spec.batch_size).contains(&batch.active_rows()));
                             tiled_batches.push(batch);
                             Ok(())
                         },
@@ -4045,4 +4051,37 @@ fn cross_join_probe_range_matches_full_probe_across_tile_boundaries() {
             assert!(empty_batches.is_empty());
         }
     }
+}
+
+#[test]
+fn rejected_fanout_checks_for_cancellation_without_any_sink_output() {
+    let probe_schema = Arc::new(Schema::new(vec![Field::new("p", DataType::Int64, false)]));
+    let build_schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Int64, false)]));
+    let out_schema = Arc::new(probe_schema.merge(&build_schema));
+    let probe = scalar_batch(probe_schema, &[&ints(0..1)]);
+    let build = scalar_batch(build_schema.clone(), &[&ints(0..8192)]);
+    let ht = Arc::new(table(vec![build], build_schema, &[], JoinType::Cross));
+    let reject = col("b").gt(goose_ir::lit(8192_i64));
+    let spec = ProbeSpec {
+        probe_keys: &[],
+        residual_filter: Some(&reject),
+        output_schema: &out_schema,
+        output_projection: None,
+        batch_size: 8192,
+    };
+    let checks = std::cell::Cell::new(0);
+    // No materializer flush can poll this signal. Only the checkpoint
+    // inside a single probe row's long candidate list can observe it.
+    let result = ht.probe_cross_range(
+        &probe,
+        &spec,
+        0..8192,
+        || {
+            checks.set(checks.get() + 1);
+            checks.get() >= 3
+        },
+        |_| panic!("no row passes the residual"),
+    );
+    assert_eq!(result.unwrap_err().code, goose_ir::ErrorCode::Cancelled);
+    assert_eq!(checks.get(), 3);
 }

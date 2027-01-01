@@ -646,3 +646,60 @@ fn salted_layouts_size_their_table_and_sharded_workspace() {
         rows * (20 - 12)
     );
 }
+
+#[test]
+fn duplicate_bucket_cursors_resume_without_revisiting_rows() {
+    let ints = |values: Vec<i64>| FlatVector::Int64 {
+        values: AlignedBuffer::from_slice(&values),
+        nulls: None,
+    };
+    let n = 311;
+    for (build, keys) in [
+        (
+            vec![ints((0..n).map(|i| i % 2).collect())],
+            vec![ints(vec![0, 1, 2])],
+        ),
+        (
+            vec![ints((0..n).map(|i| (i % 2) * i64::MAX).collect())],
+            vec![ints(vec![0, i64::MAX, 2])],
+        ),
+        (
+            vec![
+                ints((0..n).map(|i| i % 2).collect()),
+                ints(vec![7; n as usize]),
+            ],
+            vec![ints(vec![0, 1, 1]), ints(vec![7, 7, 6])],
+        ),
+        (
+            vec![FlatVector::Float64 {
+                values: AlignedBuffer::from_slice(
+                    &(0..n).map(|i| (i % 2) as f64).collect::<Vec<_>>(),
+                ),
+                nulls: None,
+            }],
+            vec![FlatVector::Float64 {
+                values: AlignedBuffer::from_slice(&[-0.0, 1.0, 2.0]),
+                nulls: None,
+            }],
+        ),
+    ] {
+        let index = Lookup::build(build, n as usize, 1).unwrap();
+        let mut scratch = KeyScratch::default();
+        let probe = index.probe(&keys, 3, scratch.buffers());
+        let mut cursors = [probe.cursor(0), probe.cursor(1), probe.cursor(2)];
+        let mut rows = [vec![], vec![], vec![]];
+        for batch in [1, 63, 64, 3, 1024] {
+            for i in [1, 2, 0] {
+                rows[i].extend(cursors[i].by_ref().take(batch));
+            }
+        }
+        for (i, (cursor, result)) in cursors.iter_mut().zip(&mut rows).enumerate() {
+            assert_eq!(cursor.next(), None);
+            result.sort_unstable();
+            let expected = (0..n as u32)
+                .filter(|r| r % 2 == i as u32)
+                .collect::<Vec<_>>();
+            assert_eq!(*result, expected);
+        }
+    }
+}

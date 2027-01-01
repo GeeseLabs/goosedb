@@ -16,7 +16,6 @@
 //! physical frame. Multi-column and generic keys reuse the index's checked
 //! packer, validity and salted directory once for this input.
 
-use std::cell::Cell;
 use std::sync::atomic::Ordering;
 
 use goose_ir::JoinType;
@@ -34,15 +33,12 @@ use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::operators::hash_join::EMPTY_BUCKET;
 use crate::operators::hash_join::NULL_ROW_SENTINEL;
-use crate::operators::hash_join::filter::CompositeBloomFilter;
-use crate::operators::hash_join::hash_u64;
+use crate::operators::hash_join::lookup::BoundProbe;
 use crate::operators::hash_join::lookup::KeyScratch;
 use crate::operators::hash_join::lookup::Lookup;
-use crate::operators::hash_join::lookup::Probe;
 use crate::operators::hash_join::lookup::Storage;
 use crate::operators::hash_join::lookup::find_salted_u64_first;
 use crate::operators::not_in::State;
-use crate::primitives::key_pack::hash_wide;
 use crate::primitives::lane_ir::Reg;
 use crate::primitives::lane_ir::TileFrame;
 use crate::primitives::lane_ir::TileSlice;
@@ -55,66 +51,6 @@ pub(super) struct ProbeInput {
     dictionary: Option<DictionaryVector>,
 }
 
-pub(super) struct BoundProbe<'a> {
-    pub probe: Probe<'a>,
-    pub dictionary: Option<&'a DictionaryVector>,
-    bloom: Option<&'a CompositeBloomFilter>,
-    seen: Cell<u64>,
-    passed: Cell<u64>,
-}
-
-impl Drop for BoundProbe<'_> {
-    fn drop(&mut self) {
-        if let Some(bloom) = self.bloom {
-            bloom.record_batch(self.seen.get(), self.passed.get());
-        }
-    }
-}
-
-impl BoundProbe<'_> {
-    /// Reject impossible composite matches before the directory lookup.
-    /// Publish selectivity once per morsel, including outer and anti probes.
-    #[inline]
-    fn passes_bloom(&self, row: usize) -> bool {
-        let Some(bloom) = self.bloom else {
-            return true;
-        };
-        if self.probe.valid.as_ref().is_some_and(|b| !b.is_set(row)) {
-            return false;
-        }
-        let hash = match self.probe.index.storage {
-            Storage::DomainU64 { .. } => hash_u64(self.probe.narrow[row]),
-            Storage::DomainU128 { .. } => hash_wide(self.probe.wide[row]),
-            Storage::Generic { .. } => self.probe.narrow[row],
-            _ => return true,
-        };
-        self.seen.set(self.seen.get() + 1);
-        let hit = bloom.might_contain_hash(hash);
-        self.passed.set(self.passed.get() + u64::from(hit));
-        hit
-    }
-
-    fn first(&self, row: usize) -> u32 {
-        let row = if let Some(dict) = self.dictionary {
-            if dict.nulls.as_ref().is_some_and(|valid| !valid.is_set(row)) {
-                return NULL_ROW_SENTINEL;
-            }
-            dict.indices[row] as usize
-        } else {
-            row
-        };
-        if !self.passes_bloom(row) {
-            return NULL_ROW_SENTINEL;
-        }
-        let mut found = NULL_ROW_SENTINEL;
-        self.probe.visit(row, |id| {
-            found = id;
-            false
-        });
-        found
-    }
-}
-
 impl ProbeInput {
     pub fn bind(program: &TileProgram, batch: &RowVector) -> exn::Result<Vec<Self>, ExecError> {
         let mut out = Vec::new();
@@ -122,11 +58,29 @@ impl ProbeInput {
             if let StreamStep::HashJoinProbe {
                 table,
                 residual_filter,
+                probe_keys,
                 batch_size,
                 ..
             } = &program.steps()[plan.step]
                 && let Some(index) = table.index.as_ref()
             {
+                if matches!(plan.key, ProbeKey::Evaluated) {
+                    let (values, mut charge) = table.eval_probe_keys(probe_keys, batch)?;
+                    let keys = crate::operators::hash_join::HashJoinTable::flatten_probe_keys(
+                        &values,
+                        &mut charge,
+                    )?;
+                    charge.try_grow(
+                        batch
+                            .num_rows
+                            .saturating_mul(size_of::<u128>())
+                            .saturating_add(batch.num_rows.div_ceil(64) * 16),
+                    )?;
+                    out.resize_with(i + 1, Self::default);
+                    out[i].keys = keys;
+                    out[i].charge = Some(charge);
+                    continue;
+                }
                 if let Some(col) = plan.dictionary_column
                     && let Vector::Dictionary(d) = batch.column(col)
                     && d.values.len() < batch.active_rows()
@@ -213,18 +167,10 @@ impl ProbeInput {
                     let rows = dictionary.map_or(n, |d| d.values.len());
                     let probe = index.probe(&input.keys, rows, input.buffers.buffers());
                     let bloom = match &program.steps()[plan.step] {
-                        StreamStep::HashJoinProbe { table, .. } if probe.compatible => {
-                            table.composite_bloom.as_ref().filter(|b| !b.is_bypassed())
-                        }
+                        StreamStep::HashJoinProbe { table, .. } => table.composite_bloom.as_ref(),
                         _ => None,
                     };
-                    BoundProbe {
-                        probe,
-                        dictionary,
-                        bloom,
-                        seen: Cell::new(0),
-                        passed: Cell::new(0),
-                    }
+                    BoundProbe::new(probe, dictionary, bloom)
                 })
             })
             .collect()
@@ -270,7 +216,7 @@ fn word_match(index: &Lookup, key: Option<u64>) -> u32 {
 /// A dense tile issues independent directory reads. Sparse tiles only
 /// touch valid lanes. The output handle is live through residual evaluation.
 #[inline]
-fn direct(
+pub(super) fn direct(
     frame: &mut TileFrame,
     key: Reg,
     slot: Reg,
@@ -347,6 +293,7 @@ impl ProbePlan {
             let build = match self.key {
                 ProbeKey::Empty => NULL_ROW_SENTINEL,
                 ProbeKey::Singleton => 0,
+                ProbeKey::Cross(_) => unreachable!("cross-product connector"),
                 ProbeKey::Word(reg) | ProbeKey::ProbeBitset64(reg) => {
                     let key = read(reg);
                     if anti_null && key.is_none() {
@@ -358,7 +305,7 @@ impl ProbePlan {
                         word_match(index.unwrap(), key)
                     }
                 }
-                ProbeKey::Columns(_) => {
+                ProbeKey::Columns(_) | ProbeKey::Evaluated => {
                     let probe = binding.expect("bound probe");
                     let row = tile.row_id(lane) as usize;
                     if anti_null && probe.probe.keys[0].is_null(row) {

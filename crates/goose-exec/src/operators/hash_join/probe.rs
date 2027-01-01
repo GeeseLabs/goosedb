@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod direct;
-mod salted;
+//! Probe adapters for partition replay and the range index. In-memory
+//! equi and Cartesian joins run in the tile program. Both paths use
+//! the same key packing, prefilter, and resumable match cursor.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use fastant::Instant;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::Schema;
@@ -27,24 +27,17 @@ use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
-use self::salted::GenericSaltedRows;
-use self::salted::PackedU128Rows;
-pub(crate) use self::salted::SaltedU64Rows;
 use crate::config::FastPath;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::operators::exchange::KeyPrograms;
-use crate::operators::hash_join::DirectIntKey;
 use crate::operators::hash_join::HashJoinTable;
 use crate::operators::hash_join::JoinProbeScratch;
 use crate::operators::hash_join::NULL_ROW_SENTINEL;
 use crate::operators::hash_join::ProbeSpec;
-use crate::operators::hash_join::assemble::AssembleSpec;
-use crate::operators::hash_join::assemble::BuildPayload;
-use crate::operators::hash_join::assemble::assemble_join_batch;
-use crate::operators::hash_join::lookup::Lookup;
-use crate::operators::hash_join::lookup::Probe;
+use crate::operators::hash_join::lookup::BoundProbe;
+use crate::pool::monotonic_ns;
 
 /// Select physical inputs used by the residual, keeping their original binding order.
 fn residual_inputs(
@@ -77,20 +70,83 @@ pub trait MatchRows {
     fn visit(&self, row: usize, next: impl FnMut(u32) -> bool);
 }
 
-struct LookupRows<'a, 'b> {
-    probe: &'a Probe<'b>,
-    dictionary: Option<&'a goose_vector::DictionaryVector>,
+enum ReplayRows<'a> {
+    Lookup(BoundProbe<'a>),
+    Cartesian(usize),
 }
 
-impl MatchRows for LookupRows<'_, '_> {
+impl MatchRows for ReplayRows<'_> {
     #[inline]
-    fn visit(&self, row: usize, next: impl FnMut(u32) -> bool) {
-        let slot = match self.dictionary {
-            Some(d) if d.nulls.as_ref().is_some_and(|valid| !valid.is_set(row)) => return,
-            Some(d) => d.indices[row] as usize,
-            None => row,
+    fn visit(&self, row: usize, mut next: impl FnMut(u32) -> bool) {
+        let mut cursor = match self {
+            Self::Lookup(probe) => probe.cursor(row),
+            Self::Cartesian(rows) => {
+                crate::operators::hash_join::lookup::MatchCursor::rows(0..*rows)
+            }
         };
-        self.probe.visit(slot, next);
+        for hit in &mut cursor {
+            if !next(hit) {
+                break;
+            }
+        }
+    }
+}
+
+/// Explicit row pairs only exist at the partition replay and range
+/// boundaries. Reuse the same physical-field gather as the tile sink.
+struct ReplayProjection<'a> {
+    probe_is_identity: bool,
+    output_schema: &'a Arc<Schema>,
+    left_only: bool,
+    output_projection: Option<&'a (Vec<usize>, Vec<usize>)>,
+    right_col_map: Option<&'a [usize]>,
+}
+
+impl ReplayProjection<'_> {
+    fn gather(
+        &self,
+        table: &HashJoinTable,
+        probe: &RowVector,
+        left: &[u32],
+        right: &[u32],
+    ) -> exn::Result<RowVector, ExecError> {
+        let rows = if self.probe_is_identity {
+            probe.num_rows
+        } else {
+            left.len()
+        };
+        let mut columns = Vec::with_capacity(self.output_schema.len());
+        let read = |i: usize| {
+            let col = &probe.columns[i];
+            if self.probe_is_identity {
+                col.clone()
+            } else if rows >= 128 {
+                col.take_shared(left)
+            } else {
+                col.take(left)
+            }
+        };
+        match self.output_projection {
+            Some((l, r)) => {
+                columns.extend(l.iter().copied().map(read));
+                if !self.left_only {
+                    for &i in r {
+                        let field = self.right_col_map.map_or(i, |m| m[i]);
+                        columns.push(table.gather_physical(field, right, rows >= 128)?);
+                    }
+                }
+            }
+            None => {
+                columns.extend((0..probe.columns.len()).map(read));
+                if !self.left_only {
+                    for field in 0..table.build_batch.schema.len() {
+                        columns.push(table.gather_physical(field, right, rows >= 128)?);
+                    }
+                }
+            }
+        }
+        RowVector::new_with_rows(self.output_schema.clone(), columns, rows)
+            .map_err(ExecError::from_vector)
     }
 }
 
@@ -102,7 +158,7 @@ struct ProbeOutput<'a, F> {
 pub struct ProbeEmitter<'a, F> {
     pub(crate) table: &'a HashJoinTable,
     pub(crate) probe: &'a RowVector,
-    pub(crate) assemble: AssembleSpec<'a>,
+    projection: ReplayProjection<'a>,
     pub(crate) chunk_limit: usize,
     output: ProbeOutput<'a, F>,
     stopped: bool,
@@ -110,14 +166,18 @@ pub struct ProbeEmitter<'a, F> {
     pub(crate) flushed_any: bool,
 }
 
-pub(crate) struct IntBitsetView<'a> {
-    pub(crate) min: i64,
-    pub(crate) span: u64,
-    pub(crate) words: &'a [u64],
-    pub(crate) null_matches: bool,
-}
-
 impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> {
+    pub(crate) fn finish_wall(&self, t0: u64) {
+        self.finish_wall_ns(monotonic_ns(self.table.host.as_deref()).saturating_sub(t0));
+    }
+
+    pub(crate) fn finish_wall_ns(&self, total_ns: u64) {
+        self.table
+            .metrics
+            .add_wall_ns(total_ns.saturating_sub(self.downstream_ns));
+    }
+
+    #[cfg(feature = "test-utils")]
     pub fn new(
         table: &'a HashJoinTable,
         probe: &'a RowVector,
@@ -144,12 +204,10 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
         Self {
             table,
             probe,
-            assemble: AssembleSpec {
+            projection: ReplayProjection {
                 probe_is_identity: false,
-                build_schema: &table.build_batch.schema,
                 output_schema: spec.output_schema,
                 left_only: matches!(table.join_type, JoinType::LeftSemi | JoinType::LeftAnti),
-                can_have_null_build: matches!(table.join_type, JoinType::Left | JoinType::Full),
                 output_projection: spec.output_projection,
                 right_col_map: table.right_col_map.as_deref(),
             },
@@ -172,17 +230,13 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
         }
         // A semi/anti join emits each probe row at most once, in input order.
         // Bound bitmap size to a normal output batch for heavily fragmented input.
-        let masked = self.assemble.left_only
+        let masked = self.projection.left_only
             && !probe_is_identity
             && self.probe.num_rows <= self.chunk_limit;
-        self.assemble.probe_is_identity = probe_is_identity || masked;
-        let mut batch = assemble_join_batch(
-            self.probe,
-            self.table.build_payload(),
-            p_idxs,
-            b_idxs,
-            &self.assemble,
-        )?;
+        self.projection.probe_is_identity = probe_is_identity || masked;
+        let mut batch = self
+            .projection
+            .gather(self.table, self.probe, p_idxs, b_idxs)?;
         if masked {
             batch = batch.with_selection(SelectivityVector::from_sorted_u32_indices(
                 self.probe.num_rows,
@@ -194,11 +248,11 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
         self.table.metrics.add_batches_out(1);
         p_idxs.clear();
         b_idxs.clear();
-        let d0 = Instant::now();
+        let d0 = monotonic_ns(self.table.host.as_deref());
         let res = (self.output.emit)(batch);
         self.downstream_ns = self
             .downstream_ns
-            .saturating_add(d0.elapsed().as_nanos() as u64);
+            .saturating_add(monotonic_ns(self.table.host.as_deref()).saturating_sub(d0));
         res?;
         // Sample downstream demand only after it has consumed a complete chunk.
         self.stopped = (self.output.stop)();
@@ -310,7 +364,7 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
 
 impl HashJoinTable {
     // Detach the thread-local scope before invoking any downstream callback.
-    fn eval_probe_keys(
+    pub(crate) fn eval_probe_keys(
         &self,
         keys: &[Expr],
         batch: &RowVector,
@@ -330,7 +384,7 @@ impl HashJoinTable {
         Ok((values, charge))
     }
 
-    fn flatten_probe_keys(
+    pub(crate) fn flatten_probe_keys(
         keys: &[Vector],
         charge: &mut MemoryReservation,
     ) -> exn::Result<Vec<FlatVector>, ExecError> {
@@ -447,13 +501,14 @@ impl HashJoinTable {
         stop: impl Fn() -> bool,
         emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
-        let t0 = Instant::now();
+        let t0 = monotonic_ns(self.host.as_deref());
         let active_in = probe_batch.active_rows();
         self.metrics.add_rows_in(active_in as u64);
         self.metrics.add_batches_in(1);
 
         if probe_batch.num_rows == 0 || active_in == 0 || stop() {
-            self.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
+            self.metrics
+                .add_wall_ns(monotonic_ns(self.host.as_deref()).saturating_sub(t0));
             return Ok(());
         }
 
@@ -489,113 +544,18 @@ impl HashJoinTable {
             return Ok(());
         }
 
-        if self.join_type == JoinType::Cross
-            || (self.join_type == JoinType::Inner && spec.probe_keys.is_empty())
-        {
-            let compact_probe = probe_batch.compact();
-            return self.probe_cross(&compact_probe, spec, t0, output.stop, output.emit);
-        }
-
-        let Some(index) = &self.index else {
-            return self.probe_empty_build(probe_batch, spec, scratch, t0, output);
-        };
-
-        if let Some(flt) = spec.residual_filter {
-            if spec.probe_keys.is_empty()
-                && matches!(self.join_type, JoinType::LeftSemi | JoinType::LeftAnti)
-                && let BuildPayload::Columnar(build_batch) = self.build_payload()
-                && build_batch.selection.is_none()
-                && build_batch.num_rows > 0
-                && (build_batch.num_rows <= 256 || build_batch.num_rows <= active_in)
-            {
-                return self.probe_keyless_semi_anti_residual(
-                    (probe_batch, build_batch, flt),
-                    spec,
-                    scratch,
-                    t0,
-                    output.stop,
-                    output.emit,
-                );
-            }
-            return self.probe_with_residual(probe_batch, index, spec, scratch, t0, output);
-        }
-
-        self.probe_equijoin((probe_batch, active_in, t0), index, spec, scratch, output)
-    }
-
-    fn probe_empty_build(
-        &self,
-        probe_batch: &RowVector,
-        spec: &ProbeSpec<'_>,
-        scratch: &mut JoinProbeScratch,
-        t0: Instant,
-        output: ProbeOutput<'_, impl FnMut(RowVector) -> exn::Result<(), ExecError>>,
-    ) -> exn::Result<(), ExecError> {
-        match self.join_type {
-            JoinType::LeftMark | JoinType::LeftMarkIn | JoinType::Single => {
-                unreachable!("subquery join uses its own probe")
-            }
-            JoinType::Inner | JoinType::Right | JoinType::LeftSemi | JoinType::RightSemi => {
-                self.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
-                Ok(())
-            }
-            JoinType::Full | JoinType::Left | JoinType::LeftAnti => {
-                let compact = probe_batch.compact();
-                let probe_rows = compact.num_rows;
-                let mut emitter = ProbeEmitter::with_output(self, &compact, spec, output);
-                let mut off = 0usize;
-                while off < probe_rows && !emitter.stopped {
-                    let end = (off + emitter.chunk_limit).min(probe_rows);
-                    scratch.out_probe_indices.clear();
-                    scratch.out_probe_indices.extend(off as u32..end as u32);
-                    scratch.out_build_indices.clear();
-                    scratch
-                        .out_build_indices
-                        .resize(end - off, NULL_ROW_SENTINEL);
-                    emitter.flush(
-                        &mut scratch.out_probe_indices,
-                        &mut scratch.out_build_indices,
-                        off == 0 && end == probe_rows,
-                    )?;
-                    off = end;
-                }
-                emitter.finish_wall(t0);
-                Ok(())
-            }
-            JoinType::Cross => unreachable!(),
-        }
-    }
-
-    fn probe_equijoin(
-        &self,
-        (probe_batch, active_in, t0): (&RowVector, usize, Instant),
-        index: &Lookup,
-        spec: &ProbeSpec<'_>,
-        scratch: &mut JoinProbeScratch,
-        output: ProbeOutput<'_, impl FnMut(RowVector) -> exn::Result<(), ExecError>>,
-    ) -> exn::Result<(), ExecError> {
-        let (probe_keys, mut keys_charge) = self.eval_probe_keys(spec.probe_keys, probe_batch)?;
-
-        let probe_rows = probe_batch.num_rows;
-        let sel = probe_batch.selection.as_ref();
-        let chunk_limit = spec.batch_size.max(1);
-        let reserve_cap = active_in.min(chunk_limit);
-        if scratch.out_probe_indices.capacity() < reserve_cap {
-            scratch.out_probe_indices.reserve(reserve_cap);
-        }
-        if scratch.out_build_indices.capacity() < reserve_cap {
-            scratch.out_build_indices.reserve(reserve_cap);
-        }
-        scratch.out_probe_indices.clear();
-        scratch.out_build_indices.clear();
-
-        let mut emitter = ProbeEmitter::with_output(self, probe_batch, spec, output);
-
-        // Hash and pack each dictionary value once. The row's validity is distinct from
-        // dictionary-value validity; null-safe probes with null indices use the general path.
-        let dictionary = match probe_keys.as_slice() {
-            [key] => match key {
-                Vector::Dictionary(d)
+        // Grace replay shares the bucket cursor with ExpandMultiJoin.
+        // The range index above and spilled partitions are the only
+        // batch-oriented consumers of the row-pair adapter.
+        let keys;
+        let mut charge;
+        let flat;
+        let source = if spec.probe_keys.is_empty() {
+            ReplayRows::Cartesian(self.build_batch.num_rows)
+        } else if let Some(index) = &self.index {
+            (keys, charge) = self.eval_probe_keys(spec.probe_keys, probe_batch)?;
+            let dictionary = match keys.as_slice() {
+                [Vector::Dictionary(d)]
                     if d.values.len() < active_in
                         && (!index.is_null_safe_key(0) || d.nulls.is_none())
                         && self.fast_paths.select(FastPath::JoinDictionaryProbe) =>
@@ -603,197 +563,56 @@ impl HashJoinTable {
                     Some(d)
                 }
                 _ => None,
-            },
-            _ => None,
-        };
-
-        let dict_val_vec;
-        let inputs = if let Some(d) = dictionary {
-            dict_val_vec = d.values.to_vector();
-            std::slice::from_ref(&dict_val_vec)
-        } else {
-            probe_keys.as_slice()
-        };
-        let flat = Self::flatten_probe_keys(inputs, &mut keys_charge)?;
-
-        // Tight vectorized batch fast path for unique direct-mapped integer build tables
-        // and existence-only integer bitsets (LeftSemi / LeftAnti).
-        if dictionary.is_none()
-            && probe_keys.len() == 1
-            && active_in <= chunk_limit
-            && matches!(
-                self.join_type,
-                JoinType::Inner | JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti
-            )
-        {
-            if let Some((min, span, words, build_dt)) = index.int_bitset_info()
-                && let Some(dkey) = DirectIntKey::from_flat(&flat[0], &build_dt)
-            {
-                return self.probe_int_bitset(
-                    probe_batch,
-                    (dkey, sel),
-                    IntBitsetView {
-                        min,
-                        span,
-                        words,
-                        null_matches: index.int_bitset_null_matches(),
-                    },
-                    scratch,
-                    &mut emitter,
-                    t0,
-                );
-            }
-            if self.fast_paths.enabled(FastPath::JoinDirectProbe)
-                && let Some((lo, buckets, build_dt)) = index.unique_direct_info()
-                && let Some(dkey) = DirectIntKey::from_flat(&flat[0], &build_dt)
-            {
-                self.fast_paths.record(FastPath::JoinDirectProbe);
-                return self.probe_direct_unique(
-                    probe_batch,
-                    (dkey, sel),
-                    (lo, buckets),
-                    scratch,
-                    &mut emitter,
-                    t0,
-                );
-            }
-        }
-
-        let probe = index.probe(
-            &flat,
-            dictionary.map_or(probe_rows, |d| d.values.len()),
-            (&mut scratch.probe_hashes, &mut scratch.packed_wide),
-        );
-        let out_probe_indices = &mut scratch.out_probe_indices;
-        let out_build_indices = &mut scratch.out_build_indices;
-
-        let active_bloom = self.composite_bloom.as_ref().filter(|b| !b.is_bypassed());
-        let matches = if dictionary.is_none() {
-            if let (Some((entries, directory, overflow)), Some((values, valid))) =
-                (index.salted_u64_info(), probe.hashed_u64_slices())
-            {
-                let salted = SaltedU64Rows {
-                    entries,
-                    directory,
-                    overflow,
-                    probe: values,
-                    valid,
-                };
-                if let Some(bloom) = active_bloom {
-                    emitter.probe_salted_block(&salted, bloom, out_probe_indices, out_build_indices)
-                } else {
-                    emitter.probe_matches(&salted, out_probe_indices, out_build_indices)
-                }
-            } else if let Some(bloom) = active_bloom
-                && let (Some((entries, directory, overflow)), Some((values, valid))) =
-                    (index.salted_u128_info(), probe.hashed_u128_slices())
-            {
-                let wide = PackedU128Rows {
-                    entries,
-                    directory,
-                    overflow,
-                    probe: values,
-                    valid,
-                };
-                emitter.probe_salted_block(&wide, bloom, out_probe_indices, out_build_indices)
-            } else if let Some(bloom) = active_bloom
-                && let (
-                    Some((entries, directory, overflow, build_keys, null_eq)),
-                    Some((probe_hashes, probe_flat_keys, valid)),
-                ) = (index.salted_generic_info(), probe.hashed_generic_slices())
-            {
-                let generic = GenericSaltedRows {
-                    entries,
-                    directory,
-                    overflow,
-                    probe_hashes,
-                    probe_keys: probe_flat_keys,
-                    build_keys,
-                    null_equals_null: null_eq,
-                    valid,
-                };
-                emitter.probe_salted_block(&generic, bloom, out_probe_indices, out_build_indices)
+            };
+            flat = if let Some(dict) = dictionary {
+                vec![(*dict.values).clone()]
             } else {
-                emitter.probe_matches(
-                    &LookupRows {
-                        probe: &probe,
-                        dictionary,
-                    },
-                    out_probe_indices,
-                    out_build_indices,
-                )
-            }
+                Self::flatten_probe_keys(&keys, &mut charge)?
+            };
+            let probe = index.probe(
+                &flat,
+                dictionary.map_or(probe_batch.num_rows, |d| d.values.len()),
+                (&mut scratch.probe_hashes, &mut scratch.packed_wide),
+            );
+            ReplayRows::Lookup(BoundProbe::new(
+                probe,
+                dictionary,
+                self.composite_bloom.as_ref(),
+            ))
         } else {
-            emitter.probe_matches(
-                &LookupRows {
-                    probe: &probe,
-                    dictionary,
-                },
-                out_probe_indices,
-                out_build_indices,
-            )
+            ReplayRows::Cartesian(0)
         };
-        let result = matches.and_then(|identity| {
-            emitter.flush(
-                out_probe_indices,
-                out_build_indices,
-                identity && out_probe_indices.len() == probe_rows,
-            )
-        });
+        let p = &mut scratch.out_probe_indices;
+        let b = &mut scratch.out_build_indices;
+        if spec.residual_filter.is_some() {
+            return self.probe_candidates(probe_batch, &source, spec, (p, b), t0, output);
+        }
+        p.clear();
+        b.clear();
+        let reserve = active_in.min(spec.batch_size.max(1));
+        p.reserve(reserve);
+        b.reserve(reserve);
+        let mut emitter = ProbeEmitter::with_output(self, probe_batch, spec, output);
+        let identity = emitter.probe_matches(&source, p, b)?;
+        emitter.flush(p, b, identity && p.len() == probe_batch.num_rows)?;
         emitter.finish_wall(t0);
-        result
-    }
-
-    fn probe_with_residual(
-        &self,
-        probe_batch: &RowVector,
-        index: &Lookup,
-        spec: &ProbeSpec<'_>,
-        scratch: &mut JoinProbeScratch,
-        t0: Instant,
-        output: ProbeOutput<'_, impl FnMut(RowVector) -> exn::Result<(), ExecError>>,
-    ) -> exn::Result<(), ExecError> {
-        let compact_probe = probe_batch.compact();
-        let probe_rows = compact_probe.num_rows;
-        let (probe_keys, mut keys_charge) =
-            self.eval_probe_keys(spec.probe_keys, &compact_probe)?;
-        let flat = Self::flatten_probe_keys(&probe_keys, &mut keys_charge)?;
-        let probe = index.probe(
-            &flat,
-            probe_rows,
-            (&mut scratch.probe_hashes, &mut scratch.packed_wide),
-        );
-
-        self.probe_candidates(
-            &compact_probe,
-            &LookupRows {
-                probe: &probe,
-                dictionary: None,
-            },
-            spec,
-            (
-                &mut scratch.out_probe_indices,
-                &mut scratch.out_build_indices,
-            ),
-            t0,
-            output,
-        )
+        Ok(())
     }
 
     fn probe_candidates(
         &self,
-        compact_probe: &RowVector,
+        probe_batch: &RowVector,
         probe: &impl MatchRows,
         spec: &ProbeSpec<'_>,
         (out_p, out_b): (&mut Vec<u32>, &mut Vec<u32>),
-        t0: Instant,
+        t0: u64,
         output: ProbeOutput<'_, impl FnMut(RowVector) -> exn::Result<(), ExecError>>,
     ) -> exn::Result<(), ExecError> {
         let flt = spec.residual_filter.expect("candidate filter");
-        let probe_rows = compact_probe.num_rows;
+        let probe_rows = probe_batch.num_rows;
         let chunk_limit = spec.batch_size.max(1);
         let (candidate_schema, inputs) =
-            residual_inputs(flt, &compact_probe.schema, &self.build_batch.schema);
+            residual_inputs(flt, &probe_batch.schema, &self.build_batch.schema);
         let candidate_schema = Arc::new(candidate_schema);
         let capacity = if self.range.is_some() {
             chunk_limit
@@ -806,13 +625,11 @@ impl HashJoinTable {
         out_p.clear();
         out_b.clear();
 
-        let mut emitter = ProbeEmitter::with_output(self, compact_probe, spec, output);
-        let cand_assemble = AssembleSpec {
+        let mut emitter = ProbeEmitter::with_output(self, probe_batch, spec, output);
+        let candidates = ReplayProjection {
             probe_is_identity: false,
-            build_schema: &self.build_batch.schema,
             output_schema: &candidate_schema,
             left_only: false,
-            can_have_null_build: false,
             output_projection: Some(&inputs),
             right_col_map: None,
         };
@@ -826,8 +643,7 @@ impl HashJoinTable {
             if cp.is_empty() {
                 return Ok(false);
             }
-            let cand_batch =
-                assemble_join_batch(compact_probe, self.build_payload(), cp, cb, &cand_assemble)?;
+            let cand_batch = candidates.gather(self, probe_batch, cp, cb)?;
             let _candidate_charge = self.charge_range_batch(&cand_batch)?;
             let (sel, _filter_charge) = self.eval_residual(flt, &cand_batch)?;
             for i in sel.iter_selected() {
@@ -878,7 +694,7 @@ impl HashJoinTable {
         let marks_build = self.join_type == JoinType::RightSemi;
         let mut stopped = Ok(false);
         for p_row in 0..probe_rows {
-            if compact_probe
+            if probe_batch
                 .selection
                 .as_ref()
                 .is_some_and(|s| !s.is_selected(p_row))
@@ -929,190 +745,6 @@ impl HashJoinTable {
 
         emitter.flush(out_p, out_b, false)?;
         emitter.finish_wall(t0);
-        Ok(())
-    }
-
-    /// Probes a contiguous linear sub-range `pair_range` of the Cartesian product
-    /// `0..(compact_probe.num_rows * self.build_batch.num_rows)`.
-    /// Probes a flat `[start, end)` pair range of a keyless cross join, stopping
-    /// early if `stop()` becomes true.
-    ///
-    /// Callers must pass a compacted `compact_probe` (`selection.is_none()`) and
-    /// account for `rows_in` / `batches_in` once per input batch before fanning out.
-    pub fn probe_cross_range(
-        &self,
-        compact_probe: &RowVector,
-        spec: &ProbeSpec<'_>,
-        pair_range: std::ops::Range<usize>,
-        stop: impl Fn() -> bool,
-        emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
-    ) -> exn::Result<(), ExecError> {
-        debug_assert!(compact_probe.selection.is_none());
-        let start_ns = crate::pool::monotonic_ns(self.host.as_deref());
-        self.probe_cross_pairs(compact_probe, spec, pair_range, stop, emit_batch, || {
-            crate::pool::monotonic_ns(self.host.as_deref()).saturating_sub(start_ns)
-        })
-    }
-
-    fn probe_cross(
-        &self,
-        compact_probe: &RowVector,
-        spec: &ProbeSpec<'_>,
-        t0: Instant,
-        stop: impl Fn() -> bool,
-        emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
-    ) -> exn::Result<(), ExecError> {
-        let probe_rows = compact_probe.num_rows;
-        let bn = self.build_batch.num_rows;
-        if probe_rows == 0 || bn == 0 || stop() {
-            self.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
-            return Ok(());
-        }
-        // Both counts are below `u32::MAX`, so their product fits in a 64-bit `usize`.
-        self.probe_cross_pairs(
-            compact_probe,
-            spec,
-            0..probe_rows * bn,
-            stop,
-            emit_batch,
-            || t0.elapsed().as_nanos() as u64,
-        )
-    }
-
-    fn probe_cross_pairs(
-        &self,
-        compact_probe: &RowVector,
-        spec: &ProbeSpec<'_>,
-        pair_range: std::ops::Range<usize>,
-        stop: impl Fn() -> bool,
-        emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
-        elapsed_ns: impl Fn() -> u64,
-    ) -> exn::Result<(), ExecError> {
-        let chunk_limit = spec.batch_size.max(1);
-        let probe_rows = compact_probe.num_rows;
-        let bn = self.build_batch.num_rows;
-        let max_pairs = probe_rows.saturating_mul(bn);
-        let start = pair_range.start.min(max_pairs);
-        let end = pair_range.end.min(max_pairs);
-        if probe_rows == 0 || bn == 0 || start >= end || stop() {
-            self.metrics.add_wall_ns(elapsed_ns());
-            return Ok(());
-        }
-        let range_len = end - start;
-        let cap = range_len.min(chunk_limit);
-        let mut emitter = ProbeEmitter::new(self, compact_probe, spec, emit_batch);
-        let mut out_p = Vec::with_capacity(cap);
-        let mut out_b = Vec::with_capacity(cap);
-
-        if let Some(flt) = spec.residual_filter {
-            // Materialize only columns referenced by the residual predicate before
-            // gathering full output columns for surviving pairs.
-            let (candidate_schema, inputs) =
-                residual_inputs(flt, &compact_probe.schema, &self.build_batch.schema);
-            let candidate_schema = Arc::new(candidate_schema);
-            let cand_assemble = AssembleSpec {
-                probe_is_identity: false,
-                build_schema: &self.build_batch.schema,
-                output_schema: &candidate_schema,
-                left_only: false,
-                can_have_null_build: false,
-                output_projection: Some(&inputs),
-                right_col_map: None,
-            };
-            let mut cand_p = Vec::with_capacity(cap);
-            let mut cand_b = Vec::with_capacity(cap);
-            let mut eval_candidates = |cp: &mut Vec<u32>,
-                                       cb: &mut Vec<u32>,
-                                       out_p: &mut Vec<u32>,
-                                       out_b: &mut Vec<u32>|
-             -> exn::Result<bool, ExecError> {
-                if cp.is_empty() {
-                    return Ok(stop());
-                }
-                let cand_batch = assemble_join_batch(
-                    compact_probe,
-                    self.build_payload(),
-                    cp,
-                    cb,
-                    &cand_assemble,
-                )?;
-                let (sel, _filter_charge) = self.eval_residual(flt, &cand_batch)?;
-                for i in sel.iter_selected() {
-                    out_p.push(cp[i]);
-                    out_b.push(cb[i]);
-                    if out_p.len() >= chunk_limit {
-                        emitter.flush(out_p, out_b, false)?;
-                        if stop() {
-                            cp.clear();
-                            cb.clear();
-                            return Ok(true);
-                        }
-                    }
-                }
-                cp.clear();
-                cb.clear();
-                Ok(stop())
-            };
-            let mut pr = start / bn;
-            let mut br = start % bn;
-            let mut remaining = range_len;
-            let mut stopped = false;
-            'residual: while remaining > 0 {
-                let row_rem = remaining.min(bn - br);
-                let pr_u32 = pr as u32;
-                let mut b = br;
-                let b_end = br + row_rem;
-                while b < b_end {
-                    let step = (b_end - b).min(chunk_limit - cand_p.len());
-                    cand_p.resize(cand_p.len() + step, pr_u32);
-                    cand_b.extend(b as u32..(b + step) as u32);
-                    b += step;
-                    if cand_p.len() >= chunk_limit
-                        && eval_candidates(&mut cand_p, &mut cand_b, &mut out_p, &mut out_b)?
-                    {
-                        stopped = true;
-                        break 'residual;
-                    }
-                }
-                remaining -= row_rem;
-                pr += 1;
-                br = 0;
-            }
-            if !stopped && !eval_candidates(&mut cand_p, &mut cand_b, &mut out_p, &mut out_b)? {
-                emitter.flush(&mut out_p, &mut out_b, false)?;
-            }
-        } else {
-            let mut pr = start / bn;
-            let mut br = start % bn;
-            let mut remaining = range_len;
-            let mut stopped = false;
-            'cross: while remaining > 0 {
-                let row_rem = remaining.min(bn - br);
-                let pr_u32 = pr as u32;
-                let mut b = br;
-                let b_end = br + row_rem;
-                while b < b_end {
-                    let step = (b_end - b).min(chunk_limit - out_p.len());
-                    out_p.resize(out_p.len() + step, pr_u32);
-                    out_b.extend(b as u32..(b + step) as u32);
-                    b += step;
-                    if out_p.len() >= chunk_limit {
-                        emitter.flush(&mut out_p, &mut out_b, false)?;
-                        if stop() {
-                            stopped = true;
-                            break 'cross;
-                        }
-                    }
-                }
-                remaining -= row_rem;
-                pr += 1;
-                br = 0;
-            }
-            if !stopped {
-                emitter.flush(&mut out_p, &mut out_b, false)?;
-            }
-        }
-        emitter.finish_wall_ns(elapsed_ns());
         Ok(())
     }
 

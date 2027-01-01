@@ -29,7 +29,6 @@ pub(crate) use self::assemble::take_with_null_sentinel;
 pub(crate) use self::build::ExactRfTarget;
 pub(crate) use self::build::HashJoinBuildSpec;
 pub(crate) use self::build::InputCharge;
-pub(crate) use self::table::DirectIntKey;
 pub(crate) use self::table::EMPTY_BUCKET;
 pub(crate) use self::table::HashJoinTable;
 pub(crate) use self::table::JoinKeys;

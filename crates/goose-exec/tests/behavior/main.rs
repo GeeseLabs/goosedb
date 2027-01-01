@@ -19,6 +19,7 @@ mod probe_limit;
 #[path = "../common/rows.rs"]
 mod rows;
 mod tile;
+mod tile_expand;
 
 #[test]
 fn text_profile_preserves_recorded_cte_ids() {

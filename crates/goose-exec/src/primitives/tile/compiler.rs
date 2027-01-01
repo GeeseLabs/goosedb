@@ -65,6 +65,7 @@ impl TileCompiler {
         steps: &mut Vec<StreamStep>,
         host: Option<&Arc<GlobalContext>>,
         max_steps: usize,
+        split_cross: bool,
     ) {
         if steps.is_empty() {
             return;
@@ -85,8 +86,21 @@ impl TileCompiler {
                 ) || ProbePlan::eligible(step)
             };
             let step = if eligible(&first) {
+                // A split replays probe rows across several pair intervals.
+                // Finish the prefix once before a parallel cross product.
+                // Further products can stay in the same resumable program.
+                let starts_cross = |step: &StreamStep| {
+                    matches!(step, StreamStep::HashJoinProbe { table, probe_keys, .. }
+                        if probe_keys.is_empty()
+                            && matches!(table.join_type, goose_ir::JoinType::Cross | goose_ir::JoinType::Inner)
+                            && table.build_batch.num_rows > 1)
+                };
+                let prefix = split_cross && !starts_cross(&first);
                 let mut run = vec![first];
                 while run.len() < max_steps && input.front().is_some_and(eligible) {
+                    if prefix && input.front().is_some_and(starts_cross) {
+                        break;
+                    }
                     run.push(input.pop_front().unwrap());
                 }
                 loop {
@@ -182,7 +196,7 @@ impl TileCompiler {
         let mut dict_prefix = None;
         let mut external = Vec::new();
         let mut row_number_regs = Vec::new();
-        let mut probes = Vec::new();
+        let mut probes = Vec::<ProbePlan>::new();
         let mut tables = Vec::new();
         let mut single = None;
         let mut may_compress = false;
@@ -204,7 +218,7 @@ impl TileCompiler {
                 | StreamStep::CandidateJoin(_)
                     if ProbePlan::eligible(op) =>
                 {
-                    let plan = ProbePlan::lower(
+                    let mut plan = ProbePlan::lower(
                         step,
                         op,
                         &mut lowerer,
@@ -216,9 +230,23 @@ impl TileCompiler {
                     if start < end {
                         block.insts.push(TileInst::Evaluate { start, end });
                     }
-                    block.insts.push(TileInst::Probe {
-                        index: probes.len(),
-                    });
+                    let index = probes.len();
+                    if let Some(edge) = &mut plan.expand {
+                        // Retain the entry handles used by cold diagnostic
+                        // replay as well as live expression results.
+                        for prev in &probes {
+                            if prev.keeps_build(steps)
+                                && let Some(reg) = prev.slot
+                            {
+                                edge.carried.push(reg);
+                            }
+                        }
+                        edge.carried.extend(row_number_regs.iter().copied());
+                        external.extend(edge.carried.iter().map(|&reg| (end, reg)));
+                        block.insts.push(TileInst::ExpandMultiJoin { index });
+                    } else {
+                        block.insts.push(TileInst::Probe { index });
+                    }
                     block.insts.push(TileInst::CountActive { step });
                     probes.push(plan);
                     may_compress = true;
@@ -272,7 +300,9 @@ impl TileCompiler {
                     if may_compress
                         && prefix.is_none()
                         && row_number_regs.is_empty()
-                        && !probes.iter().any(|p| p.keeps_build(steps))
+                        && !probes
+                            .iter()
+                            .any(|p| p.expand.is_some() || p.keeps_build(steps))
                         && lowerer
                             .env
                             .iter()
@@ -346,6 +376,7 @@ impl TileCompiler {
                 outputs.push((table_id, slot));
             }
         }
+        external.extend(row_number_regs.iter().map(|&r| (lowerer.insts_len(), r)));
         let mut projection = match single {
             Some(projection) => projection,
             None => LaneProjection::from_chain(lowerer, &schema)?,
@@ -363,13 +394,15 @@ impl TileCompiler {
             .map(|(table, slot)| (table, allocation.map[slot.0 as usize]))
             .collect();
         let mut numbers = row_number_regs.iter();
+        let mut number_slots = Vec::new();
         for inst in prefix
             .iter_mut()
             .chain(std::iter::once(&mut block))
             .flat_map(|b| &mut b.insts)
         {
-            if let TileInst::AssignRowNumber { dst, .. } = inst {
+            if let TileInst::AssignRowNumber { step, dst } = inst {
                 *dst = allocation.map[numbers.next()?.0 as usize];
+                number_slots.push((*step, *dst));
             }
         }
         let (entry, compress) = match prefix {
@@ -386,6 +419,11 @@ impl TileCompiler {
         };
         Some(TileProgram {
             entry,
+            number_slots,
+            output_cap: probes
+                .iter()
+                .rev()
+                .find_map(|p| p.expand.as_ref().map(|edge| edge.batch_size)),
             probes,
             tables,
             build_outputs,

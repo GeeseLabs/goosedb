@@ -273,7 +273,13 @@ pub(crate) fn emit_unmatched_right_rows<'a>(
     for (idx, stage) in steps.iter().enumerate() {
         let outer = match stage {
             StreamStep::Tile(program) => program.outer_tails().collect::<Vec<_>>(),
-            StreamStep::HashJoinProbe { .. } => vec![(stage, None)],
+            // Non-range right-semi probes publish their first visits
+            // immediately even when the source schema arrived late.
+            StreamStep::HashJoinProbe { table, .. }
+                if table.range.is_some() || table.join_type != goose_ir::JoinType::RightSemi =>
+            {
+                vec![(stage, None)]
+            }
             _ => continue,
         };
         for (step, suffix) in outer {
@@ -293,6 +299,16 @@ pub(crate) fn emit_unmatched_right_rows<'a>(
             let tail = &steps[idx + 1..];
             let feed = |batch, scratches: &mut [JoinProbeScratch], sink: &mut DriverSink<'a>| {
                 let batch = if let Some(program) = suffix {
+                    if program.expands() {
+                        return program.feed(batch, None, &|| ctx.check_cancelled(), |out| {
+                            apply_steps_and_feed(out, tail, scratches, sink, ctx)?;
+                            Ok(if crate::engine::steps::pipeline_limit_exhausted(tail) {
+                                std::ops::ControlFlow::Break(())
+                            } else {
+                                std::ops::ControlFlow::Continue(())
+                            })
+                        });
+                    }
                     let Some(out) = program.process(batch, &|| ctx.check_cancelled())? else {
                         return Ok(());
                     };

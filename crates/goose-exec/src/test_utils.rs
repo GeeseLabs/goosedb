@@ -1287,6 +1287,57 @@ pub mod primitives {
         use crate::primitives::tile::TileCompiler;
         use crate::primitives::tile::TileProgram;
 
+        impl crate::operators::hash_join::HashJoinTable {
+            /// Drive the actual fanout connector with an explicit pair range.
+            pub fn probe_cross_range(
+                self: &Arc<Self>,
+                batch: &RowVector,
+                spec: &crate::operators::hash_join::ProbeSpec<'_>,
+                pairs: std::ops::Range<usize>,
+                stop: impl Fn() -> bool,
+                mut emit: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
+            ) -> exn::Result<(), ExecError> {
+                if pairs.is_empty() || stop() {
+                    return Ok(());
+                }
+                let step = StreamStep::HashJoinProbe {
+                    table: self.clone(),
+                    probe_keys: spec.probe_keys.to_vec().into(),
+                    residual_filter: spec.residual_filter.cloned(),
+                    probe_schema: batch.schema.as_ref().clone(),
+                    output_schema: spec.output_schema.clone(),
+                    output_projection: spec.output_projection.cloned(),
+                    batch_size: spec.batch_size,
+                    early_stop: false,
+                    name: "Cross".to_owned(),
+                    right_profile: ExecutionProfileNode {
+                        kind: crate::ProfileOperatorKind::Values,
+                        operator: "Values".to_owned(),
+                        rf_meta: Default::default(),
+                        metrics: Default::default(),
+                        children: vec![],
+                    },
+                };
+                let program =
+                    TileCompiler::compile(batch.schema.clone(), vec![step], self.host.clone())
+                        .map_err(|_| ExecError::type_mismatch("Invalid cross product"))?;
+                let check = || {
+                    if stop() {
+                        exn::bail!(ExecError::cancelled("Cancelled while expanding candidates"));
+                    }
+                    Ok(())
+                };
+                program.feed(batch.clone(), Some(pairs), &check, |out| {
+                    emit(out)?;
+                    Ok(if stop() {
+                        std::ops::ControlFlow::Break(())
+                    } else {
+                        std::ops::ControlFlow::Continue(())
+                    })
+                })
+            }
+        }
+
         pub enum ChainStep {
             Filter { op: FilterOp, name: String },
             Project { op: ProjectOp, name: String },

@@ -26,33 +26,7 @@ use goose_vector::Vector;
 use crate::error::ExecError;
 use crate::operators::hash_join::HashJoinTable;
 use crate::operators::hash_join::NULL_ROW_SENTINEL;
-use crate::operators::hash_join::tuple_store::TupleContainer;
 use crate::pool::MorselThreadPool;
-
-pub(crate) enum BuildPayload<'a> {
-    Columnar(&'a RowVector),
-    Tuple(&'a TupleContainer),
-}
-
-impl HashJoinTable {
-    #[inline]
-    pub(crate) fn build_payload(&self) -> BuildPayload<'_> {
-        match &self.tuple_store {
-            Some(tc) => BuildPayload::Tuple(tc),
-            None => BuildPayload::Columnar(&self.build_batch),
-        }
-    }
-}
-
-pub(crate) struct AssembleSpec<'a> {
-    pub(crate) probe_is_identity: bool,
-    pub(crate) build_schema: &'a Schema,
-    pub(crate) output_schema: &'a Arc<Schema>,
-    pub(crate) left_only: bool,
-    pub(crate) can_have_null_build: bool,
-    pub(crate) output_projection: Option<&'a (Vec<usize>, Vec<usize>)>,
-    pub(crate) right_col_map: Option<&'a [usize]>,
-}
 
 #[inline]
 fn take_vector(v: &Vector, rows: &[u32], share_slabs: bool) -> Vector {
@@ -88,103 +62,6 @@ pub(crate) fn projected_batch(
         }
     }
     RowVector::new_with_rows(Arc::clone(schema), columns, rows).map_err(ExecError::from_vector)
-}
-
-pub(crate) fn assemble_join_batch(
-    probe: &RowVector,
-    build: BuildPayload<'_>,
-    probe_indices: &[u32],
-    build_indices: &[u32],
-    spec: &AssembleSpec<'_>,
-) -> exn::Result<RowVector, ExecError> {
-    let n = if spec.probe_is_identity {
-        probe.num_rows
-    } else {
-        probe_indices.len()
-    };
-    // Streaming join batches (n >= 128) share build/probe UTF-8 string slabs and Variant arenas
-    // without per-batch repacking; retaining operators call `RowVector::compact()` to repack.
-    let share_slabs = n >= 128;
-    let right_map = spec.output_projection.and(spec.right_col_map);
-    match build {
-        BuildPayload::Columnar(build_rv) => {
-            let gather = (!spec.left_only
-                && spec.can_have_null_build
-                && build_indices.contains(&NULL_ROW_SENTINEL))
-            .then(|| NullableGather::new(build_indices));
-            projected_batch(
-                spec.output_schema,
-                n,
-                spec.output_projection,
-                probe.columns.len(),
-                (!spec.left_only).then_some(build_rv.columns.len()),
-                |i| {
-                    let c = &probe.columns[i];
-                    if spec.probe_is_identity {
-                        c.clone()
-                    } else {
-                        take_vector(c, probe_indices, share_slabs)
-                    }
-                },
-                |i| {
-                    let slot = right_map.map_or(i, |map| map[i]);
-                    let c = &build_rv.columns[slot];
-                    match &gather {
-                        Some(g) => g.take_with_sharing(
-                            c,
-                            &spec.build_schema.field(slot).data_type,
-                            share_slabs,
-                        ),
-                        None => take_vector(c, build_indices, share_slabs),
-                    }
-                },
-            )
-        }
-        BuildPayload::Tuple(tc) => {
-            let mut columns = Vec::with_capacity(spec.output_schema.len());
-            let mut gather_left = |i: usize| {
-                let c = &probe.columns[i];
-                if spec.probe_is_identity {
-                    c.clone()
-                } else {
-                    take_vector(c, probe_indices, share_slabs)
-                }
-            };
-            let right_slots: Vec<usize> = match spec.output_projection {
-                Some((l, r)) => {
-                    columns.extend(l.iter().copied().map(&mut gather_left));
-                    if spec.left_only {
-                        Vec::new()
-                    } else {
-                        r.iter()
-                            .copied()
-                            .map(|i| right_map.map_or(i, |map| map[i]))
-                            .collect()
-                    }
-                }
-                None => {
-                    columns.extend((0..probe.columns.len()).map(&mut gather_left));
-                    if spec.left_only {
-                        Vec::new()
-                    } else {
-                        (0..tc.layout.kinds.len()).collect()
-                    }
-                }
-            };
-            if !right_slots.is_empty() {
-                let has_null_sentinel =
-                    spec.can_have_null_build && build_indices.contains(&NULL_ROW_SENTINEL);
-                columns.extend(tc.gather_columns(
-                    &right_slots,
-                    build_indices,
-                    has_null_sentinel,
-                    share_slabs,
-                )?);
-            }
-            RowVector::new_with_rows(Arc::clone(spec.output_schema), columns, n)
-                .map_err(ExecError::from_vector)
-        }
-    }
 }
 
 struct NullableGather {
@@ -298,12 +175,31 @@ impl HashJoinTable {
             .right_col_map
             .as_deref()
             .map_or(original_col, |m| m[original_col]);
-        let share = rows.len() >= 128;
+        self.gather_physical(slot, rows, rows.len() >= 128)
+    }
+
+    /// Physical fields are already mapped during tile lowering or when
+    /// selecting the inputs to a partition replay predicate.
+    pub(crate) fn gather_field(
+        &self,
+        field: usize,
+        rows: &[u32],
+    ) -> exn::Result<Vector, ExecError> {
+        self.gather_physical(field, rows, true)
+    }
+
+    pub(super) fn gather_physical(
+        &self,
+        slot: usize,
+        rows: &[u32],
+        share: bool,
+    ) -> exn::Result<Vector, ExecError> {
+        let nullable = rows.contains(&NULL_ROW_SENTINEL);
         if let Some(tc) = &self.tuple_store {
-            return tc.gather_column(slot, rows, rows.contains(&NULL_ROW_SENTINEL), share);
+            return tc.gather_column(slot, rows, nullable, share);
         }
         let col = &self.build_batch.columns[slot];
-        Ok(if rows.contains(&NULL_ROW_SENTINEL) {
+        Ok(if nullable {
             NullableGather::new(rows).take_with_sharing(
                 col,
                 &self.build_batch.schema.field(slot).data_type,

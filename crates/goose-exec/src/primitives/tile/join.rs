@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Stage-specific non-expanding probes. The build is immutable at this
+//! Lower stage-specific probes and connector boundaries. The build is immutable at this
 //! point, including its duplicate proof, column pruning and key layout.
 
 use std::ops::Range;
@@ -41,11 +41,15 @@ use crate::primitives::lane_ir::lower::EnvSlot;
 pub(super) enum ProbeKey {
     Empty,
     Singleton,
+    Cross(usize),
     /// Direct or salted single integer.
     Word(Reg),
     ProbeBitset64(Reg),
     /// Preserve packed and generic key domains prepared at morsel entry.
     Columns(Box<[usize]>),
+    /// A computed composite or non-integer key at the start of a stage.
+    /// Only the entry morsel may be bound ahead of mask-changing steps.
+    Evaluated,
     Candidate(Reg, Reg),
     NonNull(Reg),
     Pass,
@@ -123,6 +127,15 @@ pub(super) struct ProbePlan {
     pub residual: Range<usize>,
     pub slot: Option<Reg>,
     pub dictionary_column: Option<usize>,
+    pub expand: Option<ExpandMultiJoin>,
+}
+
+/// The output side has a new lane domain. Keep register values that
+/// cannot be recovered by an indexed source or tuple load.
+#[derive(Debug)]
+pub(super) struct ExpandMultiJoin {
+    pub carried: Vec<Reg>,
+    pub batch_size: usize,
 }
 
 impl ProbePlan {
@@ -135,24 +148,19 @@ impl ProbePlan {
 
     pub fn eligible(step: &StreamStep) -> bool {
         match step {
-            StreamStep::HashJoinProbe {
-                table,
-                residual_filter,
-                ..
-            } => {
+            StreamStep::HashJoinProbe { table, .. } => {
                 table.range.is_none()
-                    && match table.join_type {
-                        JoinType::LeftSemi | JoinType::LeftAnti => {
-                            residual_filter.is_none() || !table.has_duplicate_keys
-                        }
-                        JoinType::Inner
-                        | JoinType::Cross
-                        | JoinType::Right
-                        | JoinType::Full
-                        | JoinType::Left
-                        | JoinType::RightSemi => !table.has_duplicate_keys,
-                        _ => false,
-                    }
+                    && matches!(
+                        table.join_type,
+                        JoinType::LeftSemi
+                            | JoinType::LeftAnti
+                            | JoinType::RightSemi
+                            | JoinType::Inner
+                            | JoinType::Left
+                            | JoinType::Right
+                            | JoinType::Full
+                            | JoinType::Cross
+                    )
             }
             StreamStep::NotIn(_)
             | StreamStep::CandidateJoin(_)
@@ -170,12 +178,14 @@ impl ProbePlan {
         external: &mut Vec<(usize, Reg)>,
     ) -> Option<Self> {
         let mut slot = None;
+        let mut expand = None;
         let mut dictionary_column = None;
         let start;
         let mut key = match op {
             StreamStep::HashJoinProbe {
                 table,
                 probe_keys,
+                batch_size,
                 output_schema,
                 output_projection,
                 residual_filter,
@@ -184,10 +194,15 @@ impl ProbePlan {
                 let table_id = u16::try_from(tables.len()).ok()?;
                 tables.push(Arc::clone(table));
                 let key = if probe_keys.is_empty() {
-                    if table.build_batch.num_rows == 0 {
-                        ProbeKey::Empty
-                    } else {
-                        ProbeKey::Singleton
+                    match table.build_batch.num_rows {
+                        0 => ProbeKey::Empty,
+                        1 => ProbeKey::Singleton,
+                        _ if matches!(table.join_type, JoinType::LeftSemi | JoinType::LeftAnti)
+                            && residual_filter.is_none() =>
+                        {
+                            ProbeKey::Singleton
+                        }
+                        n => ProbeKey::Cross(n),
                     }
                 } else if let Some(index) = table.index.as_ref() {
                     if let [
@@ -203,17 +218,50 @@ impl ProbePlan {
                     {
                         dictionary_column = Some(*base_slot);
                     }
-                    ProbeKey::lower(
+                    match ProbeKey::lower(
                         probe_keys,
                         schema,
                         lowerer,
                         index,
                         table.fast_paths.enabled(FastPath::JoinDirectProbe),
-                    )?
+                    ) {
+                        Some(key) => key,
+                        None if step == 0 => {
+                            // Discard any partial lowering. A fallible key must
+                            // be evaluated by exactly one of the two binders.
+                            *lowerer = LaneLowerer::from_schema(schema.clone()).with_host_calls();
+                            dictionary_column = None;
+                            ProbeKey::Evaluated
+                        }
+                        None => return None,
+                    }
                 } else {
                     ProbeKey::Empty
                 };
                 start = lowerer.insts_len();
+                if matches!(key, ProbeKey::Cross(_))
+                    || (table.has_duplicate_keys
+                        && !matches!(key, ProbeKey::Empty | ProbeKey::Singleton)
+                        && (residual_filter.is_some()
+                            || !matches!(table.join_type, JoinType::LeftSemi | JoinType::LeftAnti)))
+                {
+                    let mut carried = Vec::new();
+                    for binding in &lowerer.env {
+                        let reg = match binding {
+                            EnvSlot::Value(val) => val.reg,
+                            EnvSlot::Build { slot, .. } => *slot,
+                            _ => continue,
+                        };
+                        if !carried.contains(&reg) {
+                            carried.push(reg);
+                        }
+                    }
+                    expand = Some(ExpandMultiJoin {
+                        carried,
+                        batch_size: (*batch_size).max(1),
+                    });
+                    lowerer.reset_loads(false);
+                }
                 let handle = lowerer.build_slot()?;
                 slot = Some(handle);
                 let build = &table.build_batch.schema;
@@ -331,6 +379,7 @@ impl ProbePlan {
             external.extend([(start, r), (end, r)]);
         }
         Some(Self {
+            expand,
             dictionary_column,
             step,
             key,
@@ -342,6 +391,13 @@ impl ProbePlan {
     pub fn relocate(&mut self, map: &[PhysReg]) {
         let relocate = |reg: &mut Reg| *reg = map[usize::from(reg.0)].into();
         self.key.registers(relocate);
+        if let Some(edge) = &mut self.expand {
+            for reg in &mut edge.carried {
+                relocate(reg);
+            }
+            edge.carried.sort_unstable_by_key(|r| r.0);
+            edge.carried.dedup();
+        }
         if let Some(r) = &mut self.slot {
             relocate(r);
         }

@@ -27,7 +27,6 @@ use crate::engine::steps::StreamStep;
 use crate::error::ExecError;
 use crate::expr_compile::ExprCompiler;
 use crate::primitives::lane_ir::TileFrame;
-use crate::primitives::lane_ir::tile_mask_for_len;
 
 fn project(one: &RowVector, indices: Option<&[usize]>) -> Vec<Vector> {
     match indices {
@@ -42,7 +41,6 @@ impl TileProgram {
         &self,
         mut one: RowVector,
         frame: &TileFrame,
-        numbers: &[(u64, u64)],
         lane: usize,
         pc: usize,
     ) -> exn::Result<(), ExecError> {
@@ -71,15 +69,14 @@ impl TileProgram {
                     }
                 }
                 StreamStep::RowNumbers { schema, .. } => {
-                    let (first, mask) = numbers[idx];
-                    if mask & (1 << lane) == 0 {
-                        break;
-                    }
-                    let before = (mask & tile_mask_for_len(lane)).count_ones();
-                    one.columns.push(Vector::new_constant(
-                        ScalarValue::Int64((first + u64::from(before)) as i64),
-                        1,
-                    ));
+                    let (_, reg) = self
+                        .number_slots
+                        .iter()
+                        .find(|(step, _)| *step == idx)
+                        .expect("numbered step");
+                    let value = frame.lo[usize::from(reg.0)][lane] as i64;
+                    one.columns
+                        .push(Vector::new_constant(ScalarValue::Int64(value), 1));
                     one.schema = schema.clone();
                 }
                 StreamStep::NotIn(op) => {

@@ -60,6 +60,10 @@ Once the build side is ready, a hash join can tell whether a key has more than o
 
 A residual predicate is part of the join. A right or full join marks a build row as matched after the predicate accepts it, before any later filter runs. If a later filter drops that result, the final scan of unmatched build rows must still skip it. For a right semi join, only the driver that claims the first visit emits the build row.
 
+If a key can have multiple matches, a cursor tracks the current probe lane and its next build row. It walks the bucket in order, skipping candidates that fail the key comparison. A tile with at most one candidate per lane can continue directly. For larger buckets, the cursor copies the live values and row handles into a new lane domain. The join checks its residual there. For a left join it remembers whether any candidate matched, so a mismatch spanning several tiles still produces exactly one null-extended row.
+
+The driver forwards a full output batch while the cursor still owns the input. It then resumes at the next pair, or stops if the consumer is finished. It checks for cancellation even if every candidate fails the residual. Parallel cross joins use disjoint intervals of the pair sequence and the same cursor.
+
 A limit upstream of a projection removes excess rows before a fallible expression runs. If a calculation fails, the driver uses the operands in the current tile or the failing row's original position to recover the SQL error. To check an operator boundary, set `ExecutionConfig::max_fused_steps` to `1`. Each step then produces a separate batch using the same expression kernels.
 
 In `SELECT (x + y) * 2, (x + y) + 3`, the sum can stay in one register. Adding `x + y` to the output requires a full column for the sum. The `lane_ir` benchmarks exercise both projections with identical input data so you can measure the cost of that column.
