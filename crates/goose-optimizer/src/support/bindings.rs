@@ -423,19 +423,6 @@ pub fn substitute_by_id(expr: Expr, replacements: &HashMap<ColumnId, Expr>) -> E
     substitute_columns(expr, |c| replacements.get(&column_id(c)?).cloned()).data
 }
 
-// The IR crate is built as a dependency in optimizer tests. Count full
-// schema scans at their width and indexed probes at unit cost here too.
-#[cfg(feature = "test-utils")]
-std::thread_local! {
-    pub static TEST_SLOT_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub static TEST_REPLAY_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-pub(crate) fn count_slot_fields(_n: usize) {
-    #[cfg(feature = "test-utils")]
-    TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + _n);
-}
-
 /// Equal layouts replay directly. All other consumers share the same first-match
 /// producer index when checking that a retained key stays at its position.
 pub(crate) struct Replay<'a> {
@@ -456,12 +443,8 @@ impl<'a> Replay<'a> {
     }
 
     pub(crate) fn index(&self) -> &SchemaSlotIndex<'a> {
-        self.index.get_or_init(|| {
-            count_slot_fields(self.producer.len());
-            #[cfg(feature = "test-utils")]
-            TEST_REPLAY_FIELDS.set(TEST_REPLAY_FIELDS.get() + self.producer.len());
-            SchemaSlotIndex::new(self.producer)
-        })
+        self.index
+            .get_or_init(|| SchemaSlotIndex::new(self.producer))
     }
 
     pub(crate) fn matches<'b>(&'b self, consumer: &'b Schema) -> impl Fn(usize) -> bool + 'b {
@@ -470,8 +453,6 @@ impl<'a> Replay<'a> {
         move |i| {
             i < producer.len()
                 && index.is_none_or(|index| {
-                    #[cfg(feature = "test-utils")]
-                    TEST_REPLAY_FIELDS.set(TEST_REPLAY_FIELDS.get() + 1);
                     if producer.len() != consumer.len() {
                         return false;
                     }
@@ -492,7 +473,6 @@ impl<'a> Replay<'a> {
 }
 
 pub fn slot(e: &Expr, schema: &Schema) -> Option<usize> {
-    count_slot_fields(schema.len());
     goose_ir::properties::column_slot(e, schema)
 }
 
@@ -503,7 +483,6 @@ pub(crate) fn column_at(schema: &Schema, i: usize) -> Option<Expr> {
 }
 
 pub(crate) fn resolved_col_ref(schema: &Schema, i: usize) -> Option<Expr> {
-    count_slot_fields(schema.len());
     goose_ir::properties::resolved_col_ref(schema, i)
 }
 
@@ -540,7 +519,7 @@ fn positional_column(s: &Schema, idx: usize, start: usize) -> Option<Expr> {
 /// Hash by structural identity, then verify cached types and literal encodings.
 /// Only resolved slots can participate in a rewrite within a schema.
 #[derive(Eq)]
-pub struct ExprKey(Expr);
+pub(crate) struct ExprKey(Expr);
 
 impl ExprKey {
     /// Preserve original names, qualifiers, cached types and literal encodings.
@@ -561,7 +540,6 @@ impl ExprKey {
             return None;
         }
         map_columns(e, |c| {
-            count_slot_fields(1);
             positional_column(index.schema(), index.unique_slot(c)?, 0)
         })
         .map(Self)
@@ -610,7 +588,6 @@ pub(crate) fn canonical_expr(e: &Expr, s: &Schema) -> Option<Expr> {
 
 fn canonical_expr_with_index(e: &Expr, index: &SchemaSlotIndex<'_>) -> Option<Expr> {
     let e = map_columns(e, |c| {
-        count_slot_fields(1);
         positional_column(index.schema(), index.unique_slot(c)?, 0)
     })?;
     canonicalize_positioned_expr(e)
@@ -638,7 +615,6 @@ fn orders_full_rows(keys: &[SortExpr], input: &Schema) -> bool {
     let mut covered = vec![false; input.len()];
     let mut remaining = input.len();
     for key in keys {
-        count_slot_fields(1);
         if let Some(i) = index.unique_slot(&key.expr)
             && !covered[i]
         {

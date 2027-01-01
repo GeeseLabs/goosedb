@@ -59,18 +59,6 @@ use crate::rules::predicate_pushdown::safety::rejected_constants;
 use crate::rules::predicate_pushdown::safety::split_mapped_conjuncts;
 use crate::rules::predicate_pushdown::safety::split_ordered;
 use crate::rules::predicate_pushdown::safety::window_exprs_non_volatile;
-#[cfg(feature = "test-utils")]
-use crate::rules::predicate_pushdown::test_counters::TEST_CROSS_INSIDE_STEPS;
-#[cfg(feature = "test-utils")]
-use crate::rules::predicate_pushdown::test_counters::TEST_PROJECT_PROPERTY_WALKS;
-#[cfg(feature = "test-utils")]
-use crate::rules::predicate_pushdown::test_counters::TEST_SCAN_FILTER_PROBES;
-#[cfg(feature = "test-utils")]
-use crate::rules::predicate_pushdown::test_counters::TEST_SINGLE_RIGHT_DERIVATIONS;
-#[cfg(feature = "test-utils")]
-use crate::rules::predicate_pushdown::test_counters::TEST_UNION_COPY_BYTES;
-#[cfg(feature = "test-utils")]
-use crate::rules::predicate_pushdown::test_counters::TEST_UNNEST_COLUMNS;
 use crate::support::bindings::ExprKey;
 use crate::support::bindings::map_columns;
 use crate::support::bindings::slot;
@@ -129,8 +117,6 @@ pub(crate) fn is_cross_side_in_join(
         if let Some(cached) = analysis.get_cross_eq(ptr, &spans) {
             break cached;
         }
-        #[cfg(feature = "test-utils")]
-        TEST_CROSS_INSIDE_STEPS.with(|c| c.set(c.get() + 1));
         visited.push((ptr, spans));
         match cur {
             LogicalPlan::Join {
@@ -312,8 +298,6 @@ pub(crate) fn push_filter_through(
                     if !matches!(e, Expr::Column { .. }) {
                         return false;
                     }
-                    #[cfg(feature = "test-utils")]
-                    TEST_UNNEST_COLUMNS.set(TEST_UNNEST_COLUMNS.get() + 1);
                     referenced = true;
                     let Some(i) = slot(e, &source) else {
                         return true;
@@ -391,8 +375,6 @@ pub(crate) fn push_filter_through(
             };
             for (branch_plan, branch) in inputs.iter_mut().zip(branches) {
                 let mapped = map_columns(&pushed, |e| branch_column(e, schema, &branch)).unwrap();
-                #[cfg(feature = "test-utils")]
-                TEST_UNION_COPY_BYTES.set(TEST_UNION_COPY_BYTES.get() + predicate_bytes(&mapped));
                 push_child_filter_tracked(branch_plan, vec![mapped], analysis);
             }
             Ok((Transformed::yes(wrap_filter(input, keep)), None))
@@ -407,11 +389,7 @@ pub(crate) fn push_filter_through(
                 });
             }
             let index = SchemaSlotIndex::new(&schema);
-            let key = |e: &Expr| {
-                #[cfg(feature = "test-utils")]
-                TEST_SCAN_FILTER_PROBES.with(|c| c.set(c.get() + 1));
-                ExprKey::with_index(e, &index)
-            };
+            let key = |e: &Expr| ExprKey::with_index(e, &index);
             let mut seen: HashSet<_> = spec.filters.iter().filter_map(key).collect();
             let mut added = false;
             let bounds = conjuncts
@@ -506,11 +484,8 @@ pub(crate) fn push_filter_through(
                     if !allow_inverse || !offset::may_invert(c, schema, exprs) {
                         return None;
                     }
-                    let props = props.get_or_insert_with(|| {
-                        #[cfg(feature = "test-utils")]
-                        TEST_PROJECT_PROPERTY_WALKS.with(|c| c.set(c.get() + 1));
-                        LogicalProperties::in_scope_mut(proj_input, scope)
-                    });
+                    let props = props
+                        .get_or_insert_with(|| LogicalProperties::in_scope_mut(proj_input, scope));
                     offset::inverse(c, schema, exprs, proj_input, props)
                 },
             );
@@ -847,8 +822,6 @@ pub(crate) fn push_filter_through(
                     ) => {
                         if join_type == JoinType::Single
                             && !*single_right_at_most_one.get_or_insert_with(|| {
-                                #[cfg(feature = "test-utils")]
-                                TEST_SINGLE_RIGHT_DERIVATIONS.with(|c| c.set(c.get() + 1));
                                 LogicalProperties::in_scope_mut(right, scope)
                                     .max_rows
                                     .is_some_and(|n| n <= 1)

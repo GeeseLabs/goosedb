@@ -30,7 +30,7 @@ mod scan;
 pub mod sharing;
 pub use scan::RowEstimate;
 pub use scan::default_filter_selectivity;
-pub use scan::literal_domain;
+pub(crate) use scan::literal_domain;
 pub use scan::scan_cardinality;
 mod range_selectivity;
 pub use bounds::disjunction_arms;
@@ -227,7 +227,7 @@ pub fn hash_table_bytes(payload: u64, rows: u64) -> u64 {
 }
 
 /// Fixed-point denominator for operator and exchange weights.
-pub const COST_SCALE_MILLI: u64 = 1_000;
+pub(crate) const COST_SCALE_MILLI: u64 = 1_000;
 
 /// Preserve nonzero work for a positive weight, even on a single byte.
 pub const fn scale_milli(bytes: u64, weight: u32) -> u64 {
@@ -346,17 +346,9 @@ pub fn effective_broadcast_threshold(
     ((u128::from(pool_cap) * SCALE_UNIT) / denom.max(SCALE_UNIT)) as u64
 }
 
-/// Additional cluster-wide CPU and memory amplification from constructing
-/// `workers` redundant hash tables for a broadcast build instead of a single
-/// hash-partitioned build (`(workers - 1)` extra copies weighted at half a wire
-/// byte per duplicated build byte).
-pub fn broadcast_build_amplification(build: u64, workers: usize) -> u64 {
-    ExchangeWeights::default().broadcast(0, build, workers)
-}
-
 /// Estimated total distributed cost of a legal broadcast, combining wire
 /// fan-out bytes (`build * (workers - 1)`) with N-copy hash-table build
-/// CPU/memory amplification ([`broadcast_build_amplification`]). Physical
+/// CPU/memory amplification. Physical
 /// planning independently checks join type, key coercion and whether a flipped
 /// build is representable.
 pub fn broadcast_exchange_cost(
@@ -588,7 +580,7 @@ pub fn estimate_group_count(input_rows: f64, key_ndvs: &[Option<u64>]) -> f64 {
 
 /// Combines per-key distinct counts with exponential backoff
 /// (`d0 * d1^0.5 * d2^0.25 ...`) capped by `cap` (a side's base row count).
-pub fn damped_composite_domain(ndvs: impl Iterator<Item = f64>, cap: f64) -> f64 {
+fn damped_composite_domain(ndvs: impl Iterator<Item = f64>, cap: f64) -> f64 {
     let cap = cap.max(1.0);
     let mut acc = 1.0_f64;
     for (idx, d) in ndvs.enumerate() {

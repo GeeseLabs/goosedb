@@ -34,7 +34,7 @@ use crate::types::Schema;
 
 /// Lower bound of the recursive CTE identifier namespace. Ordinary CTE identifiers
 /// allocated via [`crate::next_cte_id`] stay strictly below this threshold.
-pub const RECURSIVE_CTE_ID_BASE: u64 = 1 << 61;
+pub(crate) const RECURSIVE_CTE_ID_BASE: u64 = 1 << 61;
 
 /// Identifier for the recursive definition numbered `sequence`.
 ///

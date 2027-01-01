@@ -865,7 +865,7 @@ pub fn expand_schema(
     Ok(Schema::new(fields))
 }
 
-pub const DEFAULT_UNNEST_FANOUT: f64 = 4.0;
+pub(crate) const DEFAULT_UNNEST_FANOUT: f64 = 4.0;
 
 /// Validate the append-only schema and array types used by positional UNNEST.
 pub fn validate_unnest_fields(

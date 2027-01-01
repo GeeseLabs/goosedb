@@ -38,44 +38,6 @@ use crate::properties::expr_numeric_bound;
 use crate::split_conjunction_ref;
 use crate::stats::cardinality::estimate_with_evidence;
 
-#[cfg(feature = "test-utils")]
-std::thread_local! {
-    static TEST_COLUMN_BOUNDS_COMPUTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static TEST_EXACT_SLOTS_EXTRACTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static TEST_EXACT_PROPS_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static TEST_FILTER_CONJUNCTS_EXAMINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static TEST_FILTER_RANGE_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static TEST_FILTER_SCHEMA_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(feature = "test-utils")]
-pub fn reset_bounds_test_counters() {
-    TEST_COLUMN_BOUNDS_COMPUTES.with(|c| c.set(0));
-    TEST_EXACT_PROPS_NODES.with(|c| c.set(0));
-    TEST_EXACT_SLOTS_EXTRACTED.with(|c| c.set(0));
-    TEST_FILTER_CONJUNCTS_EXAMINED.with(|c| c.set(0));
-    TEST_FILTER_RANGE_WORK.with(|c| c.set(0));
-    TEST_FILTER_SCHEMA_LOADS.with(|c| c.set(0));
-}
-
-#[cfg(feature = "test-utils")]
-pub fn bounds_test_counters() -> (usize, usize, usize) {
-    (
-        TEST_COLUMN_BOUNDS_COMPUTES.with(std::cell::Cell::get),
-        TEST_EXACT_PROPS_NODES.with(std::cell::Cell::get),
-        TEST_EXACT_SLOTS_EXTRACTED.with(std::cell::Cell::get),
-    )
-}
-
-#[cfg(feature = "test-utils")]
-pub fn filter_bounds_test_counters() -> (usize, usize, usize) {
-    (
-        TEST_FILTER_CONJUNCTS_EXAMINED.with(std::cell::Cell::get),
-        TEST_FILTER_RANGE_WORK.with(std::cell::Cell::get),
-        TEST_FILTER_SCHEMA_LOADS.with(std::cell::Cell::get),
-    )
-}
-
 pub type IntBound = (i128, i128);
 
 /// Bounds enclose non-null values only. Caches misses as well as proofs, and
@@ -161,8 +123,6 @@ fn filter_slot_restriction(
         .filter_bounds
         .entry(plan_ptr)
         .or_insert_with(|| {
-            #[cfg(feature = "test-utils")]
-            TEST_FILTER_SCHEMA_LOADS.with(|c| c.set(c.get() + 1));
             let schema_cow = input.schema_ref();
             let schema = schema_cow.as_ref();
             let mut terms = Vec::new();
@@ -185,8 +145,6 @@ fn filter_slot_restriction(
                 (terms.len() > 8 && schema.len() > 16).then(|| SchemaSlotIndex::new(schema));
             let mut slot_hulls: HashMap<usize, IntBound> = HashMap::new();
             for term in terms {
-                #[cfg(feature = "test-utils")]
-                TEST_FILTER_CONJUNCTS_EXAMINED.with(|c| c.set(c.get() + 1));
                 let resolved = if let Some(idx) = &fast_index {
                     let Some(col_slot) = single_slot(term, |e| idx.unique_slot(e)) else {
                         continue;
@@ -203,8 +161,6 @@ fn filter_slot_restriction(
                 let Some((col_slot, domain)) = resolved else {
                     continue;
                 };
-                #[cfg(feature = "test-utils")]
-                TEST_FILTER_RANGE_WORK.with(|c| c.set(c.get() + 1));
                 if let Some(NumericBound::Integer(lo, hi)) = domain.to_numeric_bound() {
                     slot_hulls
                         .entry(col_slot)
@@ -252,13 +208,6 @@ pub fn column_bounds(
     if let Some(&cached) = bucket.get(&index) {
         return cached;
     }
-    #[cfg(feature = "test-utils")]
-    {
-        TEST_COLUMN_BOUNDS_COMPUTES.with(|c| c.set(c.get() + 1));
-        if bucket.is_empty() {
-            TEST_EXACT_PROPS_NODES.with(|c| c.set(c.get() + 1));
-        }
-    }
     bucket.insert(index, None);
     let result =
         exact_column_bound(plan, index, definitions, stats, cache).filter(|(lo, hi)| lo <= hi);
@@ -302,8 +251,6 @@ fn exact_column_bound(
     stats: Option<&dyn StatisticsProvider>,
     cache: &mut BoundsCache,
 ) -> Option<IntBound> {
-    #[cfg(feature = "test-utils")]
-    TEST_EXACT_SLOTS_EXTRACTED.with(|c| c.set(c.get() + 1));
     let child = |input: &LogicalPlan, i, cache: &mut BoundsCache| {
         column_bounds(input, i, definitions, stats, cache)
     };

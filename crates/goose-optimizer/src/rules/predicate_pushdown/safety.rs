@@ -34,14 +34,6 @@ use goose_ir::variant::VariantRef;
 
 use crate::rules::predicate_pushdown::PartitionKeys;
 use crate::rules::predicate_pushdown::factor::factor_predicate;
-#[cfg(feature = "test-utils")]
-use crate::rules::predicate_pushdown::test_counters::TEST_MAPPED_PARTS;
-#[cfg(feature = "test-utils")]
-use crate::rules::predicate_pushdown::test_counters::TEST_PARTITION_KEY_NODES;
-#[cfg(feature = "test-utils")]
-use crate::rules::predicate_pushdown::test_counters::TEST_PARTITION_PROBES;
-#[cfg(feature = "test-utils")]
-use crate::rules::predicate_pushdown::test_counters::TEST_SUBSTITUTED_BYTES;
 use crate::support::bindings::ExprKey;
 use crate::support::bindings::column_id;
 use crate::support::bindings::expr_has_subquery_or_outer;
@@ -191,8 +183,6 @@ fn map_with_budget<'a>(
     if stopped {
         return None;
     }
-    #[cfg(feature = "test-utils")]
-    TEST_SUBSTITUTED_BYTES.set(TEST_SUBSTITUTED_BYTES.get() + bytes);
     let mapped = map_columns(predicate, |e| replacement(e).cloned())?;
     *budget -= nodes;
     *max_bytes -= bytes;
@@ -362,8 +352,6 @@ pub(crate) fn split_mapped_conjuncts(
     let mut deduped = Vec::with_capacity(push.len());
     for expr in push {
         for part in split_conjunction(expr) {
-            #[cfg(feature = "test-utils")]
-            TEST_MAPPED_PARTS.with(|c| c.set(c.get() + 1));
             if !expr_is_infallible(&part, Some(&input_schema))
                 || ExprKey::with_index(&part, &input).is_none_or(|key| seen.insert(key))
             {
@@ -744,23 +732,18 @@ pub(crate) fn partition_filter(
     let check = goose_ir::transform_expr_down_infallible(c.clone(), &mut |e| {
         let size = sizes.get(cursor).copied().unwrap_or(1);
         cursor += 1;
-        #[cfg(feature = "test-utils")]
-        TEST_PARTITION_PROBES.set(TEST_PARTITION_PROBES.get() + 1);
         let matched = if column_id(&e).is_some() {
             slot(&e, child_schema)
                 .is_some_and(|i| partitions.iter().all(|keys| keys.columns.contains(&i)))
         } else if !sizes.is_empty() && !matches!(&e, Expr::Literal(_)) {
             let nodes = size;
             let shape = (std::mem::discriminant(&e), nodes);
-            partitions.iter().all(|keys| keys.shapes.contains(&shape)) && {
-                #[cfg(feature = "test-utils")]
-                TEST_PARTITION_KEY_NODES.set(TEST_PARTITION_KEY_NODES.get() + nodes);
-                ExprKey::new(&e, child_schema).is_some_and(|key| {
+            partitions.iter().all(|keys| keys.shapes.contains(&shape))
+                && ExprKey::new(&e, child_schema).is_some_and(|key| {
                     partitions
                         .iter()
                         .all(|keys| keys.expressions.contains(&key))
                 })
-            }
         } else {
             false
         };

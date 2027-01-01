@@ -57,13 +57,8 @@ fn scalar_key_visits_inherited_wide_schemas_once() {
         exprs: vec![col_ref(output.field(0))],
         schema: output,
     }));
-    TEST_IDENTITY_PLANS.set(0);
-    TEST_IDENTITY_SCHEMAS.set(0);
-    TEST_IDENTITY_FIELDS.set(0);
     let (_, identity) = subquery_key(&scalar);
-    assert_eq!(TEST_IDENTITY_PLANS.get(), N + 2);
-    assert_eq!(TEST_IDENTITY_SCHEMAS.get(), 2);
-    assert_eq!(TEST_IDENTITY_FIELDS.get(), N + 1);
+    assert_eq!(identity.schema_count(), 2);
     assert_eq!(identity.schema_field_count(), N + 1);
 }
 

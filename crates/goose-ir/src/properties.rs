@@ -41,23 +41,15 @@ pub use derive::evaluation_is_infallible;
 pub use enforced::EnforcedFacts;
 pub use fd::FunctionalDep;
 pub use fd::FunctionalDepSet;
-pub use fd::MAX_FUNCTIONAL_DEPS;
+pub(crate) use fd::MAX_FUNCTIONAL_DEPS;
 pub use plan_bounds::BoundLookup;
 pub use plan_bounds::BoundsCache;
 pub use plan_bounds::IntBound;
-#[cfg(feature = "test-utils")]
-pub use plan_bounds::bounds_test_counters;
 pub use plan_bounds::column_bounds;
 pub use plan_bounds::expr_bounds;
-#[cfg(feature = "test-utils")]
-pub use plan_bounds::filter_bounds_test_counters;
 pub use plan_bounds::is_bounded_int_equality;
-#[cfg(feature = "test-utils")]
-pub use plan_bounds::reset_bounds_test_counters;
 pub use slot::OrderKey;
 pub use slot::SchemaSlotIndex;
-#[cfg(feature = "test-utils")]
-pub use slot::TEST_SLOT_FIELDS;
 pub use slot::column_slot;
 pub use slot::cte_replay_slots;
 pub use slot::equal_key_slots;
@@ -69,8 +61,6 @@ pub use slot::physical_cte_replay_slots;
 pub use slot::projected_slots;
 pub use slot::resolved_col_ref;
 pub use slot::singleton_aggregate_expr;
-#[cfg(feature = "test-utils")]
-use test_utils::TEST_EQUIVALENCE_PROBES;
 
 use crate::BinaryOp;
 use crate::DataType;
@@ -196,11 +186,7 @@ impl LogicalProperties {
     pub fn equivalence_class(&self, slot: usize) -> Option<&[usize]> {
         self.equivalences
             .iter()
-            .find(|c| {
-                #[cfg(feature = "test-utils")]
-                TEST_EQUIVALENCE_PROBES.set(TEST_EQUIVALENCE_PROBES.get() + 1);
-                c.binary_search(&slot).is_ok()
-            })
+            .find(|c| c.binary_search(&slot).is_ok())
             .map(Vec::as_slice)
     }
 
@@ -381,8 +367,6 @@ impl LogicalProperties {
             .iter()
             .flat_map(|class| class.iter().map(|&i| (i, class[0])))
             .collect();
-        #[cfg(feature = "test-utils")]
-        TEST_EQUIVALENCE_PROBES.set(TEST_EQUIVALENCE_PROBES.get() + representatives.len());
         let mut classes = BTreeMap::<usize, Vec<usize>>::new();
         let mut first_output_slot = vec![None; input.len()];
         let mut computed_exprs: Vec<(usize, &Expr)> = Vec::new();
@@ -424,8 +408,6 @@ impl LogicalProperties {
                     && let Some(src) = direct_src
                     && input.field(src).data_type == f.data_type
                 {
-                    #[cfg(feature = "test-utils")]
-                    TEST_EQUIVALENCE_PROBES.set(TEST_EQUIVALENCE_PROBES.get() + 1);
                     let key = representatives.get(&src).copied().unwrap_or(src);
                     classes.entry(key).or_default().push(i);
                 }
@@ -622,11 +604,6 @@ pub mod test_utils {
     use crate::properties::NumericBound;
     use crate::properties::Schema;
     use crate::properties::bounds;
-
-    std::thread_local! {
-        pub static TEST_EQUIVALENCE_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_DERIVE_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
 
     pub fn project(
         props: &LogicalProperties,

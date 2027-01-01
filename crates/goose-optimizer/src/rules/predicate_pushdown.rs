@@ -795,28 +795,3 @@ pub(crate) mod types {
 pub(crate) use types::JoinColumns;
 pub(crate) use types::JoinSide;
 pub(crate) use types::PartitionKeys;
-
-#[cfg(feature = "test-utils")]
-pub(crate) mod test_counters {
-    std::thread_local! {
-        pub static TEST_CTE_COLLECT_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_CTE_DEDUP_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_CTE_REBOUND_COLUMNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_CTE_SITE_INTERVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_JOIN_OUTPUT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_SUBSTITUTED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_UNION_COPY_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_MAPPED_PARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_PARTITION_KEY_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_PARTITION_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_UNNEST_COLUMNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_FACTOR_EXPR_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_FACTOR_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_SCAN_FILTER_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_PUSH_IMPLIED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_IMPLIED_PUSHDOWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_SINGLE_RIGHT_DERIVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_CROSS_INSIDE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_PROJECT_PROPERTY_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-}

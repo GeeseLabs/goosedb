@@ -46,31 +46,17 @@ use crate::support::bindings::map_columns;
 use crate::support::bindings::resolved_col_ref;
 use crate::support::bindings::slot;
 
-#[cfg(feature = "test-utils")]
-pub(crate) mod test_counters {
-    std::thread_local! {
-        pub static TEST_UNION_BRANCH_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_KNOWN_INTERVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_KEY_INTERVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_DIRECT_CONST_INTERVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-}
-#[cfg(feature = "test-utils")]
-use test_counters::TEST_KNOWN_INTERVALS;
-
 pub struct EquivalencePropagation;
 
 // Keep narrow gaps for propagation without growing a list of disjoint
 // intervals for each exclusion. Exact point exclusions are tracked separately.
-pub(crate) const MAX_PROP_DOMAIN_RANGES: usize = 16;
+const MAX_PROP_DOMAIN_RANGES: usize = 16;
 
 pub(crate) fn compact(d: ProvenDomain) -> ProvenDomain {
     widen_domain(d, MAX_PROP_DOMAIN_RANGES)
 }
 
 pub(crate) fn tighten_known(old: &mut ProvenDomain, d: &ProvenDomain) {
-    #[cfg(feature = "test-utils")]
-    TEST_KNOWN_INTERVALS.with(|c| c.set(c.get() + old.ranges().len() + d.ranges().len()));
     *old = compact(old.intersect(d));
 }
 

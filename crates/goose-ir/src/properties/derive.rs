@@ -38,8 +38,6 @@ use crate::properties::expression_constant;
 use crate::properties::is_substitutable_eq_type;
 use crate::properties::multiplicity;
 use crate::properties::projected_slots;
-#[cfg(feature = "test-utils")]
-use crate::properties::test_utils::TEST_DERIVE_NODES;
 
 impl LogicalProperties {
     pub fn derive(plan: &LogicalPlan) -> Self {
@@ -96,8 +94,6 @@ impl LogicalProperties {
         visiting: &mut HashSet<u64>,
         shadow_depth: usize,
     ) -> Self {
-        #[cfg(feature = "test-utils")]
-        TEST_DERIVE_NODES.set(TEST_DERIVE_NODES.get() + 1);
         match plan {
             LogicalPlan::CteRef { id, schema } => {
                 if let Some(p) = scoped.get(id) {

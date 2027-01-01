@@ -40,19 +40,11 @@ use crate::rules::predicate_pushdown::PushArgs;
 use crate::rules::predicate_pushdown::PushCtx;
 use crate::rules::predicate_pushdown::push_in_scope;
 use crate::rules::predicate_pushdown::safety::normalize_predicate;
-#[cfg(feature = "test-utils")]
-use crate::rules::predicate_pushdown::test_counters::TEST_IMPLIED_PUSHDOWNS;
-#[cfg(feature = "test-utils")]
-use crate::rules::predicate_pushdown::test_counters::TEST_JOIN_OUTPUT_LOOKUPS;
-#[cfg(feature = "test-utils")]
-use crate::rules::predicate_pushdown::test_counters::TEST_PUSH_IMPLIED_CALLS;
 use crate::support::bindings::slot;
 
 // Normalize the implied filter through the child before testing for change.
 // Existing scan predicates and stacked filters deduplicate after alias substitution.
 pub(crate) fn push_implied(child: &mut LogicalPlan, predicate: Expr) -> Result<bool, IrError> {
-    #[cfg(feature = "test-utils")]
-    TEST_PUSH_IMPLIED_CALLS.with(|c| c.set(c.get() + 1));
     push_implied_in(child, predicate, None, None)
 }
 
@@ -80,8 +72,6 @@ pub(crate) fn push_implied_in(
     {
         return Ok(false);
     }
-    #[cfg(feature = "test-utils")]
-    TEST_IMPLIED_PUSHDOWNS.with(|c| c.set(c.get() + 1));
     let filter = LogicalPlan::Filter {
         input: Box::new(child.clone()),
         predicate,
@@ -227,8 +217,6 @@ impl<'a> JoinColumns<'a> {
                 && let Some(fast) = &self.fast_ids
             {
                 if let Some((_, width)) = self.output {
-                    #[cfg(feature = "test-utils")]
-                    TEST_JOIN_OUTPUT_LOOKUPS.with(|c| c.set(c.get() + 1));
                     match fast.get(id).copied() {
                         Some(i) if i < width => {
                             if i < left_len {
@@ -250,17 +238,15 @@ impl<'a> JoinColumns<'a> {
             }
             let merged_schema = self.merged_schema();
             let merged = slot(e, merged_schema);
-            if let Some((schema, width)) = self.output {
-                #[cfg(feature = "test-utils")]
-                TEST_JOIN_OUTPUT_LOOKUPS.with(|c| c.set(c.get() + 1));
-                if slot(e, schema).is_none_or(|i| {
+            if let Some((schema, width)) = self.output
+                && slot(e, schema).is_none_or(|i| {
                     i >= width
                         || merged != Some(i)
                         || schema.field(i).data_type != merged_schema.field(i).data_type
-                }) {
-                    unresolved = true;
-                    return true;
-                }
+                })
+            {
+                unresolved = true;
+                return true;
             }
             match merged {
                 Some(i) if i < left_len => {

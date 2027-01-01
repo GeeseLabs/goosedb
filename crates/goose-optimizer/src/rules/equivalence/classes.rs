@@ -44,8 +44,6 @@ use crate::rules::equivalence::implied;
 use crate::rules::equivalence::propagate::Region;
 use crate::rules::equivalence::resolved_slot;
 use crate::rules::equivalence::resolved_slot_in;
-#[cfg(feature = "test-utils")]
-use crate::rules::equivalence::test_counters::TEST_KEY_INTERVALS;
 use crate::rules::predicate_pushdown::safety::expr_is_non_volatile;
 use crate::support::bindings::ExprKey;
 use crate::support::bindings::all_conjuncts_ref;
@@ -555,11 +553,7 @@ pub(crate) fn key_constraints(
         .iter()
         .filter_map(|p| ProvenDomain::from_predicate(p, &schema).map(|(_, d)| d))
         .map(compact)
-        .reduce(|a, b| {
-            #[cfg(feature = "test-utils")]
-            TEST_KEY_INTERVALS.with(|c| c.set(c.get() + a.ranges().len() + b.ranges().len()));
-            compact(a.intersect(&b))
-        });
+        .reduce(|a, b| compact(a.intersect(&b)));
     for pred in restrictions(props, i, &schema, i) {
         if let Some((_, d)) = ProvenDomain::from_predicate(&pred, &schema)
             && !known.as_ref().is_some_and(|old| old.is_subset_of(&d))

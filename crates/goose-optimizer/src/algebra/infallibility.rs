@@ -41,12 +41,6 @@ const _: [u8; 3] = [
     MemoFactTag::EquivSafeInv as u8,
 ];
 
-#[cfg(feature = "test-utils")]
-std::thread_local! {
-    pub static TEST_CROSS_INVALIDATE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub static TEST_SAFETY_FALLBACK_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 // ---------------------------------------------------------------------------
 // 2. Subquery infallibility, properties, and per-pass pushdown cache
 // ---------------------------------------------------------------------------
@@ -583,8 +577,6 @@ impl CteBlockAnalysis {
         let ptr = std::ptr::from_ref(plan) as usize;
         self.schema_lens.remove(&ptr);
         self.bounds.forget_node(ptr);
-        #[cfg(feature = "test-utils")]
-        TEST_CROSS_INVALIDATE_STEPS.with(|c| c.set(c.get() + 1));
         self.cross_eq_cache.remove(&ptr);
         self.untouched.remove(&ptr)
     }

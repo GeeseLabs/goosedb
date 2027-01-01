@@ -16,11 +16,5 @@ pub use goose_ir::properties::BoundLookup;
 pub use goose_ir::properties::BoundsCache;
 #[cfg(feature = "test-utils")]
 pub use goose_ir::properties::IntBound;
-#[cfg(feature = "test-utils")]
-pub use goose_ir::properties::bounds_test_counters;
 pub use goose_ir::properties::column_bounds;
 pub(crate) use goose_ir::properties::expr_bounds;
-#[cfg(feature = "test-utils")]
-pub use goose_ir::properties::filter_bounds_test_counters;
-#[cfg(feature = "test-utils")]
-pub use goose_ir::properties::reset_bounds_test_counters;

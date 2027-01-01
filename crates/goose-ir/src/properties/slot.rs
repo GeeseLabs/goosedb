@@ -77,18 +77,11 @@ impl OrderKey {
     }
 }
 
-#[cfg(feature = "test-utils")]
-std::thread_local! {
-    pub static TEST_SLOT_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 /// Bind a column using its authoritative [`ColumnId`].
 pub fn column_slot(e: &Expr, schema: &Schema) -> Option<usize> {
     let Expr::Column { id, .. } = e else {
         return None;
     };
-    #[cfg(feature = "test-utils")]
-    TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + schema.len());
     schema.unique_index_of_id(*id)
 }
 
@@ -126,8 +119,6 @@ pub struct SchemaSlotIndex<'a> {
 
 impl<'a> SchemaSlotIndex<'a> {
     pub fn new(schema: &'a Schema) -> Self {
-        #[cfg(feature = "test-utils")]
-        TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + schema.len());
         Self {
             schema,
             by_id: schema.column_id_index(),
@@ -139,27 +130,19 @@ impl<'a> SchemaSlotIndex<'a> {
     }
 
     pub fn first_by_id(&self, id: ColumnId) -> Option<usize> {
-        #[cfg(feature = "test-utils")]
-        TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + 1);
         self.by_id.get(id).map(|s| s.first)
     }
 
     pub fn first_by_bound_id(&self, id: BoundColumnId) -> Option<usize> {
-        #[cfg(feature = "test-utils")]
-        TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + 1);
         self.by_id.get_bound(id).map(|s| s.first)
     }
 
     pub fn unique_by_bound_id(&self, id: BoundColumnId) -> Option<usize> {
-        #[cfg(feature = "test-utils")]
-        TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + 1);
         let slot = self.by_id.get_bound(id)?;
         slot.unique.then_some(slot.first)
     }
 
     fn lookup_id(&self, id: ColumnId) -> Option<ColumnMatch> {
-        #[cfg(feature = "test-utils")]
-        TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + 1);
         self.by_id.get(id)
     }
 
