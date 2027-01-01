@@ -29,7 +29,7 @@ fn sql_3vl_decimal_lane_ir_iejoin_and_subquery_soundness_regressions() {
         .simulation(SimRuntime::from_seed(42))
         .build();
     let _guard = sim_ctx.enter();
-    let mut session = SessionContext::new();
+    let mut session = SessionContext::new_for_host(std::sync::Arc::clone(&sim_ctx));
 
     // Verify per-rule plan invariants (`verify_each = true`) on all optimizer/binder SQL cases.
     for sql in [
@@ -587,8 +587,10 @@ fn composable_pipeline_pivot_unpivot_lateral_unnest_and_correlated_execution() {
     ];
 
     for threads in [1usize, 4usize] {
-        let mut session =
-            SessionContext::with_config(ExecutionConfig::default().with_num_drivers(threads));
+        let mut session = SessionContext::with_config_for_host(
+            ExecutionConfig::default().with_num_drivers(threads),
+            std::sync::Arc::clone(&sim_ctx),
+        );
         for ddl in setup_sql {
             session.execute_etl_sql(ddl).unwrap();
         }

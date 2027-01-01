@@ -79,13 +79,14 @@ const BATCH: usize = 256;
 // An odd stride permutes the power-of-two key domains without an RNG.
 const STRIDE: usize = 7919;
 
-fn session() -> SessionContext {
-    SessionContext::with_config(
+fn session(host: Arc<GlobalContext>) -> SessionContext {
+    SessionContext::with_config_for_host(
         ExecutionConfig::default()
             .with_num_drivers(1)
             .with_morsel_size(BATCH)
             .with_batch_size(BATCH)
             .with_disabled_fast_paths([FastPath::JoinElidedExactFilter].into_iter().collect()),
+        host,
     )
 }
 
@@ -244,7 +245,8 @@ pub struct HashJoinRegimeBench;
 
 impl HashJoinRegimeBench {
     pub fn snapshots(quick: bool) -> Vec<ExecPrimitiveSnapshot> {
-        let _host = GlobalContext::isolated().parallelism(1).build().enter();
+        let host = GlobalContext::isolated().parallelism(1).build();
+        let _host = host.enter();
         // The full wide build carries 128 MiB of payload alone.
         let n = if quick { 4096 } else { 1 << 19 };
         let keys: Vec<_> = (0..n).collect();
@@ -270,7 +272,7 @@ impl HashJoinRegimeBench {
                 .collect();
             for join_type in [JoinType::Inner, JoinType::LeftSemi] {
                 for width in [16, 256] {
-                    let mut ctx = session();
+                    let mut ctx = session(Arc::clone(&host));
                     let left = scan(&mut ctx, "p", &probe, 0, 1);
                     let right = scan(&mut ctx, "k", &keys, width, 2);
                     let plan = join(left, right, join_type);
@@ -305,8 +307,9 @@ pub struct SortTopNRegimeBench;
 
 impl SortTopNRegimeBench {
     pub fn snapshots() -> Vec<ExecPrimitiveSnapshot> {
-        let _host = GlobalContext::isolated().parallelism(1).build().enter();
-        let mut ctx = session();
+        let host = GlobalContext::isolated().parallelism(1).build();
+        let _host = host.enter();
+        let mut ctx = session(Arc::clone(&host));
         let n = 8192;
         let keys: Vec<_> = (0..n).map(|i| i * STRIDE % n).collect();
         let input = scan(&mut ctx, "k", &keys, 16, 1);
@@ -357,8 +360,9 @@ pub struct RecursiveCteFixpointBench;
 
 impl RecursiveCteFixpointBench {
     pub fn snapshots() -> Vec<ExecPrimitiveSnapshot> {
-        let _host = GlobalContext::isolated().parallelism(1).build().enter();
-        let ctx = session();
+        let host = GlobalContext::isolated().parallelism(1).build();
+        let _host = host.enter();
+        let ctx = session(Arc::clone(&host));
         let mut out = Vec::new();
         for (graph, edges) in [
             ("chain", "(0,1),(1,2),(2,3),(3,4)"),

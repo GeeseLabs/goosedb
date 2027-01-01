@@ -573,11 +573,12 @@ fn tiny_container_high_core_hash_agg_caps_partitions_within_spill_workspace() {
 
 #[test]
 fn cascading_rollup_reclaims_groups_during_spill_replay() {
-    let _host = GlobalContext::isolated().build().enter();
+    let host = GlobalContext::isolated().build();
+    let _host = host.enter();
     let cfg = ExecutionConfig::default()
         .with_num_drivers(1)
         .with_batch_size(3584);
-    let mut ctx = SessionContext::with_config(cfg.clone());
+    let mut ctx = SessionContext::with_config_for_host(cfg.clone(), host);
     let schema = Schema::new(vec![Field::new("i", DataType::Int64, false)]);
     let batch = row_batch(&schema, &[(0..100_000).map(ScalarValue::Int64).collect()]);
     ctx.register_memory("t", schema, vec![batch]);

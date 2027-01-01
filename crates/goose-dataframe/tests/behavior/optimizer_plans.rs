@@ -57,9 +57,13 @@ fn sql_optimizer_plans() {
 #[test]
 fn explain_analyze_tree() {
     // Keep the sort's peak reservation independent of the host's memory limit.
-    let _host = goose_ir::GlobalContext::isolated().build().enter();
+    let host = goose_ir::GlobalContext::isolated().build();
+    let _host = host.enter();
     let sql = "EXPLAIN ANALYZE SELECT * FROM (VALUES (1), (2), (3)) t(i) ORDER BY i;";
-    let SqlOutput::Explain(tree) = SessionContext::new().fixture_output(sql).unwrap() else {
+    let SqlOutput::Explain(tree) = SessionContext::new_for_host(host)
+        .fixture_output(sql)
+        .unwrap()
+    else {
         panic!("expected an execution tree")
     };
     let lines = tree
@@ -209,9 +213,12 @@ fn explain_json_is_one_utf8_document() {
 
 #[test]
 fn explain_json_snapshots() {
-    let _host = goose_ir::GlobalContext::isolated().build().enter();
-    let ctx =
-        SessionContext::with_config(goose_exec::ExecutionConfig::default().with_num_drivers(1));
+    let host = goose_ir::GlobalContext::isolated().build();
+    let _host = host.enter();
+    let ctx = SessionContext::with_config_for_host(
+        goose_exec::ExecutionConfig::default().with_num_drivers(1),
+        host,
+    );
     let join = "SELECT * FROM (VALUES (1), (2)) a(x)
 JOIN (VALUES (1), (2)) b(y) ON a.x = b.y
 JOIN (VALUES (1), (2)) c(z) ON b.y = c.z";

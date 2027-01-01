@@ -320,8 +320,7 @@ impl Database {
             }
         };
         restricted |= policy != LocationPolicy::default();
-        let mut ctx = SessionContext::with_config(config)
-            .with_global_context(Arc::clone(&global))
+        let mut ctx = SessionContext::with_config_for_host(config, Arc::clone(&global))
             .with_location_policy(policy);
         let mut workspace = opts.workspace.unwrap_or_default();
         if let Some(dsl) = opts.workspace_dsl {

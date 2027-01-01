@@ -267,12 +267,15 @@ fn goose_cooperative_cursor_steals_ready_stripes_and_yields_sole_worker_on_two_p
         let handle = s.spawn(move || {
             let _h = host.enter();
             let _b = budget_for_query.enter();
-            let mut ctx = SessionContext::with_config(ExecutionConfig {
-                num_drivers: 1,
-                batch_size: 128,
-                scan_byte_budget: budget_for_query,
-                ..ExecutionConfig::default()
-            });
+            let mut ctx = SessionContext::with_config_for_host(
+                ExecutionConfig {
+                    num_drivers: 1,
+                    batch_size: 128,
+                    scan_byte_budget: budget_for_query,
+                    ..ExecutionConfig::default()
+                },
+                Arc::clone(&host),
+            );
             ctx.register_table("t", Arc::new(src));
             let expected_sq: i64 = (0..4096_i64).map(|x| x * x).sum();
             let rows = collect_rows(&ctx, "SELECT SUM(v * v) FROM t");
@@ -416,11 +419,14 @@ fn goose_cooperative_cursor_steals_ready_stripes_and_yields_sole_worker_on_two_p
         let exp = expected_payload.clone();
         let q_handle = s.spawn(|| {
             let _h = host2.enter();
-            let mut ctx = SessionContext::with_config(ExecutionConfig {
-                num_drivers: 1,
-                batch_size: 128,
-                ..ExecutionConfig::default()
-            })
+            let mut ctx = SessionContext::with_config_for_host(
+                ExecutionConfig {
+                    num_drivers: 1,
+                    batch_size: 128,
+                    ..ExecutionConfig::default()
+                },
+                Arc::clone(&host2),
+            )
             .with_tenant(TenantTag::new("scan_tenant", 100).unwrap());
             ctx.register_table("t", Arc::new(src2));
             let got = collect_rows(&ctx, "SELECT payload FROM t WHERE k = 42000");

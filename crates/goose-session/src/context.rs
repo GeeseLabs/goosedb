@@ -360,14 +360,14 @@ fn open_flow_trace(path: &Path) -> std::io::Result<Box<dyn std::io::Write + Send
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    static NEXT_SUFFIX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mut suffix = 1u64;
     let mut candidate = path.to_owned();
     loop {
         match std::fs::File::create_new(&candidate) {
             Ok(file) => return Ok(Box::new(file)),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && path.is_file() => {
-                let suffix = NEXT_SUFFIX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 candidate = path.with_added_extension(suffix.to_string());
+                suffix = suffix.wrapping_add(1);
             }
             Err(err) => return Err(err),
         }
@@ -379,13 +379,17 @@ impl SessionContext {
         Self::with_config(ExecutionConfig::default())
     }
 
+    pub fn new_for_host(global: Arc<goose_ir::GlobalContext>) -> Self {
+        Self::with_config_for_host(ExecutionConfig::default(), global)
+    }
+
     fn optimizer_for(config: &ExecutionConfig) -> Optimizer {
         let workers = config.planning_workers(1);
         Optimizer::for_worker_pool(workers, config.effective_broadcast_threshold_bytes(workers))
     }
 
     pub fn with_config(config: ExecutionConfig) -> Self {
-        Self::with_config_for_host(config, goose_ir::GlobalContext::current())
+        Self::with_config_for_host(config, goose_ir::GlobalContext::builder_from_host().build())
     }
 
     /// Creates a session bound to an explicit host [`goose_ir::GlobalContext`].

@@ -423,7 +423,8 @@ scope="s3://{TEST_BUCKET}/{prefix}/raw""#
         num_threads: 2,
         scale_out_threshold_bytes: 0, // route distributed once a worker joins!
         ..Default::default()
-    });
+    })
+    .with_global_context(goose_ir::GlobalContext::current());
     assert_eq!(
         rest_client.list_namespaces().await.unwrap(),
         vec![vec!["lake".to_owned()]]
@@ -878,7 +879,8 @@ async fn check_remote_origin_counters() {
     .await
     .unwrap();
     install_process_cache(Arc::new(cache)).unwrap();
-    let control = ControlPlane::new(ControlPlaneConfig::default());
+    let control = ControlPlane::new(ControlPlaneConfig::default())
+        .with_global_context(goose_ir::GlobalContext::current());
     let workspace = common::workspace(&format!(
         r#"[auth.fixture]
 type="s3"

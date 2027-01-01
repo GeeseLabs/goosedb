@@ -776,9 +776,7 @@ impl SessionContext {
             } else {
                 plan
             };
-            static NEXT_VIEW: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(1u64 << 62);
-            let id = NEXT_VIEW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let id = (1u64 << 62) | goose_ir::GlobalContext::next_opaque_id();
             walk.active.remove(&view.key);
             binder.record_view(
                 view.key,
