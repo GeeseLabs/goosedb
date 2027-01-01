@@ -49,6 +49,7 @@ fn all_default_entries_have_a_case() {
                         | ScalarFunc::VariantGetFieldStr
                         | ScalarFunc::IsNullValue
                         | ScalarFunc::QuantifiedArray
+                        | ScalarFunc::CurrentSetting
                 )
             {
                 continue;

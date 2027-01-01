@@ -48,6 +48,17 @@ enum Step<'a> {
     Combine(SetOperator, bool),
 }
 
+enum SetOpStep {
+    Input,
+    Combine(SetOperator, bool),
+}
+
+struct BoundBranch {
+    plan: LogicalPlan,
+    schema: Schema,
+    sites: Vec<OutputSite>,
+}
+
 #[stacksafe::stacksafe]
 fn collect_steps<'a>(
     tree: &'a SetExpr,
@@ -104,159 +115,158 @@ fn index_columns_by_name(
     Ok(map)
 }
 
-impl SqlBinder<'_> {
-    pub(crate) fn bind_set_operation(
-        &mut self,
-        tree: &SetExpr,
-        output_sites: OutputSites<'_>,
-    ) -> exn::Result<LogicalPlan, SqlError> {
-        let SetExpr::SetOperation {
-            op, set_quantifier, ..
-        } = tree
-        else {
-            unreachable!("bind_set_operation expects SetOperation");
-        };
-        if !set_quantifier.by_name {
-            return self.bind_positional_set_operation(tree, output_sites);
-        }
-        if *op == SetOperator::Union {
-            return self.bind_union_by_name(tree, output_sites);
-        }
-        self.bind_binary_by_name(tree, output_sites)
-    }
-
-    fn bind_positional_set_operation(
-        &mut self,
-        tree: &SetExpr,
-        output_sites: OutputSites<'_>,
-    ) -> exn::Result<LogicalPlan, SqlError> {
-        let SetExpr::SetOperation { op, .. } = tree else {
-            unreachable!("bind_positional_set_operation expects SetOperation");
-        };
-        let mut order = Vec::new();
-        collect_steps(tree, false, false, &mut order);
-        let mut leaves = Vec::new();
-        for step in &order {
-            if let Step::Input(branch) = step {
-                let mut sites = Vec::new();
-                let plan = self.bind_set_expr(branch, Some(&mut sites))?;
-                let schema = plan.schema();
-                leaves.push((plan, schema, sites));
+fn fold_set_steps(
+    steps: &[SetOpStep],
+    aligned: impl IntoIterator<Item = LogicalPlan>,
+) -> LogicalPlan {
+    let mut inputs = aligned.into_iter();
+    let mut stack = Vec::new();
+    for step in steps {
+        match *step {
+            SetOpStep::Input => {
+                stack.push(inputs.next().expect("one aligned plan per set input"));
+            }
+            SetOpStep::Combine(op, all) => {
+                let right = stack.pop().expect("right set input");
+                let left = stack.pop().expect("left set input");
+                stack.push(combine_set_operation(left, right, op, all));
             }
         }
-        let count = leaves[0].1.len();
-        for (_, schema, _) in &leaves {
-            if schema.len() != count {
+    }
+    stack.pop().expect("nonempty set expression")
+}
+
+fn combine_bound_set_branches(
+    steps: &[SetOpStep],
+    branches: Vec<BoundBranch>,
+    op: SetOperator,
+    by_name: bool,
+    output_sites: OutputSites<'_>,
+) -> exn::Result<LogicalPlan, SqlError> {
+    if !by_name {
+        let count = branches[0].schema.len();
+        for branch in &branches {
+            if branch.schema.len() != count {
                 exn::bail!(SqlError::invalid_sql(format!(
                     "{} column count mismatch: {count} vs {}",
-                    op_label(*op),
-                    schema.len()
+                    op_label(op),
+                    branch.schema.len()
                 )));
             }
         }
         if let Some(sites) = output_sites {
-            sites.extend(leaves[0].2.iter().map(|s| OutputSite {
+            sites.extend(branches[0].sites.iter().map(|s| OutputSite {
                 span: s.span,
                 literal: None,
             }));
         }
-        let branches = leaves
-            .iter()
-            .map(|(_, schema, sites)| (schema, sites.as_slice()));
-        let types = common_types(count, branches)?;
-
-        let mut leaves = leaves.into_iter();
-        let mut stack = Vec::new();
-        for step in order {
-            match step {
-                Step::Input(_) => {
-                    let (plan, schema, sites) = leaves.next().expect("one plan per set input");
-                    stack.push(align(plan, schema, &types, &sites));
-                }
-                Step::Combine(op, all) => {
-                    let right = stack.pop().expect("right set input");
-                    let left = stack.pop().expect("left set input");
-                    stack.push(combine_set_operation(left, right, op, all));
-                }
-            }
-        }
-        Ok(stack.pop().expect("nonempty set expression"))
+        let types = common_types(
+            count,
+            branches.iter().map(|b| (&b.schema, b.sites.as_slice())),
+        )?;
+        return Ok(fold_set_steps(
+            steps,
+            branches
+                .into_iter()
+                .map(|b| align(b.plan, b.schema, &types, &b.sites)),
+        ));
     }
 
-    fn bind_union_by_name(
-        &mut self,
-        tree: &SetExpr,
-        output_sites: OutputSites<'_>,
-    ) -> exn::Result<LogicalPlan, SqlError> {
-        let mut order = Vec::new();
-        collect_steps(tree, true, true, &mut order);
-        let mut leaves = Vec::new();
+    let label = op_label(op);
+    let branch_maps: Vec<HashMap<String, usize>> = branches
+        .iter()
+        .map(|b| index_columns_by_name(&b.schema, label))
+        .collect::<Result<_, _>>()?;
+
+    if op == SetOperator::Union {
         let mut col_names: Vec<String> = Vec::new();
         let mut col_lookup: HashMap<String, usize> = HashMap::new();
-        let mut branch_maps: Vec<HashMap<String, usize>> = Vec::new();
-
-        for step in &order {
-            if let Step::Input(branch) = step {
-                let mut sites = Vec::new();
-                let plan = self.bind_set_expr(branch, Some(&mut sites))?;
-                let schema = plan.schema();
-                let map = index_columns_by_name(&schema, "UNION")?;
-                for field in &schema.fields {
-                    let key = field.name.to_ascii_lowercase();
-                    if let std::collections::hash_map::Entry::Vacant(entry) = col_lookup.entry(key)
-                    {
-                        let pos = col_names.len();
-                        entry.insert(pos);
-                        col_names.push(field.name.clone());
-                    }
+        for branch in &branches {
+            for field in &branch.schema.fields {
+                let key = field.name.to_ascii_lowercase();
+                if let std::collections::hash_map::Entry::Vacant(entry) = col_lookup.entry(key) {
+                    let pos = col_names.len();
+                    entry.insert(pos);
+                    col_names.push(field.name.clone());
                 }
-                branch_maps.push(map);
-                leaves.push((plan, schema, sites));
             }
         }
-
         if let Some(sites) = output_sites {
             sites.resize(col_names.len(), OutputSite::default());
         }
-
         let types = col_names
             .iter()
             .map(|name| {
                 let key = name.to_ascii_lowercase();
-                let inputs = leaves
+                let inputs = branches
                     .iter()
                     .zip(&branch_maps)
-                    .map(|((_, schema, sites), map)| match map.get(&key) {
-                        Some(&idx) => sites[idx].to_type_input(&schema.fields[idx].data_type),
+                    .map(|(branch, map)| match map.get(&key) {
+                        Some(&idx) => {
+                            branch.sites[idx].to_type_input(&branch.schema.fields[idx].data_type)
+                        }
                         None => TypeInput::typed(DataType::Null, None),
                     })
                     .collect::<Vec<_>>();
                 common_type(&inputs, "UNION BY NAME").map_err(SqlError::from_function)
             })
             .collect::<Result<Vec<_>, _>>()?;
-
-        let mut leaves = leaves.into_iter().zip(branch_maps);
-        let mut stack = Vec::new();
-        for step in order {
-            match step {
-                Step::Input(_) => {
-                    let ((plan, schema, sites), map) =
-                        leaves.next().expect("one plan per UNION BY NAME input");
-                    stack.push(align_by_name(
-                        plan, &schema, &sites, &map, &col_names, &types,
-                    ));
-                }
-                Step::Combine(op, all) => {
-                    let right = stack.pop().expect("right set input");
-                    let left = stack.pop().expect("left set input");
-                    stack.push(combine_set_operation(left, right, op, all));
-                }
-            }
-        }
-        Ok(stack.pop().expect("nonempty UNION BY NAME expression"))
+        return Ok(fold_set_steps(
+            steps,
+            branches.into_iter().zip(branch_maps).map(|(b, map)| {
+                align_by_name(b.plan, &b.schema, &b.sites, &map, &col_names, &types)
+            }),
+        ));
     }
 
-    fn bind_binary_by_name(
+    debug_assert_eq!(branches.len(), 2);
+    let (left, right) = (&branches[0], &branches[1]);
+    let (left_map, right_map) = (&branch_maps[0], &branch_maps[1]);
+    for field in &left.schema.fields {
+        if !right_map.contains_key(&field.name.to_ascii_lowercase()) {
+            exn::bail!(SqlError::invalid_sql(format!(
+                "{label} BY NAME column '{}' is missing from the right input",
+                field.name
+            )));
+        }
+    }
+    for field in &right.schema.fields {
+        if !left_map.contains_key(&field.name.to_ascii_lowercase()) {
+            exn::bail!(SqlError::invalid_sql(format!(
+                "{label} BY NAME column '{}' is missing from the left input",
+                field.name
+            )));
+        }
+    }
+    let col_names: Vec<String> = left.schema.fields.iter().map(|f| f.name.clone()).collect();
+    if let Some(sites) = output_sites {
+        sites.extend(left.sites.iter().map(|s| OutputSite {
+            span: s.span,
+            literal: None,
+        }));
+    }
+    let context = format!("{label} BY NAME");
+    let types = col_names
+        .iter()
+        .enumerate()
+        .map(|(l_idx, name)| {
+            let r_idx = right_map[&name.to_ascii_lowercase()];
+            let l_in = left.sites[l_idx].to_type_input(&left.schema.fields[l_idx].data_type);
+            let r_in = right.sites[r_idx].to_type_input(&right.schema.fields[r_idx].data_type);
+            common_type(&[l_in, r_in], &context).map_err(SqlError::from_function)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(fold_set_steps(
+        steps,
+        branches
+            .into_iter()
+            .zip(branch_maps)
+            .map(|(b, map)| align_by_name(b.plan, &b.schema, &b.sites, &map, &col_names, &types)),
+    ))
+}
+
+impl SqlBinder<'_> {
+    pub(crate) fn bind_set_operation(
         &mut self,
         tree: &SetExpr,
         output_sites: OutputSites<'_>,
@@ -268,74 +278,41 @@ impl SqlBinder<'_> {
             set_quantifier,
         } = tree
         else {
-            unreachable!("bind_binary_by_name expects SetOperation");
+            unreachable!("bind_set_operation expects SetOperation");
         };
-        let all = set_quantifier.all;
-        let op_label = op_label(*op);
-        let mut left_sites = Vec::new();
-        let left_plan = self.bind_set_expr(left, Some(&mut left_sites))?;
-        let left_schema = left_plan.schema();
-        let left_map = index_columns_by_name(&left_schema, op_label)?;
-
-        let mut right_sites = Vec::new();
-        let right_plan = self.bind_set_expr(right, Some(&mut right_sites))?;
-        let right_schema = right_plan.schema();
-        let right_map = index_columns_by_name(&right_schema, op_label)?;
-
-        for field in &left_schema.fields {
-            if !right_map.contains_key(&field.name.to_ascii_lowercase()) {
-                exn::bail!(SqlError::invalid_sql(format!(
-                    "{op_label} BY NAME column '{}' is missing from the right input",
-                    field.name
-                )));
+        let mut raw_steps = Vec::new();
+        if set_quantifier.by_name && *op != SetOperator::Union {
+            raw_steps.push(Step::Input(left));
+            raw_steps.push(Step::Input(right));
+            raw_steps.push(Step::Combine(*op, set_quantifier.all));
+        } else {
+            collect_steps(
+                tree,
+                set_quantifier.by_name,
+                set_quantifier.by_name,
+                &mut raw_steps,
+            );
+        }
+        let mut steps = Vec::with_capacity(raw_steps.len());
+        let mut branches = Vec::new();
+        for step in raw_steps {
+            match step {
+                Step::Input(branch) => {
+                    let mut sites = Vec::new();
+                    let plan = self.bind_set_expr(branch, Some(&mut sites))?;
+                    let schema = plan.schema();
+                    sites.resize(schema.len(), OutputSite::default());
+                    branches.push(BoundBranch {
+                        plan,
+                        schema,
+                        sites,
+                    });
+                    steps.push(SetOpStep::Input);
+                }
+                Step::Combine(step_op, all) => steps.push(SetOpStep::Combine(step_op, all)),
             }
         }
-        for field in &right_schema.fields {
-            if !left_map.contains_key(&field.name.to_ascii_lowercase()) {
-                exn::bail!(SqlError::invalid_sql(format!(
-                    "{op_label} BY NAME column '{}' is missing from the left input",
-                    field.name
-                )));
-            }
-        }
-
-        let col_names: Vec<String> = left_schema.fields.iter().map(|f| f.name.clone()).collect();
-        if let Some(sites) = output_sites {
-            sites.extend(left_sites.iter().map(|s| OutputSite {
-                span: s.span,
-                literal: None,
-            }));
-        }
-
-        let types = col_names
-            .iter()
-            .enumerate()
-            .map(|(l_idx, name)| {
-                let r_idx = right_map[&name.to_ascii_lowercase()];
-                let l_in = left_sites[l_idx].to_type_input(&left_schema.fields[l_idx].data_type);
-                let r_in = right_sites[r_idx].to_type_input(&right_schema.fields[r_idx].data_type);
-                common_type(&[l_in, r_in], &format!("{op_label} BY NAME"))
-                    .map_err(SqlError::from_function)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let left_aligned = align_by_name(
-            left_plan,
-            &left_schema,
-            &left_sites,
-            &left_map,
-            &col_names,
-            &types,
-        );
-        let right_aligned = align_by_name(
-            right_plan,
-            &right_schema,
-            &right_sites,
-            &right_map,
-            &col_names,
-            &types,
-        );
-        Ok(combine_set_operation(left_aligned, right_aligned, *op, all))
+        combine_bound_set_branches(&steps, branches, *op, set_quantifier.by_name, output_sites)
     }
 
     pub(crate) fn bind_pipe_set_operation(
@@ -353,154 +330,24 @@ impl SqlBinder<'_> {
         let right_plan = self.bind_query_with_sites(right, Some(&mut right_sites))?;
         let right_schema = right_plan.schema();
         right_sites.resize(right_schema.len(), OutputSite::default());
-
-        if !set_quantifier.by_name {
-            let count = left_schema.len();
-            if right_schema.len() != count {
-                exn::bail!(SqlError::invalid_sql(format!(
-                    "{} column count mismatch: {count} vs {}",
-                    op_label(op),
-                    right_schema.len()
-                )));
-            }
-            if let Some(sites) = output_sites {
-                sites.extend(left_sites.iter().map(|s| OutputSite {
-                    span: s.span,
-                    literal: None,
-                }));
-            }
-            let branches = [
-                (&left_schema, left_sites.as_slice()),
-                (&right_schema, right_sites.as_slice()),
-            ];
-            let types = common_types(count, branches.into_iter())?;
-            let left_aligned = align(left_plan, left_schema, &types, &left_sites);
-            let right_aligned = align(right_plan, right_schema, &types, &right_sites);
-            return Ok(combine_set_operation(
-                left_aligned,
-                right_aligned,
-                op,
-                set_quantifier.all,
-            ));
-        }
-
-        let op_label = op_label(op);
-        let left_map = index_columns_by_name(&left_schema, op_label)?;
-        let right_map = index_columns_by_name(&right_schema, op_label)?;
-
-        if op == SetOperator::Union {
-            let mut col_names = Vec::new();
-            let mut col_lookup = HashMap::new();
-            for field in left_schema.fields.iter().chain(&right_schema.fields) {
-                let key = field.name.to_ascii_lowercase();
-                if let std::collections::hash_map::Entry::Vacant(entry) = col_lookup.entry(key) {
-                    let pos = col_names.len();
-                    entry.insert(pos);
-                    col_names.push(field.name.clone());
-                }
-            }
-            if let Some(sites) = output_sites {
-                sites.resize(col_names.len(), OutputSite::default());
-            }
-            let types = col_names
-                .iter()
-                .map(|name| {
-                    let key = name.to_ascii_lowercase();
-                    let l_in = match left_map.get(&key) {
-                        Some(&idx) => {
-                            left_sites[idx].to_type_input(&left_schema.fields[idx].data_type)
-                        }
-                        None => TypeInput::typed(DataType::Null, None),
-                    };
-                    let r_in = match right_map.get(&key) {
-                        Some(&idx) => {
-                            right_sites[idx].to_type_input(&right_schema.fields[idx].data_type)
-                        }
-                        None => TypeInput::typed(DataType::Null, None),
-                    };
-                    common_type(&[l_in, r_in], "UNION BY NAME").map_err(SqlError::from_function)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let left_aligned = align_by_name(
-                left_plan,
-                &left_schema,
-                &left_sites,
-                &left_map,
-                &col_names,
-                &types,
-            );
-            let right_aligned = align_by_name(
-                right_plan,
-                &right_schema,
-                &right_sites,
-                &right_map,
-                &col_names,
-                &types,
-            );
-            return Ok(combine_set_operation(
-                left_aligned,
-                right_aligned,
-                op,
-                set_quantifier.all,
-            ));
-        }
-
-        for field in &left_schema.fields {
-            if !right_map.contains_key(&field.name.to_ascii_lowercase()) {
-                exn::bail!(SqlError::invalid_sql(format!(
-                    "{op_label} BY NAME column '{}' is missing from the right input",
-                    field.name
-                )));
-            }
-        }
-        for field in &right_schema.fields {
-            if !left_map.contains_key(&field.name.to_ascii_lowercase()) {
-                exn::bail!(SqlError::invalid_sql(format!(
-                    "{op_label} BY NAME column '{}' is missing from the left input",
-                    field.name
-                )));
-            }
-        }
-        let col_names: Vec<String> = left_schema.fields.iter().map(|f| f.name.clone()).collect();
-        if let Some(sites) = output_sites {
-            sites.extend(left_sites.iter().map(|s| OutputSite {
-                span: s.span,
-                literal: None,
-            }));
-        }
-        let types = col_names
-            .iter()
-            .enumerate()
-            .map(|(l_idx, name)| {
-                let r_idx = right_map[&name.to_ascii_lowercase()];
-                let l_in = left_sites[l_idx].to_type_input(&left_schema.fields[l_idx].data_type);
-                let r_in = right_sites[r_idx].to_type_input(&right_schema.fields[r_idx].data_type);
-                common_type(&[l_in, r_in], &format!("{op_label} BY NAME"))
-                    .map_err(SqlError::from_function)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let left_aligned = align_by_name(
-            left_plan,
-            &left_schema,
-            &left_sites,
-            &left_map,
-            &col_names,
-            &types,
-        );
-        let right_aligned = align_by_name(
-            right_plan,
-            &right_schema,
-            &right_sites,
-            &right_map,
-            &col_names,
-            &types,
-        );
-        Ok(combine_set_operation(
-            left_aligned,
-            right_aligned,
-            op,
-            set_quantifier.all,
-        ))
+        let steps = [
+            SetOpStep::Input,
+            SetOpStep::Input,
+            SetOpStep::Combine(op, set_quantifier.all),
+        ];
+        let branches = vec![
+            BoundBranch {
+                plan: left_plan,
+                schema: left_schema,
+                sites: left_sites,
+            },
+            BoundBranch {
+                plan: right_plan,
+                schema: right_schema,
+                sites: right_sites,
+            },
+        ];
+        combine_bound_set_branches(&steps, branches, op, set_quantifier.by_name, output_sites)
     }
 }
 

@@ -279,17 +279,8 @@ impl SetBuilder<'_, '_> {
             self.binder
                 .bind_expr_with_aliases(e, self.scope, self.aliases)?
         };
-        if self.binder.specials.borrow().contains_unnest(&expr) {
-            exn::bail!(SqlError::invalid_sql("UNNEST is not allowed in GROUP BY"));
-        }
-        if self.binder.contains_grouping(&expr)
-            || self.binder.contains_aggregate(&expr)
-            || self.binder.contains_window(&expr)
-        {
-            exn::bail!(SqlError::invalid_sql(
-                "GROUP BY cannot contain GROUPING, aggregate or window functions"
-            ));
-        }
+        self.binder
+            .validate_scalar_clause_expr(&expr, "GROUP BY", e.span)?;
         let index = if let Some(&i) = self.expr_indices.get(&expr) {
             i
         } else {

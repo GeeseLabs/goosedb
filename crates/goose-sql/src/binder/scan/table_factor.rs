@@ -36,7 +36,7 @@ use crate::binder::SqlBinder;
 use crate::binder::declared_name;
 use crate::binder::expr::object_name_str;
 use crate::binder::join;
-use crate::binder::query::reject_unnest;
+use crate::binder::query::coerce_boolean_predicate;
 use crate::binder::sample;
 use crate::binder::scan::IcebergMetadataTable;
 use crate::binder::scan::PreparedSeries;
@@ -65,7 +65,6 @@ use crate::syntax::ast::Value;
 
 struct UnnestJoinPlan<'a> {
     mode: UnnestMode,
-    label: &'static str,
     exprs: Vec<goose_ir::Expr>,
     fields: Vec<Field>,
     outer: bool,
@@ -121,16 +120,9 @@ impl SqlBinder<'_> {
         let mut exprs = Vec::with_capacity(array_exprs.len());
         let mut fields = Vec::with_capacity(outputs);
         for expr in array_exprs {
+            let span = expr.span;
             let expr = self.bind_expr(expr, &scope)?;
-            reject_unnest(&expr, "UNNEST arguments")?;
-            if self.contains_aggregate(&expr)
-                || self.contains_window(&expr)
-                || self.contains_grouping(&expr)
-            {
-                exn::bail!(SqlError::invalid_sql(
-                    "UNNEST arguments cannot use aggregate, window or grouping functions"
-                ));
-            }
+            self.validate_scalar_clause_expr(&expr, "UNNEST arguments", span)?;
             exprs.push(expr);
         }
         for i in 0..outputs {
@@ -167,7 +159,6 @@ impl SqlBinder<'_> {
             scope,
             UnnestJoinPlan {
                 mode: UnnestMode::Unnest,
-                label: "UNNEST",
                 exprs,
                 fields,
                 outer,
@@ -213,15 +204,7 @@ impl SqlBinder<'_> {
 
         let bind_arg = |this: &mut Self, raw: &SqlExpr| -> exn::Result<goose_ir::Expr, SqlError> {
             let expr = this.bind_expr(raw, &scope)?;
-            reject_unnest(&expr, "FLATTEN arguments")?;
-            if this.contains_aggregate(&expr)
-                || this.contains_window(&expr)
-                || this.contains_grouping(&expr)
-            {
-                exn::bail!(SqlError::invalid_sql(
-                    "FLATTEN arguments cannot use aggregate, window or grouping functions"
-                ));
-            }
+            this.validate_scalar_clause_expr(&expr, "FLATTEN arguments", raw.span)?;
             Ok(expr)
         };
 
@@ -292,7 +275,6 @@ impl SqlBinder<'_> {
             scope,
             UnnestJoinPlan {
                 mode: UnnestMode::Flatten,
-                label: "FLATTEN",
                 exprs: vec![target_expr],
                 fields,
                 outer,
@@ -308,21 +290,17 @@ impl SqlBinder<'_> {
         join: UnnestJoinPlan<'_>,
     ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {
         let schema = plan.schema();
-        let predicate = join.on.map(|on| self.bind_expr(on, &scope)).transpose()?;
-        if let Some(on) = &predicate {
-            reject_unnest(on, "JOIN ON")?;
-            if !matches!(on.get_type(), DataType::Boolean | DataType::Null)
-                || self.contains_window(on)
-                || self.contains_grouping(on)
-                || self.contains_aggregate(on)
-            {
-                exn::bail!(SqlError::invalid_sql(format!(
-                    "{} join condition requires a scalar boolean",
-                    join.label
-                )));
+        let mut filter = match join.on {
+            Some(on) => {
+                let bound = self.bind_expr(on, &scope)?;
+                self.validate_scalar_clause_expr(&bound, "JOIN ON", on.span)?;
+                Some(
+                    coerce_boolean_predicate(bound, "JOIN ON")
+                        .map_err(|err| SqlError::at_span(err, on.span))?,
+                )
             }
-        }
-        let mut filter = predicate;
+            None => None,
+        };
         let outer_on = join.outer.then(|| {
             filter
                 .take()
@@ -436,25 +414,19 @@ impl SqlBinder<'_> {
             });
         }
 
-        let predicate = on
-            .map(|expr| {
-                self.bind_expr(expr, &scope)
-                    .map_err(|err| SqlError::at_span(err, expr.span))
-            })
-            .transpose()?;
-        if let Some(pred) = &predicate {
-            reject_unnest(pred, "JOIN ON")?;
-            if !matches!(pred.get_type(), DataType::Boolean | DataType::Null)
-                || self.contains_window(pred)
-                || self.contains_grouping(pred)
-                || self.contains_aggregate(pred)
-            {
-                exn::bail!(SqlError::invalid_sql(format!(
-                    "{} join condition requires a scalar boolean",
-                    series.kind.to_ascii_uppercase()
-                )));
+        let predicate = match on {
+            Some(expr) => {
+                let bound = self
+                    .bind_expr(expr, &scope)
+                    .map_err(|err| SqlError::at_span(err, expr.span))?;
+                self.validate_scalar_clause_expr(&bound, "JOIN ON", expr.span)?;
+                Some(
+                    coerce_boolean_predicate(bound, "JOIN ON")
+                        .map_err(|err| SqlError::at_span(err, expr.span))?,
+                )
             }
-        }
+            None => None,
+        };
 
         let cast_expr = goose_ir::Expr::Cast {
             expr: Box::new(col_ref(&raw_field)),

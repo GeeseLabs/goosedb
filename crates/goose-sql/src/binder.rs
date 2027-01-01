@@ -683,6 +683,8 @@ pub struct SqlBinder<'a> {
     current_user: String,
     insert_csv_hint: Option<InsertCsvHint>,
     in_scope_pipeline: bool,
+    pipe_within_group: std::cell::RefCell<Option<Vec<crate::syntax::ast::OrderByExpr>>>,
+    pipe_window_spec: std::cell::RefCell<Option<crate::syntax::ast::WindowSpec>>,
 }
 
 impl<'a> SqlBinder<'a> {
@@ -705,6 +707,8 @@ impl<'a> SqlBinder<'a> {
             current_user: provider.current_user(),
             insert_csv_hint: None,
             in_scope_pipeline: false,
+            pipe_within_group: Default::default(),
+            pipe_window_spec: Default::default(),
         }
     }
 
@@ -785,6 +789,8 @@ impl<'a> SqlBinder<'a> {
             current_user: self.current_user.clone(),
             insert_csv_hint: None,
             in_scope_pipeline: self.in_scope_pipeline,
+            pipe_within_group: Default::default(),
+            pipe_window_spec: Default::default(),
         }
     }
 

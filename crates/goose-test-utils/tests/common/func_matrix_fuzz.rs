@@ -1138,6 +1138,10 @@ fn build_scalar_signatures_for(func: SF, rng: &mut Rng) -> Vec<(Vec<DT>, Vec<Val
             &[any_dt, DT::Variant, DT::Utf8, DT::Utf8],
             &[D::General, D::VarArray, D::QuantOp, D::QuantKind],
         )],
+        SF::CurrentSetting => vec![dom_sig(
+            &[DT::Utf8, DT::Boolean, DT::Variant],
+            &[D::General, D::General, D::VarObject],
+        )],
         SF::Random | SF::Uuid | SF::UuidV7 | SF::SamplePriority | SF::Unnest => vec![],
     }
 }

@@ -30,8 +30,7 @@ use goose_ir::next_column_id;
 use goose_ir::scalar_fn;
 
 use crate::binder::SqlBinder;
-use crate::binder::query::reject_unnest;
-use crate::binder::query::require_boolean;
+use crate::binder::query::coerce_boolean_predicate;
 use crate::binder::scan::PreparedSeries;
 use crate::binder::scan::series_table_function;
 use crate::binder::scope::BindScope;
@@ -407,21 +406,9 @@ impl SqlBinder<'_> {
             None => {}
             Some(JoinConstraint::On(expr)) => {
                 let bound = self.bind_expr(expr, &combined_scope)?;
-                reject_unnest(&bound, "JOIN ON")?;
-                require_boolean(&bound, "JOIN ON")?;
-                if self.contains_aggregate(&bound) {
-                    exn::bail!(SqlError::invalid_sql(
-                        "Aggregate functions are not allowed in JOIN ON"
-                    ));
-                }
-                if self.contains_grouping(&bound) {
-                    exn::bail!(SqlError::invalid_sql("GROUPING is not allowed in JOIN ON"));
-                }
-                if self.contains_window(&bound) {
-                    exn::bail!(SqlError::invalid_sql(
-                        "Window functions are not allowed in JOIN ON"
-                    ));
-                }
+                self.validate_scalar_clause_expr(&bound, "JOIN ON", expr.span)?;
+                let bound = coerce_boolean_predicate(bound, "JOIN ON")
+                    .map_err(|err| SqlError::at_span(err, expr.span))?;
                 condition = Some(bound);
             }
             Some(JoinConstraint::Using(cols)) => {

@@ -976,7 +976,7 @@ fn ordinals_aliases_and_set_operation_ordering() {
         ),
         (
             "SELECT a, count(*) FROM t GROUP BY 1, 2",
-            "GROUP BY cannot contain",
+            "not allowed in GROUP BY",
         ),
         ("SELECT a FROM t ORDER BY 0", "ORDER BY ordinal is outside"),
         (
@@ -1174,7 +1174,7 @@ fn wildcard_modifiers_named_windows_and_qualify() {
         ),
         (
             "SELECT a FROM t GROUP BY row_number() OVER ()",
-            "GROUP BY cannot contain",
+            "not allowed in GROUP BY",
         ),
         (
             "SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN 1 FOLLOWING AND 1 PRECEDING) FROM t",

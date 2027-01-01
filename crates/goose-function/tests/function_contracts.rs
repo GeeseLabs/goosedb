@@ -720,6 +720,7 @@ fn registry_sql_metadata_invariants() {
         ScalarFunc::JsonExtractString,
         ScalarFunc::JsonExtractScalar,
         ScalarFunc::QuantifiedArray,
+        ScalarFunc::CurrentSetting,
     ]
     .into_iter()
     .collect();
@@ -839,6 +840,31 @@ fn registry_sql_metadata_invariants() {
     assert!(names.contains("SUBSTR"));
     assert!(names.contains("VARIANCE"));
     assert!(names.contains("ROW_NUMBER"));
+    assert!(names.contains("COUNT_IF"));
+    assert!(names.contains("CURRENT_SETTING"));
+    assert!(
+        r.lookup_sql_aggregate("percentile_cont")
+            .unwrap()
+            .supports_within_group
+    );
+    assert!(
+        r.lookup_sql_aggregate("mode")
+            .unwrap()
+            .supports_within_group
+    );
+    assert!(!r.lookup_sql_aggregate("sum").unwrap().supports_within_group);
+    assert!(
+        r.lookup_sql_aggregate("array_agg")
+            .unwrap()
+            .supports_order_by
+    );
+    assert!(r.lookup_sql_aggregate("array_agg").unwrap().supports_limit);
+    assert!(
+        r.lookup_sql_aggregate("string_agg")
+            .unwrap()
+            .supports_order_by
+    );
+    assert!(!r.lookup_sql_aggregate("string_agg").unwrap().supports_limit);
     for hidden in [
         "EXTRACT_YEAR",
         "SAMPLE_PRIORITY",

@@ -290,7 +290,7 @@ fn invalid_group_by_clauses_report_stable_errors() {
         ),
         (
             "SELECT COUNT(*) FROM t GROUP BY COUNT(*)".to_owned(),
-            "GROUP BY cannot contain GROUPING, aggregate or window functions",
+            "Aggregate functions are not allowed in GROUP BY",
         ),
         (
             "SELECT COUNT(*) FROM t GROUP BY ROLLUP(CUBE(a))".to_owned(),

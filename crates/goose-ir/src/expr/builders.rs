@@ -295,7 +295,8 @@ pub(crate) fn scalar_result_type(func: ScalarFunc, args: &[Expr]) -> DataType {
         | ScalarFunc::Base64Encode
         | ScalarFunc::Uuid
         | ScalarFunc::UuidV7
-        | ScalarFunc::ArrayToString => DataType::Utf8,
+        | ScalarFunc::ArrayToString
+        | ScalarFunc::CurrentSetting => DataType::Utf8,
         ScalarFunc::Unhex | ScalarFunc::Base64Decode | ScalarFunc::TryBase64Decode => {
             DataType::Binary
         }

@@ -165,6 +165,7 @@ pub(crate) enum ScalarArguments {
     ArraySort,
     ArrayToString,
     QuantifiedArray,
+    CurrentSetting,
 }
 
 pub struct ScalarFuncEntry {
@@ -454,7 +455,17 @@ impl FuncRegistry {
         self.windows.get(&func)
     }
 
-    /// Iterates every SQL-callable scalar, aggregate, and window canonical name and alias.
+    /// Iterates SQL-callable compatibility and syntax-macro functions lowered in the SQL binder.
+    pub fn syntax_sql_functions(
+        &self,
+    ) -> impl Iterator<Item = &'static crate::pg_compat::CompatSqlScalar> {
+        crate::pg_compat::COMPAT_SQL_SCALARS
+            .iter()
+            .chain(crate::pg_compat::SYNTAX_MACRO_SQL_FUNCTIONS.iter())
+    }
+
+    /// Iterates every SQL-callable scalar, aggregate, window, and syntax-macro canonical name
+    /// and alias.
     pub fn sql_function_names(&self) -> impl Iterator<Item = &'static str> + '_ {
         let scalars = self.sql_scalar_names();
         let aggregates = self
@@ -463,7 +474,8 @@ impl FuncRegistry {
         let windows = self
             .windows()
             .flat_map(|desc| std::iter::once(desc.name).chain(desc.aliases.iter().copied()));
-        scalars.chain(aggregates).chain(windows)
+        let syntax = self.syntax_sql_functions().map(|desc| desc.name);
+        scalars.chain(aggregates).chain(windows).chain(syntax)
     }
 
     pub fn eval_binary(
