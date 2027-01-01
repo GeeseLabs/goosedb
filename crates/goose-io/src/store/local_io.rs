@@ -230,7 +230,7 @@ pub fn sibling_temp_path(path: &std::path::Path) -> io::Result<std::path::PathBu
             format!("{} has no file name", path.display()),
         )
     })?;
-    let mut temp = std::ffi::OsString::from(".");
+    let mut temp = std::ffi::OsString::from(".goose-tmp-");
     temp.push(name);
     temp.push(format!(".{}.tmp", crate::new_run_id()));
     Ok(path.with_file_name(temp))
