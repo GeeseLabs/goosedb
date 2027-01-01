@@ -8929,18 +8929,17 @@ WithCtesExec
 └─ Body:
    └─ TopNExec: fetch=100, [(CAST(sum_sales AS Float64) - avg_monthly_sales) ASC NULLS FIRST, i_category ASC NULLS LAST, i_brand ASC NULLS LAST, cc_name ASC NULLS LAST, d_year ASC NULLS LAST, d_moy ASC NULLS LAST, avg_monthly_sales ASC NULLS LAST, sum_sales ASC NULLS LAST, psum ASC NULLS LAST, nsum ASC NULLS LAST]
       └─ ShuffleExchangeExec: Single
-         └─ TopNExec: fetch=100, [(CAST(sum_sales AS Float64) - avg_monthly_sales) ASC NULLS FIRST, i_category ASC NULLS LAST, i_brand ASC NULLS LAST, cc_name ASC NULLS LAST, d_year ASC NULLS LAST, d_moy ASC NULLS LAST, avg_monthly_sales ASC NULLS LAST, sum_sales ASC NULLS LAST, psum ASC NULLS LAST, nsum ASC NULLS LAST]
-            └─ ProjectExec
-               └─ FilterExec
-                  └─ HashJoinExec (Inner): on=[cc_name = cc_name, i_brand = i_brand, i_category = i_category, (rn + 1) = rn], pruned_cols=(1+7), build=right
+         └─ ProjectExec
+            └─ FilterExec
+               └─ HashJoinExec (Inner): on=[cc_name = cc_name, i_brand = i_brand, i_category = i_category, (rn + 1) = rn], pruned_cols=(1+7), build=right
+                  ├─ ProjectExec
+                  │  └─ CteRefExec 1
+                  └─ HashJoinExec (Inner): on=[cc_name = cc_name, i_brand = i_brand, i_category = i_category, (rn - 1) = rn], pruned_cols=(1+7), build=right
                      ├─ ProjectExec
                      │  └─ CteRefExec 1
-                     └─ HashJoinExec (Inner): on=[cc_name = cc_name, i_brand = i_brand, i_category = i_category, (rn - 1) = rn], pruned_cols=(1+7), build=right
-                        ├─ ProjectExec
-                        │  └─ CteRefExec 1
-                        └─ ProjectExec
-                           └─ FilterExec
-                              └─ CteRefExec 1
+                     └─ ProjectExec
+                        └─ FilterExec
+                           └─ CteRefExec 1
 ---- physical plan, workers=16
 WithCtesExec
 ├─ SharedCteExec 1:
@@ -8966,18 +8965,17 @@ WithCtesExec
 └─ Body:
    └─ TopNExec: fetch=100, [(CAST(sum_sales AS Float64) - avg_monthly_sales) ASC NULLS FIRST, i_category ASC NULLS LAST, i_brand ASC NULLS LAST, cc_name ASC NULLS LAST, d_year ASC NULLS LAST, d_moy ASC NULLS LAST, avg_monthly_sales ASC NULLS LAST, sum_sales ASC NULLS LAST, psum ASC NULLS LAST, nsum ASC NULLS LAST]
       └─ ShuffleExchangeExec: Single
-         └─ TopNExec: fetch=100, [(CAST(sum_sales AS Float64) - avg_monthly_sales) ASC NULLS FIRST, i_category ASC NULLS LAST, i_brand ASC NULLS LAST, cc_name ASC NULLS LAST, d_year ASC NULLS LAST, d_moy ASC NULLS LAST, avg_monthly_sales ASC NULLS LAST, sum_sales ASC NULLS LAST, psum ASC NULLS LAST, nsum ASC NULLS LAST]
-            └─ ProjectExec
-               └─ FilterExec
-                  └─ HashJoinExec (Inner): on=[cc_name = cc_name, i_brand = i_brand, i_category = i_category, (rn + 1) = rn], pruned_cols=(1+7), build=right
+         └─ ProjectExec
+            └─ FilterExec
+               └─ HashJoinExec (Inner): on=[cc_name = cc_name, i_brand = i_brand, i_category = i_category, (rn + 1) = rn], pruned_cols=(1+7), build=right
+                  ├─ ProjectExec
+                  │  └─ CteRefExec 1
+                  └─ HashJoinExec (Inner): on=[cc_name = cc_name, i_brand = i_brand, i_category = i_category, (rn - 1) = rn], pruned_cols=(1+7), build=right
                      ├─ ProjectExec
                      │  └─ CteRefExec 1
-                     └─ HashJoinExec (Inner): on=[cc_name = cc_name, i_brand = i_brand, i_category = i_category, (rn - 1) = rn], pruned_cols=(1+7), build=right
-                        ├─ ProjectExec
-                        │  └─ CteRefExec 1
-                        └─ ProjectExec
-                           └─ FilterExec
-                              └─ CteRefExec 1
+                     └─ ProjectExec
+                        └─ FilterExec
+                           └─ CteRefExec 1
 
 == DS58
 WITH ss_items AS
@@ -12142,27 +12140,26 @@ WithCtesExec
 └─ Body:
    └─ TopNExec: fetch=100, [customer_id ASC NULLS FIRST]
       └─ ShuffleExchangeExec: Single
-         └─ TopNExec: fetch=100, [customer_id ASC NULLS FIRST]
-            └─ ProjectExec
-               └─ FilterExec
-                  └─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(4+3), build=right
+         └─ ProjectExec
+            └─ FilterExec
+               └─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(4+3), build=right
+                  ├─ ProjectExec
+                  │  └─ FilterExec
+                  │     └─ CteRefExec 1
+                  └─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(1+3), build=right
                      ├─ ProjectExec
                      │  └─ FilterExec
-                     │     └─ CteRefExec 1
-                     └─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(1+3), build=right
+                     │     └─ ProjectExec
+                     │        └─ CteRefExec 1
+                     └─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(2+1), build=right
                         ├─ ProjectExec
                         │  └─ FilterExec
                         │     └─ ProjectExec
                         │        └─ CteRefExec 1
-                        └─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(2+1), build=right
-                           ├─ ProjectExec
-                           │  └─ FilterExec
-                           │     └─ ProjectExec
-                           │        └─ CteRefExec 1
-                           └─ ProjectExec
-                              └─ FilterExec
-                                 └─ ProjectExec
-                                    └─ CteRefExec 1
+                        └─ ProjectExec
+                           └─ FilterExec
+                              └─ ProjectExec
+                                 └─ CteRefExec 1
 ---- physical plan, workers=16
 WithCtesExec
 ├─ SharedCteExec 1:
@@ -12197,27 +12194,26 @@ WithCtesExec
 └─ Body:
    └─ TopNExec: fetch=100, [customer_id ASC NULLS FIRST]
       └─ ShuffleExchangeExec: Single
-         └─ TopNExec: fetch=100, [customer_id ASC NULLS FIRST]
-            └─ ProjectExec
-               └─ FilterExec
-                  └─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(4+3), build=right
+         └─ ProjectExec
+            └─ FilterExec
+               └─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(4+3), build=right
+                  ├─ ProjectExec
+                  │  └─ FilterExec
+                  │     └─ CteRefExec 1
+                  └─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(1+3), build=right
                      ├─ ProjectExec
                      │  └─ FilterExec
-                     │     └─ CteRefExec 1
-                     └─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(1+3), build=right
+                     │     └─ ProjectExec
+                     │        └─ CteRefExec 1
+                     └─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(2+1), build=right
                         ├─ ProjectExec
                         │  └─ FilterExec
                         │     └─ ProjectExec
                         │        └─ CteRefExec 1
-                        └─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(2+1), build=right
-                           ├─ ProjectExec
-                           │  └─ FilterExec
-                           │     └─ ProjectExec
-                           │        └─ CteRefExec 1
-                           └─ ProjectExec
-                              └─ FilterExec
-                                 └─ ProjectExec
-                                    └─ CteRefExec 1
+                        └─ ProjectExec
+                           └─ FilterExec
+                              └─ ProjectExec
+                                 └─ CteRefExec 1
 
 == DS75
 WITH all_sales AS
@@ -12393,17 +12389,16 @@ WithCtesExec
 └─ Body:
    └─ TopNExec: fetch=100, [sales_cnt_diff ASC NULLS LAST, sales_amt_diff ASC NULLS LAST]
       └─ ShuffleExchangeExec: Single
-         └─ TopNExec: fetch=100, [sales_cnt_diff ASC NULLS LAST, sales_amt_diff ASC NULLS LAST]
-            └─ ProjectExec
-               └─ FilterExec
-                  └─ HashJoinExec (Inner): on=[i_brand_id = i_brand_id, i_category_id = i_category_id, i_class_id = i_class_id, i_manufact_id = i_manufact_id], pruned_cols=(6+2), build=right
-                     ├─ ProjectExec
-                     │  └─ FilterExec
-                     │     └─ CteRefExec 1
-                     └─ ShuffleExchangeExec: Broadcast
-                        └─ ProjectExec
-                           └─ FilterExec
-                              └─ CteRefExec 1
+         └─ ProjectExec
+            └─ FilterExec
+               └─ HashJoinExec (Inner): on=[i_brand_id = i_brand_id, i_category_id = i_category_id, i_class_id = i_class_id, i_manufact_id = i_manufact_id], pruned_cols=(6+2), build=right
+                  ├─ ProjectExec
+                  │  └─ FilterExec
+                  │     └─ CteRefExec 1
+                  └─ ShuffleExchangeExec: Broadcast
+                     └─ ProjectExec
+                        └─ FilterExec
+                           └─ CteRefExec 1
 ---- physical plan, workers=16
 WithCtesExec
 ├─ SharedCteExec 1:
@@ -12457,18 +12452,17 @@ WithCtesExec
 └─ Body:
    └─ TopNExec: fetch=100, [sales_cnt_diff ASC NULLS LAST, sales_amt_diff ASC NULLS LAST]
       └─ ShuffleExchangeExec: Single
-         └─ TopNExec: fetch=100, [sales_cnt_diff ASC NULLS LAST, sales_amt_diff ASC NULLS LAST]
-            └─ ProjectExec
-               └─ FilterExec
-                  └─ HashJoinExec (Inner): on=[i_brand_id = i_brand_id, i_category_id = i_category_id, i_class_id = i_class_id, i_manufact_id = i_manufact_id], pruned_cols=(6+2), build=right
-                     ├─ ShuffleExchangeExec: Hash([i_brand_id, i_category_id, i_class_id, i_manufact_id], 16)
-                     │  └─ ProjectExec
-                     │     └─ FilterExec
-                     │        └─ CteRefExec 1
-                     └─ ShuffleExchangeExec: Hash([i_brand_id, i_category_id, i_class_id, i_manufact_id], 16)
-                        └─ ProjectExec
-                           └─ FilterExec
-                              └─ CteRefExec 1
+         └─ ProjectExec
+            └─ FilterExec
+               └─ HashJoinExec (Inner): on=[i_brand_id = i_brand_id, i_category_id = i_category_id, i_class_id = i_class_id, i_manufact_id = i_manufact_id], pruned_cols=(6+2), build=right
+                  ├─ ShuffleExchangeExec: Hash([i_brand_id, i_category_id, i_class_id, i_manufact_id], 16)
+                  │  └─ ProjectExec
+                  │     └─ FilterExec
+                  │        └─ CteRefExec 1
+                  └─ ShuffleExchangeExec: Hash([i_brand_id, i_category_id, i_class_id, i_manufact_id], 16)
+                     └─ ProjectExec
+                        └─ FilterExec
+                           └─ CteRefExec 1
 
 == DS76
 SELECT channel,

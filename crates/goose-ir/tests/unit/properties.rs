@@ -1340,8 +1340,10 @@ mod tests {
 
     #[test]
     fn unique_on_closes_over_functional_deps_and_equivalences() {
-        let mut props = LogicalProperties::default();
-        props.unique_keys = UniqueKeySet::one(vec![1]);
+        let mut props = LogicalProperties {
+            unique_keys: UniqueKeySet::one(vec![1]),
+            ..Default::default()
+        };
         assert!(!props.unique_on(&[0]));
         assert!(props.unique_on(&[1]));
 

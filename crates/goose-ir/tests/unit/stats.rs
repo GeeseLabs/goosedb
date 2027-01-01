@@ -415,7 +415,7 @@ mod domain_tests {
         struct StubStats;
         impl StatisticsProvider for StubStats {
             fn table_stats(&self, table: &str) -> Option<TableStatistics> {
-                (table == "t").then(|| TableStatistics {
+                (table == "t").then_some(TableStatistics {
                     num_rows: Some(Estimate::Exact {
                         value: 10_000,
                         source: Provenance::Catalog,
@@ -469,7 +469,7 @@ mod domain_tests {
             1.0
         );
         assert_eq!(
-            cardinality::strict_grouped_rows(&[k.clone()], 1_000.0, |_| Some(50)),
+            cardinality::strict_grouped_rows(std::slice::from_ref(&k), 1_000.0, |_| Some(50)),
             50.0
         );
         assert_eq!(

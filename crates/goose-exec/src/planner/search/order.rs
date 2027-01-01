@@ -69,10 +69,12 @@ impl PhysicalPlanner<'_> {
             let estimate = sizes.size(input);
             // Local K bounds transmitted rows without assuming any particular key distribution.
             // Estimates rank implementations but cannot admit an unbounded in-memory sort.
-            let partial_rows = (fetch.saturating_mul(workers) as f64).min(estimate.est_rows);
-            let partial_bytes = (estimate.est_bytes as f64 * partial_rows
-                / estimate.est_rows.max(1.0))
-            .ceil() as u64;
+            let partial_cap = fetch.saturating_mul(workers) as f64;
+            let partial_bytes = if estimate.est_rows <= partial_cap {
+                estimate.est_bytes
+            } else {
+                (estimate.est_bytes as f64 * partial_cap / estimate.est_rows).ceil() as u64
+            };
             let gather_safe = self
                 .config
                 .memory_limit_bytes
