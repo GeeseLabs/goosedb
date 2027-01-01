@@ -21,6 +21,7 @@ mod behavior {
     mod error;
     mod global;
     mod hash;
+    mod limits;
     mod sim;
     mod task_path;
     mod timer;

@@ -274,8 +274,7 @@ pub struct SessionSnapshot {
     runtime: Arc<RuntimeContext>,
     restricted_runtime: bool,
     workspace_baseline: Option<Arc<RuntimeContext>>,
-    spill_dir: Option<PathBuf>,
-    remote_spill_uri: Option<String>,
+    spill_targets: goose_ir::SpillTargets,
     optimizer: Arc<Optimizer>,
     filter_samples: Arc<filter_sample::FilterSampleCache>,
 }
@@ -421,8 +420,7 @@ impl SessionContext {
             commit_idempotency_key: None,
             restricted_runtime: false,
             workspace_baseline: None,
-            spill_dir: None,
-            remote_spill_uri: None,
+            spill_targets: goose_ir::SpillTargets::default(),
             optimizer: Arc::new(optimizer),
         });
         let execution = QueryExecution::for_session(&snapshot.config);
@@ -474,12 +472,11 @@ impl SessionContext {
             self.config.memory_limit_bytes.unwrap_or(usize::MAX),
             Arc::clone(&self.global),
         );
-        let spill_account =
-            (self.spill_dir.is_some() || self.remote_spill_uri.is_some()).then(|| {
-                goose_io::IoGlobalContext::of(&self.global)
-                    .spill_governor()
-                    .open_query(Some(cancel.clone()))
-            });
+        let spill_account = self.spill_targets.is_enabled().then(|| {
+            goose_io::IoGlobalContext::of(&self.global)
+                .spill_governor()
+                .open_query(Some(cancel.clone()))
+        });
         QueryExecution {
             query_pool: Some(pool),
             spill_account,
@@ -780,22 +777,31 @@ impl SessionContext {
         self.catalog_changed();
     }
 
+    pub fn with_spill_targets(mut self, spill_targets: goose_ir::SpillTargets) -> Self {
+        self.spill_targets = spill_targets;
+        self
+    }
+
+    pub fn spill_targets(&self) -> &goose_ir::SpillTargets {
+        &self.spill_targets
+    }
+
     pub fn with_spill_dir(mut self, spill_dir: impl Into<PathBuf>) -> Self {
-        self.spill_dir = Some(spill_dir.into());
+        self.spill_targets.spill_dir = Some(spill_dir.into());
         self
     }
 
     pub fn spill_dir(&self) -> Option<&Path> {
-        self.spill_dir.as_deref()
+        self.spill_targets.spill_dir.as_deref()
     }
 
     pub fn with_remote_spill_uri(mut self, remote_spill_uri: impl Into<String>) -> Self {
-        self.remote_spill_uri = Some(remote_spill_uri.into());
+        self.spill_targets.remote_spill_uri = Some(remote_spill_uri.into());
         self
     }
 
     pub fn remote_spill_uri(&self) -> Option<&str> {
-        self.remote_spill_uri.as_deref()
+        self.spill_targets.remote_spill_uri.as_deref()
     }
 
     pub fn with_storage_credentials(
