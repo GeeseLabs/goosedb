@@ -327,11 +327,16 @@ pub(crate) fn run_decomposed_pipeline_in_stage(
                 }
             )
         });
+    let split_cross = matches!(
+        &source,
+        PipelineSource::Table { .. } | PipelineSource::Materialized { .. }
+    ) && CrossJoinFanout::enabled(&sink_kind, &steps, ordered, num_drivers, ctx);
     crate::primitives::tile::TileCompiler::install(
         &source,
         &mut steps,
         stage_host.as_ref(),
         ctx.config.max_fused_steps,
+        split_cross,
     );
     let (driver_plan, source_metrics, preserved_source_metrics, mut source_profile) =
         prepare_driver_source(source)?;

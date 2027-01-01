@@ -103,6 +103,27 @@ pub(crate) struct CrossJoinFanout<'a, 'b, 'ctx> {
 }
 
 impl<'a, 'b, 'ctx> CrossJoinFanout<'a, 'b, 'ctx> {
+    /// The compiler needs to keep the first splittable probe visible.
+    /// The exact number of idle drivers becomes known at source launch.
+    pub(crate) fn enabled(
+        sink_kind: &PipelineSinkKind<'_>,
+        steps: &[StreamStep],
+        ordered: bool,
+        num_drivers: usize,
+        ctx: &ExecutionContext<'_>,
+    ) -> bool {
+        num_drivers > 1
+            && !ordered
+            && ctx.config.fast_paths.enabled(FastPath::JoinCrossFanout)
+            && !sink_kind.branch_ordered()
+            && !crate::pool::credit::in_continuation()
+            && sink_supports_cross_fanout(sink_kind)
+            && !steps.iter().any(|s| {
+                matches!(s, StreamStep::RowNumbers { .. })
+                    || matches!(s, StreamStep::Tile(p) if p.has_row_numbers())
+            })
+    }
+
     pub(crate) fn maybe_new(
         sink_kind: &'b PipelineSinkKind<'a>,
         steps: &[StreamStep],
@@ -112,17 +133,8 @@ impl<'a, 'b, 'ctx> CrossJoinFanout<'a, 'b, 'ctx> {
         source_metrics: &'b Arc<OperatorMetrics>,
         ctx: &'b ExecutionContext<'ctx>,
     ) -> Option<Self> {
-        if num_drivers <= 1
-            || !ctx.config.fast_paths.enabled(FastPath::JoinCrossFanout)
-            || source_drivers >= num_drivers
-            || ordered
-            || sink_kind.branch_ordered()
-            || crate::pool::credit::in_continuation()
-            || !sink_supports_cross_fanout(sink_kind)
-            || steps.iter().any(|s| {
-                matches!(s, StreamStep::RowNumbers { .. })
-                    || matches!(s, StreamStep::Tile(p) if p.has_row_numbers())
-            })
+        if source_drivers >= num_drivers
+            || !Self::enabled(sink_kind, steps, ordered, num_drivers, ctx)
             || !steps.iter().any(is_keyless_cross_step)
         {
             return None;

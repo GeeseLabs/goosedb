@@ -65,6 +65,7 @@ impl TileCompiler {
         steps: &mut Vec<StreamStep>,
         host: Option<&Arc<GlobalContext>>,
         max_steps: usize,
+        split_cross: bool,
     ) {
         if steps.is_empty() {
             return;
@@ -85,8 +86,21 @@ impl TileCompiler {
                 ) || ProbePlan::eligible(step)
             };
             let step = if eligible(&first) {
+                // A split replays probe rows across several pair intervals.
+                // Finish the prefix once before a parallel cross product.
+                // Further products can stay in the same resumable program.
+                let starts_cross = |step: &StreamStep| {
+                    matches!(step, StreamStep::HashJoinProbe { table, probe_keys, .. }
+                        if probe_keys.is_empty()
+                            && matches!(table.join_type, goose_ir::JoinType::Cross | goose_ir::JoinType::Inner)
+                            && table.build_batch.num_rows > 1)
+                };
+                let prefix = split_cross && !starts_cross(&first);
                 let mut run = vec![first];
                 while run.len() < max_steps && input.front().is_some_and(eligible) {
+                    if prefix && input.front().is_some_and(starts_cross) {
+                        break;
+                    }
                     run.push(input.pop_front().unwrap());
                 }
                 loop {

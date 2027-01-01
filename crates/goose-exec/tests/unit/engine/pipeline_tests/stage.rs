@@ -492,7 +492,8 @@ fn cross_join_parallel_fanout_matches_single_driver_across_sinks_and_boundaries(
         assert_eq!(limited.len(), 7);
     }
 
-    // 2. Terminal 2-way cross join from single-batch Materialized source (Values 1 x 70_000).
+    // 2. Produce the probe row once, then shard its 70,000 matches. A
+    // filter and a computed projection precede the split point.
     let (big_s, big_b) = make_col("v", 1..70_001);
     catalog.insert(
         "big".into(),
@@ -502,8 +503,15 @@ fn cross_join_parallel_fanout_matches_single_driver_across_sinks_and_boundaries(
     let term_schema = one_s.merge(&big_s);
     let term_plan = PhysicalPlan::HashJoin {
         build_side: Default::default(),
-        left: Box::new(PhysicalPlan::Values {
-            rows: vec![vec![ScalarValue::Int64(7)]],
+        left: Box::new(PhysicalPlan::Project {
+            input: Box::new(PhysicalPlan::Filter {
+                input: Box::new(PhysicalPlan::Values {
+                    rows: vec![vec![ScalarValue::Int64(6)], vec![ScalarValue::Int64(8)]],
+                    schema: one_s.clone(),
+                }),
+                predicate: binary(col("k"), BinaryOp::Lt, lit(8_i64)),
+            }),
+            exprs: vec![binary(col("k"), BinaryOp::Add, lit(1_i64))],
             schema: one_s,
         }),
         right: Box::new(PhysicalPlan::Scan {
@@ -524,6 +532,14 @@ fn cross_join_parallel_fanout_matches_single_driver_across_sinks_and_boundaries(
         let cfg = ExecutionConfig::default().with_num_drivers(drivers);
         let ctx = ExecutionContext::local(&cfg, &catalog);
         let (batches, _) = crate::engine::execute_physical_plan(&term_plan, &ctx).unwrap();
+        assert_eq!(
+            cfg.fast_paths
+                .selections()
+                .count(goose_exec::FastPath::JoinCrossFanout)
+                > 0,
+            drivers > 1,
+            "a computed probe prefix should preserve the fanout boundary"
+        );
         let mut out = Vec::new();
         for batch in batches {
             for r in batch.active_indices() {
