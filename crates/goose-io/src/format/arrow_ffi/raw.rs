@@ -630,47 +630,49 @@ unsafe fn validate_and_shell_array(
             if len == 0 && offset == 0 {
                 norm_buffers = vec![ptr::null(), zero_ptr, zero_ptr];
             } else {
-                if raw_buffers.len() < 3 {
-                    exn::bail!(IoError::data_corruption(
-                        "ArrowArray byte-view missing variadic sizes buffer"
-                    ));
-                }
                 if raw_buffers[1].is_null() {
                     exn::bail!(IoError::data_corruption(
                         "ArrowArray byte-view views buffer is null"
                     ));
                 }
-                let variadic_count = raw_buffers.len() - 3;
-                if variadic_count > 0 {
-                    let sizes_ptr = raw_buffers[raw_buffers.len() - 1];
-                    if sizes_ptr.is_null() {
-                        exn::bail!(IoError::data_corruption(
-                            "ArrowArray byte-view variadic sizes buffer is null"
-                        ));
-                    }
-                    check_extent_bytes(variadic_count, size_of::<i64>())?;
-                    let sizes = sizes_ptr.cast::<i64>();
-                    for k in 0..variadic_count {
-                        // SAFETY: Caller guarantees sizes buffer holds `variadic_count` i64s.
-                        let sz = unsafe { sizes.add(k).read_unaligned() };
-                        if sz < 0
-                            || usize::try_from(sz)
-                                .ok()
-                                .is_none_or(|n| n > isize::MAX as usize)
-                        {
+                if raw_buffers.len() == 2 {
+                    // Producers with all-inline views (<= 12 bytes) may omit the empty
+                    // variadic-buffer-sizes trailing buffer; synthesize an empty sizes slot
+                    // (0 variadic buffers) so `from_ffi` validates every active view is inline.
+                    norm_buffers = vec![val_ptr, raw_buffers[1], zero_ptr];
+                } else {
+                    let variadic_count = raw_buffers.len() - 3;
+                    if variadic_count > 0 {
+                        let sizes_ptr = raw_buffers[raw_buffers.len() - 1];
+                        if sizes_ptr.is_null() {
                             exn::bail!(IoError::data_corruption(
-                                "ArrowArray byte-view has invalid variadic buffer size"
+                                "ArrowArray byte-view variadic sizes buffer is null"
                             ));
                         }
-                        if sz > 0 && raw_buffers[2 + k].is_null() {
-                            exn::bail!(IoError::data_corruption(
-                                "ArrowArray byte-view data buffer is null"
-                            ));
+                        check_extent_bytes(variadic_count, size_of::<i64>())?;
+                        let sizes = sizes_ptr.cast::<i64>();
+                        for k in 0..variadic_count {
+                            // SAFETY: Caller guarantees sizes buffer holds `variadic_count` i64s.
+                            let sz = unsafe { sizes.add(k).read_unaligned() };
+                            if sz < 0
+                                || usize::try_from(sz)
+                                    .ok()
+                                    .is_none_or(|n| n > isize::MAX as usize)
+                            {
+                                exn::bail!(IoError::data_corruption(
+                                    "ArrowArray byte-view has invalid variadic buffer size"
+                                ));
+                            }
+                            if sz > 0 && raw_buffers[2 + k].is_null() {
+                                exn::bail!(IoError::data_corruption(
+                                    "ArrowArray byte-view data buffer is null"
+                                ));
+                            }
                         }
                     }
+                    norm_buffers = raw_buffers.to_vec();
+                    norm_buffers[0] = val_ptr;
                 }
-                norm_buffers = raw_buffers.to_vec();
-                norm_buffers[0] = val_ptr;
             }
         }
         ArrowDataType::Struct(fields) => {

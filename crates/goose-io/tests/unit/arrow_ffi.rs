@@ -932,3 +932,51 @@ fn arrow_borrowed_null_parameter_child_with_zero_buffers_imports_cleanly() {
         [ScalarValue::Int32(42), ScalarValue::Null(DataType::Null)]
     );
 }
+
+#[test]
+fn arrow_inline_byte_views_without_variadic_sizes_buffer_import_and_reject_out_of_line() {
+    let mut inline_str_view = [0u8; 16];
+    let s = "短";
+    inline_str_view[0..4].copy_from_slice(&(s.len() as i32).to_ne_bytes());
+    inline_str_view[4..4 + s.len()].copy_from_slice(s.as_bytes());
+    let mut str_views = Vec::with_capacity(32);
+    str_views.extend_from_slice(&inline_str_view);
+    str_views.extend_from_slice(&[0u8; 16]);
+    let validity = [0b01u8];
+    let str_col = array_node(2, 1, vec![buf(&validity), buf(&str_views)], vec![]);
+
+    let mut inline_bin_view = [0u8; 16];
+    inline_bin_view[0..4].copy_from_slice(&3i32.to_ne_bytes());
+    inline_bin_view[4..7].copy_from_slice(b"abc");
+    let mut bin_views = Vec::with_capacity(32);
+    bin_views.extend_from_slice(&inline_bin_view);
+    bin_views.extend_from_slice(&[0u8; 16]);
+    let bin_col = array_node(2, 1, vec![buf(&validity), buf(&bin_views)], vec![]);
+
+    let batch = import_columns(
+        vec![leaf("vu", "s"), leaf("vz", "b")],
+        vec![str_col, bin_col],
+        2,
+    )
+    .unwrap();
+    assert_eq!(
+        batch.get_row(0),
+        [
+            ScalarValue::Utf8(s.to_owned()),
+            ScalarValue::Binary(b"abc".to_vec()),
+        ]
+    );
+    assert_eq!(
+        batch.get_row(1),
+        [
+            ScalarValue::Null(DataType::Utf8),
+            ScalarValue::Null(DataType::Binary),
+        ]
+    );
+
+    // Non-inline view (length 13 > 12) with 0 variadic buffers must fail cleanly.
+    let mut out_of_line = [0u8; 16];
+    out_of_line[0..4].copy_from_slice(&13i32.to_ne_bytes());
+    let bad_col = array_node(1, 0, vec![ptr::null(), buf(&out_of_line)], vec![]);
+    assert!(import_columns(vec![leaf("vu", "s")], vec![bad_col], 1).is_err());
+}

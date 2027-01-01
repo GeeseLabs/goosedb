@@ -21,6 +21,7 @@ use arrow_schema::Field as ArrowField;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::Schema;
+use goose_parquet::variant::ffi_array_to_vector;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
@@ -28,7 +29,6 @@ use goose_vector::RowVector;
 use goose_vector::Vector;
 
 use crate::IoError;
-use crate::arrow_batch::ipc_array_to_vector;
 use crate::arrow_ffi::ARROW_FLAG_NULLABLE;
 use crate::arrow_ffi::ArrowArray;
 use crate::arrow_ffi::ArrowArrayStream;
@@ -294,7 +294,7 @@ fn convert_struct_array(
     let parent_valid = struct_parent_validity(struct_array);
     let mut columns = Vec::with_capacity(parsed.goose.fields.len());
     for (col, field) in struct_array.columns().iter().zip(&parsed.goose.fields) {
-        let mut vec = ipc_array_to_vector(col, &field.data_type)?;
+        let mut vec = ffi_array_to_vector(col, &field.data_type)?;
         if let Some(parent) = &parent_valid {
             vec = apply_parent_validity(vec, parent)?;
         }

@@ -96,7 +96,7 @@ pub(crate) fn record_batch_to_row_vector(
                 // A text root maps to VARIANT only for a JSON annotation or a JSON
                 // extension, so its strings are JSON documents, as in the scalar decoder.
                 // Structured roots decode to lists, structs and maps, never strings.
-                arrow_array_to_vector(arr, &field.data_type, true, uuid)?
+                arrow_array_to_vector(arr, &field.data_type, true, uuid, true)?
             }
         };
         cols.push(vec);
@@ -116,7 +116,11 @@ fn arrow_nulls_to_bitmap(arr: &dyn Array) -> Option<Bitmap> {
 }
 
 pub fn ipc_array_to_vector(arr: &ArrayRef, dt: &DataType) -> exn::Result<Vector, IoError> {
-    arrow_array_to_vector(arr, dt, *dt == DataType::Variant, None)
+    arrow_array_to_vector(arr, dt, *dt == DataType::Variant, None, true)
+}
+
+pub fn ffi_array_to_vector(arr: &ArrayRef, dt: &DataType) -> exn::Result<Vector, IoError> {
+    arrow_array_to_vector(arr, dt, *dt == DataType::Variant, None, false)
 }
 
 fn arrow_primitive_to_vector(arr: &ArrayRef, dt: &DataType) -> exn::Result<Vector, IoError> {
@@ -283,6 +287,7 @@ fn arrow_primitive_to_vector(arr: &ArrayRef, dt: &DataType) -> exn::Result<Vecto
 fn arrow_temporal_or_decimal_to_vector(
     arr: &ArrayRef,
     dt: &DataType,
+    decimal_overflow_is_corruption: bool,
 ) -> exn::Result<Vector, IoError> {
     let len = arr.len();
     let nulls = arrow_nulls_to_bitmap(arr.as_ref());
@@ -346,7 +351,13 @@ fn arrow_temporal_or_decimal_to_vector(
             for i in 0..len {
                 if a.is_valid(i) {
                     let v = a.value(i);
-                    goose_ir::decimal::checked(v, *p, *s).map_err(IoError::from)?;
+                    goose_ir::decimal::checked(v, *p, *s).map_err(|err| {
+                        if decimal_overflow_is_corruption {
+                            IoError::data_corruption(err.to_string())
+                        } else {
+                            IoError::from(err)
+                        }
+                    })?;
                     out.push(v);
                 } else {
                     out.push(0);
@@ -449,6 +460,7 @@ fn arrow_dictionary_to_vector(
     dt: &DataType,
     parse_json_strings: bool,
     uuid: Option<&LogicalLayout>,
+    decimal_overflow_is_corruption: bool,
 ) -> exn::Result<Vector, IoError> {
     let ArrowDataType::Dictionary(key_dt, _) = arr.data_type() else {
         unreachable!("non-dictionary dispatched to arrow_dictionary_to_vector");
@@ -458,7 +470,13 @@ fn arrow_dictionary_to_vector(
             let dict = arr.as_dictionary::<$key_ty>();
             let values_arr = dict.values();
             let count = values_arr.len();
-            let values = arrow_array_to_vector(values_arr, dt, parse_json_strings, uuid)?;
+            let values = arrow_array_to_vector(
+                values_arr,
+                dt,
+                parse_json_strings,
+                uuid,
+                decimal_overflow_is_corruption,
+            )?;
             let nulls = arrow_nulls_to_bitmap(arr.as_ref());
             if count == 0 {
                 return Ok(Vector::new_null(values.data_type(), arr.len()));
@@ -534,9 +552,16 @@ fn arrow_array_to_vector(
     dt: &DataType,
     parse_json_strings: bool,
     uuid: Option<&LogicalLayout>,
+    decimal_overflow_is_corruption: bool,
 ) -> exn::Result<Vector, IoError> {
     if matches!(arr.data_type(), ArrowDataType::Dictionary(_, _)) {
-        return arrow_dictionary_to_vector(arr, dt, parse_json_strings, uuid);
+        return arrow_dictionary_to_vector(
+            arr,
+            dt,
+            parse_json_strings,
+            uuid,
+            decimal_overflow_is_corruption,
+        );
     }
     match dt {
         DataType::Variant => arrow_array_to_variant(arr.as_ref(), parse_json_strings, uuid),
@@ -553,7 +578,7 @@ fn arrow_array_to_vector(
         | DataType::Float32
         | DataType::Float64 => arrow_primitive_to_vector(arr, dt),
         DataType::Date32 | DataType::TimestampMicros | DataType::Decimal(_, _) => {
-            arrow_temporal_or_decimal_to_vector(arr, dt)
+            arrow_temporal_or_decimal_to_vector(arr, dt, decimal_overflow_is_corruption)
         }
         DataType::Binary | DataType::Utf8 => arrow_bytes_to_vector(arr, dt, uuid),
         _ => exn::bail!(IoError::data_corruption(format!(
