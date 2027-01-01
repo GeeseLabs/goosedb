@@ -230,15 +230,26 @@ SELECT k FROM x UNION ALL SELECT k FROM x";
             panic!("expected a plan for {sql}")
         };
         goose_ir::variant::parse_json(&json).unwrap();
-        for key in ["elapsed_ms", "wall_ms"] {
+        // Per-operator reservation sizes depend on the physical layout.
+        // Keep the field names, units and numeric checks in the snapshot.
+        for (key, replacement) in [
+            ("elapsed_ms", "<time>"),
+            ("wall_ms", "<time>"),
+            ("active_reserved_bytes", "<bytes>"),
+            ("peak_reserved_bytes", "<bytes>"),
+        ] {
             let marker = format!(r#""{key}":""#);
             let mut offset = 0;
             while let Some(index) = json[offset..].find(&marker) {
                 let start = offset + index + marker.len();
                 let end = start + json[start..].find('"').unwrap();
-                assert!(json[start..end].parse::<f64>().unwrap() >= 0.0);
-                json.replace_range(start..end, "<time>");
-                offset = start + "<time>".len();
+                if replacement == "<bytes>" {
+                    json[start..end].parse::<u64>().unwrap();
+                } else {
+                    assert!(json[start..end].parse::<f64>().unwrap() >= 0.0);
+                }
+                json.replace_range(start..end, replacement);
+                offset = start + replacement.len();
             }
         }
         // One line per node keeps the ordered JSON readable in snapshot diffs.
@@ -275,15 +286,15 @@ SELECT k FROM x UNION ALL SELECT k FROM x";
     JOIN (VALUES (1), (2)) b(y) ON a.x = b.y
     JOIN (VALUES (1), (2)) c(z) ON b.y = c.z
 
-    {"operator":"Execution Profile","attributes":{},"metrics":{"elapsed_ms":"<time>","peak_reserved_bytes":"3664","spilled_bytes":"0","bound_violations":"0","max_q_error":"1","matched":"2","operators":"8","zero_actual":"0","output_rows":"2"},"children":[
-    {"operator":"HashJoinExec (Inner)","attributes":{"id":"1","detail":"y = z"},"metrics":{"rows_in":"4","rows_out":"2","wall_ms":"<time>","estimated":"2","actual":"2","q_error":"1","basis":"model with defaults"},"children":[
-    {"operator":"HashJoinExec (Inner)","attributes":{"id":"2","detail":"x = y"},"metrics":{"rows_in":"4","rows_out":"2","wall_ms":"<time>","estimated":"2","actual":"2","q_error":"1","basis":"model with defaults"},"children":[
-    {"operator":"ProjectExec","attributes":{"id":"3"},"metrics":{"rows_in":"2","rows_out":"2","wall_ms":"<time>"},"children":[
-    {"operator":"ValuesExec","attributes":{"id":"4"},"metrics":{"rows_in":"0","rows_out":"2","wall_ms":"<time>","planned_bytes":"0","morsels":"1","spilled_bytes":"0","spill_files":"0"},"children":[]}]},
-    {"operator":"ProjectExec","attributes":{"id":"5"},"metrics":{"rows_in":"2","rows_out":"2","wall_ms":"<time>"},"children":[
-    {"operator":"ValuesExec","attributes":{"id":"6"},"metrics":{"rows_in":"0","rows_out":"2","wall_ms":"<time>","planned_bytes":"0","morsels":"1","spilled_bytes":"0","spill_files":"0"},"children":[]}]}]},
-    {"operator":"ProjectExec","attributes":{"id":"7"},"metrics":{"rows_in":"2","rows_out":"2","wall_ms":"<time>"},"children":[
-    {"operator":"ValuesExec","attributes":{"id":"8"},"metrics":{"rows_in":"0","rows_out":"2","wall_ms":"<time>","planned_bytes":"0","morsels":"1","spilled_bytes":"0","spill_files":"0"},"children":[]}]}]}]}
+    {"operator":"Execution Profile","attributes":{},"metrics":{"elapsed_ms":"<time>","peak_reserved_bytes":"<bytes>","spilled_bytes":"0","bound_violations":"0","max_q_error":"1","matched":"2","operators":"8","zero_actual":"0","output_rows":"2"},"children":[
+    {"operator":"HashJoinExec (Inner)","attributes":{"id":"1","detail":"y = z"},"metrics":{"rows_in":"4","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0","estimated":"2","actual":"2","q_error":"1","basis":"model with defaults"},"children":[
+    {"operator":"HashJoinExec (Inner)","attributes":{"id":"2","detail":"x = y"},"metrics":{"rows_in":"4","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0","estimated":"2","actual":"2","q_error":"1","basis":"model with defaults"},"children":[
+    {"operator":"ProjectExec","attributes":{"id":"3"},"metrics":{"rows_in":"2","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0"},"children":[
+    {"operator":"ValuesExec","attributes":{"id":"4"},"metrics":{"rows_in":"0","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0","planned_bytes":"0","morsels":"1"},"children":[]}]},
+    {"operator":"ProjectExec","attributes":{"id":"5"},"metrics":{"rows_in":"2","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0"},"children":[
+    {"operator":"ValuesExec","attributes":{"id":"6"},"metrics":{"rows_in":"0","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0","planned_bytes":"0","morsels":"1"},"children":[]}]}]},
+    {"operator":"ProjectExec","attributes":{"id":"7"},"metrics":{"rows_in":"2","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0"},"children":[
+    {"operator":"ValuesExec","attributes":{"id":"8"},"metrics":{"rows_in":"0","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0","planned_bytes":"0","morsels":"1"},"children":[]}]}]}]}
     "#);
     insta::assert_snapshot!(snapshot("", cte), @r#"
     EXPLAIN FORMAT JSON WITH x(k) AS MATERIALIZED (VALUES (1), (2))
@@ -313,12 +324,12 @@ SELECT k FROM x UNION ALL SELECT k FROM x";
     EXPLAIN ANALYZE FORMAT JSON WITH x(k) AS MATERIALIZED (VALUES (1), (2))
     SELECT k FROM x UNION ALL SELECT k FROM x
 
-    {"operator":"Execution Profile","attributes":{},"metrics":{"elapsed_ms":"<time>","peak_reserved_bytes":"1256","spilled_bytes":"0","bound_violations":"0","max_q_error":"1","matched":"3","operators":"5","zero_actual":"0","output_rows":"4"},"children":[
-    {"operator":"UnionExec","attributes":{"id":"1"},"metrics":{"rows_in":"0","rows_out":"4","wall_ms":"<time>","estimated":"4","actual":"4","q_error":"1","basis":"model"},"children":[
-    {"operator":"MaterializeCte","attributes":{"cte":"1","id":"2"},"metrics":{"rows_in":"2","rows_out":"2","wall_ms":"<time>"},"children":[
-    {"operator":"ProjectExec","attributes":{"id":"3"},"metrics":{"rows_in":"2","rows_out":"2","wall_ms":"<time>","estimated":"2","actual":"2","q_error":"1","basis":"exact","bound":"2","within_bound":"true"},"children":[
-    {"operator":"ValuesExec","attributes":{"id":"4"},"metrics":{"rows_in":"0","rows_out":"2","wall_ms":"<time>","planned_bytes":"0","morsels":"1","spilled_bytes":"0","spill_files":"0","estimated":"2","actual":"2","q_error":"1","basis":"exact","bound":"2","within_bound":"true"},"children":[]}]}]},
-    {"operator":"CteScan","attributes":{"cte":"1","id":"5"},"metrics":{"rows_in":"0","rows_out":"2","wall_ms":"<time>"},"children":[]}]}]}
+    {"operator":"Execution Profile","attributes":{},"metrics":{"elapsed_ms":"<time>","peak_reserved_bytes":"<bytes>","spilled_bytes":"0","bound_violations":"0","max_q_error":"1","matched":"3","operators":"5","zero_actual":"0","output_rows":"4"},"children":[
+    {"operator":"UnionExec","attributes":{"id":"1"},"metrics":{"rows_in":"0","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"4","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0","estimated":"4","actual":"4","q_error":"1","basis":"model"},"children":[
+    {"operator":"MaterializeCte","attributes":{"cte":"1","id":"2"},"metrics":{"rows_in":"2","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0"},"children":[
+    {"operator":"ProjectExec","attributes":{"id":"3"},"metrics":{"rows_in":"2","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0","estimated":"2","actual":"2","q_error":"1","basis":"exact","bound":"2","within_bound":"true"},"children":[
+    {"operator":"ValuesExec","attributes":{"id":"4"},"metrics":{"rows_in":"0","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0","planned_bytes":"0","morsels":"1","estimated":"2","actual":"2","q_error":"1","basis":"exact","bound":"2","within_bound":"true"},"children":[]}]}]},
+    {"operator":"CteScan","attributes":{"cte":"1","id":"5"},"metrics":{"rows_in":"0","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0"},"children":[]}]}]}
     "#);
 }
 
