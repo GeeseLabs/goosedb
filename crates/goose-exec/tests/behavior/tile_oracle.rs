@@ -28,17 +28,21 @@ use goose_exec::execute_physical_plan;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
+use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::JoinType;
+use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::ScalarValue::Int64;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::TableScanSpec;
 use goose_ir::binary;
+use goose_ir::cast;
 use goose_ir::col_ref;
 use goose_ir::count_star;
 use goose_ir::lit;
+use goose_ir::scalar_fn;
 use goose_ir::sum;
 use goose_test_kit::fixtures::batches_to_rows;
 use goose_vector::AlignedBuffer;
@@ -279,6 +283,140 @@ fn seeded_dictionary_join_residual_and_aggregate_match_a_scalar_model() {
             run(&plan, &tables, size, usize::MAX, false).unwrap().0,
             seed,
         );
+    }
+}
+
+#[test]
+fn sparse_eof_retains_the_last_live_row_at_register_and_page_boundaries() {
+    let input = Schema::from_fields([Field::new("k", DataType::Int64, false)]).with_global_ids();
+    let k = col_ref(input.field(0));
+    let tables = Catalog::new();
+    for n in [
+        0_i64, 1, 2, 31, 32, 33, 63, 64, 65, 127, 128, 129, 1023, 1024, 1025, 4095, 4096, 4097,
+    ] {
+        // Keep a few rows in each block and always retain the final lane.
+        // Rows before the tail must precede it even after a ring drain.
+        let plan = PhysicalPlan::Project {
+            input: Box::new(PhysicalPlan::Filter {
+                input: Box::new(PhysicalPlan::Values {
+                    schema: input.clone(),
+                    rows: (0..n).map(|i| vec![Int64(i)]).collect(),
+                }),
+                predicate: (k.clone() % lit(17_i64))
+                    .eq(lit(0_i64))
+                    .or(k.clone().eq(lit(n - 1))),
+            }),
+            exprs: vec![k.clone() * lit(7_i64) + lit(5_i64)],
+            schema: Schema::from_fields([Field::new("out", DataType::Int64, false)])
+                .with_global_ids(),
+        };
+        let expected: Rows = (0..n)
+            .filter(|i| i % 17 == 0 || *i == n - 1)
+            .map(|i| vec![Int64(i * 7 + 5)])
+            .collect();
+        for limit in [1, usize::MAX] {
+            assert_eq!(
+                run(&plan, &tables, 4096, limit, false).unwrap().0,
+                expected,
+                "n={n}, limit={limit}"
+            );
+        }
+    }
+}
+
+#[test]
+fn live_and_short_circuited_faults_use_the_right_lane_of_the_second_tile() {
+    let s = Schema::from_fields([
+        Field::new("bad", DataType::Int64, false),
+        Field::new("text", DataType::Utf8, false),
+        Field::new("guard", DataType::Int64, true),
+    ])
+    .with_global_ids();
+    let bad = col_ref(s.field(0));
+    let guarded = bad.clone().eq(lit(1_i64));
+    let tables = Catalog::new();
+    for lane in [0, 31, 63] {
+        let input = PhysicalPlan::Filter {
+            input: Box::new(PhysicalPlan::Values {
+                schema: s.clone(),
+                rows: (0..129)
+                    .map(|i| {
+                        if i == 64 + lane {
+                            vec![Int64(1), ScalarValue::Utf8("oops".into()), Int64(23)]
+                        } else {
+                            vec![
+                                Int64(0),
+                                ScalarValue::Utf8("7".into()),
+                                ScalarValue::Null(DataType::Int64),
+                            ]
+                        }
+                    })
+                    .collect(),
+            }),
+            predicate: bad.clone().gte(lit(0_i64)),
+        };
+        let project = |expr, ty| PhysicalPlan::Project {
+            input: Box::new(input.clone()),
+            exprs: vec![expr],
+            schema: Schema::from_fields([Field::new("result", ty, false)]).with_global_ids(),
+        };
+        for (fault, code, good) in [
+            (lit(i64::MAX) + bad.clone(), ErrorCode::Overflow, i64::MAX),
+            (
+                binary(lit(7_i64), BinaryOp::IntDiv, lit(1_i64) - bad.clone()),
+                ErrorCode::DivisionByZero,
+                7,
+            ),
+            (
+                cast(col_ref(s.field(1)), DataType::Int64),
+                ErrorCode::TypeMismatch,
+                7,
+            ),
+        ] {
+            let live = project(fault.clone(), DataType::Int64);
+            let boolean = fault.clone().gt(lit(0_i64));
+            let case = Expr::Case {
+                operand: None,
+                when_then: vec![(guarded.clone(), lit(23_i64))],
+                else_expr: Some(Box::new(fault.clone())),
+                data_type: DataType::Int64,
+            };
+            let coalesce = scalar_fn(ScalarFunc::Coalesce, vec![col_ref(s.field(2)), fault]);
+            for limit in [1, usize::MAX] {
+                assert_eq!(
+                    run(&live, &tables, 129, limit, false).unwrap_err(),
+                    code,
+                    "lane={lane}, limit={limit}"
+                );
+                for (expr, ty, normal, skipped) in [
+                    (case.clone(), DataType::Int64, Int64(good), Int64(23)),
+                    (coalesce.clone(), DataType::Int64, Int64(good), Int64(23)),
+                    (
+                        bad.clone().eq(lit(0_i64)).and(boolean.clone()),
+                        DataType::Boolean,
+                        ScalarValue::Boolean(true),
+                        ScalarValue::Boolean(false),
+                    ),
+                    (
+                        guarded.clone().or(boolean.clone()),
+                        DataType::Boolean,
+                        ScalarValue::Boolean(true),
+                        ScalarValue::Boolean(true),
+                    ),
+                ] {
+                    let plan = project(expr, ty);
+                    let got = run(&plan, &tables, 129, limit, false).unwrap().0;
+                    assert_eq!(got.len(), 129);
+                    for (i, row) in got.iter().enumerate() {
+                        assert_eq!(
+                            row,
+                            std::slice::from_ref(if i == 64 + lane { &skipped } else { &normal }),
+                            "lane={lane}, limit={limit}, code={code:?}, row={i}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
