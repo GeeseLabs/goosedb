@@ -1414,7 +1414,7 @@ impl LaneLowerer {
             input_bindings: self.input_bindings,
             checked_slots,
             insts: self.insts,
-            direct_fault_regs: self.recheck_from.unwrap_or(self.reg_types.len()),
+            direct_fault_regs: Some(self.recheck_from.unwrap_or(self.reg_types.len())),
             reg_types: self.reg_types,
             used_cols,
             intermediate_filters: self.intermediate_filters,

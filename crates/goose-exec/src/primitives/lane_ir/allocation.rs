@@ -262,7 +262,7 @@ impl LaneProgram {
         // CountActive samples before reuse. A fault is replayed from the
         // block entry, since an SSA definition no longer owns a unique slot.
         self.intermediate_filters.clear();
-        self.direct_fault_regs = 0;
+        self.direct_fault_regs = None;
         Some(Allocation {
             map,
             residuals,

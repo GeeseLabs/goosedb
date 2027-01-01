@@ -792,7 +792,9 @@ unsafe fn eval_tile_inner<const PIPELINE: bool>(
         // Once a physical slot is reused the next instruction can no longer
         // provide a witness for this fault. Stop before a later instruction
         // reports another kind on an earlier lane.
-        if PIPELINE && ctx.errors.mask != 0 {
+        // A constant or dictionary projection can run an allocated
+        // program outside the pipeline interpreter too.
+        if ctx.errors.mask != 0 && (PIPELINE || program.direct_fault_regs.is_none()) {
             fault_pc = u32::try_from(pc).ok();
             break;
         }

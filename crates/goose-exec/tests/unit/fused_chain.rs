@@ -871,3 +871,37 @@ fn integer_predicate_masks_cover_the_sign_boundary_and_nulls() {
         }
     }
 }
+
+#[test]
+fn encoded_projections_keep_the_faulting_operation_when_slots_are_reused() {
+    use ScalarValue::Int64;
+    let host = GlobalContext::isolated().build();
+    let _guard = host.enter();
+    let schema = Arc::new(Schema::from_fields([Field::new(
+        "k",
+        DataType::Int64,
+        false,
+    )]));
+    let dict = Vector::from_dictionary(
+        AlignedBuffer::from_fn(130, |i| u32::from(i == 83)),
+        Vector::from_scalars(&DataType::Int64, &[Int64(2), Int64(0)]).unwrap(),
+        None,
+    )
+    .unwrap();
+    for key in [Vector::new_constant(Int64(0), 130), dict] {
+        let batch = RowVector::new(schema.clone(), vec![key]).unwrap();
+        let steps = vec![ChainStep::Project {
+            op: ProjectOp::new_compiled(
+                vec![binary(lit(10_i64), BinaryOp::Mod, col("k")) + lit(9_i64)],
+                &schema,
+                schema.clone(),
+                OperatorMetrics::new_arc(),
+            ),
+            name: "Modulo".into(),
+        }];
+        let plan = TileHarness::try_compile(schema.clone(), steps, host.clone()).unwrap();
+        let err = plan.process(batch).unwrap_err();
+        assert_eq!(err.code, ErrorCode::DivisionByZero);
+        assert_eq!(err.message, "Modulo by zero");
+    }
+}

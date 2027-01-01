@@ -427,8 +427,9 @@ pub struct LaneProgram {
     input_bindings: Vec<Arc<[BoundSlot]>>,
     checked_slots: Vec<usize>,
     intermediate_filters: Vec<Box<[Reg]>>,
-    /// Registers defined before this point can report a live SQL fault directly.
-    direct_fault_regs: usize,
+    /// The SSA prefix whose definitions remain available for diagnostics.
+    /// An allocated program must capture the failing instruction instead.
+    direct_fault_regs: Option<usize>,
     /// Maps `Reg(r)` to its dense slot in [`TileVecFile::slots`] (`u16::MAX` for fixed regs).
     /// Empty when `vec_slot_types` is empty.
     reg_vec_slot: Vec<u16>,
@@ -738,7 +739,7 @@ impl TileOutcome {
         let (failed, lane) = self.fault_witness?;
         let candidates = if let Some(pc) = self.fault_pc {
             std::slice::from_ref(program.insts.get(pc as usize)?)
-        } else if usize::from(failed.0) < program.direct_fault_regs {
+        } else if usize::from(failed.0) < program.direct_fault_regs? {
             program.insts.as_slice()
         } else {
             return None;
