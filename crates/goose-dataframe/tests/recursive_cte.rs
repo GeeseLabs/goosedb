@@ -152,6 +152,76 @@ const CASES: &[(&str, &str)] = &[
          SELECT SUM(n) FROM r)",
         "10",
     ),
+    // Nested WITH RECURSIVE reading outer working table snapshot + multiple refs + GROUP BY
+    // (#970).
+    (
+        "WITH RECURSIVE t AS ( \
+             SELECT 1 lv, 1 jc UNION ALL ( \
+                 WITH RECURSIVE t2 AS ( \
+                     SELECT 1 lv2, lv, 1 jc FROM t UNION ALL \
+                     SELECT lv2 + 1, lv, jc * (lv2 + 1) FROM t2 WHERE lv2 < lv \
+                 ) \
+                 SELECT t.lv + 1, MAX(t2.jc) FROM t2, t WHERE t.jc < 120 GROUP BY t.lv \
+             ) \
+         ) SELECT lv, jc FROM t",
+        "1 1,2 1,3 2,4 6,5 24,6 120",
+    ),
+    // Nested WITH RECURSIVE referencing outer working table in both base and recursive step,
+    // and 3-level nested recursion.
+    (
+        "WITH RECURSIVE t1(n) AS ( \
+             SELECT 1 UNION ALL ( \
+                 WITH RECURSIVE t2(k, cap) AS ( \
+                     SELECT 1, n FROM t1 UNION ALL \
+                     SELECT t2.k + 1, t2.cap FROM t2 JOIN t1 ON t1.n = t2.cap WHERE t2.k < t1.n \
+                 ) \
+                 SELECT cap + 1 FROM t2 WHERE k = cap AND cap < 4 \
+             ) \
+         ) SELECT n FROM t1",
+        "1,2,3,4",
+    ),
+    (
+        "WITH RECURSIVE a(x) AS ( \
+             SELECT 1 UNION ALL ( \
+                 WITH RECURSIVE b(y) AS ( \
+                     SELECT x FROM a UNION ALL ( \
+                         WITH RECURSIVE c(z) AS ( \
+                             SELECT y FROM b UNION ALL \
+                             SELECT z + 1 FROM c WHERE z < 2 \
+                         ) \
+                         SELECT MAX(z) + 1 FROM c, b WHERE b.y < 2 GROUP BY b.y \
+                     ) \
+                 ) \
+                 SELECT MAX(b.y) + a.x FROM b, a WHERE a.x < 3 GROUP BY a.x \
+             ) \
+         ) SELECT x FROM a",
+        "1,4",
+    ),
+    // Multiple references to the current-iteration working table in one recursive step.
+    (
+        "WITH RECURSIVE r(n) AS ( \
+             SELECT 1 UNION ALL \
+             SELECT a.n + b.n FROM r a JOIN r b ON a.n = b.n WHERE a.n < 16 \
+         ) SELECT n FROM r",
+        "1,16,2,4,8",
+    ),
+    (
+        "WITH RECURSIVE tree(n) AS ( \
+             SELECT 1 UNION ALL ( \
+                 SELECT n * 2 FROM tree WHERE n < 4 UNION ALL \
+                 SELECT n * 2 + 1 FROM tree WHERE n < 4 \
+             ) \
+         ) SELECT n FROM tree",
+        "1,2,3,4,5,6,7",
+    ),
+    // DISTINCT inside recursive term deduplicates each iteration's frontier.
+    (
+        "WITH RECURSIVE r(n) AS ( \
+             SELECT 1 UNION ALL \
+             SELECT DISTINCT n + 1 FROM r JOIN (VALUES (1), (2)) d(k) ON true WHERE n < 4 \
+         ) SELECT n FROM r",
+        "1,2,3,4",
+    ),
 ];
 
 fn session(config: ExecutionConfig) -> SessionContext {

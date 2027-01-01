@@ -214,7 +214,7 @@ SUMMARIZE (SELECT l_extendedprice, l_discount FROM sample.tpch.lineitem WHERE l_
 ## CTEs, Set Operations & Subqueries
 
 - **Common Table Expressions (`WITH`)**: `WITH cte [(c1, ...)] AS (...)` binds lexically at its declaration site and is evaluated lazily—unreferenced CTEs perform zero scans.
-- **Recursive CTEs (`WITH RECURSIVE`)**: `WITH RECURSIVE name [(cols)] AS (base UNION [ALL] step)` iterates `step` over the delta rows produced by the prior iteration until empty (`UNION` deduplicates visited rows so cyclic graph traversals terminate). `step` may reference `name` once, outside aggregates, `DISTINCT`, window functions, subqueries, and the nullable side of outer joins. Iteration is capped at `10,000` steps by default; adjust per session via `SET max_recursion_depth = <n>` (`0` disables the cap, subject to `sandbox_max_recursion_depth`; see [System Views & Settings](./system-views.md)).
+- **Recursive CTEs (`WITH RECURSIVE`)**: `WITH RECURSIVE name [(cols)] AS (base UNION [ALL] step)` iterates `step` over the delta rows produced by the prior iteration until empty (`UNION` deduplicates visited rows so cyclic graph traversals terminate). `step` may reference the current-iteration working table `name` multiple times, inside nested `WITH` / `WITH RECURSIVE` definitions, and under `GROUP BY` or `DISTINCT` (outside ungrouped aggregates, window functions, `ORDER BY`/`LIMIT`, expression subqueries, and the nullable side of outer joins). Iteration is capped at `10,000` steps by default; adjust per session via `SET max_recursion_depth = <n>` (`0` disables the cap, subject to `sandbox_max_recursion_depth`; see [System Views & Settings](./system-views.md)).
 
 ```sql
 WITH RECURSIVE reports(id, depth) AS (

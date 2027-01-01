@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
+
 use goose_ir::CteDef;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -169,72 +171,164 @@ fn validate_modifiers(name: &str, modifiers: &ast::QueryModifiers) -> exn::Resul
     Ok(())
 }
 
-/// An iteration sees only the rows added by the previous one. The recursive term must therefore
-/// derive its output from each of those rows independently.
+/// An iteration sees the immutable delta rows added by the previous one. Every reference to the
+/// working table in the recursive term (including multiple direct references and nested `WITH` /
+/// `WITH RECURSIVE` definitions) reads that current-iteration snapshot, so any construct that can
+/// synthesize rows from an empty delta (ungrouped aggregates, nullable outer-join sides) or read
+/// the working table from an expression subquery is rejected.
 fn validate_recursive_term(name: &str, step: &LogicalPlan, id: u64) -> exn::Result<(), SqlError> {
+    if !recursion::reads_relationally(step, id) {
+        exn::bail!(SqlError::invalid_sql(format!(
+            "Recursive reference to '{name}' is not allowed in a subquery expression"
+        )));
+    }
+    let mut dependent = HashSet::from([id]);
+    validate_recursive_node(name, step, &mut dependent)
+}
+
+fn reads_any_relationally(plan: &LogicalPlan, ids: &HashSet<u64>) -> bool {
+    plan.try_visit(&mut |node| match node {
+        LogicalPlan::CteRef { id, .. } if ids.contains(id) => Err(()),
+        _ => Ok(()),
+    })
+    .is_err()
+}
+
+#[stacksafe::stacksafe]
+fn has_any_ref(plan: &LogicalPlan, ids: &HashSet<u64>) -> bool {
+    if matches!(plan, LogicalPlan::CteRef { id, .. } if ids.contains(id)) {
+        return true;
+    }
+    let mut found = false;
+    plan.visit_direct_subqueries(&mut |subquery| {
+        if !found && has_any_ref(subquery, ids) {
+            found = true;
+        }
+    });
+    if found {
+        return true;
+    }
+    plan.try_for_each_child(|child| {
+        if has_any_ref(child, ids) {
+            Err(())
+        } else {
+            Ok(())
+        }
+    })
+    .is_err()
+}
+
+#[stacksafe::stacksafe]
+fn has_subquery_ref(plan: &LogicalPlan, ids: &HashSet<u64>) -> bool {
+    let mut found = false;
+    plan.visit_direct_subqueries(&mut |subquery| {
+        if !found && has_any_ref(subquery, ids) {
+            found = true;
+        }
+    });
+    if found {
+        return true;
+    }
+    plan.try_for_each_child(|child| {
+        if has_subquery_ref(child, ids) {
+            Err(())
+        } else {
+            Ok(())
+        }
+    })
+    .is_err()
+}
+
+#[stacksafe::stacksafe]
+fn validate_recursive_node(
+    name: &str,
+    node: &LogicalPlan,
+    dependent: &mut HashSet<u64>,
+) -> exn::Result<(), SqlError> {
     let reject = |place: &str| -> exn::Result<(), SqlError> {
         exn::bail!(SqlError::invalid_sql(format!(
             "Recursive reference to '{name}' is not allowed {place}"
         )))
     };
-    if recursion::count_references(step, id) > 1 {
-        return reject("more than once in the recursive term");
-    }
-    if !recursion::reads_relationally(step, id) {
+    let mut direct_subquery_ref = false;
+    node.visit_direct_subqueries(&mut |subquery| {
+        if !direct_subquery_ref && has_any_ref(subquery, dependent) {
+            direct_subquery_ref = true;
+        }
+    });
+    if direct_subquery_ref {
         return reject("in a subquery expression");
     }
-    let mut node = step;
-    loop {
-        node = match node {
-            LogicalPlan::Aggregate { .. } => {
-                return reject("under an aggregate function, GROUP BY or DISTINCT");
+    if !reads_any_relationally(node, dependent) {
+        return Ok(());
+    }
+    match node {
+        LogicalPlan::Aggregate {
+            input,
+            group_exprs,
+            grouping_sets,
+            ..
+        } => {
+            if group_exprs.is_empty() || grouping_sets.iter().any(|set| set.keys.is_empty()) {
+                return reject("under an aggregate function without GROUP BY");
             }
-            LogicalPlan::Window { .. } => return reject("under a window function"),
-            LogicalPlan::Sort { .. } | LogicalPlan::Limit { .. } => {
-                return reject("under ORDER BY or LIMIT");
-            }
-            LogicalPlan::WithCtes { ctes, body } => {
-                if ctes
-                    .iter()
-                    .any(|def| recursion::reads_relationally(&def.plan, id))
-                {
-                    return reject("in a nested WITH definition");
+            validate_recursive_node(name, input, dependent)
+        }
+        LogicalPlan::Window { .. } => reject("under a window function"),
+        LogicalPlan::Sort { .. } | LogicalPlan::Limit { .. } => reject("under ORDER BY or LIMIT"),
+        LogicalPlan::WithCtes { ctes, body } => {
+            let prev = dependent.clone();
+            let result = (|| {
+                for def in ctes {
+                    if has_subquery_ref(&def.plan, dependent) {
+                        return reject("in a subquery expression");
+                    }
+                    if reads_any_relationally(&def.plan, dependent) {
+                        dependent.insert(def.id);
+                    }
                 }
-                body
+                validate_recursive_node(name, body, dependent)
+            })();
+            *dependent = prev;
+            result
+        }
+        LogicalPlan::Join {
+            left, right, kind, ..
+        } => {
+            let join_type = kind.schema_join_type();
+            if reads_any_relationally(left, dependent) {
+                if matches!(join_type, JoinType::Right | JoinType::Full) {
+                    return reject("on the nullable side of an outer join");
+                }
+                validate_recursive_node(name, left, dependent)?;
             }
-            LogicalPlan::Join {
-                left, right, kind, ..
-            } => {
-                let join_type = kind.schema_join_type();
-                if recursion::reads_relationally(left, id) {
-                    if matches!(join_type, JoinType::Right | JoinType::Full) {
+            if reads_any_relationally(right, dependent) {
+                if matches!(kind, JoinKind::Asof(_)) {
+                    return reject("on the right side of an ASOF join");
+                }
+                match join_type {
+                    JoinType::Inner | JoinType::Cross | JoinType::Right => {
+                        validate_recursive_node(name, right, dependent)?;
+                    }
+                    JoinType::Left | JoinType::Full => {
                         return reject("on the nullable side of an outer join");
                     }
-                    left
-                } else {
-                    if matches!(kind, JoinKind::Asof(_)) {
-                        return reject("on the right side of an ASOF join");
-                    }
-                    match join_type {
-                        JoinType::Inner | JoinType::Cross | JoinType::Right => right,
-                        JoinType::Left | JoinType::Full => {
-                            return reject("on the nullable side of an outer join");
-                        }
-                        _ => return reject("on the right side of a semi or anti join"),
-                    }
+                    _ => return reject("on the right side of a semi or anti join"),
                 }
             }
-            LogicalPlan::Unnest { input, .. }
-            | LogicalPlan::Filter { input, .. }
-            | LogicalPlan::Project { input, .. } => input,
-            LogicalPlan::Union { inputs, .. } => inputs
-                .iter()
-                .find(|input| recursion::reads_relationally(input, id))
-                .expect("one input reads the recursive reference"),
-            LogicalPlan::CteRef { .. } => return Ok(()),
-            LogicalPlan::TableScan(_) | LogicalPlan::Values { .. } => {
-                unreachable!("the path leads to the recursive reference")
+            Ok(())
+        }
+        LogicalPlan::Unnest { input, .. }
+        | LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Project { input, .. } => validate_recursive_node(name, input, dependent),
+        LogicalPlan::Union { inputs, .. } => {
+            for input in inputs {
+                validate_recursive_node(name, input, dependent)?;
             }
-        };
+            Ok(())
+        }
+        LogicalPlan::CteRef { .. } | LogicalPlan::TableScan(_) | LogicalPlan::Values { .. } => {
+            Ok(())
+        }
     }
 }

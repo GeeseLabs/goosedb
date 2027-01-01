@@ -409,6 +409,53 @@ fn recursive_definitions_detach_and_reattach_unchanged() {
     assert_eq!(recursion::working_table_id("\u{1}recursive:x"), None);
     assert_eq!(recursion::working_table_id("\u{1}recursive:7"), Some(7));
     assert_eq!(recursion::recursive_cte_id(1), (1 << 61) + (1 << 20));
+
+    // Nested recursive CTE inside an outer recursive step stays scoped inside the outer step
+    // when the outer level is detached, and inner attach leaves outer working scans intact.
+    let inner_def = CteDef {
+        materialized: true,
+        id: 20,
+        plan: LogicalPlan::Union {
+            inputs: vec![reference(10), reference(20)],
+            schema: schema(),
+        },
+    };
+    let outer_step = LogicalPlan::WithCtes {
+        ctes: vec![inner_def],
+        body: Box::new(LogicalPlan::Union {
+            inputs: vec![reference(20), reference(10)],
+            schema: schema(),
+        }),
+    };
+    let outer_def = CteDef {
+        materialized: true,
+        id: 10,
+        plan: LogicalPlan::Union {
+            inputs: vec![values(1), outer_step],
+            schema: schema(),
+        },
+    };
+    let nested = LogicalPlan::WithCtes {
+        ctes: vec![outer_def],
+        body: Box::new(reference(10)),
+    };
+    let (outer_body, mut outer_rec) = recursion::detach(nested);
+    assert_eq!(outer_rec.len(), 1);
+    assert_eq!(outer_rec[0].id, 10);
+    assert!(recursion::has_recursive_cte(&outer_rec[0].step));
+    assert_eq!(recursion::count_references(&outer_rec[0].step, 10), 0);
+    let (inner_body, inner_rec) = recursion::detach(outer_rec[0].step.take());
+    assert_eq!(inner_rec.len(), 1);
+    assert_eq!(inner_rec[0].id, 20);
+    assert!(!recursion::has_recursive_cte(&inner_body));
+    let reattached_step = recursion::attach(inner_body, inner_rec);
+    // Inner attach restores CteRef(20) while leaving outer "\u{1}recursive:10" scans untouched.
+    assert_eq!(recursion::count_references(&reattached_step, 20), 2);
+    assert_eq!(recursion::count_references(&reattached_step, 10), 0);
+    outer_rec[0].step = reattached_step;
+    let restored = recursion::attach(outer_body, outer_rec);
+    assert_eq!(recursion::count_references(&restored, 10), 3);
+    assert_eq!(recursion::count_references(&restored, 20), 2);
 }
 
 #[test]

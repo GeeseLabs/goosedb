@@ -129,7 +129,7 @@ pub fn count_references(plan: &LogicalPlan, id: u64) -> usize {
 
 /// Whether the plan defines a recursive CTE anywhere, including in expression subqueries.
 pub fn has_recursive_cte(plan: &LogicalPlan) -> bool {
-    !recursive_ids(plan).is_empty()
+    !outermost_recursive_ids(plan).is_empty()
 }
 
 /// Identifies the detached recursive definition an opaque scan stands for.
@@ -137,37 +137,19 @@ pub fn working_table_id(table_name: &str) -> Option<u64> {
     table_name.strip_prefix(WORKING_TABLE_PREFIX)?.parse().ok()
 }
 
-/// Removes recursive definitions from `plan`, dependencies first.
+/// Removes the outermost recursive definitions from `plan`, dependencies first.
+///
+/// Any recursive CTE nested inside another recursive CTE's `base` or `step` stays lexically
+/// scoped inside that branch so each iteration of the outer fixpoint evaluates it against the
+/// outer working table snapshot.
 pub fn detach(plan: LogicalPlan) -> (LogicalPlan, Vec<RecursiveCte>) {
-    let ids = recursive_ids(&plan);
+    let ids = outermost_recursive_ids(&plan);
     if ids.is_empty() {
         return (plan, Vec::new());
     }
     let mut ordinary = HashMap::new();
     let mut recursive = Vec::new();
-    let body = map_plans(plan, &mut |mut node| {
-        match &mut node {
-            LogicalPlan::CteRef { id, schema } if ids.contains(id) => {
-                return LogicalPlan::TableScan(TableScanSpec::new(
-                    format!("{WORKING_TABLE_PREFIX}{id}"),
-                    std::mem::take(schema),
-                ));
-            }
-            LogicalPlan::WithCtes { ctes, body } => {
-                let (fixpoints, kept) = std::mem::take(ctes)
-                    .into_iter()
-                    .partition::<Vec<_>, _>(|def| ids.contains(&def.id));
-                recursive.extend(fixpoints.into_iter().map(RecursiveCte::from_definition));
-                ordinary.extend(kept.iter().map(|def| (def.id, def.clone())));
-                if kept.is_empty() {
-                    return body.take();
-                }
-                *ctes = kept;
-            }
-            _ => {}
-        }
-        node
-    });
+    let body = detach_node(plan, &ids, &mut ordinary, &mut recursive);
     for cte in &mut recursive {
         cte.base = close(cte.base.take(), &ordinary, false);
         // The step runs once per iteration. Evaluate the CTEs it shares only once.
@@ -176,16 +158,18 @@ pub fn detach(plan: LogicalPlan) -> (LogicalPlan, Vec<RecursiveCte>) {
     (body, dependencies_first(recursive))
 }
 
-/// Defines `recursive` around `body` again, resolving every opaque scan to its CTE.
+/// Defines `recursive` around `body` again, resolving every opaque scan belonging to `recursive`
+/// back to its CTE reference while leaving enclosing outer working-table scans intact.
 pub fn attach(body: LogicalPlan, recursive: Vec<RecursiveCte>) -> LogicalPlan {
     if recursive.is_empty() {
         return body;
     }
+    let attached_ids: HashSet<u64> = recursive.iter().map(|cte| cte.id).collect();
     let resolve = |plan| {
         map_plans(plan, &mut |node| match node {
             LogicalPlan::TableScan(ref scan) => match working_table_id(&scan.table_name) {
-                Some(id) => resolve_scan(id, scan),
-                None => node,
+                Some(id) if attached_ids.contains(&id) => resolve_scan(id, scan),
+                _ => node,
             },
             node => node,
         })
@@ -235,18 +219,97 @@ fn resolve_scan(id: u64, scan: &TableScanSpec) -> LogicalPlan {
     plan
 }
 
-fn recursive_ids(plan: &LogicalPlan) -> HashSet<u64> {
-    let mut ids = HashSet::new();
-    visit_all(plan, &mut |node| {
-        if let LogicalPlan::WithCtes { ctes, .. } = node {
-            ids.extend(
-                ctes.iter()
-                    .filter(|def| def.is_recursive())
-                    .map(|def| def.id),
-            );
+/// Collects only the outermost recursive CTE IDs (not lexically nested inside another
+/// recursive CTE's definition).
+fn outermost_recursive_ids(plan: &LogicalPlan) -> HashSet<u64> {
+    #[stacksafe::stacksafe]
+    fn walk(plan: &LogicalPlan, out: &mut HashSet<u64>) {
+        if let LogicalPlan::WithCtes { ctes, body } = plan {
+            for def in ctes {
+                if def.is_recursive() {
+                    out.insert(def.id);
+                } else {
+                    walk(&def.plan, out);
+                }
+            }
+            walk(body, out);
+            return;
         }
-    });
+        plan.visit_direct_subqueries(&mut |subquery| walk(subquery, out));
+        for child in plan.children() {
+            walk(child, out);
+        }
+    }
+    let mut ids = HashSet::new();
+    walk(plan, &mut ids);
     ids
+}
+
+fn replace_working_refs(plan: LogicalPlan, ids: &HashSet<u64>) -> LogicalPlan {
+    map_plans(plan, &mut |mut node| {
+        if let LogicalPlan::CteRef { id, schema } = &mut node
+            && ids.contains(id)
+        {
+            return LogicalPlan::TableScan(TableScanSpec::new(
+                format!("{WORKING_TABLE_PREFIX}{id}"),
+                std::mem::take(schema),
+            ));
+        }
+        node
+    })
+}
+
+#[stacksafe::stacksafe]
+fn detach_node(
+    mut node: LogicalPlan,
+    ids: &HashSet<u64>,
+    ordinary: &mut HashMap<u64, CteDef>,
+    recursive: &mut Vec<RecursiveCte>,
+) -> LogicalPlan {
+    match &mut node {
+        LogicalPlan::CteRef { id, schema } if ids.contains(id) => {
+            return LogicalPlan::TableScan(TableScanSpec::new(
+                format!("{WORKING_TABLE_PREFIX}{id}"),
+                std::mem::take(schema),
+            ));
+        }
+        LogicalPlan::WithCtes { ctes, body } => {
+            let mut kept = Vec::with_capacity(ctes.len());
+            for mut def in std::mem::take(ctes) {
+                if ids.contains(&def.id) {
+                    def.plan = replace_working_refs(def.plan, ids);
+                    recursive.push(RecursiveCte::from_definition(def));
+                } else {
+                    def.plan = detach_node(def.plan, ids, ordinary, recursive);
+                    ordinary.insert(def.id, def.clone());
+                    kept.push(def);
+                }
+            }
+            let body = detach_node(body.take(), ids, ordinary, recursive);
+            if kept.is_empty() {
+                return body;
+            }
+            return LogicalPlan::WithCtes {
+                ctes: kept,
+                body: Box::new(body),
+            };
+        }
+        _ => {}
+    }
+    let mut node = transform_plan_exprs_infallible(node, &mut |expr| {
+        transform_expr_up_infallible(expr, &mut |mut expr| {
+            if let Some(subquery) = expr.subquery_plan_mut() {
+                *subquery = detach_node(subquery.take(), ids, ordinary, recursive);
+            }
+            Transformed::yes(expr)
+        })
+    })
+    .data;
+    let Ok(()) = node.try_for_each_child_mut(|child| {
+        *child = detach_node(child.take(), ids, ordinary, recursive);
+        Ok::<_, std::convert::Infallible>(())
+    });
+    node
 }
 
 /// Copies the ordinary definitions `plan` reads from enclosing scopes next to it.
