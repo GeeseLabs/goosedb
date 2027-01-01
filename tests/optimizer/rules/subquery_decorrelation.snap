@@ -10,18 +10,23 @@ ORDER BY d.id NULLS LAST
 WithCtes
 ├─ CTE 1:
 │  └─ TableScan: dim projection=[id]
+├─ CTE 2:
+│  └─ Aggregate: groupBy=[[__subquery_0]], aggr=[[]]
+│     └─ Project: [id AS __subquery_0]
+│        └─ CteRef 1
 └─ Body:
    └─ Sort: [id ASC NULLS LAST]
-      └─ Project: [id, CASE WHEN (__subquery_5 IS NULL) THEN NULL ELSE __subquery_3 END AS total_qty]
-         └─ Join (Left): on=[], filter=(id IS NOT DISTINCT FROM __subquery_4)
+      └─ Project: [id, __subquery_2 AS total_qty]
+         └─ Join (Single): on=[], filter=(id IS NOT DISTINCT FROM __subquery_3)
             ├─ CteRef 1
-            └─ Project: [SUM(qty) AS __subquery_3, __subquery_1 AS __subquery_4, true AS __subquery_5]
-               └─ Aggregate: groupBy=[[__subquery_0 AS __subquery_1]], aggr=[[SUM(qty)]]
-                  └─ Join (Inner): on=[k = __subquery_0]
-                     ├─ TableScan: fact projection=[k, qty]
-                     └─ Aggregate: groupBy=[[__subquery_0]], aggr=[[]]
-                        └─ Project: [id AS __subquery_0]
-                           └─ CteRef 1
+            └─ Project: [SUM(qty) AS __subquery_2, __subquery_1 AS __subquery_3]
+               └─ Join (Left): on=[], filter=(__subquery_0 IS NOT DISTINCT FROM __subquery_1)
+                  ├─ Project: [__subquery_0 AS __subquery_1]
+                  │  └─ CteRef 2
+                  └─ Aggregate: groupBy=[[__subquery_0]], aggr=[[SUM(qty)]]
+                     └─ Join (Inner): on=[k = __subquery_0]
+                        ├─ TableScan: fact projection=[k, qty]
+                        └─ CteRef 2
 
 
 == positive_correlated_scalar_count_zero_on_empty_group

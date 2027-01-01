@@ -32,10 +32,13 @@ use goose_ir::lit;
 use goose_ir::next_column_id;
 use goose_ir::transform_expr_up;
 use goose_ir::transform_plan_exprs;
+use goose_ir::transform_plan_up_infallible;
 
+use crate::algebra::plan_is_infallible_subquery_mut;
 use crate::rules::subquery::Pulled;
 use crate::rules::subquery::Rewrite;
 use crate::rules::subquery::conditional;
+use crate::rules::subquery::correlation_key;
 use crate::rules::subquery::has_outer;
 use crate::rules::subquery::has_parent_reference;
 use crate::rules::subquery::refers_to_left;
@@ -43,6 +46,7 @@ use crate::rules::subquery::restore;
 use crate::support::bindings::resolved_col_ref;
 use crate::support::bindings::same_physical_expr;
 use crate::support::bindings::substitute_by_id;
+use crate::support::bindings::wrap_filter;
 
 pub struct DependentJoin {
     domain: LogicalPlan,
@@ -626,6 +630,14 @@ impl DependentJoin {
                 }
                 return Ok(restore(plan, self.extended(original)));
             }
+            LogicalPlan::WithCtes { ctes, body } => {
+                if ctes.iter().any(|c| self.correlates(&c.plan)) {
+                    return Err(IrError::invalid_sql(
+                        "Correlated CTE inside subquery is not supported",
+                    ));
+                }
+                **body = self.push(body.take(), rewrite)?;
+            }
             _ => {
                 return Err(IrError::invalid_sql(
                     "Unsupported operator in dependent join",
@@ -745,5 +757,309 @@ impl DependentJoin {
             exprs,
             schema: self.extended(original),
         }
+    }
+}
+
+/// Returns `true` when `plan` has a non-equality correlation predicate below an `Aggregate` or
+/// `Limit`, requiring distinct outer bindings (`DependentJoin`) to group or partition per binding.
+#[stacksafe::stacksafe]
+fn needs_binding_domain(plan: &LogicalPlan, per_binding: bool) -> bool {
+    let per_binding = per_binding
+        || matches!(
+            plan,
+            LogicalPlan::Aggregate { .. } | LogicalPlan::Limit { .. }
+        );
+    if per_binding {
+        let needs = |predicate: &Expr, factor: bool| {
+            let factored;
+            let expr = if factor {
+                factored =
+                    crate::rules::predicate_pushdown::factor_common_conjuncts(predicate.clone())
+                        .map(|t| t.data)
+                        .unwrap_or_else(|_| predicate.clone());
+                &factored
+            } else {
+                predicate
+            };
+            goose_ir::split_conjunction_ref(expr)
+                .into_iter()
+                .any(|p| has_outer(p) && correlation_key(p).is_none())
+        };
+        match plan {
+            LogicalPlan::Filter { predicate, .. } if needs(predicate, true) => return true,
+            LogicalPlan::Join {
+                kind, condition, ..
+            } if condition.as_ref().is_some_and(|c| needs(c, false))
+                || kind.as_mark_in().is_some_and(|s| {
+                    (has_outer(&s.left_expr) || has_outer(&s.right_expr))
+                        && correlation_key(&s.left_expr.clone().eq(s.right_expr.clone())).is_none()
+                }) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    plan.children()
+        .into_iter()
+        .any(|p| needs_binding_domain(p, per_binding))
+}
+
+/// Returns `true` when `plan` contains any equality correlation key that
+/// `split_correlation_predicates_in` would separate from residual predicates.
+#[stacksafe::stacksafe]
+fn has_any_correlation_key(plan: &LogicalPlan) -> bool {
+    let predicate_has_key = |predicate: &Expr| {
+        let factored = crate::rules::predicate_pushdown::factor_common_conjuncts(predicate.clone())
+            .map(|t| t.data)
+            .unwrap_or_else(|_| predicate.clone());
+        goose_ir::split_conjunction_ref(&factored)
+            .into_iter()
+            .any(|c| correlation_key(c).is_some())
+    };
+    let direct = match plan {
+        LogicalPlan::Filter { predicate, .. } => predicate_has_key(predicate),
+        LogicalPlan::Join {
+            condition: Some(cond),
+            ..
+        } => predicate_has_key(cond),
+        _ => false,
+    };
+    direct || plan.children().into_iter().any(has_any_correlation_key)
+}
+
+/// Returns `true` when `plan` is a correlated equality filter over an uncorrelated single-table
+/// grouped `SUM` subquery (the `EXISTS` mirror of `is_plain_grouped_sum_in_subquery`), so bare
+/// `JOIN` outer inputs keep `LeftSemi` unwrapped for `GroupedMembership` fusion.
+fn is_plain_grouped_sum_correlated_exists(mut plan: &LogicalPlan) -> bool {
+    while let LogicalPlan::Project { input, exprs, .. } = plan {
+        if exprs.iter().any(|e| !e.is_infallible()) {
+            return false;
+        }
+        plan = input;
+    }
+    let LogicalPlan::Filter { input, predicate } = plan else {
+        return false;
+    };
+    if has_parent_reference(input) {
+        return false;
+    }
+    let source = input.schema_ref();
+    if !crate::algebra::expr_is_infallible_folded(predicate, &source, true) {
+        return false;
+    }
+    let factored = crate::rules::predicate_pushdown::factor_common_conjuncts(predicate.clone())
+        .map(|t| t.data)
+        .unwrap_or_else(|_| predicate.clone());
+    if !goose_ir::split_conjunction_ref(&factored)
+        .into_iter()
+        .all(|c| correlation_key(c).is_some())
+    {
+        return false;
+    }
+    crate::rules::subquery::attach::is_plain_grouped_sum_in_subquery(input)
+}
+
+/// Returns `true` when direct predicate lifting (`Rewrite::pull`) cannot introduce out-of-domain
+/// evaluation errors for `plan`.
+///
+/// Compared with strict `plan_is_infallible_subquery_mut`, a correlated non-equi `Filter`
+/// conjunct that sits outside any `Aggregate`/`Limit`/`Window` and in a subquery with no
+/// equi-correlation keys (`under_key_consumer == false`) is lifted directly into the outer join's
+/// residual filter, so it only runs on active `(outer, inner)` pairs in original conjunct order.
+#[stacksafe::stacksafe]
+fn correlated_subquery_is_direct_lift_safe(
+    plan: &LogicalPlan,
+    under_key_consumer: bool,
+    scope: &mut crate::algebra::Scope,
+) -> bool {
+    if plan_is_infallible_subquery_mut(plan, scope) {
+        return true;
+    }
+    if under_key_consumer {
+        return false;
+    }
+    match plan {
+        LogicalPlan::WithCtes { ctes, body } => {
+            let mut undo = Vec::with_capacity(ctes.len());
+            let mut safe = true;
+            for def in ctes {
+                let prev = scope.remove(&def.id);
+                undo.push((def.id, prev));
+                let def_safe = plan_is_infallible_subquery_mut(&def.plan, scope);
+                safe &= def_safe;
+                if def_safe {
+                    scope.insert(
+                        def.id,
+                        goose_ir::properties::LogicalProperties {
+                            infallible: true,
+                            schema: Some(std::sync::Arc::new(def.plan.schema())),
+                            ..goose_ir::properties::LogicalProperties::default()
+                        },
+                    );
+                }
+            }
+            let body_safe = safe && correlated_subquery_is_direct_lift_safe(body, false, scope);
+            crate::algebra::restore_scope(scope, undo);
+            body_safe
+        }
+        LogicalPlan::Filter { input, predicate } => {
+            let source = input.schema_ref();
+            let factored =
+                crate::rules::predicate_pushdown::factor_common_conjuncts(predicate.clone())
+                    .map(|t| t.data)
+                    .unwrap_or_else(|_| predicate.clone());
+            let local_safe = goose_ir::split_conjunction_ref(&factored)
+                .into_iter()
+                .all(|c| {
+                    has_outer(c)
+                        || crate::algebra::expr_with_subqueries_infallible(c, &source, scope)
+                });
+            local_safe && correlated_subquery_is_direct_lift_safe(input, false, scope)
+        }
+        LogicalPlan::Project { input, exprs, .. } => {
+            let source = input.schema_ref();
+            exprs
+                .iter()
+                .all(|e| crate::algebra::expr_is_infallible_folded(e, &source, true))
+                && correlated_subquery_is_direct_lift_safe(input, false, scope)
+        }
+        LogicalPlan::Sort { input, exprs } => {
+            let source = input.schema_ref();
+            exprs
+                .iter()
+                .all(|s| crate::algebra::expr_is_infallible_folded(&s.expr, &source, true))
+                && correlated_subquery_is_direct_lift_safe(input, false, scope)
+        }
+        LogicalPlan::Join {
+            left,
+            right,
+            condition,
+            schema,
+            kind: goose_ir::JoinKind::Regular(join_type),
+        } if !matches!(join_type, JoinType::Single) => {
+            let ls = left.schema_ref();
+            let rs = right.schema_ref();
+            let cond_ok = condition.as_ref().is_none_or(|c| {
+                crate::algebra::infallibility::join_exprs_safe_with_output(
+                    &ls,
+                    &rs,
+                    Some(schema),
+                    Some(c),
+                ) || crate::algebra::expr_is_infallible_folded(c, &ls.merge(&rs), true)
+            });
+            cond_ok
+                && correlated_subquery_is_direct_lift_safe(left, false, scope)
+                && correlated_subquery_is_direct_lift_safe(right, false, scope)
+        }
+        _ => false,
+    }
+}
+
+impl Rewrite {
+    /// Decorrelates `inner` against `outer`, routing guarded-fallible, non-equi-grouped, and
+    /// structurally dependent subqueries through `DependentJoin` while keeping direct-lift-safe
+    /// subqueries on predicate lifting.
+    pub(crate) fn pull_for_outer(
+        &mut self,
+        outer: &mut LogicalPlan,
+        inner: LogicalPlan,
+        guard: Option<&Expr>,
+        outputs: Option<Vec<&Expr>>,
+    ) -> Result<Pulled, IrError> {
+        let skip_grouped_sum = guard.is_none()
+            && !matches!(outer, LogicalPlan::Filter { .. })
+            && is_plain_grouped_sum_correlated_exists(&inner);
+        let under_key_consumer = guard.is_some() || has_any_correlation_key(&inner);
+        let needs_dependent = DependentJoin::required(&inner, false)
+            || needs_binding_domain(&inner, false)
+            || (!skip_grouped_sum
+                && !correlated_subquery_is_direct_lift_safe(
+                    &inner,
+                    under_key_consumer,
+                    &mut self.safe_ctes,
+                ));
+        if needs_dependent {
+            self.share_outer(outer);
+            let source = wrap_filter(outer.clone(), guard.cloned().into_iter().collect());
+            return DependentJoin::new(source, &inner, self)?.eliminate(inner, self);
+        }
+        self.pull(inner, outputs)
+    }
+
+    /// Builds the 0-column, at-most-1-row Domain Gate:
+    /// `Limit(1, Project([], Filter(guard, outer)))` (or `Limit(1, Project([], outer))`).
+    ///
+    /// Emits 1 empty row when at least one active outer row satisfies `guard` (or `outer` is
+    /// non-empty), and 0 rows otherwise.
+    pub(crate) fn build_domain_gate(
+        &mut self,
+        outer: &mut LogicalPlan,
+        guard: Option<&Expr>,
+    ) -> LogicalPlan {
+        self.share_outer(outer);
+        let active = match guard {
+            Some(mask) => wrap_filter(outer.clone(), vec![mask.clone()]),
+            None => outer.clone(),
+        };
+        LogicalPlan::Limit {
+            input: Box::new(LogicalPlan::Project {
+                input: Box::new(active),
+                exprs: Vec::new(),
+                schema: Schema::empty(),
+            }),
+            skip: 0,
+            fetch: Some(1),
+        }
+    }
+
+    /// Gates an uncorrelated multi-row subquery plan (`IN`, quantified comparison, or volatile
+    /// shared source) by a 0-column 1-row Domain Gate via keyless `LeftSemi(_, gate)`.
+    ///
+    /// When `gate` produces 0 rows, execution short-circuits before evaluating `inner`; when
+    /// `gate` produces 1 row, `inner` runs normally and keeps its own empty-join short-circuiting.
+    pub(crate) fn gate_plan_with_domain(
+        &mut self,
+        inner: LogicalPlan,
+        mut gate: LogicalPlan,
+    ) -> LogicalPlan {
+        let semi = |node: LogicalPlan, g: LogicalPlan| {
+            let schema = node.schema();
+            LogicalPlan::Join {
+                left: Box::new(node),
+                right: Box::new(g),
+                kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
+                condition: None,
+                schema,
+            }
+        };
+        let mut has_internal_join = false;
+        let _ = inner.try_visit(&mut |p| {
+            if matches!(p, LogicalPlan::Join { .. }) {
+                has_internal_join = true;
+                return Err(());
+            }
+            Ok(())
+        });
+        if !has_internal_join {
+            return semi(inner, gate);
+        }
+        self.share_outer(&mut gate);
+        let gated = transform_plan_up_infallible(inner, &mut |node| {
+            if matches!(
+                node,
+                LogicalPlan::TableScan(_)
+                    | LogicalPlan::CteRef { .. }
+                    | LogicalPlan::Values { .. }
+                    | LogicalPlan::Aggregate { .. }
+                    | LogicalPlan::Window { .. }
+                    | LogicalPlan::Unnest { .. }
+            ) {
+                return Transformed::yes(semi(node, gate.clone()));
+            }
+            Transformed::no(node)
+        })
+        .data;
+        semi(gated, gate)
     }
 }
