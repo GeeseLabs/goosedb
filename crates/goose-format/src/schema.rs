@@ -281,6 +281,17 @@ impl GooseSchema {
         self.fields.is_empty()
     }
 
+    /// Whether this schema contains any nested (`Struct`, `List`, or `Map`) columns.
+    #[inline]
+    pub fn has_nested_types(&self) -> bool {
+        self.fields.iter().any(|f| {
+            matches!(
+                f.logical_type,
+                GooseLogicalType::List | GooseLogicalType::Struct | GooseLogicalType::Map
+            )
+        })
+    }
+
     /// Validates unique non-zero field IDs and every field's logical/physical type pairing.
     pub fn validate(&self) -> Result<(), FormatError> {
         let mut ids = HashSet::with_capacity(self.fields.len());
@@ -395,15 +406,27 @@ impl GooseField {
                     ));
                 }
             }
-            GooseLogicalType::List => exn::bail!(FormatError::data_corruption(
-                "Unsupported Goose nested type List"
-            )),
-            GooseLogicalType::Struct => exn::bail!(FormatError::data_corruption(
-                "Unsupported Goose nested type Struct"
-            )),
-            GooseLogicalType::Map => exn::bail!(FormatError::data_corruption(
-                "Unsupported Goose nested type Map"
-            )),
+            GooseLogicalType::List => {
+                if self.physical_type != PhysicalType::UInt64 {
+                    exn::bail!(FormatError::data_corruption(
+                        "Goose List logical type requires UInt64 physical storage"
+                    ));
+                }
+            }
+            GooseLogicalType::Struct => {
+                if self.physical_type != PhysicalType::Boolean {
+                    exn::bail!(FormatError::data_corruption(
+                        "Goose Struct logical type requires Boolean physical storage"
+                    ));
+                }
+            }
+            GooseLogicalType::Map => {
+                if self.physical_type != PhysicalType::UInt64 {
+                    exn::bail!(FormatError::data_corruption(
+                        "Goose Map logical type requires UInt64 physical storage"
+                    ));
+                }
+            }
         }
         Ok(())
     }

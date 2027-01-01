@@ -15,6 +15,7 @@
 //! Thin zero-copy `goose-format <-> goose-vector` / `goose-ir` / `goose-function` engine bridge.
 
 pub(crate) mod decode;
+pub(crate) mod dict;
 pub(crate) mod encode;
 pub(crate) mod predicates;
 pub(crate) mod schema;

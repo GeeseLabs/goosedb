@@ -16,7 +16,9 @@
 
 pub use crate::goose_db::codec::decode::SharedDict;
 pub use crate::goose_db::codec::decode::decode_dict_vector;
+pub use crate::goose_db::codec::decode::decode_dict_vector_with_fsst;
 pub(crate) mod codec;
+pub mod nested;
 pub(crate) mod root;
 pub mod scan;
 pub mod write;
@@ -40,7 +42,7 @@ pub(crate) mod paged {
     pub(crate) use crate::goose_db::codec::decode::PageDecodeScratch;
     pub(crate) use crate::goose_db::codec::decode::SharedDict;
     pub(crate) use crate::goose_db::codec::decode::decode_dict_sub_column_page;
-    pub(crate) use crate::goose_db::codec::decode::decode_dict_vector;
+    pub(crate) use crate::goose_db::codec::decode::decode_dict_vector_with_fsst;
     pub(crate) use crate::goose_db::codec::decode::decode_null_header_is_valid;
     pub(crate) use crate::goose_db::codec::decode::decode_page;
     pub(crate) use crate::goose_db::codec::decode::decode_page_selected;

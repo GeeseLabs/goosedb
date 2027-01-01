@@ -24,6 +24,7 @@ pub mod codec {
     pub use crate::goose_db::codec::decode::decode_dict_codes;
     pub use crate::goose_db::codec::decode::decode_dict_codes_selected;
     pub use crate::goose_db::codec::decode::decode_dict_vector;
+    pub use crate::goose_db::codec::decode::decode_dict_vector_with_fsst;
     pub use crate::goose_db::codec::decode::decode_page;
     pub use crate::goose_db::codec::decode::decode_page_selected;
     pub use crate::goose_db::codec::decode::decode_pfor_selected;

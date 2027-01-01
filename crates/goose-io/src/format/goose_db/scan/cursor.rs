@@ -698,8 +698,10 @@ impl ScanFormatDriver for GooseMorselCursor {
                         let before = self.active_pages.len();
                         self.active_pages.retain(|page| {
                             let entry = &pages[page.page_idx];
-                            entry.encoding() != PageEncoding::DictBitPack
-                                && entry.null_count < entry.num_rows
+                            !matches!(
+                                entry.encoding(),
+                                PageEncoding::DictBitPack | PageEncoding::DictRle
+                            ) && entry.null_count < entry.num_rows
                         });
                         self.morsel.source_ctx.scan_metrics.pruned_pages.fetch_add(
                             (before - self.active_pages.len()) as u64,

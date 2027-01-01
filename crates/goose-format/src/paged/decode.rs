@@ -489,18 +489,6 @@ pub fn fill_plain_bool_words(
     Ok(())
 }
 
-/// Decodes a `Plain` boolean page body (full or `active_rows`) into LSB-first 64-bit words.
-pub fn decode_plain_bool_words(
-    body: &[u8],
-    num_rows: usize,
-    active_rows: Option<&[u32]>,
-) -> Result<Vec<u64>, FormatError> {
-    let out_rows = active_rows.map_or(num_rows, <[u32]>::len);
-    let mut words = vec![0u64; out_rows.div_ceil(64)];
-    fill_plain_bool_words(body, num_rows, active_rows, &mut words)?;
-    Ok(words)
-}
-
 /// Decoded payload of a `PageEncoding::Constant` page.
 #[derive(Clone, Debug)]
 pub enum ConstantRaw<'a> {

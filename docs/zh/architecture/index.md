@@ -44,7 +44,7 @@ LIMIT 20;
 | **第一卷 · 全局观** | [1. 查询生命周期](./index.md)、[2. Crate 边界](./crates.md) | 零 I/O 核心赌注、`cargo x lint` 依赖围墙与 `GlobalContext` 确定性宿主边界。 |
 | **第二卷 · 编译与规划** | [3. SQL 前端](./sql.md)、[4. 类型与向量](./types.md)、[5. 两阶段优化器](./optimizer.md)、[6. 物理规划](./physical-plan.md) | SQL 绑定、64B 对齐内存模型、围绕准入拆分的优化器及四属性联合强制。 |
 | **第三卷 · 执行与资源治理** | [7. Morsel 执行引擎](./execution.md)、[8. 内存与外部落盘](./memory.md) | WFQ 线程池、缓存友好的聚合/关联内核、RAII 内存池与 Grace Hash Join。 |
-| **第四卷 · 存储与格式** | [9. 存储、缓存与 I/O 调度](./storage.md)、[10. `.goose` 线协议 (EN)](/architecture/goose-format-spec) | 信任姿态、Iceberg CAS 并发提交、两级缓存与预取、设备级 WFQ 准入与 `.goose` 容器。 |
+| **第四卷 · 存储与格式** | [9. 存储、缓存与 I/O 调度](./storage.md)、[10. `.goose` 线协议规范](./goose-format-spec.md) | 信任姿态、Iceberg CAS 并发提交、两级缓存与预取、设备级 WFQ 准入与 `.goose` 容器。 |
 | **第五卷 · 分布式、控制面与护栏** | [11. 分布式与 Shuffle](./distributed.md)、[12. Flock 控制面](./compute-control-plane.md)、[13. Coordinator 与 CLI](./coordinator.md)、[14. 嵌入与 C11](./embedding.md)、[15. 安全与多租户](./security.md)、[16. 可观测性与剖析](./observability.md)、[17. 测试与验证](./testing.md) | 无状态 Worker、三级 Shuffle、Flock 生命周期、热重载、C11 ABI、`goose-profile-v1` 与四模式差分验证。 |
 
 ## Crate 划分与边界理由

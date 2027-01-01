@@ -569,12 +569,13 @@ fn extension_type_fallback_kv_metadata_and_advisory_write_options() {
     let got = scan(&reopened.open_table("geo"));
     assert_eq!(got, [data]);
 
-    // Reserved nested List type in schema fails explicitly as unsupported (never panics).
+    // Nested List type in flat-table schema converter fails explicitly as unsupported (never
+    // panics).
     let list_schema = GooseSchema {
         fields: vec![GooseField {
             id: 1,
             name: "tags".into(),
-            physical_type: PhysicalType::Null,
+            physical_type: PhysicalType::UInt64,
             logical_type: GooseLogicalType::List,
             nullable: true,
             metadata: BTreeMap::new(),

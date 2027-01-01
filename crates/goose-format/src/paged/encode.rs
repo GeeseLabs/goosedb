@@ -36,6 +36,7 @@ use crate::paged::MAX_DICT_CARD;
 use crate::paged::PageCodec;
 use crate::paged::PageEncoding;
 use crate::paged::PagedColumnMeta;
+use crate::paged::bitpack::bit_width_u64;
 use crate::paged::bitpack::compress_page;
 use crate::paged::bitpack::encode_null_header_with;
 use crate::paged::column_input::BitSlice;
@@ -43,6 +44,7 @@ use crate::paged::column_input::ColumnInput;
 use crate::paged::column_input::IntKind;
 use crate::paged::column_input::WideI128Kind;
 use crate::paged::column_input::compute_logical_bytes;
+use crate::paged::dict_rle::try_encode_dict_rle_body;
 use crate::paged::encode_bytes::encode_dict_codes_body;
 use crate::paged::encode_bytes::write_bytes_column;
 use crate::paged::encode_scalar::write_bool_column;
@@ -913,6 +915,7 @@ fn write_int_like_column(
             (PageEncoding::Constant, PageCodec::None)
         } else {
             let valid = |i: usize| nulls.is_none_or(|b| b.is_set(page_start + i));
+            let mut emitted_enc = chosen_enc;
             match chosen_enc {
                 PageEncoding::Plain => {
                     for &v in slice {
@@ -926,13 +929,26 @@ fn write_int_like_column(
                 PageEncoding::ByteStreamSplit => {
                     encode_byte_stream_split_body(slice.iter().map(|v| v.to_le_bytes()), &mut raw)
                 }
-                PageEncoding::DictBitPack => encode_dict_codes_body(
-                    &dict_codes.as_ref().unwrap()[page_start..page_start + len],
-                    &mut raw,
-                ),
+                PageEncoding::DictBitPack => {
+                    let page_codes = &dict_codes.as_ref().unwrap()[page_start..page_start + len];
+                    let max_code = page_codes.iter().copied().max().unwrap_or(0);
+                    let bw = bit_width_u64(u64::from(max_code));
+                    let bp_bytes = 1 + (len * usize::from(bw)).div_ceil(8);
+                    if try_encode_dict_rle_body(
+                        page_codes,
+                        nulls.is_some(),
+                        valid,
+                        bp_bytes,
+                        &mut raw,
+                    ) {
+                        emitted_enc = PageEncoding::DictRle;
+                    } else {
+                        encode_dict_codes_body(page_codes, &mut raw);
+                    }
+                }
                 _ => encode_i64_for_body(slice, valid, &mut raw),
             }
-            (chosen_enc, chosen_codec)
+            (emitted_enc, chosen_codec)
         };
 
         sink.push(

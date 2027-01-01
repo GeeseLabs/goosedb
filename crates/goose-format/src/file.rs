@@ -57,6 +57,9 @@ use crate::length_stats::LengthRange;
 use crate::length_stats::MergedLengthStats;
 use crate::length_stats::decode_length_stats_extension;
 use crate::length_stats::encode_length_stats_extension;
+use crate::nested_tree::NESTED_TREE_EXTENSION_KEY;
+use crate::nested_tree::NestedTree;
+use crate::nested_tree::decode_nested_tree_extension;
 #[cfg(feature = "test-utils")]
 use crate::paged::PageIndex;
 #[cfg(feature = "test-utils")]
@@ -86,8 +89,12 @@ pub(crate) const FOOTER_CODEC_NONE: u8 = 0;
 pub(crate) const FOOTER_CODEC_LZ4: u8 = 1;
 const FOOTER_INLINE_UNCOMPRESSED_MAX: usize = 64 * 1024;
 
+/// Incompatible feature flag (`1 << 0`): file carries a nested `Struct`/`List`/`Map` pre-order
+/// column tree (`goose.nested_tree.v1` footer extension and `GOF1` `OFFSETS_FLAG_CHILD_SPANS`).
+/// Flat-table files keep `incompat_features == 0`.
+pub const FILE_INCOMPAT_NESTED_TYPES: u64 = 1 << 0;
 /// Incompatible feature bits understood by this reader.
-pub(crate) const SUPPORTED_FILE_INCOMPAT_FEATURES: u64 = 0;
+pub(crate) const SUPPORTED_FILE_INCOMPAT_FEATURES: u64 = FILE_INCOMPAT_NESTED_TYPES;
 /// Read-only-compatible feature bits understood by this writer.
 pub(crate) const SUPPORTED_FILE_RO_COMPAT_FEATURES: u64 = 0;
 
@@ -412,6 +419,27 @@ impl GooseFileFooter {
         metadata: BTreeMap<String, String>,
         sort_keys: Vec<SortKey>,
     ) -> Result<Self, FormatError> {
+        Self::from_owned_stripes_with_schema_and_tree(
+            schema,
+            None,
+            stripes,
+            column_summaries,
+            options,
+            metadata,
+            sort_keys,
+        )
+    }
+
+    /// Builds a footer with an optional validated [`NestedTree`] (`goose.nested_tree.v1`).
+    pub fn from_owned_stripes_with_schema_and_tree(
+        schema: GooseSchema,
+        nested_tree: Option<&NestedTree>,
+        stripes: &[StripeMeta],
+        column_summaries: &[MergedColumnSummary],
+        options: WriteOptions,
+        metadata: BTreeMap<String, String>,
+        sort_keys: Vec<SortKey>,
+    ) -> Result<Self, FormatError> {
         let total_rows = stripes
             .iter()
             .try_fold(0u64, |acc, s| acc.checked_add(s.num_rows))
@@ -428,6 +456,9 @@ impl GooseFileFooter {
         let mut extensions = Vec::new();
         if let Some(bytes) = encode_length_stats_extension(&schema, stripes, column_summaries) {
             extensions.push((LENGTH_STATS_EXTENSION_KEY.to_owned(), bytes));
+        }
+        if let Some(tree) = nested_tree {
+            extensions.push((NESTED_TREE_EXTENSION_KEY.to_owned(), tree.encode()));
         }
         Ok(Self {
             schema,
@@ -491,6 +522,7 @@ pub struct GooseFileView {
     pub metadata: BTreeMap<String, String>,
     pub sort_keys: Vec<SortKey>,
     pub column_summaries: Vec<MergedColumnSummary>,
+    nested_tree: Option<NestedTree>,
     stripe_length_ranges: Vec<Option<Vec<LengthRange>>>,
     extensions: Extensions,
     ordered_skip_indexes: bool,
@@ -631,6 +663,13 @@ impl GooseFileView {
         aligned.extend_from_slice(bytes);
         let len_u32 = u32::try_from(bytes.len())
             .map_err(|_| FormatError::data_corruption("Goose stage footer length overflow"))?;
+        let has_nested = rkyv::access::<ArchivedFooterEnvelope, Error>(&aligned)
+            .ok()
+            .is_some_and(|ArchivedFooterEnvelope::V1(f)| {
+                f.extensions
+                    .iter()
+                    .any(|e| e.0.as_str() == NESTED_TREE_EXTENSION_KEY)
+            });
         let trailer = FileTrailer {
             footer_offset: data_end,
             footer_comp_len: len_u32,
@@ -638,7 +677,11 @@ impl GooseFileView {
             footer_crc32: crc32fast::hash(bytes),
             footer_codec: FOOTER_CODEC_NONE,
             version: FILE_VERSION,
-            incompat_features: SUPPORTED_FILE_INCOMPAT_FEATURES,
+            incompat_features: if has_nested {
+                FILE_INCOMPAT_NESTED_TYPES
+            } else {
+                0
+            },
             ro_compat_features: SUPPORTED_FILE_RO_COMPAT_FEATURES,
         };
         let file_len = data_end
@@ -684,15 +727,25 @@ impl GooseFileView {
                 "Goose file claims {total_rows} rows but its stripes hold {stripe_rows}"
             )));
         }
-        let mut column_summaries =
-            decode_summaries(&archived.column_summaries, &schema, total_rows)?;
         let extensions = rkyv::deserialize::<Extensions, Error>(&archived.extensions)
             .map_err(invalid_archive)?;
+        let nested_tree = decode_nested_tree_extension(
+            &extensions,
+            &schema,
+            (trailer.incompat_features & FILE_INCOMPAT_NESTED_TYPES) != 0,
+        )?;
+        let mut column_summaries = decode_summaries(
+            &archived.column_summaries,
+            &schema,
+            total_rows,
+            nested_tree.as_ref(),
+        )?;
         let stripe_length_ranges = decode_length_stats_extension(
             &extensions,
             &schema,
             &archived.stripes,
             total_rows,
+            nested_tree.as_ref(),
             &mut column_summaries,
         )?;
         let ordered_skip_indexes = batch_skip_indexes_sorted(&archived.stripes);
@@ -723,6 +776,7 @@ impl GooseFileView {
             metadata,
             sort_keys,
             column_summaries,
+            nested_tree,
             stripe_length_ranges,
             extensions,
             ordered_skip_indexes,
@@ -759,6 +813,7 @@ impl GooseFileView {
             metadata: self.metadata.clone(),
             sort_keys: self.sort_keys.clone(),
             column_summaries: vec![MergedColumnSummary::default(); self.schema.len()],
+            nested_tree: self.nested_tree.clone(),
             stripe_length_ranges: self.stripe_length_ranges.clone(),
             extensions: self.extensions.clone(),
             ordered_skip_indexes: self.ordered_skip_indexes,
@@ -768,7 +823,9 @@ impl GooseFileView {
         };
         for idx in 0..view.total_stripes {
             let footer_pos = view.footer_position(idx);
-            let mut stripe = view.stripe(idx)?.to_owned_meta(&view.schema)?;
+            let mut stripe = view
+                .stripe(idx)?
+                .to_owned_meta_with_tree(&view.schema, view.nested_tree.as_ref())?;
             for (col_idx, column) in stripe.columns.iter_mut().enumerate() {
                 column.length_range = self
                     .stripe_length_ranges
@@ -901,11 +958,18 @@ impl GooseFileView {
         )
     }
 
+    /// Validated pre-order nested column tree when `FILE_INCOMPAT_NESTED_TYPES` is set.
+    #[inline]
+    pub fn nested_tree(&self) -> Option<&NestedTree> {
+        self.nested_tree.as_ref()
+    }
+
     /// Validates every stripe's column dimensions, bounds (`[12 .. footer_offset)`),
     /// zone-map types, and physical-type compatibility against `schema`.
     pub fn validate_all_stripes(&self) -> Result<(), FormatError> {
         for idx in 0..self.total_stripes {
-            self.stripe(idx)?.validate_for_schema(&self.schema)?;
+            self.stripe(idx)?
+                .validate_for_schema_with_tree(&self.schema, self.nested_tree.as_ref())?;
         }
         Ok(())
     }
@@ -1068,6 +1132,13 @@ impl<W> GooseContainerWriter<W> {
             .insert(ASSIGNED_FIELD_IDS_KEY.to_owned(), "true".to_owned());
         self
     }
+
+    /// Attaches a validated pre-order [`NestedTree`] to a nested `.goose` file.
+    pub fn with_nested_tree(mut self, tree: NestedTree) -> Result<Self, FormatError> {
+        NestedTree::from_child_counts(tree.child_counts().to_vec(), &self.table.schema)?;
+        self.table.nested_tree = Some(tree);
+        Ok(self)
+    }
 }
 
 impl<W: Seek + Write> GooseContainerWriter<W> {
@@ -1139,8 +1210,16 @@ impl<W: Write> GooseContainerWriter<W> {
         let footer_offset = self.out.offset;
         let column_summaries = self.table.column_summaries;
         let schema = self.table.schema;
-        let footer = GooseFileFooter::from_owned_stripes_with_schema(
+        let nested_tree = self.table.nested_tree;
+        let has_nested = schema.has_nested_types();
+        if has_nested && nested_tree.is_none() {
+            exn::bail!(FormatError::invalid_input(
+                "Nested Goose schema requires a NestedTree before finishing"
+            ));
+        }
+        let footer = GooseFileFooter::from_owned_stripes_with_schema_and_tree(
             schema.clone(),
+            has_nested.then_some(nested_tree.as_ref()).flatten(),
             &self.table.stripes,
             &column_summaries,
             self.table.options,
@@ -1159,7 +1238,11 @@ impl<W: Write> GooseContainerWriter<W> {
             footer_crc32,
             footer_codec: codec,
             version: FILE_VERSION,
-            incompat_features: SUPPORTED_FILE_INCOMPAT_FEATURES,
+            incompat_features: if has_nested {
+                FILE_INCOMPAT_NESTED_TYPES
+            } else {
+                0
+            },
             ro_compat_features: SUPPORTED_FILE_RO_COMPAT_FEATURES,
         };
         self.out.write_all(&trailer.encode()).map_err(io_error)?;

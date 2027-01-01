@@ -145,7 +145,7 @@ fn fuzz_corrupted_rkyv_footer_never_panics() {
             footer_crc32: crc32fast::hash(&mutated),
             footer_codec: FOOTER_CODEC_NONE,
             version: FILE_VERSION,
-            incompat_features: SUPPORTED_FILE_INCOMPAT_FEATURES,
+            incompat_features: 0,
             ro_compat_features: SUPPORTED_FILE_RO_COMPAT_FEATURES,
         };
         let mut image = raw_file[..data_end].to_vec();

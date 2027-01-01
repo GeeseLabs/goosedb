@@ -32,12 +32,15 @@ use crate::encoding::EncodingChoice;
 use crate::io_error;
 use crate::length_stats::LengthRange;
 use crate::paged::ColumnInput;
+use crate::paged::PageIndex;
 use crate::paged::PagedColumnMeta;
 use crate::paged::write_block_span;
 use crate::paged::write_paged_column;
 use crate::schema::FormatScalar;
 use crate::schema::GooseField;
+use crate::schema::GooseLogicalType;
 use crate::schema::GooseSchema;
+use crate::schema::PhysicalType;
 use crate::schema::TableHll;
 
 pub(crate) mod internal_types {
@@ -437,7 +440,7 @@ pub fn write_stripe_columns(
     })
 }
 
-fn encode_column_chunk(
+pub fn encode_column_chunk(
     out: &mut (impl Seek + Write),
     field: &GooseField,
     input: &ColumnInput<'_>,
@@ -468,13 +471,21 @@ fn encode_column_chunk(
         .as_deref()
         .map(|bytes| write_block_span(out, bytes))
         .transpose()?;
+    let is_structural = matches!(
+        field.logical_type,
+        GooseLogicalType::Struct | GooseLogicalType::List | GooseLogicalType::Map
+    );
     let column = ColumnChunkMeta {
         uncompressed_len: res.uncompressed_len,
         logical_bytes: res.logical_bytes,
         null_count: res.null_count,
-        distinct_count: res.distinct_count,
-        min: res.min,
-        max: res.max,
+        distinct_count: if is_structural {
+            None
+        } else {
+            res.distinct_count
+        },
+        min: if is_structural { None } else { res.min },
+        max: if is_structural { None } else { res.max },
         paged: res.meta,
         bloom: None,
         page_dict_mask,
@@ -483,10 +494,68 @@ fn encode_column_chunk(
     };
     Ok((
         column,
-        res.hll,
-        res.bloom_filter,
+        if is_structural { None } else { res.hll },
+        if is_structural {
+            None
+        } else {
+            res.bloom_filter
+        },
         Bytes::from(res.page_index_bytes),
     ))
+}
+
+/// Encodes an empty (`0`-row) column chunk for variable-length `List`/`Map` child columns when all
+/// parent entries in a stripe are empty or null.
+pub fn encode_empty_column_chunk(
+    out: &mut (impl Seek + Write),
+    field: &GooseField,
+) -> Result<(ColumnChunkMeta, Option<TableHll>, Option<Bytes>, Bytes), FormatError> {
+    let data_offset = out.stream_position().map_err(io_error)?;
+    let pgi_bytes = PageIndex {
+        pages: Vec::new(),
+        split_offsets: false,
+    }
+    .encode()?;
+    let pgi_len = u32::try_from(pgi_bytes.len())
+        .map_err(|_| FormatError::overflow("Empty Goose page index exceeds u32"))?;
+    let page_index = BlockSpan {
+        offset: 0,
+        compressed_len: pgi_len,
+        uncompressed_len: pgi_len,
+        crc32: crc32fast::hash(&pgi_bytes),
+    };
+    let length_range = matches!(
+        (field.physical_type, &field.logical_type),
+        (
+            PhysicalType::Binary,
+            GooseLogicalType::Utf8 | GooseLogicalType::None
+        )
+    )
+    .then(|| LengthRange::all_null(field.logical_type == GooseLogicalType::Utf8));
+    let column = ColumnChunkMeta {
+        uncompressed_len: 0,
+        logical_bytes: 0,
+        null_count: 0,
+        distinct_count: Some(DistinctCount::Exact(0)),
+        min: None,
+        max: None,
+        paged: PagedColumnMeta {
+            data_offset,
+            data_len: 0,
+            page_index,
+            dict: None,
+            fsst: None,
+            zstd_dict: None,
+            offsets: None,
+            page_count: 0,
+            physical_type: field.physical_type,
+        },
+        bloom: None,
+        page_dict_mask: None,
+        length_range,
+        metadata: BTreeMap::new(),
+    };
+    Ok((column, None, None, Bytes::from(pgi_bytes)))
 }
 
 /// Number of rows sized together before switching to per-row flush checks.

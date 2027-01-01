@@ -24,6 +24,7 @@ use exn::Result;
 use crate::FormatError;
 use crate::catalog::Extensions;
 use crate::catalog::MergedColumnSummary;
+use crate::nested_tree::NestedTree;
 use crate::schema::GooseField;
 use crate::schema::GooseLogicalType;
 use crate::schema::GooseSchema;
@@ -367,6 +368,7 @@ pub(crate) fn decode_length_stats_extension(
     schema: &GooseSchema,
     stripes: &ArchivedStripeBatch,
     total_rows: u64,
+    nested_tree: Option<&NestedTree>,
     summaries: &mut [MergedColumnSummary],
 ) -> Result<Vec<Option<Vec<LengthRange>>>, FormatError> {
     let mut payload: Option<&[u8]> = None;
@@ -429,11 +431,14 @@ pub(crate) fn decode_length_stats_extension(
         }
         let global =
             LengthRange::decode_payload(read_exact(&mut pos, LENGTH_RANGE_PAYLOAD_BYTES)?)?;
-        let expected_non_null = total_rows > summaries[col_idx].null_count;
-        if global.has_non_null != expected_non_null {
-            exn::bail!(FormatError::data_corruption(
-                "Goose global length stats non-null flag disagrees with summary null_count"
-            ));
+        let is_varlen = nested_tree.is_some_and(|t| t.is_variable_length_descendant(col_idx));
+        if !is_varlen {
+            let expected_non_null = total_rows > summaries[col_idx].null_count;
+            if global.has_non_null != expected_non_null {
+                exn::bail!(FormatError::data_corruption(
+                    "Goose global length stats non-null flag disagrees with summary null_count"
+                ));
+            }
         }
         let stripe_count =
             u32::from_le_bytes(read_exact(&mut pos, 4)?.try_into().unwrap()) as usize;
@@ -447,13 +452,15 @@ pub(crate) fn decode_length_stats_extension(
         for s_idx in 0..stripe_count {
             let sr =
                 LengthRange::decode_payload(read_exact(&mut pos, LENGTH_RANGE_PAYLOAD_BYTES)?)?;
-            let chunk_idx = col_idx * expected_stripes + s_idx;
-            let stripe_rows = stripes.stripe_rows[s_idx].to_native();
-            let chunk_nulls = stripes.null_count[chunk_idx].to_native();
-            if sr.has_non_null != (stripe_rows > chunk_nulls) {
-                exn::bail!(FormatError::data_corruption(
-                    "Goose stripe length stats non-null flag disagrees with stripe null_count"
-                ));
+            if !is_varlen {
+                let chunk_idx = col_idx * expected_stripes + s_idx;
+                let stripe_rows = stripes.stripe_rows[s_idx].to_native();
+                let chunk_nulls = stripes.null_count[chunk_idx].to_native();
+                if sr.has_non_null != (stripe_rows > chunk_nulls) {
+                    exn::bail!(FormatError::data_corruption(
+                        "Goose stripe length stats non-null flag disagrees with stripe null_count"
+                    ));
+                }
             }
             merged = Some(match merged {
                 None => sr,

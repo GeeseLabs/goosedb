@@ -557,9 +557,11 @@ impl PageIndex {
                     "Unexpected sub-blocks metadata on non-SubBlocks page"
                 ));
             }
-            if split_offsets && encoding == PageEncoding::DictBitPack {
+            if split_offsets
+                && matches!(encoding, PageEncoding::DictBitPack | PageEncoding::DictRle)
+            {
                 exn::bail!(FormatError::data_corruption(
-                    "DictBitPack page cannot carry split-offsets flag"
+                    "Dictionary page cannot carry split-offsets flag"
                 ));
             }
             if let Some(lr) = length_range

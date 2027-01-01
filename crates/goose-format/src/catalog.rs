@@ -23,6 +23,7 @@ use crate::FormatError;
 use crate::encoding::CodecChoice;
 use crate::encoding::EncodingChoice;
 use crate::length_stats::MergedLengthStats;
+use crate::nested_tree::NestedTree;
 use crate::paged;
 use crate::paged::PagedColumnMeta;
 use crate::schema::FormatScalar;
@@ -337,16 +338,25 @@ impl MergedColumnSummary {
         s: &ArchivedTableColumnSummary,
         field: &GooseField,
         total_rows: u64,
+        allow_varlen_rows: bool,
     ) -> Result<Self, FormatError> {
         let null_count = s.null_count.to_native();
-        if null_count > total_rows {
+        if !allow_varlen_rows && null_count > total_rows {
             exn::bail!(FormatError::data_corruption(
                 "Goose table column summary null_count exceeds total_rows"
             ));
         }
-        let has_non_null = total_rows > null_count;
         let min = decode_bound(&s.min_scalar, false)?;
         let max = decode_bound(&s.max_scalar, true)?;
+        let has_non_null = if allow_varlen_rows {
+            min.is_some()
+                || max.is_some()
+                || s.exact_distinct.as_ref().is_some_and(|v| v.to_native() > 0)
+                || !s.hll_registers.is_empty()
+                || (s.logical_bytes.to_native() > 0 && null_count == 0)
+        } else {
+            total_rows > null_count
+        };
         validate_minmax_bounds(min.as_ref(), max.as_ref(), field)?;
         let hll = TableHll::from_registers(&s.hll_registers);
         let exact_distinct = s
@@ -542,6 +552,14 @@ impl<'a> StripeView<'a> {
     }
 
     pub fn validate_for_schema(&self, schema: &GooseSchema) -> Result<(), FormatError> {
+        self.validate_for_schema_with_tree(schema, None)
+    }
+
+    pub fn validate_for_schema_with_tree(
+        &self,
+        schema: &GooseSchema,
+        tree: Option<&NestedTree>,
+    ) -> Result<(), FormatError> {
         let num_rows = self.num_rows();
         if num_rows == 0 || num_rows > MAX_STRIPE_ROWS as u64 || self.num_columns() != schema.len()
         {
@@ -551,12 +569,22 @@ impl<'a> StripeView<'a> {
         }
         for (idx, field) in schema.fields.iter().enumerate() {
             let col = self.column(idx)?;
-            col.validate_for_field(field)?;
+            let varlen = tree.is_some_and(|t| t.is_variable_length_descendant(idx));
+            col.validate_for_field_with_varlen(field, varlen)?;
         }
         Ok(())
     }
 
+    #[cfg(feature = "test-utils")]
     pub(crate) fn to_owned_meta(self, schema: &GooseSchema) -> Result<StripeMeta, FormatError> {
+        self.to_owned_meta_with_tree(schema, None)
+    }
+
+    pub(crate) fn to_owned_meta_with_tree(
+        self,
+        schema: &GooseSchema,
+        tree: Option<&NestedTree>,
+    ) -> Result<StripeMeta, FormatError> {
         let num_rows = self.num_rows();
         if num_rows == 0 || num_rows > MAX_STRIPE_ROWS as u64 || self.num_columns() != schema.len()
         {
@@ -567,8 +595,9 @@ impl<'a> StripeView<'a> {
         let mut columns = Vec::with_capacity(schema.len());
         for (idx, field) in schema.fields.iter().enumerate() {
             let cv = self.column(idx)?;
-            cv.validate_for_field(field)?;
-            columns.push(cv.to_owned_meta()?);
+            let varlen = tree.is_some_and(|t| t.is_variable_length_descendant(idx));
+            cv.validate_for_field_with_varlen(field, varlen)?;
+            columns.push(cv.to_owned_meta_allow_empty(varlen)?);
         }
         Ok(StripeMeta {
             stripe_id: self.stripe_id(),
@@ -802,6 +831,13 @@ impl<'a> ColumnChunkView<'a> {
     }
 
     pub fn paged_meta(&self) -> Result<PagedColumnMeta, FormatError> {
+        self.paged_meta_allow_empty(false)
+    }
+
+    pub fn paged_meta_allow_empty(
+        &self,
+        allow_empty: bool,
+    ) -> Result<PagedColumnMeta, FormatError> {
         let idx = self.chunk_idx_u32();
         let b = self.batch;
         let i = self.chunk_idx;
@@ -818,18 +854,51 @@ impl<'a> ColumnChunkView<'a> {
             physical_type: rkyv::deserialize::<PhysicalType, Error>(&b.paged_physical_type[i])
                 .map_err(invalid_archive)?,
         };
-        meta.validate_range(self.data_start, self.committed_end)?;
+        meta.validate_range_allow_empty(self.data_start, self.committed_end, allow_empty)?;
         Ok(meta)
     }
 
     pub fn validate_for_field(&self, field: &GooseField) -> Result<(), FormatError> {
+        self.validate_for_field_with_varlen(field, false)
+    }
+
+    pub fn validate_for_field_with_varlen(
+        &self,
+        field: &GooseField,
+        allow_varlen_rows: bool,
+    ) -> Result<(), FormatError> {
         let null_count = self.null_count();
         if self.stripe_rows == 0
             || self.stripe_rows > MAX_STRIPE_ROWS as u64
-            || self.uncompressed_len() == 0
-            || null_count > self.stripe_rows
             || (!field.nullable && null_count > 0)
         {
+            exn::bail!(FormatError::data_corruption(
+                "Invalid Goose column size or nullability"
+            ));
+        }
+        if allow_varlen_rows {
+            let p = self.paged_meta_allow_empty(true)?;
+            if p.page_count == 0 {
+                if self.uncompressed_len() != 0 || null_count != 0 {
+                    exn::bail!(FormatError::data_corruption(
+                        "Invalid empty nested Goose column chunk"
+                    ));
+                }
+            } else if self.uncompressed_len() == 0 {
+                exn::bail!(FormatError::data_corruption(
+                    "Invalid Goose column size or nullability"
+                ));
+            }
+            self.chunk_stats(field)?;
+            if !field.physical_type_compatible(p.physical_type) {
+                exn::bail!(FormatError::data_corruption(format!(
+                    "Incompatible Goose physical type {:?} for column '{}'",
+                    p.physical_type, field.name
+                )));
+            }
+            return Ok(());
+        }
+        if self.uncompressed_len() == 0 || null_count > self.stripe_rows {
             exn::bail!(FormatError::data_corruption(
                 "Invalid Goose column size or nullability"
             ));
@@ -860,6 +929,13 @@ impl<'a> ColumnChunkView<'a> {
     }
 
     pub fn to_owned_meta(self) -> Result<ColumnChunkMeta, FormatError> {
+        self.to_owned_meta_allow_empty(false)
+    }
+
+    pub fn to_owned_meta_allow_empty(
+        self,
+        allow_empty: bool,
+    ) -> Result<ColumnChunkMeta, FormatError> {
         let st = self.decode_stats()?;
         let idx = self.chunk_idx_u32();
         let kvs = &self.batch.chunk_metadata;
@@ -871,7 +947,7 @@ impl<'a> ColumnChunkView<'a> {
             distinct_count: self.distinct_count(),
             min: st.min,
             max: st.max,
-            paged: self.paged_meta()?,
+            paged: self.paged_meta_allow_empty(allow_empty)?,
             bloom: self.bloom_span(),
             page_dict_mask: self.page_dict_mask_span(),
             length_range: None,
@@ -1017,6 +1093,7 @@ pub(crate) fn decode_summaries(
     summaries: &[ArchivedTableColumnSummary],
     schema: &GooseSchema,
     rows: u64,
+    nested_tree: Option<&NestedTree>,
 ) -> Result<Vec<MergedColumnSummary>, FormatError> {
     if summaries.len() != schema.len() {
         exn::bail!(FormatError::data_corruption(
@@ -1026,13 +1103,18 @@ pub(crate) fn decode_summaries(
     summaries
         .iter()
         .zip(&schema.fields)
-        .map(|(s, f)| MergedColumnSummary::from_archive(s, f, rows))
+        .enumerate()
+        .map(|(idx, (s, f))| {
+            let varlen = nested_tree.is_some_and(|t| t.is_variable_length_descendant(idx));
+            MergedColumnSummary::from_archive(s, f, rows, varlen)
+        })
         .collect()
 }
 
 #[derive(Clone, Debug)]
 pub struct OwnedTableEntry {
     pub schema: GooseSchema,
+    pub nested_tree: Option<NestedTree>,
     pub next_stripe_id: u64,
     pub total_rows: u64,
     pub total_storage_bytes: u64,
@@ -1050,6 +1132,7 @@ impl OwnedTableEntry {
         let cols = schema.len();
         Self {
             schema,
+            nested_tree: None,
             next_stripe_id: 0,
             total_rows: 0,
             total_storage_bytes: 0,

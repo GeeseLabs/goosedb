@@ -61,7 +61,7 @@ use crate::goose_db::paged::PageDecodeScratch;
 use crate::goose_db::paged::PageIndex;
 use crate::goose_db::paged::SharedDict;
 use crate::goose_db::paged::StripeDecomp;
-use crate::goose_db::paged::decode_dict_vector;
+use crate::goose_db::paged::decode_dict_vector_with_fsst;
 use crate::goose_db::paged::decode_page_selected;
 use crate::goose_db::paged::decode_sub_block_raw;
 use crate::goose_db::root::LocationReader;
@@ -217,22 +217,27 @@ pub(crate) fn fetch_rows_with_stats(
                 }
                 None => None,
             };
+            let fsst = match slot.fsst_idx {
+                Some((idx, span)) => {
+                    let b = &meta_bufs[idx];
+                    check_span_crc(b, &span, "fsst table")?;
+                    Some(FsstTable::deserialize(b).into_io()?)
+                }
+                None => None,
+            };
             let dict = match slot.dict_idx {
                 Some((idx, span)) => {
                     let b = &meta_bufs[idx];
                     check_span_crc(b, &span, "dictionary")?;
                     let narrow_dec = matches!(field.data_type, DataType::Decimal(..))
                         && slot.physical_type == PhysicalType::Int64;
-                    let vec = decode_dict_vector(b, &field.data_type, narrow_dec)?;
+                    let vec = decode_dict_vector_with_fsst(
+                        b,
+                        &field.data_type,
+                        narrow_dec,
+                        fsst.as_ref(),
+                    )?;
                     Some(SharedDict::from_vector(vec))
-                }
-                None => None,
-            };
-            let fsst = match slot.fsst_idx {
-                Some((idx, span)) => {
-                    let b = &meta_bufs[idx];
-                    check_span_crc(b, &span, "fsst table")?;
-                    Some(FsstTable::deserialize(b).into_io()?)
                 }
                 None => None,
             };

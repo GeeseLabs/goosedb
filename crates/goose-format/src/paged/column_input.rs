@@ -300,7 +300,11 @@ impl<'a> ColumnInput<'a> {
     pub fn matches_field(&self, field: &GooseField) -> bool {
         match (self, field.physical_type, &field.logical_type) {
             (Self::Null { .. }, PhysicalType::Null, GooseLogicalType::None) => true,
-            (Self::Bool { .. }, PhysicalType::Boolean, GooseLogicalType::None) => true,
+            (
+                Self::Bool { .. },
+                PhysicalType::Boolean,
+                GooseLogicalType::None | GooseLogicalType::Struct,
+            ) => true,
             (
                 Self::Int8 { .. },
                 PhysicalType::Int64,
@@ -365,7 +369,9 @@ impl<'a> ColumnInput<'a> {
                 | GooseLogicalType::Int {
                     bit_width: 64,
                     is_signed: false,
-                },
+                }
+                | GooseLogicalType::List
+                | GooseLogicalType::Map,
             ) => true,
             (Self::Date32 { .. }, PhysicalType::Int64, GooseLogicalType::Date) => true,
             (

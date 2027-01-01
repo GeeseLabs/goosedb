@@ -27,7 +27,7 @@ use crate::paged::decode_dict_header;
 use crate::paged::decode_for_i64_into;
 use crate::paged::decode_null_header_selected_words;
 use crate::paged::decode_null_header_words;
-use crate::paged::encode_dict_codes_body;
+use crate::paged::encode_bytes::encode_dict_codes_body;
 use crate::paged::encode_dict_sidecar;
 use crate::paged::encode_i64_for_body;
 use crate::paged::encode_null_header_with;
