@@ -369,7 +369,6 @@ pub mod stage_scan {
     pub use crate::stage_scan::test_internal::IoStageScanPayload;
     pub use crate::stage_scan::test_internal::ParquetStageFile;
     pub use crate::stage_scan::test_internal::ParquetStageScan;
-    pub use crate::stage_scan::test_internal::RawStageJson;
     pub use crate::stage_scan::test_internal::TextStageFile;
     pub use crate::stage_scan::test_internal::TextStageScan;
     pub use crate::stage_scan::test_internal::WireField;

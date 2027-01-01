@@ -13,11 +13,11 @@
 // limitations under the License.
 
 //! Cooperative, batch-at-a-time non-blocking `.goose` scan driver hosted on
-//! [`goose_io::scan_cursor::ScanCursor`].
+//! [`crate::scan_cursor::ScanCursor`].
 //!
 //! Advances one [`RowVector`] batch per poll step so drivers honor `2.5ms` quantum preemption and
 //! `LIMIT` early-stop at single-page granularity, while delegating all non-blocking remote range
-//! reads, prefetch polling, and batch windowing to `goose_io::scan_cursor`.
+//! reads, prefetch polling, and batch windowing to `crate::scan_cursor`.
 
 pub mod aggregate;
 mod decode;
@@ -33,13 +33,6 @@ use bytes::Bytes;
 use exn::Result;
 use fastant::Instant;
 use goose_function::predicate::eval_early_predicates;
-use goose_io::coalesce::CoalescePolicy;
-use goose_io::scan_cursor::RangeFetchBackend;
-use goose_io::scan_cursor::ScanCursor;
-use goose_io::scan_cursor::ScanDriverStep;
-use goose_io::scan_cursor::ScanFormatDriver;
-use goose_io::scan_cursor::SingleBatchCursor;
-use goose_io::scan_cursor::ZeroColumnCursor;
 use goose_ir::ColumnProjection;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
@@ -54,7 +47,7 @@ use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
 use crate::IoError;
-use crate::delete_mask::RoaringDeleteMask;
+use crate::coalesce::CoalescePolicy;
 use crate::goose_db::codec::schema::FormatResultExt as _;
 use crate::goose_db::codec::schema::goose_field_from_ir;
 use crate::goose_db::paged::ColumnDecodeContext;
@@ -77,6 +70,12 @@ use crate::goose_db::scan::prefetch::MetaSlotSpec;
 use crate::goose_db::scan::tautology::page_always_true_in_index;
 use crate::goose_db::stripe::ColumnChunkMeta;
 use crate::pread::ColumnChunkSlice;
+use crate::scan_cursor::RangeFetchBackend;
+use crate::scan_cursor::ScanCursor;
+use crate::scan_cursor::ScanDriverStep;
+use crate::scan_cursor::ScanFormatDriver;
+use crate::scan_cursor::SingleBatchCursor;
+use crate::scan_cursor::ZeroColumnCursor;
 use crate::table_source::AdaptiveFilterFeedback;
 use crate::uring::PooledUring;
 
@@ -223,7 +222,10 @@ pub(crate) fn open_goose_morsel_cursor(
     if gm.is_instant_count_star() {
         let plan = gm.pushed_agg.as_ref().expect("instant count star plan");
         let deleted = gm.delete_positions.as_ref().map_or(0, |d| {
-            d.range_cardinality(gm.stripe_row_offset..gm.stripe_row_offset + gm.num_rows as u64)
+            d.range_cardinality(
+                gm.stripe_row_offset,
+                gm.stripe_row_offset + gm.num_rows as u64,
+            )
         });
         let count = (gm.num_rows as u64).saturating_sub(deleted) as i64;
         let cols = plan
@@ -248,10 +250,7 @@ pub(crate) fn open_goose_morsel_cursor(
         && gm.pushed_agg.is_none()
         && gm.page_range.is_none()
     {
-        let deletes = gm
-            .delete_positions
-            .as_ref()
-            .map(|d| RoaringDeleteMask::from_arc(Arc::clone(d)));
+        let deletes = gm.delete_positions.clone();
         return Ok(Some(Box::new(ZeroColumnCursor::new(
             Arc::clone(&gm.output_schema),
             gm.num_rows,

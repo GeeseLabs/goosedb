@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Local and remote byte-range reader + 1-GET tail footer opener for `.goose` v3 files.
+//! Local and remote byte-range reader + 1-GET tail footer opener for `.goose` files (`FILE_VERSION
+//! = 1`).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -54,7 +55,7 @@ fn with_location(error: exn::Exn<IoError>, key: &str) -> exn::Exn<IoError> {
     error.raise(detail)
 }
 
-/// Opens a local `.goose` v3 file using a single tail read (plus a 12-byte header check when the
+/// Opens a local `.goose` file using a single tail read (plus a 12-byte header check when the
 /// file is larger than [`REMOTE_TAIL_BYTES`]).
 pub(crate) fn read_local_file_view(
     file: &PreadFile,
@@ -89,7 +90,7 @@ pub(crate) fn read_local_file_view(
     Ok(Arc::new(view))
 }
 
-/// Opens a remote `.goose` v3 file with one suffix GET returning both object length and tail.
+/// Opens a remote `.goose` file with one suffix GET returning both object length and tail.
 /// Stores without suffix reads fall back to `file_len` + one tail range GET.
 pub(crate) fn read_remote_file_view(
     store: &Arc<dyn ObjectStore>,
@@ -107,7 +108,7 @@ pub(crate) fn read_remote_file_view(
     remote_file_view_from_tail(store, key, len, tail)
 }
 
-/// Opens a remote `.goose` v3 file of known length with one tail range GET and no HEAD request.
+/// Opens a remote `.goose` file of known length with one tail range GET and no HEAD request.
 pub(crate) fn read_remote_file_view_with_len(
     store: &Arc<dyn ObjectStore>,
     key: &str,
@@ -125,7 +126,7 @@ pub(crate) fn remote_tail_range(len: u64) -> (u64, usize) {
     (start, (len - start) as usize)
 }
 
-/// Opens a remote `.goose` v3 file from a prefetched tail; see [`remote_tail_range`].
+/// Opens a remote `.goose` file from a prefetched tail; see [`remote_tail_range`].
 pub(crate) fn remote_file_view_from_tail(
     store: &Arc<dyn ObjectStore>,
     key: &str,
@@ -164,7 +165,7 @@ fn decode_remote_tail(
     }
     let version = Key::new(key, len, &payload, &tail[tail.len() - FILE_TRAILER_BYTES..]);
     let host = crate::object_store::default_host();
-    let cache = Arc::clone(&crate::LakehouseGlobalContext::of(&host).goose_views);
+    let cache = Arc::clone(crate::IoGlobalContext::of(&host).decoded.goose_views());
     if let Some(view) = cache.get(version) {
         return Ok(view);
     }
@@ -262,9 +263,7 @@ impl LocationReader {
                     crate::redact_uri(key)
                 ))
             })?;
-        let cache = Arc::clone(
-            &crate::LakehouseGlobalContext::of(&crate::object_store::default_host()).goose_views,
-        );
+        let cache = Arc::clone(crate::object_store::default_io().decoded.goose_views());
         let version = Key::new(
             key,
             len,
@@ -326,11 +325,11 @@ impl LocationReader {
         }
         match self {
             Self::Local(file) => {
-                let policy = goose_io::coalesce::CoalescePolicy::gap_bounded(
+                let policy = crate::coalesce::CoalescePolicy::gap_bounded(
                     max_gap_bytes,
                     COALESCE_MAX_RUN_BYTES,
                 );
-                let plan = goose_io::coalesce::CoalescedReadPlan::build(ranges, policy)?;
+                let plan = crate::coalesce::CoalescedReadPlan::build(ranges, policy)?;
                 let mut chunks = Vec::with_capacity(plan.physical_ranges().len());
                 for phys in plan.physical_ranges() {
                     let chunk = if phys.len == 0 {

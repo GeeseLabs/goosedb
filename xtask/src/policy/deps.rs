@@ -211,6 +211,7 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "fastant",
             "flate2",
             "futures-core",
+            "goose-format",
             "goose-function",
             "goose-ir",
             "goose-parquet",
@@ -259,7 +260,6 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "exn",
             "fastant",
             "flate2",
-            "goose-format",
             "goose-function",
             "goose-iceberg-catalog",
             "goose-iceberg-spec",
@@ -438,7 +438,6 @@ pub fn check_normal_dependencies(
     if package_name == "goose-io" {
         for forbidden in [
             "datasketches",
-            "goose-format",
             "goose-iceberg-catalog",
             "goose-iceberg-spec",
             "goose-iceberg-workspace",

@@ -30,7 +30,6 @@ workspace = true
 [features]
 credential-test-fixtures = ["goose-io/credential-test-fixtures"]
 test-utils = [
-  "goose-format/test-utils",
   "goose-io/test-utils",
   "goose-parquet/test-utils",
   "goose-vector/test-utils",
@@ -51,7 +50,6 @@ datasketches = { workspace = true, features = ["theta"] }
 exn = { workspace = true }
 fastant = { workspace = true }
 flate2 = { workspace = true }
-goose-format = { workspace = true }
 goose-function = { workspace = true }
 goose-iceberg-catalog = { workspace = true }
 goose-iceberg-spec = { workspace = true }
@@ -86,6 +84,7 @@ libc = { workspace = true }
 cache2 = { workspace = true }
 clap = { workspace = true }
 futures-core = { workspace = true }
+goose-format = { workspace = true }
 goose-lakehouse = { workspace = true, features = [
   "credential-test-fixtures",
   "test-utils",

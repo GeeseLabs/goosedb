@@ -32,7 +32,11 @@ workspace = true
 # `test-utils` through dev-dependencies; run `cargo test -p goose-io --features test-utils`
 # to include the simulated-store integration tests on their own.
 credential-test-fixtures = []
-test-utils = ["goose-parquet/test-utils", "goose-vector/test-utils"]
+test-utils = [
+  "goose-format/test-utils",
+  "goose-parquet/test-utils",
+  "goose-vector/test-utils",
+]
 
 [dependencies]
 asyncband = { workspace = true, features = ["once-cell"] }
@@ -46,6 +50,7 @@ exn = { workspace = true }
 fastant = { workspace = true }
 flate2 = { workspace = true }
 futures-core = { workspace = true }
+goose-format = { workspace = true }
 goose-function = { workspace = true }
 goose-ir = { workspace = true }
 goose-parquet = { workspace = true }

@@ -55,7 +55,7 @@ pub(crate) fn create_goose_local_prefetchers(
 impl GooseTableSource {
     /// The local file this source reads when single-file, or `None` for object storage /
     /// multi-file.
-    pub(crate) fn local_file(&self) -> Option<&PreadFile> {
+    pub fn local_file(&self) -> Option<&PreadFile> {
         (self.files.len() == 1)
             .then(|| self.files[0].reader.as_local().map(|file| file.as_ref()))
             .flatten()
@@ -64,7 +64,7 @@ impl GooseTableSource {
 
 /// Submits a speculative `io_uring` read of the columns a local `.goose` split needs first.
 /// Returns `None` for any other split, or when the split reads on demand.
-pub(crate) fn prefetch_goose_morsel(
+pub fn prefetch_goose_morsel(
     driver: &LocalUringDriver,
     morsel: &IoMorsel,
     budget_bytes: usize,
@@ -76,7 +76,7 @@ pub(crate) fn prefetch_goose_morsel(
 
 /// Opens a cursor over a `.goose` split that starts from the columns `handle` prefetched and
 /// reads the rest through the driver's ring. Takes `handle` in every case.
-pub(crate) fn open_goose_morsel_cursor_with_driver(
+pub fn open_goose_morsel_cursor_with_driver(
     driver: &LocalUringDriver,
     morsel: &IoMorsel,
     handle: &mut Option<Box<dyn Any + Send>>,
@@ -95,7 +95,7 @@ pub(crate) fn open_goose_morsel_cursor_with_driver(
 
 /// Streams a `.goose` split through [`open_goose_morsel_cursor_with_driver`], or through
 /// `source` when the split is not a `.goose` split.
-pub(crate) fn read_goose_morsel_streaming_with_driver(
+pub fn read_goose_morsel_streaming_with_driver(
     driver: &LocalUringDriver,
     source: &dyn TableSource,
     morsel: &IoMorsel,

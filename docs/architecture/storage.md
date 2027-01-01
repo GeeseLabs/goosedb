@@ -7,7 +7,7 @@ description: How goose-io unifies Workspace trust postures, explicit credentials
 
 In cloud analytics, CPU rarely bottlenecks a cold query—**uncontrolled I/O does**. Naive prefetching saturates network links with bytes that get discarded by filters; ambient cloud credentials (`IMDS`) leak across multi-tenant queries; uncoordinated scan bursts evict hot metadata out of local NVMe caches; and concurrent object-store retries, spill writes, and shuffle transfers fight blindly over the same disk and NIC.
 
-GooseDB puts **all** file, object-store, catalog, caching, credential, and I/O admission logic inside one edge crate: **`goose-io`**. Because `goose-io` implements the storage traits consumed by `goose-exec` ([Ch. 7: Execution](./execution.md#storage-traits)), one single layer controls trust boundaries, how bytes are read and cached, and how tenants share bandwidth—while the engine core stays 100% I/O-free.
+GooseDB puts file, object-store, caching, credential, spill, and format-reader logic in **`goose-io`** and layers Iceberg v1–v3 lakehouse catalogs/writes, dataset sinks, `FormatDriver` SPI, and `Goosefile` workspace/mount governance in **`goose-lakehouse`**. Because these edge crates implement the storage traits consumed by `goose-exec` ([Ch. 7: Execution](./execution.md#storage-traits)), one storage boundary controls trust policies, how bytes are read and cached, and how tenants share bandwidth—while the engine core stays 100% I/O-free.
 
 <ArchDiagram id="storage-io-pipeline" />
 
@@ -99,7 +99,7 @@ Supported column encodings span `Constant`, `Plain`, `ForBitPack`, `PforFastLane
 
 - **CSV, TSV, JSON Lines** (`.gz` and `.zst` compressed) parse in parallel directly into primitive, binary, and `Variant` columns; JSONL emits sibling `Variant` leaves in a single pass per line.
 - `goose_io::arrow_ipc` streams lossless Arrow IPC; `range()`, `COPY`, and `DiskSpillRuntime` ([Ch. 8: Memory](./memory.md#spilling)) live here too.
-- **Custom format drivers (`format/format_spi.rs`):** embedders can register Rust formats via `FormatDriver` on `FormatRegistry` (driver name `[a-z0-9_-]`, 1–64 chars), automatically enabling `read_<driver>(...)`, `CREATE TABLE ... USING <driver>`, and `COPY` locally and across workers (`open_table` → `TableSource`, optional `magic_probe_len <= 64B` / `matches_location`, `decode_stage_source` on workers, `create_sink_writer` → `FormatSinkWriter` → `commit_sink`).
+- **Custom format drivers (`crates/goose-lakehouse/src/format_spi.rs`):** embedders can register Rust formats via `FormatDriver` on `FormatRegistry` (driver name `[a-z0-9_-]`, 1–64 chars), automatically enabling `read_<driver>(...)`, `CREATE TABLE ... USING <driver>`, and `COPY` locally and across workers (`open_table` → `TableSource`, optional `magic_probe_len <= 64B` / `matches_location`, `decode_stage_source` on workers, `create_sink_writer` → `FormatSinkWriter` → `commit_sink`).
 
 <a id="cache"></a>
 
@@ -131,13 +131,13 @@ Cached reads acquire admission only on an origin miss or metadata revalidation, 
 
 ## Code Entry Points & Further Reading
 
-`crates/goose-io/src/` is organized into six subsystems (plus crate-root `lib.rs` and `global.rs`):
+Storage is split cleanly across **`goose-io`** (format-agnostic storage, caches, spill, and single-file format runtimes) and **`goose-lakehouse`** (workspaces, Iceberg catalogs/writes, dataset sinks, and custom format SPI):
 
-- `crates/goose-io/src/workspace/` (`workspace.rs`, `auth.rs`, `secrets.rs`, `credentials.rs`, `aws_credentials.rs`, `delegation.rs`, `mounts.rs`, `policy.rs`, `grant.rs`, `governance.rs`): Goosefile, trust postures, lazy mounts, and credentials (built-in sample datasets live in `crates/goose-sample/`).
-- `crates/goose-io/src/store/` (`object_store.rs`, `opendal_store.rs`, `http_client.rs`, `local_io.rs`, `pread.rs`, `uring.rs`, `location.rs`, `io_scheduler.rs`) and `crates/goose-vector/src/io_scheduler.rs`: OpenDAL transport, local positional/`io_uring` I/O, and `HostIoScheduler`.
-- `crates/goose-io/src/cache/` (`caching.rs`, `cached_reader.rs`, `decoded_cache.rs`): two-tier `cache2` object cache, singleflight chunk readers, and decoded metadata/dictionary caches.
-- `crates/goose-io/src/format/` (`table_source.rs`, `format_spi.rs`, `dataset_layout.rs`, `glob_hive.rs`, `parquet_reader.rs`, `parquet_writer.rs`, `adaptive_encoder.rs`, `avro_source.rs`, `text_source.rs`, `text_stream.rs`, `arrow_ffi.rs`, `arrow_ipc.rs`) and `crates/goose-parquet/src/`: Parquet, Avro, text, Arrow interoperability, and custom `FormatDriver` SPI.
-- `crates/goose-io/src/lakehouse/` (`goose_db.rs`, `iceberg/`, `sink.rs`) and `crates/goose-format/src/`: native `.goose` storage integration, Iceberg v1–v3 catalogs/readers/writers/compaction, and atomic dataset sinks.
-- `crates/goose-io/src/exchange_spill/` (`spill.rs`, `shuffle_store.rs`, `storage_provider.rs`): local-disk and tiered object-store spill runtimes, distributed stage shuffle storage, and `IoStorageProvider`.
+- `crates/goose-io/src/auth_core/` (`auth.rs`, `aws_credentials.rs`, `credentials.rs`, `execution_log.rs`, `grant.rs`, `policy.rs`): storage credentials, trust/URL policies, and table grant enforcement.
+- `crates/goose-io/src/store/` (`object_store.rs`, `opendal_store.rs`, `http_client.rs`, `local_io.rs`, `pread.rs`, `uring.rs`, `io_scheduler.rs`) and `crates/goose-vector/src/io_scheduler.rs`: OpenDAL transport, local positional/`io_uring` I/O, advisory locks, and `HostIoScheduler`.
+- `crates/goose-io/src/cache/` (`caching.rs`, `cached_reader.rs`, `decoded_cache.rs`): two-tier `cache2` object cache, singleflight chunk readers, and unified decoded metadata, dictionary, and `.goose` view caches.
+- `crates/goose-io/src/format/` (`table_source.rs`, `dataset_layout.rs`, `glob_hive.rs`, `scan_cursor.rs`, `coalesce.rs`, `stage_scan.rs`, `parquet_reader.rs`, `parquet_writer.rs`, `adaptive_encoder.rs`, `goose_db.rs`, `avro_source.rs`, `text_source.rs`, `text_stream.rs`, `range_source.rs`, `arrow_ffi.rs`, `arrow_ipc.rs`), `crates/goose-parquet/src/`, and `crates/goose-format/src/`: Parquet, native `.goose` (`FILE_VERSION = 1`), Avro, text, `range()`, and Arrow interoperability (built-in sample datasets live in `crates/goose-sample/`).
+- `crates/goose-io/src/exchange_spill/` (`spill.rs`, `shuffle_store.rs`): local-disk and tiered object-store spill runtimes and distributed stage shuffle storage.
+- `crates/goose-lakehouse/src/` (`iceberg/`, `sink.rs`, `workspace/`, `format_spi.rs`, `open.rs`, `location.rs`, `stage_scan.rs`, `storage_provider.rs`): `Goosefile` workspaces/mounts/secrets/delegation, Iceberg v1–v3 catalogs/readers/writers/compaction, atomic dataset sinks, custom `FormatDriver` SPI, and `IoStorageProvider`.
 - Related engineering deep-dive: [Why prefetch made our queries slower](../blog/2026/prefetch.md).
 - **Previous:** [← 8. Memory & External Spill](./memory.md) · **Next:** [10. `.goose` Wire Specification →](./goose-format-spec.md)

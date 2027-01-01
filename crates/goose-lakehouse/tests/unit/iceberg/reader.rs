@@ -389,12 +389,8 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
 
     // A worker's complete cache may only contain the selected partition.
     let wire = src.encode_stage_source(&eu_filter).unwrap().unwrap();
-    let (goose_lakehouse::test_utils::stage_scan::IoStageScanPayload::Iceberg(raw), _, _) =
-        goose_lakehouse::test_utils::stage_scan::decode_io_stage_scan(&wire).unwrap()
-    else {
-        panic!("expected Iceberg stage scan");
-    };
-    let scan = goose_lakehouse::test_utils::stage_scan::decode_iceberg_stage_scan(&raw).unwrap();
+    let (scan, _, _) =
+        goose_lakehouse::test_utils::stage_scan::decode_iceberg_stage_scan(&wire).unwrap();
     let worker =
         IcebergTableSource::from_stage_scan("parted", schema.clone(), scan, Default::default())
             .unwrap();
@@ -1788,8 +1784,6 @@ fn staged_interleaved_iceberg_planning_overlaps_manifests_footers_and_reuses_tai
 #[test]
 fn repeated_text_key_deletes_filter_parquet_and_goose_morsels() {
     use goose_lakehouse::iceberg::metadata::IcebergDataFormat;
-    use goose_lakehouse::test_utils::stage_scan::IoStageScanPayload;
-    use goose_lakehouse::test_utils::stage_scan::decode_io_stage_scan;
 
     let schema = Schema::new(vec![Field::new("k", DataType::Utf8, false)]);
     let value = |i: usize| ScalarValue::Utf8(format!("out-of-line equality key {i}"));
@@ -1817,11 +1811,8 @@ fn repeated_text_key_deletes_filter_parquet_and_goose_morsels() {
         .unwrap();
         let source = IcebergTableSource::open("t", &dir, None).unwrap();
         let wire = source.encode_stage_source(&[]).unwrap().unwrap();
-        let (IoStageScanPayload::Iceberg(raw), _, _) = decode_io_stage_scan(&wire).unwrap() else {
-            panic!("expected Iceberg stage scan");
-        };
-        let mut scan =
-            goose_lakehouse::test_utils::stage_scan::decode_iceberg_stage_scan(&raw).unwrap();
+        let (mut scan, _, _) =
+            goose_lakehouse::test_utils::stage_scan::decode_iceberg_stage_scan(&wire).unwrap();
         for i in (0..200).step_by(2) {
             let path = dir.join(format!("delete-{i}.parquet"));
             goose_io::write_parquet_file_with_field_ids(
@@ -1933,12 +1924,8 @@ fn missing_v1_counts_remain_unknown_until_the_manifest_is_loaded() {
         assert!(stats.file_counts_incomplete);
     }
     let wire = table.encode_stage_source(&filter).unwrap().unwrap();
-    let (goose_lakehouse::test_utils::stage_scan::IoStageScanPayload::Iceberg(raw), _, _) =
-        goose_lakehouse::test_utils::stage_scan::decode_io_stage_scan(&wire).unwrap()
-    else {
-        panic!("expected Iceberg stage scan");
-    };
-    let scan = goose_lakehouse::test_utils::stage_scan::decode_iceberg_stage_scan(&raw).unwrap();
+    let (scan, _, _) =
+        goose_lakehouse::test_utils::stage_scan::decode_iceberg_stage_scan(&wire).unwrap();
     let worker = IcebergTableSource::from_stage_scan(
         "t",
         table.schema_ref().clone(),

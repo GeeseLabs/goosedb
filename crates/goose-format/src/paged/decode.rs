@@ -118,26 +118,55 @@ impl PageDecodeScratch {
     }
 }
 
-/// Converts raw little-endian bitmap bytes for `num_rows` bits into LSB-first 64-bit words.
-pub fn words_from_le_bytes(src: &[u8], num_rows: usize) -> Vec<u64> {
+/// Writes raw little-endian bitmap bytes for `num_rows` bits directly into caller-provided
+/// LSB-first 64-bit `dst` words (`dst.len() >= num_rows.div_ceil(64)`).
+pub fn fill_words_from_le_bytes(src: &[u8], num_rows: usize, dst: &mut [u64]) {
     let nwords = num_rows.div_ceil(64);
-    let mut words = vec![0u64; nwords];
+    debug_assert!(dst.len() >= nwords);
     let full = (src.len() / 8).min(nwords);
-    for (dst, chunk) in words[..full].iter_mut().zip(src.as_chunks::<8>().0.iter()) {
-        *dst = u64::from_le_bytes(*chunk);
+    for (word, chunk) in dst[..full].iter_mut().zip(src.as_chunks::<8>().0.iter()) {
+        *word = u64::from_le_bytes(*chunk);
     }
     if full < nwords && full * 8 < src.len() {
         let mut last = 0u64;
         for (k, &b) in src[full * 8..].iter().enumerate() {
             last |= u64::from(b) << (k * 8);
         }
-        words[full] = last;
+        dst[full] = last;
     }
     let rem = num_rows & 63;
     if rem != 0 && nwords > 0 {
-        words[nwords - 1] &= (1u64 << rem) - 1;
+        dst[nwords - 1] &= (1u64 << rem) - 1;
     }
+}
+
+/// Converts raw little-endian bitmap bytes for `num_rows` bits into LSB-first 64-bit words.
+pub fn words_from_le_bytes(src: &[u8], num_rows: usize) -> Vec<u64> {
+    let mut words = vec![0u64; num_rows.div_ceil(64)];
+    fill_words_from_le_bytes(src, num_rows, &mut words);
     words
+}
+
+/// Gathers validity bits at `active_rows` from raw little-endian bitmap bytes into `dst`,
+/// returning `(any_null, any_valid)`.
+pub fn fill_selected_words_from_le_bytes(
+    bm_bytes: &[u8],
+    active_rows: &[u32],
+    dst: &mut [u64],
+) -> (bool, bool) {
+    let mut any_null = false;
+    let mut any_valid = false;
+    for (slot, &r) in active_rows.iter().enumerate() {
+        let idx = r as usize;
+        let valid = (bm_bytes[idx >> 3] & (1u8 << (idx & 7))) != 0;
+        if valid {
+            dst[slot >> 6] |= 1u64 << (slot & 63);
+            any_valid = true;
+        } else {
+            any_null = true;
+        }
+    }
+    (any_null, any_valid)
 }
 
 /// Decodes a page null header into `(Option<words>, body_start, all_null)`.
@@ -434,29 +463,42 @@ pub fn decode_plain_fixed_into<T: Copy, const W: usize>(
     Ok(())
 }
 
+/// Decodes a `Plain` boolean page body directly into caller-provided LSB-first 64-bit words
+/// (`dst.len() >= out_rows.div_ceil(64)`).
+pub fn fill_plain_bool_words(
+    body: &[u8],
+    num_rows: usize,
+    active_rows: Option<&[u32]>,
+    dst: &mut [u64],
+) -> Result<(), FormatError> {
+    let nbytes = num_rows.div_ceil(8);
+    if body.len() < nbytes {
+        exn::bail!(FormatError::data_corruption("Truncated Plain Bool page"));
+    }
+    match active_rows {
+        None => fill_words_from_le_bytes(&body[..nbytes], num_rows, dst),
+        Some(rows) => {
+            for (slot, &r) in rows.iter().enumerate() {
+                let idx = r as usize;
+                if (body[idx >> 3] & (1u8 << (idx & 7))) != 0 {
+                    dst[slot >> 6] |= 1u64 << (slot & 63);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Decodes a `Plain` boolean page body (full or `active_rows`) into LSB-first 64-bit words.
 pub fn decode_plain_bool_words(
     body: &[u8],
     num_rows: usize,
     active_rows: Option<&[u32]>,
 ) -> Result<Vec<u64>, FormatError> {
-    let nbytes = num_rows.div_ceil(8);
-    if body.len() < nbytes {
-        exn::bail!(FormatError::data_corruption("Truncated Plain Bool page"));
-    }
-    match active_rows {
-        None => Ok(words_from_le_bytes(&body[..nbytes], num_rows)),
-        Some(rows) => {
-            let mut words = vec![0u64; rows.len().div_ceil(64)];
-            for (slot, &r) in rows.iter().enumerate() {
-                let idx = r as usize;
-                if (body[idx >> 3] & (1u8 << (idx & 7))) != 0 {
-                    words[slot >> 6] |= 1u64 << (slot & 63);
-                }
-            }
-            Ok(words)
-        }
-    }
+    let out_rows = active_rows.map_or(num_rows, <[u32]>::len);
+    let mut words = vec![0u64; out_rows.div_ceil(64)];
+    fill_plain_bool_words(body, num_rows, active_rows, &mut words)?;
+    Ok(words)
 }
 
 /// Decoded payload of a `PageEncoding::Constant` page.

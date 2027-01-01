@@ -25,45 +25,6 @@ use crate::IoError;
 use crate::stage_scan::custom::CustomStageScan;
 use crate::text_source::TextFormat;
 
-/// Opaque JSON payload wrapper preserving byte-for-byte wire compatibility for upper-layer
-/// stage scan variants (`Iceberg`, `Goose`) without coupling `goose-io` to their types.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct RawStageJson(pub Box<serde_json::value::RawValue>);
-
-impl Clone for RawStageJson {
-    fn clone(&self) -> Self {
-        Self(
-            serde_json::value::RawValue::from_string(self.0.get().to_owned())
-                .expect("raw JSON value is already valid JSON"),
-        )
-    }
-}
-
-impl RawStageJson {
-    pub fn from_serialize<T: Serialize>(value: &T) -> exn::Result<Self, IoError> {
-        let json = serde_json::to_string(value).map_err(|e| {
-            exn::Exn::new(IoError::internal(format!(
-                "Failed to serialize stage scan descriptor: {e}"
-            )))
-        })?;
-        let raw = serde_json::value::RawValue::from_string(json).map_err(|e| {
-            exn::Exn::new(IoError::internal(format!(
-                "Invalid serialized stage scan JSON: {e}"
-            )))
-        })?;
-        Ok(Self(raw))
-    }
-
-    pub fn deserialize<T: for<'de> Deserialize<'de>>(&self) -> exn::Result<T, IoError> {
-        serde_json::from_str(self.0.get()).map_err(|e| {
-            exn::Exn::new(IoError::data_corruption(format!(
-                "Invalid stage scan JSON payload: {e}"
-            )))
-        })
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WireDataType {
     Boolean,
@@ -373,9 +334,8 @@ pub struct TextStageScan {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IoStageScanPayload {
     Parquet(ParquetStageScan),
-    Iceberg(RawStageJson),
     Text(TextStageScan),
-    Goose(RawStageJson),
+    Goose(crate::goose_db::GooseStageScan),
     Range(crate::range_source::RangeStageScan),
     // Custom driver descriptors use dedicated bounded binary tags only.
     #[serde(skip)]

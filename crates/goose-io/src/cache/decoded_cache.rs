@@ -61,18 +61,20 @@ pub struct Cache<T> {
 pub struct DecodedCaches {
     metadata: Arc<Cache<Arc<ParquetMetaData>>>,
     dictionaries: Arc<Cache<Vector>>,
+    goose_views: Arc<Cache<Arc<crate::goose_db::GooseFileView>>>,
 }
 
 impl DecodedCaches {
     pub(crate) fn for_host(host: &goose_ir::GlobalContext) -> Self {
-        // Reserve a quarter for each kind, including symbol tables.
+        // Reserve a quarter for each kind, including symbol tables and `.goose` views.
         let budget = host
             .memory_capacity_bytes()
             .map_or(64 << 20, |m| (m / 32).min(2 << 30));
         let memory = goose_vector::ContainerMemory::current_for_host(host);
         Self {
             metadata: Cache::new(budget / 4, memory.clone()),
-            dictionaries: Cache::new(budget / 4, memory),
+            dictionaries: Cache::new(budget / 4, memory.clone()),
+            goose_views: Cache::new(budget / 4, memory),
         }
     }
 
@@ -90,6 +92,10 @@ impl DecodedCaches {
 
     pub fn dictionaries(&self) -> &Arc<Cache<Vector>> {
         &self.dictionaries
+    }
+
+    pub fn goose_views(&self) -> &Arc<Cache<Arc<crate::goose_db::GooseFileView>>> {
+        &self.goose_views
     }
 }
 

@@ -317,10 +317,14 @@ impl GooseScanPlanner {
                     .as_ref()
                     .zip(split.slot)
                     .map(|(hub, slot)| hub.new_ticket(slot));
+                let delete_mask = split
+                    .delete_positions
+                    .as_ref()
+                    .map(|d| crate::delete_mask::RoaringDeleteMask::from_arc(Arc::clone(d)));
                 let inner = GooseTableSource::finish_planned_morsel(
                     &split.inner,
                     ticket,
-                    split.delete_positions.as_ref(),
+                    delete_mask.as_ref(),
                 )?;
                 Ok(IoMorsel::custom(IcebergGooseMorsel {
                     file: split.file,

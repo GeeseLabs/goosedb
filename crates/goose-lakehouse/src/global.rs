@@ -25,7 +25,6 @@ use goose_ir::runtime::RuntimeLimits;
 use goose_ir::runtime::Slot;
 
 use crate::FormatRegistry;
-use crate::goose_db::GooseFileView;
 use crate::storage_provider::IoStorageProvider;
 
 /// Process-scoped lakehouse services shared across database instances derived from one host.
@@ -57,15 +56,11 @@ pub struct LakehouseGlobalContext {
     pub(crate) delegation_cache: crate::delegation::GrantCache,
     format_registry: Arc<FormatRegistry>,
     pub(crate) shared_provider: Arc<IoStorageProvider>,
-    pub(crate) goose_views: Arc<goose_io::decoded_cache::Cache<Arc<GooseFileView>>>,
 }
 
 impl LakehouseGlobalContext {
     pub fn for_host(host: &GlobalContext) -> Self {
         let services: Arc<LakehouseGlobalServices> = host.runtime_service();
-        let budget = host
-            .memory_capacity_bytes()
-            .map_or(64 << 20, |m| (m / 32).min(2 << 30));
         Self {
             services,
             pins: Default::default(),
@@ -73,10 +68,6 @@ impl LakehouseGlobalContext {
             delegation_cache: Default::default(),
             format_registry: Arc::default(),
             shared_provider: Arc::new(IoStorageProvider::default()),
-            goose_views: goose_io::decoded_cache::Cache::new(
-                budget / 4,
-                goose_vector::ContainerMemory::current_for_host(host),
-            ),
         }
     }
 
