@@ -232,10 +232,15 @@ pub(crate) fn push_filter_through(
         analysis,
         allow_inverse,
         stats,
+        memo,
+        scope_id,
+        env,
     } = ctx;
     let allow_inverse = *allow_inverse;
     let stats = *stats;
     let definitions = *definitions;
+    let scope_id = *scope_id;
+    let env = *env;
     // A scan can recheck a predicate, and a join can multiply its input rows.
     // Keep volatile calls and their short-circuit guards together at the filter.
     if !predicate.is_deterministic_scalar() {
@@ -444,6 +449,9 @@ pub(crate) fn push_filter_through(
                 analysis,
                 allow_inverse,
                 stats,
+                memo,
+                scope_id,
+                env,
             };
             let (res, next_known) =
                 push_filter_through(inner.take(), combined, &mut next_ctx, None)?;
@@ -748,6 +756,12 @@ pub(crate) fn push_filter_through(
             for c_ref in conjuncts {
                 let mut c = c_ref.clone();
                 let side = columns.side(&c);
+                let mut bounds_ctx = offset::BoundsCtx {
+                    scope: scope_id,
+                    env,
+                    stats,
+                    memo,
+                };
                 if side == JoinSide::Both
                     && matches!(join_type, JoinType::Inner | JoinType::Cross)
                     && let Some(separated) = offset::separate_additive_equality(
@@ -755,9 +769,7 @@ pub(crate) fn push_filter_through(
                         left,
                         right,
                         &columns,
-                        definitions,
-                        stats,
-                        &mut analysis.bounds,
+                        &mut bounds_ctx,
                     )
                 {
                     c = separated;
@@ -765,15 +777,7 @@ pub(crate) fn push_filter_through(
                 if !expr_is_infallible(&c, Some(schema))
                     && (!matches!(join_type, JoinType::Inner | JoinType::Cross)
                         || !matches!(side, JoinSide::Both | JoinSide::Left | JoinSide::Right)
-                        || !offset::safe_equality(
-                            &c,
-                            left,
-                            right,
-                            &columns,
-                            definitions,
-                            stats,
-                            &mut analysis.bounds,
-                        ))
+                        || !offset::safe_equality(&c, left, right, &columns, &mut bounds_ctx))
                 {
                     keep_above.push(c);
                     continue;

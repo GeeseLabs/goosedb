@@ -123,6 +123,9 @@ pub(crate) struct FilterPushCtx<'a> {
     pub(crate) analysis: &'a mut CteBlockAnalysis,
     pub(crate) allow_inverse: bool,
     pub(crate) stats: Option<&'a dyn goose_ir::StatisticsProvider>,
+    pub(crate) memo: &'a mut PlanMemo,
+    pub(crate) scope_id: ScopeId,
+    pub(crate) env: &'a CteEnv<'a>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -481,6 +484,8 @@ fn push_node(
         allow_inverse,
         known_child_nodes,
         hint,
+        scope_id,
+        env,
         ..
     } = args;
     let orig_id = match hint {
@@ -530,15 +535,19 @@ fn push_node(
                 );
                 let terms = split_conjunction_ref(p);
                 let mut updated: Vec<Expr> = Vec::new();
+                let mut bounds_ctx = offset::BoundsCtx {
+                    scope: scope_id,
+                    env,
+                    stats: ctx.stats,
+                    memo: ctx.memo,
+                };
                 for (idx, c) in terms.iter().copied().enumerate() {
                     if let Some(separated) = offset::separate_additive_equality(
                         c,
                         left,
                         right,
                         &columns,
-                        definitions,
-                        ctx.stats,
-                        &mut ctx.analysis.bounds,
+                        &mut bounds_ctx,
                     ) {
                         if !normalized {
                             updated.reserve(terms.len());
@@ -685,6 +694,9 @@ fn push_node(
                 analysis: ctx.analysis,
                 allow_inverse,
                 stats: ctx.stats,
+                memo: ctx.memo,
+                scope_id,
+                env,
             };
             let (mut result, next_known) =
                 push_filter_through(input.take(), norm.data, &mut filter_ctx, known_child_nodes)?;

@@ -52,7 +52,9 @@ use crate::JoinKind;
 use crate::LogicalPlan;
 use crate::Schema;
 use crate::StatisticsProvider;
+use crate::domain::NumericBound;
 use crate::properties::LogicalProperties;
+use crate::properties::cte_replay_slots;
 use crate::stats::RowEstimate;
 use crate::stats::cardinality::CteEstimates;
 use crate::stats::cardinality::estimate_node_with;
@@ -316,6 +318,11 @@ impl<'a> CteEnv<'a> {
     }
 }
 
+pub(crate) struct FilterPredBounds {
+    pub(crate) domains: FastMap<usize, NumericBound>,
+    pub(crate) equivalences: Vec<Vec<usize>>,
+}
+
 /// Per-optimization subtree interner and scoped property / statistics memo.
 pub struct PlanMemo {
     entries: Vec<InternEntry>,
@@ -328,6 +335,14 @@ pub struct PlanMemo {
     /// Heuristic cardinality estimates keyed by `(PlanId, ScopeId)` — strictly separated from
     /// `props`.
     stats_cache: FastMap<(PlanId, ScopeId), RowEstimate>,
+    /// Certified numeric column bounds combining logical proofs with optional
+    /// [`StatisticsProvider`] source/row upper bounds, keyed by `(PlanId, ScopeId)`.
+    certified_bounds: FastMap<(PlanId, ScopeId), FastMap<usize, Option<NumericBound>>>,
+    /// Scope-free predicate numeric bounds and column equivalences per `Filter` [`PlanId`],
+    /// derived once via [`LogicalProperties::apply_filter_predicate`].
+    filter_pred_bounds: FastMap<PlanId, FilterPredBounds>,
+    /// Cached CTE replay slot mapping from `(cte_ref_id, def_plan_id)`.
+    cte_replay_slots: FastMap<(PlanId, PlanId), Vec<Option<usize>>>,
     /// Rules proven to be a no-op (`changed == false`) on a root `PlanId` in this optimization
     /// pass.
     fixed_rules: FastSet<(PlanId, u16)>,
@@ -362,6 +377,9 @@ impl PlanMemo {
             scope_edges: FastMap::default(),
             props: FastMap::default(),
             stats_cache: FastMap::default(),
+            certified_bounds: FastMap::default(),
+            filter_pred_bounds: FastMap::default(),
+            cte_replay_slots: FastMap::default(),
             fixed_rules: FastSet::default(),
             fixed_subtrees: FastSet::default(),
             stats_fixed_subtrees: FastSet::default(),
@@ -377,6 +395,107 @@ impl PlanMemo {
     #[cfg(feature = "test-utils")]
     pub fn interned_node_count(&self) -> usize {
         self.entries.len()
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn certified_bound_slot_count(&self) -> usize {
+        self.certified_bounds.values().map(HashMap::len).sum()
+    }
+
+    #[inline]
+    pub(crate) fn cached_bound(
+        &self,
+        id: PlanId,
+        scope: ScopeId,
+        slot: usize,
+    ) -> Option<Option<NumericBound>> {
+        self.certified_bounds.get(&(id, scope))?.get(&slot).copied()
+    }
+
+    #[inline]
+    pub(crate) fn set_bound(
+        &mut self,
+        id: PlanId,
+        scope: ScopeId,
+        slot: usize,
+        bound: Option<NumericBound>,
+    ) {
+        self.certified_bounds
+            .entry((id, scope))
+            .or_default()
+            .insert(slot, bound);
+    }
+
+    pub(crate) fn filter_pred_bounds(
+        &mut self,
+        filter_id: PlanId,
+        predicate: &Expr,
+        input_id: PlanId,
+    ) -> &FilterPredBounds {
+        if !self.filter_pred_bounds.contains_key(&filter_id) {
+            let input_schema = self.schema_of(input_id);
+            let mut local = LogicalProperties::default();
+            local.apply_filter_predicate(predicate, &input_schema);
+            let mut domains = FastMap::default();
+            for (&slot, dom) in &local.domains {
+                if let Some(bound) = dom.to_numeric_bound() {
+                    domains.insert(slot, bound);
+                }
+            }
+            let equivalences = local.equivalences;
+            self.filter_pred_bounds.insert(
+                filter_id,
+                FilterPredBounds {
+                    domains,
+                    equivalences,
+                },
+            );
+        }
+        self.filter_pred_bounds
+            .get(&filter_id)
+            .expect("filter_pred_bounds inserts entry")
+    }
+
+    pub(crate) fn cte_replay_slot(
+        &mut self,
+        ref_id: PlanId,
+        def_id: PlanId,
+        consumer_schema: &Schema,
+        index: usize,
+    ) -> Option<usize> {
+        let slots = self
+            .cte_replay_slots
+            .entry((ref_id, def_id))
+            .or_insert_with(|| {
+                let producer_schema = &self.entries[def_id.0 as usize].schema;
+                cte_replay_slots(producer_schema, consumer_schema)
+            });
+        *slots.get(index)?
+    }
+
+    pub(crate) fn cached_row_estimate(&self, id: PlanId, scope: ScopeId) -> Option<RowEstimate> {
+        self.stats_cache.get(&(id, scope)).copied()
+    }
+
+    /// Collect enclosing CTE plan references visible from `scope` via `env`.
+    pub(crate) fn cte_plan_map<'a>(
+        &self,
+        mut scope: ScopeId,
+        env: &CteEnv<'a>,
+    ) -> HashMap<u64, &'a LogicalPlan> {
+        let mut out = HashMap::new();
+        let mut seen = FastSet::default();
+        while scope != ScopeId::EMPTY {
+            let node = &self.scopes[scope.0 as usize];
+            if seen.insert(node.cte_id)
+                && let Some((def_id, def_scope)) = node.binding
+                && let Some((def_plan, _)) = env.resolve(def_id, def_scope)
+            {
+                out.insert(node.cte_id, def_plan);
+            }
+            scope = node.parent;
+        }
+        out
     }
 
     /// Mask any outer binding for `cte_id` while evaluating its own definition (prevents
@@ -981,6 +1100,7 @@ impl PlanMemo {
     /// and proven [`LogicalProperties`] (e.g. across pre-routing -> finalize boundaries).
     pub fn clear_stats_and_rule_fixpoints(&mut self) {
         self.stats_cache.clear();
+        self.certified_bounds.clear();
         self.fixed_rules.clear();
         self.stats_fixed_subtrees.clear();
     }

@@ -32,7 +32,6 @@ use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::cte_replay_slots;
 
 use crate::MemoFactTag;
-use crate::algebra::bounds::BoundsCache;
 
 // Retained while MemoFactTag lives in lib.rs.
 const _: [u8; 3] = [
@@ -513,13 +512,12 @@ pub(crate) fn derive_node_props_with_output_schema(
     })
 }
 
-/// Per-pass pushdown cache keyed by stable node address (bounds, untouched memo hints,
-/// and cross-side join lookup cache).
+/// Per-pass pushdown cache keyed by stable node address (untouched memo hints and
+/// cross-side join lookup cache).
 #[derive(Default)]
 pub struct CteBlockAnalysis {
     untouched: HashSet<usize>,
     cross_eq_cache: HashMap<usize, HashMap<[usize; 4], bool>>,
-    pub(crate) bounds: BoundsCache,
     schema_lens: HashMap<usize, usize>,
 }
 
@@ -576,7 +574,6 @@ impl CteBlockAnalysis {
     pub fn forget_node(&mut self, plan: &LogicalPlan) -> bool {
         let ptr = std::ptr::from_ref(plan) as usize;
         self.schema_lens.remove(&ptr);
-        self.bounds.forget_node(ptr);
         self.cross_eq_cache.remove(&ptr);
         self.untouched.remove(&ptr)
     }

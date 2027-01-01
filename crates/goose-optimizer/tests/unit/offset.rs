@@ -27,11 +27,11 @@ use goose_ir::TableScanSpec;
 use goose_ir::col;
 use goose_ir::col_ref;
 use goose_ir::lit;
+use goose_ir::memo::PlanMemo;
+use goose_ir::properties::NumericBound;
 use goose_ir::properties::SchemaSlotIndex;
 use goose_optimizer::OptimizerRule;
 use goose_optimizer::rules::PredicatePushdown;
-use goose_optimizer::test_utils::algebra::BoundsCache;
-use goose_optimizer::test_utils::algebra::IntBound;
 use goose_optimizer::test_utils::algebra::column_bounds;
 use goose_optimizer::test_utils::filter;
 use goose_optimizer::test_utils::join;
@@ -50,14 +50,9 @@ fn values(lo: i64, hi: i64) -> LogicalPlan {
     }
 }
 
-fn range(plan: &LogicalPlan, index: usize) -> Option<IntBound> {
-    column_bounds(
-        plan,
-        index,
-        &HashMap::new(),
-        None,
-        &mut BoundsCache::default(),
-    )
+fn range(plan: &LogicalPlan, index: usize) -> Option<(i128, i128)> {
+    column_bounds(plan, index, &HashMap::new(), None, &mut PlanMemo::new())
+        .and_then(NumericBound::as_integer)
 }
 
 #[test]
@@ -69,13 +64,13 @@ fn follows_only_the_requested_non_null_join_values() {
         JoinType::Full,
     ] {
         let input = join(scan("l", &["k"]), values(-3, 8), kind, vec![], None);
-        let mut cache = BoundsCache::default();
+        let mut memo = PlanMemo::new();
         assert_eq!(
-            column_bounds(&input, 1, &HashMap::new(), None, &mut cache),
-            Some((-3, 8))
+            column_bounds(&input, 1, &HashMap::new(), None, &mut memo),
+            Some(NumericBound::Integer(-3, 8))
         );
         // Only the requested right-side column and the join node itself are populated.
-        assert_eq!(cache.cached_slot_count(), 2);
+        assert_eq!(memo.certified_bound_slot_count(), 2);
     }
     let right = values(-3, 8);
     let semi = LogicalPlan::Join {
@@ -122,9 +117,12 @@ fn reordered_cte_offset_uses_the_replayed_column_before_adding_a_join_key() {
             0,
             &HashMap::from([(1, &producer)]),
             None,
-            &mut BoundsCache::default(),
+            &mut PlanMemo::new(),
         );
-        assert_eq!(bounds, Some((i128::from(n), i128::from(n))));
+        assert_eq!(
+            bounds,
+            Some(NumericBound::Integer(i128::from(n), i128::from(n)))
+        );
 
         let left = pair(["q", "b"], [1, 0]);
         let schema = left.schema().merge(&right.schema());
@@ -222,22 +220,62 @@ fn set_and_cte_bounds_preserve_input_ownership() {
 }
 
 #[test]
-fn invalidating_a_replaced_node_drops_only_its_bounds() {
+fn replacing_a_node_in_place_resolves_new_structural_plan_id_bounds() {
     let mut a = values(1, 2);
     let b = values(3, 4);
-    let mut cache = BoundsCache::default();
-    let lookup = |node: &LogicalPlan, cache: &mut BoundsCache| {
-        column_bounds(node, 0, &HashMap::new(), None, cache)
+    let mut memo = PlanMemo::new();
+    let lookup = |node: &LogicalPlan, memo: &mut PlanMemo| {
+        column_bounds(node, 0, &HashMap::new(), None, memo)
     };
-    assert_eq!(lookup(&a, &mut cache), Some((1, 2)));
-    assert_eq!(lookup(&b, &mut cache), Some((3, 4)));
-    assert_eq!(cache.cached_slot_count(), 2);
-    cache.forget_node(std::ptr::from_ref(&a) as usize);
-    assert_eq!(cache.cached_slot_count(), 1);
+    assert_eq!(lookup(&a, &mut memo), Some(NumericBound::Integer(1, 2)));
+    assert_eq!(lookup(&b, &mut memo), Some(NumericBound::Integer(3, 4)));
+    assert_eq!(memo.certified_bound_slot_count(), 2);
+    // In-place replacement at the same stack address gets a distinct structural PlanId without
+    // manual pointer invalidation.
     a = values(5, 6);
-    assert_eq!(lookup(&a, &mut cache), Some((5, 6)));
-    assert_eq!(lookup(&b, &mut cache), Some((3, 4)));
-    assert_eq!(cache.cached_slot_count(), 2);
+    assert_eq!(lookup(&a, &mut memo), Some(NumericBound::Integer(5, 6)));
+    assert_eq!(lookup(&b, &mut memo), Some(NumericBound::Integer(3, 4)));
+    assert_eq!(memo.certified_bound_slot_count(), 3);
+}
+
+#[test]
+fn certified_bounds_propagate_decimals_through_values_filters_and_unions() {
+    let d_field =
+        Field::new("d", DataType::Decimal(7, 2), true).with_id(goose_ir::next_column_id());
+    let dec = |c| ScalarValue::Decimal128(c, 7, 2);
+    let vals = LogicalPlan::Values {
+        schema: Schema::new(vec![d_field.clone()]),
+        rows: vec![
+            vec![dec(-500)],
+            vec![ScalarValue::Null(DataType::Decimal(7, 2))],
+            vec![dec(1250)],
+        ],
+    };
+    let mut memo = PlanMemo::new();
+    assert_eq!(
+        column_bounds(&vals, 0, &HashMap::new(), None, &mut memo),
+        Some(NumericBound::Decimal(1250, 2))
+    );
+    let col_d = col_ref(&d_field);
+    let filtered = filter(
+        vals.clone(),
+        col_d
+            .clone()
+            .gte(Expr::Literal(dec(-200)))
+            .and(col_d.lte(Expr::Literal(dec(400)))),
+    );
+    assert_eq!(
+        column_bounds(&filtered, 0, &HashMap::new(), None, &mut memo),
+        Some(NumericBound::Decimal(400, 2))
+    );
+    let union = LogicalPlan::Union {
+        inputs: vec![filtered, vals],
+        schema: Schema::new(vec![d_field]),
+    };
+    assert_eq!(
+        column_bounds(&union, 0, &HashMap::new(), None, &mut memo),
+        Some(NumericBound::Decimal(1250, 2))
+    );
 }
 
 #[test]
@@ -289,14 +327,14 @@ fn wide_filter_and_many_exclusions_index_each_conjunct_once() {
         .unwrap();
     let base = LogicalPlan::TableScan(TableScanSpec::new("t", Schema::new(fields)));
     let filtered = filter(base, pred);
-    let mut cache = BoundsCache::default();
+    let mut memo = PlanMemo::new();
     for i in 0..n {
         assert_eq!(
-            column_bounds(&filtered, i, &HashMap::new(), None, &mut cache),
-            Some((0, 10))
+            column_bounds(&filtered, i, &HashMap::new(), None, &mut memo),
+            Some(NumericBound::Integer(0, 10))
         );
     }
-    assert_eq!(cache.cached_slot_count(), 2 * n);
+    assert_eq!(memo.certified_bound_slot_count(), 2 * n);
 
     // Repeated exclusions on one slot stay O(M) with compact integer hulls.
     let single = LogicalPlan::TableScan(TableScanSpec::new(
@@ -311,10 +349,10 @@ fn wide_filter_and_many_exclusions_index_each_conjunct_once() {
         excl_pred = excl_pred.and(sx.clone().neq(lit(k)));
     }
     let excl_filter = filter(single, excl_pred);
-    let mut excl_cache = BoundsCache::default();
+    let mut excl_memo = PlanMemo::new();
     assert_eq!(
-        column_bounds(&excl_filter, 0, &HashMap::new(), None, &mut excl_cache),
-        Some((0, 1000))
+        column_bounds(&excl_filter, 0, &HashMap::new(), None, &mut excl_memo),
+        Some(NumericBound::Integer(0, 1000))
     );
-    assert_eq!(excl_cache.cached_slot_count(), 2);
+    assert_eq!(excl_memo.certified_bound_slot_count(), 2);
 }

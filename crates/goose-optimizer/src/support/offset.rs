@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
@@ -24,14 +23,16 @@ use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
 use goose_ir::UnaryOp;
 use goose_ir::domain::DomainCut;
+use goose_ir::memo::CteEnv;
+use goose_ir::memo::PlanMemo;
+use goose_ir::memo::ScopeId;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::NumericBound;
 use goose_ir::properties::expr_numeric_bound;
 use goose_ir::properties::expr_proven_numeric_bound;
 
-use crate::algebra::BoundsCache;
-use crate::algebra::column_bounds;
-use crate::algebra::expr_bounds;
+use crate::algebra::column_bounds_in_scope;
+use crate::algebra::expr_bounds_in_scope;
 use crate::rules::predicate_pushdown::JoinColumns;
 use crate::rules::predicate_pushdown::JoinSide;
 use crate::support::bindings::slot;
@@ -152,30 +153,37 @@ fn build_additive_expr(terms: &[(bool, &Expr)], dt: &DataType) -> Option<Expr> {
     Some(acc)
 }
 
+pub(crate) struct BoundsCtx<'a> {
+    pub(crate) scope: ScopeId,
+    pub(crate) env: &'a CteEnv<'a>,
+    pub(crate) stats: Option<&'a dyn StatisticsProvider>,
+    pub(crate) memo: &'a mut PlanMemo,
+}
+
 fn expr_bounded_over_join(
     expr: &Expr,
     left: &LogicalPlan,
     right: &LogicalPlan,
     columns: &JoinColumns,
-    definitions: &HashMap<u64, &LogicalPlan>,
-    stats: Option<&dyn StatisticsProvider>,
-    cache: &mut BoundsCache,
+    ctx: &mut BoundsCtx<'_>,
 ) -> bool {
     if matches!(expr, Expr::Column { .. }) {
         return true;
     }
     let left_len = columns.left_len();
     let merged = columns.merged_schema();
-    let cell = RefCell::new(cache);
+    let scope = ctx.scope;
+    let env = ctx.env;
+    let stats = ctx.stats;
+    let cell = RefCell::new(&mut *ctx.memo);
     matches!(
         expr_numeric_bound(expr, merged, false, &|col_slot| {
             let mut guard = cell.borrow_mut();
-            let bound = if col_slot < left_len {
-                column_bounds(left, col_slot, definitions, stats, &mut guard)
+            if col_slot < left_len {
+                column_bounds_in_scope(left, col_slot, scope, env, stats, &mut guard)
             } else {
-                column_bounds(right, col_slot - left_len, definitions, stats, &mut guard)
-            };
-            bound.map(|(lo, hi)| NumericBound::Integer(lo, hi))
+                column_bounds_in_scope(right, col_slot - left_len, scope, env, stats, &mut guard)
+            }
         }),
         Some(NumericBound::Integer(..))
     )
@@ -191,9 +199,7 @@ pub(crate) fn separate_additive_equality(
     left: &LogicalPlan,
     right: &LogicalPlan,
     columns: &JoinColumns,
-    definitions: &HashMap<u64, &LogicalPlan>,
-    stats: Option<&dyn StatisticsProvider>,
-    cache: &mut BoundsCache,
+    ctx: &mut BoundsCtx<'_>,
 ) -> Option<Expr> {
     let Expr::BinaryExpr {
         left: lhs,
@@ -261,15 +267,21 @@ pub(crate) fn separate_additive_equality(
 
     // Prove both the original and rearranged expressions cannot overflow so the
     // rewrite neither suppresses nor introduces arithmetic errors.
-    if !expr_bounded_over_join(lhs, left, right, columns, definitions, stats, cache)
-        || !expr_bounded_over_join(rhs, left, right, columns, definitions, stats, cache)
+    if !expr_bounded_over_join(lhs, left, right, columns, ctx)
+        || !expr_bounded_over_join(rhs, left, right, columns, ctx)
     {
         return None;
     }
     if (!matches!(new_lhs, Expr::Column { .. })
-        && expr_bounds(&new_lhs, left, definitions, stats, cache).is_none())
+        && !matches!(
+            expr_bounds_in_scope(&new_lhs, left, ctx.scope, ctx.env, ctx.stats, ctx.memo),
+            Some(NumericBound::Integer(..))
+        ))
         || (!matches!(new_rhs, Expr::Column { .. })
-            && expr_bounds(&new_rhs, right, definitions, stats, cache).is_none())
+            && !matches!(
+                expr_bounds_in_scope(&new_rhs, right, ctx.scope, ctx.env, ctx.stats, ctx.memo),
+                Some(NumericBound::Integer(..))
+            ))
     {
         return None;
     }
@@ -287,9 +299,7 @@ pub(crate) fn safe_equality(
     left: &LogicalPlan,
     right: &LogicalPlan,
     columns: &JoinColumns,
-    definitions: &HashMap<u64, &LogicalPlan>,
-    stats: Option<&dyn StatisticsProvider>,
-    cache: &mut BoundsCache,
+    ctx: &mut BoundsCtx<'_>,
 ) -> bool {
     let Expr::BinaryExpr {
         left: a,
@@ -310,7 +320,10 @@ pub(crate) fn safe_equality(
             _ => return false,
         };
         matches!(expr.as_ref(), Expr::Column { .. })
-            || expr_bounds(expr, input, definitions, stats, cache).is_some()
+            || matches!(
+                expr_bounds_in_scope(expr, input, ctx.scope, ctx.env, ctx.stats, ctx.memo),
+                Some(NumericBound::Integer(..))
+            )
     })
 }
 

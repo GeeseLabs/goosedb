@@ -22,11 +22,10 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 pub use bounds::BoundLookup;
-pub use bounds::BoundsCache;
 #[cfg(feature = "test-utils")]
-pub use bounds::IntBound;
 pub use bounds::column_bounds;
-pub(crate) use bounds::expr_bounds;
+pub(crate) use bounds::column_bounds_in_scope;
+pub(crate) use bounds::expr_bounds_in_scope;
 pub use infallibility::CteBlockAnalysis;
 pub(crate) use infallibility::SafeCtes;
 pub use infallibility::Scope;

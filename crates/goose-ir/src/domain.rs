@@ -38,6 +38,42 @@ pub enum NumericBound {
     Decimal(i128, i8),
 }
 
+impl NumericBound {
+    /// Narrow two compatible bounds to values allowed by both.
+    /// Returns `None` when the intersection is empty or incompatible.
+    pub fn intersect(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Integer(a, b), Self::Integer(c, d)) => {
+                let (lo, hi) = (a.max(c), b.min(d));
+                (lo <= hi).then_some(Self::Integer(lo, hi))
+            }
+            (Self::Decimal(a, sa), Self::Decimal(b, sb)) if sa == sb => {
+                Some(Self::Decimal(a.min(b), sa))
+            }
+            _ => None,
+        }
+    }
+
+    /// Widen two compatible bounds to enclose values allowed by either.
+    pub fn union(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Integer(a, b), Self::Integer(c, d)) => Some(Self::Integer(a.min(c), b.max(d))),
+            (Self::Decimal(a, sa), Self::Decimal(b, sb)) if sa == sb => {
+                Some(Self::Decimal(a.max(b), sa))
+            }
+            _ => None,
+        }
+    }
+
+    /// Return the closed integer interval `[lo, hi]` when this bound is integer-typed.
+    pub const fn as_integer(self) -> Option<(i128, i128)> {
+        match self {
+            Self::Integer(lo, hi) => Some((lo, hi)),
+            Self::Decimal(..) => None,
+        }
+    }
+}
+
 /// A boundary immediately before or after a value, or at either limit of the type.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DomainCut {
@@ -607,6 +643,25 @@ impl ValueDomain {
                 .is_some_and(|c| c.start.cmp_cut(&r.start).is_le() && c.end.cmp_cut(&r.end).is_ge())
         })
     }
+
+    /// Outermost inclusive ordinary-value endpoints strictly tighter than the full type domain.
+    ///
+    /// Returns `None` when the domain contains no ordinary values. The upper bound is `None`
+    /// while `NaN` remains possible because `NaN` sorts above finite floats.
+    pub fn hull_bounds(&self) -> Option<(Option<&ScalarValue>, Option<&ScalarValue>)> {
+        let (first, last) = (self.ranges.first()?, self.ranges.last()?);
+        let all = Self::all(self.data_type.clone());
+        let (all_start, all_end) = all
+            .ranges
+            .first()
+            .map(|r| (r.start(), r.end()))
+            .unwrap_or((&DomainCut::Start, &DomainCut::End));
+        let lo = first.start().value().filter(|_| first.start() != all_start);
+        let hi = (!self.may_be_nan)
+            .then(|| last.end().value().filter(|_| last.end() != all_end))
+            .flatten();
+        Some((lo, hi))
+    }
 }
 
 // Only operations that preserve the source of the information belong here.
@@ -663,6 +718,10 @@ macro_rules! domain_operations {
         pub fn is_subset_of(&self, other: &Self) -> bool {
             self.0.is_subset_of(&other.0)
         }
+
+        pub fn hull_bounds(&self) -> Option<(Option<&ScalarValue>, Option<&ScalarValue>)> {
+            self.0.hull_bounds()
+        }
     };
 }
 
@@ -676,7 +735,15 @@ impl ProvenDomain {
     /// Resolve one column and the inputs for which the predicate evaluates to TRUE.
     /// Under NOT we request the FALSE set instead. UNKNOWN belongs to neither set.
     pub fn from_predicate(expr: &Expr, schema: &Schema) -> Option<(usize, Self)> {
-        Self::predicate(expr, schema, false, &|e| {
+        Self::predicate(expr, schema, false, false, &|e| {
+            crate::properties::column_slot(e, schema)
+        })
+    }
+
+    /// Like [`Self::from_predicate`], keeping strict `<` / `>` comparisons at their original
+    /// inclusive literal for conservative scan bounding hints without cloning `expr`.
+    pub(crate) fn from_predicate_inclusive(expr: &Expr, schema: &Schema) -> Option<(usize, Self)> {
+        Self::predicate(expr, schema, false, true, &|e| {
             crate::properties::column_slot(e, schema)
         })
     }
@@ -686,7 +753,9 @@ impl ProvenDomain {
         expr: &Expr,
         index: &SchemaSlotIndex<'_>,
     ) -> Option<(usize, Self)> {
-        Self::predicate(expr, index.schema(), false, &|e| index.unique_slot(e))
+        Self::predicate(expr, index.schema(), false, false, &|e| {
+            index.unique_slot(e)
+        })
     }
 
     #[stacksafe]
@@ -694,6 +763,7 @@ impl ProvenDomain {
         term: &Expr,
         schema: &Schema,
         negate: bool,
+        inclusive_strict: bool,
         resolve: &impl Fn(&Expr) -> Option<usize>,
     ) -> Option<(usize, Self)> {
         let column = |mut e: &Expr| {
@@ -726,7 +796,7 @@ impl ProvenDomain {
                 op: UnaryOp::Not,
                 expr,
                 ..
-            } => Self::predicate(expr, schema, !negate, resolve),
+            } => Self::predicate(expr, schema, !negate, inclusive_strict, resolve),
             Expr::IsNull(e) | Expr::IsNotNull(e) => {
                 let (i, dt) = column(e)?;
                 let null = Self::null_only(dt.clone());
@@ -742,8 +812,8 @@ impl ProvenDomain {
             Expr::BinaryExpr {
                 left, op, right, ..
             } if op.is_logical() => {
-                let (i, a) = Self::predicate(left, schema, negate, resolve)?;
-                let (j, b) = Self::predicate(right, schema, negate, resolve)?;
+                let (i, a) = Self::predicate(left, schema, negate, inclusive_strict, resolve)?;
+                let (j, b) = Self::predicate(right, schema, negate, inclusive_strict, resolve)?;
                 // Callers may replace a filter with its exact truth set. Decline
                 // fragmented logical chains instead of widening that truth set.
                 let limit = crate::properties::MAX_DOMAIN_RANGES;
@@ -766,7 +836,10 @@ impl ProvenDomain {
                     _ => return None,
                 };
                 let (i, dt) = column(col)?;
-                Some((i, Self::from_comparison(dt, op, lit, negate)?))
+                Some((
+                    i,
+                    Self::from_comparison(dt, op, lit, negate, inclusive_strict)?,
+                ))
             }
             Expr::InList {
                 expr,
@@ -783,15 +856,24 @@ impl ProvenDomain {
                 negated,
             } => {
                 let (i, dt) = column(expr)?;
-                Some((i, Self::from_between(dt, low, high, negate ^ negated)?))
+                Some((
+                    i,
+                    Self::from_between(dt, low, high, negate ^ negated, inclusive_strict)?,
+                ))
             }
             _ => None,
         }
     }
 
-    fn from_between(dt: &DataType, low: &Expr, high: &Expr, negate: bool) -> Option<Self> {
-        let a = Self::from_comparison(dt, BinaryOp::GtEq, low, negate)?;
-        let b = Self::from_comparison(dt, BinaryOp::LtEq, high, negate)?;
+    fn from_between(
+        dt: &DataType,
+        low: &Expr,
+        high: &Expr,
+        negate: bool,
+        inclusive_strict: bool,
+    ) -> Option<Self> {
+        let a = Self::from_comparison(dt, BinaryOp::GtEq, low, negate, inclusive_strict)?;
+        let b = Self::from_comparison(dt, BinaryOp::LtEq, high, negate, inclusive_strict)?;
         Some(if negate { a.union(&b) } else { a.intersect(&b) })
     }
 
@@ -817,12 +899,29 @@ impl ProvenDomain {
         Self::comparison_set(dt, ranges, nan, negate)
     }
 
-    fn from_comparison(dt: &DataType, op: BinaryOp, lit: &Expr, negate: bool) -> Option<Self> {
+    fn from_comparison(
+        dt: &DataType,
+        op: BinaryOp,
+        lit: &Expr,
+        negate: bool,
+        inclusive_strict: bool,
+    ) -> Option<Self> {
         let Expr::Literal(v) = lit else { return None };
         if v.is_null() {
             return Some(Self::empty(dt.clone()));
         }
         let value = predicate_literal(v, dt)?;
+        let op = if inclusive_strict {
+            match (op, negate) {
+                (BinaryOp::Lt, false) => BinaryOp::LtEq,
+                (BinaryOp::Gt, false) => BinaryOp::GtEq,
+                (BinaryOp::LtEq, true) => BinaryOp::Lt,
+                (BinaryOp::GtEq, true) => BinaryOp::Gt,
+                _ => op,
+            }
+        } else {
+            op
+        };
         // Build =, < and <=. The other comparisons invert membership on non-NULL values.
         let invert = negate ^ matches!(op, BinaryOp::NotEq | BinaryOp::GtEq | BinaryOp::Gt);
         if is_nan(&value) {
