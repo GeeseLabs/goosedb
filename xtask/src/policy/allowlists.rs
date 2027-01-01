@@ -608,7 +608,6 @@ pub const AMBIENT_GLOBAL_CONTEXT_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/goose-io/src/store/object_store.rs", 1),
     ("crates/goose-vector/src/container_memory.rs", 1),
     ("crates/goose-vector/src/deadline.rs", 1),
-    ("crates/goose-vector/src/scan_budget.rs", 1),
 ];
 
 /// Reviewed call sites per file, `(path, count)`, that may only decrease. Each count is

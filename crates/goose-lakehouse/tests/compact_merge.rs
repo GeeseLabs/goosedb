@@ -102,7 +102,7 @@ fn compact(root: &Path, memory: usize, rows: usize, verify: bool) -> u64 {
         run_id: run.run_id().into(),
         worker_id: 0,
     };
-    let budget = ScanByteBudget::tracked(None);
+    let budget = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
     let _scope = budget.enter();
     let start = fastant::Instant::now();
     let result = execute_compaction_group(&task).unwrap();

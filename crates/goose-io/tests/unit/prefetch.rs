@@ -384,7 +384,8 @@ async fn shared_global_io_semaphore_bounds_concurrent_scans() {
 
 #[test]
 fn prefetch_resident_bytes_tracks_buffered_chunks_and_clears_on_drop() {
-    let budget = goose_vector::ScanByteBudget::tracked(None);
+    let budget =
+        goose_vector::ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
     let _guard = budget.enter();
     assert_eq!(budget.prefetch_resident_bytes(), 0);
 

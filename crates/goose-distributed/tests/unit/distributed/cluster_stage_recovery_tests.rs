@@ -274,7 +274,10 @@ fn auto_root_pair_restarts_on_survivor_before_output() {
     use std::sync::atomic::Ordering;
 
     use crate::distributed::protocol::WireMessage;
-    let budget = goose_vector::ScanByteBudget::tracked(Some(100));
+    let budget = goose_vector::ScanByteBudget::tracked_for_host(
+        goose_ir::GlobalContext::current(),
+        Some(100),
+    );
     budget.charge(3).unwrap();
     let first = Arc::new(AtomicU64::new(0));
     let lost = Arc::new(AtomicBool::new(false));
@@ -440,7 +443,10 @@ fn loss_of_committed_interior_pair_restarts_whole_unpublished_query_once() {
         ExecutionConfig::default().with_execution_mode(goose_exec::ExecutionMode::DistributedTcp {
             worker_addrs: addrs.to_vec(),
         });
-    let budget = goose_vector::ScanByteBudget::tracked(Some(100));
+    let budget = goose_vector::ScanByteBudget::tracked_for_host(
+        goose_ir::GlobalContext::current(),
+        Some(100),
+    );
     budget.charge(3).unwrap();
     let _scope = budget.enter();
     let replacement = OnceLock::new();
@@ -516,7 +522,8 @@ fn pair_repairs_committed_predecessor_before_taking_both_worker_slots() {
         worker_addrs: workers.each_ref().map(WorkerNode::addr).to_vec(),
     });
     config.query_deadline = goose_vector::QueryDeadline::after_ms(Some(5000));
-    let budget = goose_vector::ScanByteBudget::tracked(None);
+    let budget =
+        goose_vector::ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
     let _scope = budget.enter();
     let first_job = OnceLock::new();
     // Replace the holder of the nonempty VALUES fragment after its first commit.
@@ -723,7 +730,8 @@ fn worker_loss_recovery_outlives_slow_health_probe_beyond_write_retry_window() {
     cfg.pipeline_overlap_enabled = false;
     cfg.query_deadline = goose_vector::QueryDeadline::after_ms(Some(60_000));
 
-    let budget = goose_vector::ScanByteBudget::tracked(None);
+    let budget =
+        goose_vector::ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
     let _budget_scope = budget.enter();
     let (rows, _) = goose_distributed::Coordinator::default()
         .execute_plan_with_stage_membership(

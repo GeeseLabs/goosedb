@@ -1601,7 +1601,8 @@ fn check_committed_producer_loss(width: usize, case: ProducerLoss) {
     } else {
         exchange
     };
-    let budget = goose_vector::ScanByteBudget::tracked(None);
+    let budget =
+        goose_vector::ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
     let _scope = budget.enter();
     let cfg = cfg.with_execution_mode(ExecutionMode::DistributedTcp {
         worker_addrs: addrs,

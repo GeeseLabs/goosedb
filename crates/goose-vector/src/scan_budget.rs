@@ -416,24 +416,8 @@ impl ScanByteBudget {
         budget
     }
 
-    pub fn tracked(limit: Option<u64>) -> Self {
-        Self::tracked_with_cancellation(limit, None)
-    }
-
     pub fn tracked_for_host(host: Arc<goose_ir::GlobalContext>, limit: Option<u64>) -> Self {
         Self::tracked_with_cancellation_for_host(host, limit, None)
-    }
-
-    /// Share the execution flag with storage reads on asynchronous I/O threads.
-    pub fn tracked_with_cancellation(
-        limit: Option<u64>,
-        cancelled: Option<Arc<AtomicBool>>,
-    ) -> Self {
-        Self::tracked_with_cancellation_for_host(
-            goose_ir::GlobalContext::current(),
-            limit,
-            cancelled,
-        )
     }
 
     /// Share the execution flag with storage reads on asynchronous I/O threads, binding query
@@ -458,7 +442,11 @@ impl ScanByteBudget {
                 None,
                 cancelled,
             ),
-            None => Self::tracked_with_cancellation(None, cancelled),
+            None => Self::tracked_with_cancellation_for_host(
+                goose_ir::GlobalContext::builder_from_host().build(),
+                None,
+                cancelled,
+            ),
         };
         child.with_parent_limits(limit, &[self])
     }

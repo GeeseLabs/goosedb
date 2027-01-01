@@ -16,7 +16,7 @@ use goose_vector::*;
 
 #[test]
 fn cumulative_worker_cpu_requires_all_allocated_workers() {
-    let query = ScanByteBudget::tracked(None);
+    let query = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
     query.set_cpu_workers(&["worker-a".into(), "worker-b".into()]);
     assert_eq!(query.observed_query_cpu(), None);
     query.observe_worker_cpu("worker-a", Some((20, 4)));
@@ -41,8 +41,8 @@ fn cumulative_worker_cpu_requires_all_allocated_workers() {
 ))]
 #[test]
 fn executor_scopes_retire_cpu_and_stay_isolated_across_queries() {
-    let query = ScanByteBudget::tracked(None);
-    let other = ScanByteBudget::tracked(None);
+    let query = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
+    let other = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
     query.set_cpu_capacity(1);
     other.set_cpu_capacity(1);
     let (ready, sample) = std::sync::mpsc::sync_channel(0);
@@ -82,7 +82,7 @@ fn executor_scopes_retire_cpu_and_stay_isolated_across_queries() {
 ))]
 #[test]
 fn per_thread_cpu_snapshots_track_active_op_and_reconcile_with_query_total() {
-    let query = ScanByteBudget::tracked(None);
+    let query = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
     query.set_cpu_capacity(2);
     let (ready, sample) = std::sync::mpsc::sync_channel(0);
     let (advance, next) = std::sync::mpsc::sync_channel(0);

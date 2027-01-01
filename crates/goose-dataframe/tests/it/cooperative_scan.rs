@@ -222,7 +222,8 @@ fn ready_first_work_stealing_decodes_later_row_groups_while_straggler_slot_zero_
         host.set_extension(Arc::new(ExecGlobalContext::with_worker_threads_for_host(
             &host, 1,
         )));
-        let scan_budget = ScanByteBudget::tracked(None);
+        let scan_budget =
+            ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
 
         std::thread::scope(|s| {
             let _open_on_unwind = OpenGateOnDrop(Arc::clone(&gate));

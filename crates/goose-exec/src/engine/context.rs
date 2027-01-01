@@ -574,7 +574,10 @@ pub(crate) fn ensure_tracked_flow_budget(
     let tracked = if budget.is_tracked() {
         budget.clone()
     } else {
-        goose_vector::ScanByteBudget::tracked(budget.remaining())
+        goose_vector::ScanByteBudget::tracked_for_host(
+            crate::pool::active_driver_host(),
+            budget.remaining(),
+        )
     };
     if tracked.query_cpu().is_none() {
         tracked.set_cpu_capacity(num_drivers.max(1));

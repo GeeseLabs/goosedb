@@ -112,7 +112,7 @@ fn prefetch_releases_on_last_owner_and_failed_demand() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("column");
     fs::write(&path, [7; 64]).unwrap();
-    let budget = ScanByteBudget::tracked(Some(256));
+    let budget = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), Some(256));
     let _scan = budget.enter();
     let store = Arc::new(SimulatedObjectStore::new(Default::default()));
     for size in [32, 64, 1 << 21, 65] {

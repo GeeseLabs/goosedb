@@ -259,7 +259,7 @@ fn goose_cooperative_cursor_steals_ready_stripes_and_yields_sole_worker_on_two_p
     host.set_extension(Arc::new(ExecGlobalContext::with_worker_threads_for_host(
         &host, 1,
     )));
-    let scan_budget = ScanByteBudget::tracked(None);
+    let scan_budget = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
 
     std::thread::scope(|s| {
         let _open_on_unwind = OpenGateOnDrop(Arc::clone(&gate));

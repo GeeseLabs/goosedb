@@ -1465,27 +1465,37 @@ fn dynamic_pivot_shares_scan_limits_across_discovery_execution_and_inspection() 
         ] {
             // Dry-run physical planning binds the data-dependent columns once.
             let one_pass = {
-                let budget = ScanByteBudget::tracked(Some(1 << 20));
+                let budget = ScanByteBudget::tracked_for_host(
+                    goose_ir::GlobalContext::current(),
+                    Some(1 << 20),
+                );
                 let _scope = budget.enter();
                 control.explain_sql(&sql).unwrap();
                 budget.charged_bytes().unwrap()
             };
             assert!(one_pass > 0, "{sql}");
             {
-                let budget = ScanByteBudget::tracked(Some(one_pass - 1));
+                let budget = ScanByteBudget::tracked_for_host(
+                    goose_ir::GlobalContext::current(),
+                    Some(one_pass - 1),
+                );
                 let _scope = budget.enter();
                 let err = control.estimate_needed_workers(&sql, &pool).unwrap_err();
                 assert!(err.message.contains("max_scan_bytes"), "{err}");
             }
             {
                 // Discovery fits. The final aggregate must debit the same ledger.
-                let budget = ScanByteBudget::tracked(Some(one_pass));
+                let budget = ScanByteBudget::tracked_for_host(
+                    goose_ir::GlobalContext::current(),
+                    Some(one_pass),
+                );
                 let _scope = budget.enter();
                 let err = control.execute_sql(&sql, None).unwrap_err();
                 assert!(err.message.contains("max_scan_bytes"), "{err}");
                 assert_eq!(budget.remaining(), Some(0));
             }
-            let budget = ScanByteBudget::tracked(Some(1 << 20));
+            let budget =
+                ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), Some(1 << 20));
             let _scope = budget.enter();
             control.execute_sql(&sql, None).unwrap();
             assert!(budget.charged_bytes().unwrap() > one_pass);

@@ -434,7 +434,7 @@ fn workspace_query_budgets_intersect_the_host_and_ambient_limits() {
     use goose_lakehouse::workspace::parse_str;
     use goose_vector::ScanByteBudget;
     let mut ctx = SessionContext::new();
-    let budget = ScanByteBudget::tracked(Some(100));
+    let budget = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), Some(100));
     budget
         .set_read_limits(goose_vector::ReadLimits {
             max_inflight: std::num::NonZeroU32::new(4),
@@ -454,7 +454,8 @@ fn workspace_query_budgets_intersect_the_host_and_ambient_limits() {
         let budget = ctx.workspace_budget_for_test(&limits).unwrap();
         assert_eq!(budget.remaining(), Some(expected));
         assert_eq!(budget.read_limits().unwrap().max_inflight.unwrap().get(), 4);
-        let _scope = ScanByteBudget::tracked(Some(10)).enter();
+        let _scope =
+            ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), Some(10)).enter();
         assert_eq!(
             ctx.workspace_budget_for_test(&limits).unwrap().remaining(),
             Some(10)
@@ -468,10 +469,11 @@ fn workspace_scopes_charge_the_ambient_ledger_and_remote_reader() {
 
     let remote = Arc::new(AtomicUsize::new(0));
     let bytes = remote.clone();
-    let ambient = ScanByteBudget::tracked(Some(100)).with_remote_charge(Some(Arc::new(move |n| {
-        bytes.fetch_add(n, Ordering::Relaxed);
-        Ok(())
-    })));
+    let ambient = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), Some(100))
+        .with_remote_charge(Some(Arc::new(move |n| {
+            bytes.fetch_add(n, Ordering::Relaxed);
+            Ok(())
+        })));
     let _caller = ambient.enter();
     let ctx = SessionContext::new();
     let limits = goose_lakehouse::workspace::WorkspaceLimits {

@@ -446,8 +446,11 @@ impl JobManager {
             req.limits.max_scan_bytes,
             self.options.default_max_scan_bytes,
         );
-        let budget =
-            goose_vector::ScanByteBudget::tracked_with_cancellation(scan_limit, Some(flag.clone()));
+        let budget = goose_vector::ScanByteBudget::tracked_with_cancellation_for_host(
+            Arc::clone(&control.global),
+            scan_limit,
+            Some(flag.clone()),
+        );
         budget
             .set_read_limits(read_limits)
             .map_err(ControlError::from_io)?;

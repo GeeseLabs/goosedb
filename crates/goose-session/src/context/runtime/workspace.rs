@@ -626,7 +626,8 @@ impl SessionContext {
         let observer = if cancel.is_none() && ambient.is_tracked() {
             ambient.clone()
         } else {
-            ScanByteBudget::tracked_with_cancellation(
+            ScanByteBudget::tracked_with_cancellation_for_host(
+                Arc::clone(&self.global),
                 None,
                 cancel.or_else(|| self.execution.cancel_flag.clone()),
             )

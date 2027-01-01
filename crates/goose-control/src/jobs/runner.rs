@@ -438,10 +438,13 @@ impl JobManager {
             exn::bail!(StopReason::Timeout.error());
         }
         let (bound, checks) = self.check_request(&control, &req)?;
-        let budget = goose_vector::ScanByteBudget::tracked(goose_ir::clamp_limit(
-            req.limits.max_scan_bytes,
-            self.options.default_max_scan_bytes,
-        ));
+        let budget = goose_vector::ScanByteBudget::tracked_for_host(
+            Arc::clone(&control.global),
+            goose_ir::clamp_limit(
+                req.limits.max_scan_bytes,
+                self.options.default_max_scan_bytes,
+            ),
+        );
         budget
             .set_read_limits(
                 control.query_read_limits(req.workspace.as_ref(), req.limits.max_inflight_reads)?,

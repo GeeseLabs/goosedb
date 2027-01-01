@@ -352,7 +352,7 @@ fn simulate(scenario: &Scenario) -> Report {
         let (host, network, flag) = (host.clone(), network.clone(), flag.clone());
         std::thread::spawn(move || {
             let _host = host.enter();
-            let budget = ScanByteBudget::tracked(None);
+            let budget = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
             let _budget = budget.enter();
             let run = |sql: &str, config: &ExecutionConfig, flag, output: Option<&RootOutput>| {
                 let ctx = session(config.clone(), Arc::clone(&host));

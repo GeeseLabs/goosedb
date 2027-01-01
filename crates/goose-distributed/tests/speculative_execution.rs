@@ -500,7 +500,7 @@ fn run(
     plan: &PhysicalPlan,
     config: &ExecutionConfig,
 ) -> (Vec<RowVector>, ExecutionProfile, Vec<FragmentAttempt>) {
-    let budget = ScanByteBudget::tracked(None);
+    let budget = ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), None);
     let _budget = budget.enter();
     let storage = Arc::new(Storage {
         scan: Arc::clone(&cluster.peers[0].scan),
@@ -664,7 +664,8 @@ fn ineligible_stages_launch_no_backup() {
     // Both copies of a fragment would be charged to the query's scan allowance.
     let cluster = Cluster::start(Pace::Slow(Duration::from_millis(600)));
     let config = self::config(cluster.counted_addrs());
-    let budget = ScanByteBudget::tracked(Some(1 << 30));
+    let budget =
+        ScanByteBudget::tracked_for_host(goose_ir::GlobalContext::current(), Some(1 << 30));
     let _budget = budget.enter();
     let (_, profile) = Coordinator::default()
         .execute_plan(&exchange(scan()), &config, &catalog())
