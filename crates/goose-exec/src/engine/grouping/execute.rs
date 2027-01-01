@@ -36,20 +36,16 @@ use crate::engine::grouping::GroupingOutput;
 use crate::engine::grouping::GroupingRequest;
 use crate::engine::grouping::bare_column_index;
 use crate::engine::grouping::deferred_keys::DeferredFdRecovery;
+use crate::engine::grouping::deferred_keys::apply_deferred_key_plans;
 use crate::engine::grouping::deferred_keys::rank_before_recovery;
 use crate::engine::grouping::deferred_keys::reconstruct_deferred_fd_batches;
-use crate::engine::grouping::deferred_keys::try_defer_unique_join_group_keys;
 use crate::engine::grouping::dictionary::GroupDictionary;
-use crate::engine::grouping::lineage::Hop;
-use crate::engine::grouping::lineage::slots;
-use crate::engine::grouping::lineage::trace;
 use crate::engine::grouping::standard::certified_multi_int_group_bounds;
 use crate::engine::grouping::standard::certified_single_int_group_domain;
 use crate::engine::grouping::standard::configure_parallel_groups_with_domain;
 use crate::engine::grouping::standard::execute_raw_spill_grouping;
 use crate::engine::grouping::standard::execute_standard_grouping;
 use crate::engine::grouping::unique_bypass::FinalAggUniqueBypass;
-use crate::engine::grouping::unique_bypass::build_speculative_pruned_unique_input;
 use crate::engine::grouping::unique_bypass::check_unique_final_agg_pipeline;
 use crate::engine::pipeline::PipelineSinkKind;
 use crate::engine::pipeline::decompose_pipeline;
@@ -63,6 +59,9 @@ use crate::metrics::OperatorMetrics;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan;
+use crate::planner::grouping::lineage::Hop;
+use crate::planner::grouping::lineage::slots;
+use crate::planner::grouping::lineage::trace;
 use crate::spill_buffer::SpillableBatchBuffer;
 
 /// Trace a direct ORDER BY back through pure projections. No other expressions or
@@ -238,24 +237,30 @@ impl KeyEncodingPlan {
         req: &mut GroupingRequest<'_, '_>,
         source: &PipelineSource<'_>,
         steps: &mut Vec<StreamStep>,
-        rank_slots: &[usize],
         ctx: &ExecutionContext<'_>,
     ) -> Self {
         let fast_paths = &ctx.config.fast_paths;
         let mut deferred_fd = None;
         let mut dictionaries = Vec::new();
+        let deferred_plans = req
+            .grouping_plan
+            .map_or(&[][..], |plan| plan.deferred_keys.as_slice());
+        let dict_plans = req
+            .grouping_plan
+            .map_or(&[][..], |plan| plan.dictionary_joins.as_slice());
         let (group_exprs, input_schema, output_schema) =
             if let Some(positional) = req.positional_input {
                 let group_exprs = std::mem::take(&mut req.group_exprs);
                 (group_exprs, positional.clone(), req.schema.clone())
-            } else if let Some((group_exprs, input_schema, output_schema, fd)) =
-                fast_paths.attempt(FastPath::AggDeferredKeys, || {
-                    let retention_limit = ctx
-                        .memory_pool
-                        .as_ref()
-                        .map_or(usize::MAX, |p| p.limit_bytes() / 3);
-                    try_defer_unique_join_group_keys(steps, req, rank_slots, retention_limit)
-                })
+            } else if !deferred_plans.is_empty()
+                && let Some((group_exprs, input_schema, output_schema, fd)) =
+                    fast_paths.attempt(FastPath::AggDeferredKeys, || {
+                        let retention_limit = ctx
+                            .memory_pool
+                            .as_ref()
+                            .map_or(usize::MAX, |p| p.limit_bytes() / 3);
+                        apply_deferred_key_plans(steps, deferred_plans, retention_limit)
+                    })
             {
                 deferred_fd = Some(fd);
                 (group_exprs, input_schema, output_schema)
@@ -264,17 +269,21 @@ impl KeyEncodingPlan {
                     PipelineSource::Materialized { batches, .. } => Some(batches.num_rows()),
                     _ => None,
                 };
-                dictionaries = fast_paths
-                    .attempt(FastPath::AggGroupDictionary, || {
-                        Some(crate::engine::grouping::dictionary::prepare(
-                            steps,
-                            materialized_rows,
-                            req,
-                            ctx,
-                        ))
-                        .filter(|encoded| !encoded.is_empty())
-                    })
-                    .unwrap_or_default();
+                dictionaries = if dict_plans.is_empty() {
+                    Vec::new()
+                } else {
+                    fast_paths
+                        .attempt(FastPath::AggGroupDictionary, || {
+                            Some(crate::engine::grouping::dictionary::apply_dictionary_plans(
+                                steps,
+                                materialized_rows,
+                                dict_plans,
+                                ctx,
+                            ))
+                            .filter(|encoded| !encoded.is_empty())
+                        })
+                        .unwrap_or_default()
+                };
                 let mut input = req.input.schema();
                 let mut output = req.schema.clone();
                 let mut groups = std::mem::take(&mut req.group_exprs);
@@ -409,10 +418,15 @@ pub(crate) fn execute_grouping_filtered_inner<'plan>(
         return execute_ordered_agg_branch(req, agg_kind, metrics, ctx);
     }
 
-    let final_unique_eligible = req.mode == HashAggMode::Final
+    let unique_bypass_plan = (req.mode == HashAggMode::Final
         && req.positional_input.is_none()
-        && req.default_groups.is_empty();
-    let probe_exec = if final_unique_eligible {
+        && req.default_groups.is_empty())
+    .then(|| {
+        req.grouping_plan
+            .and_then(|plan| plan.unique_bypass.as_ref())
+    })
+    .flatten();
+    let probe_exec = if let Some(bypass_plan) = unique_bypass_plan {
         let raw_input_schema = req.input.schema();
         let exec = HashAggExec::new(
             req.group_exprs.clone(),
@@ -426,17 +440,16 @@ pub(crate) fn execute_grouping_filtered_inner<'plan>(
         .with_memory_pool(ctx.memory_pool.as_ref())
         .with_fast_paths(&ctx.config.fast_paths);
         if exec.can_finalize_unique_partial(&raw_input_schema) {
-            if let Some((pruned_input, saved_cols)) = build_speculative_pruned_unique_input(
-                &req,
-                &raw_input_schema,
-                exec.group_exprs.len(),
-                &filters,
-                ctx,
-            ) {
+            if ctx.exchange_stream_override.is_none()
+                && let Some(prune) = &bypass_plan.speculative_prune
+                && !filters
+                    .iter()
+                    .any(|rf| prune.pruned_col_names.iter().any(|c| c == &rf.column_name))
+            {
                 let (pruned_source, mut pruned_steps) =
-                    decompose_pipeline(&pruned_input, ctx, filters.clone())?;
+                    decompose_pipeline(&prune.pruned_input, ctx, filters.clone())?;
                 let bypass = check_unique_final_agg_pipeline(
-                    &pruned_input,
+                    bypass_plan.partial_k,
                     &pruned_source,
                     &pruned_steps,
                     exec.group_exprs.len(),
@@ -447,7 +460,7 @@ pub(crate) fn execute_grouping_filtered_inner<'plan>(
                 if let Some(name) = try_finish_unique_final_agg(
                     &bypass,
                     &req.operator,
-                    Some(saved_cols),
+                    Some(prune.saved_cols),
                     &ctx.config.fast_paths,
                 ) && let Some(owned) = into_owned_pipeline_source(pruned_source)
                 {
@@ -455,7 +468,7 @@ pub(crate) fn execute_grouping_filtered_inner<'plan>(
                     return Ok(GroupingOutput::Pipeline(owned, pruned_steps));
                 }
             }
-            Some(exec)
+            Some((exec, bypass_plan.partial_k))
         } else {
             None
         }
@@ -473,9 +486,9 @@ pub(crate) fn execute_grouping_filtered_inner<'plan>(
         Some((fetch, order, order_slots(output_steps, req.schema, order)?))
     });
     let mut unique_bypass_fallback: Option<String> = None;
-    if let Some(probe_exec) = probe_exec {
+    if let Some((probe_exec, partial_k)) = probe_exec {
         let bypass = check_unique_final_agg_pipeline(
-            req.input,
+            partial_k,
             &source,
             &steps,
             probe_exec.group_exprs.len(),
@@ -499,13 +512,7 @@ pub(crate) fn execute_grouping_filtered_inner<'plan>(
         output_schema: eff_agg_schema,
         deferred_fd,
         mut dictionaries,
-    } = KeyEncodingPlan::prepare(
-        &mut req,
-        &source,
-        &mut steps,
-        rank.as_ref().map_or(&[], |(_, _, slots)| slots.as_slice()),
-        ctx,
-    );
+    } = KeyEncodingPlan::prepare(&mut req, &source, &mut steps, ctx);
     // A global result belongs to the Single exchange's first worker. A UNION
     // stage can also run this branch on workers with no input for that exchange.
     let nonowner_global = eff_group_exprs.is_empty()

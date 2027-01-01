@@ -213,6 +213,7 @@ fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
         limit: None,
     };
     let mut lower_rollup = P::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(lower_expand),
         group_exprs: vec![k0.clone(), k1.clone(), k2.clone(), gid.clone()],
         aggr_exprs: vec![agg_expr.clone()],
@@ -257,6 +258,7 @@ fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
         schema: expand_schema.clone(),
     };
     let mut full_rollup = P::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(full_expand),
         group_exprs: vec![k0.clone(), k1.clone(), k2.clone(), gid.clone()],
         aggr_exprs: vec![agg_expr],
@@ -304,6 +306,7 @@ fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
         schema: expand_schema.clone(),
     };
     let mut pruned_rollup = P::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(pruned_expand),
         group_exprs: vec![k0.clone(), k1, k2, gid],
         aggr_exprs: vec![goose_ir::Expr::Aggregate {

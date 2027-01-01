@@ -152,6 +152,7 @@ fn try_rewrite_agg_or_distinct(
             default_key_positions,
             mode,
             schema,
+            ..
         } => {
             if group_exprs.is_empty()
                 || !default_groups.is_empty()
@@ -226,6 +227,7 @@ fn try_rewrite_agg_or_distinct(
                         .map(goose_ir::col_ref)
                         .collect();
                     let stage1_plan = PhysicalPlan::HashAgg {
+                        grouping_plan: Default::default(),
                         input: Box::new((**input).clone()),
                         group_exprs: group_exprs.clone(),
                         aggr_exprs: aggr_exprs.clone(),

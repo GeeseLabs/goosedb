@@ -88,6 +88,7 @@ fn project_composes_with_restored_cte_layout() {
 
 fn aggregate_cte(shared: Schema, arg: Expr, mode: HashAggMode) -> PhysicalPlan {
     restored_cte_input(shared, |input| PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input,
         mode,
         group_exprs: vec![],

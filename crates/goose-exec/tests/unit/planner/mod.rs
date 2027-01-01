@@ -79,6 +79,8 @@ pub(crate) mod size {
 }
 #[path = "cost_profile_tests.rs"]
 mod cost_profile_tests;
+#[path = "grouping_tests.rs"]
+mod grouping_tests;
 #[path = "prop_model_tests.rs"]
 mod prop_model_tests;
 #[path = "scan_work_tests.rs"]

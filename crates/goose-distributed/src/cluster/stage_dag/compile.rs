@@ -259,9 +259,7 @@ impl StageDag {
                 let has_permission_guard = self.plan_has_permission_guard_resolved(&plan, false);
                 let fallible_plan = (self.active_gate.is_some()
                     && may_error
-                    && !goose_exec::engine::pipeline::decompose::plan_is_volatile_or_oneshot(
-                        &plan,
-                    ))
+                    && !goose_exec::planner::guards::plan_is_volatile_or_oneshot(&plan))
                 .then(|| Box::new(plan.clone()));
                 *node = plan;
                 let extra = if matches!(
@@ -355,7 +353,7 @@ impl StageDag {
                     || self.plan_is_broadcast_input(right))
                 && self.join_empty_side_needs_error_guard(
                     *join_type,
-                    goose_exec::engine::pipeline::decompose::JoinEmptySide::Left,
+                    goose_exec::planner::guards::JoinEmptySide::Left,
                     right,
                 )
                 && !self.plan_is_statically_non_empty(left, build.state.catalog)
@@ -417,12 +415,13 @@ impl StageDag {
                 ..
             } if !build.local_ctes
                 && (((on.is_empty() && filter.is_none())
-                    && goose_exec::engine::pipeline::decompose::empty_right_means_empty_output(
+                    && goose_exec::planner::guards::empty_right_means_empty_output(
                         *join_type,
-                    ) && self.plan_is_gateable_left(left))
+                    )
+                    && self.plan_is_gateable_left(left))
                     || (self.join_empty_side_needs_error_guard(
                         *join_type,
-                        goose_exec::engine::pipeline::decompose::JoinEmptySide::Right,
+                        goose_exec::planner::guards::JoinEmptySide::Right,
                         left,
                     ) && (matches!(
                         join_type,

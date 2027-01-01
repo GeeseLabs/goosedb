@@ -352,6 +352,7 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
         spec: goose_ir::TableScanSpec::new("t", schema.as_ref().clone()),
     };
     let agg_plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(scan),
         group_exprs: vec![k_col],
         aggr_exprs: agg_exprs.clone(),
@@ -508,6 +509,7 @@ fn streaming_distinct_matches_serial_with_nulls_global_empty_having_and_spill() 
             fields.push(Field::new("rows", DataType::Int64, false));
         }
         PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(PhysicalPlan::Scan {
                 spec: goose_ir::TableScanSpec::new("t", schema.clone()),
             }),
@@ -532,6 +534,7 @@ fn streaming_distinct_matches_serial_with_nulls_global_empty_having_and_spill() 
         Field::new("tot", DataType::Int64, true),
     ]);
     let global_plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::Scan {
             spec: goose_ir::TableScanSpec::new("t", schema.clone()),
         }),
@@ -543,6 +546,7 @@ fn streaming_distinct_matches_serial_with_nulls_global_empty_having_and_spill() 
         schema: global_schema.clone(),
     };
     let global_empty_plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::Scan {
             spec: goose_ir::TableScanSpec::new("empty_t", schema.clone()),
         }),
@@ -717,6 +721,7 @@ fn raw_spill_rebinds_compiled_group_exprs_when_column_names_collide() {
         Field::new("med", DataType::Float64, true),
     ]);
     let plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::Scan {
             spec: goose_ir::TableScanSpec::new("t", schema.as_ref().clone()),
         }),

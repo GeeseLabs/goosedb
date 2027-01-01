@@ -152,7 +152,7 @@ proptest! {
         // still stays on the same worker if its grouping retains every hash key.
         for count in 0..=exprs.len() {
             let out=Schema::new(indices[..count].iter().map(|&i|projected_schema.field(i).clone()).collect());
-            let partial=P::HashAgg{input:Box::new(project.clone()),mode:HashAggMode::Partial,
+            let partial=P::HashAgg{grouping_plan:Default::default(),input:Box::new(project.clone()),mode:HashAggMode::Partial,
                 default_key_positions:vec![],default_groups:vec![],group_exprs:exprs[..count].to_vec(),
                 aggr_exprs:vec![],schema:out.clone()};
             let actual=delivered_distribution(&partial);

@@ -327,6 +327,7 @@ fn c3_skewed_hash_agg_final_single_and_distinct_tcp() {
         Field::new("s", DataType::Float64, true).with_id(goose_ir::next_column_id()),
     ]);
     let final_plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::Exchange {
             input: Box::new(PhysicalPlan::Scan {
                 spec: TableScanSpec::new("skew_agg_t", schema.clone()),
@@ -373,6 +374,7 @@ fn c3_skewed_hash_agg_final_single_and_distinct_tcp() {
         data_type: DataType::Float64,
     };
     let single_plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::Exchange {
             input: Box::new(PhysicalPlan::Scan {
                 spec: TableScanSpec::new("skew_agg_t", schema.clone()),

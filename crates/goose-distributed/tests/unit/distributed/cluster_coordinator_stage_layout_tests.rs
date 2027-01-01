@@ -56,6 +56,7 @@ fn count_repair_reads_replicas_once_and_partitioned_inputs_in_full() {
     };
     for (input, expected) in [(replicated(), 1), (mixed, 2), (joined, 4)] {
         let plan = P::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(input),
             mode: HashAggMode::Final,
             group_exprs: vec![],

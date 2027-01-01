@@ -1252,6 +1252,7 @@ pub(crate) fn build_pipeline_source<'plan>(
         other => {
             let (batches, child_prof) = match other {
                 PhysicalPlan::HashAgg {
+                    grouping_plan,
                     default_key_positions,
                     default_groups,
                     input,
@@ -1278,6 +1279,7 @@ pub(crate) fn build_pipeline_source<'plan>(
                         GroupingRequest {
                             plan: Some(other),
                             input,
+                            grouping_plan: Some(grouping_plan),
                             group_exprs: group_exprs.clone(),
                             aggr_exprs,
                             mode: mode.clone(),

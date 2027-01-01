@@ -166,9 +166,11 @@ fn prepare_worker_stage_env(
         state.storage.as_ref(),
         params.replay_off_owner,
     )?;
-    // Build direction is derived locally from decoded scan metadata and never
-    // changes the versioned stage payload. Each stage binds it once before its drivers start.
+    // Build direction and algebraic grouping plans are derived locally from decoded scan metadata
+    // and never change the versioned stage payload. Each stage binds them once before drivers
+    // start.
     goose_exec::planner::build_side::prepare(params.plan, &stage_catalog);
+    goose_exec::planner::grouping::prepare(params.plan, &stage_catalog);
     let mut local_cfg = state
         .config
         .clone()

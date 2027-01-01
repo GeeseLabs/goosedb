@@ -284,6 +284,7 @@ fn final_agg_build_col_unique_bypass_proves_and_falls_back_soundly() {
 
         let sum_expr = goose_ir::sum(col_ref(&f_amt));
         let partial_plan = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(PhysicalPlan::Values {
                 schema: fact_schema,
                 rows: fact_rows
@@ -332,7 +333,8 @@ fn final_agg_build_col_unique_bypass_proves_and_falls_back_soundly() {
             exprs: vec![col_ref(&d_id), col_ref(&f_yr), col_ref(&p_sum)],
             schema: proj_schema,
         };
-        let final_plan = PhysicalPlan::HashAgg {
+        let mut final_plan = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(proj_plan),
             group_exprs: vec![col_ref(&d_id), col_ref(&f_yr)],
             aggr_exprs: vec![sum_expr],
@@ -346,6 +348,7 @@ fn final_agg_build_col_unique_bypass_proves_and_falls_back_soundly() {
             .with_num_drivers(4)
             .with_memory_limit_bytes(Some(256 * 1024 * 1024));
         let catalog = std::collections::HashMap::new();
+        goose_exec::planner::grouping::prepare(&mut final_plan, &catalog);
         let ctx = ExecutionContext::local(&cfg, &catalog);
         let (batches, profile) = crate::engine::execute_physical_plan(&final_plan, &ctx).unwrap();
         (
@@ -683,6 +686,7 @@ fn speculative_unique_bypass_prunes_dead_scan_cols_and_falls_back_soundly() {
 
         let sum_expr = goose_ir::sum(col_ref(&f_amt));
         let partial_plan = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(PhysicalPlan::Values {
                 schema: fact_schema,
                 rows: fact_rows
@@ -729,6 +733,7 @@ fn speculative_unique_bypass_prunes_dead_scan_cols_and_falls_back_soundly() {
             schema: inner_proj_schema,
         };
         let final_plan = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(inner_proj),
             group_exprs: vec![
                 col_ref(&d_id),
@@ -755,7 +760,7 @@ fn speculative_unique_bypass_prunes_dead_scan_cols_and_falls_back_soundly() {
                 Schema::new(vec![f_yr.clone(), final_sum.clone()]),
             )
         };
-        let top_plan = PhysicalPlan::Project {
+        let mut top_plan = PhysicalPlan::Project {
             input: Box::new(final_plan),
             exprs: outer_exprs,
             schema: outer_schema,
@@ -765,6 +770,7 @@ fn speculative_unique_bypass_prunes_dead_scan_cols_and_falls_back_soundly() {
             .with_num_drivers(4)
             .with_memory_limit_bytes(Some(256 * 1024 * 1024));
         let catalog = std::collections::HashMap::from([("recording_customer".into(), table)]);
+        goose_exec::planner::grouping::prepare(&mut top_plan, &catalog);
         let ctx = ExecutionContext::local(&cfg, &catalog);
         let (batches, profile) = crate::engine::execute_physical_plan(&top_plan, &ctx).unwrap();
         let projs = recorded.lock().unwrap().clone();

@@ -27,16 +27,12 @@ use crate::engine::ExecutionContext;
 use crate::engine::pipeline::PipelineSinkKind;
 use crate::engine::pipeline::decompose::assemble::PipelineSpine;
 use crate::engine::pipeline::decompose::assemble::assemble_pipeline;
-use crate::engine::pipeline::decompose::empty_guard::JoinEmptySide;
 use crate::engine::pipeline::decompose::empty_guard::empty_build_short_circuits_left;
 use crate::engine::pipeline::decompose::empty_guard::empty_run_end;
 use crate::engine::pipeline::decompose::empty_guard::join_empty_side_needs_error_guard_with_ctes;
 use crate::engine::pipeline::decompose::empty_guard::left_input_guarding_fallible_right;
 use crate::engine::pipeline::decompose::empty_guard::plan_may_error_with_ctes;
 use crate::engine::pipeline::decompose::keep_keys_for_preceding;
-use crate::engine::pipeline::decompose::plan_props::plan_is_statically_empty;
-use crate::engine::pipeline::decompose::plan_props::plan_is_volatile_or_oneshot;
-use crate::engine::pipeline::decompose::plan_props::scan_is_statically_non_empty;
 use crate::engine::pipeline::join_build::BuiltJoin;
 use crate::engine::pipeline::join_build::build_one_join;
 use crate::engine::pipeline::join_filters::sibling_filters;
@@ -48,6 +44,10 @@ use crate::error::ExecError;
 use crate::metrics::ExecutionProfileNode;
 use crate::planner::PhysicalPlan;
 use crate::planner::filter_lineage;
+use crate::planner::guards::JoinEmptySide;
+use crate::planner::guards::plan_is_statically_empty;
+use crate::planner::guards::plan_is_volatile_or_oneshot;
+use crate::planner::guards::scan_is_statically_non_empty;
 
 #[derive(Default)]
 pub(crate) struct SpineGuardState<'plan> {

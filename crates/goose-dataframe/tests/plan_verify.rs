@@ -304,6 +304,7 @@ fn scan(table: &str, columns: &[&str]) -> PhysicalPlan {
 fn final_agg(input: PhysicalPlan) -> PhysicalPlan {
     let k_field = input.schema().field(0).clone();
     PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(input),

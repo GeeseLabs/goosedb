@@ -326,7 +326,7 @@ pub(crate) fn build_semi_probe_filter(
     let (mut probe, lp) = crate::engine::execute_node_stream(left, ctx, &mut None)?;
     if crate::engine::pipeline::decompose::should_short_circuit_empty_join_side(
         *join_type,
-        crate::engine::pipeline::decompose::JoinEmptySide::Left,
+        crate::planner::guards::JoinEmptySide::Left,
         right,
         &mut probe,
         ctx,

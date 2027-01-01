@@ -215,6 +215,7 @@ fn all_spilling_operators_preserve_oracle_and_zero_leak_under_tight_pools() {
         Field::new("sum_lv", DataType::Int64, true),
     ]);
     let agg_plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(scan("l", &left_schema)),
         group_exprs: vec![col_ref(left_schema.field(2))],
         aggr_exprs: vec![Expr::Aggregate {
@@ -286,6 +287,7 @@ fn all_spilling_operators_preserve_oracle_and_zero_leak_under_tight_pools() {
 
     // 5. Lowered INTERSECT (null-safe LeftSemi join + deduplicating HashAgg)
     let set_plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::HashJoin {
             left: Box::new(scan("l", &left_schema)),
             right: Box::new(scan("r", &right_schema)),
@@ -1664,6 +1666,7 @@ fn run_operator_fuzz_seed(seed: u64, stats: &mut F4Stats) {
                         Field::new("sum_pos_v", DataType::Int64, true),
                     ]);
                     let plan = PhysicalPlan::HashAgg {
+                        grouping_plan: Default::default(),
                         input: Box::new(scan("l", &left_schema)),
                         group_exprs: vec![
                             col_ref(left_schema.field(0)),
@@ -1763,6 +1766,7 @@ fn run_operator_fuzz_seed(seed: u64, stats: &mut F4Stats) {
                         },
                     ];
                     let partial = PhysicalPlan::HashAgg {
+                        grouping_plan: Default::default(),
                         input: Box::new(scan("l", &left_schema)),
                         group_exprs: vec![col_ref(left_schema.field(2))],
                         aggr_exprs: aggrs,
@@ -1772,6 +1776,7 @@ fn run_operator_fuzz_seed(seed: u64, stats: &mut F4Stats) {
                         default_key_positions: vec![],
                     };
                     let final_plan = PhysicalPlan::HashAgg {
+                        grouping_plan: Default::default(),
                         input: Box::new(partial),
                         group_exprs: vec![col_ref(partial_schema.field(0))],
                         aggr_exprs: vec![
@@ -1811,6 +1816,7 @@ fn run_operator_fuzz_seed(seed: u64, stats: &mut F4Stats) {
                         Field::new("lf", DataType::Float64, true),
                     ]);
                     let plan = PhysicalPlan::HashAgg {
+                        grouping_plan: Default::default(),
                         input: Box::new(scan("l", &left_schema)),
                         group_exprs: vec![
                             col_ref(left_schema.field(0)),
@@ -1835,6 +1841,7 @@ fn run_operator_fuzz_seed(seed: u64, stats: &mut F4Stats) {
                         Field::new("med", DataType::Float64, true),
                     ]);
                     let plan = PhysicalPlan::HashAgg {
+                        grouping_plan: Default::default(),
                         input: Box::new(scan("l", &left_schema)),
                         group_exprs: vec![col_ref(left_schema.field(0))],
                         aggr_exprs: vec![
@@ -1894,6 +1901,7 @@ fn run_operator_fuzz_seed(seed: u64, stats: &mut F4Stats) {
                         Field::new("band", DataType::Boolean, true),
                     ]);
                     let plan = PhysicalPlan::HashAgg {
+                        grouping_plan: Default::default(),
                         input: Box::new(scan("l", &left_schema)),
                         group_exprs: vec![col_ref(left_schema.field(3))],
                         aggr_exprs: vec![
@@ -1946,6 +1954,7 @@ fn run_operator_fuzz_seed(seed: u64, stats: &mut F4Stats) {
                         Field::new("max_k", DataType::Int64, true),
                     ]);
                     let plan = PhysicalPlan::HashAgg {
+                        grouping_plan: Default::default(),
                         input: Box::new(scan("l", &left_schema)),
                         group_exprs: vec![],
                         aggr_exprs: vec![
@@ -2292,6 +2301,7 @@ fn run_operator_fuzz_seed(seed: u64, stats: &mut F4Stats) {
             ])
             .with_global_ids();
             let cte_def = PhysicalPlan::HashAgg {
+                grouping_plan: Default::default(),
                 input: Box::new(scan("l", &left_schema)),
                 group_exprs: vec![col_ref(left_schema.field(0)), col_ref(left_schema.field(2))],
                 aggr_exprs: vec![Expr::Aggregate {
@@ -2393,6 +2403,7 @@ fn run_operator_fuzz_seed(seed: u64, stats: &mut F4Stats) {
             ])
             .with_global_ids();
             let agg = PhysicalPlan::HashAgg {
+                grouping_plan: Default::default(),
                 input: Box::new(join),
                 group_exprs: vec![col_ref(join_schema.field(0)), col_ref(join_schema.field(6))],
                 aggr_exprs: vec![
@@ -3030,6 +3041,7 @@ fn spilled_grace_join_to_agg_streams_without_spill_boundary_and_coalesces_frames
         Field::new("sum_rval", DataType::Int64, true).with_id(goose_ir::next_column_id()),
     ]);
     let plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::HashJoin {
             left: Box::new(scan("fact_l", &left_schema)),
             right: Box::new(scan("dim_r", &right_schema)),

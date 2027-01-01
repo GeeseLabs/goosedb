@@ -411,6 +411,7 @@ fn shape(plan: &P) -> Check {
             aggr_exprs,
             mode,
             schema,
+            ..
         } => {
             let input = input.schema_ref();
             for &i in default_key_positions {

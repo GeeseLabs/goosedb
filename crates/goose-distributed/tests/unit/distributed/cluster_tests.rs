@@ -536,6 +536,7 @@ fn default_groups_use_the_owners_of_their_own_union_branch_exchange() {
     for gathered_rows in [(0..16).collect(), vec![]] {
         // Every default group is owned by worker 0, which reads the whole gathered input.
         let gathered = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             default_key_positions: vec![],
             default_groups: (0..8).map(|g| vec![int(g)]).collect(),
             input: Box::new(exchange(
@@ -1809,8 +1810,10 @@ fn tight_worker_budget_spills_high_cardinality_final_aggregation() {
         .collect();
     let plan = PhysicalPlan::Filter {
         input: Box::new(PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(PhysicalPlan::Exchange {
                 input: Box::new(PhysicalPlan::HashAgg {
+                    grouping_plan: Default::default(),
                     input: Box::new(PhysicalPlan::Values {
                         schema: input.clone(),
                         rows,

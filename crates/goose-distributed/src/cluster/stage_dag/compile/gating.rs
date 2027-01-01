@@ -132,23 +132,21 @@ impl StageDag {
             .definitions
             .get(goose_ir::strip_permission_cte_bit(id) as usize)
         {
-            Some(Definition::Pending(def_plan)) => Some(
-                goose_exec::engine::pipeline::decompose::ResolvedCteGuard::Plan(
+            Some(Definition::Pending(def_plan)) => {
+                Some(goose_exec::planner::guards::ResolvedCteGuard::Plan(
                     std::sync::Arc::new(def_plan.clone()),
-                ),
-            ),
+                ))
+            }
             Some(Definition::Shared {
                 has_permission_guard,
                 ..
-            }) => Some(
-                goose_exec::engine::pipeline::decompose::ResolvedCteGuard::Known(
-                    *has_permission_guard,
-                ),
-            ),
+            }) => Some(goose_exec::planner::guards::ResolvedCteGuard::Known(
+                *has_permission_guard,
+            )),
             _ => None,
         };
         let may_error_fn = |p: &PhysicalPlan| self.plan_may_error_resolved(p);
-        goose_exec::engine::pipeline::decompose::plan_has_external_permission_cte_guard_with(
+        goose_exec::planner::guards::plan_has_external_permission_cte_guard_with(
             plan,
             allow_infallible_sibling,
             &resolve_cte,
@@ -159,30 +157,28 @@ impl StageDag {
     pub(crate) fn join_empty_side_needs_error_guard(
         &self,
         join_type: goose_ir::JoinType,
-        empty_side: goose_exec::engine::pipeline::decompose::JoinEmptySide,
+        empty_side: goose_exec::planner::guards::JoinEmptySide,
         skipped_plan: &PhysicalPlan,
     ) -> bool {
         let resolve_cte = |id: u64| match self
             .definitions
             .get(goose_ir::strip_permission_cte_bit(id) as usize)
         {
-            Some(Definition::Pending(def_plan)) => Some(
-                goose_exec::engine::pipeline::decompose::ResolvedCteGuard::Plan(
+            Some(Definition::Pending(def_plan)) => {
+                Some(goose_exec::planner::guards::ResolvedCteGuard::Plan(
                     std::sync::Arc::new(def_plan.clone()),
-                ),
-            ),
+                ))
+            }
             Some(Definition::Shared {
                 has_permission_guard,
                 ..
-            }) => Some(
-                goose_exec::engine::pipeline::decompose::ResolvedCteGuard::Known(
-                    *has_permission_guard,
-                ),
-            ),
+            }) => Some(goose_exec::planner::guards::ResolvedCteGuard::Known(
+                *has_permission_guard,
+            )),
             _ => None,
         };
         let may_error_fn = |p: &PhysicalPlan| self.plan_may_error_resolved(p);
-        goose_exec::engine::pipeline::decompose::join_empty_side_needs_error_guard_for_fallible_with(
+        goose_exec::planner::guards::join_empty_side_needs_error_guard_for_fallible_with(
             join_type,
             empty_side,
             skipped_plan,
@@ -199,7 +195,7 @@ impl StageDag {
             stages: &[StageSpec],
             visited: &mut HashSet<usize>,
         ) -> bool {
-            if goose_exec::engine::pipeline::decompose::plan_may_error(plan) {
+            if goose_exec::planner::guards::plan_may_error(plan) {
                 return true;
             }
             let mut found = false;
@@ -225,7 +221,7 @@ impl StageDag {
                             ..
                         }) if *may_error
                             || fallible_plan.is_some()
-                            || goose_exec::engine::pipeline::decompose::plan_may_error(
+                            || goose_exec::planner::guards::plan_may_error(
                                 &stages[*stage].plan,
                             ) =>
                         {
@@ -247,8 +243,8 @@ impl StageDag {
             stages: &[StageSpec],
             visited: &mut HashSet<usize>,
         ) -> bool {
-            if goose_exec::engine::pipeline::decompose::plan_may_error(plan)
-                || goose_exec::engine::pipeline::decompose::plan_is_volatile_or_oneshot(plan)
+            if goose_exec::planner::guards::plan_may_error(plan)
+                || goose_exec::planner::guards::plan_is_volatile_or_oneshot(plan)
             {
                 return false;
             }
@@ -271,7 +267,7 @@ impl StageDag {
                         Some(Definition::Shared {
                             stage, may_error, ..
                         }) if *may_error
-                            || goose_exec::engine::pipeline::decompose::plan_may_error(
+                            || goose_exec::planner::guards::plan_may_error(
                                 &stages[*stage].plan,
                             ) =>
                         {

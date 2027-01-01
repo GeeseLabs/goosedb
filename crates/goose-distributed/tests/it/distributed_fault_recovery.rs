@@ -864,6 +864,7 @@ fn fix_g_skew_split_recovery_restarts_cleanly_when_replayed_bytes_change() {
         Field::new("total_v", DataType::Int64, true),
     ]);
     let plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::Exchange {
             input: Box::new(PhysicalPlan::Scan {
                 spec: TableScanSpec::new("skew_t", schema.clone()),
@@ -1083,6 +1084,7 @@ fn fix_g_object_store_shuffle_requires_cleanup_store_before_dispatch() {
         Field::new("c", DataType::Int64, false),
     ]);
     let plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::Exchange {
             input: Box::new(PhysicalPlan::Scan {
                 spec: TableScanSpec::new("t", schema),

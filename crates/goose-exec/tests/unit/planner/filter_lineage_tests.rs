@@ -114,6 +114,7 @@ fn grouped_decimal_sum_uses_scan_bound_through_total_filters_and_projections() {
     let agg = |input| {
         grouped_columns(
             &PhysicalPlan::HashAgg {
+                grouping_plan: Default::default(),
                 input: Box::new(input),
                 mode: HashAggMode::Single,
                 group_exprs: vec![key.clone()],
@@ -135,6 +136,7 @@ fn grouped_decimal_sum_uses_scan_bound_through_total_filters_and_projections() {
     .with_global_ids();
     let bucket_col = goose_ir::col_ref(grouped_schema.field(0));
     let grouped = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(project(measure.clone())),
         mode: HashAggMode::Single,
         group_exprs: vec![key.clone()],
@@ -329,6 +331,7 @@ fn grouped_columns_disambiguates_colliding_bare_names_by_column_id() {
     let out_k2 = Field::new("k", DataType::Int32, false).with_id(goose_ir::ColumnId(202));
     let out_cnt = Field::new("cnt", DataType::Int64, false).with_id(goose_ir::ColumnId(203));
     let agg = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(scan),
         mode: HashAggMode::Single,
         group_exprs: vec![goose_ir::col_ref(&f_a), goose_ir::col_ref(&f_b)],

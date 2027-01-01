@@ -228,6 +228,7 @@ fn tcp_barrier_skew_and_global_order_match_local() {
     cfg.aqe_skew_factor = 3;
     cfg.aqe_skew_bucket_min_bytes = 16 << 10;
     let agg = Plan::HashAgg {
+        grouping_plan: Default::default(),
         input: exchange(fact.clone(), Partitioning::Hash(vec![k_col.clone()], 3)),
         group_exprs: vec![k_col.clone()],
         aggr_exprs: vec![count_star(), sum(i_col.clone())],

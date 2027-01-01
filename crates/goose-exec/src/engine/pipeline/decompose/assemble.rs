@@ -15,14 +15,12 @@
 //! Assemble a decomposed probe spine (`PipelineSpine`) into a `PipelineSource` and `StreamStep`s,
 //! including Grace Hash Join spill partitioning and tail build retention.
 
-use goose_ir::JoinType;
 use goose_vector::RuntimeFilter;
 
 use crate::engine::ExecutionContext;
 use crate::engine::pipeline::Rank;
 use crate::engine::pipeline::decompose::empty_guard::empty_build_short_circuits_left;
 use crate::engine::pipeline::decompose::empty_guard::empty_run_end;
-use crate::engine::pipeline::decompose::plan_props::plan_is_volatile_or_oneshot;
 use crate::engine::pipeline::join_build::BuiltJoin;
 use crate::engine::pipeline::join_build::attach_built_join;
 use crate::engine::pipeline::join_build::build_one_join;
@@ -40,6 +38,7 @@ use crate::planner::LeftBuild;
 use crate::planner::PhysicalPlan;
 use crate::planner::SortedJoinPlan;
 use crate::planner::filter_lineage;
+use crate::planner::guards::plan_is_volatile_or_oneshot;
 
 /// A decomposed probe spine, leaf first, with every join build completed.
 pub(crate) struct PipelineSpine<'plan> {
@@ -342,38 +341,4 @@ fn clear_ordered_limit_after_unordered_join(steps: &mut [StreamStep]) {
             _ => {}
         }
     }
-}
-
-fn is_unfiltered_scan_side(mut plan: &PhysicalPlan) -> bool {
-    loop {
-        match plan {
-            PhysicalPlan::Scan { spec } => {
-                return spec.filters.is_empty() && spec.key_sets.is_empty() && spec.limit.is_none();
-            }
-            PhysicalPlan::ExchangeSource {
-                has_filter_or_reduction,
-                ..
-            } => return !*has_filter_or_reduction,
-            PhysicalPlan::Project { input, .. }
-            | PhysicalPlan::Sort { input, .. }
-            | PhysicalPlan::Exchange { input, .. } => plan = input,
-            _ => return false,
-        }
-    }
-}
-
-pub fn enclosing_join_may_filter(node: &PhysicalPlan) -> bool {
-    let PhysicalPlan::HashJoin {
-        right,
-        join_type,
-        filter,
-        ..
-    } = node
-    else {
-        return false;
-    };
-    if *join_type == JoinType::Left {
-        return false;
-    }
-    *join_type != JoinType::Inner || filter.is_some() || !is_unfiltered_scan_side(right)
 }

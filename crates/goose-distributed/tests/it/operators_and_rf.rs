@@ -953,6 +953,7 @@ fn ranked_unique_join_payload_is_recovered_for_the_winning_group() {
             fetch: 1,
             exprs: vec![SortExpr::new(n_col, false, false)],
             input: Box::new(PhysicalPlan::HashAgg {
+                grouping_plan: Default::default(),
                 input: Box::new(input),
                 mode: HashAggMode::Single,
                 group_exprs: vec![goose_ir::col_ref(&in_fk), goose_ir::col_ref(&in_label)],
@@ -1053,6 +1054,7 @@ fn deferred_rank_preserves_qualified_columns_with_the_same_name() {
         fetch: 1,
         exprs: vec![SortExpr::new(col_ref(&a_metric), false, false)],
         input: Box::new(PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(PhysicalPlan::HashJoin {
                 left: Box::new(fact),
                 right: Box::new(dim),

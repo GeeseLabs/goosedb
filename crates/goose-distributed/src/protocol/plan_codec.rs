@@ -488,6 +488,7 @@ pub(crate) fn validate_physical_plan(
             aggr_exprs,
             mode,
             schema,
+            ..
         } => {
             validate_physical_plan(input, next)?;
             for group in default_groups {

@@ -1327,6 +1327,7 @@ fn bounded_union_hashagg_streams_without_sealing_and_spills_under_tight_memory()
             catalog.extend(memory_catalog(name, &input_schema, batches));
         }
         let plan = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(PhysicalPlan::Union {
                 inputs: ["b1", "b2"]
                     .into_iter()
@@ -1456,6 +1457,7 @@ fn bounded_union_hashagg_flushes_before_blocking_next_branch_under_tight_memory(
     // its state before opening Branch 1.
     let blocking_branch = PhysicalPlan::Project {
         input: Box::new(PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(PhysicalPlan::Scan {
                 spec: TableScanSpec::new("second", schema.clone()),
             }),
@@ -1470,6 +1472,7 @@ fn bounded_union_hashagg_flushes_before_blocking_next_branch_under_tight_memory(
         schema: schema.clone(),
     };
     let plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::Union {
             inputs: vec![
                 PhysicalPlan::Scan {
@@ -1749,6 +1752,7 @@ fn oversized_group_key_and_partial_are_rejected_before_any_spill_write() {
         let mut fields = vec![input.field(0).clone()];
         fields.extend(tail);
         let plan = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(PhysicalPlan::Values {
                 schema: input.clone(),
                 rows: vec![vec![ScalarValue::Int64(1)]],
@@ -1851,6 +1855,7 @@ fn spill_replay_releases_sort_and_aggregate_reservations_on_cancellation_or_erro
         exprs: vec![SortExpr::new(col("range"), false, false)],
     };
     let agg = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::Scan {
             spec: TableScanSpec::new(source.name(), source.schema().clone()),
         }),
@@ -2259,6 +2264,7 @@ fn streaming_partial_hashagg_flushes_under_tight_pool_and_merges_exactly() {
     let mut catalog = memory_catalog("first", &input, batches);
     catalog.extend(memory_catalog("second", &input, second));
     let agg_plan = |mode, name, input_schema, schema| PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::Scan {
             spec: TableScanSpec::new(name, input_schema),
         }),
@@ -2359,6 +2365,7 @@ fn global_partial_agg(
 ) -> PhysicalPlan {
     let global_input = Schema::new(vec![Field::new("value", DataType::Utf8, false)]);
     PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::Values {
             schema: global_input,
             rows,
@@ -2465,6 +2472,7 @@ fn streaming_partial_hashagg_retries_dense_and_sparse_single_key_batches() {
             values
         };
         let partial = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(input),
             group_exprs: vec![col("k")],
             aggr_exprs: vec![count_star()],
@@ -2539,6 +2547,7 @@ fn streaming_partial_string_agg_retries_large_batches_and_merges_in_input_order(
         limit: None,
     };
     let agg_plan = |mode, name, schema, output| PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::Scan {
             spec: TableScanSpec::new(name, schema),
         }),
@@ -2609,6 +2618,7 @@ fn streaming_partial_approx_distinct_avoids_over_budget_dense_sketches() {
     let input = Schema::new(vec![Field::new("value", DataType::Int16, false)]);
     let partial_schema = Schema::new(vec![Field::new("sketch", DataType::Variant, true)]);
     let aggregate = |input, mode, schema| PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(input),
         group_exprs: Vec::new(),
         aggr_exprs: vec![goose_ir::Expr::Aggregate {
@@ -2703,6 +2713,7 @@ fn one_large_scan_lends_unread_ranges_and_limits_retain_one_owner() {
         spec: TableScanSpec::new("ranges", schema),
     };
     let plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(scan.clone()),
         group_exprs: vec![],
         aggr_exprs: vec![sum(col("k"))],
@@ -2814,6 +2825,7 @@ fn abandoned_tail_queues_stop_peers_and_release_prepaid_memory() {
             let catalog =
                 HashMap::from([("t".to_string(), source.clone() as Arc<dyn TableSource>)]);
             let plan = PhysicalPlan::HashAgg {
+                grouping_plan: Default::default(),
                 input: Box::new(PhysicalPlan::Scan {
                     spec: TableScanSpec::new("t", schema),
                 }),
@@ -2907,6 +2919,7 @@ fn centered_int_stddev_partial_spills_under_tight_pool_and_matches_exact() {
     }
     let catalog = memory_catalog("t", &input, batches);
     let plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::Scan {
             spec: TableScanSpec::new("t", input.clone()),
         }),

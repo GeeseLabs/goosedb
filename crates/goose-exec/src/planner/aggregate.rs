@@ -535,6 +535,7 @@ impl PhysicalPlanner<'_> {
         };
         Ok((
             PhysicalPlan::HashAgg {
+                grouping_plan: Default::default(),
                 input: Box::new(input),
                 group_exprs: keys,
                 aggr_exprs: aggr_exprs.to_vec(),
@@ -691,6 +692,7 @@ pub fn partial(
     fields.extend_from_slice(&states);
     Ok((
         PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(input),
             group_exprs: keys,
             aggr_exprs: args.to_vec(),

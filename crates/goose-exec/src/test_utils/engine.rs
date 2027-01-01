@@ -66,12 +66,6 @@ pub mod pipeline {
     }
 
     pub mod decompose {
-        pub use crate::engine::pipeline::decompose::*;
-
-        pub fn enclosing_join_may_filter(node: &crate::PhysicalPlan) -> bool {
-            crate::engine::pipeline::decompose::enclosing_join_may_filter(node)
-        }
-
         pub fn decompose_pipeline<'plan>(
             plan: &'plan crate::PhysicalPlan,
             ctx: &crate::ExecutionContext<'_>,

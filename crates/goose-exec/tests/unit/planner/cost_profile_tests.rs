@@ -260,6 +260,7 @@ fn calibrate_cost_profile() {
         Field::new("sum_v", DataType::Int64, true).with_id(next_column_id()),
     ]);
     let agg_low = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(scan_plan.clone()),
         group_exprs: vec![col_ref(fact_s.field(1))],
         aggr_exprs: vec![goose_ir::sum(col_ref(fact_s.field(2)))],
@@ -273,6 +274,7 @@ fn calibrate_cost_profile() {
         Field::new("sum_v", DataType::Int64, true).with_id(next_column_id()),
     ]);
     let agg_hi = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::Scan {
             spec: TableScanSpec::new("fact_hi", fact_hi_s.clone()),
         }),

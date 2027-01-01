@@ -78,6 +78,7 @@ impl StackedWitnessConsumer {
         witness_source: PhysicalPlan,
     ) -> PhysicalPlan {
         let final_agg = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(witness_source),
             group_exprs: vec![col_ref(&self.partial_key_field)],
             aggr_exprs: self.aggr_exprs,

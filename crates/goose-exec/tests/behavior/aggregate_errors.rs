@@ -84,6 +84,7 @@ fn fused_aggregate_reports_live_errors_in_tile_order() {
                 .map(|(i, agg)| Field::nullable(format!("s{i}"), agg.get_type())),
         );
         let plan = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(input),
             group_exprs: vec![],
             aggr_exprs: aggs.to_vec(),
@@ -253,6 +254,7 @@ fn inline_key_fallback_checks_arguments_before_serializing_partial_sums() {
         let mut rows = vec![vec![ScalarValue::Utf8("a".into()), ScalarValue::Int64(1)]; 64];
         rows.push(vec![ScalarValue::Utf8(key.into()), ScalarValue::Int64(0)]);
         let plan = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(PhysicalPlan::Values {
                 schema: schema.clone(),
                 rows,
@@ -304,6 +306,7 @@ fn raw_aggregate_inputs_keep_the_filter_evaluation_domain() {
     let spill = Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
     let check = |aggs: &[Expr], max, zero, expected: Result<Vec<ScalarValue>, ErrorCode>| {
         let plan = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(PhysicalPlan::Values {
                 schema: schema.clone(),
                 rows: vec![
@@ -444,6 +447,7 @@ fn distinct_aggregate_evaluates_its_volatile_filter_once() {
         scalar_fn(ScalarFunc::Random, vec![]).gte(lit(0.0_f64)),
     ));
     let plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::Values {
             schema,
             rows: vec![vec![ScalarValue::Int64(42)]],

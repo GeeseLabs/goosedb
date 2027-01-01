@@ -435,6 +435,7 @@ fn cross_join_parallel_fanout_matches_single_driver_across_sinks_and_boundaries(
             Field::new("s", DataType::Int64, true),
         ]);
         let agg_plan = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             default_key_positions: vec![],
             default_groups: vec![],
             input: Box::new(plan.clone()),

@@ -411,7 +411,7 @@ fn build_merge_join_source(
             crate::engine::execute_node_stream(right, &ordered_ctx, &mut None)?;
         if crate::engine::pipeline::decompose::should_short_circuit_empty_join_side(
             *join_type,
-            crate::engine::pipeline::decompose::JoinEmptySide::Right,
+            crate::planner::guards::JoinEmptySide::Right,
             left,
             &mut right_stream,
             ctx,
@@ -436,7 +436,7 @@ fn build_merge_join_source(
             crate::engine::execute_node_stream(left, &ordered_ctx, &mut None)?;
         if crate::engine::pipeline::decompose::should_short_circuit_empty_join_side(
             *join_type,
-            crate::engine::pipeline::decompose::JoinEmptySide::Left,
+            crate::planner::guards::JoinEmptySide::Left,
             right,
             &mut left_stream,
             ctx,

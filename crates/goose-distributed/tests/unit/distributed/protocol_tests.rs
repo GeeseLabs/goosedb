@@ -1793,6 +1793,7 @@ fn pruned_partial_rollup_roundtrips_and_rejects_invalid_specs() {
     };
     let roundtrip = |spec: RollupPruneSpec, default_groups: Vec<Vec<ScalarValue>>| {
         let plan = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(expand.clone()),
             group_exprs: vec![
                 goose_ir::col("k0"),

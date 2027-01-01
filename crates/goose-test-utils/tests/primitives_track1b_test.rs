@@ -114,6 +114,7 @@ fn build_agg_plan(
         }
     }
     PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(input),
         group_exprs,
         aggr_exprs,
@@ -153,6 +154,7 @@ fn build_two_phase_agg_plan(
         .map(|i| col_ref(partial_schema.field(i)))
         .collect();
     PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(partial),
         group_exprs: final_group_exprs,
         aggr_exprs,
