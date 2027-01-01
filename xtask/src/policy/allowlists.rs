@@ -289,12 +289,6 @@ pub const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
         0,
     ),
     (
-        "crates/goose-exec/src/operators/hash_join/probe.rs",
-        2,
-        0,
-        0,
-    ),
-    (
         "crates/goose-exec/src/operators/hash_join/spill/partition.rs",
         1,
         0,

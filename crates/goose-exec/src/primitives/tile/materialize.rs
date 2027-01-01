@@ -43,13 +43,14 @@ pub(super) struct BatchMaterialize<'a> {
 
 impl<'a> BatchMaterialize<'a> {
     pub(super) fn new(plan: &'a TileProgram, batch: &RowVector) -> exn::Result<Self, ExecError> {
-        let max_rows = plan
-            .steps()
-            .iter()
-            .fold(batch.active_rows(), |cap, step| match step {
-                StreamStep::Limit { op, .. } => op.fetch.map_or(cap, |n| cap.min(n)),
-                _ => cap,
-            });
+        let max_rows = plan.output_cap.unwrap_or_else(|| {
+            plan.steps()
+                .iter()
+                .fold(batch.active_rows(), |cap, step| match step {
+                    StreamStep::Limit { op, .. } => op.fetch.map_or(cap, |n| cap.min(n)),
+                    _ => cap,
+                })
+        });
         let mut scratch = EvalScratchGuard::default();
         let indices = if plan.projection.needs_kept_indices()
             && (batch.selection.is_some() || plan.changes_cardinality())
@@ -85,6 +86,10 @@ impl<'a> BatchMaterialize<'a> {
             columns: None,
             scratch,
         })
+    }
+
+    pub(super) fn remaining(&self) -> usize {
+        self.max_rows - self.len
     }
 
     pub(super) fn append(
@@ -178,9 +183,10 @@ impl<'a> BatchMaterialize<'a> {
             .indices
             .as_ref()
             .map(|rows| &rows.0[..self.len])
-            .filter(|_| self.len < batch.num_rows);
+            .filter(|_| self.plan.output_cap.is_some() || self.len < batch.num_rows);
         let lazy = indices.filter(|_| {
-            projection.can_borrow_outputs(batch)
+            self.plan.output_cap.is_none()
+                && projection.can_borrow_outputs(batch)
                 && self.len as f64 >= self.plan.compaction_threshold * batch.num_rows as f64
         });
         let (rows, selection) = if let Some(indices) = lazy {

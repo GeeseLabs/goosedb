@@ -305,3 +305,32 @@ fn a_fault_in_a_resumed_bucket_keeps_the_operation_and_row() {
         assert!(err.to_string().contains("Modulo by zero"), "{err}");
     }
 }
+
+#[test]
+fn exhausted_input_limit_keeps_all_matches_of_the_last_accepted_row() {
+    let a = Schema::from_fields([Field::non_null("k", DataType::Int64)]).with_global_ids();
+    let b = Schema::from_fields([
+        Field::non_null("bk", DataType::Int64),
+        Field::non_null("payload", DataType::Int64),
+    ])
+    .with_global_ids();
+    let plan = PhysicalPlan::HashJoin {
+        schema: a.merge(&b),
+        left: Box::new(PhysicalPlan::Limit {
+            input: values(&a, [1, 2, 3].into_iter().map(|k| vec![Int64(k)])),
+            skip: 1,
+            fetch: Some(1),
+        }),
+        right: values(&b, (0..197).map(|i| vec![Int64(2), Int64(i)])),
+        join_type: JoinType::Inner,
+        build_side: Default::default(),
+        on: vec![(col_ref(a.field(0)), col_ref(b.field(0)))],
+        null_equals_null: vec![false],
+        filter: None,
+        output_projection: None,
+    };
+    let expected = (0..197)
+        .map(|i| vec![Int64(2), Int64(2), Int64(i)])
+        .collect();
+    check(&plan, expected, &[1, 63, 65, 127], 1);
+}

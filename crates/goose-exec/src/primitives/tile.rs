@@ -17,6 +17,7 @@
 //! Expression ranges share the lane interpreter and its checked input contract.
 
 mod compiler;
+mod expand;
 mod join;
 mod materialize;
 mod probe;
@@ -43,6 +44,9 @@ use crate::primitives::lane_ir::operators::LaneProjection;
 /// monotone between steps, even when a scalar expression nests mask scopes.
 #[derive(Debug)]
 enum TileInst {
+    ExpandMultiJoin {
+        index: usize,
+    },
     Probe {
         index: usize,
     },
@@ -81,6 +85,8 @@ struct Compress {
 
 pub struct TileProgram {
     entry: TileBlock,
+    output_cap: Option<usize>,
+    number_slots: Vec<(usize, PhysReg)>,
     probes: Vec<join::ProbePlan>,
     tables: Vec<Arc<crate::operators::hash_join::HashJoinTable>>,
     build_outputs: Vec<(u16, PhysReg)>,
@@ -124,8 +130,42 @@ impl TileProgram {
         })
     }
 
-    pub(crate) fn has_hash_probe(&self) -> bool {
-        !self.tables.is_empty()
+    /// Split only a leading cross product. A preceding volatile expression
+    /// or positional stage must never be evaluated by two fanout workers.
+    pub(crate) fn cross_fanout(&self) -> Option<(usize, usize, usize)> {
+        let probe = self.probes.first()?;
+        let join::ProbeKey::Cross(rows) = probe.key else {
+            return None;
+        };
+        let StreamStep::HashJoinProbe {
+            table, batch_size, ..
+        } = self.steps().first()?
+        else {
+            return None;
+        };
+        if !matches!(
+            table.join_type,
+            goose_ir::JoinType::Cross | goose_ir::JoinType::Inner
+        ) {
+            return None;
+        }
+        let factor = self.probes.iter().skip(1).fold(1usize, |n, p| match p.key {
+            join::ProbeKey::Cross(rows) => n.saturating_mul(rows),
+            _ => n,
+        });
+        Some((rows, (*batch_size).max(1), factor))
+    }
+
+    pub(crate) fn probe_chunk(&self, rows: usize) -> Option<usize> {
+        if self.tables.is_empty() || self.expands() {
+            return None;
+        }
+        self.steps().iter().rev().find_map(|step| match step {
+            StreamStep::HashJoinProbe { batch_size, .. } if rows > (*batch_size).max(1) => {
+                Some((*batch_size).max(1))
+            }
+            _ => None,
+        })
     }
 
     pub(crate) fn input_metrics(&self) -> &OperatorMetrics {
@@ -141,9 +181,7 @@ impl TileProgram {
     }
 
     pub(crate) fn has_row_numbers(&self) -> bool {
-        self.steps()
-            .iter()
-            .any(|s| matches!(s, StreamStep::RowNumbers { .. }))
+        !self.number_slots.is_empty()
     }
 
     fn changes_cardinality(&self) -> bool {
@@ -174,7 +212,11 @@ impl TileProgram {
     }
 
     pub(crate) fn exhausted(&self) -> bool {
-        self.steps()
+        self.exhausted_from(0)
+    }
+
+    fn exhausted_from(&self, first: usize) -> bool {
+        self.steps()[first..]
             .iter()
             .any(|s| matches!(s, StreamStep::Limit { op, .. } if op.is_exhausted())
               || matches!(s,StreamStep::HashJoinProbe{table,early_stop:true,..} if table.is_right_semi_exhausted()))
@@ -194,7 +236,16 @@ impl TileProgram {
             .fold(child, |child, step| step_profile_node(step, child))
     }
 
-    fn record(&self, mut input: u64, counts: &[u64], wall_ns: u64, avg_bytes: Option<u64>) {
+    fn record(
+        &self,
+        mut input: u64,
+        counts: &[u64],
+        wall_ns: u64,
+        avg_bytes: Option<u64>,
+        split_cross: bool,
+    ) {
+        let mut batches = 1;
+        let mut chunk = None;
         for (i, step) in self.steps().iter().enumerate() {
             let metrics = step.profile_label().1;
             let output = match step {
@@ -206,11 +257,24 @@ impl TileProgram {
                 | StreamStep::RuntimeFilter { .. } => counts[i],
                 _ => input,
             };
-            metrics.add_rows_in(input);
-            metrics.add_batches_in(1);
+            if i > 0 || !split_cross {
+                metrics.add_rows_in(input);
+                metrics.add_batches_in(batches);
+            }
+            if let StreamStep::HashJoinProbe { batch_size, .. } = step
+                && self
+                    .probes
+                    .iter()
+                    .any(|p| p.step == i && p.expand.is_some())
+            {
+                chunk = Some((*batch_size).max(1) as u64);
+            }
             if output != 0 {
+                if let Some(size) = chunk {
+                    batches = output.div_ceil(size);
+                }
                 metrics.add_rows_out(output);
-                metrics.add_batches_out(1);
+                metrics.add_batches_out(batches);
             }
             if let Some(width) = avg_bytes
                 && i + 1 < self.steps().len()

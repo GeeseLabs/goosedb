@@ -14,18 +14,100 @@
 
 //! Vectorized hash-join lookup probe cursors and typed key equality.
 
+use std::cell::Cell;
+
 use goose_vector::Bitmap;
+use goose_vector::DictionaryVector;
 use goose_vector::FlatVector;
 
 use crate::operators::hash_join::EMPTY_BUCKET;
+use crate::operators::hash_join::NULL_ROW_SENTINEL;
+use crate::operators::hash_join::filter::CompositeBloomFilter;
 use crate::operators::hash_join::hash_u64;
+use crate::operators::hash_join::lookup::EntryGeneric;
 use crate::operators::hash_join::lookup::EntryU64;
+use crate::operators::hash_join::lookup::EntryU128;
 use crate::operators::hash_join::lookup::Lookup;
+use crate::operators::hash_join::lookup::SaltedTable;
 use crate::operators::hash_join::lookup::Storage;
 use crate::operators::hash_join::lookup::mix_directory_hash;
 use crate::operators::hash_join::lookup::resolve_bucket_range;
 use crate::operators::hash_join::lookup::salted_tag;
 use crate::primitives::key_pack::hash_wide;
+
+/// A morsel binds a dictionary and publishes Bloom counts once on drop.
+pub(crate) struct BoundProbe<'a> {
+    pub probe: Probe<'a>,
+    dictionary: Option<&'a DictionaryVector>,
+    bloom: Option<&'a CompositeBloomFilter>,
+    seen: Cell<u64>,
+    passed: Cell<u64>,
+}
+
+impl Drop for BoundProbe<'_> {
+    fn drop(&mut self) {
+        if let Some(bloom) = self.bloom {
+            bloom.record_batch(self.seen.get(), self.passed.get());
+        }
+    }
+}
+
+impl<'a> BoundProbe<'a> {
+    pub(crate) fn new(
+        probe: Probe<'a>,
+        dictionary: Option<&'a DictionaryVector>,
+        bloom: Option<&'a CompositeBloomFilter>,
+    ) -> Self {
+        Self {
+            bloom: bloom.filter(|b| probe.compatible && !b.is_bypassed()),
+            probe,
+            dictionary,
+            seen: Cell::new(0),
+            passed: Cell::new(0),
+        }
+    }
+
+    /// Reject impossible composite matches before the directory lookup.
+    /// Publish selectivity once per morsel, including outer and anti probes.
+    #[inline]
+    fn passes_bloom(&self, row: usize) -> bool {
+        let Some(bloom) = self.bloom else {
+            return true;
+        };
+        if self.probe.valid.as_ref().is_some_and(|b| !b.is_set(row)) {
+            return false;
+        }
+        let hash = match self.probe.index.storage {
+            Storage::DomainU64 { .. } => hash_u64(self.probe.narrow[row]),
+            Storage::DomainU128 { .. } => hash_wide(self.probe.wide[row]),
+            Storage::Generic { .. } => self.probe.narrow[row],
+            _ => return true,
+        };
+        self.seen.set(self.seen.get() + 1);
+        let hit = bloom.might_contain_hash(hash);
+        self.passed.set(self.passed.get() + u64::from(hit));
+        hit
+    }
+
+    pub(crate) fn cursor(&self, row: usize) -> MatchCursor<'_> {
+        let row = if let Some(dict) = self.dictionary {
+            if dict.nulls.as_ref().is_some_and(|valid| !valid.is_set(row)) {
+                return MatchCursor::default();
+            }
+            dict.indices[row] as usize
+        } else {
+            row
+        };
+        if !self.passes_bloom(row) {
+            return MatchCursor::default();
+        }
+        self.probe.cursor(row)
+    }
+
+    pub(crate) fn first(&self, row: usize) -> u32 {
+        self.cursor(row).next().unwrap_or(NULL_ROW_SENTINEL)
+    }
+}
 
 pub struct Probe<'a> {
     pub(crate) index: &'a Lookup,
@@ -45,173 +127,230 @@ impl Probe<'_> {
         }
     }
 
-    pub(crate) fn hashed_u128_slices(&self) -> Option<(&[u128], Option<&Bitmap>)> {
-        if self.compatible && matches!(self.index.storage, Storage::DomainU128 { .. }) {
-            Some((self.wide, self.valid.as_ref()))
-        } else {
-            None
-        }
+    #[inline]
+    fn equal(&self, row: usize, br: usize) -> bool {
+        debug_assert_eq!(self.keys.len(), self.index.keys.len());
+        self.keys
+            .iter()
+            .zip(&self.index.keys)
+            .enumerate()
+            .all(|(idx, (p, b))| {
+                equal_value_with_nulls(p, row, b, br, self.index.is_null_safe_key(idx))
+            })
     }
 
-    pub(crate) fn hashed_generic_slices(&self) -> Option<(&[u64], &[FlatVector], Option<&Bitmap>)> {
-        if self.compatible && matches!(self.index.storage, Storage::Generic { .. }) {
-            Some((self.narrow, self.keys, self.valid.as_ref()))
-        } else {
-            None
-        }
-    }
-
-    pub fn visit(&self, row: usize, mut visit: impl FnMut(u32) -> bool) {
+    /// A resumable walk in exactly the same order as `visit`. No hash,
+    /// validity check or prefix tag needs to be repeated on resumption.
+    #[inline]
+    pub fn cursor(&self, row: usize) -> MatchCursor<'_> {
         let index = self.index;
-        if matches!(index.storage, Storage::Empty) {
-            return;
-        }
-        if matches!(index.storage, Storage::NullOnly) {
-            if self.keys[0].is_null(row) {
-                let _ = visit(0);
+        match &index.storage {
+            Storage::Empty => return MatchCursor::default(),
+            Storage::NullOnly => {
+                return MatchCursor::rows(0..usize::from(self.keys[0].is_null(row)));
             }
-            return;
-        }
-        if let Storage::IntBitset {
-            min,
-            max,
-            words,
-            null_matches,
-            ..
-        } = &index.storage
-        {
-            if self.keys[0].is_null(row) {
-                if *null_matches {
-                    let _ = visit(0);
-                }
-                return;
+            Storage::IntBitset {
+                min,
+                max,
+                words,
+                null_matches,
+                ..
+            } => {
+                let found = if self.keys[0].is_null(row) {
+                    *null_matches
+                } else {
+                    let offset = self.narrow[row].wrapping_sub(*min as u64);
+                    self.valid.as_ref().is_none_or(|v| v.is_set(row))
+                        && offset <= min.abs_diff(*max)
+                        && words[(offset >> 6) as usize] & (1u64 << (offset & 63)) != 0
+                };
+                return MatchCursor::rows(0..usize::from(found));
             }
-            if self.valid.as_ref().is_some_and(|v| !v.is_set(row)) {
-                return;
-            }
-            let offset = self.narrow[row].wrapping_sub(*min as u64);
-            if offset <= min.abs_diff(*max)
-                && (words[(offset >> 6) as usize] & (1u64 << (offset & 63))) != 0
-            {
-                let _ = visit(0);
-            }
-            return;
+            _ => {}
         }
         if self.valid.as_ref().is_some_and(|v| !v.is_set(row)) {
-            return;
+            return MatchCursor::default();
         }
-        let equal = |br: usize| {
-            debug_assert_eq!(
-                self.keys.len(),
-                index.keys.len(),
-                "Lookup::keys required for Generic/All/incompatible probe fallback"
-            );
-            self.keys
-                .iter()
-                .zip(&index.keys)
-                .enumerate()
-                .all(|(idx, (p, b))| {
-                    equal_value_with_nulls(p, row, b, br, index.is_null_safe_key(idx))
-                })
-        };
-        if !self.compatible {
-            debug_assert!(
-                !matches!(index.storage, Storage::IntBitset { .. }),
-                "integer bitset probes are packed into the build domain"
-            );
-            for br in 0..index.rows {
-                if equal(br) && !visit(br as u32) {
-                    break;
-                }
-            }
-            return;
-        }
-        if matches!(index.storage, Storage::All) {
-            for br in 0..index.rows {
-                if equal(br) && !visit(br as u32) {
-                    break;
-                }
-            }
-            return;
-        }
-        if let Storage::IntBitset { .. } = &index.storage {
-            unreachable!("handled before generic lookup")
+        if !self.compatible || matches!(index.storage, Storage::All) {
+            return MatchCursor {
+                range: 0..index.rows,
+                source: Bucket::Scan { probe: self, row },
+            };
         }
         match &index.storage {
-            Storage::Direct {
-                min, buckets, next, ..
-            } => {
-                let offset = self.narrow[row].wrapping_sub(*min as u64);
-                if offset < buckets.len() as u64 {
-                    let head = buckets[offset as usize];
-                    if head != EMPTY_BUCKET && visit(head) && !next.is_empty() {
-                        let mut cur = next[head as usize];
-                        while cur != EMPTY_BUCKET && visit(cur) {
-                            cur = next[cur as usize];
-                        }
-                    }
-                }
-            }
-            Storage::DomainU64 { table, .. } => {
-                let k = self.narrow[row];
-                let sh = mix_directory_hash(hash_u64(k));
-                let slot = sh as usize & (table.directory.len() - 1);
-                let word = table.directory[slot];
-                let tag = salted_tag(sh);
-                if ((word >> 48) as u16 & tag) != tag {
-                    return;
-                }
-                let (start, end) = resolve_bucket_range(word, slot, &table.overflow_lens);
-                for entry in &table.entries[start..end] {
-                    if entry.key == k && !visit(entry.row_id) {
-                        break;
-                    }
-                }
+            Storage::Direct { .. } | Storage::DomainU64 { .. } => {
+                MatchCursor::word(index, self.narrow[row])
             }
             Storage::DomainU128 { table, .. } => {
-                let k = self.wide[row];
-                let sh = mix_directory_hash(hash_wide(k));
-                let slot = sh as usize & (table.directory.len() - 1);
-                let word = table.directory[slot];
-                let tag = salted_tag(sh);
-                if ((word >> 48) as u16 & tag) != tag {
-                    return;
-                }
-                let (start, end) = resolve_bucket_range(word, slot, &table.overflow_lens);
-                for entry in &table.entries[start..end] {
-                    if entry.key == k && !visit(entry.row_id) {
-                        break;
-                    }
+                let key = self.wide[row];
+                MatchCursor {
+                    range: bucket(table, hash_wide(key)),
+                    source: Bucket::Wide {
+                        entries: &table.entries,
+                        key,
+                    },
                 }
             }
             Storage::Generic { table } => {
-                let h = self.narrow[row];
-                let sh = mix_directory_hash(h);
-                let slot = sh as usize & (table.directory.len() - 1);
-                let word = table.directory[slot];
-                let tag = salted_tag(sh);
-                if ((word >> 48) as u16 & tag) != tag {
-                    return;
-                }
-                let (start, end) = resolve_bucket_range(word, slot, &table.overflow_lens);
-                for entry in &table.entries[start..end] {
-                    if entry.hash == h && equal(entry.row_id as usize) && !visit(entry.row_id) {
-                        break;
-                    }
+                let hash = self.narrow[row];
+                MatchCursor {
+                    range: bucket(table, hash),
+                    source: Bucket::Generic {
+                        entries: &table.entries,
+                        hash,
+                        probe: self,
+                        row,
+                    },
                 }
             }
-            Storage::All | Storage::Empty | Storage::NullOnly | Storage::IntBitset { .. } => {
+            Storage::Empty | Storage::NullOnly | Storage::All | Storage::IntBitset { .. } => {
                 unreachable!()
             }
         }
     }
+
+    pub fn visit(&self, row: usize, mut visit: impl FnMut(u32) -> bool) {
+        for id in self.cursor(row) {
+            if !visit(id) {
+                break;
+            }
+        }
+    }
+
     pub fn contains(&self, row: usize) -> bool {
-        let mut found = false;
-        self.visit(row, |_| {
-            found = true;
-            false
-        });
-        found
+        self.cursor(row).next().is_some()
+    }
+}
+
+enum Bucket<'a> {
+    Rows,
+    Scan {
+        probe: &'a Probe<'a>,
+        row: usize,
+    },
+    Links(&'a [u32]),
+    Narrow {
+        entries: &'a [EntryU64],
+        key: u64,
+    },
+    Wide {
+        entries: &'a [EntryU128],
+        key: u128,
+    },
+    Generic {
+        entries: &'a [EntryGeneric],
+        hash: u64,
+        probe: &'a Probe<'a>,
+        row: usize,
+    },
+}
+
+/// The range always points to the next unread candidate. Direct tables
+/// use `range.start` as the head of a chain terminated by `EMPTY_BUCKET`.
+pub struct MatchCursor<'a> {
+    range: std::ops::Range<usize>,
+    source: Bucket<'a>,
+}
+
+impl Default for MatchCursor<'_> {
+    fn default() -> Self {
+        Self::rows(0..0)
+    }
+}
+
+#[inline]
+fn bucket<E>(table: &SaltedTable<E>, hash: u64) -> std::ops::Range<usize> {
+    let sh = mix_directory_hash(hash);
+    let slot = sh as usize & (table.directory.len() - 1);
+    let word = table.directory[slot];
+    let tag = salted_tag(sh);
+    if ((word >> 48) as u16 & tag) != tag {
+        return 0..0;
+    }
+    let (start, end) = resolve_bucket_range(word, slot, &table.overflow_lens);
+    start..end
+}
+
+impl<'a> MatchCursor<'a> {
+    #[inline]
+    pub(crate) fn rows(range: std::ops::Range<usize>) -> Self {
+        Self {
+            range,
+            source: Bucket::Rows,
+        }
+    }
+
+    /// Probe a narrow domain without materializing an array of keys.
+    #[inline]
+    pub(crate) fn word(index: &'a Lookup, key: u64) -> Self {
+        match &index.storage {
+            Storage::Direct {
+                min, buckets, next, ..
+            } => {
+                let offset = key.wrapping_sub(*min as u64);
+                let head = if offset < buckets.len() as u64 {
+                    buckets[offset as usize]
+                } else {
+                    EMPTY_BUCKET
+                };
+                Self {
+                    range: head as usize..EMPTY_BUCKET as usize,
+                    source: Bucket::Links(next),
+                }
+            }
+            Storage::DomainU64 { table, .. } => Self {
+                range: bucket(table, hash_u64(key)),
+                source: Bucket::Narrow {
+                    entries: &table.entries,
+                    key,
+                },
+            },
+            _ => unreachable!("narrow lookup domain"),
+        }
+    }
+}
+
+impl Iterator for MatchCursor<'_> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        match self.source {
+            Bucket::Rows => self.range.next().map(|i| i as u32),
+            Bucket::Links(next) => {
+                let id = self.range.start as u32;
+                if id == EMPTY_BUCKET {
+                    return None;
+                }
+                self.range.start = if next.is_empty() {
+                    EMPTY_BUCKET
+                } else {
+                    next[id as usize]
+                } as usize;
+                Some(id)
+            }
+            Bucket::Scan { probe, row } => self
+                .range
+                .find(|&id| probe.equal(row, id))
+                .map(|id| id as u32),
+            Bucket::Narrow { entries, key } => self.range.find_map(|i| {
+                let e = &entries[i];
+                (e.key == key).then_some(e.row_id)
+            }),
+            Bucket::Wide { entries, key } => self.range.find_map(|i| {
+                let e = &entries[i];
+                (e.key == key).then_some(e.row_id)
+            }),
+            Bucket::Generic {
+                entries,
+                hash,
+                probe,
+                row,
+            } => self.range.find_map(|i| {
+                let e = &entries[i];
+                (e.hash == hash && probe.equal(row, e.row_id as usize)).then_some(e.row_id)
+            }),
+        }
     }
 }
 

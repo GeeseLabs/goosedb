@@ -31,6 +31,8 @@ pub use self::build::build_direct;
 pub(crate) use self::build::existence_bitset_bytes;
 pub use self::build::fill_chunks;
 pub use self::build::validity;
+pub(crate) use self::probe::BoundProbe;
+pub use self::probe::MatchCursor;
 pub use self::probe::Probe;
 pub(crate) use self::probe::equal_value;
 pub(crate) use self::probe::equal_value_with_nulls;
@@ -150,15 +152,6 @@ pub(crate) fn salted_bucket_count(rows: usize) -> exn::Result<usize, ExecError> 
 }
 
 pub(crate) type SaltedU64Info<'a> = (&'a [EntryU64], &'a [u64], &'a [(u32, u32)]);
-pub(crate) type SaltedU128Info<'a> = (&'a [EntryU128], &'a [u64], &'a [(u32, u32)]);
-pub(crate) type SaltedGenericInfo<'a> = (
-    &'a [EntryGeneric],
-    &'a [u64],
-    &'a [(u32, u32)],
-    &'a [FlatVector],
-    &'a [bool],
-);
-
 /// Chainless 64-bit salted-tag hash directory paired with its contiguous bucket-ordered entries.
 pub struct SaltedTable<E> {
     pub(crate) directory: Vec<u64>,
@@ -573,30 +566,6 @@ impl Lookup {
                 table.entries.as_slice(),
                 table.directory.as_slice(),
                 table.overflow_lens.as_slice(),
-            )),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn salted_u128_info(&self) -> Option<SaltedU128Info<'_>> {
-        match &self.storage {
-            Storage::DomainU128 { table, .. } => Some((
-                table.entries.as_slice(),
-                table.directory.as_slice(),
-                table.overflow_lens.as_slice(),
-            )),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn salted_generic_info(&self) -> Option<SaltedGenericInfo<'_>> {
-        match &self.storage {
-            Storage::Generic { table } => Some((
-                table.entries.as_slice(),
-                table.directory.as_slice(),
-                table.overflow_lens.as_slice(),
-                self.keys.as_slice(),
-                self.null_equals_null.as_slice(),
             )),
             _ => None,
         }

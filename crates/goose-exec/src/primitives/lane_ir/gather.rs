@@ -16,7 +16,6 @@
 //! an invalid handle; it never reaches the row arena or a column take.
 
 use goose_ir::ScalarValue;
-use goose_vector::Vector;
 
 use super::KernelErrorKind;
 use super::LaneProgram;
@@ -28,10 +27,7 @@ use super::WIDE_DEC64_BOUND;
 use super::eval::TileStepCtx;
 use super::host_call::TileVecValue;
 use super::host_call::record_host_error;
-use crate::error::ExecError;
 use crate::operators::hash_join::HashJoinTable;
-use crate::operators::hash_join::NULL_ROW_SENTINEL;
-use crate::operators::hash_join::take_with_null_sentinel;
 use crate::primitives::compact::decode_mask_lanes;
 use crate::primitives::key_pack::KeyPackLayout;
 use crate::primitives::tuple_arena::RowColKind;
@@ -39,25 +35,6 @@ use crate::primitives::tuple_arena::layout::fixed_scalar_raw_word;
 use crate::primitives::tuple_arena::layout::slot_is_valid;
 use crate::primitives::tuple_arena::read_fixed_word;
 use crate::primitives::tuple_arena::read_string_view_at;
-
-impl HashJoinTable {
-    pub(in crate::primitives) fn gather_field(
-        &self,
-        field: usize,
-        rows: &[u32],
-    ) -> exn::Result<Vector, ExecError> {
-        let has_null = rows.contains(&NULL_ROW_SENTINEL);
-        if let Some(store) = &self.tuple_store {
-            return store.gather_column(field, rows, has_null, true);
-        }
-        let col = self.build_batch.column(field);
-        Ok(if has_null {
-            take_with_null_sentinel(col, rows, &self.build_batch.schema.field(field).data_type)
-        } else {
-            col.take_shared(rows)
-        })
-    }
-}
 
 pub(super) struct TupleRead {
     pub dst: Reg,

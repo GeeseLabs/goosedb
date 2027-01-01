@@ -22,11 +22,11 @@
 //! both the join probe and its entire downstream tail out across all drivers
 //! without materializing expanded intermediates.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use goose_ir::JoinType;
 use goose_vector::RowVector;
 use parking_lot::Mutex;
 
@@ -43,9 +43,8 @@ use crate::engine::steps::apply_steps_and_feed_with_bytes;
 use crate::engine::steps::pipeline_limit_exhausted;
 use crate::error::ExecError;
 use crate::metrics::OperatorMetrics;
-use crate::operators::hash_join::HashJoinTable;
 use crate::operators::hash_join::JoinProbeScratch;
-use crate::operators::hash_join::ProbeSpec;
+use crate::primitives::tile::TileProgram;
 
 /// Minimum projected pair work required before waking additional drivers.
 const MIN_FANOUT_WORK_PAIRS: usize = 65_536;
@@ -63,17 +62,8 @@ const CASCADE_TILES_PER_WORKER: usize = 32;
 /// Target tiles per worker for a terminal cross join.
 const TERMINAL_TILES_PER_WORKER: usize = 16;
 
-#[inline]
-pub(crate) fn is_keyless_cross_step(step: &StreamStep) -> bool {
-    matches!(
-        step,
-        StreamStep::HashJoinProbe {
-            table,
-            probe_keys,
-            ..
-        } if table.join_type == JoinType::Cross
-            || (table.join_type == JoinType::Inner && probe_keys.is_empty())
-    )
+fn is_keyless_cross_step(step: &StreamStep) -> bool {
+    matches!(step, StreamStep::Tile(program) if program.cross_fanout().is_some())
 }
 
 fn uses_credit_continuation(sink_kind: &PipelineSinkKind<'_>) -> bool {
@@ -178,29 +168,25 @@ impl<'a, 'b, 'ctx> CrossJoinFanout<'a, 'b, 'ctx> {
     /// single-driver probe path.
     pub(crate) fn try_probe_cross(
         &self,
-        table: &Arc<HashJoinTable>,
+        program: &TileProgram,
         probe_batch: &RowVector,
-        spec: &ProbeSpec<'_>,
         tail: &[StreamStep],
     ) -> exn::Result<bool, ExecError> {
         let active_in = probe_batch.active_rows();
-        let bn = table.build_batch.num_rows;
+        let Some((bn, chunk_limit, factor)) = program.cross_fanout() else {
+            return Ok(false);
+        };
         if active_in == 0 || bn == 0 {
             return Ok(false);
         }
         let Some(total_pairs) = active_in.checked_mul(bn) else {
             return Ok(false);
         };
-        let downstream_factor = tail.iter().fold(1usize, |acc, step| {
-            if let StreamStep::HashJoinProbe {
-                table: next_table,
-                probe_keys,
-                ..
-            } = step
-                && (next_table.join_type == JoinType::Cross
-                    || (next_table.join_type == JoinType::Inner && probe_keys.is_empty()))
+        let downstream_factor = tail.iter().fold(factor, |acc, step| {
+            if let StreamStep::Tile(p) = step
+                && let Some((rows, _, mult)) = p.cross_fanout()
             {
-                acc.saturating_mul(next_table.build_batch.num_rows.max(1))
+                acc.saturating_mul(rows).saturating_mul(mult)
             } else {
                 acc
             }
@@ -219,7 +205,6 @@ impl<'a, 'b, 'ctx> CrossJoinFanout<'a, 'b, 'ctx> {
             return Ok(false);
         }
 
-        let chunk_limit = spec.batch_size.max(1);
         let tile_pairs = if downstream_factor > 1 {
             (total_pairs / (workers * CASCADE_TILES_PER_WORKER)).clamp(1, chunk_limit)
         } else {
@@ -239,10 +224,10 @@ impl<'a, 'b, 'ctx> CrossJoinFanout<'a, 'b, 'ctx> {
         };
 
         self.ctx.config.fast_paths.record(FastPath::JoinCrossFanout);
-        table.metrics.add_rows_in(active_in as u64);
-        table.metrics.add_batches_in(1);
+        program.input_metrics().add_rows_in(active_in as u64);
+        program.input_metrics().add_batches_in(1);
 
-        if pipeline_limit_exhausted(tail) || self.sink_kind.branch_done() {
+        if program.exhausted() || pipeline_limit_exhausted(tail) || self.sink_kind.branch_done() {
             return Ok(true);
         }
 
@@ -287,7 +272,10 @@ impl<'a, 'b, 'ctx> CrossJoinFanout<'a, 'b, 'ctx> {
             },
             &|driver| {
                 self.ctx.check_cancelled()?;
-                if pipeline_limit_exhausted(tail) || self.sink_kind.branch_done() {
+                if program.exhausted()
+                    || pipeline_limit_exhausted(tail)
+                    || self.sink_kind.branch_done()
+                {
                     return Ok(false);
                 }
                 let tile = next_tile.fetch_add(1, Ordering::Relaxed);
@@ -296,19 +284,21 @@ impl<'a, 'b, 'ctx> CrossJoinFanout<'a, 'b, 'ctx> {
                 }
                 let pair_start = tile * tile_pairs;
                 let pair_end = (pair_start + tile_pairs).min(total_pairs);
-                table.probe_cross_range(
-                    &compact_probe,
-                    spec,
-                    pair_start..pair_end,
-                    || pipeline_limit_exhausted(tail) || self.sink_kind.branch_done(),
+                let first = pair_start / bn;
+                let rows = pair_end.div_ceil(bn) - first;
+                let base = first * bn;
+                program.feed(
+                    compact_probe.slice(first, rows),
+                    Some(pair_start - base..pair_end - base),
+                    &|| self.ctx.check_cancelled(),
                     |chunk| {
                         self.ctx.check_cancelled()?;
                         if pipeline_limit_exhausted(tail) || self.sink_kind.branch_done() {
-                            return Ok(());
+                            return Ok(ControlFlow::Break(()));
                         }
                         let out_bytes = track_flow_bytes.then(|| {
                             let b = chunk.decoded_bytes() as u64;
-                            table.metrics.add_output_bytes(b);
+                            program.metrics().add_output_bytes(b);
                             b
                         });
                         goose_ir::timeline::output(|| (chunk.active_rows(), None));
@@ -319,6 +309,13 @@ impl<'a, 'b, 'ctx> CrossJoinFanout<'a, 'b, 'ctx> {
                             &mut driver.scratches,
                             &mut driver.sink,
                             self.ctx,
+                        )?;
+                        Ok(
+                            if pipeline_limit_exhausted(tail) || self.sink_kind.branch_done() {
+                                ControlFlow::Break(())
+                            } else {
+                                ControlFlow::Continue(())
+                            },
                         )
                     },
                 )?;
