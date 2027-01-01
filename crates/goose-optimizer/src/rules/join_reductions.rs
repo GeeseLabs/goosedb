@@ -156,7 +156,11 @@ fn eliminate_outer_in(
 ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
     match &mut plan {
         LogicalPlan::Filter { input, predicate } => {
-            let mut child_req = required.clone();
+            let mut child_req = if predicate.contains_subquery() {
+                bound_schema_ids(&input.schema_ref())
+            } else {
+                required.clone()
+            };
             predicate.referenced_column_ids(&mut child_req);
             let (new_input, changed) =
                 eliminate_outer_in(input.take(), &child_req, scope, env, memo)?;
@@ -177,18 +181,12 @@ fn eliminate_outer_in(
             **input = new_input;
             Ok((plan, changed))
         }
-        LogicalPlan::Project {
-            input,
-            exprs,
-            schema,
-        } => {
+        LogicalPlan::Project { input, exprs, .. } => {
             let mut child_req = HashSet::new();
-            for (expr, field) in exprs.iter().zip(&schema.fields) {
-                if required.contains(&field.column_id())
-                    || !expr.intrinsic_properties().is_deterministic()
-                {
-                    expr.referenced_column_ids(&mut child_req);
-                }
+            if exprs.iter().any(Expr::contains_subquery) {
+                child_req = bound_schema_ids(&input.schema_ref());
+            } else {
+                add_expr_ids(&mut child_req, exprs.iter());
             }
             let (new_input, changed) =
                 eliminate_outer_in(input.take(), &child_req, scope, env, memo)?;
@@ -198,20 +196,18 @@ fn eliminate_outer_in(
         LogicalPlan::Aggregate {
             input,
             group_exprs,
-            grouping_sets,
             aggr_exprs,
-            schema,
             ..
         } => {
-            let key_count = goose_ir::plan::agg_key_count(group_exprs.len(), grouping_sets);
             let mut child_req = HashSet::new();
-            add_expr_ids(&mut child_req, group_exprs.iter());
-            for (agg, field) in aggr_exprs.iter().zip(schema.fields.iter().skip(key_count)) {
-                if required.contains(&field.column_id())
-                    || !agg.intrinsic_properties().is_deterministic()
-                {
-                    agg.referenced_column_ids(&mut child_req);
-                }
+            if group_exprs
+                .iter()
+                .chain(aggr_exprs.iter())
+                .any(Expr::contains_subquery)
+            {
+                child_req = bound_schema_ids(&input.schema_ref());
+            } else {
+                add_expr_ids(&mut child_req, group_exprs.iter().chain(aggr_exprs.iter()));
             }
             let (new_input, changed) =
                 eliminate_outer_in(input.take(), &child_req, scope, env, memo)?;
