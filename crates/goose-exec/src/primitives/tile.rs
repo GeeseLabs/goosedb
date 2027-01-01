@@ -23,6 +23,7 @@ mod materialize;
 mod probe;
 mod replay;
 mod runner;
+mod timing;
 pub(super) use runner::Reduction;
 pub(super) use runner::TileSink;
 pub(super) use runner::TileTrap;
@@ -81,12 +82,17 @@ struct TileBlock {
 /// The only values live across this connector are source row handles.
 /// Base columns are read on demand in the consumer's row domain.
 struct Compress {
+    consumer_step: usize,
     min_fill: usize,
     residuals: Box<[ResidualLoad]>,
     consumer: TileBlock,
 }
 
 pub struct TileProgram {
+    // Cold side tables. The ordinary interpreter only sees the original
+    // instruction stream, including coalesced Evaluate ranges.
+    profile: Option<Arc<timing::Origins>>,
+    lane_starts: Box<[usize]>,
     entry: TileBlock,
     output_cap: Option<usize>,
     number_slots: Vec<(usize, PhysReg)>,
@@ -303,7 +309,9 @@ impl TileProgram {
                 self.steps()[i + 1].profile_label().1.add_bytes_in(bytes);
             }
             if output == 0 || i + 1 == self.steps().len() {
-                metrics.add_wall_ns(wall_ns);
+                if self.profile.is_none() {
+                    metrics.add_wall_ns(wall_ns);
+                }
                 break;
             }
             input = output;

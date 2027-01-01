@@ -32,6 +32,7 @@ use super::expand::Expansion;
 use super::materialize::BatchMaterialize;
 use super::probe::ProbeInput;
 use super::source::sparse_selection;
+use super::timing::TileClock;
 use crate::engine::steps::StreamStep;
 use crate::error::ExecError;
 use crate::operators::hash_join::lookup::BoundProbe;
@@ -54,7 +55,7 @@ use crate::primitives::span::HostBatchView;
 
 /// A pending partial tile plus one complete input tile always fits. When
 /// dense input follows sparse input the tail must be drained first.
-struct CompressRing {
+pub(super) struct CompressRing {
     rows: [u32; 2 * TILE_LANES],
     len: usize,
 }
@@ -85,6 +86,9 @@ impl CompressRing {
             tile_len: n,
             active_mask: tile_mask_for_len(n),
         };
+        if run.clock.sampling {
+            run.clock.enter(edge.consumer_step);
+        }
         run.reload(edge, slice);
         run.drive(&edge.consumer.insts, slice, true, driver)?;
         self.rows.copy_within(n..self.len, 0);
@@ -151,6 +155,7 @@ pub(super) struct Dispatch<'a> {
 }
 
 pub(super) struct Morsel<'a> {
+    pub(super) clock: TileClock<'a>,
     pub plan: &'a TileProgram,
     pub bindings: &'a [Option<BoundProbe<'a>>],
     pub expansions: Vec<Option<Expansion<'a>>>,
@@ -214,11 +219,52 @@ impl Morsel<'_> {
     }
 
     #[inline]
-    pub(super) fn expressions(
+    pub(super) fn expressions<const SAMPLE: bool>(
         &mut self,
         range: std::ops::Range<usize>,
         tile: TileSlice<'_>,
     ) -> TileOutcome {
+        if SAMPLE && !range.is_empty() {
+            return self.sample_spans(range, tile);
+        }
+        self.eval_span(range, tile)
+    }
+
+    // Each step starts at a balanced mask stack. Sample at those boundaries
+    // and share the same interpreter body and register frame as ordinary
+    // tiles. A suspended connector or fault still ends the range immediately.
+    #[inline(never)]
+    fn sample_spans(&mut self, range: Range<usize>, mut tile: TileSlice<'_>) -> TileOutcome {
+        let mut start = range.start;
+        let mut step = self.plan.lane_step(start);
+        loop {
+            self.clock.enter(step);
+            let end = self
+                .plan
+                .lane_starts
+                .get(step + 1)
+                .copied()
+                .unwrap_or(range.end)
+                .min(range.end);
+            let out = self.eval_span(start..end, tile);
+            if end == range.end
+                || out.active_mask == 0
+                || out.error_mask != 0
+                || self.state.suspended
+            {
+                return out;
+            }
+            tile.active_mask = out.active_mask;
+            start = end;
+            step += 1;
+            while self.plan.lane_starts.get(step + 1) == Some(&start) {
+                step += 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn eval_span(&mut self, range: Range<usize>, tile: TileSlice<'_>) -> TileOutcome {
         let mut host = self.vecs.as_mut().map(|vecs| TileHostEnv {
             batch: self.input,
             vecs,
@@ -239,10 +285,18 @@ impl Morsel<'_> {
     }
 
     #[inline]
-    fn eval(&mut self, block: &[TileInst], mut tile: TileSlice<'_>, emit: bool) -> TileTrap {
+    fn eval<const SAMPLE: bool>(
+        &mut self,
+        block: &[TileInst],
+        mut tile: TileSlice<'_>,
+        emit: bool,
+    ) -> TileTrap {
         for (pc, inst) in block.iter().enumerate() {
             if tile.active_mask == 0 {
                 break;
+            }
+            if SAMPLE {
+                self.clock.enter(inst.step(self.plan));
             }
             match *inst {
                 TileInst::Evaluate { start: 0, .. } if self.dict.is_some() => {
@@ -258,9 +312,9 @@ impl Morsel<'_> {
                         && let Some(args) = &self.reduction
                         && args.start == end
                     {
-                        return self.terminal(start..args.end, tile);
+                        return self.terminal::<SAMPLE>(start..args.end, tile);
                     }
-                    let out = self.expressions(start..end, tile);
+                    let out = self.expressions::<SAMPLE>(start..end, tile);
                     if out.error_mask != 0 {
                         return TileTrap::SqlFault(out);
                     }
@@ -278,7 +332,7 @@ impl Morsel<'_> {
                     let binding = self.bindings.get(index).and_then(Option::as_ref);
                     let mut mask = plan.candidates(self.plan.steps(), binding, self.frame, tile);
                     if mask != 0 && !plan.residual.is_empty() {
-                        let out = self.expressions(
+                        let out = self.expressions::<SAMPLE>(
                             plan.residual.clone(),
                             TileSlice {
                                 active_mask: mask,
@@ -343,14 +397,18 @@ impl Morsel<'_> {
             && let Some(args) = &self.reduction
             && !args.is_empty()
         {
-            return self.terminal(args.clone(), tile);
+            return self.terminal::<SAMPLE>(args.clone(), tile);
         }
         TileTrap::Completed(tile.active_mask)
     }
 
     #[inline]
-    fn terminal(&mut self, range: Range<usize>, tile: TileSlice<'_>) -> TileTrap {
-        let out = self.expressions(range, tile);
+    fn terminal<const SAMPLE: bool>(
+        &mut self,
+        range: Range<usize>,
+        tile: TileSlice<'_>,
+    ) -> TileTrap {
+        let out = self.expressions::<SAMPLE>(range, tile);
         if out.error_mask == 0 {
             TileTrap::Completed(out.active_mask)
         } else {
@@ -384,6 +442,16 @@ impl Morsel<'_> {
         exn::bail!(fault.error_kind.into_exec_error())
     }
 
+    #[inline(never)]
+    fn eval_tile_sampled(
+        &mut self,
+        block: &[TileInst],
+        tile: TileSlice<'_>,
+        emit: bool,
+    ) -> TileTrap {
+        self.eval::<true>(block, tile, emit)
+    }
+
     #[inline]
     pub(super) fn drive(
         &mut self,
@@ -397,7 +465,11 @@ impl Morsel<'_> {
             .as_ref()
             .map(|_| goose_vector::eval_memory::held_bytes());
         self.state.suspended = false;
-        let trap = self.eval(block, tile, emit);
+        let trap = if self.clock.sampling {
+            self.eval_tile_sampled(block, tile, emit)
+        } else {
+            self.eval::<false>(block, tile, emit)
+        };
         let _release = TileEvalRelease(mark.map_or(0, |m| {
             goose_vector::eval_memory::held_bytes().saturating_sub(m)
         }));
@@ -448,6 +520,9 @@ impl Morsel<'_> {
         mut tile: TileSlice<'_>,
         driver: &mut Dispatch<'_>,
     ) -> exn::Result<(), ExecError> {
+        if self.clock.sampling {
+            self.clock.enter(self.plan.lane_starts.len() - 1);
+        }
         if self.reduction.is_some()
             && let TileSink::FixedCapAgg(sink) = &mut driver.sink
         {
@@ -506,7 +581,7 @@ impl Morsel<'_> {
             if self.plan.output_cap.is_some() && output.remaining() == 0 {
                 let full = self.output.take().expect("filled output");
                 if let Some(batch) = full.finish(self.input)? {
-                    match driver.forward(batch)? {
+                    match self.clock.outside(|| driver.forward(batch))? {
                         TileTrap::EarlyStop => break,
                         TileTrap::OutputBatchReady => {}
                         _ => unreachable!("batch forwarding"),
@@ -559,13 +634,25 @@ impl Morsel<'_> {
             if tile.base_idx.is_multiple_of(64 * TILE_LANES) {
                 (driver.check)()?;
             }
+            self.clock.begin();
             if tile.active_mask == 0 {
+                self.clock.end();
                 continue;
             }
             let mask = if ring.len == 0
                 && let Some(range) = &through
             {
-                self.drive(range, tile, true, driver)?
+                let step = plan
+                    .compress
+                    .as_ref()
+                    .expect("combined block")
+                    .consumer_step
+                    - 1;
+                let before = self.state.counts[step];
+                let mask = self.drive(range, tile, true, driver)?;
+                self.clock.bypass +=
+                    u64::from(!self.state.suspended && self.state.counts[step] > before);
+                mask
             } else {
                 self.drive(&plan.entry.insts, tile, plan.compress.is_none(), driver)?
             };
@@ -576,7 +663,11 @@ impl Morsel<'_> {
                     active_mask: mask,
                     ..tile
                 };
+                if self.clock.sampling {
+                    self.clock.enter(c.consumer_step);
+                }
                 if mask.count_ones() as usize >= min_fill {
+                    self.clock.bypass += 1;
                     let reload = ring.len != 0 || self.dict.is_some();
                     if ring.len != 0 {
                         ring.drain(self, c, driver)?;
@@ -586,12 +677,14 @@ impl Morsel<'_> {
                     }
                     self.drive(&c.consumer.insts, survivors, true, driver)?;
                 } else {
+                    self.clock.packed += 1;
                     ring.push(survivors);
                     if ring.len >= TILE_LANES {
                         ring.drain(self, c, driver)?;
                     }
                 }
             }
+            self.clock.end();
         }
         if !driver.stopped
             && let Some(c) = &plan.compress
@@ -691,7 +784,15 @@ impl TileProgram {
     ) -> exn::Result<Option<RowVector>, ExecError> {
         let program = &self.projection.program;
         let input = batch.active_rows();
-        let start = crate::pool::monotonic_ns(self.host.as_deref());
+        let start = self
+            .profile
+            .is_none()
+            .then(|| crate::pool::monotonic_ns(self.host.as_deref()));
+        let wall = || {
+            start.map_or(0, |t| {
+                crate::pool::monotonic_ns(self.host.as_deref()).saturating_sub(t)
+            })
+        };
         let mut counts = vec![0; self.steps().len()];
         let avg_bytes =
             crate::flow::is_active().then(|| (batch.decoded_bytes() / input.max(1)) as u64);
@@ -705,6 +806,7 @@ impl TileProgram {
             if !program.matches_input(&batch) {
                 return self.unbound(batch, driver, may_rebind);
             }
+            let clock = TileClock::new(self, 0);
             let cols = if simple {
                 self.projection
                     .assemble(batch.num_rows, &batch, None, vec![])?
@@ -716,13 +818,8 @@ impl TileProgram {
                 RowVector::new_with_rows(self.output_schema.clone(), cols, batch.num_rows)
                     .map_err(ExecError::from_vector)?;
             out.selection = batch.selection;
-            self.record(
-                input as u64,
-                &counts,
-                crate::pool::monotonic_ns(self.host.as_deref()).saturating_sub(start),
-                avg_bytes,
-                false,
-            );
+            clock.flush(input as u64);
+            self.record(input as u64, &counts, wall(), avg_bytes, false);
             return Ok(Some(out));
         }
         let selection = sparse_selection(batch.selection.as_ref(), batch.num_rows);
@@ -736,7 +833,7 @@ impl TileProgram {
         self.record(
             input as u64,
             &counts,
-            crate::pool::monotonic_ns(self.host.as_deref()).saturating_sub(start),
+            wall(),
             avg_bytes,
             driver.pairs.is_some(),
         );
@@ -782,6 +879,7 @@ impl TileProgram {
         driver: &mut Dispatch<'_>,
         counts: &mut Vec<u64>,
     ) -> exn::Result<Option<RowVector>, ExecError> {
+        let clock = TileClock::new(self, (view.active_len() as usize).div_ceil(TILE_LANES));
         let program = self.lanes();
         let dict = if let Some(col) = self.dict_prefix
             && let Vector::Dictionary(dict) = &batch.columns[col]
@@ -820,6 +918,7 @@ impl TileProgram {
         let bindings = ProbeInput::prepare(&mut inputs, self, batch.num_rows);
 
         let mut run = Morsel {
+            clock,
             plan: self,
             input: batch,
             view,
@@ -856,10 +955,12 @@ impl TileProgram {
         };
         run.execute(driver)?;
         *counts = run.state.counts;
-        match run.output {
+        let result = match run.output {
             Some(output) => output.finish(batch),
             None => Ok(None),
-        }
+        };
+        run.clock.flush(batch.active_rows() as u64);
+        result
     }
 
     /// A different batch representation can still run the upstream steps

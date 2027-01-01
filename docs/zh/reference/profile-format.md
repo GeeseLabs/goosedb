@@ -29,6 +29,12 @@ source: /reference/profile-format
 
 在一次执行中，`header.nodes[].plan_id` 按物理计划中的位置标识算子。即使多次扫描同一张表，每处扫描的 ID 也不同。可通过 `summary.operators[node_id].plan_id` 将估算值和实际行数对应起来。图中的节点仍通过字符串节点 ID 关联采样记录。工作节点上的本地 ID 只在该节点内有效。
 
+## 融合流水线
+
+融合算子的 `header.nodes[].pipeline` 和 `summary.operators[node_id].pipeline_id` 对应 `summary.pipelines` 中的数字 `id`。`operator_ids` 按执行顺序列出物理算子 ID。每条记录还包含指令块数、寄存器数、每个驱动的固定暂存字节数、输入行数、Tile 数，以及经过或跳过压紧的 Tile 数。
+
+`compute_wall_ns` 累计各驱动的实测时长，扣除向下游交付输出的耗时。有线程 CPU 时钟时，`compute_cpu_ns` 给出相应的 CPU 总耗时。循环每 64 个 Tile 采样一次算子间相对耗时，`sampled_fused_cpu_ns` 据此估算单个算子分摊的 CPU 时间。解读较短的查询时，可对照 `sampled_tiles` 和 `tiles`。没有测量值时相应字段会省略。
+
 ## 算子内存
 
 末行 `summary.operators` 以首行的字符串节点 ID 为键。`active_reserved_bytes` 记录采样时尚未释放的预留字节数，`peak_reserved_bytes` 记录该算子同时持有的最大预留字节数。共享缓冲区一直计入原算子，直到最后一个读者释放它。多个工作节点的副本取其中最大的峰值。不同算子可以在不同时刻达到峰值，直接相加无法得出查询峰值。

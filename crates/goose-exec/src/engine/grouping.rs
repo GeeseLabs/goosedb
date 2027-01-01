@@ -121,7 +121,7 @@ pub(crate) fn single_integer_inner_keys(
 }
 
 pub(crate) enum GroupingOutput<'plan> {
-    Complete(BatchStream, ExecutionProfileNode),
+    Complete(BatchStream, Box<ExecutionProfileNode>),
     Pipeline(PipelineSource<'plan>, Vec<StreamStep>),
 }
 
@@ -164,7 +164,7 @@ fn execute_grouping_with_dict_sink(
             ..execute::GroupingOptions::default()
         },
     )? {
-        GroupingOutput::Complete(rows, profile) => Ok((rows, profile, ())),
+        GroupingOutput::Complete(rows, profile) => Ok((rows, *profile, ())),
         GroupingOutput::Pipeline(source, steps) => {
             let result =
                 run_decomposed_pipeline(source, steps, false, PipelineSinkKind::Collect, ctx)?;

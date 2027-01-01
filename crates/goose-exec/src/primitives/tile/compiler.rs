@@ -194,8 +194,10 @@ impl TileCompiler {
             }
         }
         program.steps = steps.into();
+        program.bind_profile(None);
         for (_, suffix) in &mut program.tails {
             suffix.steps = program.steps.clone();
+            suffix.profile = program.profile.clone();
         }
         Ok(Box::new(program))
     }
@@ -207,6 +209,7 @@ impl TileCompiler {
         let mut bound = Self::lower(input, plan.steps(), plan.host.clone())?;
         bound.steps = plan.steps.clone();
         bound.first = plan.first;
+        bound.profile = plan.profile.clone();
         Some(bound)
     }
 
@@ -227,6 +230,7 @@ impl TileCompiler {
     ) -> Option<Box<TileProgram>> {
         let mut program = Self::lower_inner(input, &steps[start..], host, Some(binding))?;
         program.steps = steps.split_off(start).into();
+        program.bind_profile(Some(binding.metrics()));
         Some(Box::new(program))
     }
 
@@ -244,6 +248,8 @@ impl TileCompiler {
         let mut block = TileBlock::default();
         let mut prefix = None;
         let mut cut = None;
+        let mut consumer_step = 0;
+        let mut lane_starts = Vec::with_capacity(steps.len() + 1);
         let mut threshold = 0.0_f64;
         let mut dict_prefix = None;
         let mut external = Vec::new();
@@ -255,6 +261,7 @@ impl TileCompiler {
 
         for (step, op) in steps.iter().enumerate() {
             let start = lowerer.insts_len();
+            lane_starts.push(start);
             let mut count = false;
             match op {
                 StreamStep::UniqueGroup { agg, .. } => {
@@ -395,6 +402,7 @@ impl TileCompiler {
                         // values belong to the previous lane domain.
                         lowerer.reset_loads(true);
                         cut = Some(start);
+                        consumer_step = step;
                         prefix = Some(std::mem::take(&mut block));
                     }
                     let bound = op.compiled_program(&schema)?;
@@ -431,6 +439,7 @@ impl TileCompiler {
             }
         }
         if let Some(binding) = sink.as_deref_mut() {
+            lane_starts.push(lowerer.insts_len());
             binding.lower(&mut lowerer, &schema, steps)?;
             external.extend(binding.registers().map(|r| (lowerer.insts_len(), *r)));
         }
@@ -503,6 +512,7 @@ impl TileCompiler {
             Some(entry) if !block.insts.is_empty() => (
                 entry,
                 Some(Compress {
+                    consumer_step,
                     min_fill: 32,
                     residuals: allocation.residuals.into_boxed_slice(),
                     consumer: block,
@@ -512,6 +522,8 @@ impl TileCompiler {
             None => (block, None),
         };
         Some(TileProgram {
+            profile: None,
+            lane_starts: lane_starts.into_boxed_slice(),
             entry,
             number_slots,
             output_cap: probes

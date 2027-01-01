@@ -18,6 +18,7 @@
 pub(crate) mod analysis_tree;
 pub(crate) mod cardinality;
 pub mod flow;
+pub(crate) mod pipeline;
 pub(crate) mod position;
 pub mod shuffle;
 pub mod tails;
@@ -33,6 +34,8 @@ pub use cardinality::CardinalitySummary;
 use goose_ir::PlanId;
 use goose_ir::display::ExplainFormat;
 use goose_ir::display::ExplainNode;
+pub use pipeline::PipelineId;
+pub use pipeline::PipelineProfile;
 
 /// Aggregate source-read samples and scheduling time for a local scan.
 /// CPU and wall durations cover exactly the intervals with two usable CPU readings.
@@ -173,6 +176,7 @@ pub(crate) struct OperatorSpan {
 pub struct OperatorMetrics {
     pub(crate) join_id: u64,
     plan_id: std::sync::OnceLock<PlanId>,
+    pipeline: std::sync::OnceLock<Arc<pipeline::PipelineCounters>>,
     profile_id: std::sync::OnceLock<u64>,
     flow_op: AtomicU32,
     scan_timing: parking_lot::Mutex<ScanTiming>,
@@ -347,6 +351,9 @@ impl OperatorMetrics {
     pub fn snapshot(&self) -> MetricsSnapshot {
         MetricsSnapshot {
             plan_id: self.plan_id(),
+            pipeline: self.pipeline.get().map(|c| c.snapshot()),
+            pipeline_id: None,
+            sampled_fused_cpu_ns: None,
             output_schedule: None,
             incomplete_local_cost: false,
             local_operator_ids: self.profile_id.get().copied().into_iter().collect(),
@@ -455,6 +462,11 @@ pub struct MetricsSnapshot {
     /// Occurrence in the physical plan. Extra execution work such as a
     /// delivery buffer has no relational identity of its own.
     pub plan_id: Option<PlanId>,
+    /// Present only on the terminal operator during transport.
+    #[doc(hidden)]
+    pub pipeline: Option<Box<PipelineProfile>>,
+    pub pipeline_id: Option<PipelineId>,
+    pub sampled_fused_cpu_ns: Option<u64>,
     pub output_schedule: Option<Box<OutputSchedule>>,
     /// Locally observed physical instances contributing to this execution node.
     #[rkyv(with = rkyv::with::Skip)]
@@ -504,6 +516,12 @@ impl MetricsSnapshot {
                     && (m.rows_in != 0 || m.rows_out != 0 || m.wall_time_ns != 0))
         }
         self.plan_id = self.plan_id.or(other.plan_id);
+        if let Some(profile) = &other.pipeline {
+            match &mut self.pipeline {
+                Some(own) => own.merge_from(profile),
+                None => self.pipeline = Some(profile.clone()),
+            }
+        }
         self.incomplete_local_cost = missing_cost(self) || missing_cost(other);
         for id in &other.local_operator_ids {
             if !self.local_operator_ids.contains(id) {
@@ -775,6 +793,7 @@ pub struct SpeculationCounters {
 
 #[derive(Debug, Clone, Default)]
 pub struct ExecutionProfile {
+    pub pipelines: Vec<PipelineProfile>,
     /// None if the query did not request a distributed shuffle profile.
     pub shuffle: Option<shuffle::ShuffleProfile>,
     pub task_tails: Option<tails::TaskTails>,
@@ -812,6 +831,12 @@ impl ExecutionProfile {
             if let Some(id) = node.metrics.plan_id {
                 let raw = base.saturating_add(id.as_u32() - start);
                 node.metrics.plan_id = Some(PlanId::new(raw));
+                if let Some(profile) = &mut node.metrics.pipeline {
+                    for member in &mut profile.operator_ids {
+                        *member =
+                            PlanId::new(member.as_u32().saturating_sub(start).saturating_add(base));
+                    }
+                }
                 *end = (*end).max(raw.saturating_add(1));
             }
             for child in &mut node.children {
@@ -827,6 +852,7 @@ impl ExecutionProfile {
         for (_, root) in stages {
             rebase(root, first(root).unwrap_or_default(), next, &mut next);
         }
+        self.collect_pipelines();
     }
 
     /// Look up one physical operator without depending on the shape of the
@@ -887,6 +913,7 @@ impl ExecutionProfile {
                 ));
             });
         }
+        self.write_pipelines(&mut out);
         self.format_sink(&mut out);
         out
     }
@@ -923,7 +950,18 @@ impl ExecutionProfile {
         result.metric("rows_out", m.rows_out);
         result.metric("batches_in", m.batches_in);
         result.metric("batches_out", m.batches_out);
-        result.metric("wall_ms", format!("{:.3}", m.wall_time_ns as f64 / 1e6));
+        if let Some(id) = m.plan_id {
+            result.metric("plan_id", id);
+        }
+        if let Some(id) = m.pipeline_id {
+            result.metric("pipeline_id", id.0);
+        }
+        if let Some(ns) = m.sampled_fused_cpu_ns {
+            result.metric("sampled_fused_cpu_ms", format!("{:.3}", ns as f64 / 1e6));
+        }
+        if m.wall_time_ns != 0 || m.pipeline_id.is_none() {
+            result.metric("wall_ms", format!("{:.3}", m.wall_time_ns as f64 / 1e6));
+        }
         if m.scan_timing.recorded() {
             for (key, value) in m.scan_timing.fields() {
                 result.metric(key, value);

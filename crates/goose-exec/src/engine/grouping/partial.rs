@@ -522,7 +522,7 @@ pub(crate) fn try_execute_partial_for_shuffle(
             profile.metrics.output_schedule = Some(Box::new(
                 crate::engine::pipeline::output::drain(&rows, ordered, stream, ctx)?,
             ));
-            Ok(Some(profile))
+            Ok(Some(*profile))
         }
     }
 }

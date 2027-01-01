@@ -28,6 +28,12 @@ description: Specification for the goose-profile-v1 (.gprof.jsonl) NDJSON execut
 
 Within one execution, `header.nodes[].plan_id` identifies a physical operator by its position in the plan. A repeated scan of the same table has a distinct ID for each occurrence. Match it to `summary.operators[node_id].plan_id` to compare estimates with observed rows. The string node ID still joins the diagram with ticks. Worker-local IDs are scoped to a single worker.
 
+## Fused pipelines
+
+For fused operators, `header.nodes[].pipeline` and `summary.operators[node_id].pipeline_id` select a record in `summary.pipelines` by its numeric `id`. Each record lists `operator_ids` in execution order using physical plan IDs. It also reports block and register counts, fixed scratch bytes per driver, input rows, tiles and the number of tiles that used or bypassed packing.
+
+`compute_wall_ns` sums the drivers’ measured intervals, excluding time spent delivering output downstream. With a thread CPU clock, `compute_cpu_ns` gives the corresponding CPU total. Every 64th tile contributes relative timings for the operators in that loop. `sampled_fused_cpu_ns` estimates an operator’s share of the measured total based on these samples. Compare `sampled_tiles` with `tiles` when interpreting short runs. Missing measurements are omitted.
+
 ## Operator memory
 
 The final record stores per-operator metrics in `summary.operators`, keyed by the string node ID from the header. `active_reserved_bytes` counts outstanding reservations at snapshot time. `peak_reserved_bytes` is the high-water mark of bytes charged concurrently to that operator. A shared buffer remains charged to its original owner until the last reader releases it. Worker replicas report their largest peak. Peaks can occur at different times, so adding them does not give a query peak.

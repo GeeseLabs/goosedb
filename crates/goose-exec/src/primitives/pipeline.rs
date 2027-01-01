@@ -109,6 +109,10 @@ pub(super) struct FixedCapAggBinding<'a> {
 }
 
 impl FixedCapAggBinding<'_> {
+    pub(super) fn metrics(&self) -> &crate::metrics::OperatorMetrics {
+        &self.exec.metrics
+    }
+
     pub(super) fn lower(
         &mut self,
         lowerer: &mut LaneLowerer,

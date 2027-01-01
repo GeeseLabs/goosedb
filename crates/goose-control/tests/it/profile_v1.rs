@@ -33,6 +33,16 @@ use crate::common::TestHttpServer;
 #[test]
 fn profile_v1_ndjson_roundtrip_and_forward_compat() {
     let root = ProfileNodeDto {
+        pipelines: vec![goose_control::history::PipelineDto {
+            id: 2,
+            operator_ids: vec![8],
+            compute_cpu_ns: Some(123456),
+            input_rows: 1000,
+            tiles: 16,
+            sampled_tiles: 1,
+            driver_scratch_bytes: 4096,
+            ..Default::default()
+        }],
         query_timing_ns: Some(QueryTimingDto {
             planning_ns: 100,
             open_job_ns: 200,
@@ -49,6 +59,8 @@ fn profile_v1_ndjson_roundtrip_and_forward_compat() {
         metrics: MetricsDto {
             wall_time_ms: 12.5,
             plan_id: Some(8),
+            pipeline_id: Some(2),
+            sampled_fused_cpu_ns: Some(123456),
             active_reserved_bytes: 512,
             peak_reserved_bytes: 32768,
             spilled_bytes: 1234,
@@ -58,6 +70,7 @@ fn profile_v1_ndjson_roundtrip_and_forward_compat() {
             ..Default::default()
         },
         children: vec![ProfileNodeDto {
+            pipelines: vec![],
             query_timing_ns: None,
             stage_memory: Vec::new(),
             omitted_stage_memory_count: 0,
@@ -78,6 +91,7 @@ fn profile_v1_ndjson_roundtrip_and_forward_compat() {
     assert_eq!(nodes.len(), 2);
     assert_eq!(nodes[0].id, "op_0");
     assert_eq!(nodes[0].plan_id, Some(8));
+    assert_eq!(nodes[0].pipeline, Some(2));
     assert_eq!(nodes[0].kind, "HashAgg");
     assert_eq!(nodes[0].children, vec!["op_1"]);
     assert_eq!(nodes[1].id, "op_1");
@@ -150,6 +164,7 @@ fn profile_v1_ndjson_roundtrip_and_forward_compat() {
             query_timing_ns: root.query_timing_ns,
             operators,
             shuffle: None,
+            pipelines: root.pipelines.clone(),
             stage_memory: Vec::new(),
             omitted_stage_memory_count: 0,
             memory_summary: None,
@@ -184,6 +199,10 @@ fn profile_v1_ndjson_roundtrip_and_forward_compat() {
     assert_eq!(rebuilt.children.len(), 1);
     assert_eq!(rebuilt.children[0].metrics.bytes_scanned, 65536);
     assert_eq!(rebuilt.metrics.plan_id, Some(8));
+    assert_eq!(rebuilt.pipelines, root.pipelines);
+    assert!(rebuilt.children[0].pipelines.is_empty());
+    assert_eq!(rebuilt.metrics.pipeline_id, Some(2));
+    assert_eq!(rebuilt.metrics.sampled_fused_cpu_ns, Some(123456));
     assert_eq!(rebuilt.metrics.active_reserved_bytes, 512);
     assert_eq!(rebuilt.metrics.peak_reserved_bytes, 32768);
     assert_eq!(rebuilt.metrics.spilled_bytes, 1234);

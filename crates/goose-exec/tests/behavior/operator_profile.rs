@@ -143,6 +143,65 @@ fn profile_owns_the_build_groups_scan_and_sort_scratch_across_drivers() {
             rows_by_id,
             [if top { 5 } else { 73 }, 73, 130944, 130944, 131073, 1024]
         );
+        let join_id = goose_ir::PlanId::new(2);
+        let filter_id = goose_ir::PlanId::new(3);
+        let pipeline = profile
+            .pipelines
+            .iter()
+            .find(|p| p.operator_ids.contains(&join_id))
+            .unwrap();
+        assert!(
+            pipeline.operator_ids.starts_with(&[filter_id, join_id]),
+            "{pipeline:?}"
+        );
+        assert_eq!(pipeline.input_rows, 131_073);
+        assert!(pipeline.num_blocks >= 1);
+        assert!(pipeline.num_phys_regs > 0);
+        assert!(pipeline.driver_scratch_bytes >= usize::from(pipeline.num_phys_regs) * 64 * 8);
+        assert!(pipeline.compute_wall_ns > 0);
+        assert!(pipeline.sampled_tiles > 0);
+        assert_eq!(pipeline.sampled_tiles, pipeline.tiles.div_ceil(64));
+        let mut sampled = 0;
+        for &id in &pipeline.operator_ids {
+            let m = &profile.operator(id).unwrap().metrics;
+            assert_eq!(m.pipeline_id, Some(pipeline.id));
+            sampled += m.sampled_fused_cpu_ns.unwrap_or_default();
+        }
+        if pipeline.compute_cpu_ns != 0 {
+            assert_eq!(sampled, pipeline.compute_cpu_ns);
+        }
+        let text = goose_exec::CardinalityProfile::default().format_tree(&profile, false);
+        assert!(
+            text.contains("Pipeline ") && text.contains("sampled fused CPU"),
+            "{text}"
+        );
+        // Reuse the stage twice. Worker-local IDs and CPU weights must
+        // follow the new occurrence, even with an empty peer.
+        let mut remote = goose_exec::ExecutionProfile {
+            exchange_profiles: HashMap::from([(2, root.clone()), (3, root.clone())]),
+            ..Default::default()
+        };
+        let terminal = *pipeline.operator_ids.last().unwrap();
+        let snapshot = profile.operator(terminal).unwrap().metrics.clone();
+        let mut merged = snapshot.clone();
+        let empty = goose_exec::metrics::MetricsSnapshot {
+            pipeline: Some(Box::default()),
+            ..Default::default()
+        };
+        merged.merge_from(&empty);
+        assert_eq!(
+            merged.pipeline.as_ref().unwrap().cpu_observed,
+            pipeline.cpu_observed
+        );
+        remote.index_exchange_profiles();
+        remote.index_exchange_profiles();
+        assert_eq!(remote.pipelines.len(), 2 * profile.pipelines.len());
+        for segment in &remote.pipelines {
+            for &id in &segment.operator_ids {
+                let op = remote.operator(id).unwrap();
+                assert_eq!(op.metrics.pipeline_id, Some(segment.id));
+            }
+        }
         // A VALUES source may also own its materialized build input.
         let charged = root.sum_metric(|n| u64::from(n.metrics.peak_reserved_bytes != 0)) as usize;
         let compact = profile.format_tree();

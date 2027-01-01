@@ -409,6 +409,7 @@ fn operator_report_and_empty_svg_always_have_positive_height_and_escaped_xml() {
     //    and non-finite / zero durations.
     let profile_tree = ProfileNodeDto {
         query_timing_ns: None,
+        pipelines: Vec::new(),
         stage_memory: Vec::new(),
         omitted_stage_memory_count: 0,
         shuffle: None,
@@ -424,6 +425,7 @@ fn operator_report_and_empty_svg_always_have_positive_height_and_escaped_xml() {
         children: vec![
             ProfileNodeDto {
                 query_timing_ns: None,
+                pipelines: Vec::new(),
                 stage_memory: Vec::new(),
                 omitted_stage_memory_count: 0,
                 shuffle: None,
@@ -440,6 +442,7 @@ fn operator_report_and_empty_svg_always_have_positive_height_and_escaped_xml() {
             },
             ProfileNodeDto {
                 query_timing_ns: None,
+                pipelines: Vec::new(),
                 stage_memory: Vec::new(),
                 omitted_stage_memory_count: 0,
                 shuffle: None,
