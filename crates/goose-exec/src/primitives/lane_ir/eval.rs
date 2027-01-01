@@ -278,7 +278,6 @@ pub(crate) unsafe fn eval_tile_masked_with_host(
             slice,
             regs,
             host,
-            |_| {},
         )
     }
 }
@@ -292,7 +291,7 @@ pub(in crate::primitives) unsafe fn eval_range(
     program: &LaneProgram,
     view: &HostBatchView,
     state: &mut TileState<'_>,
-    (range, trace): (std::ops::Range<usize>, impl FnMut(usize)),
+    range: std::ops::Range<usize>,
     slice: TileSlice<'_>,
     regs: &mut TileRegisterFile,
     host: Option<&mut TileHostEnv<'_>>,
@@ -312,7 +311,6 @@ pub(in crate::primitives) unsafe fn eval_range(
             slice,
             regs,
             host,
-            trace,
         )
     }
 }
@@ -324,7 +322,6 @@ unsafe fn eval_tile_inner<const PIPELINE: bool>(
     slice: TileSlice<'_>,
     regs: &mut TileRegisterFile,
     mut host: Option<&mut TileHostEnv<'_>>,
-    mut trace: impl FnMut(usize),
 ) -> TileOutcome {
     let TileEvalInput {
         state,
@@ -381,7 +378,6 @@ unsafe fn eval_tile_inner<const PIPELINE: bool>(
     let insts = &program.insts[start..inst_limit.min(program.insts.len())];
     for (offset, inst) in insts.iter().enumerate() {
         let pc = start + offset;
-        trace(pc);
         match *inst {
             LaneInst::GatherTuple {
                 dst,

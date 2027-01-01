@@ -224,6 +224,47 @@ impl Morsel<'_> {
         range: std::ops::Range<usize>,
         tile: TileSlice<'_>,
     ) -> TileOutcome {
+        if SAMPLE && !range.is_empty() {
+            return self.sample_spans(range, tile);
+        }
+        self.eval_span(range, tile)
+    }
+
+    // Each step starts at a balanced mask stack. Sample at those boundaries
+    // and share the same interpreter body and register frame as ordinary
+    // tiles. A suspended connector or fault still ends the range immediately.
+    #[inline(never)]
+    fn sample_spans(&mut self, range: Range<usize>, mut tile: TileSlice<'_>) -> TileOutcome {
+        let mut start = range.start;
+        let mut step = self.plan.lane_step(start);
+        loop {
+            self.clock.enter(step);
+            let end = self
+                .plan
+                .lane_starts
+                .get(step + 1)
+                .copied()
+                .unwrap_or(range.end)
+                .min(range.end);
+            let out = self.eval_span(start..end, tile);
+            if end == range.end
+                || out.active_mask == 0
+                || out.error_mask != 0
+                || self.state.suspended
+            {
+                return out;
+            }
+            tile.active_mask = out.active_mask;
+            start = end;
+            step += 1;
+            while self.plan.lane_starts.get(step + 1) == Some(&start) {
+                step += 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn eval_span(&mut self, range: Range<usize>, tile: TileSlice<'_>) -> TileOutcome {
         let mut host = self.vecs.as_mut().map(|vecs| TileHostEnv {
             batch: self.input,
             vecs,
@@ -235,11 +276,7 @@ impl Morsel<'_> {
                 &self.plan.projection.program,
                 self.view,
                 &mut self.state,
-                (range, |pc| {
-                    if SAMPLE {
-                        self.clock.lane(pc);
-                    }
-                }),
+                range,
                 tile,
                 self.frame,
                 host.as_mut(),

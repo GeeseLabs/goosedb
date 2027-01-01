@@ -108,7 +108,7 @@ impl TileProgram {
         }));
     }
 
-    fn lane_step(&self, pc: usize) -> usize {
+    pub(super) fn lane_step(&self, pc: usize) -> usize {
         self.lane_starts
             .partition_point(|&start| start <= pc)
             .saturating_sub(1)
@@ -198,11 +198,6 @@ impl<'a> TileClock<'a> {
         self.sampling = (self.sequence + self.tiles) & 63 == 0 && self.plan.profile.is_some();
         self.tiles += 1;
         self.sampled += u64::from(self.sampling);
-    }
-
-    #[inline]
-    pub(super) fn lane(&mut self, pc: usize) {
-        self.enter(self.plan.lane_step(pc));
     }
 
     pub(super) fn enter(&mut self, step: usize) {

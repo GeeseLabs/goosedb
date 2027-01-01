@@ -54,6 +54,26 @@ fn sql_optimizer_plans() {
     }
 }
 
+// Pipeline summaries also appear as a multiline attribute in JSON. Keep
+// the dash for unmeasured fused operators distinct from a measured zero.
+fn normalize_durations(mut text: String) -> String {
+    for label in ["elapsed ", " wall "] {
+        let mut offset = 0;
+        while let Some(index) = text[offset..].find(label) {
+            let start = offset + index + label.len();
+            if text[start..].starts_with('—') {
+                offset = start + "—".len();
+                continue;
+            }
+            let end = start + text[start..].find(" ms").unwrap();
+            assert!(text[start..end].parse::<f64>().unwrap() >= 0.0);
+            text.replace_range(start..end, "<time>");
+            offset = start + "<time>".len();
+        }
+    }
+    text
+}
+
 #[test]
 fn explain_analyze_tree() {
     // Keep the sort's peak reservation independent of the host's memory limit.
@@ -66,20 +86,7 @@ fn explain_analyze_tree() {
     else {
         panic!("expected an execution tree")
     };
-    let lines = tree
-        .lines()
-        .map(|line| {
-            for label in ["elapsed ", "operator wall "] {
-                if let Some((prefix, tail)) = line.split_once(label) {
-                    let (time, rest) = tail.split_once(" ms").unwrap();
-                    assert!(time.parse::<f64>().unwrap() >= 0.0);
-                    return format!("{prefix}{label}<time> ms{rest}");
-                }
-            }
-            line.to_owned()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let lines = normalize_durations(tree.lines().collect::<Vec<_>>().join("\n"));
     let rendered = format!("== SQL ==\n{sql}\n\n{lines}");
     insta::with_settings!({ snapshot_path => "../../../../tests/optimizer/analyze", prepend_module_to_snapshot => false, omit_expression => true }, {
         insta::assert_snapshot!("values", rendered);
@@ -253,7 +260,7 @@ SELECT k FROM x UNION ALL SELECT k FROM x";
             }
         }
         // One line per node keeps the ordered JSON readable in snapshot diffs.
-        let json = json.replace(r#"{"operator":"#, "\n{\"operator\":");
+        let json = normalize_durations(json).replace(r#"{"operator":"#, "\n{\"operator\":");
         format!("{sql}\n{json}")
     };
     insta::assert_snapshot!(snapshot("", join), @r#"
@@ -286,14 +293,14 @@ SELECT k FROM x UNION ALL SELECT k FROM x";
     JOIN (VALUES (1), (2)) b(y) ON a.x = b.y
     JOIN (VALUES (1), (2)) c(z) ON b.y = c.z
 
-    {"operator":"Execution Profile","attributes":{},"metrics":{"elapsed_ms":"<time>","peak_reserved_bytes":"<bytes>","spilled_bytes":"0","bound_violations":"0","max_q_error":"1","matched":"2","operators":"8","zero_actual":"0","output_rows":"2"},"children":[
-    {"operator":"HashJoinExec (Inner)","attributes":{"id":"0","plan_id":"0","detail":"y = z"},"metrics":{"rows_in":"4","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0","estimated":"2","actual":"2","q_error":"1","basis":"model with defaults"},"children":[
-    {"operator":"HashJoinExec (Inner)","attributes":{"id":"1","plan_id":"1","detail":"x = y"},"metrics":{"rows_in":"4","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0","estimated":"2","actual":"2","q_error":"1","basis":"model with defaults"},"children":[
-    {"operator":"ProjectExec","attributes":{"id":"2","plan_id":"2"},"metrics":{"rows_in":"2","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0"},"children":[
+    {"operator":"Execution Profile","attributes":{"pipelines":"Pipeline 0   operators 2 → 1 → 0   blocks 1   registers 4   scratch 2760 B/driver\n    input 2   CPU —   wall <time> ms   sampled 1/1 tiles   compress bypass 0   packed 0\nPipeline 1   operators 4   blocks 1   registers 0   scratch 648 B/driver\n    input 2   CPU —   wall <time> ms   sampled 0/0 tiles   compress bypass 0   packed 0\nPipeline 2   operators 6   blocks 1   registers 0   scratch 648 B/driver\n    input 2   CPU —   wall <time> ms   sampled 0/0 tiles   compress bypass 0   packed 0\n"},"metrics":{"elapsed_ms":"<time>","peak_reserved_bytes":"<bytes>","spilled_bytes":"0","bound_violations":"0","max_q_error":"1","matched":"2","operators":"8","zero_actual":"0","output_rows":"2"},"children":[
+    {"operator":"HashJoinExec (Inner)","attributes":{"id":"0","plan_id":"0","pipeline_id":"0","detail":"y = z"},"metrics":{"rows_in":"4","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0","estimated":"2","actual":"2","q_error":"1","basis":"model with defaults"},"children":[
+    {"operator":"HashJoinExec (Inner)","attributes":{"id":"1","plan_id":"1","pipeline_id":"0","detail":"x = y"},"metrics":{"rows_in":"4","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0","estimated":"2","actual":"2","q_error":"1","basis":"model with defaults"},"children":[
+    {"operator":"ProjectExec","attributes":{"id":"2","plan_id":"2","pipeline_id":"0"},"metrics":{"rows_in":"2","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","spilled_bytes":"0","spill_files":"0"},"children":[
     {"operator":"ValuesExec","attributes":{"id":"3","plan_id":"3"},"metrics":{"rows_in":"0","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0","planned_bytes":"0","morsels":"1"},"children":[]}]},
-    {"operator":"ProjectExec","attributes":{"id":"4","plan_id":"4"},"metrics":{"rows_in":"2","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0"},"children":[
+    {"operator":"ProjectExec","attributes":{"id":"4","plan_id":"4","pipeline_id":"1"},"metrics":{"rows_in":"2","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","spilled_bytes":"0","spill_files":"0"},"children":[
     {"operator":"ValuesExec","attributes":{"id":"5","plan_id":"5"},"metrics":{"rows_in":"0","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0","planned_bytes":"0","morsels":"1"},"children":[]}]}]},
-    {"operator":"ProjectExec","attributes":{"id":"6","plan_id":"6"},"metrics":{"rows_in":"2","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0"},"children":[
+    {"operator":"ProjectExec","attributes":{"id":"6","plan_id":"6","pipeline_id":"2"},"metrics":{"rows_in":"2","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","spilled_bytes":"0","spill_files":"0"},"children":[
     {"operator":"ValuesExec","attributes":{"id":"7","plan_id":"7"},"metrics":{"rows_in":"0","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0","planned_bytes":"0","morsels":"1"},"children":[]}]}]}]}
     "#);
     insta::assert_snapshot!(snapshot("", cte), @r#"
@@ -324,10 +331,10 @@ SELECT k FROM x UNION ALL SELECT k FROM x";
     EXPLAIN ANALYZE FORMAT JSON WITH x(k) AS MATERIALIZED (VALUES (1), (2))
     SELECT k FROM x UNION ALL SELECT k FROM x
 
-    {"operator":"Execution Profile","attributes":{},"metrics":{"elapsed_ms":"<time>","peak_reserved_bytes":"<bytes>","spilled_bytes":"0","bound_violations":"0","max_q_error":"1","matched":"3","operators":"5","zero_actual":"0","output_rows":"4"},"children":[
+    {"operator":"Execution Profile","attributes":{"pipelines":"Pipeline 0   operators 1   blocks 1   registers 0   scratch 648 B/driver\n    input 2   CPU —   wall <time> ms   sampled 0/0 tiles   compress bypass 0   packed 0\n"},"metrics":{"elapsed_ms":"<time>","peak_reserved_bytes":"<bytes>","spilled_bytes":"0","bound_violations":"0","max_q_error":"1","matched":"3","operators":"5","zero_actual":"0","output_rows":"4"},"children":[
     {"operator":"UnionExec","attributes":{"id":"3","plan_id":"3"},"metrics":{"rows_in":"0","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"4","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0","estimated":"4","actual":"4","q_error":"1","basis":"model"},"children":[
     {"operator":"MaterializeCte","attributes":{"cte":"1","id":"4","plan_id":"4"},"metrics":{"rows_in":"2","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0"},"children":[
-    {"operator":"ProjectExec","attributes":{"id":"1","plan_id":"1"},"metrics":{"rows_in":"2","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0","estimated":"2","actual":"2","q_error":"1","basis":"exact","bound":"2","within_bound":"true"},"children":[
+    {"operator":"ProjectExec","attributes":{"id":"1","plan_id":"1","pipeline_id":"0"},"metrics":{"rows_in":"2","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","spilled_bytes":"0","spill_files":"0","estimated":"2","actual":"2","q_error":"1","basis":"exact","bound":"2","within_bound":"true"},"children":[
     {"operator":"ValuesExec","attributes":{"id":"2","plan_id":"2"},"metrics":{"rows_in":"0","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0","planned_bytes":"0","morsels":"1","estimated":"2","actual":"2","q_error":"1","basis":"exact","bound":"2","within_bound":"true"},"children":[]}]}]},
     {"operator":"CteScan","attributes":{"cte":"1","id":"5","plan_id":"5"},"metrics":{"rows_in":"0","active_reserved_bytes":"<bytes>","peak_reserved_bytes":"<bytes>","rows_out":"2","wall_ms":"<time>","spilled_bytes":"0","spill_files":"0"},"children":[]}]}]}
     "#);

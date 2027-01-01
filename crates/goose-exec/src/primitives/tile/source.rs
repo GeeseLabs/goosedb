@@ -95,7 +95,7 @@ pub(in crate::primitives) fn visit_masks(
                     program,
                     view,
                     &mut state,
-                    (0..program.insts.len(), |_| {}),
+                    0..program.insts.len(),
                     tile,
                     frame,
                     host.as_mut(),
