@@ -124,6 +124,10 @@ impl TileProgram {
         })
     }
 
+    pub(crate) fn has_hash_probe(&self) -> bool {
+        !self.tables.is_empty()
+    }
+
     pub(crate) fn input_metrics(&self) -> &OperatorMetrics {
         self.steps()[0].profile_label().1
     }

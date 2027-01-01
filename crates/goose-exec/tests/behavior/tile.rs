@@ -387,3 +387,58 @@ fn chained_probe_reads_build_keys_and_payloads_only_on_surviving_lanes() {
         assert_eq!(pool.reserved_bytes(), 0);
     }
 }
+
+#[test]
+fn single_match_probe_respects_batch_size_for_oversized_values() {
+    use goose_ir::JoinType;
+    let probe = Schema::from_fields([Field::non_null("fk", DataType::Int64)]).with_global_ids();
+    let dim = Schema::from_fields([Field::non_null("k", DataType::Int64)]).with_global_ids();
+    let catalog = Default::default();
+    for max in [1, usize::MAX] {
+        let mut cfg = ExecutionConfig::default()
+            .with_num_drivers(1)
+            .with_batch_size(2);
+        cfg.max_fused_steps = max;
+        let ctx = ExecutionContext::local(&cfg, &catalog);
+        for keys in [vec![], vec![Int64(1), Int64(3)]] {
+            let plan = PhysicalPlan::HashJoin {
+                left: Box::new(PhysicalPlan::Values {
+                    schema: probe.clone(),
+                    rows: (0..7).map(|k| vec![Int64(k)]).collect(),
+                }),
+                right: Box::new(PhysicalPlan::Values {
+                    schema: dim.clone(),
+                    rows: keys.iter().cloned().map(|k| vec![k]).collect(),
+                }),
+                build_side: Default::default(),
+                join_type: JoinType::Left,
+                on: vec![(col_ref(probe.field(0)), col_ref(dim.field(0)))],
+                null_equals_null: vec![false],
+                filter: None,
+                schema: Schema::new(JoinType::Left.output_columns(
+                    probe.fields.to_vec(),
+                    dim.fields.iter().cloned(),
+                    |field| field.nullable = true,
+                )),
+                output_projection: None,
+            };
+            let (batches, _) = execute_physical_plan(&plan, &ctx).unwrap();
+            assert!(
+                batches.iter().all(|b| b.active_rows() <= cfg.batch_size),
+                "{keys:?} max={max}"
+            );
+            let expected = (0..7)
+                .map(|k| {
+                    let value = Int64(k);
+                    let matched = if keys.contains(&value) {
+                        value.clone()
+                    } else {
+                        ScalarValue::Null(DataType::Int64)
+                    };
+                    vec![value, matched]
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(batches_to_rows(&batches), expected);
+        }
+    }
+}

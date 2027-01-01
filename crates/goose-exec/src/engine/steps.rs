@@ -673,6 +673,28 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
                 None => return Ok(()),
             },
             StreamStep::AggregateInputs(op) => batch = op.process(batch)?,
+            // A VALUES source or a replay can deliver more rows than the
+            // configured probe batch. Bound the input before evaluating
+            // the program so an early stop also skips subsequent chunks.
+            StreamStep::Tile(op)
+                if op.has_hash_probe() && batch.active_rows() > ctx.config.batch_size.max(1) =>
+            {
+                let mut emit = emit;
+                let cap = ctx.config.batch_size.max(1);
+                for start in (0..batch.num_rows).step_by(cap) {
+                    if op.exhausted() || exhausted() {
+                        break;
+                    }
+                    ctx.check_cancelled()?;
+                    let chunk = batch.slice(start, cap.min(batch.num_rows - start));
+                    if let Some(out) = op.process(chunk, &|| ctx.check_cancelled())?
+                        && emit(out)?.is_break()
+                    {
+                        break;
+                    }
+                }
+                return Ok(());
+            }
             StreamStep::Tile(op) => match op.process(batch, &|| ctx.check_cancelled())? {
                 Some(b) => batch = b,
                 None => return Ok(()),
