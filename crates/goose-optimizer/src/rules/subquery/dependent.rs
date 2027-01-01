@@ -952,11 +952,12 @@ impl<'a> DependentJoin<'a> {
                 schema,
             } => {
                 let join_type = kind.schema_join_type();
-                let join_safe = self.infallible
-                    || condition.as_ref().is_none_or(|c| {
-                        let merged = left.schema_ref().merge(&right.schema_ref());
-                        expr_is_infallible_folded(c, &merged, true)
-                    });
+                let join_safe = !matches!(join_type, JoinType::Single)
+                    && (self.infallible
+                        || condition.as_ref().is_none_or(|c| {
+                            let merged = left.schema_ref().merge(&right.schema_ref());
+                            expr_is_infallible_folded(c, &merged, true)
+                        }));
                 // An uncorrelated input is the same for every binding. Carry the bindings on
                 // the other input alone unless this input has unmatched rows to pad per binding.
                 let bound_input = if refers_to_left(right, left) {
@@ -1180,7 +1181,14 @@ impl<'a> DependentJoin<'a> {
                         && self.bindings.iter().enumerate().all(|(j, (_, bf))| {
                             proj_schema.fields[base_len + j].column_id() == bf.column_id()
                         });
-                    if passthrough_ok {
+                    if passthrough_ok
+                        && exprs[base_len..].iter().enumerate().all(|(idx, e)| {
+                            !group_exprs.iter().any(|g| same_physical_expr(g, e))
+                                && !exprs[base_len..base_len + idx]
+                                    .iter()
+                                    .any(|prev| same_physical_expr(prev, e))
+                        })
+                    {
                         absorbed_group_exprs = Some(exprs.split_off(base_len));
                         child_plan = base.take();
                     }

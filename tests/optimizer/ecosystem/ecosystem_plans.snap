@@ -520,7 +520,7 @@ SortExec: [id ASC NULLS LAST]
 === scalar_metric w=1 ===
 SortExec: [id ASC NULLS LAST]
 └─ ProjectExec
-   └─ HashJoinExec (Left): on=[k = __subquery_3], pruned_cols=(2+2), build=right
+   └─ HashJoinExec (Left): on=[k = __subquery_2], pruned_cols=(2+1), build=right
       ├─ ProjectExec
       │  └─ HashJoinExec (Left): on=[k = k], pruned_cols=(2+1), build=right
       │     ├─ MorselScanExec: changes projection=[id, k]
@@ -533,7 +533,7 @@ SortExec: [id ASC NULLS LAST]
 SortExec: [id ASC NULLS LAST]
 └─ ShuffleExchangeExec: Single
    └─ ProjectExec
-      └─ HashJoinExec (Left): on=[k = __subquery_3], pruned_cols=(2+2), build=right
+      └─ HashJoinExec (Left): on=[k = __subquery_2], pruned_cols=(2+1), build=right
          ├─ ProjectExec
          │  └─ HashJoinExec (Left): on=[k = k], pruned_cols=(2+1), build=right
          │     ├─ MorselScanExec: changes projection=[id, k]
