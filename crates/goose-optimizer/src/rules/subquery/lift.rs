@@ -104,13 +104,6 @@ fn collect_outer_cte_refs(plan: &LogicalPlan, scope: &mut Scope) {
     }
 }
 
-#[cfg(feature = "test-utils")]
-std::thread_local! {
-    pub static TEST_IDENTITY_PLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub static TEST_IDENTITY_SCHEMAS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub static TEST_IDENTITY_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 #[derive(Default, PartialEq, Eq, Hash)]
 pub struct SubqueryIdentity {
     names: Vec<(Option<String>, String)>,
@@ -142,11 +135,6 @@ impl SubqueryIdentity {
     }
 
     fn fields(&mut self, fields: &[Field]) {
-        #[cfg(feature = "test-utils")]
-        {
-            TEST_IDENTITY_SCHEMAS.set(TEST_IDENTITY_SCHEMAS.get() + 1);
-            TEST_IDENTITY_FIELDS.set(TEST_IDENTITY_FIELDS.get() + fields.len());
-        }
         self.schemas.push(
             fields
                 .iter()
@@ -164,8 +152,6 @@ impl SubqueryIdentity {
 
     #[stacksafe::stacksafe]
     fn plan(&mut self, plan: &LogicalPlan) {
-        #[cfg(feature = "test-utils")]
-        TEST_IDENTITY_PLANS.set(TEST_IDENTITY_PLANS.get() + 1);
         // Inherited fields are already recorded at their defining operator.
         // Values and empty-input grouping defaults live outside the expression walk.
         match plan {

@@ -36,12 +36,6 @@ use crate::support::bindings::single_slot;
 use crate::support::bindings::slot;
 use crate::support::bindings::total;
 
-#[cfg(feature = "test-utils")]
-std::thread_local! {
-    pub static TEST_FOLD_EXPR_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub static TEST_EQUALITY_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 pub(crate) fn side_predicate_by(
     expr: &Expr,
     schema: &Schema,
@@ -187,8 +181,6 @@ pub fn fold_equalities(expr: Expr, schema: &Schema) -> Transformed<Expr> {
             leaves &= matches!(child.data, Expr::Column { .. } | Expr::Literal(_));
             child
         });
-        #[cfg(feature = "test-utils")]
-        TEST_FOLD_EXPR_NODES.set(TEST_FOLD_EXPR_NODES.get() + 1);
         let safe = children_total
             && match &result.data {
                 Expr::Column { .. }
@@ -438,8 +430,6 @@ pub fn fold_chain(expr: &mut Expr, schema: &Schema) -> Option<Expr> {
     }
     let mut arms = Vec::new();
     collect(expr, &mut arms);
-    #[cfg(feature = "test-utils")]
-    TEST_FOLD_EXPR_NODES.set(TEST_FOLD_EXPR_NODES.get() + 2 * arms.len() - 1);
     if let Some(folded) = fold_integer_intervals(&mut arms, schema) {
         return Some(folded);
     }
@@ -448,8 +438,6 @@ pub fn fold_chain(expr: &mut Expr, schema: &Schema) -> Option<Expr> {
     let mut output = Vec::with_capacity(arms.len());
     for (position, arm) in arms.iter().enumerate() {
         if let Some((key, values)) = equality_terms(arm, schema) {
-            #[cfg(feature = "test-utils")]
-            TEST_EQUALITY_KEYS.with(|c| c.set(c.get() + 1));
             // Matching by slot alone could replace a missing ID with a bare
             // name and make the folded predicate eligible for pushdown.
             let (i, initial) = *first

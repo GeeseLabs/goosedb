@@ -199,49 +199,20 @@ pub(crate) mod types {
 }
 use types::CteUses;
 
-#[cfg(feature = "test-utils")]
-pub(crate) mod test_counters {
-    std::thread_local! {
-        pub static TEST_CTE_USE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_PRUNE_FIELD_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub static TEST_PRUNE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-}
-#[cfg(feature = "test-utils")]
-use test_counters::TEST_CTE_USE_VISITS;
-#[cfg(feature = "test-utils")]
-use test_counters::TEST_PRUNE_FIELD_COMPARISONS;
-#[cfg(feature = "test-utils")]
-use test_counters::TEST_PRUNE_VISITS;
-
-// Count full scans at their width and each indexed probe at unit cost.
-fn count_fields(_n: usize) {
-    #[cfg(feature = "test-utils")]
-    TEST_PRUNE_FIELD_COMPARISONS.set(TEST_PRUNE_FIELD_COMPARISONS.get() + _n);
-}
-
 fn slot_index(schema: &Schema) -> SchemaSlotIndex<'_> {
-    count_fields(schema.len());
     SchemaSlotIndex::new(schema)
 }
 
 fn projection_refs(schema: &Schema, keep: &[usize]) -> Option<Vec<Expr>> {
     let index = slot_index(schema);
-    keep.iter()
-        .map(|&i| {
-            count_fields(1);
-            index.resolved_col_ref(i)
-        })
-        .collect()
+    keep.iter().map(|&i| index.resolved_col_ref(i)).collect()
 }
 
 fn required_indices(schema: &Schema, required: &HashSet<ColumnId>) -> Vec<usize> {
-    count_fields(schema.len());
     schema.required_indices(required)
 }
 
 fn producer_keys(schema: &Schema, slots: Option<&HashSet<usize>>) -> HashSet<ColumnId> {
-    count_fields(schema.len());
     schema
         .fields
         .iter()
@@ -331,7 +302,6 @@ fn add_required_keys<'a>(
         expr.any_expr(&mut |node| {
             match node {
                 Expr::Column { id, .. } => {
-                    count_fields(1);
                     if id.is_bound() {
                         keys.insert(*id);
                     }
@@ -350,7 +320,6 @@ fn add_required_keys<'a>(
 
 // Positional consumers still need a common row layout under COUNT(*).
 fn narrowest_slot(schema: &Schema) -> Option<usize> {
-    count_fields(schema.len());
     (0..schema.len()).min_by_key(|&i| schema.field(i).data_type.nominal_byte_width())
 }
 
@@ -367,14 +336,11 @@ fn narrow_union_indices(
         return None;
     }
     let schema_index = slot_index(schema);
-    let slot_unique_in_schema = |i: usize| {
-        count_fields(1);
-        schema_index.unique_slot(&col_ref(schema.field(i))) == Some(i)
-    };
+    let slot_unique_in_schema =
+        |i: usize| schema_index.unique_slot(&col_ref(schema.field(i))) == Some(i);
     if keep.is_empty() {
         // Under COUNT(*), pick the narrowest slot that maps unambiguously in the
         // union output schema and every branch schema, ignoring discarded slots.
-        count_fields(schema.len());
         let mut candidates: Vec<usize> = (0..schema.len())
             .filter(|&i| slot_unique_in_schema(i))
             .collect();
@@ -382,10 +348,10 @@ fn narrow_union_indices(
         let branch_schemas: Vec<_> = inputs.iter().map(LogicalPlan::schema_ref).collect();
         let branch_indices: Vec<_> = branch_schemas.iter().map(|s| slot_index(s)).collect();
         let slot = candidates.into_iter().find(|&i| {
-            branch_schemas.iter().zip(&branch_indices).all(|(s, idx)| {
-                count_fields(1);
-                idx.unique_slot(&col_ref(s.field(i))) == Some(i)
-            })
+            branch_schemas
+                .iter()
+                .zip(&branch_indices)
+                .all(|(s, idx)| idx.unique_slot(&col_ref(s.field(i))) == Some(i))
         })?;
         return Some(vec![slot]);
     }
@@ -393,10 +359,8 @@ fn narrow_union_indices(
         && inputs.iter().all(|p| {
             let s = p.schema_ref();
             let index = slot_index(&s);
-            keep.iter().all(|&i| {
-                count_fields(1);
-                index.unique_slot(&col_ref(s.field(i))) == Some(i)
-            })
+            keep.iter()
+                .all(|&i| index.unique_slot(&col_ref(s.field(i))) == Some(i))
         });
     valid.then_some(keep)
 }
@@ -528,8 +492,6 @@ fn collect_cte_uses_memo<'a>(
         return Ok(());
     }
     let child_ids = orig_id.and_then(|id| memo.map(|m| m.child_ids_of(id)));
-    #[cfg(feature = "test-utils")]
-    TEST_CTE_USE_VISITS.with(|c| c.set(c.get() + 1));
     if let Some((input, keys)) = passthrough_input(plan, required) {
         let cid = child_ids.and_then(|ids| ids.first().copied());
         return collect_cte_uses_memo(input, &keys, found, cid, memo);
@@ -543,7 +505,6 @@ fn collect_cte_uses_memo<'a>(
             exprs,
             schema,
         } => {
-            count_fields(schema.len());
             let kept = exprs
                 .iter()
                 .zip(&schema.fields)
@@ -644,7 +605,6 @@ fn collect_cte_uses_memo<'a>(
                         found.slots.remove(&cte.id);
                     } else if consumers.iter().any(|consumer| {
                         // Replay compares the layouts before consulting its key index.
-                        count_fields(consumer.len());
                         consumer.len() != schema.len()
                             || !keep.iter().copied().all(replay.matches(consumer))
                     }) {
@@ -661,7 +621,6 @@ fn collect_cte_uses_memo<'a>(
             let keep = narrow_union_indices(inputs, schema, required);
             for (idx, branch) in inputs.iter().enumerate() {
                 let s = branch.schema_ref();
-                count_fields(keep.as_ref().map_or(s.len(), Vec::len));
                 let req: HashSet<ColumnId> = match &keep {
                     Some(indices) => indices
                         .iter()
@@ -773,8 +732,6 @@ fn prune_inner(
     orig_id: Option<PlanId>,
     memo: &mut PlanMemo,
 ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
-    #[cfg(feature = "test-utils")]
-    TEST_PRUNE_VISITS.with(|c| c.set(c.get() + 1));
     let child_ids = orig_id.map(|id| memo.child_ids_of(id).to_vec());
     if let Some((_, keys)) = passthrough_input(&plan, required) {
         let mut idx = 0usize;
@@ -817,7 +774,6 @@ fn prune_inner(
             // must stay hidden or its ID could capture a parent's name fallback.
             if let Some(indices) = &mut spec.projection {
                 let before = indices.len();
-                count_fields(before);
                 indices.retain(|&i| {
                     spec.schema
                         .fields
@@ -853,7 +809,6 @@ fn prune_inner(
                 Some(s) => std::borrow::Cow::Borrowed(s.as_ref()),
                 None => input.schema_ref(),
             };
-            count_fields(schema.len());
             let any_dropped = exprs
                 .iter()
                 .zip(schema.fields.iter())
@@ -1300,7 +1255,6 @@ fn prune_inner(
                     None => child.schema_ref(),
                 };
                 if output.len() < original.len() {
-                    count_fields(output.len());
                     let retained = output
                         .fields
                         .iter()
@@ -1345,7 +1299,6 @@ fn prune_inner(
                         None => branch.schema(),
                     };
                     let fields = bschema.project(&keep)?;
-                    count_fields(2 * fields.len());
                     let projected = LogicalPlan::Project {
                         input: Box::new(branch),
                         exprs: fields.fields.iter().map(col_ref).collect(),

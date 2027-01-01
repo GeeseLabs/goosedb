@@ -139,7 +139,7 @@ impl Rewrite {
 }
 
 #[stacksafe::stacksafe]
-pub fn reserve_cte_ids(plan: &LogicalPlan, ids: &mut HashSet<u64>) {
+pub(crate) fn reserve_cte_ids(plan: &LogicalPlan, ids: &mut HashSet<u64>) {
     match plan {
         LogicalPlan::WithCtes { ctes, .. } => ids.extend(ctes.iter().map(|cte| cte.id)),
         LogicalPlan::CteRef { id, .. } => {

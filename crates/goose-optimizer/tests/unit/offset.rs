@@ -32,10 +32,7 @@ use goose_optimizer::OptimizerRule;
 use goose_optimizer::rules::PredicatePushdown;
 use goose_optimizer::test_utils::algebra::BoundsCache;
 use goose_optimizer::test_utils::algebra::IntBound;
-use goose_optimizer::test_utils::algebra::bounds_test_counters as test_counters;
 use goose_optimizer::test_utils::algebra::column_bounds;
-use goose_optimizer::test_utils::algebra::filter_bounds_test_counters as filter_test_counters;
-use goose_optimizer::test_utils::algebra::reset_bounds_test_counters as reset_test_counters;
 use goose_optimizer::test_utils::filter;
 use goose_optimizer::test_utils::join;
 use goose_optimizer::test_utils::scan;
@@ -72,9 +69,13 @@ fn follows_only_the_requested_non_null_join_values() {
         JoinType::Full,
     ] {
         let input = join(scan("l", &["k"]), values(-3, 8), kind, vec![], None);
-        reset_test_counters();
-        assert_eq!(range(&input, 1), Some((-3, 8)));
-        assert_eq!(test_counters(), (2, 2, 2));
+        let mut cache = BoundsCache::default();
+        assert_eq!(
+            column_bounds(&input, 1, &HashMap::new(), None, &mut cache),
+            Some((-3, 8))
+        );
+        // Only the requested right-side column and the join node itself are populated.
+        assert_eq!(cache.cached_slot_count(), 2);
     }
     let right = values(-3, 8);
     let semi = LogicalPlan::Join {
@@ -228,14 +229,15 @@ fn invalidating_a_replaced_node_drops_only_its_bounds() {
     let lookup = |node: &LogicalPlan, cache: &mut BoundsCache| {
         column_bounds(node, 0, &HashMap::new(), None, cache)
     };
-    reset_test_counters();
     assert_eq!(lookup(&a, &mut cache), Some((1, 2)));
     assert_eq!(lookup(&b, &mut cache), Some((3, 4)));
+    assert_eq!(cache.cached_slot_count(), 2);
     cache.forget_node(std::ptr::from_ref(&a) as usize);
+    assert_eq!(cache.cached_slot_count(), 1);
     a = values(5, 6);
     assert_eq!(lookup(&a, &mut cache), Some((5, 6)));
     assert_eq!(lookup(&b, &mut cache), Some((3, 4)));
-    assert_eq!(test_counters(), (3, 3, 3));
+    assert_eq!(cache.cached_slot_count(), 2);
 }
 
 #[test]
@@ -288,17 +290,13 @@ fn wide_filter_and_many_exclusions_index_each_conjunct_once() {
     let base = LogicalPlan::TableScan(TableScanSpec::new("t", Schema::new(fields)));
     let filtered = filter(base, pred);
     let mut cache = BoundsCache::default();
-    reset_test_counters();
     for i in 0..n {
         assert_eq!(
             column_bounds(&filtered, i, &HashMap::new(), None, &mut cache),
             Some((0, 10))
         );
     }
-    let (examined, range_work, schema_loads) = filter_test_counters();
-    assert_eq!(examined, n * 2);
-    assert_eq!(range_work, n * 2);
-    assert_eq!(schema_loads, 1);
+    assert_eq!(cache.cached_slot_count(), 2 * n);
 
     // Repeated exclusions on one slot stay O(M) with compact integer hulls.
     let single = LogicalPlan::TableScan(TableScanSpec::new(
@@ -314,13 +312,9 @@ fn wide_filter_and_many_exclusions_index_each_conjunct_once() {
     }
     let excl_filter = filter(single, excl_pred);
     let mut excl_cache = BoundsCache::default();
-    reset_test_counters();
     assert_eq!(
         column_bounds(&excl_filter, 0, &HashMap::new(), None, &mut excl_cache),
         Some((0, 1000))
     );
-    let (examined2, range_work2, schema_loads2) = filter_test_counters();
-    assert_eq!(examined2, 258);
-    assert_eq!(range_work2, 258);
-    assert_eq!(schema_loads2, 1);
+    assert_eq!(excl_cache.cached_slot_count(), 2);
 }

@@ -244,17 +244,10 @@ pub mod algebra {
     pub use crate::algebra::CteBlockAnalysis;
     pub use crate::algebra::IntBound;
     pub use crate::algebra::Scope;
-    pub use crate::algebra::TEST_CROSS_INVALIDATE_STEPS;
-    pub use crate::algebra::TEST_SAFETY_FALLBACK_NODES;
-    pub use crate::algebra::bounds_test_counters;
     pub use crate::algebra::column_bounds;
-    pub use crate::algebra::filter_bounds_test_counters;
-    pub use crate::algebra::reset_bounds_test_counters;
 }
 
 pub mod bindings {
-    pub use crate::support::bindings::ExprKey;
-    pub use crate::support::bindings::TEST_SLOT_FIELDS;
     pub use crate::support::bindings::canonical;
     pub use crate::support::bindings::positional_key;
     pub use crate::support::bindings::same_physical_expr;
@@ -266,8 +259,6 @@ pub mod bindings {
 }
 
 pub mod canonicalize {
-    use std::cmp::Ordering;
-
     use goose_ir::Expr;
     use goose_ir::IrError;
     use goose_ir::Schema;
@@ -282,14 +273,6 @@ pub mod canonicalize {
         col_bounds: Option<&dyn Fn(usize) -> Option<NumericBound>>,
     ) -> Result<Transformed<Expr>, IrError> {
         crate::rules::canonicalize::canonicalize_expr(expr, schema, col_bounds)
-    }
-
-    pub fn cmp_expr_canonical(a: &Expr, b: &Expr, schema: &Schema) -> Ordering {
-        crate::rules::canonicalize::cmp_expr_canonical(a, b, schema)
-    }
-
-    pub fn is_reorder_safe(expr: &Expr, schema: &Schema) -> bool {
-        crate::rules::canonicalize::is_reorder_safe(expr, schema)
     }
 }
 
@@ -327,14 +310,9 @@ pub mod cte {
     use goose_ir::LogicalPlan;
 
     pub use crate::rules::inline_cte::InlineCte;
-    pub use crate::support::bindings::TEST_REPLAY_FIELDS;
     pub fn statistics_tables(plan: &LogicalPlan) -> std::collections::BTreeSet<String> {
         plan.reachable_table_names()
     }
-    pub use crate::rules::predicate_pushdown::test_counters::TEST_CTE_COLLECT_NODES;
-    pub use crate::rules::predicate_pushdown::test_counters::TEST_CTE_DEDUP_COMPARISONS;
-    pub use crate::rules::predicate_pushdown::test_counters::TEST_CTE_REBOUND_COLUMNS;
-    pub use crate::rules::predicate_pushdown::test_counters::TEST_CTE_SITE_INTERVALS;
 
     pub const MAX_CTE_PREDICATE_NODES: usize =
         crate::rules::predicate_pushdown::MAX_CTE_PREDICATE_NODES;
@@ -361,8 +339,6 @@ pub mod cte {
 }
 
 pub mod disjunction {
-    pub use crate::support::disjunction::TEST_EQUALITY_KEYS;
-    pub use crate::support::disjunction::TEST_FOLD_EXPR_NODES;
     pub use crate::support::disjunction::fold_chain;
     pub use crate::support::disjunction::fold_equalities;
 }
@@ -375,14 +351,8 @@ pub mod equivalence {
 
     pub use crate::algebra::Scope;
     pub use crate::rules::EquivalencePropagation;
-    pub use crate::rules::equivalence::test_counters::TEST_DIRECT_CONST_INTERVALS;
-    pub use crate::rules::equivalence::test_counters::TEST_KEY_INTERVALS;
-    pub use crate::rules::equivalence::test_counters::TEST_KNOWN_INTERVALS;
-    pub use crate::rules::equivalence::test_counters::TEST_UNION_BRANCH_CHECKS;
     pub use crate::rules::equivalence::types::DirectConsts;
     pub use crate::rules::equivalence::types::Enforced;
-
-    pub const MAX_PROP_DOMAIN_RANGES: usize = crate::rules::equivalence::MAX_PROP_DOMAIN_RANGES;
 
     pub fn constrained_column(e: &Expr, schema: &Schema) -> Option<usize> {
         crate::rules::equivalence::constrained_column(e, schema)
@@ -432,7 +402,6 @@ pub mod join_reorder {
 
     pub use crate::rules::join_reorder::JoinReorder;
     pub use crate::rules::join_reorder::JoinTrace;
-    pub use crate::rules::join_reorder::PricedSubset;
     pub use crate::rules::join_reorder::types::Candidate;
     pub use crate::rules::join_reorder::types::Context;
     pub use crate::rules::join_reorder::types::EquiEdge;
@@ -440,7 +409,6 @@ pub mod join_reorder {
     pub use crate::rules::join_reorder::types::FanoutEdge;
     pub use crate::rules::join_reorder::types::JoinCost;
     pub use crate::rules::join_reorder::types::JoinTree;
-    pub use crate::rules::join_reorder::types::PairFactor;
     pub use crate::rules::join_reorder::types::PairPricing;
     pub use crate::rules::join_reorder::types::PairRisk;
     pub use crate::rules::join_reorder::types::PlanNodes;
@@ -614,21 +582,6 @@ pub mod predicate_pushdown {
     use goose_ir::Transformed;
 
     pub use crate::rules::PredicatePushdown;
-    pub use crate::rules::predicate_pushdown::test_counters::TEST_CROSS_INSIDE_STEPS;
-    pub use crate::rules::predicate_pushdown::test_counters::TEST_FACTOR_EXPR_NODES;
-    pub use crate::rules::predicate_pushdown::test_counters::TEST_FACTOR_KEYS;
-    pub use crate::rules::predicate_pushdown::test_counters::TEST_IMPLIED_PUSHDOWNS;
-    pub use crate::rules::predicate_pushdown::test_counters::TEST_JOIN_OUTPUT_LOOKUPS;
-    pub use crate::rules::predicate_pushdown::test_counters::TEST_MAPPED_PARTS;
-    pub use crate::rules::predicate_pushdown::test_counters::TEST_PARTITION_KEY_NODES;
-    pub use crate::rules::predicate_pushdown::test_counters::TEST_PARTITION_PROBES;
-    pub use crate::rules::predicate_pushdown::test_counters::TEST_PROJECT_PROPERTY_WALKS;
-    pub use crate::rules::predicate_pushdown::test_counters::TEST_PUSH_IMPLIED_CALLS;
-    pub use crate::rules::predicate_pushdown::test_counters::TEST_SCAN_FILTER_PROBES;
-    pub use crate::rules::predicate_pushdown::test_counters::TEST_SINGLE_RIGHT_DERIVATIONS;
-    pub use crate::rules::predicate_pushdown::test_counters::TEST_SUBSTITUTED_BYTES;
-    pub use crate::rules::predicate_pushdown::test_counters::TEST_UNION_COPY_BYTES;
-    pub use crate::rules::predicate_pushdown::test_counters::TEST_UNNEST_COLUMNS;
     pub use crate::rules::predicate_pushdown::types::JoinColumns;
     pub use crate::rules::predicate_pushdown::types::JoinSide;
     pub use crate::rules::predicate_pushdown::types::PartitionKeys;
@@ -713,9 +666,6 @@ pub mod projection_pruning {
 
     pub use crate::rules::ProjectionPruning;
     pub use crate::rules::projection_pruning::PostLayoutPruning;
-    pub use crate::rules::projection_pruning::test_counters::TEST_CTE_USE_VISITS;
-    pub use crate::rules::projection_pruning::test_counters::TEST_PRUNE_FIELD_COMPARISONS;
-    pub use crate::rules::projection_pruning::test_counters::TEST_PRUNE_VISITS;
     pub use crate::rules::projection_pruning::types::CteUses;
 
     pub fn collect_cte_uses<'a>(
@@ -739,7 +689,6 @@ pub mod redundant_elim {
     use goose_ir::Schema;
 
     pub use crate::rules::RedundantElimination;
-    pub use crate::rules::redundant_elim::test_counters::TEST_UNION_INPUT_CHECKS;
 
     pub fn empty(schema: Schema) -> LogicalPlan {
         crate::rules::redundant_elim::empty(schema)
@@ -756,11 +705,7 @@ pub mod subquery {
     use goose_ir::LogicalPlan;
 
     pub use crate::rules::subquery::SubqueryDecorrelation;
-    pub use crate::rules::subquery::lift::TEST_IDENTITY_FIELDS;
-    pub use crate::rules::subquery::lift::TEST_IDENTITY_PLANS;
-    pub use crate::rules::subquery::lift::TEST_IDENTITY_SCHEMAS;
     pub use crate::rules::subquery::lift::subquery_key;
-    pub use crate::rules::subquery::reserve_cte_ids;
 
     pub fn eliminate_dependent_join(
         source: LogicalPlan,
@@ -774,7 +719,7 @@ pub mod subquery {
 
     pub fn share_outer_twice(outer: &mut LogicalPlan) -> Vec<CteDef> {
         let mut rewrite = crate::rules::subquery::Rewrite::default();
-        reserve_cte_ids(outer, &mut rewrite.cte_ids);
+        crate::rules::subquery::reserve_cte_ids(outer, &mut rewrite.cte_ids);
         rewrite.share_outer(outer);
         rewrite.share_outer(outer);
         rewrite.lifted_ctes

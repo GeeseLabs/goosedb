@@ -24,7 +24,7 @@ use crate::stats::Provenance;
 use crate::stats::estimate_predicate_selectivity;
 use crate::stats::scan_bounds;
 /// An equality or IN-list provides a domain bound even without footer distinct-value counts.
-pub fn literal_domain(e: &Expr, name: &str) -> Option<u64> {
+pub(crate) fn literal_domain(e: &Expr, name: &str) -> Option<u64> {
     let bare = |e: &Expr| matches!(e, Expr::Column {name: n,..} if n == name);
     match e {
         Expr::BinaryExpr {

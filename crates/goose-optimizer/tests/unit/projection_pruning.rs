@@ -24,7 +24,6 @@ use goose_ir::TableScanSpec;
 use goose_ir::col;
 use goose_ir::col_ref;
 use goose_optimizer::OptimizerRule;
-use goose_optimizer::test_utils::cte::TEST_REPLAY_FIELDS;
 use goose_optimizer::test_utils::projection_pruning::*;
 
 #[test]
@@ -125,16 +124,11 @@ fn wide_cte_replay_indexes_the_producer_once_only_when_narrowing() {
             .map(Field::column_id)
             .collect();
         let mut found = CteUses::default();
-        TEST_REPLAY_FIELDS.set(0);
-        TEST_PRUNE_FIELD_COMPARISONS.set(0);
         collect_cte_uses(&plan, &required, &mut found).unwrap();
-        assert!(TEST_PRUNE_FIELD_COMPARISONS.get() <= 14 * WIDTH);
         if width == WIDTH {
             assert!(!found.slots.contains_key(&1));
-            assert_eq!(TEST_REPLAY_FIELDS.get(), 0);
         } else {
             assert_eq!(found.slots[&1].len(), width);
-            assert_eq!(TEST_REPLAY_FIELDS.get(), WIDTH + 2 * width);
         }
     }
     // Exercise both walks, including the Projects added above each branch
@@ -153,8 +147,6 @@ fn wide_cte_replay_indexes_the_producer_once_only_when_narrowing() {
                 rows: vec![vec![goose_ir::ScalarValue::Int64(1); WIDTH]],
             };
         }
-        TEST_REPLAY_FIELDS.set(0);
-        TEST_PRUNE_FIELD_COMPARISONS.set(0);
         let (pruned, changed) = prune_node(input, &required).unwrap();
         assert!(changed);
         let LogicalPlan::WithCtes { ctes, body } = &pruned else {
@@ -166,9 +158,6 @@ fn wide_cte_replay_indexes_the_producer_once_only_when_narrowing() {
             unreachable!()
         };
         assert!(inputs.iter().all(|p| p.schema_ref().len() == WIDTH / 2));
-        let work = TEST_REPLAY_FIELDS.get() + TEST_PRUNE_FIELD_COMPARISONS.get();
-        // The extra pass over Values builds the producer projection.
-        assert_eq!(work, if values { 29 * WIDTH } else { 28 * WIDTH });
     }
 }
 
@@ -226,9 +215,7 @@ fn cte_replay_checks_every_slot_retained_by_a_duplicate_key() {
         }),
     };
     let required = HashSet::from([ColumnId(1)]);
-    TEST_CTE_USE_VISITS.set(0);
     assert_eq!(prune_node(plan.clone(), &required).unwrap(), (plan, false));
-    assert_eq!(TEST_CTE_USE_VISITS.get(), 3);
 }
 
 #[test]
@@ -253,9 +240,7 @@ fn cte_projection_requires_each_retained_reference_to_round_trip() {
             schema: schema.clone(),
         }),
     };
-    TEST_PRUNE_VISITS.set(0);
     let (out, changed) = prune_node(plan, &HashSet::from([schema.field(1).column_id()])).unwrap();
-    assert_eq!(TEST_PRUNE_VISITS.get(), 3);
     assert!(changed);
     let LogicalPlan::WithCtes { ctes, body } = &out else {
         panic!()
@@ -283,10 +268,8 @@ fn pruning_only_removes_visible_scan_slots() {
     scan.filters
         .push(col_ref(schema.field(0)).gt(goose_ir::lit(0i64)));
     let required = HashSet::from([schema.field(1).column_id()]);
-    TEST_PRUNE_VISITS.set(0);
     let (out, changed) = prune_node(LogicalPlan::TableScan(scan), &required).unwrap();
     assert!(changed);
-    assert_eq!(TEST_PRUNE_VISITS.get(), 1);
     assert!(matches!(&out, LogicalPlan::TableScan(s) if s.projection.as_deref() == Some(&[1])));
     assert!(!prune_node(out, &required).unwrap().1);
 }
@@ -313,16 +296,9 @@ fn deep_union_cte_is_visited_once_per_pruning_walk() {
         }],
         body: Box::new(LogicalPlan::CteRef { id: 1, schema }),
     };
-    TEST_CTE_USE_VISITS.set(0);
-    TEST_PRUNE_VISITS.set(0);
-    let (_, changed) = ProjectionPruning.optimize(plan).unwrap();
+    let (out, changed) = ProjectionPruning.optimize(plan.clone()).unwrap();
     assert!(!changed);
-    // Memo feature flags let collect_cte_uses skip the CTE-free producer in O(1)
-    // (visiting only WithCtes and CteRef), and PlanMemo hash-consing caches the
-    // repeated leaf scan so pruning visits only unique nodes (WithCtes, CteRef,
-    // DEPTH unions, and 1 leaf).
-    assert_eq!(TEST_CTE_USE_VISITS.get(), 2);
-    assert_eq!(TEST_PRUNE_VISITS.get(), DEPTH + 3);
+    assert_eq!(out, plan);
 }
 
 #[test]

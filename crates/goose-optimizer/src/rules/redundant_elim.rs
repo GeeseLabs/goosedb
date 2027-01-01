@@ -457,15 +457,6 @@ fn reduce_empty_join(
         .then(|| empty(schema.clone()))
 }
 
-#[cfg(feature = "test-utils")]
-pub(crate) mod test_counters {
-    std::thread_local! {
-        pub static TEST_UNION_INPUT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-}
-#[cfg(feature = "test-utils")]
-use test_counters::TEST_UNION_INPUT_CHECKS;
-
 fn flatten_union(
     children: &[Arc<LogicalProperties>],
     inputs: Vec<LogicalPlan>,
@@ -475,11 +466,7 @@ fn flatten_union(
     // Even an empty input can block pushdown through a union. Keep that
     // boundary if removing or flattening it could hide a sibling's error.
     // Under DISTINCT or grouping the child already summarizes the union.
-    let can_prune = children.iter().all(|props| {
-        #[cfg(feature = "test-utils")]
-        TEST_UNION_INPUT_CHECKS.with(|c| c.set(c.get() + 1));
-        props.infallible
-    });
+    let can_prune = children.iter().all(|props| props.infallible);
     let mut pending: Vec<_> = inputs.into_iter().rev().collect();
     let mut out = Vec::new();
     let mut changed = false;

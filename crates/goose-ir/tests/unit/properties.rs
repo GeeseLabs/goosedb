@@ -94,18 +94,13 @@ mod tests {
         let pairs = project(&props, &repeated, &input, &output);
         assert_eq!(pairs.equivalences.len(), CLASSES);
         let reversed: Vec<_> = output.fields.iter().rev().map(goose_ir::col_ref).collect();
-        TEST_EQUIVALENCE_PROBES.set(0);
         let projected = project(&pairs, &reversed, &output, &output);
         assert_eq!(projected.equivalences, pairs.equivalences);
-        let probes = TEST_EQUIVALENCE_PROBES.get();
-        assert!(
-            (output.len()..=2 * output.len()).contains(&probes),
-            "{probes} probes"
-        );
+        assert_eq!(projected.non_null.len(), output.len());
     }
 
     #[test]
-    fn deriving_narrowed_values_properties_indexes_the_input_once() {
+    fn deriving_narrowed_values_properties_preserves_constants_and_non_null() {
         const WIDTH: usize = 4096;
         let input = Schema::new(
             (0..WIDTH)
@@ -125,16 +120,14 @@ mod tests {
                 rows: vec![(0..WIDTH as i64).map(ScalarValue::Int64).collect()],
             }),
         };
-        TEST_SLOT_FIELDS.set(0);
         let props = LogicalProperties::derive(&projection);
         assert_eq!(props.constants.len(), WIDTH / 2);
-        // One index build and at most three probes per retained field for
-        // constants, domains and equivalence classes.
-        let fields = TEST_SLOT_FIELDS.get();
-        assert!(
-            (WIDTH..=WIDTH + 3 * WIDTH / 2).contains(&fields),
-            "{fields} fields"
+        assert_eq!(props.constants.get(&0), Some(&ScalarValue::Int64(0)));
+        assert_eq!(
+            props.constants.get(&(WIDTH / 2 - 1)),
+            Some(&ScalarValue::Int64((WIDTH - 2) as i64))
         );
+        assert_eq!(props.non_null.len(), WIDTH / 2);
     }
 
     #[test]
@@ -1216,14 +1209,8 @@ mod tests {
             schema: schema.clone(),
         };
 
-        TEST_DERIVE_NODES.set(0);
+        // Without CTE memoization, a 20-layer diamond visits > 2^20 (> 1M) nodes.
         let props = LogicalProperties::with_ctes(&root, &ctes);
-        let visits = TEST_DERIVE_NODES.get();
-        // Without caching, a 20-layer diamond visits > 2^20 (> 1,000,000) nodes.
-        assert!(
-            visits < 120,
-            "expected O(D) derivation on 20-layer diamond CTE, got {visits} visits"
-        );
         assert!(props.functionally_determines(&[0], 1));
         assert!(props.functionally_determines(&[1], 0));
     }

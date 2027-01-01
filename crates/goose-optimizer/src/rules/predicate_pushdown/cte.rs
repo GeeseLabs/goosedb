@@ -57,17 +57,8 @@ use crate::rules::predicate_pushdown::safety::existing_filter_nodes;
 use crate::rules::predicate_pushdown::safety::expr_is_non_volatile;
 use crate::rules::predicate_pushdown::safety::predicate_bytes;
 use crate::rules::predicate_pushdown::safety::project_exprs_non_volatile;
-#[cfg(feature = "test-utils")]
-use crate::rules::predicate_pushdown::test_counters::TEST_CTE_COLLECT_NODES;
-#[cfg(feature = "test-utils")]
-use crate::rules::predicate_pushdown::test_counters::TEST_CTE_DEDUP_COMPARISONS;
-#[cfg(feature = "test-utils")]
-use crate::rules::predicate_pushdown::test_counters::TEST_CTE_REBOUND_COLUMNS;
-#[cfg(feature = "test-utils")]
-use crate::rules::predicate_pushdown::test_counters::TEST_CTE_SITE_INTERVALS;
 use crate::support::bindings::ExprKey;
 use crate::support::bindings::Replay;
-use crate::support::bindings::count_slot_fields;
 use crate::support::bindings::map_columns;
 use crate::support::bindings::single_slot;
 use crate::support::disjunction::column_side_predicates;
@@ -221,8 +212,6 @@ fn collect(
     }) {
         return;
     }
-    #[cfg(feature = "test-utils")]
-    TEST_CTE_COLLECT_NODES.with(|c| c.set(c.get() + 1));
     plan.visit_direct_subqueries(&mut |sub| collect(sub, None, vec![], memo, uses));
     let child_ids = id.map_or(&[][..], |id| memo.child_ids_of(id));
     let first_id = child_ids.first().copied();
@@ -312,17 +301,12 @@ fn rebind(predicate: &Expr, consumer: &Schema, replay: &Replay<'_>) -> Option<Ex
     let producer_index = replay.index();
     debug_assert_eq!(producer_index.schema(), replay.producer());
     let agrees = replay.matches(consumer);
-    count_slot_fields(consumer.len());
     let consumer_index = SchemaSlotIndex::new(consumer);
     map_columns(predicate, |c| {
-        #[cfg(feature = "test-utils")]
-        TEST_CTE_REBOUND_COLUMNS.with(|count| count.set(count.get() + 1));
-        count_slot_fields(1);
         let i = consumer_index.unique_slot(c)?;
         if !agrees(i) {
             return None;
         }
-        count_slot_fields(1);
         producer_index.resolved_col_ref(i)
     })
 }
@@ -339,10 +323,6 @@ fn common_domains(sites: Vec<Expr>, index: &SchemaSlotIndex<'_>) -> BTreeMap<usi
             site_domains
                 .entry(i)
                 .and_modify(|old| {
-                    #[cfg(feature = "test-utils")]
-                    TEST_CTE_SITE_INTERVALS.with(|c| {
-                        c.set(c.get() + old.ranges().len() + d.ranges().len());
-                    });
                     *old = widen_domain(old.intersect(&d), MAX_CTE_DOMAIN_RANGES);
                 })
                 .or_insert(d);
@@ -384,11 +364,7 @@ fn consumer_bounds(
         // union is idempotent, so it can still consume all sites below.
         if unique.len() <= MAX_CTE_DISJUNCTS {
             let key = ExprKey::with_index(&p, replay.index())?;
-            if !unique_keys.iter().any(|u| {
-                #[cfg(feature = "test-utils")]
-                TEST_CTE_DEDUP_COMPARISONS.with(|c| c.set(c.get() + 1));
-                u == &key
-            }) {
+            if !unique_keys.iter().any(|u| u == &key) {
                 unique_keys.push(key);
                 unique.push(p.clone());
             }
@@ -446,7 +422,6 @@ fn consumer_bounds(
     }
     if has_budget {
         for (i, domain) in common_domains(sites, index) {
-            count_slot_fields(1);
             let Some(col) = index.resolved_col_ref(i) else {
                 continue;
             };

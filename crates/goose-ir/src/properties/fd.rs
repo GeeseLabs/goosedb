@@ -29,7 +29,7 @@ use crate::properties::is_substitutable_eq_type;
 
 /// Cap explicit functional dependencies carried per plan node to prevent quadratic blowup
 /// on wide projections and joins.
-pub const MAX_FUNCTIONAL_DEPS: usize = 32;
+pub(crate) const MAX_FUNCTIONAL_DEPS: usize = 32;
 
 /// One canonical functional dependency `determinant -> dependent` over output slots.
 ///
@@ -61,7 +61,7 @@ impl FunctionalDepSet {
 
     /// Record `determinant -> dependent`, normalizing order, merging identical determinants,
     /// stripping dependents already implied by an existing subset determinant, and respecting
-    /// [`MAX_FUNCTIONAL_DEPS`].
+    /// `MAX_FUNCTIONAL_DEPS`.
     pub fn insert(&mut self, mut determinant: Vec<usize>, mut dependent: Vec<usize>) {
         determinant.sort_unstable();
         determinant.dedup();

@@ -26,10 +26,6 @@ use goose_ir::Transformed;
 use goose_ir::properties::SchemaSlotIndex;
 use goose_ir::split_conjunction;
 
-#[cfg(feature = "test-utils")]
-use crate::rules::predicate_pushdown::test_counters::TEST_FACTOR_EXPR_NODES;
-#[cfg(feature = "test-utils")]
-use crate::rules::predicate_pushdown::test_counters::TEST_FACTOR_KEYS;
 use crate::support::bindings::ExprKey;
 use crate::support::bindings::column_id;
 
@@ -99,8 +95,6 @@ pub(crate) fn factor_predicate(expr: Expr, schema: Option<&Schema>) -> Transform
         );
         false
     });
-    #[cfg(feature = "test-utils")]
-    TEST_FACTOR_EXPR_NODES.set(TEST_FACTOR_EXPR_NODES.get() + nodes);
     if !has_or {
         return Transformed::no(expr);
     }
@@ -134,8 +128,6 @@ impl Factoring<'_> {
             }
             Expr::OuterColumn { .. } if self.index.is_some() => return None,
             Expr::Column { .. } | Expr::OuterColumn { .. } | Expr::Literal(_) => {
-                #[cfg(feature = "test-utils")]
-                TEST_FACTOR_EXPR_NODES.set(TEST_FACTOR_EXPR_NODES.get() + 3);
                 InternKey::Leaf(ExprKey::unbound(expr)?)
             }
             Expr::BinaryExpr { op, data_type, .. } => {
@@ -196,14 +188,10 @@ impl Factoring<'_> {
             return false;
         }
         self.remaining -= nodes;
-        #[cfg(feature = "test-utils")]
-        TEST_FACTOR_EXPR_NODES.set(TEST_FACTOR_EXPR_NODES.get() + nodes);
         true
     }
 
     fn logical(&mut self, expr: &Expr, l: FactorSummary, r: FactorSummary) -> FactorSummary {
-        #[cfg(feature = "test-utils")]
-        TEST_FACTOR_EXPR_NODES.set(TEST_FACTOR_EXPR_NODES.get() + 1);
         let Expr::BinaryExpr {
             left,
             op,
@@ -237,8 +225,6 @@ impl Factoring<'_> {
 
     #[stacksafe::stacksafe]
     fn visit(&mut self, mut expr: Expr) -> FactorTerm {
-        #[cfg(feature = "test-utils")]
-        TEST_FACTOR_EXPR_NODES.set(TEST_FACTOR_EXPR_NODES.get() + 1);
         if let Expr::BinaryExpr {
             left, op, right, ..
         } = &mut expr
@@ -326,8 +312,6 @@ impl Factoring<'_> {
                 keys.push(term);
             }
         }
-        #[cfg(feature = "test-utils")]
-        TEST_FACTOR_KEYS.set(TEST_FACTOR_KEYS.get() + keys.len());
         Some(keys)
     }
 
@@ -347,16 +331,12 @@ impl Factoring<'_> {
             unreachable!()
         };
         if l.conjunction.is_none() && r.conjunction.is_none() {
-            #[cfg(feature = "test-utils")]
-            TEST_FACTOR_KEYS.set(TEST_FACTOR_KEYS.get() + 2);
             return (l.key.is_some() && l.key == r.key && l.total == r.total)
                 .then(|| (right.take(), r));
         }
         let lhs = self.conjuncts(l)?;
         let rhs = self.conjuncts(r)?;
         let matches = common_conjuncts(&lhs, &rhs)?;
-        #[cfg(feature = "test-utils")]
-        TEST_FACTOR_EXPR_NODES.set(TEST_FACTOR_EXPR_NODES.get() + 2 * (lhs.len() + rhs.len()) - 2);
         let mut right: Vec<_> = split_conjunction(right.take())
             .into_iter()
             .zip(rhs)

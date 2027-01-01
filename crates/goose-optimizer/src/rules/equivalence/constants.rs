@@ -42,10 +42,6 @@ use crate::rules::equivalence::classes::transfer_directed_bound;
 use crate::rules::equivalence::compact;
 use crate::rules::equivalence::implied;
 use crate::rules::equivalence::resolved_slot;
-#[cfg(feature = "test-utils")]
-use crate::rules::equivalence::test_counters::TEST_DIRECT_CONST_INTERVALS;
-#[cfg(feature = "test-utils")]
-use crate::rules::equivalence::test_counters::TEST_UNION_BRANCH_CHECKS;
 use crate::rules::predicate_pushdown::MAX_SUBSTITUTED_PREDICATE_NODES;
 use crate::support::bindings::ExprKey;
 use crate::support::bindings::resolved_col_ref;
@@ -103,10 +99,6 @@ pub(crate) fn derive_direct_consts(
                     domains
                         .entry(slot)
                         .and_modify(|old| {
-                            #[cfg(feature = "test-utils")]
-                            TEST_DIRECT_CONST_INTERVALS.with(|c| {
-                                c.set(c.get() + old.ranges().len() + d.ranges().len());
-                            });
                             *old = compact(old.intersect(&d));
                         })
                         .or_insert(d);
@@ -275,8 +267,6 @@ pub(crate) fn apply_constant_rewrites(
     } = children;
     match plan {
         LogicalPlan::Union { inputs, schema } => {
-            #[cfg(feature = "test-utils")]
-            TEST_UNION_BRANCH_CHECKS.with(|c| c.set(c.get() + child_props.len()));
             if !child_props.iter().any(|p| p.is_contradictory()) {
                 return Ok((false, None));
             }

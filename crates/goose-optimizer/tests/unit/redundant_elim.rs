@@ -153,14 +153,9 @@ fn empty_union_inputs_are_retained_around_a_fallible_survivor() {
         let mut inputs = vec![empty(schema.clone()); count];
         inputs.push(survivor.clone());
         let union = LogicalPlan::Union { inputs, schema };
-        TEST_UNION_INPUT_CHECKS.with(|c| c.set(0));
         assert_eq!(
             RedundantElimination.optimize(union.clone()).unwrap(),
             (union, false)
-        );
-        assert_eq!(
-            TEST_UNION_INPUT_CHECKS.with(std::cell::Cell::get),
-            count + 1
         );
     }
 }

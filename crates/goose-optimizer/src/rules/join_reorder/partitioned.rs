@@ -457,7 +457,7 @@ impl Layout {
 }
 
 /// Computes cumulative nominal row byte widths for every leaf subset bitmask.
-pub fn subset_widths(leaves: &[LogicalPlan]) -> Vec<usize> {
+pub(crate) fn subset_widths(leaves: &[LogicalPlan]) -> Vec<usize> {
     let mut widths = vec![0usize; 1usize << leaves.len()];
     for set in 1..widths.len() {
         let leaf = set.trailing_zeros() as usize;

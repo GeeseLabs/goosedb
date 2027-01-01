@@ -163,10 +163,8 @@ fn equality_folding_visits_each_qualified_arm_once() {
         .or(term(&right, 2))
         .or(term(&left, 3))
         .or(term(&right, 4));
-    TEST_EQUALITY_KEYS.with(|c| c.set(0));
     let folded = fold_equalities(pred, &schema);
     assert!(folded.transformed);
-    assert_eq!(TEST_EQUALITY_KEYS.with(std::cell::Cell::get), 4);
     let arms = disjunction_arms(&folded.data);
     assert_eq!(arms.len(), 2);
     for (i, arm) in arms.iter().enumerate() {

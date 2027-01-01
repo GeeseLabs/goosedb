@@ -754,7 +754,7 @@ fn canonicalize_between(
 
 /// Whether `expr` can safely be reordered or deduplicated within an associative/
 /// commutative chain without changing short-circuit error, volatility, or subquery semantics.
-pub(crate) fn is_reorder_safe(expr: &Expr, schema: &Schema) -> bool {
+fn is_reorder_safe(expr: &Expr, schema: &Schema) -> bool {
     goose_function::expr_properties(expr, Some(schema)).can_reorder()
 }
 
@@ -817,14 +817,6 @@ fn cmp_opt_expr_by(
         (Some(_), None) => Ordering::Greater,
         (Some(x), Some(y)) => cmp_expr_by(x, y, slot_of),
     }
-}
-
-/// Total, deterministic structural ordering on expressions against `schema`,
-/// completely independent of process-global `ColumnId` allocation.
-#[cfg(feature = "test-utils")]
-pub(crate) fn cmp_expr_canonical(a: &Expr, b: &Expr, schema: &Schema) -> Ordering {
-    let index = SchemaSlotIndex::new(schema);
-    cmp_expr_with_index(a, b, &index)
 }
 
 fn cmp_expr_lazy<'a, 'b, 'c>(
