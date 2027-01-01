@@ -1192,7 +1192,7 @@ impl GlobalContext {
 
     /// Returns true when this context uses the unmodified host memory envelope
     /// (`HostMode::System` with no env, cgroup, parallelism, simulation, or host-file overrides)
-    /// and therefore shares the process-wide host [`GlobalServices::memory`] accounting slot.
+    /// and therefore shares the process-wide host [`runtime::GlobalServices::memory`] accounting slot.
     pub fn shares_host_memory_envelope(&self) -> bool {
         matches!(self.host, HostMode::System)
             && self.env.is_empty()
