@@ -324,11 +324,23 @@ fn malformed_tokens_are_rejected_at_their_position() {
 
 #[test]
 fn numbers_glued_to_names_are_not_split_into_an_alias() {
-    // Each would otherwise bind as a number followed by an implicit alias.
+    // Each would otherwise bind as a number followed by an implicit alias or malformed separator.
     for (sql, literal) in [
-        ("SELECT 1_000", "1_000"),
+        ("SELECT 100_", "100_"),
         ("SELECT 1__0 FROM t", "1__0"),
-        ("SELECT 0b101", "0b101"),
+        ("SELECT 1__000", "1__000"),
+        ("SELECT 1_.0", "1_"),
+        ("SELECT 1._0", "1._0"),
+        ("SELECT 1e_5", "1e_5"),
+        ("SELECT 1e5_", "1e5_"),
+        ("SELECT 0x_ff", "0x_ff"),
+        ("SELECT 0xff_", "0xff_"),
+        ("SELECT 0xff__00", "0xff__00"),
+        ("SELECT 0b", "0b"),
+        ("SELECT 0b_101", "0b_101"),
+        ("SELECT 0b101_", "0b101_"),
+        ("SELECT 0b10__01", "0b10__01"),
+        ("SELECT 0b102", "0b102"),
         ("SELECT 0o17", "0o17"),
         ("SELECT 123abc, 2", "123abc"),
         ("SELECT 1e", "1e"),
@@ -346,6 +358,9 @@ fn numbers_glued_to_names_are_not_split_into_an_alias() {
     for (sql, expected) in [
         ("SELECT 1 e", "e"),
         ("SELECT 1e0 AS e", "e"),
+        ("SELECT 1_000_000", "1000000"),
+        ("SELECT 3.141_592", "3.141592"),
+        ("SELECT 0b1010_0101", "165"),
         ("SELECT 1.5e3", "1500"),
         ("SELECT .5e1", "5"),
         ("SELECT 5.e1", "50"),
@@ -385,6 +400,12 @@ fn numeric_literals_choose_exact_types_and_reject_overflow() {
         ("SELECT 1e-99999", DataType::Float64),
         ("SELECT -0.0e0", DataType::Float64),
         ("SELECT 0x1F", DataType::Binary),
+        ("SELECT 0xff_00", DataType::Binary),
+        ("SELECT 1_000_000", DataType::Int64),
+        ("SELECT 3.141_592", DataType::Decimal(7, 6)),
+        ("SELECT 0b1010_0101", DataType::Int64),
+        ("SELECT -0b1010_0101", DataType::Int64),
+        ("SELECT 1_000e1_0", DataType::Float64),
         ("SELECT 1 UNION ALL SELECT 2.5", DataType::Decimal(20, 1)),
         (
             "SELECT 2147483647 UNION ALL SELECT 9223372036854775807",

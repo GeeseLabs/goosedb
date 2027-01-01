@@ -20,7 +20,6 @@ use nom::branch::alt;
 use nom::bytes::complete::tag;
 use nom::bytes::complete::take_while;
 use nom::bytes::complete::take_while1;
-use nom::character::complete::digit1;
 use nom::character::complete::one_of;
 use nom::combinator::opt;
 use nom::combinator::recognize;
@@ -53,6 +52,7 @@ pub enum Kind {
     EscapedString,
     NationalString,
     Hex,
+    Binary,
     Number,
     Parameter,
     Symbol,
@@ -112,7 +112,18 @@ impl Token<'_> {
             let quote = &self.text[..1];
             return self.text[1..self.text.len() - 1].replace(&quote.repeat(2), quote);
         }
+        if self.kind == Kind::Number {
+            return strip_underscores(self.text);
+        }
         self.text.to_owned()
+    }
+}
+
+pub(crate) fn strip_underscores(text: &str) -> String {
+    if text.contains('_') {
+        text.replace('_', "")
+    } else {
+        text.to_owned()
     }
 }
 
@@ -129,13 +140,46 @@ fn word_continue(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '$')
 }
 
+fn scan_radix_digits(input: &str, is_digit: impl Fn(u8) -> bool) -> usize {
+    let bytes = input.as_bytes();
+    if !bytes.first().copied().is_some_and(&is_digit) {
+        return 0;
+    }
+    let mut i = 1;
+    while i < bytes.len() {
+        if is_digit(bytes[i]) {
+            i += 1;
+        } else if bytes[i] == b'_' && bytes.get(i + 1).copied().is_some_and(&is_digit) {
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn decimal_digits(input: &str) -> IResult<&str, &str> {
+    let len = scan_radix_digits(input, |b| b.is_ascii_digit());
+    if len == 0 {
+        Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::Digit,
+        )))
+    } else {
+        Ok((&input[len..], &input[..len]))
+    }
+}
+
 fn number(input: &str) -> IResult<&str, &str> {
     recognize(pair(
         alt((
-            recognize(pair(digit1, opt(pair(tag("."), opt(digit1))))),
-            recognize(preceded(tag("."), digit1)),
+            recognize(pair(
+                decimal_digits,
+                opt(pair(tag("."), opt(decimal_digits))),
+            )),
+            recognize(preceded(tag("."), decimal_digits)),
         )),
-        opt((one_of("eE"), opt(one_of("+-")), digit1)),
+        opt((one_of("eE"), opt(one_of("+-")), decimal_digits)),
     ))
     .parse(input)
 }
@@ -388,16 +432,32 @@ impl<'a> TokenCursor<'a> {
             });
         }
         if input.starts_with("0x") || input.starts_with("0X") {
-            let length = 2 + input[2..]
-                .bytes()
-                .take_while(|b| b.is_ascii_hexdigit())
-                .count();
-            let end = start + length;
-            if length == 2 {
+            let digits = scan_radix_digits(&input[2..], |b| b.is_ascii_hexdigit());
+            let end = start + 2 + digits;
+            if digits == 0 {
+                if self.sql[end..].starts_with(word_continue) {
+                    return Some(self.finish_numeric(start, end, Kind::Hex));
+                }
                 self.pos = end;
                 return Some(RawToken::InvalidHex { start });
             }
             return Some(self.finish_numeric(start, end, Kind::Hex));
+        }
+        if input.starts_with("0b") || input.starts_with("0B") {
+            let digits = scan_radix_digits(&input[2..], |b| matches!(b, b'0' | b'1'));
+            let end = start + 2 + digits;
+            if digits == 0 {
+                let glued = self.sql[end..]
+                    .find(|c| !word_continue(c))
+                    .unwrap_or(self.sql.len() - end);
+                let span = SourceSpan {
+                    start,
+                    end: end + glued,
+                };
+                self.pos = span.end;
+                return Some(RawToken::GluedNumber { span });
+            }
+            return Some(self.finish_numeric(start, end, Kind::Binary));
         }
         if input.starts_with("N'") || input.starts_with("n'") {
             return Some(match quoted(&input[1..], '\'') {
@@ -551,7 +611,8 @@ impl<'a> TokenCursor<'a> {
     }
 
     fn finish_numeric(&mut self, start: usize, end: usize, kind: Kind) -> RawToken<'a> {
-        // `1_000`, `0b1` or `2day` would otherwise read as a number and an alias.
+        // Reject trailing underscores, consecutive underscores, or glued suffixes
+        // like `100_`, `1__000`, `1._0`, `0b102`, or `2day`.
         if self.sql[end..].starts_with(word_continue) {
             let glued = self.sql[end..]
                 .find(|c| !word_continue(c))
