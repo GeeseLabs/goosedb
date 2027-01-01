@@ -30,7 +30,10 @@ pub use feedback::sparse_meets_savings_threshold;
 use goose_function::predicate::EarlyPredicate;
 use goose_function::predicate::sparse_keys_exclude_scalars;
 use goose_function::stats::ColumnStats;
+use goose_function::stats::ColumnStatsUnit;
+use goose_function::stats::eval_predicate_on_stats;
 use goose_ir::BinaryOp;
+use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
@@ -55,7 +58,7 @@ impl<'a> SparseRowGroups<'a> {
             filters
                 .iter()
                 .filter_map(|filter| {
-                    let index = schema.index_of(&filter.column_name)?;
+                    let index = filter.resolve_index(schema)?;
                     let keys = filter.sorted_integer_keys(&schema.field(index).data_type)?;
                     Some((index, keys))
                 })
@@ -89,9 +92,20 @@ pub struct FilterStage {
 }
 
 pub fn expr_only_uses_schema(expr: &Expr, schema: &Schema) -> bool {
-    let mut cols = std::collections::HashSet::new();
-    expr.referenced_columns(&mut cols);
-    cols.iter().all(|name| schema.index_of(name).is_some())
+    let schema_has_ids = schema
+        .fields
+        .iter()
+        .any(|f| f.column_id() != ColumnId::UNBOUND);
+    !expr.any_expr(&mut |node| match node {
+        Expr::Column { id, name, .. } => {
+            if *id != ColumnId::UNBOUND && schema_has_ids {
+                schema.index_of_id(*id).is_none()
+            } else {
+                schema.index_of(name).is_none()
+            }
+        }
+        _ => false,
+    })
 }
 
 fn scalar_compatible_with_col(sv: &ScalarValue, dt: &DataType) -> bool {
@@ -133,7 +147,7 @@ pub fn parquet_supports_exact_runtime_filter(schema: &Schema, rf: &RuntimeFilter
     if !rf.is_exact() {
         return false;
     }
-    let Some(field) = schema.field_by_name(&rf.column_name) else {
+    let Some(field) = rf.resolve_field(schema) else {
         return false;
     };
     match &rf.kind {
@@ -232,7 +246,7 @@ pub fn scan_runtime_filters(filters: &[RuntimeFilter]) -> Vec<&RuntimeFilter> {
         if rf.is_advisory()
             && !rf.is_exact()
             && filters.iter().any(|other| {
-                other.column_name == rf.column_name
+                other.same_target(rf)
                     && other.logical_type() == rf.logical_type()
                     && other.is_exact()
                     && other.estimated_selectivity <= rf.estimated_selectivity
@@ -242,9 +256,7 @@ pub fn scan_runtime_filters(filters: &[RuntimeFilter]) -> Vec<&RuntimeFilter> {
         }
         if rf.is_exact()
             && let Some(prev) = kept.iter_mut().find(|p| {
-                p.column_name == rf.column_name
-                    && p.logical_type() == rf.logical_type()
-                    && p.kind == rf.kind
+                p.same_target(rf) && p.logical_type() == rf.logical_type() && p.kind == rf.kind
             })
         {
             if prev.is_advisory() && !rf.is_advisory() {
@@ -265,7 +277,7 @@ fn for_each_early_predicate<'a>(
     mut on_pred: impl FnMut(usize, EarlyPredicate),
 ) {
     for rf in runtime_filters {
-        if let Some(idx) = schema.index_of(&rf.column_name) {
+        if let Some(idx) = rf.resolve_index(schema) {
             on_pred(idx, EarlyPredicate::Runtime(rf.clone()));
         }
     }
@@ -316,14 +328,12 @@ pub fn is_rg_tautology(
     if !non_null {
         return false;
     }
-    match pred {
-        EarlyPredicate::IsNotNull => true,
-        EarlyPredicate::Cmp { op, lit } => {
-            scalar_compatible_with_col(lit, dt) && covers_int_range(*op, lit, dt, col_stats)
-        }
-        EarlyPredicate::Runtime(rf) => covers_int_runtime_range(rf, dt, col_stats),
-        _ => false,
-    }
+    eval_predicate_on_stats(
+        pred,
+        ColumnStatsUnit::from_parts(col_stats, false, true),
+        dt,
+    )
+    .is_always_true()
 }
 
 /// Combined continuous selectivity for all predicates on one column in a row group or stripe.
@@ -598,49 +608,6 @@ fn rg_int_bounds(col_stats: Option<&ColumnStats>, dt: Option<&DataType>) -> Opti
     let lo = scalar_as_i128(min, dt)?;
     let hi = scalar_as_i128(max, dt)?;
     (hi >= lo).then_some((lo, hi))
-}
-
-/// A range-only integer runtime filter passes every value within its bounds. Exact
-/// bitsets and Bloom filters can still reject such a value, and `Empty` rejects all.
-fn covers_int_runtime_range(
-    rf: &RuntimeFilter,
-    dt: &DataType,
-    stats: Option<&ColumnStats>,
-) -> bool {
-    let (min, max) = match &rf.kind {
-        RuntimeFilterKind::Int {
-            min,
-            max,
-            membership: IntMembership::RangeOnly,
-            ..
-        } => (i128::from(*min), i128::from(*max)),
-        _ => return false,
-    };
-    // Decimal statistics are unscaled, so the bounds must carry the column's scale.
-    if matches!(dt, DataType::Decimal(..)) && rf.logical_type() != Some(dt) {
-        return false;
-    }
-    rg_int_bounds(stats, Some(dt)).is_some_and(|(lo, hi)| min <= lo && hi <= max)
-}
-
-/// The estimated pass rate can round to one even when an endpoint fails the predicate.
-fn covers_int_range(
-    op: BinaryOp,
-    lit: &ScalarValue,
-    dt: &DataType,
-    stats: Option<&ColumnStats>,
-) -> bool {
-    let Some(((lo, hi), value)) = rg_int_bounds(stats, Some(dt)).zip(scalar_as_i128(lit, Some(dt)))
-    else {
-        return false;
-    };
-    match op {
-        BinaryOp::Lt => hi < value,
-        BinaryOp::LtEq => hi <= value,
-        BinaryOp::Gt => lo > value,
-        BinaryOp::GtEq => lo >= value,
-        _ => false,
-    }
 }
 
 fn estimate_rg_int_overlap(rg_lo: i128, rg_hi: i128, pred_lo: i128, pred_hi: i128) -> f64 {

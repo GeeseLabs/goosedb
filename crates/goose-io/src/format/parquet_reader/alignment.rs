@@ -610,16 +610,30 @@ pub(crate) fn requested_columns(
     filters: &[Expr],
     runtime_filters: &[RuntimeFilter],
 ) -> Vec<usize> {
-    let mut names = HashSet::new();
-    for expr in filters {
-        expr.referenced_columns(&mut names);
-    }
+    let schema_has_ids = schema
+        .fields
+        .iter()
+        .any(|f| f.column_id() != goose_ir::ColumnId::UNBOUND);
     let mut indices = projection.to_vec();
-    indices.extend(names.iter().filter_map(|name| schema.index_of(name)));
+    for expr in filters {
+        let _ = expr.any_expr(&mut |node| {
+            if let Expr::Column { id, name, .. } = node {
+                let idx = if *id != goose_ir::ColumnId::UNBOUND && schema_has_ids {
+                    schema.index_of_id(*id)
+                } else {
+                    schema.index_of(name)
+                };
+                if let Some(idx) = idx {
+                    indices.push(idx);
+                }
+            }
+            false
+        });
+    }
     indices.extend(
         runtime_filters
             .iter()
-            .filter_map(|rf| schema.index_of(&rf.column_name)),
+            .filter_map(|rf| rf.resolve_index(schema)),
     );
     indices.sort_unstable();
     indices.dedup();

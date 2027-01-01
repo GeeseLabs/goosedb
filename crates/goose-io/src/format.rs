@@ -30,6 +30,7 @@ pub mod parquet_reader;
 pub mod parquet_variant;
 pub mod parquet_writer;
 pub mod range_source;
+pub mod scan_agg;
 pub mod scan_cursor;
 pub mod stage_scan;
 pub mod table_source;

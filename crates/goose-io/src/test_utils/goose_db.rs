@@ -159,7 +159,7 @@ pub mod scan {
         pub use crate::coalesce::CoalescedReadPlan;
     }
     pub mod cursor {
-        pub use crate::goose_db::scan::cursor::aggregate::WIDE_DECIMAL_RADIX;
+        pub use crate::format::scan_agg::WIDE_DECIMAL_RADIX;
     }
     pub mod packed_exec {
         pub use crate::goose_db::scan::tautology::stripe_always_true_by_predicates;

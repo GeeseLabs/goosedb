@@ -24,9 +24,9 @@ use goose_vector::RowVector;
 use goose_vector::ScanAggOp;
 use goose_vector::ScanAggSpec;
 use goose_vector::ScanAggStateKind;
-use goose_vector::Vector;
 use parquet::basic::Type as PhysicalType;
 
+use crate::format::scan_agg::ScanAggPartialBuilder;
 use crate::table_source::ParquetMorsel;
 
 /// A complete partial state owns no file handles or prefetch tickets. The original
@@ -152,16 +152,11 @@ impl ParquetMorsel {
             })
         };
 
-        let mut columns = Vec::with_capacity(aggs.len());
-        for (spec, field) in aggs.iter().zip(&partial_schema.fields) {
+        let mut builder = ScanAggPartialBuilder::new(partial_schema);
+        for spec in aggs {
             let value = scalar(spec)?;
-            if field.data_type != value.data_type() {
-                return None;
-            }
-            columns.push(Vector::new_constant(value, 1));
+            builder.push_scalar(&spec.state_kind, value)?;
         }
-        Some(Arc::new(FooterRow(
-            RowVector::new(partial_schema, columns).ok()?,
-        )))
+        Some(Arc::new(FooterRow(builder.finish().ok()?)))
     }
 }

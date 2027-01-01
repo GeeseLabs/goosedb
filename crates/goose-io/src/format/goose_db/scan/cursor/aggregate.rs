@@ -20,7 +20,6 @@ use exn::Result;
 use goose_ir::ColumnProjection;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
-use goose_vector::AlignedBuffer;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::ScanAggAdjOp;
@@ -31,6 +30,8 @@ use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
 use crate::IoError;
+use crate::format::scan_agg::ScanAggPartialBuilder;
+use crate::format::scan_agg::WideDecimalAccumulator;
 use crate::goose_db::codec::schema::FormatResultExt as _;
 use crate::goose_db::paged::PageDecodeScratch;
 use crate::goose_db::paged::PageEncoding;
@@ -40,163 +41,10 @@ use crate::goose_db::paged::StripeDecomp;
 use crate::goose_db::scan::GoosePushedAggPlan;
 use crate::goose_db::scan::cursor::GooseMorselCursor;
 
-pub const WIDE_DECIMAL_RADIX: i128 = 10_000_000_000_000_000_000;
-
-// Keep the common case in i128. On overflow carry whole radix
-// units into a second limb, allowing later pages to cancel the excess.
-#[derive(Clone, Copy, Default)]
-struct Accumulator {
-    value: Option<i128>,
-    high: i128,
-}
-
-impl Accumulator {
-    fn add(&mut self, v: i128) -> Result<(), IoError> {
-        let current = self.value.unwrap_or_default();
-        self.value = Some(if let Some(sum) = current.checked_add(v) {
-            sum
-        } else {
-            let r = WIDE_DECIMAL_RADIX;
-            self.high = self
-                .high
-                .checked_add(current / r + v / r)
-                .ok_or_else(|| IoError::overflow("SUM accumulator overflow"))?;
-            current % r + v % r
-        });
-        Ok(())
-    }
-
-    fn narrow(self) -> Result<i128, IoError> {
-        if self.high == 0 {
-            return Ok(self.value.unwrap_or_default());
-        }
-        let (low, high) = self.parts()?;
-        high.checked_mul(WIDE_DECIMAL_RADIX)
-            .and_then(|v| v.checked_add(low))
-            .ok_or_else(|| IoError::overflow("SUM accumulator overflow").into())
-    }
-
-    fn parts(self) -> Result<(i128, i128), IoError> {
-        let v = self.value.unwrap_or_default();
-        let r = WIDE_DECIMAL_RADIX;
-        let high = self
-            .high
-            .checked_add(v / r)
-            .ok_or_else(|| IoError::overflow("SUM accumulator overflow"))?;
-        let low = v % r;
-        // The wire format uses truncating division, with like-signed parts.
-        let borrow = if low.signum() * high.signum() < 0 {
-            high.signum()
-        } else {
-            0
-        };
-        Ok((low + borrow * r, high - borrow))
-    }
-}
-
 pub(crate) fn build_empty_pushed_agg_batch(
     plan: &GoosePushedAggPlan,
 ) -> Result<RowVector, IoError> {
-    let mut cols: Vec<Vector> = Vec::with_capacity(plan.partial_schema.len());
-    for spec in &plan.aggs {
-        append_agg_state_columns(&spec.state_kind, 0, Accumulator::default(), &mut cols)?;
-    }
-    RowVector::new_with_rows(Arc::clone(&plan.partial_schema), cols, 1)
-        .map_err(IoError::from_vector)
-}
-
-fn append_agg_state_columns(
-    state_kind: &ScanAggStateKind,
-    non_null_count: u64,
-    acc: Accumulator,
-    cols: &mut Vec<Vector>,
-) -> Result<(), IoError> {
-    match state_kind {
-        ScanAggStateKind::CountI64 => {
-            cols.push(Vector::Flat(FlatVector::Int64 {
-                values: AlignedBuffer::from_slice(&[non_null_count as i64]),
-                nulls: None,
-            }));
-        }
-        ScanAggStateKind::SignedIntSum2 => {
-            if non_null_count == 0 {
-                let null_i64 = Vector::new_null(DataType::Int64, 1);
-                cols.push(null_i64.clone());
-                cols.push(null_i64);
-            } else {
-                let sum = acc.narrow()?;
-                let lo = sum as i64;
-                let hi = (sum >> 64) as i64;
-                cols.push(Vector::Flat(FlatVector::Int64 {
-                    values: AlignedBuffer::from_slice(&[lo]),
-                    nulls: None,
-                }));
-                cols.push(Vector::Flat(FlatVector::Int64 {
-                    values: AlignedBuffer::from_slice(&[hi]),
-                    nulls: None,
-                }));
-            }
-        }
-        ScanAggStateKind::DecimalSum1 { precision, scale } => {
-            let dt = DataType::Decimal(*precision, *scale);
-            if non_null_count == 0 {
-                cols.push(Vector::new_null(dt, 1));
-            } else {
-                let sum = goose_ir::decimal::checked_coefficient(acc.narrow()?, *precision, *scale)
-                    .map_err(|_| IoError::overflow("Decimal SUM overflow"))?;
-                cols.push(Vector::Flat(FlatVector::Decimal128 {
-                    values: AlignedBuffer::from_slice(&[sum]),
-                    precision: *precision,
-                    scale: *scale,
-                    nulls: None,
-                }));
-            }
-        }
-        ScanAggStateKind::WideDecimalSum3 { scale } => {
-            let (low, high) = acc.parts()?;
-            goose_ir::decimal::checked_coefficient(high, 38, 0)
-                .map_err(|_| IoError::overflow("Decimal SUM overflow"))?;
-            cols.push(Vector::Flat(FlatVector::Int64 {
-                values: AlignedBuffer::from_slice(&[non_null_count as i64]),
-                nulls: None,
-            }));
-            cols.push(Vector::Flat(FlatVector::Decimal128 {
-                values: AlignedBuffer::from_slice(&[low]),
-                precision: 38,
-                scale: *scale,
-                nulls: None,
-            }));
-            cols.push(Vector::Flat(FlatVector::Decimal128 {
-                values: AlignedBuffer::from_slice(&[high]),
-                precision: 38,
-                scale: 0,
-                nulls: None,
-            }));
-        }
-        ScanAggStateKind::MinMaxScalar { output_type } => {
-            if non_null_count == 0 {
-                cols.push(Vector::new_null(output_type.clone(), 1));
-            } else {
-                let v = acc.value.unwrap_or(0);
-                let scalar = match output_type {
-                    DataType::Int8 => ScalarValue::Int8(v as i8),
-                    DataType::Int16 => ScalarValue::Int16(v as i16),
-                    DataType::Int32 => ScalarValue::Int32(v as i32),
-                    DataType::Int64 => ScalarValue::Int64(v as i64),
-                    DataType::UInt8 => ScalarValue::UInt8(v as u8),
-                    DataType::UInt16 => ScalarValue::UInt16(v as u16),
-                    DataType::UInt32 => ScalarValue::UInt32(v as u32),
-                    DataType::UInt64 => ScalarValue::UInt64(v as u64),
-                    DataType::Date32 => ScalarValue::Date32(v as i32),
-                    DataType::TimestampMicros => ScalarValue::TimestampMicros(v as i64),
-                    DataType::Decimal(p, s) => ScalarValue::Decimal128(v, *p, *s),
-                    _ => exn::bail!(IoError::internal("Unsupported pushed extremum type")),
-                };
-                cols.push(Vector::Flat(Vector::new_constant(scalar, 1).to_flat()));
-            }
-        }
-    }
-    Ok(())
+    ScanAggPartialBuilder::build_empty(&plan.aggs, Arc::clone(&plan.partial_schema))
 }
 
 // The range planner and accumulator must agree before we omit a page read.
@@ -320,7 +168,7 @@ impl GooseMorselCursor {
             .expect("pushed aggregate plan");
         let num_aggs = plan.aggs.len();
         let mut counts = vec![0u64; num_aggs];
-        let mut vals = vec![Accumulator::default(); num_aggs];
+        let mut vals = vec![WideDecimalAccumulator::default(); num_aggs];
 
         let mut pooled = self
             .morsel
@@ -383,10 +231,10 @@ impl GooseMorselCursor {
                         let acc = &mut vals[agg_i];
                         match spec.op {
                             ScanAggOp::MinCol { .. } => {
-                                acc.value = Some(acc.value.map_or(v, |old| old.min(v)))
+                                acc.set_value(acc.value().map_or(v, |old| old.min(v)))
                             }
                             ScanAggOp::MaxCol { .. } => {
-                                acc.value = Some(acc.value.map_or(v, |old| old.max(v)))
+                                acc.set_value(acc.value().map_or(v, |old| old.max(v)))
                             }
                             _ => acc.add(v)?,
                         }
@@ -490,12 +338,11 @@ impl GooseMorselCursor {
         }
         self.morsel.source_ctx.scratch_pool.lock().push(pooled);
 
-        let mut out_cols = Vec::with_capacity(plan.partial_schema.len());
+        let mut builder = ScanAggPartialBuilder::new(Arc::clone(&plan.partial_schema));
         for (agg_i, spec) in plan.aggs.iter().enumerate() {
-            append_agg_state_columns(&spec.state_kind, counts[agg_i], vals[agg_i], &mut out_cols)?;
+            builder.push_accumulated(&spec.state_kind, counts[agg_i], vals[agg_i])?;
         }
-        RowVector::new_with_rows(Arc::clone(&plan.partial_schema), out_cols, 1)
-            .map_err(IoError::from_vector)
+        builder.finish()
     }
 
     fn update_page_pushed_agg(
@@ -503,7 +350,7 @@ impl GooseMorselCursor {
         spec: &ScanAggSpec,
         input: &PageAggInput<'_>,
         count: &mut u64,
-        acc: &mut Accumulator,
+        acc: &mut WideDecimalAccumulator,
     ) -> Result<(), IoError> {
         let PageAggInput {
             p_idx,
@@ -566,7 +413,7 @@ impl GooseMorselCursor {
                     sparse_indices.is_some() && (sub_vec.is_some() || !self.cols[col].evaluated);
                 let mut fold_one = |v: i128| -> Result<(), IoError> {
                     *count += 1;
-                    match (&spec.op, acc.value.as_mut()) {
+                    match (&spec.op, acc.value_mut().as_mut()) {
                         (ScanAggOp::SumCol { .. }, _) => acc.add(v)?,
                         (ScanAggOp::MinCol { .. }, Some(cur)) => {
                             if matches!(
@@ -596,7 +443,7 @@ impl GooseMorselCursor {
                                 *cur = v;
                             }
                         }
-                        (_, None) => acc.value = Some(v),
+                        (_, None) => acc.set_value(v),
                         _ => unreachable!(),
                     }
                     Ok(())
