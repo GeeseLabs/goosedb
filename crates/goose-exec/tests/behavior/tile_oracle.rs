@@ -363,6 +363,15 @@ fn live_and_short_circuited_faults_use_the_right_lane_of_the_second_tile() {
         for (fault, code, good) in [
             (lit(i64::MAX) + bad.clone(), ErrorCode::Overflow, i64::MAX),
             (
+                binary(
+                    lit(i64::MIN),
+                    BinaryOp::IntDiv,
+                    lit(1_i64) - bad.clone() * lit(2_i64),
+                ),
+                ErrorCode::Overflow,
+                i64::MIN,
+            ),
+            (
                 binary(lit(7_i64), BinaryOp::IntDiv, lit(1_i64) - bad.clone()),
                 ErrorCode::DivisionByZero,
                 7,
@@ -374,7 +383,7 @@ fn live_and_short_circuited_faults_use_the_right_lane_of_the_second_tile() {
             ),
         ] {
             let live = project(fault.clone(), DataType::Int64);
-            let boolean = fault.clone().gt(lit(0_i64));
+            let boolean = fault.clone().eq(lit(good));
             let case = Expr::Case {
                 operand: None,
                 when_then: vec![(guarded.clone(), lit(23_i64))],
