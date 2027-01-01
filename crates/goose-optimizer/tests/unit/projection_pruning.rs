@@ -303,6 +303,8 @@ fn deep_union_cte_is_visited_once_per_pruning_walk() {
 
 #[test]
 fn right_join_requires_a_unique_infallible_left_key() {
+    use goose_optimizer::rules::JoinReductions;
+
     let left = Schema::new(vec![
         Field::new("l", DataType::Int64, false).with_id(ColumnId(1)),
     ]);
@@ -310,7 +312,7 @@ fn right_join_requires_a_unique_infallible_left_key() {
         Field::new("r", DataType::Int64, false).with_id(ColumnId(2)),
     ]);
     for rows in [1, 2] {
-        let plan = LogicalPlan::Join {
+        let join = LogicalPlan::Join {
             left: Box::new(LogicalPlan::Values {
                 schema: left.clone(),
                 rows: vec![vec![goose_ir::ScalarValue::Int64(1)]; rows],
@@ -323,13 +325,27 @@ fn right_join_requires_a_unique_infallible_left_key() {
             condition: Some(col_ref(left.field(0)).eq(col_ref(right.field(0)))),
             schema: left.merge(&right),
         };
-        let (plan, _) = prune_node(plan, &HashSet::from([right.field(0).column_id()])).unwrap();
-        assert_eq!(matches!(plan, LogicalPlan::TableScan(_)), rows == 1);
+        let plan = LogicalPlan::Project {
+            input: Box::new(join),
+            exprs: vec![col_ref(right.field(0))],
+            schema: right.clone(),
+        };
+        let (plan, changed) = JoinReductions.optimize(plan).unwrap();
+        assert_eq!(changed, rows == 1);
+        let LogicalPlan::Project { input, .. } = &plan else {
+            panic!()
+        };
+        assert_eq!(
+            matches!(input.as_ref(), LogicalPlan::TableScan(_)),
+            rows == 1
+        );
     }
 }
 
 #[test]
 fn join_elimination_prunes_a_shared_reference_once() {
+    use goose_optimizer::rules::JoinReductions;
+
     let int = |name, id| Field::new(name, DataType::Int64, false).with_id(ColumnId(id));
     let shared = Schema::new(vec![int("a", 1), int("b", 2), int("c", 3)]);
     let lookup = Schema::new(vec![int("r", 4)]);
@@ -346,23 +362,32 @@ fn join_elimination_prunes_a_shared_reference_once() {
         condition: Some(col_ref(shared.field(0)).eq(col_ref(lookup.field(0)))),
         schema: shared.merge(&lookup),
     };
+    let proj = LogicalPlan::Project {
+        input: Box::new(join),
+        exprs: vec![col_ref(shared.field(2))],
+        schema: shared.project(&[2]).unwrap(),
+    };
     let plan = LogicalPlan::WithCtes {
         ctes: vec![goose_ir::CteDef {
             id: 1,
             materialized: true,
             plan: LogicalPlan::TableScan(TableScanSpec::new("t", shared.clone())),
         }],
-        body: Box::new(join),
+        body: Box::new(proj),
     };
-    // Eliminating the join walks the preserved side again, which already reads [a, c].
-    let required = HashSet::from([shared.field(2).column_id()]);
-    let (pruned, changed) = prune_node(plan, &required).unwrap();
+    // JoinReductions removes the unneeded outer join, then ProjectionPruning narrows the CTE.
+    let (reduced, changed) = JoinReductions.optimize(plan).unwrap();
     assert!(changed);
+    let (pruned, pruned_changed) = ProjectionPruning.optimize(reduced).unwrap();
+    assert!(pruned_changed);
     let LogicalPlan::WithCtes { body, .. } = &pruned else {
         panic!()
     };
-    let LogicalPlan::CteRef { schema, .. } = body.as_ref() else {
+    let LogicalPlan::Project { input, .. } = body.as_ref() else {
         panic!("{body}")
     };
-    assert_eq!(*schema, shared.project(&[0, 2]).unwrap());
+    let LogicalPlan::CteRef { schema, .. } = input.as_ref() else {
+        panic!("{input}")
+    };
+    assert_eq!(*schema, shared.project(&[2]).unwrap());
 }

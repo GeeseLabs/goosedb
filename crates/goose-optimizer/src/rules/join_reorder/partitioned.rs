@@ -442,7 +442,7 @@ impl Layout {
         for set in 1..rows.len() {
             let leaf = set.trailing_zeros() as usize;
             widths[set] = widths[set & (set - 1)].saturating_add(schemas[leaf].nominal_row_bytes());
-            bytes[set] = (rows[set] * widths[set] as f64).ceil() as u64;
+            bytes[set] = goose_ir::stats::estimated_bytes(rows[set], widths[set]);
         }
         Some(Self {
             keys,
@@ -453,6 +453,90 @@ impl Layout {
             widths,
             pool,
         })
+    }
+
+    /// Build a distributed exchange layout over contracted IDP super-nodes so the final
+    /// exact-DP contraction step runs through [`search`] without a separate DP table.
+    pub(crate) fn for_super_nodes(
+        leaves: &[LogicalPlan],
+        active_orig_masks: &[u64],
+        edges: &[EquiEdge],
+        rows: &[f64],
+        widths: Vec<usize>,
+        pool: JoinReorder,
+    ) -> Self {
+        let schemas: Vec<_> = leaves.iter().map(LogicalPlan::schema_ref).collect();
+        let mut keys = Vec::new();
+        let mut edge_masks = Vec::new();
+        let mut indices = HashMap::new();
+        let mut can_track_keys = true;
+        for e in edges {
+            let Some(a) = active_orig_masks
+                .iter()
+                .position(|&m| m & (1u64 << e.left_leaf) != 0)
+            else {
+                continue;
+            };
+            let Some(b) = active_orig_masks
+                .iter()
+                .position(|&m| m & (1u64 << e.right_leaf) != 0)
+            else {
+                continue;
+            };
+            if a == b {
+                continue;
+            }
+            if keys.len() >= 32 {
+                can_track_keys = false;
+                break;
+            }
+            let ls = &schemas[e.left_leaf];
+            let rs = &schemas[e.right_leaf];
+            let Some(sa) = goose_ir::properties::column_slot(&e.left_expr, ls) else {
+                continue;
+            };
+            let Some(sb) = goose_ir::properties::column_slot(&e.right_expr, rs) else {
+                continue;
+            };
+            if ls.field(sa).data_type != rs.field(sb).data_type {
+                continue;
+            }
+            let mut bit = |slot: (usize, usize)| -> Option<HashKeys> {
+                if let Some(&idx) = indices.get(&slot) {
+                    return Some(1u64 << idx);
+                }
+                let next = indices.len();
+                if next >= 64 {
+                    return None;
+                }
+                indices.insert(slot, next);
+                Some(1u64 << next)
+            };
+            let (Some(bit_a), Some(bit_b)) = (bit((e.left_leaf, sa)), bit((e.right_leaf, sb)))
+            else {
+                can_track_keys = false;
+                break;
+            };
+            keys.push(((a, bit_a), (b, bit_b)));
+            edge_masks.push((1usize << a) | (1usize << b));
+        }
+        if !can_track_keys {
+            keys.clear();
+            edge_masks.clear();
+        }
+        let mut bytes = vec![0u64; rows.len()];
+        for set in 1..rows.len() {
+            bytes[set] = goose_ir::stats::estimated_bytes(rows[set], widths[set]);
+        }
+        Self {
+            keys,
+            edge_masks,
+            leaf_layouts: vec![HashLayout::ANY; active_orig_masks.len()],
+            root_target: None,
+            bytes,
+            widths,
+            pool,
+        }
     }
 }
 

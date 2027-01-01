@@ -20,10 +20,10 @@ use goose_ir::binary;
 use goose_ir::col;
 use goose_ir::col_ref;
 use goose_optimizer::OptimizerRule;
+use goose_optimizer::rules::EagerDistinctPushdown;
 use goose_optimizer::test_utils::MockStats;
 use goose_optimizer::test_utils::count_nodes;
 use goose_optimizer::test_utils::inner_join;
-use goose_optimizer::test_utils::intersect_inputs::*;
 use goose_optimizer::test_utils::project;
 use goose_optimizer::test_utils::scan;
 
@@ -66,7 +66,7 @@ fn unknown_tuple_domain_keeps_the_original_input() {
         vec![col("tag")],
     );
     let plan = intersect_plan(projected.clone(), projected, JoinType::LeftSemi, true);
-    let (optimized, changed) = IntersectInputs
+    let (optimized, changed) = EagerDistinctPushdown
         .optimize_with_stats(plan.clone(), Some(&stats))
         .unwrap();
     assert!(!changed);
@@ -91,40 +91,40 @@ fn only_shrinks_repetitive_inputs_of_distinct_intersections() {
     let intersect_distinct =
         intersect_plan(sale_tags.clone(), domain.clone(), JoinType::LeftSemi, true);
     assert_eq!(
-        IntersectInputs
+        EagerDistinctPushdown
             .optimize_with_stats(intersect_distinct.clone(), None)
             .unwrap()
             .0,
         intersect_distinct
     );
-    // Many sales per item: IntersectInputs still wraps the repetitive input with
-    // LogicalPlan::distinct so downstream EagerDistinctPushdown has a distinct node to push
-    // below the fact-dimension join (avoiding the deadlock where neither rule fires).
+    // Many sales per item: EagerDistinctPushdown shrinks the repetitive INTERSECT input and
+    // pushes DISTINCT below the fact-dimension join in one pass.
     let large = MockStats::rows([("sales", 40_000), ("items", 100)]).with_ndvs(ndvs);
-    let (opt_large, changed_large) = IntersectInputs
+    let (opt_large, changed_large) = EagerDistinctPushdown
         .optimize_with_stats(intersect_distinct.clone(), Some(&large))
         .unwrap();
     assert!(changed_large);
-    assert_eq!(
-        count_nodes(&opt_large, LogicalPlan::is_distinct_aggregate),
-        1
+    assert!(
+        count_nodes(&opt_large, LogicalPlan::is_distinct_aggregate) >= 1,
+        "expected distinct deduplication on large INTERSECT arm:\n{}",
+        opt_large.display_tree()
     );
-    let (opt, changed) = IntersectInputs
+    let (opt, changed) = EagerDistinctPushdown
         .optimize_with_stats(intersect_distinct, Some(&stats))
         .unwrap();
     assert!(changed);
-    assert_eq!(count_nodes(&opt, LogicalPlan::is_distinct_aggregate), 1);
+    assert!(count_nodes(&opt, LogicalPlan::is_distinct_aggregate) >= 1);
     assert!(matches!(opt, LogicalPlan::Project { .. }));
     assert!(
-        !IntersectInputs
+        !EagerDistinctPushdown
             .optimize_with_stats(opt, Some(&stats))
             .unwrap()
             .1
     );
 
-    // EXCEPT (LeftAnti): left is NOT shrunk by IntersectInputs.
+    // EXCEPT (LeftAnti): left is NOT shrunk by EagerDistinctPushdown's INTERSECT rewrite.
     let except_distinct = intersect_plan(sale_tags, domain, JoinType::LeftAnti, true);
-    let (opt_except, changed_except) = IntersectInputs
+    let (opt_except, changed_except) = EagerDistinctPushdown
         .optimize_with_stats(except_distinct.clone(), Some(&stats))
         .unwrap();
     assert!(!changed_except);

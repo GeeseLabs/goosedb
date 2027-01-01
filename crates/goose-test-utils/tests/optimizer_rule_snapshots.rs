@@ -1006,7 +1006,7 @@ fn rule_fixture_ctx_with_stats() -> SessionContext {
         }),
     );
 
-    // `uniq_keys`: 64 unique keys (NDV == rows) for negative `IntersectInputs`.
+    // `uniq_keys`: 64 unique keys (NDV == rows) for negative `EagerDistinctPushdown` INTERSECT.
     let uniq_schema = Schema::new(vec![
         Field::new("id", DataType::Int32, false),
         Field::new("a1", DataType::Decimal(12, 2), false),
@@ -1256,60 +1256,6 @@ ORDER BY a.k NULLS LAST",
 }
 
 #[test]
-fn rule_intersect_inputs() {
-    let ctx = rule_fixture_ctx_with_stats();
-    run_rule_suite(
-        &ctx,
-        "IntersectInputs",
-        "intersect_inputs",
-        &[
-            RuleCase {
-                name: "positive_repetitive_fact_dim_join_intersect_shrunk_before_semi_join",
-                sql: "SELECT d.region
-FROM rep_fact r
-JOIN dim d ON r.k = d.id
-INTERSECT
-SELECT region FROM dim
-ORDER BY region NULLS LAST",
-                expect_fired: true,
-            },
-            RuleCase {
-                name: "positive_both_sides_repetitive_fact_dim_join_intersect",
-                sql: "SELECT d.region
-FROM rep_fact r
-JOIN dim d ON r.k = d.id
-WHERE r.flag = 1
-INTERSECT
-SELECT d.region
-FROM rep_fact r
-JOIN dim d ON r.k = d.id
-WHERE r.flag = 0
-ORDER BY region NULLS LAST",
-                expect_fired: true,
-            },
-            RuleCase {
-                name: "negative_except_does_not_shrink_left",
-                sql: "SELECT d.region
-FROM rep_fact r
-JOIN dim d ON r.k = d.id
-EXCEPT
-SELECT region FROM dim
-ORDER BY region NULLS LAST",
-                expect_fired: false,
-            },
-            RuleCase {
-                name: "negative_direct_scan_without_small_tuple_bound_unchanged",
-                sql: "SELECT id FROM uniq_keys
-INTERSECT
-SELECT id FROM dim
-ORDER BY id NULLS LAST",
-                expect_fired: false,
-            },
-        ],
-    );
-}
-
-#[test]
 fn rule_constant_folding() {
     let ctx = rule_fixture_ctx();
     run_rule_suite(
@@ -1412,6 +1358,22 @@ FROM dim d
 LEFT JOIN fact f ON d.id = f.k
 WHERE COALESCE(f.qty, NULL) > 0
 ORDER BY d.id, f.qty",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_eliminate_unneeded_left_join_against_unique_keys",
+                sql: "SELECT d.id, d.region
+FROM dim d
+LEFT JOIN (SELECT k, COUNT(qty) AS total FROM fact GROUP BY k) g ON d.id = g.k
+ORDER BY d.id NULLS LAST, d.region NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_eliminate_unneeded_left_join_with_unused_sum",
+                sql: "SELECT d.id, d.region
+FROM dim d
+LEFT JOIN (SELECT k, SUM(qty) AS total FROM fact GROUP BY k) g ON d.id = g.k
+ORDER BY d.id NULLS LAST, d.region NULLS LAST",
                 expect_fired: true,
             },
             RuleCase {
@@ -1540,22 +1502,6 @@ ORDER BY d.region NULLS LAST, f.qty NULLS LAST",
 FROM dim d
 LEFT JOIN fact f ON d.id = f.k
 ORDER BY d.region NULLS LAST, f.qty NULLS LAST",
-                expect_fired: true,
-            },
-            RuleCase {
-                name: "positive_eliminate_unneeded_left_join_against_unique_keys",
-                sql: "SELECT d.id, d.region
-FROM dim d
-LEFT JOIN (SELECT k, COUNT(qty) AS total FROM fact GROUP BY k) g ON d.id = g.k
-ORDER BY d.id NULLS LAST, d.region NULLS LAST",
-                expect_fired: true,
-            },
-            RuleCase {
-                name: "positive_eliminate_unneeded_left_join_with_unused_sum",
-                sql: "SELECT d.id, d.region
-FROM dim d
-LEFT JOIN (SELECT k, SUM(qty) AS total FROM fact GROUP BY k) g ON d.id = g.k
-ORDER BY d.id NULLS LAST, d.region NULLS LAST",
                 expect_fired: true,
             },
             RuleCase {
@@ -2196,6 +2142,48 @@ JOIN uniq_keys b ON a.id = b.id
 ORDER BY a.id",
                 expect_fired: false,
             },
+            RuleCase {
+                name: "positive_repetitive_fact_dim_join_intersect_shrunk_before_semi_join",
+                sql: "SELECT d.region
+FROM rep_fact r
+JOIN dim d ON r.k = d.id
+INTERSECT
+SELECT region FROM dim
+ORDER BY region NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_both_sides_repetitive_fact_dim_join_intersect",
+                sql: "SELECT d.region
+FROM rep_fact r
+JOIN dim d ON r.k = d.id
+WHERE r.flag = 1
+INTERSECT
+SELECT d.region
+FROM rep_fact r
+JOIN dim d ON r.k = d.id
+WHERE r.flag = 0
+ORDER BY region NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_except_does_not_shrink_left",
+                sql: "SELECT d.region
+FROM rep_fact r
+JOIN dim d ON r.k = d.id
+EXCEPT
+SELECT region FROM dim
+ORDER BY region NULLS LAST",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_direct_scan_without_small_tuple_bound_unchanged",
+                sql: "SELECT id FROM uniq_keys
+INTERSECT
+SELECT id FROM dim
+ORDER BY id NULLS LAST",
+                expect_fired: false,
+            },
         ],
     );
 }
@@ -2382,7 +2370,6 @@ const REGISTERED_RULE_SNAPSHOTS: &[(&str, &str)] = &[
     ("LimitPushdown", "limit_pushdown"),
     ("RedundantElimination", "redundant_elimination"),
     ("GroupedMembership", "grouped_membership"),
-    ("IntersectInputs", "intersect_inputs"),
     ("CommonSubplans", "common_subplans"),
     ("JoinReorder", "join_reorder"),
     ("EagerDistinctPushdown", "eager_distinct_pushdown"),

@@ -27,7 +27,9 @@ pub use cost::JoinTrace;
 pub use cost::PricedSubset;
 use cost::SubsetPricingInput;
 #[cfg(feature = "test-utils")]
-pub(crate) use cost::join_plan_cost;
+pub(crate) use cost::estimate_directional_join_rows;
+#[cfg(feature = "test-utils")]
+pub(crate) use cost::evaluate_join_plan_cost;
 use cost::price_join_pairs;
 use cost::price_subset_mask_rows;
 #[cfg(feature = "test-utils")]

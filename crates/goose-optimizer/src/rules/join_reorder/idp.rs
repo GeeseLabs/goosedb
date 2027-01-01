@@ -154,8 +154,8 @@ fn distributed_step_exchange(
     if pool.workers <= 1 {
         return 0;
     }
-    let l_bytes = (l_rows * l_width as f64).ceil() as u64;
-    let r_bytes = (r_rows * r_width as f64).ceil() as u64;
+    let l_bytes = goose_ir::stats::estimated_bytes(l_rows, l_width);
+    let r_bytes = goose_ir::stats::estimated_bytes(r_rows, r_width);
     pool.choose_exchange(l_bytes, r_bytes, false, false, true, false)
         .1
 }
@@ -402,50 +402,20 @@ pub(crate) fn idp_tree(
     }
 
     let top_tree = if cx.pool.workers > 1 {
-        let mut best_cost = vec![f64::INFINITY; size];
-        let mut split_left = vec![0usize; size];
-        for i in 0..m {
-            best_cost[1usize << i] = 0.0;
-        }
-        for set in 1..size {
-            if set.is_power_of_two() {
-                continue;
-            }
-            for (l, r) in crate::rules::join_reorder::connected_splits(set, &neighbors) {
-                if !best_cost[l].is_finite() || !best_cost[r].is_finite() {
-                    continue;
-                }
-                let net =
-                    distributed_step_exchange(rows[l], widths[l], rows[r], widths[r], cx.pool);
-                let step_cost = cost_model.estimate_step_cost(
-                    rows[l],
-                    rows[r],
-                    widths[r],
-                    rows[set],
-                    widths[set],
-                    net,
-                );
-                let total = best_cost[l] + best_cost[r] + step_cost;
-                if total < best_cost[set] {
-                    best_cost[set] = total;
-                    split_left[set] = l;
-                }
-            }
-        }
-        fn recover_dist(set: usize, split_left: &[usize]) -> JoinTree {
-            if set.is_power_of_two() {
-                return JoinTree::Leaf(set.trailing_zeros() as usize);
-            }
-            let l = split_left[set];
-            JoinTree::join(
-                recover_dist(l, split_left),
-                recover_dist(set ^ l, split_left),
-            )
-        }
-        if !best_cost[size - 1].is_finite() {
+        let active_masks: Vec<u64> = active.iter().map(|node| node.orig_mask).collect();
+        let layout = partitioned::Layout::for_super_nodes(
+            leaves,
+            &active_masks,
+            edges,
+            &rows,
+            widths,
+            cx.pool,
+        );
+        let Some((tree, _)) = partitioned::search::<8>(&neighbors, &rows, None, Some(&layout))
+        else {
             return crate::rules::join_reorder::greedy_tree(ests, edges, cx.trace);
-        }
-        recover_dist(size - 1, &split_left)
+        };
+        tree
     } else {
         partitioned::search::<1>(&neighbors, &rows, Some(&widths), None)?.0
     };

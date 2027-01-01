@@ -478,7 +478,7 @@ impl PlanMemo {
     }
 
     /// Collect enclosing CTE plan references visible from `scope` via `env`.
-    pub(crate) fn cte_plan_map<'a>(
+    pub fn cte_plan_map<'a>(
         &self,
         mut scope: ScopeId,
         env: &CteEnv<'a>,
@@ -957,17 +957,32 @@ impl PlanMemo {
         let root_id = self.intern_tree_ptrs(plan, &mut ptrs);
         let mut ctes: CteEstimates<'a> = HashMap::new();
         if scope != ScopeId::EMPTY {
+            let mut chain: Vec<(u64, PlanId, ScopeId)> = Vec::new();
             let mut seen = FastSet::default();
             let mut cur = scope;
             while cur != ScopeId::EMPTY {
                 let node = &self.scopes[cur.0 as usize];
                 if seen.insert(node.cte_id)
-                    && let Some((def_plan, def_scope)) = node.binding
-                    && let Some(&est) = self.stats_cache.get(&(def_plan, def_scope))
+                    && let Some((def_plan_id, def_scope)) = node.binding
                 {
-                    ctes.insert(node.cte_id, (est, cte_plans.get(&node.cte_id).copied()));
+                    chain.push((node.cte_id, def_plan_id, def_scope));
                 }
                 cur = node.parent;
+            }
+            for (cte_id, def_plan_id, def_scope) in chain.into_iter().rev() {
+                let def_plan = cte_plans.get(&cte_id).copied();
+                let est = if let Some(&cached) = self.stats_cache.get(&(def_plan_id, def_scope)) {
+                    Some(cached)
+                } else if let Some(def) = def_plan {
+                    let est = self.row_estimate_with_ctes(def, def_scope, stats, cte_plans);
+                    self.stats_cache.insert((def_plan_id, def_scope), est);
+                    Some(est)
+                } else {
+                    None
+                };
+                if let Some(est) = est {
+                    ctes.insert(cte_id, (est, def_plan));
+                }
             }
         }
         self.row_estimate_inner(plan, root_id, scope, stats, &ctes, &ptrs)

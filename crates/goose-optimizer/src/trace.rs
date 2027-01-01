@@ -956,23 +956,19 @@ pub(crate) fn diagnose_why_not(
                 "no grouped membership join pattern matched".to_owned()
             }
         }
-        Some(BuiltinRuleId::IntersectInputs) => {
-            if inv.joins == 0 {
-                "no Join nodes in plan".to_owned()
-            } else {
-                "no eligible null-safe LeftSemi intersection input rewrite matched".to_owned()
-            }
-        }
         Some(BuiltinRuleId::PreReorderCommonSubplans | BuiltinRuleId::CommonSubplans) => {
             "no repeated eligible common subplans detected".to_owned()
         }
         Some(BuiltinRuleId::EagerDistinctPushdown) => {
             if !has_stats {
                 "no catalog statistics provided".to_owned()
+            } else if inv.joins == 0 {
+                "no Join nodes in plan".to_owned()
             } else if inv.aggregates == 0 || inv.inner_joins == 0 {
-                "requires both a DISTINCT Aggregate and an Inner Join".to_owned()
+                "requires a DISTINCT-over-Inner-Join or null-safe LeftSemi intersection pattern"
+                    .to_owned()
             } else {
-                "no eligible DISTINCT-over-Inner-Join pattern satisfied cost and safety preconditions"
+                "no eligible DISTINCT-over-Inner-Join or intersection pattern satisfied cost and safety preconditions"
                     .to_owned()
             }
         }

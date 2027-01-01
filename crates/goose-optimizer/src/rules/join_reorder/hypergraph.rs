@@ -42,6 +42,8 @@ use goose_ir::stats::estimate_predicate_selectivity;
 
 use crate::rules::join_reorder::Context;
 use crate::rules::join_reorder::JoinCostModel;
+use crate::rules::join_reorder::cost::StepExchangeInput;
+use crate::rules::join_reorder::cost::step_exchange_bytes;
 use crate::rules::join_reorder::join_domain;
 use crate::rules::join_reorder::split_reorder_condition;
 
@@ -367,58 +369,6 @@ fn equi_key_column_ids(
     (left_ids, right_ids)
 }
 
-struct ExchangeInput<'a> {
-    rows: f64,
-    width: usize,
-    hash_keys: &'a [ColumnId],
-    join_keys: &'a [ColumnId],
-}
-
-fn step_exchange_bytes(
-    left: ExchangeInput<'_>,
-    right: ExchangeInput<'_>,
-    kind: HyperOp,
-    pool: crate::rules::join_reorder::JoinReorder,
-) -> (u64, Vec<ColumnId>) {
-    if pool.workers <= 1 {
-        return (0, Vec::new());
-    }
-    let l_bytes = (left.rows * left.width as f64).ceil() as u64;
-    let r_bytes = (right.rows * right.width as f64).ceil() as u64;
-    let l_aligned = !left.hash_keys.is_empty()
-        && !left.join_keys.is_empty()
-        && left.join_keys.iter().any(|k| left.hash_keys.contains(k));
-    let r_aligned = !right.hash_keys.is_empty()
-        && !right.join_keys.is_empty()
-        && right.join_keys.iter().any(|k| right.hash_keys.contains(k));
-    let (strategy, cost) = pool.choose_exchange(
-        l_bytes,
-        r_bytes,
-        l_aligned,
-        r_aligned,
-        kind == HyperOp::Inner,
-        false,
-    );
-    let out_keys = match strategy {
-        crate::rules::join_reorder::ExchangeStrategy::BroadcastRight => left.hash_keys.to_vec(),
-        crate::rules::join_reorder::ExchangeStrategy::BroadcastLeft => right.hash_keys.to_vec(),
-        crate::rules::join_reorder::ExchangeStrategy::Repartition => {
-            if kind == HyperOp::Inner {
-                let mut keys = left.join_keys.to_vec();
-                for k in right.join_keys {
-                    if !keys.contains(k) {
-                        keys.push(*k);
-                    }
-                }
-                keys
-            } else {
-                left.join_keys.to_vec()
-            }
-        }
-    };
-    (cost, out_keys)
-}
-
 struct HyperCostCtx<'a, 'c, 'p, 'q> {
     ops: &'a [CollectedOp],
     leaves: &'a [&'p LogicalPlan],
@@ -524,19 +474,19 @@ fn evaluate_original_cost(
         let (ljk, rjk) =
             equi_key_column_ids(op.left_leaves, &[op_idx], cost_ctx.ops, cost_ctx.owners);
         let (net, out_keys) = step_exchange_bytes(
-            ExchangeInput {
+            StepExchangeInput {
                 rows: lr.est_rows,
                 width: lw,
                 hash_keys: &lk,
                 join_keys: &ljk,
             },
-            ExchangeInput {
+            StepExchangeInput {
                 rows: rr.est_rows,
                 width: rw,
                 hash_keys: &rk,
                 join_keys: &rjk,
             },
-            op.kind,
+            op.kind == HyperOp::Inner,
             cost_ctx.cx.pool,
         );
         let step_cost = cost_ctx.cost_model.estimate_step_cost(
@@ -783,19 +733,19 @@ pub(crate) fn try_reorder_hypergraph(
                         };
                         let (ljk, rjk) = equi_key_column_ids(s1, &crossing, &tree.ops, &owners);
                         let (net, hash_keys) = step_exchange_bytes(
-                            ExchangeInput {
+                            StepExchangeInput {
                                 rows: e1.rows.est_rows,
                                 width: e1.row_bytes,
                                 hash_keys: &e1.hash_keys,
                                 join_keys: &ljk,
                             },
-                            ExchangeInput {
+                            StepExchangeInput {
                                 rows: e2.rows.est_rows,
                                 width: e2.row_bytes,
                                 hash_keys: &e2.hash_keys,
                                 join_keys: &rjk,
                             },
-                            kind,
+                            kind == HyperOp::Inner,
                             cx.pool,
                         );
                         let step_cost = cost_model.estimate_step_cost(

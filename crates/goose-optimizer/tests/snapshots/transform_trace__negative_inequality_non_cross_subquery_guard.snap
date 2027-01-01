@@ -523,7 +523,6 @@ WithCtes
 [main iter 1] LimitPushdown (unchanged)
 [main iter 1] RedundantElimination (unchanged)
 [pre-reorder iter 2] GroupedMembership (unchanged)
-[pre-reorder iter 2] IntersectInputs (unchanged)
 [pre-reorder iter 2] CommonSubplans (unchanged)
 [pre-reorder iter 2] ProjectionPruning (unchanged)
 [pre-reorder iter 2] RedundantElimination (unchanged)

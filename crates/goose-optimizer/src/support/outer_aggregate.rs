@@ -13,6 +13,8 @@
 // limitations under the License.
 
 //! Move eligible aggregate states below dimension joins.
+use std::collections::HashMap;
+
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -27,8 +29,11 @@ use goose_ir::col_ref;
 use goose_ir::count;
 use goose_ir::count_star;
 use goose_ir::lit;
+use goose_ir::memo::CteEnv;
+use goose_ir::memo::PlanId;
+use goose_ir::memo::PlanMemo;
+use goose_ir::memo::ScopeId;
 use goose_ir::next_column_id;
-use goose_ir::properties::LogicalProperties;
 use goose_ir::scalar_fn;
 use goose_ir::sum;
 
@@ -42,7 +47,11 @@ use crate::support::bindings::total;
 /// each matching dimension key identifies at most one row.
 pub(crate) fn place(
     plan: &LogicalPlan,
+    child_ids: &[PlanId],
     stats: Option<&dyn StatisticsProvider>,
+    memo: &mut PlanMemo,
+    scope: ScopeId,
+    env: &CteEnv<'_>,
 ) -> Option<LogicalPlan> {
     let LogicalPlan::Aggregate {
         input,
@@ -129,13 +138,19 @@ pub(crate) fn place(
             keys.push(k)
         }
     }
+    let join_children = memo.child_ids_of(child_ids[0]);
+    let (fact_id, dim_id) = if fact_right {
+        (join_children[1], join_children[0])
+    } else {
+        (join_children[0], join_children[1])
+    };
     if inner {
         let dim_offset = if fact_right { 0 } else { fs.len() };
         let group_slots: Vec<_> = group_exprs
             .iter()
             .filter_map(|e| slot(e, joined)?.checked_sub(dim_offset))
             .collect();
-        let dim = LogicalProperties::derive(dimension);
+        let dim = memo.properties_with_env(dimension, dim_id, scope, env);
         if !dim.unique_on(&dimension_keys) || !dim.unique_on(&group_slots) {
             return None;
         }
@@ -148,12 +163,20 @@ pub(crate) fn place(
             return None;
         }
     }
-    let props = LogicalProperties::derive(fact);
+    let props = memo.properties_with_env(fact, fact_id, scope, env);
     if !props.infallible || props.unique_on(&keys) {
         return None;
     }
     if let Some(provider) = stats {
-        let rows = goose_ir::stats::cardinality::estimate_cardinality(fact, stats).est_rows;
+        let cte_plans = if scope == ScopeId::EMPTY {
+            HashMap::new()
+        } else {
+            memo.cte_plan_map(scope, env)
+        };
+        let rows = memo
+            .row_estimate_with_ctes(fact, scope, stats, &cte_plans)
+            .cardinality()
+            .est_rows;
         let ndvs = keys
             .iter()
             .map(|k| {
@@ -161,12 +184,14 @@ pub(crate) fn place(
                     fact,
                     &col_ref(fs.field(*k)),
                     provider,
-                    &Default::default(),
+                    &cte_plans,
                 )
             })
             .collect::<Vec<_>>();
         let groups = goose_ir::stats::estimate_group_count(rows, &ndvs);
-        let preserved = goose_ir::stats::cardinality::estimate_cardinality(dimension, stats);
+        let preserved = memo
+            .row_estimate_with_ctes(dimension, scope, stats, &cte_plans)
+            .cardinality();
         // For a filtered dimension, bound the fraction of witness keys it can
         // match. Leave the scan available to the join filter if it can pass
         // fewer rows than a full preaggregation would emit groups.

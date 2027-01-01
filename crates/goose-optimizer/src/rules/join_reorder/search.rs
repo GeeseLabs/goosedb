@@ -42,7 +42,7 @@ use crate::rules::join_reorder::PlanNodes;
 use crate::rules::join_reorder::PricedSubset;
 use crate::rules::join_reorder::SubsetSource;
 use crate::rules::join_reorder::cost::SearchPath;
-use crate::rules::join_reorder::cost::join_plan_cost;
+use crate::rules::join_reorder::cost::evaluate_join_plan_cost;
 use crate::rules::join_reorder::cost::price_join_pairs;
 use crate::rules::join_reorder::cost::price_subsets_with_residuals;
 use crate::rules::join_reorder::equivalent;
@@ -79,7 +79,7 @@ pub(crate) fn reorder_component(
         return abandon(orig_plan, cx, cte_plans, cte_ests, visited);
     };
     if best.guard_cost {
-        let work = |p: &LogicalPlan| join_plan_cost(p, cx.stats, cte_plans, cte_ests).work;
+        let work = |p: &LogicalPlan| evaluate_join_plan_cost(p, cx, cte_plans, cte_ests).work;
         let flat = work(&best.plan);
         let flat_delays = best.delayed.clone();
         let Some((selected, candidate)) = select_bridges(best, flat, |nodes| {

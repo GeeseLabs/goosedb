@@ -369,10 +369,6 @@ pub mod equivalence {
     }
 }
 
-pub mod intersect_inputs {
-    pub use crate::rules::intersect_inputs::IntersectInputs;
-}
-
 pub mod join_reductions {
     use goose_ir::Expr;
     use goose_ir::LogicalPlan;
@@ -487,13 +483,36 @@ pub mod join_reorder {
         crate::rules::join_reorder::join_domain(plan, key, stats, cte_plans)
     }
 
+    pub fn estimate_directional_join_rows(
+        probe_rows: CardinalityEstimate,
+        build_rows: CardinalityEstimate,
+        kind: goose_ir::JoinType,
+        ndvs: &[(Option<u64>, Option<u64>)],
+    ) -> CardinalityEstimate {
+        crate::rules::join_reorder::estimate_directional_join_rows(
+            probe_rows, build_rows, kind, ndvs,
+        )
+    }
+
     pub fn join_plan_cost(
         plan: &LogicalPlan,
         stats: Option<&dyn StatisticsProvider>,
         cte_plans: &HashMap<u64, &LogicalPlan>,
         cte_ests: &HashMap<u64, RowEstimate>,
     ) -> JoinCost {
-        crate::rules::join_reorder::join_plan_cost(plan, stats, cte_plans, cte_ests)
+        crate::rules::join_reorder::evaluate_join_plan_cost(
+            plan,
+            Context {
+                stats,
+                pool: JoinReorder::LOCAL,
+                admission: false,
+                trace: None,
+                memo: None,
+                scope: goose_ir::memo::ScopeId::EMPTY,
+            },
+            cte_plans,
+            cte_ests,
+        )
     }
 
     pub fn join_step_work(probe: f64, build: f64, pairs: f64) -> f64 {
@@ -560,8 +579,21 @@ pub mod join_reorder {
 }
 
 pub mod membership {
-    pub use crate::support::membership::commute;
-    pub use crate::support::membership::place;
+    use goose_ir::LogicalPlan;
+    use goose_ir::StatisticsProvider;
+    use goose_ir::memo::CteEnv;
+    use goose_ir::memo::PlanMemo;
+    use goose_ir::memo::ScopeId;
+
+    pub fn commute(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Option<LogicalPlan> {
+        crate::support::membership::commute_with_stats(p, stats)
+    }
+
+    pub fn place(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Option<LogicalPlan> {
+        let mut memo = PlanMemo::new();
+        let env = CteEnv::empty();
+        crate::support::membership::place(p, stats, &mut memo, ScopeId::EMPTY, &env)
+    }
 }
 
 pub mod outer {

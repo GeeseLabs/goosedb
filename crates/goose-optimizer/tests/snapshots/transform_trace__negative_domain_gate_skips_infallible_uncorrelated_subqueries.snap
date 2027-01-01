@@ -242,7 +242,6 @@ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS cnt]]
 [main iter 2] LimitPushdown (unchanged)
 [main iter 2] RedundantElimination (unchanged)
 [pre-reorder iter 3] GroupedMembership (unchanged)
-[pre-reorder iter 3] IntersectInputs (unchanged)
 [pre-reorder iter 3] CommonSubplans (unchanged)
 [pre-reorder iter 3] ProjectionPruning (unchanged)
 [pre-reorder iter 3] RedundantElimination (unchanged)

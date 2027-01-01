@@ -26,7 +26,6 @@ Project: [DATE_ADD(day, 2, d) AS ts]
 [main iter 0] LimitPushdown (unchanged)
 [main iter 0] RedundantElimination (unchanged)
 [pre-reorder iter 1] GroupedMembership (unchanged)
-[pre-reorder iter 1] IntersectInputs (unchanged)
 [pre-reorder iter 1] CommonSubplans (unchanged)
 [pre-reorder iter 1] ProjectionPruning (unchanged)
 [pre-reorder iter 1] RedundantElimination (unchanged)
