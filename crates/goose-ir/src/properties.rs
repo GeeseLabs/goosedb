@@ -35,6 +35,7 @@ pub use bounds::expr_numeric_bound;
 pub use bounds::expr_proven_numeric_bound;
 pub use bounds::expr_supports_numeric_bound;
 pub use bounds::sum_bound;
+pub use bounds::sum_expr_bound;
 pub use bounds::widen_domain;
 #[cfg(feature = "test-utils")]
 pub use derive::evaluation_is_infallible;
@@ -48,6 +49,7 @@ pub use plan_bounds::column_bounds_in_scope;
 pub use plan_bounds::expr_bounds;
 pub use plan_bounds::expr_bounds_in_scope;
 pub use plan_bounds::is_bounded_int_equality;
+pub use plan_bounds::sum_bounds;
 pub use slot::OrderKey;
 pub use slot::SchemaSlotIndex;
 pub use slot::column_slot;

@@ -11,29 +11,29 @@ Project: [id, scalar(Aggregate: groupBy=[[]], aggr=[[SUM(qty) AS s]]
 
 == Optimization Passes ==
 [main iter 0] SubqueryDecorrelation (APPLIED) [verify: ok]
-Project: [id, CASE WHEN true THEN CASE WHEN (__subquery_3 IS NULL) THEN NULL ELSE __subquery_1 END ELSE NULL END AS res]
+Project: [id, __subquery_1 AS res]
 │ facts: fallible
 └─ Join (Left): on=[id = __subquery_2]
-   │ facts: fallible, bounds={__subquery_3: [true, true] | NULL}
+   │ facts: fallible
    ├─ TableScan: dim projection=[*]
-   └─ Project: [__subquery_1, __subquery_2, true AS __subquery_3]
-      │ facts: fallible, unique=[(__subquery_2)], const={__subquery_3=true}, not_null=[__subquery_3]
-      └─ Project: [s AS __subquery_1, __subquery_0 AS __subquery_2]
-         │ facts: fallible, unique=[(__subquery_2)]
+   └─ Project: [s AS __subquery_1, __subquery_0 AS __subquery_2]
+      │ facts: fallible, unique=[(__subquery_2)]
+      └─ Project: [s, __subquery_0]
+         │ facts: fallible, unique=[(__subquery_0)]
          └─ Aggregate: groupBy=[[k AS __subquery_0]], aggr=[[SUM(qty) AS s]]
             │ facts: fallible, unique=[(__subquery_0)]
             └─ TableScan: fact projection=[*]
 
 == Final Logical Plan == [verify: ok]
-Project: [id, CASE WHEN true THEN CASE WHEN (__subquery_3 IS NULL) THEN NULL ELSE __subquery_1 END ELSE NULL END AS res]
+Project: [id, __subquery_1 AS res]
 │ facts: fallible
 └─ Join (Left): on=[id = __subquery_2]
-   │ facts: fallible, bounds={__subquery_3: [true, true] | NULL}
+   │ facts: fallible
    ├─ TableScan: dim projection=[*]
-   └─ Project: [__subquery_1, __subquery_2, true AS __subquery_3]
-      │ facts: fallible, unique=[(__subquery_2)], const={__subquery_3=true}, not_null=[__subquery_3]
-      └─ Project: [s AS __subquery_1, __subquery_0 AS __subquery_2]
-         │ facts: fallible, unique=[(__subquery_2)]
+   └─ Project: [s AS __subquery_1, __subquery_0 AS __subquery_2]
+      │ facts: fallible, unique=[(__subquery_2)]
+      └─ Project: [s, __subquery_0]
+         │ facts: fallible, unique=[(__subquery_0)]
          └─ Aggregate: groupBy=[[k AS __subquery_0]], aggr=[[SUM(qty) AS s]]
             │ facts: fallible, unique=[(__subquery_0)]
             └─ TableScan: fact projection=[*]

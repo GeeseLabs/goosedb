@@ -751,8 +751,6 @@ pub(crate) use cte::expr_node_count;
 pub(crate) use factor::factor_common_conjuncts;
 pub(crate) use factor::factor_predicate;
 pub(crate) use implied::push_implied;
-#[cfg(feature = "test-utils")]
-pub(crate) use push::is_cross_side_in_join;
 use push::push_filter_through;
 pub(crate) use safety::MAX_PROJECTED_PREDICATE_BYTES;
 pub(crate) use safety::MAX_SUBSTITUTED_PREDICATE_NODES;
@@ -765,8 +763,6 @@ pub(crate) use safety::partition_filter;
 pub(crate) use safety::predicate_bytes;
 #[cfg(feature = "test-utils")]
 pub(crate) use safety::respects_value_equality;
-#[cfg(feature = "test-utils")]
-pub(crate) use safety::unnest_arg_is_safe_array;
 
 pub(crate) mod types {
     use std::borrow::Cow;

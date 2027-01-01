@@ -590,3 +590,62 @@ pub fn sum_bound(input: &DataType, output: &DataType, max_rows: u64) -> Option<N
         _ => None,
     }
 }
+
+/// Prove that `SUM(arg)` into `output` cannot overflow over at most `max_rows` inputs,
+/// refining [`sum_bound`] with an optional certified per-row `input_bound`.
+pub fn sum_expr_bound(
+    input_bound: Option<NumericBound>,
+    input: &DataType,
+    output: &DataType,
+    max_rows: u64,
+) -> Option<NumericBound> {
+    if let Some(bound) = input_bound {
+        let rows = i128::from(max_rows);
+        match (bound, output) {
+            (NumericBound::Integer(lo, hi), dt) if dt.is_integer() => {
+                let (min_sum, max_sum) = if max_rows == 0 {
+                    (Some(0), Some(0))
+                } else {
+                    (
+                        if lo < 0 {
+                            rows.checked_mul(lo)
+                        } else {
+                            Some(lo)
+                        },
+                        if hi > 0 {
+                            rows.checked_mul(hi)
+                        } else {
+                            Some(hi)
+                        },
+                    )
+                };
+                if let (Some(min_sum), Some(max_sum)) = (min_sum, max_sum)
+                    && let Some(proved) = checked_integer_bound(min_sum, max_sum, dt)
+                {
+                    return Some(proved);
+                }
+            }
+            (NumericBound::Integer(lo, hi), DataType::Decimal(out_p, 0)) => {
+                let mag = lo.unsigned_abs().max(hi.unsigned_abs());
+                if let Some(out_mag) = 10_u128.checked_pow(u32::from(*out_p)).map(|v| v - 1)
+                    && let Some(total) = u128::from(max_rows).checked_mul(mag)
+                    && total <= out_mag
+                {
+                    return Some(NumericBound::Decimal(total as i128, 0));
+                }
+            }
+            (NumericBound::Decimal(mag, scale), DataType::Decimal(out_p, out_s))
+                if *out_s == scale && mag >= 0 =>
+            {
+                if let Some(out_mag) = 10_u128.checked_pow(u32::from(*out_p)).map(|v| v - 1)
+                    && let Some(total) = u128::from(max_rows).checked_mul(mag as u128)
+                    && total <= out_mag
+                {
+                    return Some(NumericBound::Decimal(total as i128, *out_s));
+                }
+            }
+            _ => {}
+        }
+    }
+    sum_bound(input, output, max_rows)
+}

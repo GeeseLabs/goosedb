@@ -35,10 +35,6 @@ use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::split_conjunction;
 use goose_ir::split_conjunction_ref;
 
-#[cfg(feature = "test-utils")]
-use crate::algebra::CteBlockAnalysis;
-#[cfg(feature = "test-utils")]
-use crate::algebra::join_exprs_safe;
 use crate::rules::predicate_pushdown::FilterPushCtx;
 use crate::rules::predicate_pushdown::JoinColumns;
 use crate::rules::predicate_pushdown::JoinSide;
@@ -66,105 +62,6 @@ use crate::support::bindings::wrap_filter;
 use crate::support::disjunction::scan_bounds;
 use crate::support::disjunction::side_predicate_by;
 use crate::support::offset;
-
-#[cfg(feature = "test-utils")]
-fn expr_slot_span(expr: &Expr, schema: &Schema) -> Option<(usize, usize)> {
-    let mut span: Option<(usize, usize)> = None;
-    let mut failed = false;
-    expr.any_expr(&mut |e| {
-        if let Expr::Column { .. } = e {
-            let Some(i) = slot(e, schema) else {
-                failed = true;
-                return true;
-            };
-            span = Some(match span {
-                Some((lo, hi)) => (lo.min(i), hi.max(i)),
-                None => (i, i),
-            });
-        }
-        false
-    });
-    (!failed).then_some(span).flatten()
-}
-
-#[cfg(feature = "test-utils")]
-pub(crate) fn is_cross_side_in_join(
-    pred: &Expr,
-    target: &LogicalPlan,
-    target_schema: &Schema,
-    analysis: &mut CteBlockAnalysis,
-) -> bool {
-    let Expr::BinaryExpr {
-        left: a,
-        op: BinaryOp::Eq,
-        right: b,
-        ..
-    } = pred
-    else {
-        return false;
-    };
-    let (Some((mut a_lo, mut a_hi)), Some((mut b_lo, mut b_hi))) = (
-        expr_slot_span(a, target_schema),
-        expr_slot_span(b, target_schema),
-    ) else {
-        return false;
-    };
-    let mut visited = Vec::new();
-    let mut cur = target;
-    let result = loop {
-        let ptr = std::ptr::from_ref(cur) as usize;
-        let spans = [a_lo, a_hi, b_lo, b_hi];
-        if let Some(cached) = analysis.get_cross_eq(ptr, &spans) {
-            break cached;
-        }
-        visited.push((ptr, spans));
-        match cur {
-            LogicalPlan::Join {
-                left: il,
-                right: ir,
-                kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
-                condition: icond,
-                ..
-            } => {
-                if icond.is_some()
-                    && !join_exprs_safe(&il.schema_ref(), &ir.schema_ref(), icond.as_ref())
-                {
-                    break false;
-                }
-                let lw = analysis.cached_schema_len(il);
-                let a_left = a_hi < lw;
-                let a_right = a_lo >= lw;
-                let b_left = b_hi < lw;
-                let b_right = b_lo >= lw;
-                if (a_left && b_right) || (a_right && b_left) {
-                    break true;
-                }
-                if a_left && b_left {
-                    cur = il;
-                } else if a_right && b_right {
-                    a_lo -= lw;
-                    a_hi -= lw;
-                    b_lo -= lw;
-                    b_hi -= lw;
-                    cur = ir;
-                } else {
-                    break false;
-                }
-            }
-            LogicalPlan::Filter {
-                input: fin,
-                predicate: fpred,
-            } if expr_is_infallible(fpred, Some(&fin.schema_ref())) => {
-                cur = fin;
-            }
-            _ => break false,
-        }
-    };
-    for (ptr, spans) in visited {
-        analysis.set_cross_eq(ptr, spans, result);
-    }
-    result
-}
 
 // Each set-operation edge creates a new predicate, including edges between
 // binary UNION nodes. Reserve the whole fan-out before copying into the first arm.

@@ -33,7 +33,7 @@ use crate::rules::subquery::is_subquery;
 use crate::rules::subquery::refers_to_left;
 use crate::rules::subquery::restore;
 
-impl Rewrite {
+impl Rewrite<'_> {
     pub(crate) fn identify_join_rows(&mut self, plan: &mut LogicalPlan) -> Result<Field, IrError> {
         let field = Field::new(self.fresh(), DataType::Int64, false).with_id(next_column_id());
         let mut schema = plan.schema();
@@ -104,9 +104,9 @@ impl Rewrite {
             .into_iter()
             .flat_map(split_conjunction)
             .collect();
-        let all_infallible = conjuncts.iter().all(|e| {
-            crate::algebra::expr_with_subqueries_infallible(e, &pair_schema, &mut self.safe_ctes)
-        });
+        let all_infallible = conjuncts
+            .iter()
+            .all(|e| self.expr_with_subqueries_infallible(e, &pair_schema));
         let (join_plain, staged) = if all_infallible {
             let (nested, plain): (Vec<_>, Vec<_>) = conjuncts
                 .into_iter()
@@ -119,11 +119,7 @@ impl Rewrite {
             for e in conjuncts {
                 let has_sub = e.any_expr(&mut is_subquery);
                 let is_infallible = if has_sub {
-                    crate::algebra::expr_with_subqueries_infallible(
-                        &e,
-                        &pair_schema,
-                        &mut self.safe_ctes,
-                    )
+                    self.expr_with_subqueries_infallible(&e, &pair_schema)
                 } else {
                     goose_function::expr_is_infallible(&e, Some(&pair_schema))
                 };
