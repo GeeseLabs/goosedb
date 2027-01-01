@@ -49,6 +49,7 @@ impl LaneInst {
             Self::GatherTuple { dst, slot: src, .. }
             | Self::Neg64 { dst, src, .. }
             | Self::Neg128 { dst, src }
+            | Self::DatePart { dst, src, .. }
             | Self::BoolNot { dst, src }
             | Self::Scale128 { dst, src, .. }
             | Self::IsNull { dst, src, .. }

@@ -515,6 +515,42 @@ fn dec64_batch_staging_large_batch_flush_mid_batch_growth_and_dict_lut_edge_case
         }
     }
 
+    // The last dictionary pair is code 63. It first occurs in a tail
+    // after several dense tiles, alongside hits and an unused pair.
+    let mut tail = batch.slice(0, 197);
+    let alphabet = Vector::from_scalars(
+        &DataType::Utf8,
+        &(0..8)
+            .map(|i| ScalarValue::Utf8(format!("d{i}")))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    for key in 0..2 {
+        tail.columns[key] = Vector::Dictionary(DictionaryVector {
+            values: Arc::new(alphabet.to_flat()),
+            indices: AlignedBuffer::from_fn(tail.num_rows, |i| {
+                if i == 196 || i == 192 {
+                    7
+                } else {
+                    ((i >> key) % 2) as u32
+                }
+            }),
+            nulls: None,
+        });
+    }
+    let selected =
+        tail.clone()
+            .with_selection(goose_vector::SelectivityVector::from_sorted_u32_indices(
+                tail.num_rows,
+                &(0..197).filter(|i| i % 3 != 0).collect::<Vec<_>>(),
+            ));
+    let (_, _, _, grouped) = make_q01_agg_parts(&schema, true);
+    for batch in [tail, selected] {
+        let expected = run_ordinary(&grouped, std::slice::from_ref(&batch)).unwrap();
+        assert_eq!(expected.len(), 5);
+        assert_eq!(run_fused(&grouped, &schema, &[batch]).unwrap(), expected);
+    }
+
     // 2. End-to-end Filter -> HashAgg with SmallDictKeyLut (sparse active_mask).
     let filter_expr = binary(
         col_ref(schema.field(4)),
@@ -598,6 +634,66 @@ fn dec64_batch_staging_large_batch_flush_mid_batch_growth_and_dict_lut_edge_case
     let actual_grow = run_fused(&exec_grouped, &schema, std::slice::from_ref(&grow_batch)).unwrap();
     assert_eq!(actual_grow, expected_grow);
     assert!(actual_grow.len() > 16);
+}
+
+#[test]
+fn calendar_parts_feed_the_native_sink_on_sparse_and_nullable_input() {
+    use goose_ir::ScalarFunc;
+    use goose_ir::scalar_fn;
+    use goose_ir::sum;
+    let schema =
+        Arc::new(Schema::from_fields([Field::nullable("d", DataType::Date32)]).with_global_ids());
+    let values = (0..197)
+        .map(|i| match i % 7 {
+            0 => ScalarValue::Null(DataType::Date32),
+            1 => ScalarValue::Date32(-1),
+            2 => ScalarValue::Date32(goose_ir::days_from_civil(2000, 2, 29)),
+            3 => ScalarValue::Date32(goose_ir::days_from_civil(1900, 3, 1)),
+            4 => ScalarValue::Date32(goose_ir::days_from_civil(-100, 12, 31)),
+            _ => ScalarValue::Date32(i - 73),
+        })
+        .collect::<Vec<_>>();
+    let batch = RowVector::new(
+        schema.clone(),
+        vec![Vector::from_scalars(&DataType::Date32, &values).unwrap()],
+    )
+    .unwrap();
+    let selected =
+        batch
+            .clone()
+            .with_selection(goose_vector::SelectivityVector::from_sorted_u32_indices(
+                batch.num_rows,
+                &(0..197).filter(|i| i % 3 != 0).collect::<Vec<_>>(),
+            ));
+    let parts = [
+        ScalarFunc::ExtractYear,
+        ScalarFunc::ExtractMonth,
+        ScalarFunc::ExtractDay,
+    ]
+    .map(|f| sum(scalar_fn(f, vec![col_ref(schema.field(0))])));
+    let out_schema = Schema::from_fields(
+        parts
+            .iter()
+            .enumerate()
+            .map(|(i, expr)| Field::nullable(format!("s{i}"), expr.get_type())),
+    )
+    .with_global_ids();
+    let exec = Arc::new(
+        HashAggExec::new(
+            vec![],
+            &parts,
+            &schema,
+            HashAggMode::Single,
+            Arc::new(out_schema),
+            1,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap(),
+    );
+    for input in [batch, selected] {
+        let expected = run_ordinary(&exec, std::slice::from_ref(&input)).unwrap();
+        assert_eq!(run_fused(&exec, &schema, &[input]).unwrap(), expected);
+    }
 }
 
 #[test]

@@ -42,6 +42,7 @@ pub(in crate::primitives::pipeline) enum BareKeyCols {
     Two(usize, usize),
 }
 
+#[derive(Clone, Copy)]
 enum DictIndices<'a> {
     One(&'a [u32]),
     Two(&'a [u32], &'a [u32], usize),
@@ -353,60 +354,58 @@ impl<'a> SmallDictKeyLut<'a> {
             count
         };
 
-        let mut lut_idxs = [0u8; TILE_LANES];
-        let mut miss_mask = 0u64;
+        let indices = self.indices;
+        let index = |pos: usize| {
+            let lane = if ordered {
+                pos
+            } else {
+                out_lanes[pos] as usize
+            };
+            let row = slice.row_id(lane) as usize;
+            match indices {
+                DictIndices::One(codes) => codes[row] as usize,
+                DictIndices::Two(a, b, stride) => a[row] as usize * stride + b[row] as usize,
+            }
+        };
+
+        // Dense hits only read codes and write group IDs. Collect a set of
+        // missing combinations on the rare tile that introduces a new key.
+        let mut missing = false;
+        let output = &mut out_gids[..n];
         if ordered && sel.is_none() {
             match self.indices {
-                DictIndices::One(idx0) => {
-                    let s0 = &idx0[base_idx..base_idx + n];
-                    for pos in 0..n {
-                        let idx = s0[pos] as usize;
-                        let gid = self.gids_lut[idx];
-                        lut_idxs[pos] = idx as u8;
-                        miss_mask |= u64::from(gid == EMPTY_SLOT) << idx;
-                        out_gids[pos] = gid;
+                DictIndices::One(codes) => {
+                    for (out, &code) in output.iter_mut().zip(&codes[base_idx..]) {
+                        *out = self.gids_lut[code as usize];
+                        missing |= *out == EMPTY_SLOT;
                     }
                 }
-                DictIndices::Two(idx0, idx1, n1) => {
-                    let s0 = &idx0[base_idx..base_idx + n];
-                    let s1 = &idx1[base_idx..base_idx + n];
-                    for pos in 0..n {
-                        let idx = s0[pos] as usize * n1 + s1[pos] as usize;
-                        let gid = self.gids_lut[idx];
-                        lut_idxs[pos] = idx as u8;
-                        miss_mask |= u64::from(gid == EMPTY_SLOT) << idx;
-                        out_gids[pos] = gid;
+                DictIndices::Two(a, b, stride) => {
+                    for ((out, &a), &b) in output.iter_mut().zip(&a[base_idx..]).zip(&b[base_idx..])
+                    {
+                        *out = self.gids_lut[a as usize * stride + b as usize];
+                        missing |= *out == EMPTY_SLOT;
                     }
                 }
             }
         } else {
-            for pos in 0..n {
-                let lane = if ordered {
-                    pos
-                } else {
-                    out_lanes[pos] as usize
-                };
-                let row = match sel {
-                    Some(indices) => indices[base_idx + lane] as usize,
-                    None => base_idx + lane,
-                };
-                let idx = match self.indices {
-                    DictIndices::One(idx0) => idx0[row] as usize,
-                    DictIndices::Two(idx0, idx1, n1) => {
-                        idx0[row] as usize * n1 + idx1[row] as usize
-                    }
-                };
-                let gid = self.gids_lut[idx];
-                lut_idxs[pos] = idx as u8;
-                miss_mask |= u64::from(gid == EMPTY_SLOT) << idx;
-                out_gids[pos] = gid;
+            for (pos, out) in output.iter_mut().enumerate() {
+                *out = self.gids_lut[index(pos)];
+                missing |= *out == EMPTY_SLOT;
             }
         }
-
-        if miss_mask != 0 {
+        if missing {
+            let mut miss_mask = 0;
+            for (pos, gid) in output.iter().enumerate() {
+                if *gid == EMPTY_SLOT {
+                    miss_mask |= 1 << index(pos);
+                }
+            }
             self.resolve_misses(table, miss_mask, admit)?;
-            for pos in 0..n {
-                out_gids[pos] = self.gids_lut[lut_idxs[pos] as usize];
+            for (pos, gid) in output.iter_mut().enumerate() {
+                if *gid == EMPTY_SLOT {
+                    *gid = self.gids_lut[index(pos)];
+                }
             }
         }
         Ok((n, ordered))

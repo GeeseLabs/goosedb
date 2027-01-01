@@ -16,6 +16,7 @@
 //! an invalid handle; it never reaches the row arena or a column take.
 
 use goose_ir::ScalarValue;
+use goose_vector::Vector;
 
 use super::KernelErrorKind;
 use super::LaneProgram;
@@ -30,6 +31,9 @@ use super::host_call::record_host_error;
 use crate::operators::hash_join::HashJoinTable;
 use crate::primitives::compact::decode_mask_lanes;
 use crate::primitives::key_pack::KeyPackLayout;
+use crate::primitives::key_pack::domain::to_i64;
+use crate::primitives::key_pack::domain_key_width;
+use crate::primitives::key_pack::with_i64_int_slice;
 use crate::primitives::tuple_arena::RowColKind;
 use crate::primitives::tuple_arena::layout::fixed_scalar_raw_word;
 use crate::primitives::tuple_arena::layout::slot_is_valid;
@@ -66,6 +70,44 @@ impl TupleRead {
             return;
         }
         let field = self.field;
+        // Narrow columnar builds are already in the lane's native domain.
+        // Dispatch on the physical type once for the whole gather.
+        if table.tuple_store.is_none()
+            && self.pack.is_none()
+            && matches!(self.ty, LaneType::I64 | LaneType::U64 | LaneType::Wide128)
+            && let Vector::Flat(flat) = table.build_batch.column(field)
+            && domain_key_width(&flat.data_type()).is_some()
+        {
+            let nulls = flat.nulls();
+            let mut valid = mask;
+            let mut bound = 0u64;
+            with_i64_int_slice!(flat, |values| {
+                while mask != 0 {
+                    let lane = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let row = ctx.regs.lo[s][lane] as usize;
+                    if nulls.is_some_and(|n| !n.is_set(row)) {
+                        valid &= !(1 << lane);
+                        continue;
+                    }
+                    let v = to_i64(values[row]);
+                    ctx.regs.lo[d][lane] = v as u64;
+                    if self.ty == LaneType::Wide128 {
+                        ctx.regs.hi[d][lane] = v >> 63;
+                        bound = bound.max(v.unsigned_abs());
+                    }
+                }
+            });
+            ctx.regs.valid[d] = valid;
+            if self.ty == LaneType::Wide128 {
+                ctx.regs.dec64_bound[d] = if bound > i64::MAX as u64 {
+                    WIDE_DEC64_BOUND
+                } else {
+                    bound
+                };
+            }
+            return;
+        }
         let kind = RowColKind::from_data_type(&table.build_batch.schema.field(field).data_type);
         let mut valid = 0;
         let mut booleans = 0;

@@ -114,6 +114,14 @@ pub enum LaneType {
     Vector = 5,
 }
 
+/// Calendar fields extracted from a Date32 lane without a vector call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalendarPart {
+    Year,
+    Month,
+    Day,
+}
+
 /// Scalar comparison operator for `Cmp64` and `Cmp128`.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -294,6 +302,12 @@ pub enum LaneInst {
     },
     /// 128-bit signed negation.
     Neg128 { dst: Reg, src: Reg },
+    /// Extract an Int32 field from a Date32 input.
+    DatePart {
+        dst: Reg,
+        src: Reg,
+        part: CalendarPart,
+    },
 
     /// 64-bit comparison (`Bool`, `I64`, `U64`, `F64`) producing `Bool` register.
     Cmp64 {

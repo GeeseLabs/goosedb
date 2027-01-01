@@ -569,6 +569,21 @@ unsafe fn eval_tile_inner<const PIPELINE: bool>(
                 ..
             } => eval_scale128(&mut ctx, dst, src, (from_scale, to_scale), max_precision),
             LaneInst::Neg128 { dst, src } => eval_neg128(&mut ctx, dst, src),
+            LaneInst::DatePart { dst, src, part } => {
+                let (d, s) = (usize::from(dst.0), usize::from(src.0));
+                let mut mask = ctx.active_mask & ctx.regs.valid[s];
+                ctx.regs.valid[d] = mask;
+                while mask != 0 {
+                    let lane = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let (year, month, day) = goose_ir::civil_from_days(ctx.regs.lo[s][lane] as i32);
+                    ctx.regs.lo[d][lane] = match part {
+                        super::CalendarPart::Year => year as u64,
+                        super::CalendarPart::Month => u64::from(month),
+                        super::CalendarPart::Day => u64::from(day),
+                    };
+                }
+            }
             LaneInst::Cmp64 {
                 dst,
                 op,

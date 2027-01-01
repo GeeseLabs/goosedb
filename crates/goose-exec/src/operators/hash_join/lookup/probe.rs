@@ -173,6 +173,27 @@ impl<'a> BoundProbe<'a> {
     }
 
     pub(crate) fn first(&self, row: usize) -> u32 {
+        // A non-expanding integer probe can read the bucket directly.
+        // Avoid constructing a resumable cursor for every lane.
+        if let BoundKeys::Batch(probe, None) = &self.keys
+            && probe.compatible
+            && let Storage::DomainU64 { table, .. } = &probe.index.storage
+        {
+            if probe.valid.as_ref().is_some_and(|v| !v.is_set(row)) {
+                return NULL_ROW_SENTINEL;
+            }
+            let key = probe.narrow[row];
+            if !self.passes_bloom(hash_u64(key)) {
+                return NULL_ROW_SENTINEL;
+            }
+            return find_salted_u64_first(
+                key,
+                &table.entries,
+                &table.directory,
+                &table.overflow_lens,
+            )
+            .unwrap_or(NULL_ROW_SENTINEL);
+        }
         self.cursor(row).next().unwrap_or(NULL_ROW_SENTINEL)
     }
 }

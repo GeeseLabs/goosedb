@@ -80,7 +80,7 @@ WHERE r_regionkey = n_regionkey
 GROUP BY n_name
 ORDER BY revenue DESC
 ---- fast paths, 1 driver
-join-direct-lookup,join-direct-probe,join-packed-keys
+agg-group-dictionary,join-direct-lookup,join-direct-probe,join-packed-keys
 == Q06
 SELECT SUM(l_extendedprice * l_discount) AS revenue
 FROM lineitem
@@ -152,7 +152,7 @@ FROM (
 GROUP BY nation, o_year
 ORDER BY nation, o_year DESC
 ---- fast paths, 1 driver
-join-direct-lookup,join-direct-probe,join-packed-keys
+agg-group-dictionary,join-direct-lookup,join-direct-probe,join-packed-keys
 == Q10
 SELECT c_custkey, c_name,
     SUM(l_extendedprice * (1 - l_discount)) AS revenue,
