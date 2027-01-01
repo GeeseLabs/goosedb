@@ -14,7 +14,7 @@ GooseDB 用单一规范格式 **`goose-profile-v1`（`.gprof.jsonl`）** 与同�
 
 ## 四个协同观测面
 
-1. **`EXPLAIN ANALYZE`**：把优化器预估行数与实测算子耗时、Iceberg 计划/运行时文件裁剪率（`planned_pruned_files` vs. `executed_pruned_files` / `executed_pruned_row_groups`）以及全局 `TopN` 细项直接对齐。
+1. **`EXPLAIN ANALYZE`**：把优化器预估行数与实测算子耗时、Iceberg 计划/运行时文件裁剪率（`planned_pruned_files` vs. `executed_pruned_files` / `executed_pruned_row_groups`）以及全局 `TopN` 细项直接对齐。每个物理算子都有独立的 `PlanId`。自连接两侧即使读取同一张表，也会按各自的谓词记录裁剪结果。例如，左侧排除 3 个文件中的 1 个，右侧排除 2 个，剖析结果会在各自的扫描节点下并列显示计划和实际裁剪数。
 2. **`goose-profile-v1`（`.gprof.jsonl`）与 `--perf` / `--perf-out`**：按行 JSON 统一承载 `header`、`tick`、`mem`、`lanes`、`summary`（详见 [Profile 格式规范](../reference/profile-format.md)），具备三项核心能力：
    - **能力驱动界面**：`header.capabilities` 声明实际存在的面板，播放器只渲染有真实数据支撑的视图。
    - **4 阶段确定性体积压缩**：默认预算 `16 MiB`（HTTP `?max_bytes=` 可配至 `64 MiB`），依次粗化泳道、抽稀 `tick`/`mem`（强制保留首尾 tick 与峰值 RSS）、裁剪可选明细，**始终保全规范 DAG 与终结汇总**，并在 `summary.compaction` 如实记录压缩账目。

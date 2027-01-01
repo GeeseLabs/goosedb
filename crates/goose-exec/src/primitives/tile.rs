@@ -255,7 +255,18 @@ impl TileProgram {
         let mut batches = 1;
         let mut chunk = None;
         for (i, step) in self.steps().iter().enumerate() {
-            let metrics = step.profile_label().1;
+            // A fused NOT IN computes one mark per probe, then selects
+            // survivors. Preserve both physical cardinalities without
+            // writing the intervening boolean column.
+            let metrics = if let StreamStep::NotIn(join) = step {
+                join.metrics.add_rows_in(input);
+                join.metrics.add_batches_in(batches);
+                join.metrics.add_rows_out(input);
+                join.metrics.add_batches_out(batches);
+                &join.filter_metrics
+            } else {
+                step.profile_label().1
+            };
             let output = match step {
                 StreamStep::Filter { .. }
                 | StreamStep::Limit { .. }

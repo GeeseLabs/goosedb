@@ -48,6 +48,7 @@ fn profile_v1_ndjson_roundtrip_and_forward_compat() {
         operator: "HashAgg (group_by=[k], secret_literal='abc')".into(),
         metrics: MetricsDto {
             wall_time_ms: 12.5,
+            plan_id: Some(8),
             active_reserved_bytes: 512,
             peak_reserved_bytes: 32768,
             spilled_bytes: 1234,
@@ -76,6 +77,7 @@ fn profile_v1_ndjson_roundtrip_and_forward_compat() {
     let (nodes, operators) = profile_v1::flatten_profile_tree(&root, false);
     assert_eq!(nodes.len(), 2);
     assert_eq!(nodes[0].id, "op_0");
+    assert_eq!(nodes[0].plan_id, Some(8));
     assert_eq!(nodes[0].kind, "HashAgg");
     assert_eq!(nodes[0].children, vec!["op_1"]);
     assert_eq!(nodes[1].id, "op_1");
@@ -181,6 +183,7 @@ fn profile_v1_ndjson_roundtrip_and_forward_compat() {
     assert_eq!(rebuilt.local_operator_ids, vec!["9007199254740993"]);
     assert_eq!(rebuilt.children.len(), 1);
     assert_eq!(rebuilt.children[0].metrics.bytes_scanned, 65536);
+    assert_eq!(rebuilt.metrics.plan_id, Some(8));
     assert_eq!(rebuilt.metrics.active_reserved_bytes, 512);
     assert_eq!(rebuilt.metrics.peak_reserved_bytes, 32768);
     assert_eq!(rebuilt.metrics.spilled_bytes, 1234);
@@ -414,6 +417,7 @@ fn profile_v1_compact_to_budget_decimates_and_preserves_endpoints() {
                 workers: vec!["w0".into()],
             },
             nodes: vec![profile_v1::ProfilePlanNode {
+                plan_id: None,
                 id: "op_0".into(),
                 parent_id: None,
                 children: Vec::new(),

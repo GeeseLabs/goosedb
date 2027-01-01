@@ -83,7 +83,12 @@ pub enum PipelineSource<'plan> {
         name: String,
     },
 
-    Union(&'plan [PhysicalPlan], Arc<Schema>, Vec<RuntimeFilter>),
+    Union(
+        &'plan [PhysicalPlan],
+        Arc<Schema>,
+        Vec<RuntimeFilter>,
+        Option<goose_ir::PlanId>,
+    ),
 
     Materialized {
         profile_kind: Kind,
@@ -368,24 +373,49 @@ pub struct PipelineResult {
     pub profile: ExecutionProfileNode,
 }
 
+/// Admission results for a pipeline spine. A two-node fusion consumes
+/// another physical edge. Never repeat a budget check during assembly:
+/// building an upper join can change the available credits in between.
+#[derive(Default)]
+pub(crate) enum SpineStep {
+    #[default]
+    Single,
+    Membership,
+    SetOp(Box<crate::engine::set_op_dedup::SetOpDedup>),
+}
+
+impl SpineStep {
+    pub(crate) fn is_set_op(&self) -> bool {
+        matches!(self, Self::SetOp(_))
+    }
+}
+
 /// Pushes unary streaming physical nodes (`Filter`, `Unnest`, `Expand`, `Project`, `Limit`)
 /// onto `steps`. Returns `false` if `node` requires specialized handling.
 pub(crate) fn try_push_simple_step(
     steps: &mut Vec<StreamStep>,
     node: &PhysicalPlan,
+    planned: &mut SpineStep,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<bool, ExecError> {
-    if let Some(spec) = crate::engine::subquery_join::NotInSpec::new(node)
-        && spec.admitted(ctx)
-        && ctx.config.fast_paths.select(FastPath::JoinNotInFused)
-    {
-        steps.push(StreamStep::NotIn(Box::new(spec.build(ctx)?)));
-        return Ok(true);
+    match std::mem::take(planned) {
+        SpineStep::Single => {}
+        SpineStep::SetOp(op) => {
+            steps.push(StreamStep::SetOpDedup(op));
+            return Ok(true);
+        }
+        SpineStep::Membership => {
+            let spec =
+                crate::engine::subquery_join::NotInSpec::new(node).expect("admitted membership");
+            ctx.config.fast_paths.record(FastPath::JoinNotInFused);
+            steps.push(StreamStep::NotIn(Box::new(spec.build(ctx)?)));
+            return Ok(true);
+        }
     }
     Ok(match node {
         PhysicalPlan::Filter { input, predicate } => {
             let metrics = OperatorMetrics::new_arc();
-            ctx.register_flow_plan(node, &metrics);
+            ctx.register_operator(&metrics);
             steps.push(StreamStep::Filter {
                 op: FilterOp::new_compiled(
                     predicate.clone(),
@@ -413,7 +443,7 @@ pub(crate) fn try_push_simple_step(
                 ctx.config.batch_size,
                 ctx.memory_pool.clone(),
             );
-            ctx.register_flow_plan(node, &op.metrics);
+            ctx.register_operator(&op.metrics);
             steps.push(StreamStep::Unnest(Box::new(op)));
             true
         }
@@ -423,7 +453,7 @@ pub(crate) fn try_push_simple_step(
             schema,
         } => {
             let op = ExpandOp::new_compiled(projections.clone(), &input.schema(), schema.clone());
-            ctx.register_flow_plan(node, &op.metrics);
+            ctx.register_operator(&op.metrics);
             steps.push(StreamStep::Expand(op));
             true
         }
@@ -433,7 +463,7 @@ pub(crate) fn try_push_simple_step(
             schema,
         } => {
             let metrics = OperatorMetrics::new_arc();
-            ctx.register_flow_plan(node, &metrics);
+            ctx.register_operator(&metrics);
             steps.push(StreamStep::Project {
                 op: ProjectOp::new_compiled(
                     exprs.clone(),
@@ -447,7 +477,7 @@ pub(crate) fn try_push_simple_step(
         }
         PhysicalPlan::Window { schema, .. } if streams_row_numbers(node) => {
             let metrics = OperatorMetrics::new_arc();
-            ctx.register_flow_plan(node, &metrics);
+            ctx.register_operator(&metrics);
             steps.push(StreamStep::RowNumbers {
                 next: std::sync::atomic::AtomicU64::new(1),
                 schema: Arc::new(schema.clone()),
@@ -457,7 +487,7 @@ pub(crate) fn try_push_simple_step(
         }
         PhysicalPlan::Limit { input, skip, fetch } => {
             let metrics = OperatorMetrics::new_arc();
-            ctx.register_flow_plan(node, &metrics);
+            ctx.register_operator(&metrics);
             steps.push(StreamStep::Limit {
                 ordered_input: input.produces_ordered_rows(),
                 op: LimitOp::new(*skip, *fetch, metrics),

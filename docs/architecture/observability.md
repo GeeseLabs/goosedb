@@ -36,7 +36,7 @@ A `.gprof.jsonl` file is UTF-8 newline-delimited JSON with a single `"t"` discri
 
 ## Analyzed Plans & Iceberg Pruning Accounting
 
-An analyzed plan joins optimizer estimates to executed physical operators by matching operator kind and input relations. A total filter pushed into a uniquely identified scan preserves that scan's output domain so estimate-vs.-actual ratios remain aligned after pushdown. Text rendering numbers executed nodes so join-search output references leaves unambiguously (repeated scans remain unnumbered unless uniquely identified).
+Each physical operator has a `PlanId`. An analyzed plan uses this ID to associate the operator's estimates and pruning counts with its measured rows. In a self-join, each scan of the same table keeps its own predicates and pruning counts. For example, the left scan can exclude one of three files while the right scan excludes two. The profile shows the planned and executed counts together under each scan.
 
 ### Iceberg File & Row-Group Pruning
 

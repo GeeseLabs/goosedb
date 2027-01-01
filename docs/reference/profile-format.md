@@ -24,6 +24,10 @@ description: Specification for the goose-profile-v1 (.gprof.jsonl) NDJSON execut
 | `"lanes"` | `0..N` | `{ title, unit, extent, window_us?, lanes }` (driver execution intervals and sampled CPU/heap flamecharts). |
 | `"summary"` | `0..1` (terminal) | `{ status, wall_ms, error?, query_timing_ns?, operators: { "<node_id>": MetricsDto }, shuffle?, stage_memory?, memory_summary?, compaction?, groups?, driver_intervals?, dropped_intervals?, window_us? }`. |
 
+## Physical operator identity
+
+Within one execution, `header.nodes[].plan_id` identifies a physical operator by its position in the plan. A repeated scan of the same table has a distinct ID for each occurrence. Match it to `summary.operators[node_id].plan_id` to compare estimates with observed rows. The string node ID still joins the diagram with ticks. Worker-local IDs are scoped to a single worker.
+
 ## Operator memory
 
 The final record stores per-operator metrics in `summary.operators`, keyed by the string node ID from the header. `active_reserved_bytes` counts outstanding reservations at snapshot time. `peak_reserved_bytes` is the high-water mark of bytes charged concurrently to that operator. A shared buffer remains charged to its original owner until the last reader releases it. Worker replicas report their largest peak. Peaks can occur at different times, so adding them does not give a query peak.

@@ -17,8 +17,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use goose_ir::Expr;
 use goose_ir::JoinType;
+use goose_ir::PlanId;
 use goose_ir::SinkFormat;
 use goose_ir::display::CteLabels;
 use goose_ir::display::ExplainFormat;
@@ -36,16 +36,17 @@ use crate::planner::join_display;
 /// Metadata captured once for the selected physical scans, before execution.
 #[derive(Default)]
 pub struct ScanPruning<'a> {
-    tables: HashMap<&'a str, HashMap<&'a [Expr], Option<PlannedFilePruning>>>,
+    scans: HashMap<PlanId, (&'a goose_ir::TableScanSpec, Option<PlannedFilePruning>)>,
 }
 
 impl ScanPruning<'_> {
-    /// Profiles identify a scan by table only. Avoid attaching a different scan's
-    /// counts when the same table occurs with several predicates.
-    pub(crate) fn for_profile(&self, table: &str) -> Option<PlannedFilePruning> {
-        let mut scans = self.tables.get(table)?.values().copied();
-        let first = scans.next()??;
-        scans.all(|counts| counts == Some(first)).then_some(first)
+    pub(crate) fn for_profile(&self, id: PlanId, table: &str) -> Option<PlannedFilePruning> {
+        let (spec, counts) = self.scans.get(&id)?;
+        (spec.table_name == table).then_some(*counts).flatten()
+    }
+
+    pub(crate) fn spec(&self, id: PlanId) -> Option<&goose_ir::TableScanSpec> {
+        self.scans.get(&id).map(|(spec, _)| *spec)
     }
 }
 
@@ -55,24 +56,33 @@ impl PhysicalPlan {
         catalog: &HashMap<String, Arc<dyn TableSource>>,
     ) -> exn::Result<ScanPruning<'_>, ExecError> {
         let mut scans = Vec::new();
+        let mut next = 0;
         self.visit(&mut |node| {
             if let Self::Scan { spec } = node {
-                scans.push(spec);
+                scans.push((PlanId::new(next), spec));
             }
+            next += 1;
         });
         let mut pruning = ScanPruning::default();
-        for spec in scans {
-            if let Some(source) = catalog.get(&spec.table_name) {
-                let table = pruning.tables.entry(&spec.table_name).or_default();
-                if let std::collections::hash_map::Entry::Vacant(slot) = table.entry(&spec.filters)
-                {
-                    slot.insert(
-                        source
-                            .planned_file_pruning(&spec.filters)
-                            .map_err(ExecError::from_io)?,
-                    );
-                }
-            }
+        let mut cache = HashMap::new();
+        for (id, spec) in scans {
+            let name = spec.table_name.as_str();
+            let Some(source) = catalog.get(name) else {
+                pruning.scans.insert(id, (spec, None));
+                continue;
+            };
+            let entry = cache.entry((name, spec.filters.as_slice()));
+            // Metadata I/O remains shared by equivalent scans. Its result
+            // is attached independently to each physical occurrence.
+            let counts = match entry {
+                std::collections::hash_map::Entry::Occupied(slot) => *slot.get(),
+                std::collections::hash_map::Entry::Vacant(slot) => *slot.insert(
+                    source
+                        .planned_file_pruning(&spec.filters)
+                        .map_err(ExecError::from_io)?,
+                ),
+            };
+            pruning.scans.insert(id, (spec, counts));
         }
         Ok(pruning)
     }
@@ -86,19 +96,21 @@ impl PhysicalPlan {
     }
 
     pub fn explain_tree(&self, pruning: &ScanPruning<'_>) -> ExplainNode {
-        self.fmt_node(&CteLabels::default(), pruning)
+        self.fmt_node(&CteLabels::default(), pruning, &mut 0)
     }
 
     #[stacksafe::stacksafe]
-    fn fmt_node(&self, labels: &CteLabels, pruning: &ScanPruning<'_>) -> ExplainNode {
+    fn fmt_node(
+        &self,
+        labels: &CteLabels,
+        pruning: &ScanPruning<'_>,
+        next: &mut u32,
+    ) -> ExplainNode {
+        let id = PlanId::new(*next);
+        *next += 1;
         let mut node = match self {
             Self::Scan { spec } => {
-                let counts = pruning
-                    .tables
-                    .get(spec.table_name.as_str())
-                    .and_then(|scans| scans.get(spec.filters.as_slice()))
-                    .copied()
-                    .flatten();
+                let counts = pruning.for_profile(id, &spec.table_name);
                 ExplainNode::scan("MorselScanExec", spec, labels)
                     .optional(
                         "key_sets",
@@ -273,10 +285,11 @@ impl PhysicalPlan {
                     node.children.push(
                         ExplainNode::new("SharedCteExec")
                             .attr("id", labels.label(cte.id))
-                            .child(cte.plan.fmt_node(labels, pruning)),
+                            .child(cte.plan.fmt_node(labels, pruning, next)),
                     );
                 }
-                return node.child(ExplainNode::new("Body").child(body.fmt_node(labels, pruning)));
+                return node
+                    .child(ExplainNode::new("Body").child(body.fmt_node(labels, pruning, next)));
             }
             Self::RecursiveUnion {
                 id,
@@ -313,7 +326,7 @@ impl PhysicalPlan {
                     )
             }
         };
-        self.for_each_child(|child| node.children.push(child.fmt_node(labels, pruning)));
+        self.for_each_child(|child| node.children.push(child.fmt_node(labels, pruning, next)));
         node
     }
 }

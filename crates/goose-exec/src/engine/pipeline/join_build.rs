@@ -158,7 +158,7 @@ pub fn build_one_join(
         unreachable!()
     };
     let join_metrics = OperatorMetrics::new_join();
-    ctx.register_flow_plan(node, &join_metrics);
+    ctx.register_operator(&join_metrics);
     let ctx = &ctx.for_operator(&join_metrics);
     let independent_build = build_filters.is_empty();
     for rf in &mut build_filters {
@@ -287,7 +287,7 @@ pub fn build_one_join(
             let right_pipe = run_pipeline_with_filters(
                 right,
                 PipelineSinkKind::GraceBuild(Arc::clone(&collector)),
-                ctx,
+                &ctx.child(1),
                 build_filters,
             )?;
             drop(registration);
@@ -311,11 +311,15 @@ pub fn build_one_join(
                 ),
             }
         } else if build_filters.is_empty() {
-            let (batches, prof) = execute_node(right, ctx, &mut None)?;
+            let (batches, prof) = execute_node(right, &ctx.child(1), &mut None)?;
             (batches, prof, None, None)
         } else {
-            let result =
-                run_pipeline_with_filters(right, PipelineSinkKind::Collect, ctx, build_filters)?;
+            let result = run_pipeline_with_filters(
+                right,
+                PipelineSinkKind::Collect,
+                &ctx.child(1),
+                build_filters,
+            )?;
             let GlobalSinkResult::Batches(batches) = result.sink_result else {
                 unreachable!()
             };

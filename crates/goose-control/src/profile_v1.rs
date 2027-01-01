@@ -179,6 +179,8 @@ impl ProfilePlans {
 pub struct ProfilePlanNode {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<String>,
@@ -790,6 +792,7 @@ pub fn flatten_profile_tree(
         let slot = nodes.len();
         nodes.push(ProfilePlanNode {
             id: id.clone(),
+            plan_id: node.metrics.plan_id,
             parent_id,
             children: Vec::with_capacity(node.children.len()),
             kind,

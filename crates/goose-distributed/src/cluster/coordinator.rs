@@ -428,6 +428,7 @@ fn finalize_execution_profile_ns(
         aqe: stages.aqe.into_inner(),
         speculation: stages.speculation.into_inner(),
     };
+    profile.index_exchange_profiles();
     finalize_execution_profile_fields(&mut profile);
     profile
 }

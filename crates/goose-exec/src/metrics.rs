@@ -18,6 +18,7 @@
 pub(crate) mod analysis_tree;
 pub(crate) mod cardinality;
 pub mod flow;
+pub(crate) mod position;
 pub mod shuffle;
 pub mod tails;
 use std::collections::HashMap;
@@ -29,6 +30,7 @@ use std::sync::atomic::Ordering;
 
 pub use cardinality::CardinalityProfile;
 pub use cardinality::CardinalitySummary;
+use goose_ir::PlanId;
 use goose_ir::display::ExplainFormat;
 use goose_ir::display::ExplainNode;
 
@@ -170,6 +172,7 @@ pub(crate) struct OperatorSpan {
 #[derive(Debug, Default)]
 pub struct OperatorMetrics {
     pub(crate) join_id: u64,
+    plan_id: std::sync::OnceLock<PlanId>,
     profile_id: std::sync::OnceLock<u64>,
     flow_op: AtomicU32,
     scan_timing: parking_lot::Mutex<ScanTiming>,
@@ -195,6 +198,15 @@ pub struct OperatorMetrics {
 }
 
 impl OperatorMetrics {
+    pub(crate) fn set_plan_id(&self, id: PlanId) {
+        let existing = self.plan_id.get_or_init(|| id);
+        debug_assert_eq!(*existing, id);
+    }
+
+    pub(crate) fn plan_id(&self) -> Option<PlanId> {
+        self.plan_id.get().copied()
+    }
+
     /// Identifies this operator across drivers without exposing an address or reusing an ID.
     pub(crate) fn profile_id(&self) -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -334,6 +346,7 @@ impl OperatorMetrics {
 
     pub fn snapshot(&self) -> MetricsSnapshot {
         MetricsSnapshot {
+            plan_id: self.plan_id(),
             output_schedule: None,
             incomplete_local_cost: false,
             local_operator_ids: self.profile_id.get().copied().into_iter().collect(),
@@ -439,6 +452,9 @@ impl std::fmt::Display for OutputSchedule {
 
 #[derive(Debug, Clone, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct MetricsSnapshot {
+    /// Occurrence in the physical plan. Extra execution work such as a
+    /// delivery buffer has no relational identity of its own.
+    pub plan_id: Option<PlanId>,
     pub output_schedule: Option<Box<OutputSchedule>>,
     /// Locally observed physical instances contributing to this execution node.
     #[rkyv(with = rkyv::with::Skip)]
@@ -487,6 +503,7 @@ impl MetricsSnapshot {
                 || (m.local_operator_ids.is_empty()
                     && (m.rows_in != 0 || m.rows_out != 0 || m.wall_time_ns != 0))
         }
+        self.plan_id = self.plan_id.or(other.plan_id);
         self.incomplete_local_cost = missing_cost(self) || missing_cost(other);
         for id in &other.local_operator_ids {
             if !self.local_operator_ids.contains(id) {
@@ -776,6 +793,62 @@ pub struct ExecutionProfile {
 }
 
 impl ExecutionProfile {
+    /// Exchange stages are compiled independently. Give each producer a
+    /// stable, disjoint range in ascending exchange order after the final
+    /// stage. Normalize each stage relative to its first occurrence so
+    /// reindexing an assembled profile leaves every ID unchanged.
+    pub fn index_exchange_profiles(&mut self) {
+        #[stacksafe::stacksafe]
+        fn first(node: &ExecutionProfileNode) -> Option<u32> {
+            node.metrics
+                .plan_id
+                .map(PlanId::as_u32)
+                .into_iter()
+                .chain(node.children.iter().filter_map(first))
+                .min()
+        }
+        #[stacksafe::stacksafe]
+        fn rebase(node: &mut ExecutionProfileNode, start: u32, base: u32, end: &mut u32) {
+            if let Some(id) = node.metrics.plan_id {
+                let raw = base.saturating_add(id.as_u32() - start);
+                node.metrics.plan_id = Some(PlanId::new(raw));
+                *end = (*end).max(raw.saturating_add(1));
+            }
+            for child in &mut node.children {
+                rebase(child, start, base, end);
+            }
+        }
+        let mut next = 0;
+        if let Some(root) = &mut self.root {
+            rebase(root, 0, 0, &mut next);
+        }
+        let mut stages = self.exchange_profiles.iter_mut().collect::<Vec<_>>();
+        stages.sort_unstable_by_key(|(exchange, _)| **exchange);
+        for (_, root) in stages {
+            rebase(root, first(root).unwrap_or_default(), next, &mut next);
+        }
+    }
+
+    /// Look up one physical operator without depending on the shape of the
+    /// execution tree or the order in which drivers opened their operators.
+    pub fn operator(&self, id: PlanId) -> Option<&ExecutionProfileNode> {
+        #[stacksafe::stacksafe]
+        fn find(node: &ExecutionProfileNode, id: PlanId) -> Option<&ExecutionProfileNode> {
+            if node.metrics.plan_id == Some(id) {
+                return Some(node);
+            }
+            node.children.iter().find_map(|child| find(child, id))
+        }
+        self.root
+            .as_ref()
+            .and_then(|root| find(root, id))
+            .or_else(|| {
+                self.exchange_profiles
+                    .values()
+                    .find_map(|stage| find(stage, id))
+            })
+    }
+
     pub fn format_tree(&self) -> String {
         if self.shuffle.is_some() {
             return analysis_tree::build(

@@ -31,6 +31,7 @@ use crate::engine::pipeline::join_filters::build_semi_probe_filter;
 use crate::engine::pipeline::source::build_pipeline_source;
 use crate::engine::pipeline::stage::seal_pipeline_output;
 use crate::engine::steps::PipelineSource;
+use crate::engine::steps::SpineStep;
 use crate::engine::steps::StreamStep;
 use crate::engine::steps::try_push_simple_step;
 use crate::error::ExecError;
@@ -51,7 +52,7 @@ pub(crate) struct PipelineSpine<'plan> {
     pub(crate) materialized: Option<PipelineSource<'plan>>,
     pub(crate) grouped: Option<filter_lineage::GroupedColumns>,
     pub(crate) nodes: Vec<&'plan PhysicalPlan>,
-    pub(crate) set_ops: Vec<Option<Box<crate::engine::set_op_dedup::SetOpDedup>>>,
+    pub(crate) planned: Vec<SpineStep>,
     pub(crate) joins: Vec<Option<BuiltJoin>>,
     /// Joins whose build was pruned by the membership of the join above.
     pub(crate) preceding_rf_used: Vec<bool>,
@@ -79,12 +80,12 @@ pub(crate) fn assemble_pipeline<'plan>(
         .rposition(|j| matches!(j, Some(BuiltJoin::GraceSpilled(_))))
     {
         let mut tail_joins = spine.joins.split_off(spill_idx + 1);
-        let mut tail_set_ops = spine.set_ops.split_off(spill_idx + 1);
+        let mut tail_planned = spine.planned.split_off(spill_idx + 1);
         let tail_nodes = spine.nodes.split_off(spill_idx + 1);
         let Some(Some(BuiltJoin::GraceSpilled(mut spilled))) = spine.joins.pop() else {
             unreachable!()
         };
-        spine.set_ops.pop();
+        spine.planned.pop();
         let spilled_node = spine.nodes.pop().expect("spilled join node");
         // A small dimension can still filter the probe before it reaches disk.
         // Reuse the same build at probe time so its filter and joined rows refer
@@ -129,14 +130,19 @@ pub(crate) fn assemble_pipeline<'plan>(
             *join = None;
         }
         runtime_filters.extend(spilled.take_filter());
-        let (source, steps) = assemble_pipeline(spine, runtime_filters, None, false, ctx)?;
-        let mut source = execute_grace_join_step(spilled_node, source, steps, spilled, ctx)?;
+        let position = ctx.spine(&tail_planned);
+        let join_ctx = position(0);
+        let (source, steps) =
+            assemble_pipeline(spine, runtime_filters, None, false, &join_ctx.child(0))?;
+        let mut source = execute_grace_join_step(spilled_node, source, steps, spilled, &join_ctx)?;
         let mut tail_steps = Vec::new();
-        for ((node, retained), fused) in tail_nodes.iter().zip(tail_joins).zip(&mut tail_set_ops) {
-            if let Some(fused) = fused.take() {
-                tail_steps.push(StreamStep::SetOpDedup(fused));
-                continue;
-            }
+        for (i, ((node, retained), fused)) in tail_nodes
+            .iter()
+            .zip(tail_joins)
+            .zip(&mut tail_planned)
+            .enumerate()
+        {
+            let ctx = &position(i + 1);
             if retained.is_none()
                 && matches!(node, PhysicalPlan::HashJoin { .. })
                 && matches!(source, PipelineSource::Grace { .. })
@@ -144,7 +150,7 @@ pub(crate) fn assemble_pipeline<'plan>(
                 // Partition probes must finish before an upper build can pin the pool.
                 source = seal_pipeline_output(source, ctx)?;
             }
-            if try_push_simple_step(&mut tail_steps, node, ctx)? {
+            if try_push_simple_step(&mut tail_steps, node, fused, ctx)? {
                 continue;
             }
             let built = match retained {
@@ -165,7 +171,7 @@ pub(crate) fn assemble_pipeline<'plan>(
         materialized: mut pre_materialized_source,
         grouped,
         nodes: mut rev_nodes,
-        set_ops: mut rev_set_ops,
+        planned: mut rev_steps,
         joins: mut built_joins,
         ..
     } = spine;
@@ -198,7 +204,7 @@ pub(crate) fn assemble_pipeline<'plan>(
         if empty_build_idx + 1 == rev_nodes.len() {
             return Ok((empty_source, vec![]));
         }
-        let tail_end = empty_run_end(&rev_nodes, &rev_set_ops, empty_build_idx + 1);
+        let tail_end = empty_run_end(&rev_nodes, &rev_steps, empty_build_idx + 1);
         if tail_end == rev_nodes.len() {
             let final_schema = rev_nodes[rev_nodes.len() - 1].schema();
             return Ok((
@@ -217,18 +223,16 @@ pub(crate) fn assemble_pipeline<'plan>(
             ));
         }
         rev_nodes.drain(..=empty_build_idx);
-        rev_set_ops.drain(..=empty_build_idx);
+        rev_steps.drain(..=empty_build_idx);
         built_joins.drain(..=empty_build_idx);
         pre_materialized_source = Some(empty_source);
     }
 
+    let position = ctx.spine(&rev_steps);
     let mut steps = Vec::with_capacity(rev_nodes.len());
-    for (rev_idx, node) in rev_nodes.into_iter().enumerate() {
-        if let Some(fused) = rev_set_ops[rev_idx].take() {
-            steps.push(StreamStep::SetOpDedup(fused));
-            continue;
-        }
-        if try_push_simple_step(&mut steps, node, ctx)? {
+    for (rev_idx, &node) in rev_nodes.iter().enumerate() {
+        let ctx = &position(rev_idx + 1);
+        if try_push_simple_step(&mut steps, node, &mut rev_steps[rev_idx], ctx)? {
             continue;
         }
         match node {
@@ -260,6 +264,7 @@ pub(crate) fn assemble_pipeline<'plan>(
         }
     }
 
+    let ctx = &position(0);
     if let Some(build) = preserved_build {
         let (source, step) = match build {
             LeftBuild::Witness(spec) => crate::engine::witness::build(plan, *spec, ctx)?,

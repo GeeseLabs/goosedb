@@ -52,7 +52,7 @@ use std::time::Duration;
 
 use fastant::Instant;
 use goose_ir::GlobalContext;
-use goose_ir::TableScanSpec;
+use goose_ir::PlanId;
 use goose_vector::ScanByteBudget;
 use goose_vector::SpillRuntime;
 use goose_vector::WorkerScanSnapshot;
@@ -222,22 +222,25 @@ pub struct OperatorSample {
 /// loads only.
 pub struct FlowRegistry {
     nodes: Vec<FlowPlanNode>,
-    plan_ptrs: RwLock<HashMap<usize, usize>>,
-    spec_ptrs: RwLock<HashMap<usize, usize>>,
+    slots_by_plan: Vec<Option<usize>>,
     slots: Vec<RwLock<Vec<Arc<OperatorMetrics>>>>,
 }
 
 impl FlowRegistry {
     pub fn from_plan(plan: &PhysicalPlan) -> Arc<Self> {
-        let mut builder = PlanDagBuilder::default();
-        builder.build(plan);
-        let slots = (0..builder.nodes.len())
-            .map(|_| RwLock::new(Vec::new()))
-            .collect();
+        let mut nodes = Vec::new();
+        let mut slots_by_plan = Vec::new();
+        FlowPlanNode::collect(
+            plan,
+            &mut nodes,
+            &mut slots_by_plan,
+            &mut HashMap::new(),
+            &mut 0,
+        );
+        let slots = (0..nodes.len()).map(|_| RwLock::new(Vec::new())).collect();
         Arc::new(Self {
-            nodes: builder.nodes,
-            plan_ptrs: RwLock::new(builder.plan_ptrs),
-            spec_ptrs: RwLock::new(builder.spec_ptrs),
+            nodes,
+            slots_by_plan,
             slots,
         })
     }
@@ -246,47 +249,12 @@ impl FlowRegistry {
         &self.nodes
     }
 
-    /// Map a cloned CTE physical plan tree back to the node IDs assigned during
-    /// [`Self::from_plan`].
-    pub fn register_cloned_subtree(&self, original: &PhysicalPlan, cloned: &PhysicalPlan) {
-        let mut pairs = Vec::new();
-        let mut spec_pairs = Vec::new();
-        collect_plan_clone_pairs(original, cloned, &mut pairs, &mut spec_pairs);
-        {
-            let mut ptrs = self.plan_ptrs.write();
-            for (orig_ptr, clone_ptr) in pairs {
-                if let Some(&idx) = ptrs.get(&orig_ptr) {
-                    ptrs.insert(clone_ptr, idx);
-                }
-            }
-        }
-        if !spec_pairs.is_empty() {
-            let mut specs = self.spec_ptrs.write();
-            for (orig_ptr, clone_ptr) in spec_pairs {
-                if let Some(&idx) = specs.get(&orig_ptr) {
-                    specs.insert(clone_ptr, idx);
-                }
-            }
-        }
-    }
-
-    pub fn register_plan(&self, plan: &PhysicalPlan, metrics: &Arc<OperatorMetrics>) {
-        let ptr = std::ptr::from_ref(plan) as usize;
-        let idx = self.plan_ptrs.read().get(&ptr).copied();
-        if let Some(idx) = idx {
-            self.push_metrics(idx, metrics);
-        }
-    }
-
-    pub fn register_scan(&self, spec: &TableScanSpec, metrics: &Arc<OperatorMetrics>) {
-        let ptr = std::ptr::from_ref(spec) as usize;
-        let idx = self.spec_ptrs.read().get(&ptr).copied();
-        if let Some(idx) = idx {
-            self.push_metrics(idx, metrics);
-        }
-    }
-
-    fn push_metrics(&self, idx: usize, metrics: &Arc<OperatorMetrics>) {
+    /// A copied subtree retains its original occurrence in the plan.
+    pub fn register_plan(&self, id: PlanId, metrics: &Arc<OperatorMetrics>) {
+        let Some(&Some(idx)) = self.slots_by_plan.get(id.as_usize()) else {
+            return;
+        };
+        metrics.set_plan_id(id);
         metrics.set_flow_op(idx);
         let mut slot = self.slots[idx].write();
         if !slot.iter().any(|existing| Arc::ptr_eq(existing, metrics)) {
@@ -319,226 +287,127 @@ impl FlowRegistry {
     }
 }
 
-fn collect_plan_clone_pairs(
-    orig: &PhysicalPlan,
-    cloned: &PhysicalPlan,
-    pairs: &mut Vec<(usize, usize)>,
-    spec_pairs: &mut Vec<(usize, usize)>,
-) {
-    pairs.push((
-        std::ptr::from_ref(orig) as usize,
-        std::ptr::from_ref(cloned) as usize,
-    ));
-    if let (PhysicalPlan::Scan { spec: orig_spec }, PhysicalPlan::Scan { spec: clone_spec }) =
-        (orig, cloned)
-    {
-        spec_pairs.push((
-            std::ptr::from_ref(orig_spec) as usize,
-            std::ptr::from_ref(clone_spec) as usize,
-        ));
-    }
-    let mut orig_children = Vec::new();
-    orig.for_each_child(|c| orig_children.push(c));
-    let mut clone_children = Vec::new();
-    cloned.for_each_child(|c| clone_children.push(c));
-    for (oc, cc) in orig_children.into_iter().zip(clone_children) {
-        collect_plan_clone_pairs(oc, cc, pairs, spec_pairs);
-    }
-}
-
-#[derive(Default)]
-struct PlanDagBuilder {
-    nodes: Vec<FlowPlanNode>,
-    plan_ptrs: HashMap<usize, usize>,
-    spec_ptrs: HashMap<usize, usize>,
-    cte_roots: HashMap<u64, String>,
-    next_pipeline: usize,
-}
-
-impl PlanDagBuilder {
-    fn alloc_pipeline(&mut self) -> usize {
-        let id = self.next_pipeline;
-        self.next_pipeline += 1;
-        id
-    }
-
-    fn build(&mut self, plan: &PhysicalPlan) -> (String, usize, bool) {
-        match plan {
-            PhysicalPlan::WithCtes { ctes, body } => {
-                for cte in ctes {
-                    let (root_id, _, _) = self.build(&cte.plan);
-                    self.cte_roots.insert(cte.id, root_id);
+impl FlowPlanNode {
+    /// Keep the physical preorder for IDs and emit the child-first order
+    /// expected by live flow readers. Non-executing wrappers have no slot.
+    #[stacksafe::stacksafe]
+    fn collect(
+        plan: &PhysicalPlan,
+        nodes: &mut Vec<Self>,
+        slots: &mut Vec<Option<usize>>,
+        ctes: &mut HashMap<u64, usize>,
+        next_pipeline: &mut usize,
+    ) -> (usize, bool) {
+        use PhysicalPlan as P;
+        let id = PlanId::new(u32::try_from(slots.len()).expect("plan exceeds u32 nodes"));
+        slots.push(None);
+        let mut inputs = Vec::new();
+        plan.for_each_child(|child| {
+            let result = Self::collect(child, nodes, slots, ctes, next_pipeline);
+            match plan {
+                P::WithCtes { ctes: defs, .. } if inputs.len() < defs.len() => {
+                    ctes.insert(defs[inputs.len()].id, result.0);
                 }
-                self.build(body)
-            }
-            PhysicalPlan::OrderedProducer { input } => self.build(input),
-            PhysicalPlan::RecursiveUnion { id, base, step, .. } => {
-                let (base_id, _, _) = self.build(base);
-                self.cte_roots.insert(*id, base_id.clone());
-                let (step_id, _, _) = self.build(step);
-                let pipe = self.alloc_pipeline();
-                let kind = "RecursiveUnion".to_string();
-                let idx = self.push_node(plan, kind, None, pipe, vec![base_id, step_id], false);
-                (self.nodes[idx].id.clone(), pipe, true)
-            }
-            PhysicalPlan::Scan { spec } => {
-                let (id, pipe, idx) = self.push_leaf(
-                    plan,
-                    "ParquetScan",
-                    Some(spec.table_name.clone()),
-                    Vec::new(),
-                    true,
-                );
-                self.spec_ptrs
-                    .insert(std::ptr::from_ref(spec) as usize, idx);
-                (id, pipe, false)
-            }
-            PhysicalPlan::Values { .. } => {
-                let (id, pipe, _) = self.push_leaf(plan, "Values", None, Vec::new(), false);
-                (id, pipe, false)
-            }
-            PhysicalPlan::EmptyRelation { .. } => {
-                let (id, pipe, _) = self.push_leaf(plan, "EmptyRelation", None, Vec::new(), false);
-                (id, pipe, false)
-            }
-            PhysicalPlan::ExchangeSource { .. } => {
-                let (id, pipe, _) = self.push_leaf(plan, "ExchangeSource", None, Vec::new(), false);
-                (id, pipe, false)
-            }
-            PhysicalPlan::CteRef { id, .. } => {
-                let children = self.cte_roots.get(id).cloned().into_iter().collect();
-                let (node_id, pipe, _) = self.push_leaf(plan, "CteRef", None, children, false);
-                (node_id, pipe, false)
-            }
-            PhysicalPlan::Filter { input, .. } => self.build_unary(plan, input, "Filter", false),
-            PhysicalPlan::Project { input, .. } => self.build_unary(plan, input, "Project", false),
-            PhysicalPlan::Limit { input, .. } => self.build_unary(plan, input, "Limit", false),
-            PhysicalPlan::Unnest { input, .. } => self.build_unary(plan, input, "Unnest", false),
-            PhysicalPlan::Expand { input, .. } => self.build_unary(plan, input, "Expand", false),
-            PhysicalPlan::Sink { input, .. } => self.build_unary(plan, input, "Sink", false),
-            PhysicalPlan::HashAgg { input, mode, .. } => {
-                let kind = match mode {
-                    HashAggMode::Partial => "HashAggregate(partial)",
-                    HashAggMode::Final => "HashAggregate(final)",
-                    HashAggMode::Single => "HashAggregate",
-                    HashAggMode::Rollup => "HashAggregate(rollup)",
-                    HashAggMode::RollupPartial(_) => "HashAggregate(rollup-partial)",
-                    HashAggMode::RollupPrunedPartial(_) => "HashAggregate(rollup-pruned-partial)",
-                };
-                self.build_unary(plan, input, kind, true)
-            }
-            PhysicalPlan::Sort { input, .. } => self.build_unary(plan, input, "Sort", true),
-            PhysicalPlan::TopN { input, .. } => self.build_unary(plan, input, "TopN", true),
-            PhysicalPlan::Window { input, .. } => self.build_unary(plan, input, "Window", true),
-            PhysicalPlan::Distinct { input, partial } => {
-                let kind = if *partial {
-                    "Distinct(partial)"
-                } else {
-                    "Distinct"
-                };
-                self.build_unary(plan, input, kind, true)
-            }
-            PhysicalPlan::Exchange { input, .. } => self.build_unary(plan, input, "Exchange", true),
-            PhysicalPlan::HashJoin { left, right, .. } => {
-                let right_tables = right.base_tables();
-                let kind = if right_tables.len() == 1 {
-                    format!("HashJoin({})", right_tables[0])
-                } else {
-                    "HashJoin".to_string()
-                };
-                self.build_binary(plan, left, right, kind)
-            }
-            PhysicalPlan::AsofJoin { left, right, .. } => {
-                self.build_binary(plan, left, right, "AsofJoin".to_string())
-            }
-            PhysicalPlan::Union { inputs, .. } => {
-                let mut children = Vec::with_capacity(inputs.len());
-                let mut pipe = None;
-                for input in inputs {
-                    let (cid, cpipe, cbroke) = self.build(input);
-                    children.push(cid);
-                    if pipe.is_none() && !cbroke {
-                        pipe = Some(cpipe);
-                    }
+                P::RecursiveUnion { id, .. } if inputs.is_empty() => {
+                    ctes.insert(*id, result.0);
                 }
-                let pipe = pipe.unwrap_or_else(|| self.alloc_pipeline());
-                let idx = self.push_node(plan, "Union".to_string(), None, pipe, children, false);
-                (self.nodes[idx].id.clone(), pipe, false)
+                _ => {}
             }
+            inputs.push(result);
+        });
+        if matches!(plan, P::WithCtes { .. } | P::OrderedProducer { .. }) {
+            return *inputs.last().expect("operator body");
         }
-    }
-
-    fn push_leaf(
-        &mut self,
-        plan: &PhysicalPlan,
-        kind: &str,
-        table: Option<String>,
-        children: Vec<String>,
-        is_scan: bool,
-    ) -> (String, usize, usize) {
-        let pipe = self.alloc_pipeline();
-        let idx = self.push_node(plan, kind.to_string(), table, pipe, children, is_scan);
-        (self.nodes[idx].id.clone(), pipe, idx)
-    }
-
-    fn build_binary(
-        &mut self,
-        plan: &PhysicalPlan,
-        left: &PhysicalPlan,
-        right: &PhysicalPlan,
-        kind: String,
-    ) -> (String, usize, bool) {
-        // Build side runs before probe; visit build first so build nodes precede probe.
-        let (right_id, _, _) = self.build(right);
-        let (left_id, left_pipe, left_broke) = self.build(left);
-        let pipe = if left_broke {
-            self.alloc_pipeline()
-        } else {
-            left_pipe
+        let reuse = match plan {
+            P::RecursiveUnion { .. } => None,
+            P::Union { .. } => inputs.iter().find(|(_, blocking)| !blocking),
+            _ => inputs.first().filter(|(_, blocking)| !blocking),
         };
-        let idx = self.push_node(plan, kind, None, pipe, vec![left_id, right_id], false);
-        (self.nodes[idx].id.clone(), pipe, false)
-    }
-
-    fn build_unary(
-        &mut self,
-        plan: &PhysicalPlan,
-        input: &PhysicalPlan,
-        kind: &str,
-        breaks_after: bool,
-    ) -> (String, usize, bool) {
-        let (child_id, child_pipe, child_broke) = self.build(input);
-        let pipe = if child_broke {
-            self.alloc_pipeline()
+        let pipeline = reuse
+            .map(|&(slot, _)| nodes[slot].pipeline)
+            .unwrap_or_else(|| {
+                let pipe = *next_pipeline;
+                *next_pipeline += 1;
+                pipe
+            });
+        if let P::CteRef { id, .. } = plan
+            && let Some(&root) = ctes.get(id)
+        {
+            inputs.push((root, true));
+        }
+        let children = inputs
+            .into_iter()
+            .map(|(slot, _)| nodes[slot].id.clone())
+            .collect();
+        let table = if let P::Scan { spec } = plan {
+            Some(spec.table_name.clone())
         } else {
-            child_pipe
+            None
         };
-        let idx = self.push_node(plan, kind.to_string(), None, pipe, vec![child_id], false);
-        (self.nodes[idx].id.clone(), pipe, breaks_after)
-    }
-
-    fn push_node(
-        &mut self,
-        plan: &PhysicalPlan,
-        kind: String,
-        table: Option<String>,
-        pipeline: usize,
-        children: Vec<String>,
-        is_scan: bool,
-    ) -> usize {
-        let idx = self.nodes.len();
-        let id = format!("n{idx}");
-        self.nodes.push(FlowPlanNode {
-            id,
-            kind,
+        let blocking = matches!(
+            plan,
+            P::RecursiveUnion { .. }
+                | P::HashAgg { .. }
+                | P::Sort { .. }
+                | P::TopN { .. }
+                | P::Window { .. }
+                | P::Distinct { .. }
+                | P::Exchange { .. }
+        );
+        let slot = nodes.len();
+        slots[id.as_usize()] = Some(slot);
+        nodes.push(Self {
+            id: format!("n{id}"),
+            kind: Self::label(plan),
+            is_scan: table.is_some(),
             table,
             pipeline,
             children,
-            is_scan,
         });
-        self.plan_ptrs
-            .insert(std::ptr::from_ref(plan) as usize, idx);
-        idx
+        (slot, blocking)
+    }
+
+    fn label(plan: &PhysicalPlan) -> String {
+        use PhysicalPlan as P;
+        match plan {
+            P::Scan { .. } => "ParquetScan",
+            P::Values { .. } => "Values",
+            P::EmptyRelation { .. } => "EmptyRelation",
+            P::ExchangeSource { .. } => "ExchangeSource",
+            P::CteRef { .. } => "CteRef",
+            P::Filter { .. } => "Filter",
+            P::Project { .. } => "Project",
+            P::Limit { .. } => "Limit",
+            P::Unnest { .. } => "Unnest",
+            P::Expand { .. } => "Expand",
+            P::Sink { .. } => "Sink",
+            P::HashAgg { mode, .. } => match mode {
+                HashAggMode::Partial => "HashAggregate(partial)",
+                HashAggMode::Final => "HashAggregate(final)",
+                HashAggMode::Single => "HashAggregate",
+                HashAggMode::Rollup => "HashAggregate(rollup)",
+                HashAggMode::RollupPartial(_) => "HashAggregate(rollup-partial)",
+                HashAggMode::RollupPrunedPartial(_) => "HashAggregate(rollup-pruned-partial)",
+            },
+            P::Sort { .. } => "Sort",
+            P::TopN { .. } => "TopN",
+            P::Window { .. } => "Window",
+            P::Distinct { partial: true, .. } => "Distinct(partial)",
+            P::Distinct { .. } => "Distinct",
+            P::Exchange { .. } => "Exchange",
+            P::HashJoin { right, .. } => {
+                let tables = right.base_tables();
+                if tables.len() == 1 {
+                    return format!("HashJoin({})", tables[0]);
+                }
+                "HashJoin"
+            }
+            P::AsofJoin { .. } => "AsofJoin",
+            P::Union { .. } => "Union",
+            P::RecursiveUnion { .. } => "RecursiveUnion",
+            P::WithCtes { .. } | P::OrderedProducer { .. } => unreachable!("transparent input"),
+        }
+        .to_owned()
     }
 }
 

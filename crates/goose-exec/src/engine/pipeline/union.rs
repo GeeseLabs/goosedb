@@ -569,7 +569,9 @@ pub fn execute_filtered_union(
     let mut streams = Vec::with_capacity(inputs.len());
     let mut children = vec![];
     let out_schema = std::sync::Arc::new(schema.clone());
-    for input in inputs {
+    ctx.register_operator(&metrics);
+    for (i, input) in inputs.iter().enumerate() {
+        let ctx = &ctx.child(i);
         let routed = crate::planner::filter_lineage::union_filters(input, schema, filters);
         let (out, profile) = if routed.is_empty() {
             crate::engine::execute_node_stream(input, ctx, sink)?

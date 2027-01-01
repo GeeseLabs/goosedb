@@ -63,7 +63,12 @@ pub(crate) enum DriverSourcePlan<'plan> {
         output_schema: Arc<Schema>,
     },
 
-    Union(&'plan [PhysicalPlan], Arc<Schema>, Vec<RuntimeFilter>),
+    Union(
+        &'plan [PhysicalPlan],
+        Arc<Schema>,
+        Vec<RuntimeFilter>,
+        Option<goose_ir::PlanId>,
+    ),
 
     Materialized(BatchStream, Arc<Schema>),
     Grace(Box<GraceSource>),
@@ -81,8 +86,8 @@ pub(crate) fn prepare_driver_source<'plan>(
     ExecError,
 > {
     match source {
-        PipelineSource::Union(inputs, schema, filters) => Ok((
-            DriverSourcePlan::Union(inputs, schema, filters),
+        PipelineSource::Union(inputs, schema, filters, id) => Ok((
+            DriverSourcePlan::Union(inputs, schema, filters, id),
             OperatorMetrics::new_arc(),
             None,
             ExecutionProfileNode {

@@ -52,7 +52,6 @@ use crate::spill_buffer::charge_batch;
 
 /// Engine wiring for fusing a consumed, uncorrelated NOT IN mark into a probe-side selection.
 pub(crate) struct NotInSpec<'a> {
-    plan: &'a PhysicalPlan,
     pub(crate) left: &'a PhysicalPlan,
     pub(crate) right: &'a PhysicalPlan,
     probe: usize,
@@ -64,7 +63,6 @@ impl<'a> NotInSpec<'a> {
     pub(crate) fn new(plan: &'a PhysicalPlan) -> Option<Self> {
         let matched = FusedNotInPlan::match_plan(plan)?;
         Some(Self {
-            plan: matched.plan,
             left: matched.left,
             right: matched.right,
             probe: matched.probe,
@@ -96,9 +94,12 @@ impl<'a> NotInSpec<'a> {
         self,
         ctx: &ExecutionContext<'_>,
     ) -> exn::Result<NotInMembership, ExecError> {
-        let (stream, right_profile) = execute_node_stream(self.right, ctx, &mut None)?;
+        let (stream, right_profile) =
+            execute_node_stream(self.right, &ctx.child(0).child(1), &mut None)?;
+        let filter_metrics = OperatorMetrics::new_arc();
+        ctx.register_operator(&filter_metrics);
         let metrics = OperatorMetrics::new_join();
-        ctx.register_flow_plan(self.plan, &metrics);
+        ctx.child(0).register_operator(&metrics);
         let ctx = &ctx.for_operator(&metrics);
         let start = ProfileStart::now();
         let (batch, _batch_charge) =
@@ -111,6 +112,7 @@ impl<'a> NotInSpec<'a> {
         };
         let membership = NotInMembership::build_from_batch(NotInBuildSpec {
             batch: &batch,
+            filter_metrics,
             member_slot: self.member,
             probe: self.probe,
             schema: Arc::new(self.schema.clone()),
@@ -614,7 +616,7 @@ pub(crate) fn execute_subquery_join(
     else {
         unreachable!()
     };
-    let (mut probe, lp) = execute_node_stream(left, ctx, sink_summary)?;
+    let (mut probe, lp) = execute_node_stream(left, &ctx.child(0), sink_summary)?;
     if crate::engine::pipeline::decompose::should_short_circuit_empty_join_side(
         *join_type,
         crate::planner::guards::JoinEmptySide::Left,
@@ -623,7 +625,7 @@ pub(crate) fn execute_subquery_join(
         ctx,
     )? {
         let metrics = OperatorMetrics::new_join();
-        ctx.register_flow_plan(plan, &metrics);
+        ctx.register_operator(&metrics);
         return Ok((
             BatchStream::default(),
             ExecutionProfileNode {
@@ -640,12 +642,12 @@ pub(crate) fn execute_subquery_join(
     }
     let uncorrelated_single = *join_type == JoinType::Single && on.is_empty() && filter.is_none();
     let (build, rp) = if uncorrelated_single {
-        execute_uncorrelated_single_build(right, ctx, sink_summary)?
+        execute_uncorrelated_single_build(right, &ctx.child(1), sink_summary)?
     } else {
-        execute_node_stream(right, ctx, sink_summary)?
+        execute_node_stream(right, &ctx.child(1), sink_summary)?
     };
     let metrics = OperatorMetrics::new_join();
-    ctx.register_flow_plan(plan, &metrics);
+    ctx.register_operator(&metrics);
     let ctx = &ctx.for_operator(&metrics);
     let start = ProfileStart::now();
     let left_schema = Arc::new(left.schema());

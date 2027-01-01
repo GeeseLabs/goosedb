@@ -120,7 +120,6 @@ impl ShardedI64Set {
 }
 
 pub(crate) struct MatchedPlan<'a> {
-    agg_plan: &'a PhysicalPlan,
     join_plan: &'a PhysicalPlan,
     pub(crate) left: &'a PhysicalPlan,
     join_type: JoinType,
@@ -250,7 +249,6 @@ impl<'a> MatchedPlan<'a> {
                 .all(|(i, &slot)| slot == i);
 
         Some(Self {
-            agg_plan: plan,
             join_plan: input.as_ref(),
             left: left.as_ref(),
             join_type: *join_type,
@@ -321,7 +319,7 @@ impl SetOpDedup {
             None,
             Vec::new(),
             true,
-            ctx,
+            &ctx.child(0),
         )?;
         let BuiltJoin::Full {
             table,
@@ -334,7 +332,7 @@ impl SetOpDedup {
 
         let join_metrics = Arc::clone(&table.metrics);
         let agg_metrics = OperatorMetrics::new_arc();
-        ctx.register_flow_plan(matched.agg_plan, &agg_metrics);
+        ctx.register_operator(&agg_metrics);
         let ctx = &ctx.for_operator(&agg_metrics);
 
         let key_slot = matched.key_slots[0];

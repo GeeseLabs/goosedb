@@ -136,3 +136,126 @@ fn zero_and_symmetric_errors() {
     assert_eq!(q_error(3., 0.), 3.);
     assert_eq!(q_error(10., 20.), q_error(20., 10.));
 }
+
+#[test]
+fn worker_plan_ids_are_disjoint_and_sorted_by_exchange() {
+    use goose_ir::PlanId;
+    let node = |rows| ExecutionProfileNode {
+        kind: ProfileOperatorKind::Values,
+        operator: "Values".into(),
+        metrics: goose_exec::metrics::MetricsSnapshot {
+            plan_id: Some(PlanId::new(0)),
+            rows_out: rows,
+            ..Default::default()
+        },
+        rf_meta: Default::default(),
+        children: Vec::new(),
+    };
+    let mut root = node(6);
+    root.kind = ProfileOperatorKind::ExchangeSource { exchange_id: 17 };
+    let mut profile = ExecutionProfile {
+        root: Some(root),
+        exchange_profiles: HashMap::from([(17, node(7)), (9, node(13))]),
+        ..Default::default()
+    };
+    profile.index_exchange_profiles();
+    profile.index_exchange_profiles();
+    for (id, rows) in [(0, 6), (1, 13), (2, 7)] {
+        assert_eq!(
+            profile.operator(PlanId::new(id)).unwrap().metrics.rows_out,
+            rows
+        );
+    }
+    assert!(profile.operator(PlanId::new(3)).is_none());
+}
+
+#[test]
+fn repeated_scan_estimates_follow_physical_ids_when_the_profile_is_reordered() {
+    use goose_exec::PhysicalPlan;
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::PlanId;
+    use goose_ir::Schema;
+    use goose_ir::TableScanSpec;
+    use goose_ir::display::ExplainFormat;
+    use goose_ir::stats::Provenance;
+    struct Stats;
+    impl StatisticsProvider for Stats {
+        fn table_stats(&self, _: &str) -> Option<goose_ir::TableStatistics> {
+            Some(goose_ir::TableStatistics {
+                num_rows: Some(Estimate::Exact {
+                    value: 100,
+                    source: Provenance::Logical,
+                }),
+                ..Default::default()
+            })
+        }
+    }
+    let schema = Schema::from_fields([Field::non_null("n", DataType::Int64)]).with_global_ids();
+    let plain = TableScanSpec::new("t", schema.clone());
+    let mut capped = plain.clone();
+    capped.limit = Some(3);
+    let logical = LogicalPlan::Union {
+        inputs: vec![
+            LogicalPlan::TableScan(capped.clone()),
+            LogicalPlan::TableScan(plain.clone()),
+        ],
+        schema: schema.clone(),
+    };
+    let physical = PhysicalPlan::Union {
+        inputs: vec![
+            PhysicalPlan::Scan { spec: plain },
+            PhysicalPlan::Scan { spec: capped },
+        ],
+        schema,
+    };
+    let scan = |id, rows| ExecutionProfileNode {
+        kind: ProfileOperatorKind::Scan {
+            table_name: "t".into(),
+        },
+        operator: format!("Scan {id}"),
+        metrics: goose_exec::metrics::MetricsSnapshot {
+            plan_id: Some(PlanId::new(id)),
+            rows_out: rows,
+            ..Default::default()
+        },
+        rf_meta: Default::default(),
+        children: Vec::new(),
+    };
+    let profile = ExecutionProfile {
+        root: Some(ExecutionProfileNode {
+            kind: ProfileOperatorKind::Union,
+            operator: "Union".into(),
+            metrics: goose_exec::metrics::MetricsSnapshot {
+                plan_id: Some(PlanId::new(0)),
+                rows_out: 55,
+                ..Default::default()
+            },
+            rf_meta: Default::default(),
+            children: vec![scan(2, 5), scan(1, 50)],
+        }),
+        ..Default::default()
+    };
+    let pruning = physical.scan_pruning(&HashMap::new()).unwrap();
+    let tree = CardinalityProfile::new(&logical, &Stats).explain_tree(
+        &profile,
+        false,
+        ExplainFormat::Json,
+        &pruning,
+        |_, _| {},
+    );
+    let scans = &tree.children[0].children;
+    // The capped source may produce a whole batch. Only the uncapped
+    // occurrence is comparable to the logical table's 100 rows.
+    let read = |i: usize, key: &str| {
+        scans[i]
+            .metrics
+            .iter()
+            .flatten()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(read(0, "estimated"), None);
+    assert_eq!(read(1, "estimated").as_deref(), Some("100"));
+    assert_eq!(read(1, "q_error").as_deref(), Some("2"));
+}

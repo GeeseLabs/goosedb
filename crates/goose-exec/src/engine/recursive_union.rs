@@ -103,7 +103,7 @@ pub(crate) fn execute(
     let global = ctx.host();
     let started_ns = crate::pool::monotonic_ns(global.as_deref());
     let metrics = OperatorMetrics::new_arc();
-    ctx.register_flow_plan(plan, &metrics);
+    ctx.register_operator(&metrics);
     let cell = ctx
         .cte_results
         .and_then(|cache| cache.results.lock().get(id).cloned());
@@ -112,13 +112,14 @@ pub(crate) fn execute(
 
     let base_excluded = HashSet::from([*id]);
     let base_cache = CteResults::scoped_from(ctx.cte_results, &base_excluded);
-    let (rows, base_profile) = execute_node_stream(base, &scoped(ctx, &base_cache), sink_summary)?;
+    let (rows, base_profile) =
+        execute_node_stream(base, &scoped(ctx, &base_cache).child(0), sink_summary)?;
     let mut added = fixpoint.absorb(rows)?;
     drop(base_cache);
 
     let stale = dependent_ctes(step, *id);
     let cache = CteResults::scoped_from(ctx.cte_results, &stale);
-    let step_ctx = scoped(ctx, &cache);
+    let step_ctx = scoped(ctx, &cache).child(1);
     let step_cte_refs = (!step_has_table_scan(step)).then(|| non_self_cte_refs(step, *id));
     let single_driver_config = (ctx.config.num_drivers > 1 && step_cte_refs.is_some()).then(|| {
         let mut config = ctx.config.clone();

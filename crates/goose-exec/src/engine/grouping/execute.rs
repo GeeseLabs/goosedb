@@ -400,10 +400,14 @@ pub(crate) fn execute_grouping_filtered_inner<'plan>(
         HashAggMode::Rollup | HashAggMode::Single => AggProfile::Single,
     });
     let metrics = OperatorMetrics::new_arc();
-    if let Some(plan) = req.plan {
-        ctx.register_flow_plan(plan, &metrics);
+    if req.plan.is_some() {
+        ctx.register_operator(&metrics);
     }
-    let ctx = &ctx.for_operator(&metrics);
+    let mut child = ctx.for_operator(&metrics);
+    if req.plan.is_some() {
+        child = child.child(0);
+    }
+    let ctx = &child;
     let _flow_op = crate::flow::enter_op(&metrics);
 
     // Outlined (`#[inline(never)]`) so its locals never bloat recursive debug stack

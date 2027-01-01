@@ -17,6 +17,7 @@ use std::collections::HashSet;
 
 use goose_ir::LogicalPlan;
 use goose_ir::LogicalPlan as L;
+use goose_ir::PlanId;
 use goose_ir::StatisticsProvider;
 use goose_ir::display::ExplainFormat;
 use goose_ir::display::ExplainNode;
@@ -41,6 +42,10 @@ pub struct CardinalityProfile {
     result_rows: Option<Estimate<f64>>,
     details: HashMap<Key, String>,
     pushed_filters: HashSet<Key>,
+    // The normalized input domain cannot distinguish a scan from another
+    // occurrence of the same table. Retain exact descriptors only for
+    // repeated tables. LIMIT scans remain incomparable to an emitted batch.
+    repeated_scans: HashMap<goose_ir::TableScanSpec, (Option<Estimate<f64>>, String)>,
 }
 
 type Key = (ProfileOperatorKind, Vec<usize>);
@@ -227,6 +232,20 @@ impl CardinalityProfile {
             }
             _ => String::new(),
         };
+        if let L::TableScan(spec) = p
+            && spec.limit.is_none()
+            && scans.get(spec.table_name.as_str()).is_some_and(|&n| n > 1)
+        {
+            let estimate = rows.get(p).map(|r| r.output);
+            self.repeated_scans
+                .entry(spec.clone())
+                .and_modify(|(prior, _)| {
+                    if *prior != estimate {
+                        *prior = None;
+                    }
+                })
+                .or_insert_with(|| (estimate, detail.clone()));
+        }
         if !detail.is_empty() {
             self.details.entry(key.clone()).or_insert(detail);
         }
@@ -324,29 +343,26 @@ impl CardinalityProfile {
         CardinalitySummary,
         crate::metrics::analysis_tree::Estimates<'_>,
     ) {
-        let mut records = Vec::new();
-        let mut counts = HashMap::new();
-        if let Some(root) = &profile.root {
-            observed(
-                root,
-                &mut records,
-                &mut counts,
-                &profile.exchange_profiles,
-                &mut HashMap::new(),
-                &mut self.domains,
-                &self.pushed_filters,
-            );
-        }
+        let mut observed = Observed {
+            numbering: super::position::Numbering::new(profile),
+            stages: &profile.exchange_profiles,
+            visited: HashMap::new(),
+            domains: &mut self.domains,
+            pushed_filters: &self.pushed_filters,
+            records: Vec::new(),
+            counts: HashMap::new(),
+        };
+        let root = profile.root.as_ref().map(|root| observed.visit(root).1);
+        let Observed {
+            records, counts, ..
+        } = observed;
         let mut maximum: Option<f64> = None;
         let mut matched = 0;
         let mut zero_actual = 0;
         let mut violations = 0;
         let mut by_node = HashMap::new();
-        for (key, node) in &records {
-            let root = profile
-                .root
-                .as_ref()
-                .is_some_and(|r| std::ptr::eq(r, *node));
+        for (key, id, node) in &records {
+            let root = root == Some(*id);
             let unique = counts.get(key) == Some(&1);
             let logical = self
                 .estimates
@@ -354,7 +370,20 @@ impl CardinalityProfile {
                 .copied()
                 .flatten()
                 .filter(|_| unique);
-            let estimate = if root { self.result_rows } else { logical };
+            let repeated = if profile.exchange_profiles.is_empty()
+                && let K::Scan { table_name } = &node.kind
+                && let Some(spec) = pruning.spec(*id)
+                && spec.table_name == *table_name
+            {
+                self.repeated_scans.get(spec)
+            } else {
+                None
+            };
+            let estimate = if root {
+                self.result_rows
+            } else {
+                logical.or_else(|| repeated.and_then(|(rows, _)| *rows))
+            };
             let actual = node.metrics.rows_out;
             zero_actual += usize::from(actual == 0);
             if let Some(point) = estimate.and_then(Estimate::point) {
@@ -367,12 +396,17 @@ impl CardinalityProfile {
             }
             let detail = logical
                 .and_then(|_| self.details.get(key))
-                .map(String::as_str);
+                .map(String::as_str)
+                .or_else(|| {
+                    repeated
+                        .map(|(_, detail)| detail.as_str())
+                        .filter(|d| !d.is_empty())
+                });
             let files = match &node.kind {
-                ProfileOperatorKind::Scan { table_name } => pruning.for_profile(table_name),
+                ProfileOperatorKind::Scan { table_name } => pruning.for_profile(*id, table_name),
                 _ => None,
             };
-            by_node.insert(std::ptr::from_ref(*node), (estimate, detail, files));
+            by_node.insert(*id, (estimate, detail, files));
         }
         (
             CardinalitySummary {
@@ -387,59 +421,52 @@ impl CardinalityProfile {
     }
 }
 
-#[stacksafe::stacksafe]
-pub fn observed<'a>(
-    node: &'a ExecutionProfileNode,
-    records: &mut Vec<(Key, &'a ExecutionProfileNode)>,
-    counts: &mut HashMap<Key, usize>,
+struct Observed<'a, 'd> {
+    numbering: super::position::Numbering,
     stages: &'a HashMap<u64, ExecutionProfileNode>,
-    visited: &mut HashMap<u64, usize>,
-    domains: &mut HashMap<Key, usize>,
-    pushed_filters: &HashSet<Key>,
-) -> usize {
-    let mut children: Vec<_> = node
-        .children
-        .iter()
-        .map(|c| observed(c, records, counts, stages, visited, domains, pushed_filters))
-        .collect();
-    if let K::ExchangeSource { exchange_id } = node.kind {
-        if let Some(&id) = visited.get(&exchange_id) {
-            children.push(id);
-        } else if let Some(stage) = stages.get(&exchange_id) {
-            visited.insert(exchange_id, 0);
-            let id = observed(
-                stage,
-                records,
-                counts,
-                stages,
-                visited,
-                domains,
-                pushed_filters,
-            );
-            visited.insert(exchange_id, id);
-            children.push(id);
+    visited: HashMap<u64, usize>,
+    domains: &'d mut HashMap<Key, usize>,
+    pushed_filters: &'d HashSet<Key>,
+    records: Vec<(Key, PlanId, &'a ExecutionProfileNode)>,
+    counts: HashMap<Key, usize>,
+}
+
+impl<'a> Observed<'a, '_> {
+    #[stacksafe::stacksafe]
+    fn visit(&mut self, node: &'a ExecutionProfileNode) -> (usize, PlanId) {
+        let id = self.numbering.identify(node);
+        let mut children: Vec<_> = node.children.iter().map(|c| self.visit(c).0).collect();
+        if let K::ExchangeSource { exchange_id } = node.kind {
+            if let Some(&domain) = self.visited.get(&exchange_id) {
+                children.push(domain);
+            } else if let Some(stage) = self.stages.get(&exchange_id) {
+                self.visited.insert(exchange_id, 0);
+                let domain = self.visit(stage).0;
+                self.visited.insert(exchange_id, domain);
+                children.push(domain);
+            }
         }
-    }
-    let kind = match &node.kind {
-        K::MaterializeCte { id } | K::CteScan { id } => {
-            children.clear();
-            K::CteScan { id: *id }
+        let kind = match &node.kind {
+            K::MaterializeCte { id } | K::CteScan { id } => {
+                children.clear();
+                K::CteScan { id: *id }
+            }
+            K::HashAgg(ProfileHashAggMode::Final) => K::HashAgg(ProfileHashAggMode::Single),
+            k => k.clone(),
+        };
+        if matches!(kind, K::HashJoin) {
+            children.sort_unstable();
         }
-        K::HashAgg(ProfileHashAggMode::Final) => K::HashAgg(ProfileHashAggMode::Single),
-        k => k.clone(),
-    };
-    if matches!(kind, K::HashJoin) {
-        children.sort_unstable();
+        let key = (kind, children);
+        let domain = if self.pushed_filters.contains(&key) {
+            key.1[0]
+        } else {
+            output_domain(self.domains, &key)
+        };
+        *self.counts.entry(key.clone()).or_default() += 1;
+        self.records.push((key, id, node));
+        (domain, id)
     }
-    let key = (kind, children);
-    let domain = if pushed_filters.contains(&key) {
-        key.1[0]
-    } else {
-        output_domain(domains, &key)
-    };
-    *counts.entry(key.clone()).or_default() += 1;
-    records.push((key, node));
-    domain
 }
 
 pub fn q_error(estimate: f64, actual: f64) -> f64 {
