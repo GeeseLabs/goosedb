@@ -880,7 +880,7 @@ fn unique_final_agg_passthrough_bypasses_when_unique_and_falls_back_on_duplicate
             exprs: proj_exprs,
             schema: proj_schema,
         };
-        let plan = PhysicalPlan::HashAgg {
+        let mut plan = PhysicalPlan::HashAgg {
             grouping_plan: Default::default(),
             input: Box::new(proj),
             group_exprs: final_groups,
@@ -890,6 +890,7 @@ fn unique_final_agg_passthrough_bypasses_when_unique_and_falls_back_on_duplicate
             default_key_positions: vec![],
             schema: final_schema,
         };
+        goose_exec::planner::grouping::prepare(&mut plan, &catalog);
         let cfg = ExecutionConfig::default().with_num_drivers(2);
         let ctx = goose_exec::engine::ExecutionContext::local(&cfg, &catalog);
         let (batches, profile) = goose_exec::engine::execute_physical_plan(&plan, &ctx).unwrap();

@@ -146,6 +146,22 @@ fn prefix_is_non_expanding(prefix_before_join: &[StreamStep]) -> bool {
     })
 }
 
+fn dict_schema_compatible(actual: &Schema, expected: &Schema) -> bool {
+    actual.fields.len() == expected.fields.len()
+        && actual.fields.iter().zip(&expected.fields).all(|(a, e)| {
+            a.name == e.name
+                && a.qualifier == e.qualifier
+                && a.id == e.id
+                && a.nullable == e.nullable
+                && (a.data_type == e.data_type
+                    || (e.data_type == DataType::Utf8
+                        && matches!(
+                            a.data_type,
+                            DataType::UInt8 | DataType::UInt16 | DataType::UInt32
+                        )))
+        })
+}
+
 fn dict_suffix_matches(suffix: &[StreamStep], expected: &[DictSuffixStep]) -> bool {
     if suffix.len() != expected.len() {
         return false;
@@ -166,7 +182,7 @@ fn dict_suffix_matches(suffix: &[StreamStep], expected: &[DictSuffixStep]) -> bo
                     && membership.output_schema().len() == *output_len
             }
             (StreamStep::Project { op, .. }, DictSuffixStep::Project { output_schema }) => {
-                op.output_schema.as_ref() == output_schema
+                dict_schema_compatible(op.output_schema.as_ref(), output_schema)
             }
             (
                 StreamStep::HashJoinProbe {
@@ -183,8 +199,8 @@ fn dict_suffix_matches(suffix: &[StreamStep], expected: &[DictSuffixStep]) -> bo
             ) => {
                 table.join_type == JoinType::Inner
                     && table.single_integer_key_col().is_some()
-                    && probe_schema == exp_probe
-                    && output_schema.as_ref() == exp_out
+                    && dict_schema_compatible(probe_schema, exp_probe)
+                    && dict_schema_compatible(output_schema.as_ref(), exp_out)
             }
             _ => false,
         })
@@ -222,8 +238,8 @@ pub fn apply_dictionary_plans(
         };
         if table.join_type != JoinType::Inner
             || table.single_integer_key_col().is_none()
-            || probe_schema != &join_plan.probe_schema
-            || output_schema.as_ref() != &join_plan.join_output_schema
+            || !dict_schema_compatible(probe_schema, &join_plan.probe_schema)
+            || !dict_schema_compatible(output_schema.as_ref(), &join_plan.join_output_schema)
             || output_projection.is_some() != join_plan.has_output_projection
             || !dict_suffix_matches(suffix, &join_plan.suffix_steps)
         {
@@ -292,7 +308,10 @@ pub fn apply_dictionary_plans(
             } else {
                 col_plan.right_col
             };
-            if planned_packed.contains(&packed) {
+            if planned_packed.contains(&packed)
+                || output_schema.field(col_plan.join_slot).data_type != DataType::Utf8
+                || table.build_batch.schema.field(packed).data_type != DataType::Utf8
+            {
                 continue;
             }
             if !verified_unique {
