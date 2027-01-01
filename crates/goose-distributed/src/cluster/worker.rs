@@ -140,6 +140,7 @@ impl WorkerScanCreditLease {
 pub struct WorkerState {
     pub(crate) host: Arc<goose_ir::GlobalContext>,
     tunnel_jobs: Mutex<HashMap<u64, u64>>,
+    pub(crate) next_tunnel_generation: AtomicU64,
     scan_credits: Mutex<HashMap<u64, Arc<WorkerScanCreditLease>>>,
     observer: Option<FragmentObserver>,
     local_addr: String,
@@ -495,6 +496,7 @@ impl WorkerNode {
         let local_addr = addr.map_or_else(String::new, |a| a.to_string());
         let state = Arc::new(WorkerState {
             tunnel_jobs: Mutex::default(),
+            next_tunnel_generation: AtomicU64::new(1),
             scan_credits: Mutex::default(),
             observer,
             local_addr,

@@ -65,6 +65,7 @@ pub struct RuntimeContext {
     namespace: Option<String>,
     session_user: Option<String>,
     bound: Option<Arc<workspace::BoundWorkspace>>,
+    empty_workspace: WorkspaceSpec,
 }
 
 impl std::fmt::Debug for RuntimeContext {
@@ -783,9 +784,9 @@ impl SessionContext {
     }
 
     pub fn workspace(&self) -> &WorkspaceSpec {
-        static EMPTY: std::sync::LazyLock<WorkspaceSpec> =
-            std::sync::LazyLock::new(WorkspaceSpec::default);
-        self.runtime.workspace().unwrap_or(&EMPTY)
+        self.runtime
+            .workspace()
+            .unwrap_or(&self.runtime.empty_workspace)
     }
 
     pub fn apply_workspace_text(

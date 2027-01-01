@@ -1180,24 +1180,30 @@ fn tiered_local_to_remote_overflow_sql_matches_unlimited_oracle() {
     host.set_extension(io);
     let _host_guard = host.enter();
 
-    let mut oracle_ctx = SessionContext::with_config(ExecutionConfig {
-        num_drivers: 2,
-        batch_size: 4_096,
-        morsel_size: 8_192,
-        memory_limit_bytes: None,
-        ..ExecutionConfig::default()
-    });
+    let mut oracle_ctx = SessionContext::with_config_for_host(
+        ExecutionConfig {
+            num_drivers: 2,
+            batch_size: 4_096,
+            morsel_size: 8_192,
+            memory_limit_bytes: None,
+            ..ExecutionConfig::default()
+        },
+        Arc::clone(&host),
+    );
     oracle_ctx
         .register_parquet("t_sort", vec![sort_path.clone()])
         .unwrap();
 
-    let mut tiered_ctx = SessionContext::with_config(ExecutionConfig {
-        num_drivers: 2,
-        batch_size: 4_096,
-        morsel_size: 8_192,
-        memory_limit_bytes: Some(2 * 1024 * 1024),
-        ..ExecutionConfig::default()
-    })
+    let mut tiered_ctx = SessionContext::with_config_for_host(
+        ExecutionConfig {
+            num_drivers: 2,
+            batch_size: 4_096,
+            morsel_size: 8_192,
+            memory_limit_bytes: Some(2 * 1024 * 1024),
+            ..ExecutionConfig::default()
+        },
+        Arc::clone(&host),
+    )
     .with_spill_dir(local_dir.clone())
     .with_remote_spill_uri(remote_uri);
     tiered_ctx

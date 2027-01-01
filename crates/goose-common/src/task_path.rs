@@ -141,10 +141,25 @@ impl Sample {
 }
 
 #[derive(Clone)]
+enum NowSource {
+    Host(Arc<crate::GlobalContext>),
+    Fn(fn() -> u64),
+}
+
+impl NowSource {
+    fn now_ns(&self) -> u64 {
+        match self {
+            Self::Host(host) => host.monotonic_ns(),
+            Self::Fn(now) => now(),
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Clock {
     host: Arc<crate::GlobalContext>,
     state: State,
-    now_ns: fn() -> u64,
+    now_ns: Option<fn() -> u64>,
     started: u64,
     since: u64,
     cpu: Option<u64>,
@@ -153,8 +168,20 @@ struct Clock {
 thread_local! {static CLOCK: RefCell<Option<Clock>> = const { RefCell::new(None) };}
 
 impl Clock {
+    fn current_ns(&self) -> u64 {
+        self.now_ns
+            .map_or_else(|| self.host.monotonic_ns(), |now| now())
+    }
+
+    fn now_source(&self) -> NowSource {
+        match self.now_ns {
+            Some(now) => NowSource::Fn(now),
+            None => NowSource::Host(Arc::clone(&self.host)),
+        }
+    }
+
     fn tick(&mut self, next: State) {
-        let now = (self.now_ns)();
+        let now = self.current_ns();
         let elapsed = now.saturating_sub(self.since);
         let cpu = self.host.thread_cpu_time_ns();
         match self.state {
@@ -176,6 +203,23 @@ impl Clock {
 
 pub struct Attempt(Option<Clock>, PhantomData<Rc<()>>);
 impl Attempt {
+    pub fn begin_host(host: Arc<crate::GlobalContext>) -> Self {
+        let now = host.monotonic_ns();
+        let cpu = host.thread_cpu_time_ns();
+        Self(
+            CLOCK.replace(Some(Clock {
+                host,
+                state: State::Running,
+                now_ns: None,
+                started: now,
+                since: now,
+                cpu,
+                sample: Sample::default(),
+            })),
+            PhantomData,
+        )
+    }
+
     pub fn begin_for_host(host: Arc<crate::GlobalContext>, now_ns: fn() -> u64) -> Self {
         let now = now_ns();
         let cpu = host.thread_cpu_time_ns();
@@ -183,7 +227,7 @@ impl Attempt {
             CLOCK.replace(Some(Clock {
                 host,
                 state: State::Running,
-                now_ns,
+                now_ns: Some(now_ns),
                 started: now,
                 since: now,
                 cpu,
@@ -292,13 +336,13 @@ impl ScopeMeasurement {
 /// parked block waits) directly into the enclosing `Fork` sample without `unsafe`.
 #[derive(Clone)]
 pub struct ScopeHandle {
-    now: fn() -> u64,
+    now: NowSource,
     measured: Arc<Mutex<ScopeMeasurement>>,
 }
 
 impl ScopeHandle {
     pub fn now_ns(&self) -> u64 {
-        (self.now)()
+        self.now.now_ns()
     }
 
     pub fn add_wait(&self, reason: Wait, ns: u64) {
@@ -359,19 +403,21 @@ impl Fork {
     pub fn branch(&self) -> Branch<'_> {
         Branch {
             host: self.outer.as_ref().map(|c| &c.host),
-            now: self.outer.as_ref().map(|c| c.now_ns),
+            now: self.outer.as_ref().and_then(|c| c.now_ns),
             measured: self.measured.as_deref(),
         }
     }
     pub fn handle(&self) -> Option<ScopeHandle> {
-        let now = self.outer.as_ref().map(|c| c.now_ns)?;
+        let now = self.outer.as_ref().map(Clock::now_source)?;
         let measured = self.measured.as_ref().map(Arc::clone)?;
         Some(ScopeHandle { now, measured })
     }
 }
 impl Branch<'_> {
     pub fn now_ns(&self) -> Option<u64> {
-        self.now.map(|f| f())
+        self.now
+            .map(|f| f())
+            .or_else(|| self.host.map(|host| host.monotonic_ns()))
     }
 
     pub fn add_wait(&self, reason: Wait, ns: u64) {
@@ -392,10 +438,13 @@ impl Branch<'_> {
         if driver != 0 {
             return work();
         }
-        let (Some(host), Some(now), Some(measured)) = (self.host, self.now, self.measured) else {
+        let (Some(host), Some(measured)) = (self.host, self.measured) else {
             return work();
         };
-        let scope = Attempt::begin_for_host(Arc::clone(host), now);
+        let scope = match self.now {
+            Some(now) => Attempt::begin_for_host(Arc::clone(host), now),
+            None => Attempt::begin_host(Arc::clone(host)),
+        };
         let result = work();
         let durations = scope.finish();
         let mut total = measured.lock().unwrap_or_else(|p| p.into_inner());
@@ -405,8 +454,7 @@ impl Branch<'_> {
 
     /// A yield or park leaves the logical driver live and does not count as completion.
     pub fn completed(&self, driver: usize) {
-        if let (Some(now), Some(measured)) = (self.now, self.measured) {
-            let timestamp = now();
+        if let (Some(timestamp), Some(measured)) = (self.now_ns(), self.measured) {
             measured
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -417,7 +465,7 @@ impl Branch<'_> {
 impl Drop for Fork {
     fn drop(&mut self) {
         if let (Some(mut c), Some(measured)) = (self.outer.take(), self.measured.as_ref()) {
-            let drop_now = (c.now_ns)();
+            let drop_now = c.current_ns();
             let sums = measured.lock().unwrap_or_else(|p| p.into_inner());
             let mut sub = sums.sample(self.drivers);
             // Attribute post-completion thread wake / scope join latency (`done_cv` /

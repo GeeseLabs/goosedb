@@ -497,50 +497,64 @@ fn infer_alias(source: &str) -> String {
     }
 }
 
-/// Mount definitions are copied with the session catalog, with no external lookups.
-#[derive(Clone, Default, Debug)]
-pub struct MountRegistry(BTreeMap<String, MountSpec>);
+fn builtin_sample_catalog() -> MountSpec {
+    MountSpec {
+        alias: "sample".into(),
+        source: "sample://*".into(),
+        kind: MountKind::Sample,
+        cas_label: false,
+        read_only: true,
+        restricted: false,
+        secret_name: None,
+        delegated_auth: None,
+        delegation: BTreeMap::new(),
+        target: MountTarget::Sample(None),
+        http_policy: HttpUrlPolicy::default(),
+    }
+}
 
-static SAMPLE_CATALOG: std::sync::LazyLock<MountSpec> = std::sync::LazyLock::new(|| MountSpec {
-    alias: "sample".into(),
-    source: "sample://*".into(),
-    kind: MountKind::Sample,
-    cas_label: false,
-    read_only: true,
-    restricted: false,
-    secret_name: None,
-    delegated_auth: None,
-    delegation: BTreeMap::new(),
-    target: MountTarget::Sample(None),
-    http_policy: HttpUrlPolicy::default(),
-});
+/// Mount definitions are copied with the session catalog, with no external lookups.
+#[derive(Clone, Debug)]
+pub struct MountRegistry {
+    mounts: BTreeMap<String, MountSpec>,
+    sample: MountSpec,
+}
+
+impl Default for MountRegistry {
+    fn default() -> Self {
+        Self {
+            mounts: BTreeMap::new(),
+            sample: builtin_sample_catalog(),
+        }
+    }
+}
 
 impl MountRegistry {
     /// Resolves an explicit mount first, then the built-in read-only sample catalog.
     pub fn resolve(&self, alias: &str) -> Option<&MountSpec> {
         self.get(alias)
-            .or_else(|| (alias == "sample").then(|| &*SAMPLE_CATALOG))
+            .or_else(|| (alias == "sample").then_some(&self.sample))
     }
 
     /// Lists catalog descriptors, including the built-in when visible.
     pub fn catalogs(&self) -> impl Iterator<Item = &MountSpec> {
         self.iter()
-            .chain(self.get("sample").is_none().then(|| &*SAMPLE_CATALOG))
+            .chain(self.get("sample").is_none().then_some(&self.sample))
     }
 
     pub fn get(&self, alias: &str) -> Option<&MountSpec> {
-        self.0.get(alias)
+        self.mounts.get(alias)
     }
 
     pub fn insert(&mut self, spec: MountSpec) -> Option<MountSpec> {
-        self.0.insert(spec.alias.clone(), spec)
+        self.mounts.insert(spec.alias.clone(), spec)
     }
 
     pub fn remove(&mut self, alias: &str) -> Option<MountSpec> {
-        self.0.remove(alias)
+        self.mounts.remove(alias)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &MountSpec> {
-        self.0.values()
+        self.mounts.values()
     }
 }

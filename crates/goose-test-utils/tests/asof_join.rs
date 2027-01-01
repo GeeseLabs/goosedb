@@ -331,7 +331,8 @@ fn asof_with_unbounded_pool_keeps_sorted_inputs_in_memory() {
     let config = ExecutionConfig::default()
         .with_num_drivers(2)
         .with_batch_size(64);
-    let ctx = SessionContext::with_config(config).with_spill_dir(dir.path());
+    let ctx =
+        SessionContext::with_config_for_host(config, Arc::clone(&host)).with_spill_dir(dir.path());
     let (_, profile) = ctx
         .fixture_query(
             "SELECT l.id, r.id FROM range(512) l(id)

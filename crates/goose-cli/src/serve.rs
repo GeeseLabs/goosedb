@@ -241,7 +241,7 @@ pub(crate) async fn run(
         goose_io::DiskSpillRuntime::reclaim_orphans(dir)
             .map_err(|e| CliError::invalid_arg(format!("Cannot recover scratch directory: {e}")))?;
     }
-    let control = binding.attach(ControlPlane::new(config));
+    let control = binding.attach(ControlPlane::new(config).with_global_context(Arc::clone(ctx)));
 
     let startup_snapshot = StartupServeSnapshot::from_resolved(&resolved);
     let watch_enabled = args.watch;

@@ -156,7 +156,7 @@ fn online(
     } else {
         None
     };
-    let mut context = goose_session::SessionContext::new();
+    let mut context = goose_session::SessionContext::new_for_host(std::sync::Arc::clone(ctx));
     context
         .apply_workspace(spec, posture.clone())
         .map_err(CliError::from_dataframe)?;

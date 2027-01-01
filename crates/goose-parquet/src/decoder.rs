@@ -177,7 +177,6 @@ pub mod test_utils {
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::OnceLock;
 
 use bytes::Bytes;
 pub use column_filter::dictionary_may_match;
@@ -475,8 +474,7 @@ fn narrow_raw_fixed_dict(
 
 #[inline]
 fn shared_reader_properties() -> Arc<ReaderProperties> {
-    static PROPS: OnceLock<Arc<ReaderProperties>> = OnceLock::new();
-    Arc::clone(PROPS.get_or_init(|| Arc::new(ReaderProperties::builder().build())))
+    Arc::new(ReaderProperties::builder().build())
 }
 
 // ============================================================================

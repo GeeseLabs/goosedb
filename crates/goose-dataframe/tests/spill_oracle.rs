@@ -94,14 +94,17 @@ fn batches(schema: &Schema, seed: u64) -> Vec<RowVector> {
         .collect()
 }
 
-fn session(drivers: usize) -> SessionContext {
-    let mut ctx = SessionContext::with_config(ExecutionConfig {
-        num_drivers: drivers,
-        hash_partitions: drivers,
-        batch_size: 128,
-        morsel_size: 256,
-        ..Default::default()
-    });
+fn session(drivers: usize, host: Arc<GlobalContext>) -> SessionContext {
+    let mut ctx = SessionContext::with_config_for_host(
+        ExecutionConfig {
+            num_drivers: drivers,
+            hash_partitions: drivers,
+            batch_size: 128,
+            morsel_size: 256,
+            ..Default::default()
+        },
+        host,
+    );
     let schema = Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("k", DataType::Utf8, true),
@@ -197,7 +200,7 @@ fn check(sql: &str, operator: &str, faults: bool) {
     let limit = 1 << 20;
     let mut expected: Option<Rows> = None;
     for (drivers, bytes) in [(1, usize::MAX), (1, limit), (4, limit)] {
-        let ctx = session(drivers);
+        let ctx = session(drivers, Arc::clone(&host));
         let plan = ctx
             .physical_query_plan(&ctx.query_logical_plan(sql).unwrap())
             .unwrap();
@@ -323,7 +326,7 @@ fn scan_recovery() {
         let data = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::default());
         for source in scan_faults::sources(data.path(), store.clone()) {
-            let mut ctx = SessionContext::new();
+            let mut ctx = SessionContext::new_for_host(Arc::clone(&host));
             let sql = format!("SELECT SUM(v % 97) FROM {}", source.name());
             ctx.register_table(source.name().to_owned(), source);
             let plan = ctx
@@ -351,7 +354,7 @@ fn tight_budgets_and_truncated_files_fail_cleanly() {
     let _guard = host.enter();
     let dir = tempfile::tempdir().unwrap();
     let disk = Arc::new(DiskSpillRuntime::new(dir.path()));
-    let mut ctx = session(1);
+    let mut ctx = session(1, Arc::clone(&host));
 
     let sql = "SELECT k, SUM(v % 97) FROM a GROUP BY k ORDER BY k";
     let plan = ctx

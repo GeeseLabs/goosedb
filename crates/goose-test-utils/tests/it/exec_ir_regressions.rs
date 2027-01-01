@@ -63,7 +63,7 @@ fn volatile_filters_use_independent_masks() {
         .build();
     let _entered = context.enter();
     run_slt_str(
-        &mut SessionContext::new(),
+        &mut SessionContext::new_for_host(Arc::clone(&context)),
         "query T
          SELECT COUNT(*) > 0 FROM (
            SELECT COUNT(*) FILTER (WHERE RANDOM() < 0.5) AS first_count,

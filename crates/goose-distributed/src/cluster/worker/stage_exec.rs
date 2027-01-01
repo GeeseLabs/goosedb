@@ -334,15 +334,7 @@ pub(crate) fn execute_worker_stage(
     let task_clock = message
         .stage_identity()
         .and_then(|(job, _)| state.inbox.shuffle_profile(job))
-        .map(|_| {
-            goose_ir::task_path::Attempt::begin_for_host(Arc::clone(&state.host), || {
-                static ORIGIN: std::sync::OnceLock<fastant::Instant> = std::sync::OnceLock::new();
-                ORIGIN
-                    .get_or_init(fastant::Instant::now)
-                    .elapsed()
-                    .as_nanos() as u64
-            })
-        });
+        .map(|_| goose_ir::task_path::Attempt::begin_host(Arc::clone(&state.host)));
     let stage_ttff_ns = task_clock
         .is_some()
         .then(|| Arc::new(std::sync::atomic::AtomicU64::new(0)));

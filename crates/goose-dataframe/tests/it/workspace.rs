@@ -3807,14 +3807,15 @@ auth = "s3_prod"
         wh.to_string_lossy().replace('\\', "\\\\")
     );
     let parsed = goose_lakehouse::workspace::WorkspaceSpec::parse(&toml).unwrap();
-    let _guard = goose_ir::GlobalContext::isolated().build().enter();
+    let host = goose_ir::GlobalContext::isolated().build();
+    let _guard = host.enter();
 
     let local = parsed.clone().resolve_profile(None).unwrap();
-    let mut ctx = SessionContext::new();
+    let mut ctx = SessionContext::new_for_host(Arc::clone(&host));
     ctx.apply_workspace(&local, TrustedHost).unwrap();
 
     let prod = parsed.resolve_profile(Some("prod")).unwrap();
-    let mut prod_ctx = SessionContext::new();
+    let mut prod_ctx = SessionContext::new_for_host(Arc::clone(&host));
     let err = prod_ctx.apply_workspace(&prod, TrustedHost).unwrap_err();
     assert_eq!(err.code, ErrorCode::AuthRequired);
     assert!(

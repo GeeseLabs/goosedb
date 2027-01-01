@@ -106,8 +106,8 @@ const QUERIES: [(&str, bool); 6] = [
 
 type Rows = Vec<Vec<V>>;
 
-fn session(config: ExecutionConfig) -> SessionContext {
-    let mut ctx = SessionContext::with_config(config);
+fn session(config: ExecutionConfig, host: Arc<GlobalContext>) -> SessionContext {
+    let mut ctx = SessionContext::with_config_for_host(config, host);
     let fact = Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("k", DataType::Int64, true),
@@ -275,7 +275,10 @@ fn simulate(scenario: &Scenario) -> Report {
     let workspace = container.spill_workspace();
     workspace.enable_trace();
 
-    let reference = session(ExecutionConfig::default().with_num_drivers(1));
+    let reference = session(
+        ExecutionConfig::default().with_num_drivers(1),
+        Arc::clone(&host),
+    );
     let plan = reference
         .physical_query_plan(&reference.query_logical_plan(sql).unwrap())
         .unwrap();
@@ -352,7 +355,7 @@ fn simulate(scenario: &Scenario) -> Report {
             let budget = ScanByteBudget::tracked(None);
             let _budget = budget.enter();
             let run = |sql: &str, config: &ExecutionConfig, flag, output: Option<&RootOutput>| {
-                let ctx = session(config.clone());
+                let ctx = session(config.clone(), Arc::clone(&host));
                 let plan = ctx
                     .physical_query_plan(&ctx.query_logical_plan(sql).unwrap())
                     .unwrap();

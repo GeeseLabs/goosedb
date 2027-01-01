@@ -450,7 +450,7 @@ pub(crate) async fn run(
         ui_focus,
         ..Default::default()
     };
-    let control = binding.attach(ControlPlane::new(config));
+    let control = binding.attach(ControlPlane::new(config).with_global_context(Arc::clone(ctx)));
     serve::reload_workspace_blocking(
         control.clone(),
         mount.warehouse_location.clone(),

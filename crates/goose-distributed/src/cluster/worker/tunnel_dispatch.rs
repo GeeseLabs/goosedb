@@ -17,7 +17,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use goose_ir::ErrorCode;
@@ -88,8 +87,7 @@ impl WorkerTunnelDispatcher {
             },
         );
 
-        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
-        let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let generation = state.next_tunnel_generation.fetch_add(1, Ordering::Relaxed);
         let st_ctrl = Arc::clone(&state);
         let sh_ctrl = Arc::clone(&shutdown);
         let tx_ctrl = Arc::clone(&send_tx);
