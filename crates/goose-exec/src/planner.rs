@@ -34,10 +34,9 @@ use std::collections::HashSet;
 use std::fmt::Display;
 use std::sync::Arc;
 
+pub use cost::CostProfile;
 pub use cost::PhysicalCost;
 pub use cost::cardinality;
-pub use cost::profile as cost_profile;
-pub use cost::profile::CostProfile;
 pub use cost::scan_work::estimate_joined_scan_work;
 pub(crate) use cost::size;
 pub use cost::size::FanoutEstimate;

@@ -23,15 +23,11 @@ pub(crate) mod search;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-pub use cost::JoinCostModel;
 pub use cost::JoinTrace;
 pub use cost::PricedSubset;
 use cost::SubsetPricingInput;
-pub(crate) use cost::join_domain;
 #[cfg(feature = "test-utils")]
 pub(crate) use cost::join_plan_cost;
-#[cfg(feature = "test-utils")]
-pub(crate) use cost::join_step_work;
 use cost::price_join_pairs;
 use cost::price_subset_mask_rows;
 #[cfg(feature = "test-utils")]
@@ -55,9 +51,14 @@ use goose_ir::memo::PlanMemo;
 use goose_ir::memo::ScopeId;
 use goose_ir::properties::expr_supports_numeric_bound;
 use goose_ir::stats::Estimate;
+pub(crate) use goose_ir::stats::ExchangeStrategy;
+pub use goose_ir::stats::JoinCostModel;
 use goose_ir::stats::RowEstimate;
+pub(crate) use goose_ir::stats::cardinality::equi_join_key_domain as join_domain;
 use goose_ir::stats::cardinality::estimate_with_evidence;
 use goose_ir::stats::cardinality::source_column;
+#[cfg(feature = "test-utils")]
+pub(crate) use goose_ir::stats::join_step_work;
 use graph::VisitedLeaves;
 #[cfg(feature = "test-utils")]
 pub(crate) use graph::components;
@@ -73,14 +74,6 @@ use search::reorder_component;
 
 use crate::OptimizerRule;
 use crate::support::bindings::column_id;
-
-/// Chosen distributed exchange strategy for one join step.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExchangeStrategy {
-    Repartition,
-    BroadcastRight,
-    BroadcastLeft,
-}
 
 /// Enumerates connected inner-join trees and restores the original output schema.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -101,57 +94,18 @@ impl JoinReorder {
         allow_left_broadcast: bool,
         prefer_broadcast_on_tie: bool,
     ) -> (ExchangeStrategy, u64) {
-        let repart_in = (if left_aligned { 0 } else { left_bytes })
-            .saturating_add(if right_aligned { 0 } else { right_bytes });
-        let repart = goose_ir::stats::repartition_exchange_cost(
-            repart_in,
+        goose_ir::stats::ExchangeWeights::default().choose_join_exchange(
+            goose_ir::stats::JoinExchangeInputs {
+                left_bytes,
+                right_bytes,
+                left_aligned,
+                right_aligned,
+                allow_left_broadcast,
+                prefer_broadcast_on_tie,
+            },
             self.broadcast_threshold,
             self.workers,
-        );
-        let right_bcast = goose_ir::stats::broadcast_exchange_cost(
-            right_bytes,
-            left_bytes,
-            Some(repart),
-            self.broadcast_threshold,
-            self.workers,
-        );
-        let left_bcast = allow_left_broadcast
-            .then(|| {
-                goose_ir::stats::broadcast_exchange_cost(
-                    left_bytes,
-                    right_bytes,
-                    Some(repart),
-                    self.broadcast_threshold,
-                    self.workers,
-                )
-            })
-            .flatten();
-        let beats = |cand: u64, best: u64| {
-            if prefer_broadcast_on_tie {
-                cand <= best
-            } else {
-                cand < best
-            }
-        };
-        let mut strategy = ExchangeStrategy::Repartition;
-        let mut cost = repart;
-        if let Some(rb) = right_bcast
-            && beats(rb, cost)
-        {
-            strategy = ExchangeStrategy::BroadcastRight;
-            cost = rb;
-        }
-        if let Some(lb) = left_bcast
-            && if strategy == ExchangeStrategy::BroadcastRight {
-                lb < cost
-            } else {
-                beats(lb, cost)
-            }
-        {
-            strategy = ExchangeStrategy::BroadcastLeft;
-            cost = lb;
-        }
-        (strategy, cost)
+        )
     }
 }
 pub(crate) mod types {
@@ -314,6 +268,37 @@ impl Context<'_> {
         } else {
             estimate_with_evidence(plan, self.stats, cte_ests, |id| cte_plans.get(&id).copied())
         }
+    }
+
+    pub(crate) fn leaf_properties(
+        self,
+        leaves: &[LogicalPlan],
+        cte_plans: &HashMap<u64, &LogicalPlan>,
+    ) -> Vec<std::sync::Arc<goose_ir::properties::LogicalProperties>> {
+        if let Some(memo) = self.memo {
+            let mut m = memo.borrow_mut();
+            return leaves
+                .iter()
+                .map(|leaf| m.properties(leaf, self.scope))
+                .collect();
+        }
+        let mut cte_props = HashMap::with_capacity(cte_plans.len());
+        let mut cte_ids: Vec<u64> = cte_plans.keys().copied().collect();
+        cte_ids.sort_unstable();
+        for id in cte_ids {
+            if let Some(plan) = cte_plans.get(&id) {
+                let props = goose_ir::properties::LogicalProperties::in_scope(plan, &cte_props);
+                cte_props.insert(id, props);
+            }
+        }
+        leaves
+            .iter()
+            .map(|leaf| {
+                std::sync::Arc::new(goose_ir::properties::LogicalProperties::in_scope(
+                    leaf, &cte_props,
+                ))
+            })
+            .collect()
     }
 }
 
@@ -600,22 +585,13 @@ pub(crate) fn estimated_plan_bytes(
 }
 
 pub(crate) fn likely_broadcasts(build_bytes: u64, probe_bytes: u64, pool: JoinReorder) -> bool {
-    if pool.workers <= 1 || pool.broadcast_threshold == 0 {
-        return false;
-    }
-    let repart = goose_ir::stats::repartition_exchange_cost(
-        build_bytes.saturating_add(probe_bytes),
-        pool.broadcast_threshold,
-        pool.workers,
-    );
-    goose_ir::stats::broadcast_exchange_cost(
-        build_bytes,
-        probe_bytes,
-        Some(repart),
-        pool.broadcast_threshold,
-        pool.workers,
-    )
-    .is_some_and(|b| b <= repart)
+    pool.workers > 1
+        && pool.broadcast_threshold > 0
+        && matches!(
+            pool.choose_exchange(probe_bytes, build_bytes, false, false, false, true)
+                .0,
+            ExchangeStrategy::BroadcastRight
+        )
 }
 
 pub(crate) fn remap_desired_through_project(

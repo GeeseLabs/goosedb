@@ -570,7 +570,6 @@ fn search_connected(
         cte_ests,
         desired,
     } = input;
-    let stats = cx.stats;
     let sources: Vec<_> = leaves
         .iter()
         .map(|leaf| cx.estimate(leaf, cte_plans, cte_ests))
@@ -624,7 +623,7 @@ fn search_connected(
             &ests,
             &sources,
             edges,
-            stats,
+            cx,
             cte_plans,
             cx.trace.is_some(),
         )

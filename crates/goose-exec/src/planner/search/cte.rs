@@ -247,7 +247,7 @@ impl PhysicalSearchEngine<'_, '_> {
                         ) {
                             def_winner.cost
                         } else {
-                            let b_work = crate::planner::cost_profile::CostProfile::scale_milli(
+                            let b_work = crate::planner::CostProfile::scale_milli(
                                 cte_est.broadcast_bytes,
                                 self.planner_ref()
                                     .config

@@ -116,18 +116,18 @@ impl PhysicalPlanner<'_> {
         let probe_schema = probe.schema_ref();
         let build_schema = right.schema_ref();
         let (keys, has_wide_float_key) = coerce_join_keys(on, &probe_schema, &build_schema, None)?;
-        let unique_build = || {
+        let unique_build = {
             let slots = keys
                 .iter()
                 .map(|(_, key)| key)
                 .chain([right_time])
                 .filter_map(|key| goose_ir::properties::column_slot(key, &build_schema))
                 .collect::<Vec<_>>();
-            goose_ir::properties::LogicalProperties::derive(right).unique_on(&slots)
+            engine.memo_properties(right, scope).unique_on(&slots)
         };
         // Ties make the original build order observable. Produce one ordered
         // stream before the exchange, unless the join keys and time rule out ties.
-        let (mut build, build_cost) = if workers > 1 && !unique_build() {
+        let (mut build, build_cost) = if workers > 1 && !unique_build {
             let (inner, cost) = engine.plan_single_worker_subtree_in_scope(right)?;
             (
                 PhysicalPlan::OrderedProducer {

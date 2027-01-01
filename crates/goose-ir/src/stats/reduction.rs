@@ -487,16 +487,10 @@ pub struct ReductionWeights {
 }
 
 impl Default for ReductionWeights {
-    /// Release-build operator measurements, as recorded by the physical cost profile.
+    /// Derived from [`crate::stats::CostProfile::default`], keeping logical reduction
+    /// pricing and physical cost calibration on a single source of truth.
     fn default() -> Self {
-        Self {
-            scan: 1.0,
-            probe: 0.4,
-            group_input: 0.7,
-            group_state: 13.0,
-            compact_group_state: 4.0,
-            spill: 3.5,
-        }
+        crate::stats::CostProfile::default().reduction_weights()
     }
 }
 

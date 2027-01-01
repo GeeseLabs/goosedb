@@ -485,6 +485,72 @@ fn exact_column_bound(
     }
 }
 
+/// Returns `true` when `expr` is an integer equality `left_expr = right_expr` spanning `left`
+/// and `right` whose non-bare arithmetic operands have statically certified integer bounds
+/// under `lookup`, allowing safe hash-key extraction without speculative overflow.
+pub fn is_bounded_int_equality(
+    expr: &Expr,
+    left: &LogicalPlan,
+    ls: &Schema,
+    right: &LogicalPlan,
+    rs: &Schema,
+    lookup: &BoundLookup<'_>,
+) -> bool {
+    let Expr::BinaryExpr {
+        left: a,
+        op: BinaryOp::Eq,
+        right: b,
+        ..
+    } = expr
+    else {
+        return false;
+    };
+    if a.get_type() != b.get_type() || !a.get_type().is_integer() {
+        return false;
+    }
+    let left_index = SchemaSlotIndex::new(ls);
+    let right_index = SchemaSlotIndex::new(rs);
+    let side_of = |e: &Expr| -> Option<bool> {
+        let mut saw_l = false;
+        let mut saw_r = false;
+        let mut bad = false;
+        e.any_expr(&mut |node| {
+            if matches!(node, Expr::Column { .. }) {
+                match (
+                    left_index.unique_slot(node).is_some(),
+                    right_index.unique_slot(node).is_some(),
+                ) {
+                    (true, false) => saw_l = true,
+                    (false, true) => saw_r = true,
+                    _ => bad = true,
+                }
+            }
+            bad
+        });
+        if bad || saw_l == saw_r {
+            None
+        } else {
+            Some(saw_l)
+        }
+    };
+    let Some((left_expr, right_expr)) = (match (side_of(a), side_of(b)) {
+        (Some(true), Some(false)) => Some((a.as_ref(), b.as_ref())),
+        (Some(false), Some(true)) => Some((b.as_ref(), a.as_ref())),
+        _ => None,
+    }) else {
+        return false;
+    };
+    [(left_expr, left, ls), (right_expr, right, rs)]
+        .into_iter()
+        .all(|(e, plan, schema)| {
+            matches!(e, Expr::Column { .. })
+                || matches!(
+                    expr_numeric_bound(e, schema, false, &|slot| lookup.column(plan, slot)),
+                    Some(NumericBound::Integer(..))
+                )
+        })
+}
+
 fn row_bound(input: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Option<i128> {
     let rows = estimate_with_evidence(input, stats, &HashMap::new(), |_| None);
     let limit = rows.output.upper_bound()?;

@@ -329,4 +329,185 @@ mod domain_tests {
         );
         assert_eq!(eq_domain.est_rows, 214_000.);
     }
+
+    #[test]
+    fn shared_cost_profile_and_exchange_strategy_contract() {
+        let profile = CostProfile::default();
+        assert_eq!(
+            profile.reduction_weights(),
+            goose_ir::stats::reduction::ReductionWeights::default()
+        );
+
+        let small_build = CostProfile::local_join_orientation_cost(10_000, 1_000.0, 100_000.0);
+        let large_build = CostProfile::local_join_orientation_cost(1_000_000, 100_000.0, 1_000.0);
+        assert!(small_build < large_build);
+
+        let weights = profile.exchange_weights();
+        let threshold = 16 * 1024 * 1024;
+        let (strategy, cost) = weights.choose_join_exchange(
+            JoinExchangeInputs {
+                left_bytes: 200 * 1024 * 1024,
+                right_bytes: 1024 * 1024,
+                left_aligned: false,
+                right_aligned: false,
+                allow_left_broadcast: true,
+                prefer_broadcast_on_tie: false,
+            },
+            threshold,
+            4,
+        );
+        assert_eq!(strategy, ExchangeStrategy::BroadcastRight);
+        assert!(cost > 0);
+
+        let (left_strategy, _) = weights.choose_join_exchange(
+            JoinExchangeInputs {
+                left_bytes: 1024 * 1024,
+                right_bytes: 200 * 1024 * 1024,
+                left_aligned: false,
+                right_aligned: false,
+                allow_left_broadcast: true,
+                prefer_broadcast_on_tie: false,
+            },
+            threshold,
+            4,
+        );
+        assert_eq!(left_strategy, ExchangeStrategy::BroadcastLeft);
+
+        let (no_left_strategy, _) = weights.choose_join_exchange(
+            JoinExchangeInputs {
+                left_bytes: 1024 * 1024,
+                right_bytes: 200 * 1024 * 1024,
+                left_aligned: false,
+                right_aligned: false,
+                allow_left_broadcast: false,
+                prefer_broadcast_on_tie: false,
+            },
+            threshold,
+            4,
+        );
+        assert_eq!(no_left_strategy, ExchangeStrategy::Repartition);
+
+        let (aligned_strategy, aligned_cost) = weights.choose_join_exchange(
+            JoinExchangeInputs {
+                left_bytes: 200 * 1024 * 1024,
+                right_bytes: 1024 * 1024,
+                left_aligned: true,
+                right_aligned: true,
+                allow_left_broadcast: true,
+                prefer_broadcast_on_tie: false,
+            },
+            threshold,
+            4,
+        );
+        assert_eq!(aligned_strategy, ExchangeStrategy::Repartition);
+        assert_eq!(aligned_cost, 0);
+
+        let model = JoinCostModel::default();
+        let local = model.estimate_step_cost(10_000.0, 1_000.0, 32, 2_000.0, 48, 0);
+        let remote = model.estimate_step_cost(10_000.0, 1_000.0, 32, 2_000.0, 48, 65_536);
+        assert!(remote > local);
+    }
+
+    #[test]
+    fn strict_grouped_rows_and_partition_key_domain_semantics() {
+        use std::collections::HashMap;
+
+        struct StubStats;
+        impl StatisticsProvider for StubStats {
+            fn table_stats(&self, table: &str) -> Option<TableStatistics> {
+                (table == "t").then(|| TableStatistics {
+                    num_rows: Some(Estimate::Exact {
+                        value: 10_000,
+                        source: Provenance::Catalog,
+                    }),
+                    total_byte_size: None,
+                })
+            }
+
+            fn column_stats(&self, table: &str, col: &str) -> Option<ColumnStatistics> {
+                if table != "t" {
+                    return None;
+                }
+                match col {
+                    "k" => Some(ColumnStatistics {
+                        distinct_count: Some(Estimate::Exact {
+                            value: 50,
+                            source: Provenance::Catalog,
+                        }),
+                        ..Default::default()
+                    }),
+                    "flag" => Some(ColumnStatistics {
+                        distinct_count: Some(Estimate::Exact {
+                            value: 10,
+                            source: Provenance::Catalog,
+                        }),
+                        ..Default::default()
+                    }),
+                    _ => None,
+                }
+            }
+        }
+
+        let schema = Schema::new(vec![
+            Field::new("k", DataType::Int64, false).with_id(next_column_id()),
+            Field::new("unk", DataType::Int64, false).with_id(next_column_id()),
+            Field::new("flag", DataType::Boolean, false).with_id(next_column_id()),
+        ]);
+        let scan = LogicalPlan::TableScan(TableScanSpec::new("t", schema.clone()));
+        let k = col_ref(schema.field(0));
+        let unk = col_ref(schema.field(1));
+        let flag = col_ref(schema.field(2));
+        let ctes = HashMap::new();
+
+        // strict_grouped_rows: empty & constant -> 1; known NDV -> product; unknown key -> rows.
+        assert_eq!(
+            cardinality::strict_grouped_rows(&[], 1_000.0, |_| None),
+            1.0
+        );
+        assert_eq!(
+            cardinality::strict_grouped_rows(&[lit(7_i64)], 1_000.0, |_| None),
+            1.0
+        );
+        assert_eq!(
+            cardinality::strict_grouped_rows(&[k.clone()], 1_000.0, |_| Some(50)),
+            50.0
+        );
+        assert_eq!(
+            cardinality::strict_grouped_rows(&[k.clone(), unk.clone()], 1_000.0, |e| {
+                (e == &k).then_some(50)
+            }),
+            1_000.0
+        );
+
+        // partition_key_domain: measured NDV, sqrt(rows) fallback for non-Boolean, cap at 3 for
+        // Boolean.
+        assert_eq!(
+            cardinality::partition_key_domain(&scan, &k, &DataType::Int64, &StubStats, &ctes),
+            Some(50)
+        );
+        assert_eq!(
+            cardinality::partition_key_domain(&scan, &unk, &DataType::Int64, &StubStats, &ctes),
+            Some(100)
+        );
+        assert_eq!(
+            cardinality::partition_key_domain(&scan, &flag, &DataType::Boolean, &StubStats, &ctes),
+            Some(3)
+        );
+        assert!(cardinality::partition_keys_meet_ndv(
+            [(&scan, &k, &schema)],
+            50,
+            &StubStats,
+            &ctes
+        ));
+        assert!(!cardinality::partition_keys_meet_ndv(
+            [(&scan, &flag, &schema)],
+            10,
+            &StubStats,
+            &ctes
+        ));
+        assert_eq!(
+            cardinality::equi_join_key_domain(&scan, &k, Some(&StubStats), &ctes),
+            Some(50)
+        );
+    }
 }

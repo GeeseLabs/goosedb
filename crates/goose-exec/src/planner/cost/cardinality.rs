@@ -353,5 +353,14 @@ pub(crate) fn fact_rows(plan: &PhysicalPlan, catalog: &Catalog) -> Option<u64> {
 }
 
 pub fn key_ndv(plan: &PhysicalPlan, id: ColumnId, catalog: &Catalog) -> Option<u64> {
-    reduction::key_ndv(plan, id, &CatalogStatsOverlay::new(catalog, None))
+    key_ndv_with_stats(plan, id, catalog, None)
+}
+
+pub(crate) fn key_ndv_with_stats(
+    plan: &PhysicalPlan,
+    id: ColumnId,
+    catalog: &Catalog,
+    stats: Option<&dyn StatisticsProvider>,
+) -> Option<u64> {
+    reduction::key_ndv(plan, id, &CatalogStatsOverlay::new(catalog, stats))
 }
