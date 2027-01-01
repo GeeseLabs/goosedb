@@ -104,6 +104,7 @@ pub const PORTABLE_CORE: &[&str] = &[
 pub const RUNTIME_ADAPTERS: &[&str] = &[
     "crates/goose-common/src/global.rs",
     "crates/goose-common/src/global/",
+    "crates/goose-common/src/runtime.rs",
     "crates/goose-common/src/runtime/",
 ];
 

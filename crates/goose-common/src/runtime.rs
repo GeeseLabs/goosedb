@@ -28,9 +28,13 @@
 //! This module depends only on `std` and its parent module, because build scripts load
 //! the host boundary, including this module, by path.
 
+#[path = "runtime/clock.rs"]
 mod clock;
+#[path = "runtime/entropy.rs"]
 mod entropy;
+#[path = "runtime/sim.rs"]
 mod sim;
+#[path = "runtime/timer.rs"]
 mod timer;
 
 pub use clock::Clock;
