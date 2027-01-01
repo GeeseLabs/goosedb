@@ -271,27 +271,29 @@ fn stage_rpc_stops_waiting_for_a_silent_worker_at_the_query_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let msg = WireMessage::RunStage {
+        stage: goose_distributed::protocol::StageEnvelope {
+            job_id: 1,
+            stage_id: 1,
+            worker_id: 0,
+            num_workers: 1,
+            plan: Arc::new(goose_exec::PhysicalPlan::EmptyRelation {
+                produce_one_row: false,
+                schema: goose_ir::Schema::empty(),
+            }),
+            stage_scans: vec![],
+            incoming_shuffle: None,
+            incoming_object_store_exchanges: vec![],
+            incoming_exchanges: vec![],
+            split_policy: None,
+            memory_limit_bytes: None,
+            deadline: goose_vector::QueryDeadline::after_ms(Some(40)),
+            tenant: goose_ir::TenantTag::default(),
+            max_scan_bytes: None,
+        },
         stream_results: false,
         attempt: None,
-        job_id: 1,
-        stage_id: 1,
-        worker_id: 0,
-        num_workers: 1,
-        plan: Arc::new(goose_exec::PhysicalPlan::EmptyRelation {
-            produce_one_row: false,
-            schema: goose_ir::Schema::empty(),
-        }),
-        stage_scans: vec![],
         outgoing: None,
-        incoming_shuffle: None,
-        incoming_object_store_exchanges: vec![],
-        incoming_exchanges: vec![],
-        split_policy: None,
-        memory_limit_bytes: None,
-        deadline: goose_vector::QueryDeadline::after_ms(Some(40)),
         query_deadline: goose_vector::QueryDeadline::after_ms(Some(40)),
-        tenant: goose_ir::TenantTag::default(),
-        max_scan_bytes: None,
     };
     // The listener accepts connections in its backlog but sends no response.
     let t = Instant::now();
@@ -926,13 +928,13 @@ fn stage_pool_prevents_shuffle_deadlock_above_rpc_pool_size() {
         Arc::clone(&shutdown),
         false,
         move |msg| match msg {
-            WireMessage::RunStage { job_id, .. } => {
+            WireMessage::RunStage { stage, .. } => {
                 // Blocking stage pulls shuffle data from the SAME worker listener.
                 // Because RunStage runs on the separate stage-execution pool, fast leaf
                 // FetchShuffleChunk RPCs never deadlock behind 64+ active stages.
                 let fetch = WireMessage::FetchShuffleChunk {
                     req: FetchChunkRequest {
-                        job_id,
+                        job_id: stage.job_id,
                         exchange_id: 1,
                         attempt_id: 1,
                         partition_id: 0,
@@ -982,24 +984,26 @@ fn stage_pool_prevents_shuffle_deadlock_above_rpc_pool_size() {
                 write_frame(
                     &mut stream,
                     &WireMessage::RunStage {
+                        stage: goose_distributed::protocol::StageEnvelope {
+                            job_id: i as u64 + 1,
+                            stage_id: 1,
+                            worker_id: 0,
+                            num_workers: 1,
+                            plan: plan.into(),
+                            stage_scans: Vec::new(),
+                            incoming_shuffle: None,
+                            incoming_object_store_exchanges: Vec::new(),
+                            incoming_exchanges: Vec::new(),
+                            deadline: Default::default(),
+                            tenant: goose_ir::TenantTag::default(),
+                            max_scan_bytes: None,
+                            split_policy: None,
+                            memory_limit_bytes: None,
+                        },
                         stream_results: false,
                         attempt: None,
-                        job_id: i as u64 + 1,
-                        stage_id: 1,
-                        worker_id: 0,
-                        num_workers: 1,
-                        plan: plan.into(),
-                        stage_scans: Vec::new(),
                         outgoing: None,
-                        incoming_shuffle: None,
-                        incoming_object_store_exchanges: Vec::new(),
-                        incoming_exchanges: Vec::new(),
-                        deadline: Default::default(),
                         query_deadline: Default::default(),
-                        tenant: goose_ir::TenantTag::default(),
-                        max_scan_bytes: None,
-                        split_policy: None,
-                        memory_limit_bytes: None,
                     },
                 )
                 .unwrap();

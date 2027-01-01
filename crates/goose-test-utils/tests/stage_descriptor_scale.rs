@@ -138,49 +138,48 @@ fn workers_of_a_stage_share_one_plan_and_scan_payload() {
         spec: TableScanSpec::new("events", schema()),
     });
     let template = WireMessage::RunStage {
+        stage: goose_distributed::protocol::StageEnvelope {
+            job_id: 1,
+            stage_id: 1,
+            worker_id: 0,
+            num_workers: WORKERS,
+            plan: Arc::clone(&shared_plan),
+            stage_scans: vec![EncodedStageScan {
+                table_name: "events".into(),
+                schema: schema(),
+                kind_tag: goose_vector::STAGE_SOURCE_KIND_IO,
+                payload: Arc::clone(&shared_payload),
+                credentials: vec![],
+            }],
+            incoming_shuffle: None,
+            incoming_object_store_exchanges: vec![],
+            incoming_exchanges: vec![],
+            split_policy: None,
+            memory_limit_bytes: None,
+            deadline: Default::default(),
+            max_scan_bytes: None,
+            tenant: Default::default(),
+        },
         stream_results: false,
         attempt: None,
-        job_id: 1,
-        stage_id: 1,
-        worker_id: 0,
-        num_workers: WORKERS,
-        plan: Arc::clone(&shared_plan),
-        stage_scans: vec![EncodedStageScan {
-            table_name: "events".into(),
-            schema: schema(),
-            kind_tag: goose_vector::STAGE_SOURCE_KIND_IO,
-            payload: Arc::clone(&shared_payload),
-            credentials: vec![],
-        }],
         outgoing: None,
-        incoming_shuffle: None,
-        incoming_object_store_exchanges: vec![],
-        incoming_exchanges: vec![],
-        split_policy: None,
-        memory_limit_bytes: None,
-        deadline: Default::default(),
         query_deadline: Default::default(),
-        max_scan_bytes: None,
-        tenant: Default::default(),
     };
     let requests: Vec<_> = (0..WORKERS)
         .map(|worker| {
             let mut request = template.clone();
-            if let WireMessage::RunStage { worker_id, .. } = &mut request {
-                *worker_id = worker;
+            if let WireMessage::RunStage { stage, .. } = &mut request {
+                stage.worker_id = worker;
             }
             request
         })
         .collect();
     for (worker, request) in requests.iter().enumerate() {
-        let WireMessage::RunStage {
-            plan, stage_scans, ..
-        } = request
-        else {
+        let WireMessage::RunStage { stage, .. } = request else {
             unreachable!()
         };
-        assert!(Arc::ptr_eq(plan, &shared_plan));
-        assert!(Arc::ptr_eq(&stage_scans[0].payload, &shared_payload));
+        assert!(Arc::ptr_eq(&stage.plan, &shared_plan));
+        assert!(Arc::ptr_eq(&stage.stage_scans[0].payload, &shared_payload));
 
         // The socket write borrows the descriptor instead of copying it into the frame.
         let (owned, shared) = request.payload_parts();
@@ -191,16 +190,11 @@ fn workers_of_a_stage_share_one_plan_and_scan_payload() {
         let frame = request.encode();
         let sent: usize = shared.iter().map(|part| part.len()).sum();
         assert_eq!(frame.len(), owned.len() + sent);
-        let WireMessage::RunStage {
-            worker_id,
-            stage_scans,
-            ..
-        } = WireMessage::decode(&frame).unwrap()
-        else {
+        let WireMessage::RunStage { stage, .. } = WireMessage::decode(&frame).unwrap() else {
             panic!("expected a stage request")
         };
-        assert_eq!(worker_id, worker);
-        assert_eq!(stage_scans[0].payload, shared_payload);
+        assert_eq!(stage.worker_id, worker);
+        assert_eq!(stage.stage_scans[0].payload, shared_payload);
     }
 
     let frame = template.encode();

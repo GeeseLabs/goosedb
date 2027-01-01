@@ -364,24 +364,26 @@ impl Cluster {
                             seen.jobs.fetch_add(1, Ordering::AcqRel);
                         }
                         WireMessage::RunStage {
-                            worker_id,
+                            stage,
                             outgoing: Some(_),
                             ..
-                        } if index != STRAGGLER && *worker_id == STRAGGLER => match backup_fault {
-                            BackupFault::None => {}
-                            BackupFault::FailTransport => {
-                                return WireMessage::error(
-                                    ErrorCode::Transport,
-                                    "injected backup failure",
-                                );
+                        } if index != STRAGGLER && stage.worker_id == STRAGGLER => {
+                            match backup_fault {
+                                BackupFault::None => {}
+                                BackupFault::FailTransport => {
+                                    return WireMessage::error(
+                                        ErrorCode::Transport,
+                                        "injected backup failure",
+                                    );
+                                }
+                                BackupFault::Stall => {
+                                    peer_scan.stall_reads.store(true, Ordering::Release);
+                                    let reply = handle_worker_request(msg, &state, &shutdown);
+                                    peer_scan.stall_reads.store(false, Ordering::Release);
+                                    return reply;
+                                }
                             }
-                            BackupFault::Stall => {
-                                peer_scan.stall_reads.store(true, Ordering::Release);
-                                let reply = handle_worker_request(msg, &state, &shutdown);
-                                peer_scan.stall_reads.store(false, Ordering::Release);
-                                return reply;
-                            }
-                        },
+                        }
                         _ => {}
                     }
                     handle_worker_request(msg, &state, &shutdown)

@@ -40,23 +40,14 @@ pub(crate) fn send_tracked_stage(
     replay: bool,
 ) -> Result<WireMessage, DistributedError> {
     if let Some(observer) = &env.config.dispatch_observer
-        && let WireMessage::RunStage {
-            stage_id,
-            worker_id,
-            ..
-        }
-        | WireMessage::RunSinkStage {
-            stage_id,
-            worker_id,
-            ..
-        } = msg
+        && let Some(stage) = msg.stage_envelope()
     {
         (observer.emit)(
             &observer.job,
             env.job_id,
             goose_exec::config::DispatchEvent::Fragment {
-                stage: *stage_id & !crate::cluster::PREPARED_STAGE,
-                shard: *worker_id,
+                stage: stage.stage_id & !crate::cluster::PREPARED_STAGE,
+                shard: stage.worker_id,
                 attempt: attempt_id,
                 address: addr,
                 replay,
@@ -69,24 +60,14 @@ pub(crate) fn send_tracked_stage(
     let start_ns = env.stages.task_origin.elapsed_ns();
     let response = send_stage_rpc(env, addr, msg);
     let end_ns = env.stages.task_origin.elapsed_ns();
-    let (stage, shard, exchange) = match msg {
-        WireMessage::RunStage {
-            stage_id,
-            worker_id,
-            outgoing,
-            ..
-        } => (
-            *stage_id,
-            *worker_id,
-            outgoing.as_ref().map(|out| out.exchange_id),
-        ),
-        WireMessage::RunSinkStage {
-            stage_id,
-            worker_id,
-            ..
-        } => (*stage_id, *worker_id, None),
-        _ => return response,
+    let Some(envelope) = msg.stage_envelope() else {
+        return response;
     };
+    let exchange = match msg {
+        WireMessage::RunStage { outgoing, .. } => outgoing.as_ref().map(|out| out.exchange_id),
+        _ => None,
+    };
+    let (stage, shard) = (envelope.stage_id, envelope.worker_id);
     let (success, path, rows) = match &response {
         Ok(
             WireMessage::StageResult {
@@ -199,10 +180,10 @@ pub(crate) fn send_stage_rpc(
             // exact completion record before the scheduler fences or replays its inputs.
             let (out, fragment) = match msg {
                 WireMessage::RunStage {
+                    stage,
                     outgoing: Some(out),
-                    worker_id,
                     ..
-                } => (out, *worker_id),
+                } => (out, stage.worker_id),
                 _ => return Err((*error).clone()),
             };
             let Some(attempt) = out.attempt else {

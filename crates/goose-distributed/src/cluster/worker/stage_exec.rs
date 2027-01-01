@@ -394,37 +394,24 @@ pub(crate) fn execute_worker_stage(
     } else {
         None
     };
-    let (WireMessage::RunStage {
-        job_id,
-        worker_id,
-        num_workers,
-        plan,
-        stage_scans,
-        incoming_shuffle,
-        incoming_object_store_exchanges,
-        incoming_exchanges,
-        split_policy,
-        memory_limit_bytes,
-        tenant,
-        ..
-    }
-    | WireMessage::RunSinkStage {
-        job_id,
-        worker_id,
-        num_workers,
-        plan,
-        stage_scans,
-        incoming_shuffle,
-        incoming_object_store_exchanges,
-        incoming_exchanges,
-        split_policy,
-        memory_limit_bytes,
-        tenant,
-        ..
-    }) = message
+    let (WireMessage::RunStage { stage, .. } | WireMessage::RunSinkStage { stage, .. }) = message
     else {
         unreachable!()
     };
+    let crate::protocol::StageEnvelope {
+        job_id,
+        worker_id,
+        num_workers,
+        plan,
+        stage_scans,
+        incoming_shuffle,
+        incoming_object_store_exchanges,
+        incoming_exchanges,
+        split_policy,
+        memory_limit_bytes,
+        tenant,
+        ..
+    } = stage;
     let mut plan = Arc::unwrap_or_clone(plan);
     let env = prepare_worker_stage_env(
         state,

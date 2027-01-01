@@ -318,32 +318,34 @@ fn prepared_pipeline_reads_with_the_registered_job_limit() {
         WireMessage::Pong { .. }
     ));
     let reply = rpc(WireMessage::RunStage {
-        job_id,
-        stage_id,
-        worker_id: 0,
-        num_workers: 1,
-        plan: Arc::new(PhysicalPlan::Scan {
-            spec: TableScanSpec::new("input", schema.clone()),
-        }),
-        stage_scans: vec![EncodedStageScan {
-            table_name: "input".into(),
-            schema,
-            kind_tag: goose_vector::STAGE_SOURCE_KIND_IO,
-            payload: Arc::default(),
-            credentials: Vec::new(),
-        }],
+        stage: goose_distributed::protocol::StageEnvelope {
+            job_id,
+            stage_id,
+            worker_id: 0,
+            num_workers: 1,
+            plan: Arc::new(PhysicalPlan::Scan {
+                spec: TableScanSpec::new("input", schema.clone()),
+            }),
+            stage_scans: vec![EncodedStageScan {
+                table_name: "input".into(),
+                schema,
+                kind_tag: goose_vector::STAGE_SOURCE_KIND_IO,
+                payload: Arc::default(),
+                credentials: Vec::new(),
+            }],
+            incoming_shuffle: None,
+            incoming_object_store_exchanges: Vec::new(),
+            incoming_exchanges: Vec::new(),
+            memory_limit_bytes: None,
+            deadline: Default::default(),
+            tenant: Default::default(),
+            max_scan_bytes: None,
+            split_policy: None,
+        },
         outgoing: None,
-        incoming_shuffle: None,
-        incoming_object_store_exchanges: Vec::new(),
-        incoming_exchanges: Vec::new(),
         stream_results: false,
         attempt: None,
-        memory_limit_bytes: None,
-        deadline: Default::default(),
         query_deadline: Default::default(),
-        tenant: Default::default(),
-        max_scan_bytes: None,
-        split_policy: None,
     });
     assert!(matches!(reply, WireMessage::StageResult { .. }));
     assert_eq!(scan.reads.load(Ordering::Relaxed), 1);

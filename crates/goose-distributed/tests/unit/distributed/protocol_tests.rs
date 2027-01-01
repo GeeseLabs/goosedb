@@ -534,42 +534,32 @@ mod scan_projection_tests {
                 goose_ir::TenantTag::new("default", 300).unwrap(),
                 goose_ir::TenantTag::new("ops/team", 90).unwrap(),
             ] {
+                let envelope = goose_distributed::protocol::StageEnvelope {
+                    job_id: 12,
+                    stage_id: 1,
+                    worker_id: 0,
+                    num_workers: 2,
+                    plan: Arc::new(plan.clone()),
+                    stage_scans: vec![],
+                    incoming_shuffle: None,
+                    incoming_object_store_exchanges: vec![],
+                    incoming_exchanges: vec![],
+                    split_policy: split_policy.clone(),
+                    memory_limit_bytes: Some(17),
+                    deadline: goose_vector::QueryDeadline::after_ms(Some(37)),
+                    tenant: tag.clone(),
+                    max_scan_bytes: None,
+                };
                 let requests = [
                     WireMessage::RunStage {
+                        stage: envelope.clone(),
                         stream_results: false,
                         attempt: None,
-                        job_id: 12,
-                        stage_id: 1,
-                        worker_id: 0,
-                        num_workers: 2,
-                        plan: Arc::new(plan.clone()),
-                        stage_scans: vec![],
-                        incoming_shuffle: None,
-                        incoming_object_store_exchanges: vec![],
-                        incoming_exchanges: vec![],
-                        split_policy: split_policy.clone(),
-                        memory_limit_bytes: Some(17),
-                        deadline: goose_vector::QueryDeadline::after_ms(Some(37)),
                         query_deadline: goose_vector::QueryDeadline::after_ms(Some(37)),
-                        tenant: tag.clone(),
-                        max_scan_bytes: None,
                         outgoing: None,
                     },
                     WireMessage::RunSinkStage {
-                        job_id: 12,
-                        stage_id: 1,
-                        worker_id: 0,
-                        num_workers: 2,
-                        plan: Arc::new(plan.clone()),
-                        stage_scans: vec![],
-                        incoming_shuffle: None,
-                        incoming_object_store_exchanges: vec![],
-                        incoming_exchanges: vec![],
-                        split_policy: split_policy.clone(),
-                        memory_limit_bytes: Some(17),
-                        deadline: goose_vector::QueryDeadline::after_ms(Some(37)),
-                        tenant: tag.clone(),
-                        max_scan_bytes: None,
+                        stage: envelope,
                         run_id: "test".into(),
                         sink_credentials: vec![],
                     },
@@ -592,17 +582,11 @@ mod scan_projection_tests {
                             goose_ir::ErrorCode::DataCorruption
                         );
                     }
-                    match &decoded {
-                        WireMessage::RunStage {
-                            split_policy: actual,
-                            ..
-                        }
-                        | WireMessage::RunSinkStage {
-                            split_policy: actual,
-                            ..
-                        } => assert_eq!(actual, &split_policy),
-                        _ => panic!("unexpected stage request"),
-                    }
+                    let actual = &decoded
+                        .stage_envelope()
+                        .expect("unexpected stage request")
+                        .split_policy;
+                    assert_eq!(actual, &split_policy);
                     assert!(
                         decoded
                             .stage_deadline()
@@ -621,23 +605,25 @@ mod scan_projection_tests {
             schema: Schema::new(vec![]),
         };
         let stage = |deadline, query_deadline, tenant| WireMessage::RunStage {
+            stage: goose_distributed::protocol::StageEnvelope {
+                job_id: 12,
+                stage_id: 1,
+                worker_id: 0,
+                num_workers: 2,
+                plan: Arc::new(plan.clone()),
+                stage_scans: vec![],
+                incoming_shuffle: None,
+                incoming_object_store_exchanges: vec![],
+                incoming_exchanges: vec![],
+                split_policy: None,
+                memory_limit_bytes: None,
+                deadline,
+                tenant,
+                max_scan_bytes: None,
+            },
             stream_results: false,
             attempt: None,
-            job_id: 12,
-            stage_id: 1,
-            worker_id: 0,
-            num_workers: 2,
-            plan: Arc::new(plan.clone()),
-            stage_scans: vec![],
-            incoming_shuffle: None,
-            incoming_object_store_exchanges: vec![],
-            incoming_exchanges: vec![],
-            split_policy: None,
-            memory_limit_bytes: None,
-            deadline,
             query_deadline,
-            tenant,
-            max_scan_bytes: None,
             outgoing: None,
         };
         let attempt = goose_vector::QueryDeadline::after_ms(Some(3_000));
@@ -1372,29 +1358,32 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         goose_exec::ShuffleWireCompression::Auto,
     );
     out.filter_keys = vec![(0, 64), (2, 128), (5, 0)];
-    let req = WireMessage::RunStage {
-        job_id: 1,
-        stage_id: 2,
-        worker_id: 0,
-        num_workers: 1,
-        plan: Arc::new(PhysicalPlan::EmptyRelation {
-            produce_one_row: false,
-            schema: Default::default(),
-        }),
-        stage_scans: vec![],
-        outgoing: Some(Box::new(out.clone())),
-        incoming_shuffle: None,
-        incoming_object_store_exchanges: vec![],
-        incoming_exchanges: vec![],
+    let make_stage = |outgoing| WireMessage::RunStage {
+        stage: goose_distributed::protocol::StageEnvelope {
+            job_id: 1,
+            stage_id: 2,
+            worker_id: 0,
+            num_workers: 1,
+            plan: Arc::new(PhysicalPlan::EmptyRelation {
+                produce_one_row: false,
+                schema: Default::default(),
+            }),
+            stage_scans: vec![],
+            incoming_shuffle: None,
+            incoming_object_store_exchanges: vec![],
+            incoming_exchanges: vec![],
+            split_policy: None,
+            memory_limit_bytes: None,
+            deadline: Default::default(),
+            max_scan_bytes: None,
+            tenant: Default::default(),
+        },
+        outgoing: Some(Box::new(outgoing)),
         stream_results: false,
         attempt: None,
-        split_policy: None,
-        memory_limit_bytes: None,
-        deadline: Default::default(),
         query_deadline: Default::default(),
-        max_scan_bytes: None,
-        tenant: Default::default(),
     };
+    let req = make_stage(out.clone());
     let WireMessage::RunStage {
         outgoing: Some(decoded_out),
         ..
@@ -1415,29 +1404,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
     ] {
         let mut p_out = out.clone();
         p_out.wire_compression = policy;
-        let p_req = WireMessage::RunStage {
-            job_id: 1,
-            stage_id: 2,
-            worker_id: 0,
-            num_workers: 1,
-            plan: Arc::new(PhysicalPlan::EmptyRelation {
-                produce_one_row: false,
-                schema: Default::default(),
-            }),
-            stage_scans: vec![],
-            outgoing: Some(Box::new(p_out)),
-            incoming_shuffle: None,
-            incoming_object_store_exchanges: vec![],
-            incoming_exchanges: vec![],
-            stream_results: false,
-            attempt: None,
-            split_policy: None,
-            memory_limit_bytes: None,
-            deadline: Default::default(),
-            query_deadline: Default::default(),
-            max_scan_bytes: None,
-            tenant: Default::default(),
-        };
+        let p_req = make_stage(p_out);
         let WireMessage::RunStage {
             outgoing: Some(decoded),
             ..
@@ -1451,29 +1418,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
     // Duplicate slots or total capacity exceeding MAX_WORDS must be rejected on decode.
     let mut dup_out = out.clone();
     dup_out.filter_keys = vec![(1, 64), (1, 0)];
-    let dup_req = WireMessage::RunStage {
-        job_id: 1,
-        stage_id: 2,
-        worker_id: 0,
-        num_workers: 1,
-        plan: Arc::new(PhysicalPlan::EmptyRelation {
-            produce_one_row: false,
-            schema: Default::default(),
-        }),
-        stage_scans: vec![],
-        outgoing: Some(Box::new(dup_out)),
-        incoming_shuffle: None,
-        incoming_object_store_exchanges: vec![],
-        incoming_exchanges: vec![],
-        stream_results: false,
-        attempt: None,
-        split_policy: None,
-        memory_limit_bytes: None,
-        deadline: Default::default(),
-        query_deadline: Default::default(),
-        max_scan_bytes: None,
-        tenant: Default::default(),
-    };
+    let dup_req = make_stage(dup_out);
     assert!(WireMessage::decode(&dup_req.encode()).is_err());
 
     let mut over_out = out;
@@ -1481,29 +1426,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         (0, KeyRange::MAX_WORDS as u32),
         (1, KeyRange::MAX_WORDS as u32),
     ];
-    let over_req = WireMessage::RunStage {
-        job_id: 1,
-        stage_id: 2,
-        worker_id: 0,
-        num_workers: 1,
-        plan: Arc::new(PhysicalPlan::EmptyRelation {
-            produce_one_row: false,
-            schema: Default::default(),
-        }),
-        stage_scans: vec![],
-        outgoing: Some(Box::new(over_out)),
-        incoming_shuffle: None,
-        incoming_object_store_exchanges: vec![],
-        incoming_exchanges: vec![],
-        stream_results: false,
-        attempt: None,
-        split_policy: None,
-        memory_limit_bytes: None,
-        deadline: Default::default(),
-        query_deadline: Default::default(),
-        max_scan_bytes: None,
-        tenant: Default::default(),
-    };
+    let over_req = make_stage(over_out);
     assert!(WireMessage::decode(&over_req.encode()).is_err());
 
     // BucketStat multi-key roundtrip (2 equality bitsets + 1 range-only key).
@@ -2130,39 +2053,37 @@ fn coalesce_shuffle_segments_and_mixed_incoming_exchanges_roundtrip() {
     assert_eq!(runs[0].count, 9);
 
     let mixed = WireMessage::RunStage {
-        job_id: 99,
-        stage_id: 3,
-        worker_id: 1,
-        num_workers: 4,
-        plan: Arc::new(PhysicalPlan::EmptyRelation {
-            produce_one_row: false,
-            schema: Default::default(),
-        }),
-        stage_scans: vec![],
+        stage: goose_distributed::protocol::StageEnvelope {
+            job_id: 99,
+            stage_id: 3,
+            worker_id: 1,
+            num_workers: 4,
+            plan: Arc::new(PhysicalPlan::EmptyRelation {
+                produce_one_row: false,
+                schema: Default::default(),
+            }),
+            stage_scans: vec![],
+            incoming_shuffle: Some(ObjectStoreShuffleSpec {
+                shuffle_uri: "file:///tmp/shuffle-test".into(),
+                credentials: vec![],
+            }),
+            incoming_object_store_exchanges: vec![7, 11],
+            incoming_exchanges: vec![],
+            split_policy: None,
+            memory_limit_bytes: None,
+            deadline: Default::default(),
+            max_scan_bytes: None,
+            tenant: Default::default(),
+        },
         outgoing: None,
-        incoming_shuffle: Some(ObjectStoreShuffleSpec {
-            shuffle_uri: "file:///tmp/shuffle-test".into(),
-            credentials: vec![],
-        }),
-        incoming_object_store_exchanges: vec![7, 11],
-        incoming_exchanges: vec![],
         stream_results: false,
         attempt: None,
-        split_policy: None,
-        memory_limit_bytes: None,
-        deadline: Default::default(),
         query_deadline: Default::default(),
-        max_scan_bytes: None,
-        tenant: Default::default(),
     };
-    let WireMessage::RunStage {
-        incoming_object_store_exchanges,
-        ..
-    } = WireMessage::decode(&mixed.encode()).unwrap()
-    else {
+    let WireMessage::RunStage { stage, .. } = WireMessage::decode(&mixed.encode()).unwrap() else {
         panic!("expected RunStage");
     };
-    assert_eq!(incoming_object_store_exchanges, vec![7, 11]);
+    assert_eq!(stage.incoming_object_store_exchanges, vec![7, 11]);
 }
 
 #[test]
@@ -2310,49 +2231,49 @@ fn membership_facts_and_null_key_bucket_stat_round_trip_and_validate() {
         );
         out.track_null_key = true;
         let msg = WireMessage::RunStage {
+            stage: goose_distributed::protocol::StageEnvelope {
+                job_id: 1,
+                stage_id: 2,
+                worker_id: 0,
+                num_workers: 4,
+                plan: Arc::new(PhysicalPlan::EmptyRelation {
+                    produce_one_row: false,
+                    schema: Schema::empty(),
+                }),
+                stage_scans: vec![],
+                incoming_shuffle: None,
+                incoming_object_store_exchanges: vec![],
+                incoming_exchanges: vec![IncomingExchangeSpec {
+                    exchange_id: 9,
+                    total_buckets: 4,
+                    is_broadcast: false,
+                    assigned_buckets: vec![0],
+                    skew_slices: vec![],
+                    committed: vec![],
+                    producer_addrs: vec![],
+                    pull_directory: None,
+                    pipelined: false,
+                    membership_facts: Some(facts),
+                }],
+                split_policy: None,
+                memory_limit_bytes: None,
+                deadline: goose_vector::QueryDeadline::after_ms(None),
+                tenant: goose_ir::TenantTag::default(),
+                max_scan_bytes: None,
+            },
             stream_results: false,
             attempt: None,
-            job_id: 1,
-            stage_id: 2,
-            worker_id: 0,
-            num_workers: 4,
-            plan: Arc::new(PhysicalPlan::EmptyRelation {
-                produce_one_row: false,
-                schema: Schema::empty(),
-            }),
-            stage_scans: vec![],
             outgoing: Some(Box::new(out)),
-            incoming_shuffle: None,
-            incoming_object_store_exchanges: vec![],
-            incoming_exchanges: vec![IncomingExchangeSpec {
-                exchange_id: 9,
-                total_buckets: 4,
-                is_broadcast: false,
-                assigned_buckets: vec![0],
-                skew_slices: vec![],
-                committed: vec![],
-                producer_addrs: vec![],
-                pull_directory: None,
-                pipelined: false,
-                membership_facts: Some(facts),
-            }],
-            split_policy: None,
-            memory_limit_bytes: None,
-            deadline: goose_vector::QueryDeadline::after_ms(None),
             query_deadline: goose_vector::QueryDeadline::after_ms(None),
-            tenant: goose_ir::TenantTag::default(),
-            max_scan_bytes: None,
         };
         let WireMessage::RunStage {
-            outgoing,
-            incoming_exchanges,
-            ..
+            stage, outgoing, ..
         } = WireMessage::decode(&msg.encode()).unwrap()
         else {
             unreachable!()
         };
         assert!(outgoing.unwrap().track_null_key);
-        assert_eq!(incoming_exchanges[0].membership_facts, Some(facts));
+        assert_eq!(stage.incoming_exchanges[0].membership_facts, Some(facts));
     }
 
     // Empty bucket cannot report has_null_key = true.
@@ -2538,25 +2459,27 @@ fn typed_key_range_and_composite_bloom_wire_roundtrip_and_compaction() {
         result_page_inline_threshold_bytes: None,
     };
     let mut bad_msg = WireMessage::RunStage {
-        job_id: 1,
-        stage_id: 1,
-        worker_id: 0,
-        num_workers: 1,
-        plan: Arc::new(goose_exec::PhysicalPlan::Values {
-            schema: goose_ir::Schema::empty(),
-            rows: vec![],
-        }),
-        stage_scans: vec![],
+        stage: goose_distributed::protocol::StageEnvelope {
+            job_id: 1,
+            stage_id: 1,
+            worker_id: 0,
+            num_workers: 1,
+            plan: Arc::new(goose_exec::PhysicalPlan::Values {
+                schema: goose_ir::Schema::empty(),
+                rows: vec![],
+            }),
+            stage_scans: vec![],
+            incoming_shuffle: None,
+            incoming_object_store_exchanges: vec![],
+            incoming_exchanges: vec![],
+            split_policy: Some(bad_policy),
+            memory_limit_bytes: None,
+            deadline: goose_vector::QueryDeadline::after_ms(None),
+            tenant: goose_ir::TenantTag::default(),
+            max_scan_bytes: None,
+        },
         outgoing: None,
-        incoming_shuffle: None,
-        incoming_object_store_exchanges: vec![],
-        incoming_exchanges: vec![],
-        split_policy: Some(bad_policy),
-        memory_limit_bytes: None,
-        deadline: goose_vector::QueryDeadline::after_ms(None),
         query_deadline: goose_vector::QueryDeadline::after_ms(None),
-        tenant: goose_ir::TenantTag::default(),
-        max_scan_bytes: None,
         stream_results: false,
         attempt: None,
     };
@@ -2565,8 +2488,8 @@ fn typed_key_range_and_composite_bloom_wire_roundtrip_and_compaction() {
         goose_ir::ErrorCode::DataCorruption
     );
 
-    if let WireMessage::RunStage { split_policy, .. } = &mut bad_msg {
-        let p = split_policy.as_mut().unwrap();
+    if let WireMessage::RunStage { stage, .. } = &mut bad_msg {
+        let p = stage.split_policy.as_mut().unwrap();
         p.work_lease = None;
         p.extended_scan_blooms.push(StageScanBloom {
             table_name: "t".into(),
@@ -2692,13 +2615,23 @@ fn wire_messages_and_credentials_redact_secrets_in_debug() {
         schema: goose_ir::Schema::empty(),
     });
     let run_stage = WireMessage::RunStage {
+        stage: goose_distributed::protocol::StageEnvelope {
+            job_id: 7,
+            stage_id: 1,
+            worker_id: 0,
+            num_workers: 2,
+            plan: Arc::clone(&plan),
+            stage_scans: vec![encoded_scan.clone()],
+            incoming_shuffle: Some(shuffle_spec.clone()),
+            incoming_object_store_exchanges: vec![],
+            incoming_exchanges: vec![],
+            split_policy: None,
+            memory_limit_bytes: None,
+            deadline: Default::default(),
+            max_scan_bytes: None,
+            tenant: Default::default(),
+        },
         stream_results: false,
-        job_id: 7,
-        stage_id: 1,
-        worker_id: 0,
-        num_workers: 2,
-        plan: Arc::clone(&plan),
-        stage_scans: vec![encoded_scan.clone()],
         outgoing: Some(Box::new(OutgoingExchange::for_targets(
             1,
             goose_ir::Partitioning::Single,
@@ -2707,25 +2640,27 @@ fn wire_messages_and_credentials_redact_secrets_in_debug() {
             Some(shuffle_spec.clone()),
             goose_exec::ShuffleWireCompression::Auto,
         ))),
-        incoming_shuffle: Some(shuffle_spec.clone()),
-        incoming_object_store_exchanges: vec![],
-        incoming_exchanges: vec![],
-        split_policy: None,
-        memory_limit_bytes: None,
-        deadline: Default::default(),
         query_deadline: Default::default(),
-        max_scan_bytes: None,
-        tenant: Default::default(),
         attempt: Some(1),
     };
     let run_sink = WireMessage::RunSinkStage {
-        job_id: 8,
-        stage_id: 2,
-        worker_id: 0,
-        num_workers: 1,
+        stage: goose_distributed::protocol::StageEnvelope {
+            job_id: 8,
+            stage_id: 2,
+            worker_id: 0,
+            num_workers: 1,
+            plan,
+            stage_scans: vec![encoded_scan.clone()],
+            incoming_shuffle: Some(shuffle_spec.clone()),
+            incoming_object_store_exchanges: vec![],
+            incoming_exchanges: vec![],
+            split_policy: None,
+            memory_limit_bytes: None,
+            deadline: Default::default(),
+            max_scan_bytes: None,
+            tenant: Default::default(),
+        },
         run_id: "sink-run-1".into(),
-        plan,
-        stage_scans: vec![encoded_scan.clone()],
         sink_credentials: vec![WireGrantEntry::new(
             "s3://sink-bucket/out",
             vec![
@@ -2734,14 +2669,6 @@ fn wire_messages_and_credentials_redact_secrets_in_debug() {
             ],
             None,
         )],
-        incoming_shuffle: Some(shuffle_spec.clone()),
-        incoming_object_store_exchanges: vec![],
-        incoming_exchanges: vec![],
-        split_policy: None,
-        memory_limit_bytes: None,
-        deadline: Default::default(),
-        max_scan_bytes: None,
-        tenant: Default::default(),
     };
     let run_compaction = WireMessage::RunCompactionTaskV2 {
         job_id: 9,
@@ -2831,17 +2758,16 @@ fn wire_messages_and_credentials_redact_secrets_in_debug() {
 
     // Verify wire rkyv encode/decode still round-trips exact credentials intact.
     let WireMessage::RunSinkStage {
-        stage_scans,
+        stage,
         sink_credentials,
-        incoming_shuffle,
         ..
     } = WireMessage::decode(&run_sink.encode()).unwrap()
     else {
         panic!("expected RunSinkStage");
     };
-    assert_eq!(stage_scans[0].credentials, vec![scan_grant]);
+    assert_eq!(stage.stage_scans[0].credentials, vec![scan_grant]);
     assert_eq!(sink_credentials.len(), 1);
     assert_eq!(sink_credentials[0].prefix(), "s3://sink-bucket/out");
     assert_eq!(sink_credentials[0].properties().len(), 2);
-    assert_eq!(incoming_shuffle.unwrap().credentials.len(), 1);
+    assert_eq!(stage.incoming_shuffle.unwrap().credentials.len(), 1);
 }

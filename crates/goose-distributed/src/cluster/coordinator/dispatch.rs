@@ -554,17 +554,17 @@ impl Coordinator {
                     is_static: lease.is_static,
                 });
             }
-            // These messages have the same stage envelope and distinct output
-            // payloads. A write stage is always sent once to its assigned worker.
-            macro_rules! request {
-                ($kind:ident, $($name:ident : $value:expr),+) => { WireMessage::$kind {
+            let stage = crate::protocol::StageEnvelope {
                 job_id: env.job_id,
-                stage_id: if pinned.is_some() { stage_id | crate::cluster::PREPARED_STAGE } else { stage_id },
+                stage_id: if pinned.is_some() {
+                    stage_id | crate::cluster::PREPARED_STAGE
+                } else {
+                    stage_id
+                },
                 worker_id: wid,
                 num_workers: active_workers,
                 plan: Arc::clone(&shared_plan),
                 stage_scans: stage_scans.clone(),
-                $($name: $value),+,
                 incoming_shuffle,
                 incoming_object_store_exchanges,
                 incoming_exchanges,
@@ -574,13 +574,22 @@ impl Coordinator {
                 // Keep readers metered even when earlier stages leased the entire balance.
                 max_scan_bytes: env.credit_job.and_then(|job| job.stage_limit),
                 memory_limit_bytes: env.config.remote_stage_memory_limit_bytes.map(|n| n as u64),
-                } };
-            }
+            };
             let attempt_id = out_opt.as_ref().and_then(|out| out.attempt);
             let msg = if let Some(sink) = sink {
-                request!(RunSinkStage,run_id:sink.run_id.to_owned(),sink_credentials:sink.credentials.to_vec())
+                WireMessage::RunSinkStage {
+                    stage,
+                    run_id: sink.run_id.to_owned(),
+                    sink_credentials: sink.credentials.to_vec(),
+                }
             } else {
-                request!(RunStage,outgoing:out_opt.map(Box::new),stream_results:stream_results,attempt:attempt_id,query_deadline:env.config.query_deadline)
+                WireMessage::RunStage {
+                    stage,
+                    outgoing: out_opt.map(Box::new),
+                    stream_results,
+                    attempt: attempt_id,
+                    query_deadline: env.config.query_deadline,
+                }
             };
 
             let (actual, resp) = if materialized {
