@@ -376,9 +376,9 @@ fn expire_snapshots_once(
                 )?;
             }
 
-            let mut files_deleted = 0usize;
-            let mut bytes_freed = 0u64;
-            for key in delete_keys {
+            let delete_keys: Vec<String> = delete_keys.into_iter().collect();
+            let mut sizes = Vec::with_capacity(delete_keys.len());
+            for key in &delete_keys {
                 let obj = Arc::clone(obj_store);
                 let k1 = key.clone();
                 let sz =
@@ -387,13 +387,17 @@ fn expire_snapshots_once(
                         async move { obj.file_len(&k1).await },
                     )
                     .unwrap_or(0);
-                let st = Arc::clone(store);
-                let k2 = key.clone();
-                if crate::object_store::run_io_on(&store.host, async move {
-                    st.delete_object(&k2).await
-                })
-                .is_ok()
-                {
+                sizes.push(sz);
+            }
+            let st = Arc::clone(store);
+            let outcomes = crate::object_store::run_io_on(&store.host, async move {
+                Ok::<_, exn::Exn<IoError>>(st.delete_objects_best_effort(&delete_keys).await)
+            })
+            .unwrap_or_default();
+            let mut files_deleted = 0usize;
+            let mut bytes_freed = 0u64;
+            for (ok, sz) in outcomes.into_iter().zip(sizes) {
+                if ok {
                     files_deleted += 1;
                     bytes_freed = bytes_freed.saturating_add(sz);
                 }
@@ -646,6 +650,7 @@ fn remove_orphan_files_remote_inner(
     }
 
     let mut orphan_paths = Vec::new();
+    let mut orphan_sizes = Vec::new();
     let mut orphan_files_deleted = 0usize;
     let mut bytes_reclaimed = 0u64;
     let mut last_head_refresh: Option<Instant> = None;
@@ -690,20 +695,25 @@ fn remove_orphan_files_remote_inner(
         if live_keys.contains(&entry_key) {
             continue;
         }
-        orphan_paths.push(entry.uri.clone());
-        if dry_run {
-            bytes_reclaimed = bytes_reclaimed.saturating_add(entry.content_length);
-        } else {
-            let st = Arc::clone(store);
-            let uri = entry.uri;
-            if crate::object_store::run_io_on(
-                &store.host,
-                async move { st.delete_object(&uri).await },
-            )
-            .is_ok()
-            {
+        orphan_paths.push(entry.uri);
+        orphan_sizes.push(entry.content_length);
+    }
+
+    if dry_run {
+        for sz in orphan_sizes {
+            bytes_reclaimed = bytes_reclaimed.saturating_add(sz);
+        }
+    } else if !orphan_paths.is_empty() {
+        let st = Arc::clone(store);
+        let to_delete = orphan_paths.clone();
+        let outcomes = crate::object_store::run_io_on(&store.host, async move {
+            Ok::<_, exn::Exn<IoError>>(st.delete_objects_best_effort(&to_delete).await)
+        })
+        .unwrap_or_default();
+        for (ok, sz) in outcomes.into_iter().zip(orphan_sizes) {
+            if ok {
                 orphan_files_deleted += 1;
-                bytes_reclaimed = bytes_reclaimed.saturating_add(entry.content_length);
+                bytes_reclaimed = bytes_reclaimed.saturating_add(sz);
             }
         }
     }

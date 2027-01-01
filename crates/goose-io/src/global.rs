@@ -18,7 +18,6 @@ use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -228,7 +227,6 @@ pub struct IoGlobalContext {
     reconcile_aborts_in_flight: AtomicBool,
     spill_governor: Arc<crate::spill::governor::SpillGovernor>,
     spill_upload_slots: Arc<crate::spill::object::WorkerUploadSlots>,
-    stripe_encode_threads: Arc<AtomicUsize>,
     container_memory: Option<goose_vector::ContainerMemory>,
 }
 
@@ -285,7 +283,6 @@ impl IoGlobalContext {
             spill_upload_slots: Arc::new(crate::spill::object::WorkerUploadSlots::new(
                 crate::spill::object::SpillUploadPolicy::for_host(host).max_worker_uploads,
             )),
-            stripe_encode_threads: Arc::new(AtomicUsize::new(0)),
             container_memory: goose_vector::ContainerMemory::current_for_host(host),
         }
     }
@@ -351,12 +348,6 @@ impl IoGlobalContext {
 
     pub fn host(&self) -> &Arc<GlobalContext> {
         self.scheduler.host()
-    }
-
-    /// Instance-scoped counter tracking active `.goose` stripe column-encoder threads so
-    /// concurrent sink writers share one `<= available_parallelism()` thread budget.
-    pub fn stripe_encode_threads(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.stripe_encode_threads)
     }
 
     pub fn container_memory(&self) -> Option<goose_vector::ContainerMemory> {

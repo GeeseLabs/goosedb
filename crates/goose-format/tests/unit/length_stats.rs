@@ -42,7 +42,7 @@ use goose_format::schema::GooseSchema;
 use goose_format::schema::PhysicalType;
 use goose_format::stripe::StripeOptions;
 use goose_format::stripe::StripeSizing;
-use goose_format::stripe::write_stripe_with_threads;
+use goose_format::stripe::write_stripe_columns;
 
 struct SliceAccessor<'a>(&'a [Vec<u8>]);
 
@@ -481,7 +481,7 @@ fn footer_length_stats_extension_tail_read_select_stripes_and_zero_row() {
             },
         ];
         let (out, table) = writer.parts_mut();
-        let written = write_stripe_with_threads(out, &schema, 2, &cols, &stripe_opts, 1).unwrap();
+        let written = write_stripe_columns(out, &schema, 2, &cols, &stripe_opts, 1, None).unwrap();
         table
             .push_stripe(written.meta, &written.hlls, written.page_indexes)
             .unwrap();
@@ -513,7 +513,7 @@ fn footer_length_stats_extension_tail_read_select_stripes_and_zero_row() {
             },
         ];
         let (out, table) = writer.parts_mut();
-        let written = write_stripe_with_threads(out, &schema, 2, &cols, &stripe_opts, 1).unwrap();
+        let written = write_stripe_columns(out, &schema, 2, &cols, &stripe_opts, 1, None).unwrap();
         table
             .push_stripe(written.meta, &written.hlls, written.page_indexes)
             .unwrap();
@@ -614,7 +614,7 @@ fn footer_length_stats_extension_old_file_fallback_and_corruption_matrix() {
         },
     ];
     let (out, table) = writer.parts_mut();
-    let written = write_stripe_with_threads(out, &schema, 2, &cols, &stripe_opts, 1).unwrap();
+    let written = write_stripe_columns(out, &schema, 2, &cols, &stripe_opts, 1, None).unwrap();
     table
         .push_stripe(written.meta, &written.hlls, written.page_indexes)
         .unwrap();

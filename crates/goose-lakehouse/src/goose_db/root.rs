@@ -313,7 +313,7 @@ impl LocationReader {
     }
 
     /// Reads multiple byte ranges, coalescing ranges separated by <= `max_gap_bytes` into single
-    /// I/O calls.
+    /// I/O calls via [`crate::coalesce::CoalescedReadPlan`].
     pub(crate) fn read_ranges_coalesced_with_gap(
         &self,
         key: &str,
@@ -326,43 +326,22 @@ impl LocationReader {
         }
         match self {
             Self::Local(file) => {
-                let mut order: Vec<usize> = (0..ranges.len()).collect();
-                order.sort_by_key(|&idx| (ranges[idx].0, ranges[idx].1));
-                let mut out = vec![Bytes::new(); ranges.len()];
-                let mut total_bytes = 0u64;
-                let mut i = 0usize;
-                while i < order.len() {
-                    let first = ranges[order[i]];
-                    let run_start = first.0;
-                    let mut run_end = run_start.saturating_add(first.1 as u64);
-                    let mut j = i + 1;
-                    while j < order.len() {
-                        let (off, len) = ranges[order[j]];
-                        let next_end = run_end.max(off.saturating_add(len as u64));
-                        if off <= run_end.saturating_add(max_gap_bytes)
-                            && next_end.saturating_sub(run_start) <= COALESCE_MAX_RUN_BYTES
-                        {
-                            run_end = next_end;
-                            j += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    let run_len = (run_end - run_start) as usize;
-                    let chunk = if run_len == 0 {
+                let policy = goose_io::coalesce::CoalescePolicy::gap_bounded(
+                    max_gap_bytes,
+                    COALESCE_MAX_RUN_BYTES,
+                );
+                let plan = goose_io::coalesce::CoalescedReadPlan::build(ranges, policy)?;
+                let mut chunks = Vec::with_capacity(plan.physical_ranges().len());
+                for phys in plan.physical_ranges() {
+                    let chunk = if phys.len == 0 {
                         Bytes::new()
                     } else {
-                        total_bytes += run_len as u64;
-                        file.read_column_chunk(run_start, run_len)?.data().clone()
+                        file.read_column_chunk(phys.start, phys.len)?.data().clone()
                     };
-                    for &orig_idx in &order[i..j] {
-                        let (off, len) = ranges[orig_idx];
-                        let rel = (off - run_start) as usize;
-                        out[orig_idx] = chunk.slice(rel..rel + len);
-                    }
-                    i = j;
+                    chunks.push(chunk);
                 }
-                Ok((out, total_bytes))
+                let out = plan.scatter(&chunks)?;
+                Ok((out, plan.total_physical_bytes()))
             }
             Self::Remote(store) => {
                 let store = Arc::clone(store);

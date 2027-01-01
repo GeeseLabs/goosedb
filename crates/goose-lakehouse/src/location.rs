@@ -1263,30 +1263,13 @@ fn delete_location_files_with(
     credentials: &crate::credentials::StorageCredentials,
     mut invalidate: impl FnMut(&str),
 ) -> exn::Result<(), crate::IoError> {
-    let mut remote_store: Option<crate::OpenDalObjectStore> = None;
+    let mut remote_keys = Vec::new();
     for loc in paths {
         if loc.is_empty() || loc == "memory://" {
             continue;
         }
         if crate::is_remote_uri(loc) {
-            if remote_store.is_none() {
-                remote_store = Some(crate::OpenDalObjectStore::from_uri_for_host(
-                    std::sync::Arc::clone(host),
-                    loc,
-                    credentials.clone(),
-                )?);
-            }
-            if let Some(ref st) = remote_store {
-                let st = st.clone();
-                let loc_owned = loc.clone();
-                match crate::object_store::run_io_on(host, async move {
-                    st.delete_object(&loc_owned).await
-                }) {
-                    Ok(()) => {}
-                    Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => {}
-                    Err(e) => return Err(e),
-                }
-            }
+            remote_keys.push(loc.clone());
         } else {
             let path = crate::local_path_from_location(loc)?;
             credentials.location_policy().check_write_path(loc)?;
@@ -1299,6 +1282,16 @@ fn delete_location_files_with(
             }
             invalidate(loc);
         }
+    }
+    if let Some(first_remote) = remote_keys.first() {
+        let store = crate::OpenDalObjectStore::from_uri_for_host(
+            std::sync::Arc::clone(host),
+            first_remote,
+            credentials.clone(),
+        )?;
+        crate::object_store::run_io_on(host, async move {
+            store.delete_objects_batch(&remote_keys).await
+        })?;
     }
     Ok(())
 }

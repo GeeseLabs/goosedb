@@ -45,12 +45,18 @@ impl std::error::Error for PercentDecodeError {}
 
 /// Decodes a URI path or Hive partition value. `+` stays a literal plus.
 pub fn decode_lossy(raw: &str) -> String {
-    lossy(raw, false)
+    String::from_utf8_lossy(&lossy_bytes(raw, false)).into_owned()
+}
+
+/// Decodes percent escapes into raw bytes without replacing invalid UTF-8 sequences. `+` stays a
+/// literal plus.
+pub fn decode_bytes_lossy(raw: &str) -> Vec<u8> {
+    lossy_bytes(raw, false)
 }
 
 /// Decodes a form-encoded query component, where `+` encodes a space.
 pub fn decode_query_lossy(raw: &str) -> String {
-    lossy(raw, true)
+    String::from_utf8_lossy(&lossy_bytes(raw, true)).into_owned()
 }
 
 /// Decodes `raw`, rejecting a `%` without two hexadecimal digits, any escape that decodes to a
@@ -78,7 +84,7 @@ pub fn decode_strict(raw: &str, rejected: &[u8]) -> Result<String, PercentDecode
     String::from_utf8(out).map_err(|_| PercentDecodeError::InvalidUtf8)
 }
 
-fn lossy(raw: &str, plus_as_space: bool) -> String {
+fn lossy_bytes(raw: &str, plus_as_space: bool) -> Vec<u8> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -99,7 +105,7 @@ fn lossy(raw: &str, plus_as_space: bool) -> String {
         });
         index += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 fn hex_value(byte: u8) -> Option<u8> {

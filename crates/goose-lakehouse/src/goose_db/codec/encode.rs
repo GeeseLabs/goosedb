@@ -19,7 +19,6 @@ use std::collections::BTreeMap;
 use std::io::Seek;
 use std::io::Write;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 
 use exn::Result;
 use goose_format::FormatError;
@@ -49,9 +48,8 @@ use goose_format::schema::GooseSchema;
 #[cfg(feature = "test-utils")]
 use goose_format::schema::TableHll;
 use goose_format::stripe::ColumnSize;
-#[cfg(feature = "test-utils")]
-pub use goose_format::stripe::EncodeThreads;
 use goose_format::stripe::HARD_MAX_STRIPE_BYTES;
+use goose_format::stripe::ParallelScope;
 use goose_format::stripe::SIZING_CHUNK_ROWS;
 #[cfg(feature = "test-utils")]
 use goose_format::stripe::StripeMeta;
@@ -280,22 +278,14 @@ pub(crate) fn build_column_input_with_nulls<'a>(
 // Streaming RowVector stripe buffering & GooseFileWriter
 // =============================================================================
 
-enum StripeConcurrency<'a> {
-    #[cfg(feature = "test-utils")]
-    Explicit(usize),
-    Budget {
-        parallelism: usize,
-        active_threads: Option<&'a AtomicUsize>,
-    },
-}
-
 fn write_row_vector_stripe(
     out: &mut (impl Seek + Write),
     schema: &Schema,
     format_schema: &GooseSchema,
     batch: &RowVector,
     options: &StripeOptions,
-    concurrency: StripeConcurrency<'_>,
+    parallelism: usize,
+    parallel_scope: Option<&ParallelScope>,
 ) -> Result<WrittenStripe, IoError> {
     if batch.columns.len() != schema.len() {
         exn::bail!(IoError::type_mismatch(
@@ -331,31 +321,16 @@ fn write_row_vector_stripe(
             )
         })
         .collect();
-    match concurrency {
-        #[cfg(feature = "test-utils")]
-        StripeConcurrency::Explicit(t) => goose_format::stripe::write_stripe_with_threads(
-            out,
-            format_schema,
-            batch.num_rows,
-            &inputs,
-            options,
-            t,
-        )
-        .into_io(),
-        StripeConcurrency::Budget {
-            parallelism,
-            active_threads,
-        } => goose_format::stripe::write_stripe_columns(
-            out,
-            format_schema,
-            batch.num_rows,
-            &inputs,
-            options,
-            parallelism,
-            active_threads,
-        )
-        .into_io(),
-    }
+    goose_format::stripe::write_stripe_columns(
+        out,
+        format_schema,
+        batch.num_rows,
+        &inputs,
+        options,
+        parallelism,
+        parallel_scope,
+    )
+    .into_io()
 }
 
 fn range_size(vector: &Vector, start: usize, end: usize) -> (usize, bool) {
@@ -416,7 +391,7 @@ struct StripeWriter {
     widths: Vec<ColumnSize>,
     options: StripeOptions,
     parallelism: usize,
-    active_threads: Option<Arc<AtomicUsize>>,
+    parallel_scope: Option<ParallelScope>,
 }
 
 impl StripeWriter {
@@ -430,7 +405,7 @@ impl StripeWriter {
             widths: vec![ColumnSize::default(); schema.len()],
             options,
             parallelism: 1,
-            active_threads: None,
+            parallel_scope: None,
         }
     }
 
@@ -564,10 +539,8 @@ impl StripeWriter {
                 &self.format_schema,
                 &batch,
                 &self.options,
-                StripeConcurrency::Budget {
-                    parallelism: self.parallelism,
-                    active_threads: self.active_threads.as_deref(),
-                },
+                self.parallelism,
+                self.parallel_scope.as_ref(),
             )?;
             table
                 .push_stripe(written.meta, &written.hlls, written.page_indexes)
@@ -609,10 +582,10 @@ impl<W> GooseFileWriter<W> {
     pub fn with_parallelism(
         mut self,
         parallelism: usize,
-        active_threads: Option<Arc<AtomicUsize>>,
+        parallel_scope: Option<ParallelScope>,
     ) -> Self {
         self.stripes.parallelism = parallelism.max(1);
-        self.stripes.active_threads = active_threads;
+        self.stripes.parallel_scope = parallel_scope;
         self
     }
 }
@@ -742,13 +715,15 @@ pub fn write_stripe_with_threads_and_pgi(
     threads: usize,
 ) -> Result<(StripeMeta, Vec<Option<TableHll>>), IoError> {
     let format_schema = goose_schema_from_ir(schema);
+    let scope = (threads > 1).then(|| crate::object_store::default_host().parallel_scope());
     let mut written = write_row_vector_stripe(
         out,
         schema,
         &format_schema,
         batch,
         options,
-        StripeConcurrency::Explicit(threads),
+        threads,
+        scope.as_ref(),
     )?;
     for (col, pgi) in written.meta.columns.iter_mut().zip(written.page_indexes) {
         col.paged.page_index = write_block_span(out, &pgi).into_io()?;

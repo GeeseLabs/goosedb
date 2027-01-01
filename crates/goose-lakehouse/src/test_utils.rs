@@ -182,7 +182,6 @@ pub mod goose_db {
         pub use crate::goose_db::codec::decode::decode_utf8_fsst_to_vector;
         pub use crate::goose_db::codec::decode::int_kind_from_data_type;
         pub use crate::goose_db::codec::decode::vector_from_int_kind_i64;
-        pub use crate::goose_db::codec::encode::EncodeThreads;
         pub use crate::goose_db::codec::encode::GooseFileWriter;
         pub use crate::goose_db::codec::encode::PagedColumnWriteResult;
         pub use crate::goose_db::codec::encode::column_type_compatible;

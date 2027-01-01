@@ -504,6 +504,9 @@ impl Drop for GlobalContextGuard {
     }
 }
 
+/// Host-managed parallel execution scope bridged into zero-dependency crates.
+pub type ParallelScope = Arc<dyn Fn(usize, &(dyn Fn(usize) + Sync)) + Send + Sync>;
+
 impl GlobalContext {
     /// Process-unique even when independent hosts use identical clocks and entropy.
     pub fn next_opaque_id() -> u64 {
@@ -927,6 +930,41 @@ impl GlobalContext {
                 None => base,
             }
         })
+    }
+
+    /// Runs `work(worker_idx)` across up to `workers` host-managed threads, capped by
+    /// [`Self::available_parallelism`], entering `self` on every worker thread. Under
+    /// deterministic simulation (`self.simulation().is_some()`), executes sequentially on the
+    /// calling thread.
+    pub fn run_parallel_scoped(self: &Arc<Self>, workers: usize, work: &(dyn Fn(usize) + Sync)) {
+        let workers = if self.simulation().is_some() {
+            1
+        } else {
+            workers.min(self.available_parallelism()).max(1)
+        };
+        if workers <= 1 {
+            let _host = self.enter();
+            work(0);
+            return;
+        }
+        std::thread::scope(|scope| {
+            for worker_idx in 1..workers {
+                let host = Arc::clone(self);
+                scope.spawn(move || {
+                    let _host = host.enter();
+                    work(worker_idx);
+                });
+            }
+            let _host = self.enter();
+            work(0);
+        });
+    }
+
+    /// Returns a reusable closure bridging [`Self::run_parallel_scoped`] into zero-dependency
+    /// crates (such as `goose-format`) without exposing `GlobalContext`.
+    pub fn parallel_scope(self: &Arc<Self>) -> ParallelScope {
+        let host = Arc::clone(self);
+        Arc::new(move |workers, work| host.run_parallel_scoped(workers, work))
     }
 
     pub fn cgroup_memory_limit_bytes(&self) -> Option<usize> {

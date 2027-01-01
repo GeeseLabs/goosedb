@@ -54,6 +54,18 @@ impl CoalescePolicy {
         }
     }
 
+    /// Gap-bounded coalescing with no extra amplification-ratio cap beyond `max_gap_bytes` and
+    /// `max_run_bytes`.
+    pub const fn gap_bounded(max_gap_bytes: u64, max_run_bytes: u64) -> Self {
+        Self {
+            max_gap_bytes,
+            max_run_bytes,
+            max_amplification_num: 1,
+            max_amplification_den: 1,
+            free_gap_floor_bytes: max_run_bytes,
+        }
+    }
+
     #[inline]
     fn allows_bridge(
         &self,

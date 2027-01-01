@@ -496,18 +496,9 @@ where
     if cpu_workers <= 1 {
         run_consumer(rx);
     } else {
-        std::thread::scope(|scope| {
-            for _ in 0..cpu_workers.saturating_sub(1) {
-                let rx_worker = rx.clone();
-                let host = Arc::clone(&host);
-                let run_ref = &run_consumer;
-                scope.spawn(move || {
-                    let _host = host.enter();
-                    let _deadline = deadline.replace();
-                    run_ref(rx_worker);
-                });
-            }
-            run_consumer(rx);
+        host.run_parallel_scoped(cpu_workers, &|_| {
+            let _deadline = deadline.replace();
+            run_consumer(rx.clone());
         });
     }
 

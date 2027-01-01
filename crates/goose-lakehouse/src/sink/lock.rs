@@ -17,13 +17,8 @@ use std::collections::BTreeSet;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 use std::ffi::CString;
 use std::fs::File;
-use std::fs::OpenOptions;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 use std::os::unix::ffi::OsStrExt;
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,6 +27,9 @@ use std::time::UNIX_EPOCH;
 use crate::IoError;
 use crate::adaptive_encoder::ParquetEncodeReport;
 use crate::child_uri;
+use crate::local_io::acquire_inode_verified_lock;
+use crate::local_io::lock_entry_matches;
+pub use crate::local_io::open_lock_file;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::RemoteCommitArtifacts;
 use crate::opendal_store::is_remote_uri;
@@ -42,8 +40,6 @@ use crate::sink::SinkConfig;
 use crate::sink::SinkFormat;
 use crate::sink::SinkWriteMode;
 use crate::sink::StagedDataFile;
-#[cfg(windows)]
-use crate::windows_file::file_handle_identity;
 
 pub(crate) const STAGING_DIR_PREFIX: &str = ".goose-tmp-";
 
@@ -127,29 +123,6 @@ impl Drop for SinkTargetLock {
             let _ = std::fs::remove_file(&self.path);
         }
     }
-}
-
-#[cfg(unix)]
-fn lock_entry_matches(file: &File, path: &Path) -> std::io::Result<bool> {
-    let opened = file.metadata()?;
-    let linked = path.symlink_metadata()?;
-    Ok(linked.is_file() && opened.ino() == linked.ino() && opened.dev() == linked.dev())
-}
-
-#[cfg(windows)]
-fn lock_entry_matches(file: &File, path: &Path) -> std::io::Result<bool> {
-    if !path.symlink_metadata()?.is_file() {
-        return Ok(false);
-    }
-    Ok(file_handle_identity(file)? == file_handle_identity(&File::open(path)?)?)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn lock_entry_matches(_file: &File, _path: &Path) -> std::io::Result<bool> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "Sink lock identity is unavailable",
-    ))
 }
 
 /// Recheck the resolved destination after acquiring the publication lock.
@@ -243,71 +216,15 @@ fn lock_path(target: &Path) -> exn::Result<PathBuf, IoError> {
 pub fn lock_sink_target(target: &Path) -> exn::Result<SinkTargetLock, IoError> {
     let target = crate::policy::absolute_write_path(target)?;
     let path = lock_path(&target)?;
-    #[cfg(windows)]
-    let mut delete_pending_retries = 0u32;
-    loop {
-        let file = match open_lock_file(&path) {
-            Ok(file) => file,
-            #[cfg(windows)]
-            Err(error)
-                if error.kind() == std::io::ErrorKind::PermissionDenied
-                    && delete_pending_retries < 250 =>
-            {
-                delete_pending_retries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(2));
-                continue;
-            }
-            Err(e) => {
-                exn::bail!(IoError::internal(format!(
-                    "Failed to open sink lock {}: {e}",
-                    path.display()
-                )));
-            }
-        };
-        file.lock().map_err(|e| {
-            IoError::internal(format!(
-                "Failed to lock sink target {}: {e}",
-                target.display()
-            ))
-        })?;
-        match lock_entry_matches(&file, &path) {
-            Ok(true) => {
-                let guard = SinkTargetLock { path, file };
-                reject_target_symlink(&target)?;
-                return Ok(guard);
-            }
-            Ok(false) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            #[cfg(windows)]
-            Err(error)
-                if error.kind() == std::io::ErrorKind::PermissionDenied
-                    && delete_pending_retries < 250 =>
-            {
-                drop(file);
-                delete_pending_retries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-            Err(error) => exn::bail!(IoError::internal(format!(
-                "Failed to verify sink lock: {error}"
-            ))),
-        }
-        // A previous holder removed this inode as it released its lock. Reopen
-        // the published entry before proceeding so queued writers cannot split.
-    }
-}
-
-/// Opens a private regular lock file without following a symlink on Unix.
-pub fn open_lock_file(path: &Path) -> std::io::Result<File> {
-    if path.symlink_metadata().is_ok_and(|meta| !meta.is_file()) {
-        return Err(std::io::Error::other("Lock entry must be a regular file"));
-    }
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    options.open(path)
+    let file = acquire_inode_verified_lock(&path).map_err(|e| {
+        IoError::internal(format!(
+            "Failed to lock sink target {}: {e}",
+            target.display()
+        ))
+    })?;
+    let guard = SinkTargetLock { path, file };
+    reject_target_symlink(&target)?;
+    Ok(guard)
 }
 
 fn reject_target_symlink(target: &Path) -> exn::Result<(), IoError> {
@@ -463,44 +380,34 @@ pub(crate) fn run_cleanup_for_store<T: Send + 'static>(
     })
 }
 
-/// missing object as deleted. Best-effort `cleanup` uses the cleanup deadline for each batch and
-/// continues past failures. Otherwise the first failure is returned once its batch settles.
+/// Deletes remote objects using [`OpenDalObjectStore::delete_objects_batch`] (fail-fast) or
+/// [`OpenDalObjectStore::delete_objects_best_effort`] (best-effort cleanup with cleanup deadline).
 pub(crate) fn delete_remote_objects(
     store: &OpenDalObjectStore,
     keys: &[String],
     cleanup: bool,
 ) -> exn::Result<(), IoError> {
-    let io = crate::IoGlobalContext::of(&store.host);
-    for batch in keys.chunks(remote_delete_concurrency(&store.host)) {
-        let st = store.clone();
-        let batch = batch.to_vec();
-        let deletes = async move {
-            let deletes = batch
-                .iter()
-                .map(|key| -> crate::BoxFuture<'_, exn::Result<_, IoError>> {
-                    let st = &st;
-                    Box::pin(async move {
-                        Ok(match st.delete_object(key).await {
-                            Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => Ok(()),
-                            result => result,
-                        })
-                    })
-                })
-                .collect();
-            crate::object_store::JoinAllResults::new(deletes).await
-        };
-        let results = if cleanup {
-            run_cleanup_for_store(store, deletes)
-        } else {
-            crate::object_store::run_io_for_host(&store.host, &io, deletes)
-        };
-        let first_error =
-            results.and_then(|results| results.into_iter().collect::<exn::Result<(), _>>());
-        if !cleanup {
-            first_error?;
-        }
+    if keys.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let io = crate::IoGlobalContext::of(&store.host);
+    if cleanup {
+        for batch in keys.chunks(remote_delete_concurrency(&store.host)) {
+            let st = store.clone();
+            let batch = batch.to_vec();
+            let _ = run_cleanup_for_store(store, async move {
+                let _ = st.delete_objects_best_effort(&batch).await;
+                Ok(())
+            });
+        }
+        Ok(())
+    } else {
+        let st = store.clone();
+        let keys = keys.to_vec();
+        crate::object_store::run_io_for_host(&store.host, &io, async move {
+            st.delete_objects_batch(&keys).await
+        })
+    }
 }
 
 pub(crate) fn publish_remote_single_file(

@@ -534,31 +534,7 @@ pub fn escape_hive_partition_value(value: Option<&str>) -> String {
 /// `%` / `%2` / `%ZZ` sequences stay literal, and invalid decoded UTF-8 preserves `encoded`
 /// verbatim rather than injecting replacement characters).
 pub fn unescape_hive_path_name(encoded: &str) -> String {
-    let bytes = encoded.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| encoded.to_owned())
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+    String::from_utf8(percent::decode_bytes_lossy(encoded)).unwrap_or_else(|_| encoded.to_owned())
 }
 
 /// Parses a single `key=value` Hive directory segment into `(decoded_key, Option<decoded_value>)`.
