@@ -659,7 +659,7 @@ TopNExec: fetch=4, [k ASC NULLS LAST]
                ├─ ProjectExec
                │  └─ MorselScanExec: events projection=[id, account], filters=[(account BETWEEN 4 AND 9)]
                └─ FilterExec
-                  └─ MorselScanExec: accounts projection=[*], filters=[(k BETWEEN 4 AND 9)]
+                  └─ MorselScanExec: accounts projection=[*], filters=[(k >= 4), (k <= 9)]
 
 === row_groups w=4 ===
 TopNExec: fetch=4, [k ASC NULLS LAST]
@@ -674,7 +674,7 @@ TopNExec: fetch=4, [k ASC NULLS LAST]
                   │     └─ MorselScanExec: events projection=[id, account], filters=[(account BETWEEN 4 AND 9)]
                   └─ ShuffleExchangeExec: Hash([k], 4)
                      └─ FilterExec
-                        └─ MorselScanExec: accounts projection=[*], filters=[(k BETWEEN 4 AND 9)]
+                        └─ MorselScanExec: accounts projection=[*], filters=[(k >= 4), (k <= 9)]
 
 === partitions w=1 ===
 SortExec: [id ASC NULLS LAST]

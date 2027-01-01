@@ -320,6 +320,54 @@ fn shifted_date_domain(
 }
 
 impl LogicalProperties {
+    /// Returns the exact enforced domain on `slot` when one was tracked beyond `self.domains`.
+    pub fn enforced_domain(&self, slot: usize) -> Option<&ProvenDomain> {
+        self.enforced.domain(slot)
+    }
+
+    /// Returns single-column enforced predicates referencing exclusively `slot`, rebound to
+    /// `schema`'s resolved column reference in deterministic order.
+    pub fn enforced_slot_predicates(&self, slot: usize, schema: &Schema) -> Vec<Expr> {
+        if self.enforced.predicates.is_empty() {
+            return Vec::new();
+        }
+        let Some(col) = crate::properties::resolved_col_ref(schema, slot) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for pred in &self.enforced.predicates {
+            let mut saw_slot = false;
+            let mut other_slot = false;
+            pred.0.any_expr(&mut |e| {
+                if matches!(e, Expr::Column { .. }) {
+                    if slot_of(e) == Some(slot) {
+                        saw_slot = true;
+                    } else {
+                        other_slot = true;
+                        return true;
+                    }
+                }
+                false
+            });
+            if !saw_slot || other_slot {
+                continue;
+            }
+            let rebound = crate::transform_expr_up_infallible((*pred.0).clone(), &mut |e| {
+                if matches!(e, Expr::Column { .. }) {
+                    Transformed::yes(col.clone())
+                } else {
+                    Transformed::no(e)
+                }
+            })
+            .data;
+            out.push(rebound);
+        }
+        if out.len() > 1 {
+            out.sort_by_cached_key(ToString::to_string);
+        }
+        out
+    }
+
     /// Whether `predicate`, bound to this output's `index`, is TRUE on every output row.
     pub fn implies(&self, predicate: &Expr, index: &SchemaSlotIndex<'_>) -> bool {
         self.implies_at(predicate, index, &|i| Some(i))

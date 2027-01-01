@@ -38,7 +38,6 @@ use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::IrError;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
@@ -55,6 +54,8 @@ use crate::BuiltinRuleId;
 use crate::OptimizerRule;
 use crate::algebra::infallibility::expr_is_infallible_folded;
 use crate::rules::min_max_length_fold::vote::fold_with_partitions;
+pub(crate) use crate::support::bindings::LengthKind as LenMetric;
+use crate::support::bindings::classify_length_call;
 
 /// Folds ungrouped `COUNT`, numeric/value `MIN`/`MAX`, and `MIN`/`MAX` over `LENGTH` /
 /// `OCTET_LENGTH` into a one-row `Values` node when exact persisted summaries or partition-bound
@@ -88,12 +89,6 @@ impl OptimizerRule for MinMaxLengthFold {
         let out_id = (!res.transformed).then_some(root_id);
         Ok((res.data, res.transformed, out_id))
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LenMetric {
-    Byte,
-    Char,
 }
 
 #[derive(Debug, Clone)]
@@ -367,21 +362,7 @@ pub(crate) fn extract_length_call<'a>(
     expr: &Expr,
     spec: &'a TableScanSpec,
 ) -> Option<(&'a str, LenMetric)> {
-    let Expr::ScalarFunction { func, args, .. } = expr else {
-        return None;
-    };
-    if args.len() != 1 {
-        return None;
-    }
-    let (col_name, dt) = resolve_scan_col(&args[0], spec)?;
-    match (func, dt) {
-        (ScalarFunc::Length, DataType::Utf8) => Some((col_name, LenMetric::Char)),
-        (ScalarFunc::Length, DataType::Binary)
-        | (ScalarFunc::OctetLength, DataType::Utf8 | DataType::Binary) => {
-            Some((col_name, LenMetric::Byte))
-        }
-        _ => None,
-    }
+    classify_length_call(expr, |e| resolve_scan_col(e, spec))
 }
 
 fn classify_aggr_exprs(aggr_exprs: &[Expr], extracted: &ExtractedScan<'_>) -> Option<Vec<FoldAgg>> {

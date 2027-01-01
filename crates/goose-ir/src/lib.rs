@@ -113,6 +113,7 @@ pub use expr::ExprProperties;
 pub use expr::Fallibility;
 pub use expr::LiteralIdentity;
 pub use expr::ScalarFunc;
+pub use expr::ScalarNullBehavior;
 pub use expr::UnaryOp;
 pub use expr::Volatility;
 pub use expr::avg;

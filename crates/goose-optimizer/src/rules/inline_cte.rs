@@ -177,113 +177,6 @@ fn replace_cte_refs_in_expr(
     })
 }
 
-fn rebind_inlined_expr(
-    expr: &mut Expr,
-    bindings: &HashMap<goose_ir::ColumnId, (goose_ir::ColumnId, Option<String>)>,
-) {
-    crate::support::bindings::rebind_expr_ids(expr, |id| {
-        bindings
-            .get(&id)
-            .map(|(new_id, new_qual)| (*new_id, Some(new_qual.clone())))
-    });
-}
-
-#[stacksafe::stacksafe]
-fn rebind_inlined_scan_inner(
-    plan: &mut LogicalPlan,
-    source: &Schema,
-    bindings: &HashMap<goose_ir::ColumnId, (goose_ir::ColumnId, Option<String>)>,
-) -> bool {
-    match plan {
-        LogicalPlan::Filter { input, predicate } => {
-            if predicate.contains_subquery() || !rebind_inlined_scan_inner(input, source, bindings)
-            {
-                return false;
-            }
-            rebind_inlined_expr(predicate, bindings);
-            true
-        }
-        LogicalPlan::Project {
-            input,
-            exprs,
-            schema,
-        } => {
-            if *schema != *source || exprs.len() != schema.len() {
-                return false;
-            }
-            let input_schema = input.schema_ref().into_owned();
-            if exprs.len() <= input_schema.len() {
-                let mut inner_bindings = HashMap::with_capacity(exprs.len());
-                let mut identity_pass = true;
-                let mut next = 0;
-                for (expr, out_field) in exprs.iter().zip(&schema.fields) {
-                    let Some(in_slot) = goose_ir::properties::column_slot(expr, &input_schema)
-                    else {
-                        identity_pass = false;
-                        break;
-                    };
-                    let in_field = input_schema.field(in_slot);
-                    let Some(target_binding) = bindings.get(&out_field.column_id()) else {
-                        identity_pass = false;
-                        break;
-                    };
-                    if in_slot < next
-                        || in_field.name != out_field.name
-                        || in_field.data_type != out_field.data_type
-                        || in_field.nullable != out_field.nullable
-                        || !in_field.column_id().is_bound()
-                        || inner_bindings
-                            .insert(in_field.column_id(), target_binding.clone())
-                            .is_some()
-                    {
-                        identity_pass = false;
-                        break;
-                    }
-                    next = in_slot + 1;
-                }
-                if identity_pass && rebind_inlined_scan_inner(input, &input_schema, &inner_bindings)
-                {
-                    for expr in exprs.iter_mut() {
-                        rebind_inlined_expr(expr, &inner_bindings);
-                    }
-                    for field in &mut schema.fields {
-                        if let Some((new_id, new_qual)) = bindings.get(&field.column_id()) {
-                            field.id = *new_id;
-                            field.qualifier = new_qual.clone();
-                        }
-                    }
-                    return true;
-                }
-            }
-            false
-        }
-        LogicalPlan::TableScan(scan) => {
-            if scan.projected_schema() != *source
-                || scan.filters.iter().any(Expr::contains_subquery)
-                || scan.schema.fields.iter().any(|f| !f.column_id().is_bound())
-            {
-                return false;
-            }
-            if bindings.values().any(|(new_id, _)| {
-                !bindings.contains_key(new_id) && scan.schema.index_of_id(*new_id).is_some()
-            }) {
-                return false;
-            }
-            for field in &mut scan.schema.fields {
-                if let Some((new_id, new_qual)) = bindings.get(&field.column_id()) {
-                    field.id = *new_id;
-                    field.qualifier = new_qual.clone();
-                }
-            }
-            for predicate in &mut scan.filters {
-                rebind_inlined_expr(predicate, bindings);
-            }
-            true
-        }
-        _ => false,
-    }
-}
-
 /// Directly stamp the consumer `CteRef` schema's SSA `ColumnId`s and relation qualifiers onto a
 /// scan-backed CTE definition so inlined CTE scans match direct table scans without an extra
 /// identity `Project` wrapper.
@@ -302,13 +195,24 @@ fn try_rebind_inlined_scan(plan: &mut LogicalPlan, source: &Schema, target: &Sch
             return false;
         }
         if bindings
-            .insert(src.column_id(), (dst.column_id(), dst.qualifier.clone()))
+            .insert(
+                src.column_id(),
+                crate::support::bindings::ColumnRebind {
+                    new_id: dst.column_id(),
+                    new_qualifier: Some(dst.qualifier.clone()),
+                },
+            )
             .is_some()
         {
             return false;
         }
     }
-    rebind_inlined_scan_inner(plan, source, &bindings)
+    crate::support::bindings::rebase_scan_columns(
+        plan,
+        source,
+        &bindings,
+        crate::support::bindings::RebaseProjectPolicy::PushIntoScan,
+    )
 }
 
 fn replace_cte_refs(

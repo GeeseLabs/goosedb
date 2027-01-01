@@ -39,7 +39,6 @@ use goose_ir::transform_expr_up;
 use goose_ir::transform_plan_exprs;
 
 use crate::algebra::expr_is_infallible_folded;
-use crate::rules::predicate_pushdown::factor_common_conjuncts;
 use crate::rules::subquery::InnerColumns;
 use crate::rules::subquery::Pulled;
 use crate::rules::subquery::Rewrite;
@@ -57,6 +56,7 @@ use crate::support::bindings::resolved_col_ref;
 use crate::support::bindings::same_physical_expr;
 use crate::support::bindings::substitute_by_id;
 use crate::support::bindings::wrap_filter;
+use crate::support::disjunction::factor_common_conjuncts;
 
 /// Contextual contract from enclosing operators controlling when a correlated subtree may
 /// skip materializing the distinct outer binding domain `D`.

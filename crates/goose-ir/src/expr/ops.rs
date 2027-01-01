@@ -220,6 +220,17 @@ impl AggFunc {
     }
 }
 
+/// How SQL `NULL` arguments affect the output of a [`ScalarFunc`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScalarNullBehavior {
+    /// Returns `NULL` whenever any argument is `NULL`.
+    Strict,
+    /// Returns `NULL` iff every argument is `NULL` (`COALESCE`, `GREATEST`, `LEAST`).
+    AllNull,
+    /// Non-strict, partially strict, nullary, or set-returning.
+    NonStrict,
+}
+
 macro_rules! scalar_functions {
     ($($variant:ident => $name:literal),+ $(,)?) => {
         #[derive(
@@ -555,6 +566,149 @@ impl ScalarFunc {
             | Self::ArraysOverlap
             | Self::QuantifiedArray
             | Self::CurrentSetting => false,
+        }
+    }
+
+    /// Exhaustive, wildcard-free table of how SQL `NULL` arguments affect this scalar function.
+    ///
+    /// Serves as the single source of truth for outer-join null-rejection proofs so newly added
+    /// scalar functions cannot silently drift out of sync.
+    pub const fn null_behavior(self) -> ScalarNullBehavior {
+        match self {
+            Self::Coalesce | Self::Greatest | Self::Least => ScalarNullBehavior::AllNull,
+            Self::Concat
+            | Self::ConcatWs
+            | Self::NullIf
+            | Self::ZeroIfNull
+            | Self::TypeOf
+            | Self::Xxhash64
+            | Self::MakeArray
+            | Self::JsonObject
+            | Self::JsonSet
+            | Self::QuantifiedArray
+            | Self::SamplePriority
+            | Self::Unnest
+            | Self::Uuid
+            | Self::UuidV7
+            | Self::Random
+            | Self::Pi => ScalarNullBehavior::NonStrict,
+            Self::Upper
+            | Self::Lower
+            | Self::Length
+            | Self::OctetLength
+            | Self::Ascii
+            | Self::Chr
+            | Self::Hex
+            | Self::Unhex
+            | Self::Abs
+            | Self::ExtractYear
+            | Self::ExtractMonth
+            | Self::ExtractDay
+            | Self::ExtractEpoch
+            | Self::EpochMs
+            | Self::Substring
+            | Self::ConcatStrict
+            | Self::Like
+            | Self::Round
+            | Self::DateAdd
+            | Self::DateBin
+            | Self::TimeBucket
+            | Self::DateTrunc
+            | Self::DateDiff
+            | Self::DatePart
+            | Self::Strftime
+            | Self::Strptime
+            | Self::TryStrptime
+            | Self::DateParse
+            | Self::FromUnixtime
+            | Self::ConvertTimezone
+            | Self::ToDate
+            | Self::ToTimestamp
+            | Self::MakeDate
+            | Self::MakeTimestamp
+            | Self::LastDay
+            | Self::ParseJson
+            | Self::TryParseJson
+            | Self::ToJson
+            | Self::VariantGet
+            | Self::VariantGetStr
+            | Self::VariantGetField
+            | Self::VariantGetFieldStr
+            | Self::JsonExtract
+            | Self::JsonExtractString
+            | Self::JsonExtractScalar
+            | Self::VariantTypeof
+            | Self::MakeMap
+            | Self::ArrayElement
+            | Self::ArraySlice
+            | Self::StringSplit
+            | Self::GenerateSeries
+            | Self::Range
+            | Self::ArrayLength
+            | Self::ObjectKeys
+            | Self::IsNullValue
+            | Self::Trim
+            | Self::Ltrim
+            | Self::Rtrim
+            | Self::Replace
+            | Self::Translate
+            | Self::SplitPart
+            | Self::StartsWith
+            | Self::EndsWith
+            | Self::Contains
+            | Self::Strpos
+            | Self::Lpad
+            | Self::Rpad
+            | Self::Reverse
+            | Self::Left
+            | Self::Right
+            | Self::Repeat
+            | Self::RegexpMatches
+            | Self::RegexpExtract
+            | Self::RegexpReplace
+            | Self::Floor
+            | Self::Ceil
+            | Self::Trunc
+            | Self::Power
+            | Self::Sqrt
+            | Self::Exp
+            | Self::Ln
+            | Self::Log10
+            | Self::Log2
+            | Self::Log
+            | Self::Sign
+            | Self::Md5
+            | Self::Sha256
+            | Self::Base64Encode
+            | Self::Base64Decode
+            | Self::TryBase64Decode
+            | Self::Div0
+            | Self::NullIfZero
+            | Self::Cbrt
+            | Self::Sin
+            | Self::Cos
+            | Self::Tan
+            | Self::Asin
+            | Self::Acos
+            | Self::Atan
+            | Self::Atan2
+            | Self::Degrees
+            | Self::Radians
+            | Self::IsNan
+            | Self::IsInf
+            | Self::WidthBucket
+            | Self::JsonRemove
+            | Self::StripNullValues
+            | Self::JsonValid
+            | Self::ArrayContains
+            | Self::ArrayPosition
+            | Self::ArrayConcat
+            | Self::ArrayCompact
+            | Self::ArrayDistinct
+            | Self::ArraySort
+            | Self::ArrayToString
+            | Self::ArraysOverlap
+            | Self::CurrentSetting => ScalarNullBehavior::Strict,
         }
     }
 }

@@ -460,16 +460,16 @@ fn right_outer_equivalence_propagates_only_from_preserved_side() {
     let LogicalPlan::Join { left, right, .. } = &out else {
         panic!("join")
     };
-    assert!(left.any_expr(&mut |e| e.to_string() == "(a < 100)"));
+    assert!(left.any_expr(&mut |e| e.to_string() == "(a <= 99)"));
     assert!(!right.any_expr(&mut |e| e.to_string() == "(b > 9)"));
 
-    // `b IS NOT NULL` propagates onto unfiltered `a`, but is skipped when `a > 9` already proves
-    // it.
-    let r_nn = filter(scan("b", &["b"]), is_not_null(col("b")));
+    // A weaker bound (`b > 5` -> `a >= 6`) propagates onto unfiltered `a`, but is skipped when
+    // `a > 9` already proves it; bare `b IS NOT NULL` is not sprayed onto equi-join inputs.
+    let r_gt5 = filter(scan("b", &["b"]), col("b").gt(lit(5i64)));
     let (out_unfiltered, changed_unfiltered) = EquivalencePropagation
         .optimize(join(
             scan("a", &["a"]),
-            r_nn.clone(),
+            r_gt5.clone(),
             JoinType::Right,
             vec![(col("a"), col("b"))],
             None,
@@ -479,18 +479,30 @@ fn right_outer_equivalence_propagates_only_from_preserved_side() {
     let LogicalPlan::Join { left, .. } = &out_unfiltered else {
         panic!("join")
     };
-    assert!(left.any_expr(&mut |e| e.to_string() == "(a IS NOT NULL)"));
+    assert!(left.any_expr(&mut |e| e.to_string() == "(a >= 6)"));
 
     let (_, changed_redundant) = EquivalencePropagation
         .optimize(join(
-            l,
-            r_nn,
+            l.clone(),
+            r_gt5,
             JoinType::Right,
             vec![(col("a"), col("b"))],
             None,
         ))
         .unwrap();
     assert!(!changed_redundant);
+
+    let r_nn = filter(scan("b", &["b"]), is_not_null(col("b")));
+    let (_, changed_nn) = EquivalencePropagation
+        .optimize(join(
+            scan("a", &["a"]),
+            r_nn,
+            JoinType::Right,
+            vec![(col("a"), col("b"))],
+            None,
+        ))
+        .unwrap();
+    assert!(!changed_nn);
 }
 #[test]
 fn shared_cte_filters_translate_alias_project_and_stacked_restrictions() {

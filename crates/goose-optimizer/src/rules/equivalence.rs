@@ -68,10 +68,6 @@ pub(crate) fn resolved_slot(e: &Expr, schema: &Schema) -> Option<usize> {
     (fid.is_bound() && Some(fid) == column_id(e)).then_some(i)
 }
 
-pub(crate) fn bound(e: &Expr, s: &goose_ir::Schema) -> Option<Expr> {
-    map_columns(e, |c| resolved_col_ref(s, resolved_slot(c, s)?))
-}
-
 pub(crate) fn resolved_slot_in(e: &Expr, index: &SchemaSlotIndex<'_>) -> Option<usize> {
     let i = index.unique_slot(e)?;
     let f = index.schema().fields.get(i)?;
@@ -160,8 +156,6 @@ pub(crate) fn constrained_column_in(e: &Expr, index: &SchemaSlotIndex<'_>) -> Op
     constrained_column_by(e, |col| resolved_slot_in(col, index))
 }
 
-#[cfg(feature = "test-utils")]
-pub(crate) use constants::derive_direct_consts;
 use propagate::PropagateCtx;
 use propagate::PropagateFlags;
 
@@ -279,19 +273,6 @@ pub(crate) fn implied(props: &LogicalProperties, pred: &Expr, schema: &Schema) -
 }
 
 pub(crate) mod types {
-    #[cfg(feature = "test-utils")]
-    use std::collections::HashMap;
-
-    #[cfg(feature = "test-utils")]
-    use goose_ir::ScalarValue;
-
-    #[cfg(feature = "test-utils")]
-    #[derive(Default)]
-    pub struct DirectConsts {
-        pub(crate) entries: HashMap<isize, ScalarValue>,
-        pub(crate) shift: isize,
-    }
-
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum Enforced {
         Yes,
@@ -314,8 +295,6 @@ pub(crate) mod types {
         }
     }
 }
-#[cfg(feature = "test-utils")]
-pub(crate) use types::DirectConsts;
 pub(crate) use types::Enforced;
 
 impl OptimizerRule for EquivalencePropagation {

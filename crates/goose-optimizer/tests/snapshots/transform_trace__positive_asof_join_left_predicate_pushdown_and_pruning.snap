@@ -1,5 +1,6 @@
 ---
 source: crates/goose-optimizer/tests/transform_trace.rs
+assertion_line: 1012
 expression: rendered
 ---
 == Initial Logical Plan == [verify: ok]
@@ -39,9 +40,9 @@ Project: [id, price]
    ├─ Filter: (sym > 10)
    │  │ facts: not_null=[sym], bounds={sym: [11, 9223372036854775807]}
    │  └─ TableScan: quotes projection=[sym, ts, id], filters=[(sym > 10)]
-   └─ Filter: (r_sym > 10)
+   └─ Filter: (r_sym >= 11)
       │ facts: not_null=[r_sym], bounds={r_sym: [11, 9223372036854775807]}
-      └─ TableScan: ticks projection=[r_sym, r_ts, price], filters=[(r_sym > 10)]
+      └─ TableScan: ticks projection=[r_sym, r_ts, price], filters=[(r_sym >= 11)]
 
 == Final Logical Plan == [verify: ok]
 Project: [id, price]
@@ -51,6 +52,6 @@ Project: [id, price]
    ├─ Filter: (sym > 10)
    │  │ facts: not_null=[sym], bounds={sym: [11, 9223372036854775807]}
    │  └─ TableScan: quotes projection=[sym, ts, id], filters=[(sym > 10)]
-   └─ Filter: (r_sym > 10)
+   └─ Filter: (r_sym >= 11)
       │ facts: not_null=[r_sym], bounds={r_sym: [11, 9223372036854775807]}
-      └─ TableScan: ticks projection=[r_sym, r_ts, price], filters=[(r_sym > 10)]
+      └─ TableScan: ticks projection=[r_sym, r_ts, price], filters=[(r_sym >= 11)]

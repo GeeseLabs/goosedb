@@ -156,21 +156,63 @@ fn mixed_bound_and_unbound_schema_is_not_rebased() {
 }
 
 #[test]
-fn empty_union_inputs_are_retained_around_a_fallible_survivor() {
+fn non_volatile_empty_and_contradictory_union_branches_prune_while_volatile_stays() {
     let survivor = goose_optimizer::test_utils::project_named(
         goose_optimizer::test_utils::scan("t", &["k"]),
         vec![(goose_ir::cast(goose_ir::col("k"), DataType::Int8), "n")],
     );
+    let schema = survivor.schema();
     for count in [0, 1, 256] {
-        let schema = survivor.schema();
         let mut inputs = vec![empty(schema.clone()); count];
         inputs.push(survivor.clone());
-        let union = LogicalPlan::Union { inputs, schema };
-        assert_eq!(
-            RedundantElimination.optimize(union.clone()).unwrap(),
-            (union, false)
-        );
+        let union = LogicalPlan::Union {
+            inputs,
+            schema: schema.clone(),
+        };
+        let (out, changed) = RedundantElimination.optimize(union).unwrap();
+        assert!(changed);
+        assert_eq!(out, survivor);
     }
+
+    // A contradictory non-volatile branch prunes alongside a survivor and preserves output schema.
+    let base = goose_optimizer::test_utils::scan("u", &["k"]);
+    let base_schema = base.schema();
+    let k = col_ref(base_schema.field(0));
+    let contradictory = goose_optimizer::test_utils::filter(
+        base.clone(),
+        k.clone()
+            .lt(goose_ir::lit(1_i64))
+            .and(k.clone().gt(goose_ir::lit(2_i64))),
+    );
+    let out_schema = base_schema.with_global_ids().with_qualifier("u_out");
+    let (pruned, changed) = RedundantElimination
+        .optimize(LogicalPlan::Union {
+            inputs: vec![contradictory, base.clone()],
+            schema: out_schema.clone(),
+        })
+        .unwrap();
+    assert!(changed);
+    assert_eq!(pruned.schema(), out_schema);
+    assert!(!matches!(pruned, LogicalPlan::Union { .. }));
+
+    // A volatile contradictory branch must remain in place.
+    let volatile_dead = goose_optimizer::test_utils::filter(
+        base.clone(),
+        goose_ir::scalar_fn(goose_ir::ScalarFunc::Random, vec![])
+            .gt(goose_ir::lit(0.5_f64))
+            .and(k.clone().lt(goose_ir::lit(1_i64)))
+            .and(k.gt(goose_ir::lit(2_i64))),
+    );
+    let volatile_union = LogicalPlan::Union {
+        inputs: vec![volatile_dead, base],
+        schema: base_schema,
+    };
+    assert_eq!(
+        RedundantElimination
+            .optimize(volatile_union.clone())
+            .unwrap(),
+        (volatile_union, false)
+    );
 }
 
 #[test]

@@ -16,12 +16,12 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use goose_ir::ColumnId;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::Transformed;
+use goose_ir::Volatility;
 use goose_ir::col_ref;
 use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
@@ -34,6 +34,10 @@ use goose_ir::transform_expr_up_opt;
 use crate::BuiltinRuleId;
 use crate::OptimizerRule;
 use crate::SubtreePassTag;
+use crate::support::bindings::ColumnRebind;
+use crate::support::bindings::RebaseProjectPolicy;
+use crate::support::bindings::rebase_scan_columns;
+use crate::support::bindings::rebind_columns;
 use crate::support::bindings::slot;
 use crate::support::bindings::total;
 
@@ -130,73 +134,6 @@ fn try_merge_projects(
     Some(merged)
 }
 
-struct ColumnRebind {
-    new_id: ColumnId,
-    new_qualifier: Option<Option<String>>,
-}
-
-fn rebind_columns(expr: &mut Expr, bindings: &HashMap<ColumnId, ColumnRebind>) {
-    crate::support::bindings::rebind_expr_ids(expr, |id| {
-        bindings
-            .get(&id)
-            .map(|rb| (rb.new_id, rb.new_qualifier.clone()))
-    });
-}
-
-/// Self-joins and alias views can assign fresh IDs and qualifiers to a scan's outputs.
-/// Move those bindings down to their producer, keeping both pushed and residual predicates in sync.
-#[stacksafe::stacksafe]
-fn rebase_scan(
-    plan: &mut LogicalPlan,
-    source: &Schema,
-    bindings: &HashMap<ColumnId, ColumnRebind>,
-) -> bool {
-    let rebind = |schema: &mut Schema| {
-        for field in &mut schema.fields {
-            if let Some(rb) = bindings.get(&field.column_id()) {
-                field.id = rb.new_id;
-                if let Some(ref qual) = rb.new_qualifier {
-                    field.qualifier = qual.clone();
-                }
-            }
-        }
-    };
-    let no_id_collision = |schema: &Schema| {
-        bindings
-            .iter()
-            .all(|(&old_id, rb)| rb.new_id == old_id || schema.index_of_id(rb.new_id).is_none())
-    };
-    match plan {
-        LogicalPlan::Filter { input, predicate } => {
-            if predicate.contains_subquery() || !rebase_scan(input, source, bindings) {
-                return false;
-            }
-            rebind_columns(predicate, bindings);
-        }
-        LogicalPlan::TableScan(scan) => {
-            if scan.projected_schema() != *source
-                || !scan.scan_fields.is_empty()
-                || !scan.filter_scan_fields.is_empty()
-                || scan.filters.iter().any(Expr::contains_subquery)
-                || scan.schema.fields.iter().any(|f| !f.column_id().is_bound())
-                || !no_id_collision(&scan.schema)
-            {
-                return false;
-            }
-            rebind(&mut scan.schema);
-            for predicate in &mut scan.filters {
-                rebind_columns(predicate, bindings);
-            }
-        }
-        // A projection below an alias owns its output IDs independently of its inputs.
-        LogicalPlan::Project { schema, .. } if schema == source && no_id_collision(schema) => {
-            rebind(schema)
-        }
-        _ => return false,
-    }
-    true
-}
-
 /// Keep a narrowing project until physical pruning knows which predicates
 /// the scan can evaluate without returning their columns.
 fn rebase_project(
@@ -247,7 +184,14 @@ fn rebase_project(
             );
         }
     }
-    if bindings.is_empty() || !rebase_scan(input, source, &bindings) {
+    if bindings.is_empty()
+        || !rebase_scan_columns(
+            input,
+            source,
+            &bindings,
+            RebaseProjectPolicy::RebindOutputOnly,
+        )
+    {
         return false;
     }
     for expr in exprs {
@@ -485,23 +429,34 @@ fn flatten_union(
     outer_distinct: bool,
     schema: goose_ir::Schema,
 ) -> Transformed<LogicalPlan> {
-    // Even an empty input can block pushdown through a union. Keep that
-    // boundary if removing or flattening it could hide a sibling's error.
-    // Under DISTINCT or grouping the child already summarizes the union.
-    let can_prune = children.iter().all(|props| props.infallible);
-    let mut pending: Vec<_> = inputs.into_iter().rev().collect();
+    let all_infallible = children.iter().all(|props| props.infallible);
+    let mut pending: Vec<(LogicalPlan, Option<Arc<LogicalProperties>>)> = inputs
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| (p, children.get(i).cloned()))
+        .rev()
+        .collect();
     let mut out = Vec::new();
     let mut changed = false;
-    while let Some(mut node) = pending.pop() {
+    while let Some((mut node, props)) = pending.pop() {
+        let dead_branch = node.is_empty_values()
+            || props
+                .as_deref()
+                .is_some_and(LogicalProperties::is_contradictory);
+        if dead_branch && node.volatility() != Volatility::Volatile {
+            changed = true;
+            continue;
+        }
         match &mut node {
             LogicalPlan::Union {
                 inputs,
                 schema: child_schema,
             } if schemas_type_compatible(child_schema, &schema)
-                && (can_prune || crate::support::bindings::has_unique_bound_ids(child_schema)) =>
+                && (all_infallible
+                    || crate::support::bindings::has_unique_bound_ids(child_schema)) =>
             {
                 changed = true;
-                pending.extend(std::mem::take(inputs).into_iter().rev());
+                pending.extend(std::mem::take(inputs).into_iter().map(|p| (p, None)).rev());
             }
             LogicalPlan::Aggregate {
                 input,
@@ -517,17 +472,15 @@ fn flatten_union(
                 && identity_group(input, group_exprs, child_schema) =>
             {
                 changed = true;
-                pending.push(input.take());
+                pending.push((input.take(), None));
             }
-            LogicalPlan::Values { rows, .. } if rows.is_empty() && can_prune => changed = true,
             _ => out.push(node),
         }
     }
     if out.is_empty() {
         return Transformed::yes(empty(schema));
     }
-    if can_prune
-        && let [only] = out.as_mut_slice()
+    if let [only] = out.as_mut_slice()
         && let Some(single) = align(only, &schema)
     {
         return Transformed::yes(single);
@@ -743,18 +696,20 @@ impl OptimizerRule for RedundantElimination {
                     ))
                 }
                 LogicalPlan::Union { inputs, schema } => {
-                    let may_flatten = inputs.len() <= 1
-                        || inputs
-                            .iter()
-                            .any(|p| matches!(p, LogicalPlan::Union { .. }) || p.is_empty_values());
-                    if !may_flatten {
-                        return Ok((Transformed::no(node), Some(node_id)));
-                    }
                     let child_props: Vec<Arc<LogicalProperties>> = inputs
                         .iter()
                         .zip(child_ids)
                         .map(|(p, &cid)| memo.properties_with_env(p, cid, scope, env))
                         .collect();
+                    let may_flatten = inputs.len() <= 1
+                        || inputs.iter().zip(&child_props).any(|(p, props)| {
+                            matches!(p, LogicalPlan::Union { .. })
+                                || p.is_empty_values()
+                                || props.is_contradictory()
+                        });
+                    if !may_flatten {
+                        return Ok((Transformed::no(node), Some(node_id)));
+                    }
                     let res = flatten_union(
                         &child_props,
                         std::mem::take(inputs),
@@ -777,7 +732,7 @@ impl OptimizerRule for RedundantElimination {
                     && identity_group(input, group_exprs, schema)
                     && matches!(input.as_ref(), LogicalPlan::Union { .. }) =>
                 {
-                    let union_props = memo.properties_with_env(input, child_ids[0], scope, env);
+                    let union_child_ids = memo.child_ids_of(child_ids[0]).to_vec();
                     let LogicalPlan::Union {
                         inputs,
                         schema: union_schema,
@@ -785,8 +740,13 @@ impl OptimizerRule for RedundantElimination {
                     else {
                         unreachable!()
                     };
+                    let child_props: Vec<Arc<LogicalProperties>> = inputs
+                        .iter()
+                        .zip(&union_child_ids)
+                        .map(|(p, &cid)| memo.properties_with_env(p, cid, scope, env))
+                        .collect();
                     let result = flatten_union(
-                        &[union_props],
+                        &child_props,
                         std::mem::take(inputs),
                         true,
                         std::mem::replace(union_schema, goose_ir::Schema::empty()),

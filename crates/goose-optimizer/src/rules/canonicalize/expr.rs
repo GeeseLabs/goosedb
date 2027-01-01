@@ -16,7 +16,6 @@ use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
-use goose_function::FuncRegistry;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -31,9 +30,8 @@ use goose_ir::properties::NumericBound;
 use goose_ir::properties::SchemaSlotIndex;
 use goose_ir::properties::expr_numeric_bound;
 
-use crate::rules::predicate_pushdown;
+use crate::rules::constant_folding::fold_arithmetic_identity;
 use crate::support::bindings::ExprKey;
-use crate::support::bindings::is_small_literal;
 use crate::support::bindings::same_physical_expr;
 use crate::support::bindings::slot;
 use crate::support::bindings::total;
@@ -91,7 +89,7 @@ fn canonicalize_expr_with_ref<'a, 'b, 'c>(
             break;
         }
         let folded = disjunction::fold_equalities(cur, schema);
-        let factored = predicate_pushdown::factor_predicate(folded.data, Some(schema));
+        let factored = disjunction::factor_predicate(folded.data, Some(schema));
         let post_changed = folded.transformed || factored.transformed;
         cur = factored.data;
         changed |= post_changed;
@@ -173,11 +171,16 @@ fn canonicalize_expr_walk<'a, 'b, 'c>(
             if normalize_binary_orientation(left, op, right, schema, index_ref) {
                 node_changed = true;
             }
-            if matches!(*op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
-                && let Some(folded) =
+            if matches!(*op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) {
+                if let Some(folded) = fold_arithmetic_identity(left, *op, right, data_type, schema)
+                {
+                    return Ok(Transformed::yes(folded));
+                }
+                if let Some(folded) =
                     fold_bounded_linear_arith(left, *op, right, data_type, schema, col_bounds)
-            {
-                return Ok(Transformed::yes(folded));
+                {
+                    return Ok(Transformed::yes(folded));
+                }
             }
         }
         Expr::InList {
@@ -310,14 +313,6 @@ fn fold_bounded_linear_arith(
     }
     let c2 = scalar_to_i128(rhs_val, &dt)?;
     let out_ty = data_type.clone();
-
-    // Exact integer identities (never applied to floats, preserving -0.0 / NaN).
-    match (op, c2) {
-        (BinaryOp::Add | BinaryOp::Sub, 0) | (BinaryOp::Mul, 1) => {
-            return Some(left.take());
-        }
-        _ => {}
-    }
 
     let inner_bounded = inner_arith_bounded(left, schema, col_bounds);
     let Expr::BinaryExpr {
@@ -704,24 +699,6 @@ fn canonicalize_between(
     negated: bool,
     schema: &Schema,
 ) -> Option<Expr> {
-    if let (Expr::Literal(tv), Expr::Literal(lo), Expr::Literal(hi)) = (target as &Expr, low, high)
-        && is_small_literal(tv)
-        && is_small_literal(lo)
-        && is_small_literal(hi)
-    {
-        let node = Expr::Between {
-            expr: Box::new(Expr::Literal(tv.clone())),
-            low: Box::new(Expr::Literal(lo.clone())),
-            high: Box::new(Expr::Literal(hi.clone())),
-            negated,
-        };
-        if let Some(val) = FuncRegistry::get()
-            .eval_constant_expr(&node)
-            .filter(is_small_literal)
-        {
-            return Some(Expr::Literal(val));
-        }
-    }
     let (Expr::Literal(lo), Expr::Literal(hi)) = (low, high) else {
         return None;
     };
@@ -1072,7 +1049,7 @@ pub(crate) fn check_expr_canonical(
         if disjunction::fold_equalities(expr.clone(), schema).transformed {
             return Some(format!("unfolded OR equality chain in expression: {expr}"));
         }
-        if predicate_pushdown::factor_predicate(expr.clone(), Some(schema)).transformed {
+        if disjunction::factor_predicate(expr.clone(), Some(schema)).transformed {
             return Some(format!("unfactored common conjunct in disjunction: {expr}"));
         }
     }
@@ -1141,7 +1118,23 @@ fn check_expr_canonical_node(
             }
             if matches!(*op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) {
                 let mut left_clone = (**left).clone();
-                if fold_bounded_linear_arith(&mut left_clone, *op, right, data_type, schema, None)
+                let mut right_clone = (**right).clone();
+                if fold_arithmetic_identity(
+                    &mut left_clone,
+                    *op,
+                    &mut right_clone,
+                    data_type,
+                    schema,
+                )
+                .is_some()
+                    || fold_bounded_linear_arith(
+                        &mut left_clone,
+                        *op,
+                        &right_clone,
+                        data_type,
+                        schema,
+                        None,
+                    )
                     .is_some()
                 {
                     return Some(format!(

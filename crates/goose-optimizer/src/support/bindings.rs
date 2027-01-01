@@ -21,9 +21,11 @@ use std::sync::Arc;
 use goose_ir::BinaryOp;
 use goose_ir::ColumnId;
 use goose_ir::CteDef;
+use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinKind;
 use goose_ir::LogicalPlan;
+use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
@@ -918,4 +920,208 @@ pub fn split_join_condition_infallible(
     goose_ir::split_join_condition_with(Some(cond), left_schema, right_schema, |c| {
         c.is_deterministic_scalar() && total(c, &merged)
     })
+}
+
+/// Physical length metric implied by a `LENGTH`/`OCTET_LENGTH` call over `Utf8` or `Binary`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LengthKind {
+    Byte,
+    Char,
+}
+
+/// Classifies a `LENGTH(col)` or `OCTET_LENGTH(col)` call over a `Utf8`/`Binary` column
+/// resolved by `resolve_col` into `(resolved_col, LengthKind)`.
+pub(crate) fn classify_length_call<'a, T>(
+    expr: &Expr,
+    mut resolve_col: impl FnMut(&Expr) -> Option<(T, &'a DataType)>,
+) -> Option<(T, LengthKind)> {
+    let Expr::ScalarFunction {
+        func,
+        args,
+        data_type,
+    } = expr
+    else {
+        return None;
+    };
+    if (*data_type != DataType::Int32 && *data_type != DataType::Null) || args.len() != 1 {
+        return None;
+    }
+    let (col, dt) = resolve_col(&args[0])?;
+    let kind = match (func, dt) {
+        (ScalarFunc::OctetLength, DataType::Utf8 | DataType::Binary)
+        | (ScalarFunc::Length, DataType::Binary) => LengthKind::Byte,
+        (ScalarFunc::Length, DataType::Utf8) => LengthKind::Char,
+        _ => return None,
+    };
+    Some((col, kind))
+}
+
+/// Returns `true` when `expr` is an empty `Utf8` or `Binary` literal matching `col_dt`.
+pub(crate) fn is_empty_string_or_binary_literal(expr: &Expr, col_dt: &DataType) -> bool {
+    match (col_dt, expr) {
+        (DataType::Utf8, Expr::Literal(ScalarValue::Utf8(s))) => s.is_empty(),
+        (DataType::Binary, Expr::Literal(ScalarValue::Binary(b))) => b.is_empty(),
+        _ => false,
+    }
+}
+
+/// Classifies a comparison between a `Utf8`/`Binary` column (resolved by `resolve_col`) and
+/// an empty literal (`''` / `X''`), returning `(resolved_col, normalized_op)` with the column
+/// oriented on the left-hand side.
+pub(crate) fn classify_empty_literal_cmp<'a, T>(
+    left: &Expr,
+    op: BinaryOp,
+    right: &Expr,
+    mut resolve_col: impl FnMut(&Expr) -> Option<(T, &'a DataType)>,
+) -> Option<(T, BinaryOp)> {
+    if !op.is_comparison() {
+        return None;
+    }
+    if let Some((col, dt)) = resolve_col(left)
+        && is_empty_string_or_binary_literal(right, dt)
+    {
+        return Some((col, op));
+    }
+    if let Some((col, dt)) = resolve_col(right)
+        && is_empty_string_or_binary_literal(left, dt)
+    {
+        return Some((col, op.flip_comparison()?));
+    }
+    None
+}
+
+/// Target column identity and optional qualifier override for scan `ColumnId` rebasing.
+#[derive(Clone)]
+pub(crate) struct ColumnRebind {
+    pub(crate) new_id: ColumnId,
+    /// `Some(q)` sets `field.qualifier = q` (and updates qualified `Expr::Column`s);
+    /// `None` leaves existing qualifiers unchanged.
+    pub(crate) new_qualifier: Option<Option<String>>,
+}
+
+/// How [`rebase_scan_columns`] handles a [`LogicalPlan::Project`] node below a filter or root.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RebaseProjectPolicy {
+    /// Rebind the `Project`'s output schema in place (for alias-view elimination).
+    RebindOutputOnly,
+    /// Push rebasing through a monotonic column-identity `Project` all the way to a `TableScan`
+    /// (for CTE scan inlining).
+    PushIntoScan,
+}
+
+pub(crate) fn rebind_columns(expr: &mut Expr, bindings: &HashMap<ColumnId, ColumnRebind>) {
+    rebind_expr_ids(expr, |id| {
+        bindings
+            .get(&id)
+            .map(|rb| (rb.new_id, rb.new_qualifier.clone()))
+    });
+}
+
+/// Pushes fresh SSA [`ColumnId`] and optional qualifier bindings down onto a `Filter*` +
+/// `Project` / `TableScan` producer while keeping pushed scan filters and residual predicates
+/// synchronized. Shared by `RedundantElimination` and `InlineCte`.
+#[stacksafe::stacksafe]
+pub(crate) fn rebase_scan_columns(
+    plan: &mut LogicalPlan,
+    source: &Schema,
+    bindings: &HashMap<ColumnId, ColumnRebind>,
+    project_policy: RebaseProjectPolicy,
+) -> bool {
+    let rebind_schema = |schema: &mut Schema| {
+        for field in &mut schema.fields {
+            if let Some(rb) = bindings.get(&field.column_id()) {
+                field.id = rb.new_id;
+                if let Some(ref qual) = rb.new_qualifier {
+                    field.qualifier = qual.clone();
+                }
+            }
+        }
+    };
+    let no_id_collision = |schema: &Schema| {
+        bindings
+            .values()
+            .all(|rb| bindings.contains_key(&rb.new_id) || schema.index_of_id(rb.new_id).is_none())
+    };
+    match plan {
+        LogicalPlan::Filter { input, predicate } => {
+            if predicate.contains_subquery()
+                || !rebase_scan_columns(input, source, bindings, project_policy)
+            {
+                return false;
+            }
+            rebind_columns(predicate, bindings);
+            true
+        }
+        LogicalPlan::TableScan(scan) => {
+            if scan.projected_schema() != *source
+                || !scan.scan_fields.is_empty()
+                || !scan.filter_scan_fields.is_empty()
+                || scan.filters.iter().any(Expr::contains_subquery)
+                || scan.schema.fields.iter().any(|f| !f.column_id().is_bound())
+                || !no_id_collision(&scan.schema)
+            {
+                return false;
+            }
+            rebind_schema(&mut scan.schema);
+            for predicate in &mut scan.filters {
+                rebind_columns(predicate, bindings);
+            }
+            true
+        }
+        LogicalPlan::Project {
+            input,
+            exprs,
+            schema,
+        } => match project_policy {
+            RebaseProjectPolicy::RebindOutputOnly => {
+                if *schema != *source || !no_id_collision(schema) {
+                    return false;
+                }
+                rebind_schema(schema);
+                true
+            }
+            RebaseProjectPolicy::PushIntoScan => {
+                if *schema != *source || exprs.len() != schema.len() {
+                    return false;
+                }
+                let input_schema = input.schema_ref().into_owned();
+                if exprs.len() > input_schema.len() {
+                    return false;
+                }
+                let mut inner_bindings = HashMap::with_capacity(exprs.len());
+                let mut next = 0;
+                for (expr, out_field) in exprs.iter().zip(&schema.fields) {
+                    let Some(in_slot) = goose_ir::properties::column_slot(expr, &input_schema)
+                    else {
+                        return false;
+                    };
+                    let in_field = input_schema.field(in_slot);
+                    let Some(target_binding) = bindings.get(&out_field.column_id()) else {
+                        return false;
+                    };
+                    if in_slot < next
+                        || in_field.name != out_field.name
+                        || in_field.data_type != out_field.data_type
+                        || in_field.nullable != out_field.nullable
+                        || !in_field.column_id().is_bound()
+                        || inner_bindings
+                            .insert(in_field.column_id(), target_binding.clone())
+                            .is_some()
+                    {
+                        return false;
+                    }
+                    next = in_slot + 1;
+                }
+                if !rebase_scan_columns(input, &input_schema, &inner_bindings, project_policy) {
+                    return false;
+                }
+                for expr in exprs.iter_mut() {
+                    rebind_columns(expr, &inner_bindings);
+                }
+                rebind_schema(schema);
+                true
+            }
+        },
+        _ => false,
+    }
 }

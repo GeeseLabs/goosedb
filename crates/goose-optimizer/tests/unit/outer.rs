@@ -475,6 +475,85 @@ fn only_strict_string_calls_and_null_fallbacks_propagate_null() {
         &side
     ));
     assert!(strict(&call(ScalarFunc::Coalesce, x.clone()), &side));
+    assert!(!strict(
+        &Expr::ScalarFunction {
+            func: ScalarFunc::Coalesce,
+            args: vec![lit(ScalarValue::Null(DataType::Utf8))],
+            data_type: DataType::Utf8,
+        },
+        &side
+    ));
+
+    // GREATEST / LEAST ignore individual NULLs and are strict only when every argument is
+    // strict in `side` or literal NULL.
+    let n = goose_ir::col_with_id(goose_ir::next_column_id(), None, "n", DataType::Int64);
+    let n_side = |e: &Expr| *e == n;
+    for func in [ScalarFunc::Greatest, ScalarFunc::Least] {
+        assert!(!strict(
+            &Expr::ScalarFunction {
+                func,
+                args: vec![n.clone(), lit(1_i64)],
+                data_type: DataType::Int64,
+            },
+            &n_side
+        ));
+        assert!(strict(
+            &Expr::ScalarFunction {
+                func,
+                args: vec![n.clone(), lit(ScalarValue::Null(DataType::Int64))],
+                data_type: DataType::Int64,
+            },
+            &n_side
+        ));
+    }
+
+    // Newly covered strict functions propagate NULL, while NonStrict functions do not.
+    assert!(strict(
+        &Expr::ScalarFunction {
+            func: ScalarFunc::Div0,
+            args: vec![lit(1.0_f64), n.clone()],
+            data_type: DataType::Float64,
+        },
+        &n_side
+    ));
+    assert!(strict(
+        &Expr::ScalarFunction {
+            func: ScalarFunc::OctetLength,
+            args: vec![x.clone()],
+            data_type: DataType::Int32,
+        },
+        &side
+    ));
+    for non_strict in [
+        ScalarFunc::ZeroIfNull,
+        ScalarFunc::TypeOf,
+        ScalarFunc::Xxhash64,
+        ScalarFunc::MakeArray,
+    ] {
+        assert!(
+            !strict(
+                &Expr::ScalarFunction {
+                    func: non_strict,
+                    args: vec![n.clone()],
+                    data_type: DataType::Int64,
+                },
+                &n_side
+            ),
+            "{non_strict:?} must not be strict"
+        );
+    }
+    assert!(!strict(
+        &Expr::ScalarFunction {
+            func: ScalarFunc::NullIf,
+            args: vec![lit(1_i64), n.clone()],
+            data_type: DataType::Int64,
+        },
+        &n_side
+    ));
+    assert!(!strict(
+        &call(ScalarFunc::ConcatWs, lit(ScalarValue::Utf8(",".into()))),
+        &side
+    ));
 }
 
 #[test]

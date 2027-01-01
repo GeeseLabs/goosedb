@@ -655,13 +655,13 @@ fn directed_inequality_propagates_across_filters_outer_and_asof_joins() {
             matches!(
                 f,
                 Expr::BinaryExpr {
-                    op: BinaryOp::Lt,
+                    op: BinaryOp::LtEq,
                     right,
                     ..
-                } if matches!(right.as_ref(), Expr::Literal(ScalarValue::Date32(20_000)))
+                } if matches!(right.as_ref(), Expr::Literal(ScalarValue::Date32(19_999)))
             )
         }),
-        "expected `b_ts < DATE(20000)` pushed through ASOF join, got filters={asof_b_filters:?}\n{}",
+        "expected `b_ts <= DATE(19999)` pushed through ASOF join, got filters={asof_b_filters:?}\n{}",
         asof_opt.display_tree()
     );
 
