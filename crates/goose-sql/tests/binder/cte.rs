@@ -185,10 +185,32 @@ fn recursive_decimal_columns_converge_independently() {
 }
 
 #[test]
+fn nested_recursive_and_multi_ref_definitions_bind_cleanly() {
+    for sql in [
+        "WITH RECURSIVE t AS ( \
+             SELECT 1 lv, 1 jc UNION ALL ( \
+                 WITH RECURSIVE t2 AS ( \
+                     SELECT 1 lv2, lv, 1 jc FROM t UNION ALL \
+                     SELECT lv2 + 1, lv, jc * (lv2 + 1) FROM t2 WHERE lv2 < lv \
+                 ) \
+                 SELECT t.lv + 1, MAX(t2.jc) FROM t2, t WHERE t.jc < 120 GROUP BY t.lv \
+             ) \
+         ) SELECT * FROM t",
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT a.n + b.n FROM r a JOIN r b ON a.n = b.n WHERE a.n < 8) SELECT * FROM r",
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5 GROUP BY n) SELECT * FROM r",
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT DISTINCT n + 1 FROM r WHERE n < 5) SELECT * FROM r",
+    ] {
+        let plan = bind(sql);
+        assert!(goose_ir::recursion::has_recursive_cte(&plan), "{sql}");
+        plan.verify(goose_ir::verify::Phase::Bound).unwrap();
+    }
+}
+
+#[test]
 fn invalid_recursive_definitions_are_rejected() {
     let form = "may only reference itself in the recursive term";
     let nullable = "on the nullable side of an outer join";
-    let grouped = "under an aggregate function, GROUP BY or DISTINCT";
+    let ungrouped = "under an aggregate function without GROUP BY";
     for (body, message) in [
         ("SELECT n FROM r", form),
         ("SELECT n FROM r UNION ALL SELECT 1", form),
@@ -197,9 +219,16 @@ fn invalid_recursive_definitions_are_rejected() {
             "SELECT 1 UNION ALL SELECT n FROM r UNION ALL SELECT n FROM r",
             form,
         ),
-        ("SELECT 1 UNION ALL SELECT COUNT(*) FROM r", grouped),
-        ("SELECT 1 UNION ALL SELECT n FROM r GROUP BY n", grouped),
-        ("SELECT 1 UNION ALL SELECT DISTINCT n FROM r", grouped),
+        ("SELECT 1 UNION ALL SELECT COUNT(*) FROM r", ungrouped),
+        ("SELECT 1 UNION ALL SELECT MAX(n) FROM r", ungrouped),
+        (
+            "SELECT 1 UNION ALL SELECT n FROM r GROUP BY ROLLUP(n)",
+            ungrouped,
+        ),
+        (
+            "SELECT 1 UNION ALL (WITH c AS (SELECT n FROM r) SELECT MAX(n) FROM c)",
+            ungrouped,
+        ),
         (
             "SELECT 1 UNION ALL SELECT ROW_NUMBER() OVER () FROM r",
             "under a window function",
@@ -217,6 +246,10 @@ fn invalid_recursive_definitions_are_rejected() {
             nullable,
         ),
         (
+            "SELECT 1 UNION ALL SELECT a.n FROM r a LEFT JOIN r b ON a.n = b.n",
+            nullable,
+        ),
+        (
             "SELECT 1 UNION ALL SELECT r.n FROM r RIGHT JOIN t ON r.n = t.a",
             nullable,
         ),
@@ -227,10 +260,6 @@ fn invalid_recursive_definitions_are_rejected() {
         (
             "SELECT 1 UNION ALL SELECT r.n FROM t ASOF JOIN r ON t.a >= r.n",
             "on the right side of an ASOF join",
-        ),
-        (
-            "SELECT 1 UNION ALL SELECT a.n FROM r a JOIN r b ON a.n = b.n",
-            "more than once",
         ),
         (
             "SELECT 1 UNION ALL SELECT 2 WHERE EXISTS (SELECT 1 FROM r)",

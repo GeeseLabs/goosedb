@@ -55,13 +55,14 @@ impl PhysicalPlanner<'_> {
         //    `StageDag::bind` rebinds outer CTE IDs) wrap each recursive stage once in a
         //    self-contained `OrderedProducer(WithCtes { flat transitive deps, RecursiveUnion })`
         //    giving O(N) plan size and shared evaluation across `base` and `step`.
+        let attached_ids: HashSet<u64> = recursive.iter().map(|cte| cte.id).collect();
         let mut raw_fixpoints: HashMap<u64, PhysicalPlan> = HashMap::new();
         let mut topo_order: Vec<u64> = Vec::with_capacity(recursive.len());
         let mut ctes = Vec::with_capacity(recursive.len());
         for cte in recursive {
             let branch = |logical| -> exn::Result<Box<PhysicalPlan>, ExecError> {
                 let mut plan = local.plan(logical)?;
-                resolve_working_tables(&mut plan);
+                resolve_working_tables(&mut plan, &attached_ids);
                 Ok(Box::new(plan))
             };
             let raw_fixpoint = PhysicalPlan::RecursiveUnion {
@@ -91,7 +92,7 @@ impl PhysicalPlanner<'_> {
                 plan: cte_plan,
             });
         }
-        resolve_working_tables(&mut plan);
+        resolve_working_tables(&mut plan, &attached_ids);
         // A sink stays at the root, where it owns the commit.
         let body = match &mut plan {
             PhysicalPlan::Sink { input, .. } => input.as_mut(),
@@ -156,14 +157,15 @@ fn define_transitive_dependencies(
 }
 
 #[stacksafe::stacksafe]
-fn resolve_working_tables(plan: &mut PhysicalPlan) {
+fn resolve_working_tables(plan: &mut PhysicalPlan, attached_ids: &HashSet<u64>) {
     if let PhysicalPlan::Scan { spec } = plan
         && let Some(id) = working_table_id(&spec.table_name)
+        && attached_ids.contains(&id)
     {
         *plan = working_table_scan(id, spec);
         return;
     }
-    plan.for_each_child_mut(resolve_working_tables);
+    plan.for_each_child_mut(|child| resolve_working_tables(child, attached_ids));
 }
 
 /// Replays what planning pushed into an opaque scan on top of the reference it stands for.

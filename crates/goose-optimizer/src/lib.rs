@@ -784,7 +784,9 @@ impl Optimizer {
     }
 
     /// Runs `rewrite` on the query and on each branch of its recursive CTEs as separate plans, so
-    /// no rule moves work across an iteration boundary.
+    /// no rule moves work across an iteration boundary. Nested recursive CTEs inside a branch are
+    /// detached and optimized recursively at their own lexical scope.
+    #[stacksafe::stacksafe]
     fn rewrite_recursive_branches<T>(
         &self,
         plan: LogicalPlan,
@@ -795,17 +797,34 @@ impl Optimizer {
             &mut PlanMemo,
         ) -> Result<(LogicalPlan, T), IrError>,
     ) -> Result<(LogicalPlan, PlanId, T), IrError> {
+        self.rewrite_recursive_branches_ref(plan, memo, &mut rewrite)
+    }
+
+    #[stacksafe::stacksafe]
+    fn rewrite_recursive_branches_ref<T>(
+        &self,
+        plan: LogicalPlan,
+        memo: &mut PlanMemo,
+        rewrite: &mut impl FnMut(
+            LogicalPlan,
+            &RuleChecks,
+            &mut PlanMemo,
+        ) -> Result<(LogicalPlan, T), IrError>,
+    ) -> Result<(LogicalPlan, PlanId, T), IrError> {
         let (body, mut recursive) = recursion::detach(plan);
-        let mut run = |plan: LogicalPlan, memo: &mut PlanMemo| {
-            let checks = RuleChecks::for_input_with_mode(&plan, self.verify_each);
-            rewrite(plan, &checks, memo)
-        };
         for cte in &mut recursive {
             for branch in [&mut cte.base, &mut cte.step] {
-                *branch = run(branch.take(), memo)?.0;
+                let next = branch.take();
+                *branch = if recursion::has_recursive_cte(&next) {
+                    self.rewrite_recursive_branches_ref(next, memo, rewrite)?.0
+                } else {
+                    let checks = RuleChecks::for_input_with_mode(&next, self.verify_each);
+                    rewrite(next, &checks, memo)?.0
+                };
             }
         }
-        let (body, outcome) = run(body, memo)?;
+        let checks = RuleChecks::for_input_with_mode(&body, self.verify_each);
+        let (body, outcome) = rewrite(body, &checks, memo)?;
         let plan = recursion::attach(body, recursive);
         let id = memo.intern(&plan);
         Ok((plan, id, outcome))
