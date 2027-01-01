@@ -24,7 +24,6 @@ use goose_vector::RowVector;
 use crate::error::ExecError;
 use crate::expr_compile::CompiledProgram;
 use crate::expr_compile::ExprCompiler;
-use crate::expr_eval::eval_expr;
 use crate::metrics::OperatorMetrics;
 
 /// One input morsel can feed many alternatives. Deliver each immediately so
@@ -95,7 +94,7 @@ impl ExpandOp {
                 Some(result) => result?,
                 None => set
                     .iter()
-                    .map(|e| eval_expr(e, &batch))
+                    .map(|e| ExprCompiler::eval_expr(e, &batch))
                     .collect::<Result<Vec<_>, _>>()?,
             };
             let out = RowVector::new_with_rows(self.schema.clone(), cols, batch.num_rows)

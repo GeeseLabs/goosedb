@@ -33,8 +33,6 @@ pub use derive::CteDeliveredMap;
 pub use derive::derive_delivered;
 pub use derive::derive_delivered_from_children;
 pub(crate) use derive::remap_cte_delivered;
-#[cfg(feature = "test-utils")]
-pub use derive::remap_delivered_by_position;
 pub use distribution::DeliveredDist;
 pub use distribution::PhysicalLayout;
 pub use enforcer::EnforceAction;

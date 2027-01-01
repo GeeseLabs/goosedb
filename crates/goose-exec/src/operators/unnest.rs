@@ -41,8 +41,6 @@ use goose_vector::Vector;
 use crate::error::ExecError;
 use crate::expr_compile::CompiledProgram;
 use crate::expr_compile::ExprCompiler;
-use crate::expr_eval::eval_expr_with_active;
-use crate::expr_eval::eval_filter;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
@@ -206,7 +204,9 @@ impl UnnestOp {
             None => self
                 .exprs
                 .iter()
-                .map(|expr| eval_expr_with_active(expr, &batch, batch.selection.as_ref()))
+                .map(|expr| {
+                    ExprCompiler::eval_expr_with_active(expr, &batch, batch.selection.as_ref())
+                })
                 .collect::<exn::Result<Vec<_>, ExecError>>()?,
         };
         let vectors = raw_vectors
@@ -276,7 +276,7 @@ impl UnnestOp {
                             .and_then(|p| p.try_eval_filter_trusted(&out, None))
                         {
                             Some(result) => result?,
-                            None => eval_filter(on, &out)?,
+                            None => ExprCompiler::eval_filter(on, &out)?,
                         };
                         if selected.active_count() == out.num_rows {
                             out
@@ -693,7 +693,7 @@ impl UnnestOp {
                             .and_then(|p| p.try_eval_filter_trusted(&out, None))
                         {
                             Some(result) => result?,
-                            None => eval_filter(on, &out)?,
+                            None => ExprCompiler::eval_filter(on, &out)?,
                         };
                         if selected.active_count() == out.num_rows {
                             out

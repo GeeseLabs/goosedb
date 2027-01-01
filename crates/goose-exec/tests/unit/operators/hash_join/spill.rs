@@ -855,8 +855,8 @@ fn grace_admits_matchers_before_buffering_and_meters_build_keys() {
 
 #[test]
 fn computed_join_keys_and_guarded_residual_survive_spill() {
-    use goose_exec::test_utils::expr_eval::eval_expr;
-    use goose_exec::test_utils::expr_eval::eval_filter;
+    use goose_exec::test_utils::expr_compile::eval_expr;
+    use goose_exec::test_utils::expr_compile::eval_filter;
     use goose_ir::BinaryOp;
     use goose_ir::binary;
     use goose_ir::col;

@@ -57,7 +57,7 @@ fn asof_cursor_adopts_evaluated_keys_at_the_live_byte_limit() {
 
 #[test]
 fn computed_asof_cursors_match_interpreted_predecessors() {
-    use goose_exec::test_utils::expr_eval::eval_expr;
+    use goose_exec::test_utils::expr_compile::eval_expr;
     use goose_ir::BinaryOp;
     use goose_ir::Field;
     use goose_ir::binary;

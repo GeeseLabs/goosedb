@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use goose_exec::test_utils::expr_eval::eval_expr;
+use goose_exec::test_utils::expr_compile::eval_expr;
 use goose_exec::test_utils::operators::expand::*;
 use goose_ir::DataType;
 use goose_ir::Field;

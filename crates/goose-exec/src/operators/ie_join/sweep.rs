@@ -28,7 +28,7 @@ use goose_vector::RowVector;
 use goose_vector::Vector;
 
 use crate::error::ExecError;
-use crate::expr_eval::eval_expr;
+use crate::expr_compile::ExprCompiler;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::operators::ie_join::plan::IeJoinPlan;
@@ -271,11 +271,11 @@ impl PreparedSide {
         };
         let mut equi_keys = Vec::with_capacity(equi_exprs.len());
         for e in equi_exprs {
-            equi_keys.push(eval_expr(e, &dense)?.to_flat());
+            equi_keys.push(ExprCompiler::eval_expr(e, &dense)?.to_flat());
         }
         let mut ineq_keys = Vec::with_capacity(ineq_exprs.len());
         for e in ineq_exprs {
-            ineq_keys.push(eval_expr(e, &dense)?.to_flat());
+            ineq_keys.push(ExprCompiler::eval_expr(e, &dense)?.to_flat());
         }
         let (bytes, charge) = charge_prepared_side(
             &dense,

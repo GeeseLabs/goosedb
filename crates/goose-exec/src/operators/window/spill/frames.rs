@@ -528,7 +528,7 @@ impl<'a> FrameState<'a> {
         local: usize,
     ) -> exn::Result<ScalarValue, ExecError> {
         if let Some(default) = self.expr.args.get(2) {
-            crate::expr_eval::eval_on_rows(default, payload, &[local as u32])
+            crate::expr_compile::ExprCompiler::eval_on_rows(default, payload, &[local as u32])
                 .map(|values| values.get_scalar(0))
         } else {
             Ok(self.null())

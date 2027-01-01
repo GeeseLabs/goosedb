@@ -1682,7 +1682,7 @@ mod topn_budget_tests {
         assert!(matches!(subset.column(0), Vector::Constant(_)));
         assert!(subset.column(0).shares_storage(&source));
         for out in [
-            goose_exec::test_utils::expr_eval::eval_expr(&expr, &batch),
+            goose_exec::test_utils::expr_compile::eval_expr(&expr, &batch),
             program.try_eval_one_trusted(&batch, None).unwrap(),
         ] {
             let out = out.unwrap();

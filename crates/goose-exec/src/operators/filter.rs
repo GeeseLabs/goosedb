@@ -24,7 +24,6 @@ use goose_vector::RowVector;
 use crate::error::ExecError;
 use crate::expr_compile::CompiledProgram;
 use crate::expr_compile::ExprCompiler;
-use crate::expr_eval::eval_filter_with_active;
 use crate::metrics::OperatorMetrics;
 
 pub struct FilterOp {
@@ -112,7 +111,7 @@ impl FilterOp {
         let combined =
             match compiled.and_then(|program| program.try_eval_filter_trusted(&batch, selection)) {
                 Some(result) => result?,
-                None => eval_filter_with_active(&self.predicate, &batch, selection)?,
+                None => ExprCompiler::eval_filter_with_active(&self.predicate, &batch, selection)?,
             };
         let active = combined.active_count();
         if active == 0 {

@@ -15,7 +15,10 @@
 mod arithmetic_tests {
     use std::sync::Arc;
 
-    use goose_exec::test_utils::expr_eval::*;
+    use goose_exec::test_utils::expr_compile::eval_expr;
+    use goose_exec::test_utils::expr_compile::eval_expr_with_active;
+    use goose_exec::test_utils::operators::hash_agg::filtered::adjusted_decimal_product;
+    use goose_exec::test_utils::operators::hash_agg::filtered::same_fixed_point_operand;
     use goose_function::FuncRegistry;
     use goose_ir::BinaryOp;
     use goose_ir::DataType;
@@ -231,7 +234,9 @@ mod arithmetic_tests {
 mod case_tests {
     use std::sync::Arc;
 
-    use goose_exec::test_utils::expr_eval::*;
+    use goose_exec::test_utils::expr_compile::eval_expr;
+    use goose_exec::test_utils::expr_compile::eval_expr_with_active;
+    use goose_exec::test_utils::expr_compile::eval_filter;
     use goose_ir::BinaryOp;
     use goose_ir::DataType;
     use goose_ir::Expr;

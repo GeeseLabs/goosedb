@@ -38,7 +38,6 @@ use crate::config::FastPathSwitches;
 use crate::error::ExecError;
 use crate::expr_compile::CompiledProgram;
 use crate::expr_compile::ExprCompiler;
-use crate::expr_eval::eval_expr;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
 use crate::operators::exchange::partition_batch;
@@ -438,7 +437,7 @@ impl HashAggExec {
         }
         self.group_exprs
             .iter()
-            .map(|g| eval_expr(g, batch))
+            .map(|g| ExprCompiler::eval_expr(g, batch))
             .collect()
     }
 

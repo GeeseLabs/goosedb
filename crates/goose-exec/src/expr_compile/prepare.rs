@@ -704,7 +704,7 @@ pub(crate) fn collect_bound_slots(
     Ok(())
 }
 
-/// Matches native physical columns and `expr_eval`'s physical narrow-decimal widening
+/// Matches native physical columns and `ExprCompiler`'s physical narrow-decimal widening
 /// (`Flat(Int64)`, `Constant(Int64)`, or `Dictionary` backed directly by `Flat(Int64)`), enforcing
 /// decimal coefficient precision bounds on both native and narrow storage so out-of-range inputs
 /// cannot invalidate infallibility proofs.

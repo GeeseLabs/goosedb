@@ -1272,7 +1272,9 @@ fn offset_values(
         let fallback = if misses.is_empty() {
             None
         } else {
-            Some(crate::expr_eval::eval_on_rows(default, batch, &misses)?)
+            Some(crate::expr_compile::ExprCompiler::eval_on_rows(
+                default, batch, &misses,
+            )?)
         };
         let mut missed = 0;
         // Gather runs of hits directly into the final column. Defaults are still

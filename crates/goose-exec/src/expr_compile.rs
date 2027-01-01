@@ -15,6 +15,7 @@
 //! Schema-checked expression compilation front-end (`prepare`, `dag`, `matchers`) backed by the
 //! unified 64-lane `LaneProgram` evaluator.
 
+pub(crate) mod cache;
 pub(crate) mod dag;
 pub(crate) mod matchers;
 pub(crate) mod prepare;
@@ -22,6 +23,10 @@ pub(crate) mod prepare;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+pub(crate) use cache::CompiledKeys;
+pub(crate) use cache::KeyPrograms;
+pub(crate) use cache::PreparedFilter;
+pub(crate) use cache::PreparedValue;
 use dag::CompileOptions;
 use dag::DagBlock;
 use goose_ir::DataType;
@@ -492,5 +497,90 @@ impl ExprCompiler {
         let program = Self::compile_arc(std::slice::from_ref(predicate), schema, hints)?;
         program.checked_filter()?;
         Ok(program)
+    }
+
+    fn eval_trivial(expr: &Expr, batch: &RowVector) -> Option<exn::Result<Vector, ExecError>> {
+        match expr {
+            Expr::Column {
+                id,
+                qualifier,
+                name,
+                ..
+            } => {
+                let Some(idx) = batch.schema.resolve_column(*id, qualifier.as_deref(), name) else {
+                    return Some(Err(exn::Exn::new(ExecError::invalid_sql(format!(
+                        "Column '{name}' not found in batch schema {}",
+                        batch.schema
+                    )))));
+                };
+                Some(widen_column(
+                    &batch.columns[idx],
+                    &batch.schema.field(idx).data_type,
+                ))
+            }
+            Expr::Literal(sv) => Some(literal_vector(sv, batch.num_rows)),
+            _ => None,
+        }
+    }
+
+    /// Evaluates a single expression directly into a `Vector` through a compiled `LaneProgram`,
+    /// with O(1) fast paths for bare columns and literals.
+    pub fn eval_expr(expr: &Expr, batch: &RowVector) -> exn::Result<Vector, ExecError> {
+        Self::eval_expr_with_active(expr, batch, batch.selection.as_ref())
+    }
+
+    /// Evaluates a single expression into a `Vector` while propagating an optional active-row
+    /// [`SelectivityVector`].
+    pub(crate) fn eval_expr_with_active(
+        expr: &Expr,
+        batch: &RowVector,
+        active: Option<&SelectivityVector>,
+    ) -> exn::Result<Vector, ExecError> {
+        if let Some(result) = Self::eval_trivial(expr, batch) {
+            return result;
+        }
+        let program = Self::compile_one_untrusted_decimals(expr, Arc::clone(&batch.schema))?;
+        program.eval_one_checked_active(batch, active)
+    }
+
+    /// Evaluates a single expression on a subset of row indices through a compiled `LaneProgram`.
+    pub(crate) fn eval_on_rows(
+        expr: &Expr,
+        batch: &RowVector,
+        rows: &[u32],
+    ) -> exn::Result<Vector, ExecError> {
+        if rows.len() == batch.num_rows {
+            return Self::eval_expr(expr, batch);
+        }
+        match expr {
+            Expr::Literal(sv) => literal_vector(sv, rows.len()),
+            Expr::Column { .. } => Self::eval_expr(expr, batch)?
+                .gather_with_indices(rows)
+                .map_err(ExecError::from_vector),
+            _ => {
+                let program =
+                    Self::compile_one_untrusted_decimals(expr, Arc::clone(&batch.schema))?;
+                program.eval_one_on_rows_checked(batch, rows)
+            }
+        }
+    }
+
+    /// Evaluates a predicate directly into a [`SelectivityVector`] through a compiled
+    /// `LaneFilterEval`.
+    pub(crate) fn eval_filter(
+        expr: &Expr,
+        batch: &RowVector,
+    ) -> exn::Result<SelectivityVector, ExecError> {
+        Self::eval_filter_with_active(expr, batch, batch.selection.as_ref())
+    }
+
+    /// Evaluates a predicate while propagating an optional active-row [`SelectivityVector`].
+    pub(crate) fn eval_filter_with_active(
+        expr: &Expr,
+        batch: &RowVector,
+        active: Option<&SelectivityVector>,
+    ) -> exn::Result<SelectivityVector, ExecError> {
+        let program = Self::compile_filter_untrusted_decimals(expr, Arc::clone(&batch.schema))?;
+        program.eval_filter_checked_active(batch, active)
     }
 }

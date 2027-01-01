@@ -36,7 +36,6 @@ pub(crate) mod exec {
     use crate::error::ExecError;
     use crate::expr_compile::CompiledProgram;
     use crate::expr_compile::ExprCompiler;
-    use crate::expr_eval::eval_filter;
     use crate::memory_pool::MemoryPool;
     use crate::memory_pool::MemoryReservation;
     use crate::memory_pool::SharedSlabs;
@@ -123,7 +122,7 @@ pub(crate) mod exec {
                 .and_then(|program| program.try_eval_filter_trusted(&pairs, None))
             {
                 Some(result) => result,
-                None => eval_filter(self.predicate, &pairs),
+                None => ExprCompiler::eval_filter(self.predicate, &pairs),
             }
         }
     }

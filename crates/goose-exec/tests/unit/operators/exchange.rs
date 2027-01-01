@@ -78,7 +78,7 @@ fn borrowed_keys_admit_literals_in_evaluation_order() {
     }
     let _scope = pool.enter_eval_memory_scope();
     assert_eq!(
-        goose_exec::test_utils::expr_eval::eval_expr(&literal, &batch)
+        goose_exec::test_utils::expr_compile::eval_expr(&literal, &batch)
             .unwrap_err()
             .code,
         ErrorCode::MemoryLimitExceeded
@@ -341,7 +341,7 @@ fn interpreter_try_recovery_and_cache_refusal_are_bounded() {
     let pool = goose_exec::memory_pool::MemoryPool::new(256);
     let scope = pool.enter_eval_memory_scope();
     for result in [
-        goose_exec::test_utils::expr_eval::eval_expr(&expr, &batch),
+        goose_exec::test_utils::expr_compile::eval_expr(&expr, &batch),
         goose_exec::test_utils::operators::exchange::PreparedValue::default()
             .eval(&expr, &batch, None),
     ] {
@@ -617,7 +617,7 @@ fn aliased_null_conjunction_short_circuits_consistently() {
     )
     .unwrap();
     let pred = col("p").and(binary(lit(8_i64), BinaryOp::IntDiv, col("d")).gt(lit(0_i64)));
-    let expected = goose_exec::test_utils::expr_eval::eval_filter(&pred, &batch).unwrap();
+    let expected = goose_exec::test_utils::expr_compile::eval_filter(&pred, &batch).unwrap();
     assert!(expected.is_empty_selection());
     let actual = goose_exec::test_utils::operators::exchange::PreparedFilter::default()
         .eval(&pred, &batch)

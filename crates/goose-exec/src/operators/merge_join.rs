@@ -33,7 +33,7 @@ use goose_vector::MutableBitmap;
 use goose_vector::RowVector;
 
 use crate::error::ExecError;
-use crate::expr_eval::eval_expr;
+use crate::expr_compile::KeyPrograms;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
@@ -139,16 +139,24 @@ struct BatchWithKeys {
 }
 
 impl BatchWithKeys {
-    fn from_batch(batch: RowVector, key_exprs: &[Expr]) -> exn::Result<Self, ExecError> {
+    fn from_batch(
+        batch: RowVector,
+        key_exprs: &[Expr],
+        key_programs: &mut Option<KeyPrograms>,
+        pool: Option<&Arc<MemoryPool>>,
+    ) -> exn::Result<Self, ExecError> {
         let dense = if batch.selection.is_some() {
             batch.compact()
         } else {
             batch
         };
-        let mut keys = Vec::with_capacity(key_exprs.len());
-        for e in key_exprs {
-            keys.push(eval_expr(e, &dense)?.to_flat());
-        }
+        let programs = key_programs
+            .get_or_insert_with(|| KeyPrograms::new(key_exprs, &dense.schema).with_pool(pool));
+        let keys = programs
+            .eval(key_exprs, &dense)?
+            .into_iter()
+            .map(|v| v.to_flat())
+            .collect();
         Ok(Self { batch: dense, keys })
     }
 }
@@ -157,6 +165,7 @@ impl BatchWithKeys {
 struct MergeCursor {
     stream: BatchStream,
     key_exprs: Vec<Expr>,
+    key_programs: Option<KeyPrograms>,
     current: Option<BatchWithKeys>,
     pos: usize,
     exhausted: bool,
@@ -175,6 +184,7 @@ impl MergeCursor {
         Self {
             stream,
             key_exprs,
+            key_programs: None,
             current: None,
             pos: 0,
             exhausted: false,
@@ -209,7 +219,12 @@ impl MergeCursor {
                     self.metrics.add_batches_in(1);
                     self.metrics.add_rows_in(b.active_rows() as u64);
                     self.charge = Some(charge);
-                    let bwk = BatchWithKeys::from_batch(b, &self.key_exprs)?;
+                    let bwk = BatchWithKeys::from_batch(
+                        b,
+                        &self.key_exprs,
+                        &mut self.key_programs,
+                        self.pool.as_ref(),
+                    )?;
                     if bwk.batch.num_rows > 0 {
                         self.current = Some(bwk);
                         self.pos = 0;

@@ -449,7 +449,8 @@ mod merge_budget_tests {
                 vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
             )
             .unwrap();
-            let key = goose_exec::test_utils::expr_eval::eval_expr(&keys[0].expr, &batch).unwrap();
+            let key =
+                goose_exec::test_utils::expr_compile::eval_expr(&keys[0].expr, &batch).unwrap();
             expected.extend(
                 values
                     .into_iter()

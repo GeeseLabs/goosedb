@@ -106,21 +106,6 @@ impl BufWriter {
             write(self, item);
         }
     }
-
-    #[cfg(feature = "test-utils")]
-    pub fn opt_str(&mut self, s: Option<&str>) {
-        self.write_opt(s, Self::str);
-    }
-
-    #[cfg(feature = "test-utils")]
-    pub fn opt_u32(&mut self, v: Option<u32>) {
-        self.write_opt(v, Self::u32);
-    }
-
-    #[cfg(feature = "test-utils")]
-    pub fn opt_u64(&mut self, v: Option<u64>) {
-        self.write_opt(v, Self::u64);
-    }
 }
 
 impl Default for BufWriter {
@@ -266,21 +251,6 @@ impl<'a> BufReader<'a> {
     pub fn bytes(&mut self) -> exn::Result<Vec<u8>, ExecError> {
         let len = self.u32()? as usize;
         Ok(self.take(len)?.to_vec())
-    }
-
-    #[cfg(feature = "test-utils")]
-    pub fn opt_str(&mut self) -> exn::Result<Option<String>, ExecError> {
-        self.read_opt(Self::str)
-    }
-
-    #[cfg(feature = "test-utils")]
-    pub fn opt_u32(&mut self) -> exn::Result<Option<u32>, ExecError> {
-        self.read_opt(Self::u32)
-    }
-
-    #[cfg(feature = "test-utils")]
-    pub fn opt_u64(&mut self) -> exn::Result<Option<u64>, ExecError> {
-        self.read_opt(Self::u64)
     }
 }
 

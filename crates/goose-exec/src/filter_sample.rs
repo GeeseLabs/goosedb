@@ -35,7 +35,7 @@ use goose_ir::transform_expr_up_infallible;
 use goose_vector::IoMorsel;
 use goose_vector::TableSource;
 
-use crate::expr_eval::eval_filter;
+use crate::expr_compile::PreparedFilter;
 
 /// Reads at most this many rows per measurement.
 pub const MAX_SAMPLE_ROWS: usize = 65_536;
@@ -135,6 +135,7 @@ pub fn sample_filter_selectivity(source: &dyn TableSource, terms: &[Expr]) -> Op
         });
     }
     let predicate = goose_ir::combine_conjunction(terms.to_vec())?;
+    let prepared_filter = PreparedFilter::default();
     let (mut sampled_rows, mut sampled_bytes, mut matched_rows) = (0_u64, 0_u64, 0_u64);
     for range in evenly_spaced(&ranges, SAMPLE_RANGES) {
         if sampled_rows as usize + range.estimated_rows() > MAX_SAMPLE_ROWS && sampled_rows > 0 {
@@ -146,7 +147,10 @@ pub fn sample_filter_selectivity(source: &dyn TableSource, terms: &[Expr]) -> Op
         sampled_bytes += range.planned_scan_bytes().unwrap_or(0);
         for batch in source.read_morsel(range, SAMPLE_BATCH_ROWS).ok()? {
             let batch = batch.compact();
-            matched_rows += eval_filter(&predicate, &batch).ok()?.active_count() as u64;
+            matched_rows += prepared_filter
+                .eval(&predicate, &batch)
+                .ok()?
+                .active_count() as u64;
         }
     }
     if sampled_rows == 0 {

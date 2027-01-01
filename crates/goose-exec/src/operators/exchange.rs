@@ -23,11 +23,11 @@ use goose_vector::RowVector;
 use goose_vector::Vector;
 
 use crate::error::ExecError;
-pub(crate) use crate::expr_eval::CompiledKeys;
-pub(crate) use crate::expr_eval::KeyPrograms;
-pub(crate) use crate::expr_eval::PreparedFilter;
-pub(crate) use crate::expr_eval::PreparedValue;
-use crate::expr_eval::eval_expr;
+pub(crate) use crate::expr_compile::CompiledKeys;
+use crate::expr_compile::ExprCompiler;
+pub(crate) use crate::expr_compile::KeyPrograms;
+pub(crate) use crate::expr_compile::PreparedFilter;
+pub(crate) use crate::expr_compile::PreparedValue;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::spill_arbiter::CheckCancelled;
@@ -255,7 +255,7 @@ pub(crate) fn scatter(
             let scope = pool.and_then(MemoryPool::enter_eval_memory_scope);
             let column = match compiled {
                 Some(c) => c.keys[idx].eval(expr, batch, batch.selection.as_ref())?,
-                None => eval_expr(expr, batch)?,
+                None => ExprCompiler::eval_expr(expr, batch)?,
             };
             let gathered;
             let column = if let Some(rows) = &selected {
