@@ -6612,62 +6612,50 @@ WHERE i_manufact_id BETWEEN 738 AND 738+40
 ORDER BY i_product_name
 LIMIT 100
 ---- physical plan, workers=1
-WithCtesExec
-├─ SharedCteExec 1:
-│  └─ MorselScanExec: item projection=[i_manufact, i_product_name], filters=[(i_manufact_id BETWEEN 738 AND 778)]
-└─ Body:
-   └─ TopNExec: fetch=100, [i_product_name ASC NULLS LAST]
-      └─ HashAggExec (Single): keys=[i_product_name], aggs=[]
-         └─ ProjectExec
-            └─ FilterExec
-               └─ HashJoinExec (Left): on=[i_manufact = __subquery_3], pruned_cols=(1+2), build=right
-                  ├─ CteRefExec 1
-                  └─ ProjectExec
-                     └─ HashAggExec (Single): keys=[i_manufact], aggs=[COUNT(*)]
-                        └─ FilterExec
-                           └─ MorselScanExec: item projection=[i_category, i_manufact, i_size, i_color, i_units], filters=[(i_category >= 'Men'), (i_category <= 'Women'), ((((((i_category = 'Women') AND ((((((i_color IN ('brown', 'honeydew')) AND (i_units IN ('Bunch', 'Ton'))) OR ((i_color IN ('cyan', 'papaya')) AND (i_units IN ('Cup', 'Dram')))) AND (i_size IN ('N/A', 'small'))) OR (((i_color IN ('khaki', 'powder')) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Ounce', 'Oz')))) OR (((i_color IN ('midnight', 'snow')) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Gross', 'Pallet'))))) OR ((((i_category = 'Men') AND (i_color IN ('cornflower', 'light'))) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Box', 'Pound')))) OR ((((i_category = 'Men') AND (i_color IN ('deep', 'floral'))) AND (i_size IN ('large', 'petite'))) AND (i_units IN ('Dozen', 'N/A')))) OR ((((i_category = 'Men') AND (i_color IN ('forest', 'ghost'))) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Bundle', 'Lb')))) OR ((((i_category = 'Men') AND (i_color IN ('frosted', 'orange'))) AND (i_size IN ('large', 'petite'))) AND (i_units IN ('Each', 'Tbl'))))]
+TopNExec: fetch=100, [i_product_name ASC NULLS LAST]
+└─ HashAggExec (Single): keys=[i_product_name], aggs=[]
+   └─ ProjectExec
+      └─ FilterExec
+         └─ HashJoinExec (Left): on=[i_manufact = __subquery_3], pruned_cols=(1+2), build=right
+            ├─ MorselScanExec: item projection=[i_manufact, i_product_name], filters=[(i_manufact_id BETWEEN 738 AND 778)]
+            └─ ProjectExec
+               └─ HashAggExec (Single): keys=[i_manufact], aggs=[COUNT(*)]
+                  └─ FilterExec
+                     └─ MorselScanExec: item projection=[i_category, i_manufact, i_size, i_color, i_units], filters=[(i_category >= 'Men'), (i_category <= 'Women'), ((((((i_category = 'Women') AND ((((((i_color IN ('brown', 'honeydew')) AND (i_units IN ('Bunch', 'Ton'))) OR ((i_color IN ('cyan', 'papaya')) AND (i_units IN ('Cup', 'Dram')))) AND (i_size IN ('N/A', 'small'))) OR (((i_color IN ('khaki', 'powder')) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Ounce', 'Oz')))) OR (((i_color IN ('midnight', 'snow')) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Gross', 'Pallet'))))) OR ((((i_category = 'Men') AND (i_color IN ('cornflower', 'light'))) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Box', 'Pound')))) OR ((((i_category = 'Men') AND (i_color IN ('deep', 'floral'))) AND (i_size IN ('large', 'petite'))) AND (i_units IN ('Dozen', 'N/A')))) OR ((((i_category = 'Men') AND (i_color IN ('forest', 'ghost'))) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Bundle', 'Lb')))) OR ((((i_category = 'Men') AND (i_color IN ('frosted', 'orange'))) AND (i_size IN ('large', 'petite'))) AND (i_units IN ('Each', 'Tbl'))))]
 ---- physical plan, workers=4
-WithCtesExec
-├─ SharedCteExec 1:
-│  └─ MorselScanExec: item projection=[i_manufact, i_product_name], filters=[(i_manufact_id BETWEEN 738 AND 778)]
-└─ Body:
-   └─ TopNExec: fetch=100, [i_product_name ASC NULLS LAST]
-      └─ ShuffleExchangeExec: Single
-         └─ HashAggExec (Final): keys=[i_product_name], aggs=[]
-            └─ ShuffleExchangeExec: Hash([i_product_name], 4)
-               └─ HashAggExec (Partial): keys=[i_product_name], aggs=[]
-                  └─ ProjectExec
-                     └─ FilterExec
-                        └─ HashJoinExec (Left): on=[i_manufact = __subquery_3], pruned_cols=(1+2), build=right
-                           ├─ ShuffleExchangeExec: Hash([i_manufact], 4)
-                           │  └─ CteRefExec 1
-                           └─ ProjectExec
-                              └─ HashAggExec (Final): keys=[i_manufact], aggs=[COUNT(*)]
-                                 └─ ShuffleExchangeExec: Hash([i_manufact], 4)
-                                    └─ HashAggExec (Partial): keys=[i_manufact], aggs=[COUNT(*)]
-                                       └─ FilterExec
-                                          └─ MorselScanExec: item projection=[i_category, i_manufact, i_size, i_color, i_units], filters=[(i_category >= 'Men'), (i_category <= 'Women'), ((((((i_category = 'Women') AND ((((((i_color IN ('brown', 'honeydew')) AND (i_units IN ('Bunch', 'Ton'))) OR ((i_color IN ('cyan', 'papaya')) AND (i_units IN ('Cup', 'Dram')))) AND (i_size IN ('N/A', 'small'))) OR (((i_color IN ('khaki', 'powder')) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Ounce', 'Oz')))) OR (((i_color IN ('midnight', 'snow')) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Gross', 'Pallet'))))) OR ((((i_category = 'Men') AND (i_color IN ('cornflower', 'light'))) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Box', 'Pound')))) OR ((((i_category = 'Men') AND (i_color IN ('deep', 'floral'))) AND (i_size IN ('large', 'petite'))) AND (i_units IN ('Dozen', 'N/A')))) OR ((((i_category = 'Men') AND (i_color IN ('forest', 'ghost'))) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Bundle', 'Lb')))) OR ((((i_category = 'Men') AND (i_color IN ('frosted', 'orange'))) AND (i_size IN ('large', 'petite'))) AND (i_units IN ('Each', 'Tbl'))))]
+TopNExec: fetch=100, [i_product_name ASC NULLS LAST]
+└─ ShuffleExchangeExec: Single
+   └─ HashAggExec (Final): keys=[i_product_name], aggs=[]
+      └─ ShuffleExchangeExec: Hash([i_product_name], 4)
+         └─ HashAggExec (Partial): keys=[i_product_name], aggs=[]
+            └─ ProjectExec
+               └─ FilterExec
+                  └─ HashJoinExec (Left): on=[i_manufact = __subquery_3], pruned_cols=(1+2), build=right
+                     ├─ ShuffleExchangeExec: Hash([i_manufact], 4)
+                     │  └─ MorselScanExec: item projection=[i_manufact, i_product_name], filters=[(i_manufact_id BETWEEN 738 AND 778)]
+                     └─ ProjectExec
+                        └─ HashAggExec (Final): keys=[i_manufact], aggs=[COUNT(*)]
+                           └─ ShuffleExchangeExec: Hash([i_manufact], 4)
+                              └─ HashAggExec (Partial): keys=[i_manufact], aggs=[COUNT(*)]
+                                 └─ FilterExec
+                                    └─ MorselScanExec: item projection=[i_category, i_manufact, i_size, i_color, i_units], filters=[(i_category >= 'Men'), (i_category <= 'Women'), ((((((i_category = 'Women') AND ((((((i_color IN ('brown', 'honeydew')) AND (i_units IN ('Bunch', 'Ton'))) OR ((i_color IN ('cyan', 'papaya')) AND (i_units IN ('Cup', 'Dram')))) AND (i_size IN ('N/A', 'small'))) OR (((i_color IN ('khaki', 'powder')) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Ounce', 'Oz')))) OR (((i_color IN ('midnight', 'snow')) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Gross', 'Pallet'))))) OR ((((i_category = 'Men') AND (i_color IN ('cornflower', 'light'))) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Box', 'Pound')))) OR ((((i_category = 'Men') AND (i_color IN ('deep', 'floral'))) AND (i_size IN ('large', 'petite'))) AND (i_units IN ('Dozen', 'N/A')))) OR ((((i_category = 'Men') AND (i_color IN ('forest', 'ghost'))) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Bundle', 'Lb')))) OR ((((i_category = 'Men') AND (i_color IN ('frosted', 'orange'))) AND (i_size IN ('large', 'petite'))) AND (i_units IN ('Each', 'Tbl'))))]
 ---- physical plan, workers=16
-WithCtesExec
-├─ SharedCteExec 1:
-│  └─ MorselScanExec: item projection=[i_manufact, i_product_name], filters=[(i_manufact_id BETWEEN 738 AND 778)]
-└─ Body:
-   └─ TopNExec: fetch=100, [i_product_name ASC NULLS LAST]
-      └─ ShuffleExchangeExec: Single
-         └─ HashAggExec (Final): keys=[i_product_name], aggs=[]
-            └─ ShuffleExchangeExec: Hash([i_product_name], 16)
-               └─ HashAggExec (Partial): keys=[i_product_name], aggs=[]
-                  └─ ProjectExec
-                     └─ FilterExec
-                        └─ HashJoinExec (Left): on=[i_manufact = __subquery_3], pruned_cols=(1+2), build=right
-                           ├─ ShuffleExchangeExec: Hash([i_manufact], 16)
-                           │  └─ CteRefExec 1
-                           └─ ProjectExec
-                              └─ HashAggExec (Final): keys=[i_manufact], aggs=[COUNT(*)]
-                                 └─ ShuffleExchangeExec: Hash([i_manufact], 16)
-                                    └─ HashAggExec (Partial): keys=[i_manufact], aggs=[COUNT(*)]
-                                       └─ FilterExec
-                                          └─ MorselScanExec: item projection=[i_category, i_manufact, i_size, i_color, i_units], filters=[(i_category >= 'Men'), (i_category <= 'Women'), ((((((i_category = 'Women') AND ((((((i_color IN ('brown', 'honeydew')) AND (i_units IN ('Bunch', 'Ton'))) OR ((i_color IN ('cyan', 'papaya')) AND (i_units IN ('Cup', 'Dram')))) AND (i_size IN ('N/A', 'small'))) OR (((i_color IN ('khaki', 'powder')) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Ounce', 'Oz')))) OR (((i_color IN ('midnight', 'snow')) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Gross', 'Pallet'))))) OR ((((i_category = 'Men') AND (i_color IN ('cornflower', 'light'))) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Box', 'Pound')))) OR ((((i_category = 'Men') AND (i_color IN ('deep', 'floral'))) AND (i_size IN ('large', 'petite'))) AND (i_units IN ('Dozen', 'N/A')))) OR ((((i_category = 'Men') AND (i_color IN ('forest', 'ghost'))) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Bundle', 'Lb')))) OR ((((i_category = 'Men') AND (i_color IN ('frosted', 'orange'))) AND (i_size IN ('large', 'petite'))) AND (i_units IN ('Each', 'Tbl'))))]
+TopNExec: fetch=100, [i_product_name ASC NULLS LAST]
+└─ ShuffleExchangeExec: Single
+   └─ HashAggExec (Final): keys=[i_product_name], aggs=[]
+      └─ ShuffleExchangeExec: Hash([i_product_name], 16)
+         └─ HashAggExec (Partial): keys=[i_product_name], aggs=[]
+            └─ ProjectExec
+               └─ FilterExec
+                  └─ HashJoinExec (Left): on=[i_manufact = __subquery_3], pruned_cols=(1+2), build=right
+                     ├─ ShuffleExchangeExec: Hash([i_manufact], 16)
+                     │  └─ MorselScanExec: item projection=[i_manufact, i_product_name], filters=[(i_manufact_id BETWEEN 738 AND 778)]
+                     └─ ProjectExec
+                        └─ HashAggExec (Final): keys=[i_manufact], aggs=[COUNT(*)]
+                           └─ ShuffleExchangeExec: Hash([i_manufact], 16)
+                              └─ HashAggExec (Partial): keys=[i_manufact], aggs=[COUNT(*)]
+                                 └─ FilterExec
+                                    └─ MorselScanExec: item projection=[i_category, i_manufact, i_size, i_color, i_units], filters=[(i_category >= 'Men'), (i_category <= 'Women'), ((((((i_category = 'Women') AND ((((((i_color IN ('brown', 'honeydew')) AND (i_units IN ('Bunch', 'Ton'))) OR ((i_color IN ('cyan', 'papaya')) AND (i_units IN ('Cup', 'Dram')))) AND (i_size IN ('N/A', 'small'))) OR (((i_color IN ('khaki', 'powder')) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Ounce', 'Oz')))) OR (((i_color IN ('midnight', 'snow')) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Gross', 'Pallet'))))) OR ((((i_category = 'Men') AND (i_color IN ('cornflower', 'light'))) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Box', 'Pound')))) OR ((((i_category = 'Men') AND (i_color IN ('deep', 'floral'))) AND (i_size IN ('large', 'petite'))) AND (i_units IN ('Dozen', 'N/A')))) OR ((((i_category = 'Men') AND (i_color IN ('forest', 'ghost'))) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Bundle', 'Lb')))) OR ((((i_category = 'Men') AND (i_color IN ('frosted', 'orange'))) AND (i_size IN ('large', 'petite'))) AND (i_units IN ('Each', 'Tbl'))))]
 
 == DS42
 SELECT dt.d_year,

@@ -112,7 +112,7 @@ fn contains_with_ctes(plan: &LogicalPlan) -> bool {
 /// Returns `true` when an uncorrelated `IN` subquery is a single-table grouped aggregate whose
 /// expressions are infallible except for potential `SUM` accumulation overflow, so bare `JOIN`
 /// inputs stay unwrapped for `GroupedMembership` fusion.
-fn is_plain_grouped_sum_in_subquery(mut plan: &LogicalPlan) -> bool {
+pub(crate) fn is_plain_grouped_sum_in_subquery(mut plan: &LogicalPlan) -> bool {
     while let LogicalPlan::Project { input, exprs, .. } = plan {
         if exprs.iter().any(|e| !e.is_infallible()) {
             return false;
