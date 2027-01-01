@@ -61,7 +61,7 @@ impl FunctionalDepSet {
 
     /// Record `determinant -> dependent`, normalizing order, merging identical determinants,
     /// stripping dependents already implied by an existing subset determinant, and respecting
-    /// [`MAX_FUNCTIONAL_DEPS`].
+    /// `MAX_FUNCTIONAL_DEPS`.
     pub fn insert(&mut self, mut determinant: Vec<usize>, mut dependent: Vec<usize>) {
         determinant.sort_unstable();
         determinant.dedup();
