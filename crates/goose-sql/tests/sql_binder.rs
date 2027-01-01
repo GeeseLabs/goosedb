@@ -831,8 +831,11 @@ fn test_bind_cte_explain_analyze() {
                    ORDER BY cnt DESC
                    LIMIT 10";
     let stmt = sql_to_plan(sql, &cat).unwrap();
-    let SqlStatement::Explain { plan, options, .. } = stmt else {
+    let SqlStatement::Explain { statement, options } = stmt else {
         panic!("Expected Explain")
+    };
+    let SqlStatement::Query(plan) = *statement else {
+        panic!("Expected Explain(Query)")
     };
     assert!(options.analyze);
     assert!(!options.verbose);
@@ -1618,18 +1621,14 @@ fn test_bind_copy_ctas_and_insert_etl_statements() {
     assert_eq!(input.schema().len(), 2);
 
     // EXPLAIN COPY works too
-    let SqlStatement::Explain {
-        sink: Some(_),
-        options,
-        ..
-    } = sql_to_plan(
+    let SqlStatement::Explain { statement, options } = sql_to_plan(
         "EXPLAIN ANALYZE COPY (SELECT c_custkey FROM customer) TO '/tmp/c.parquet'",
         &cat,
     )
-    .unwrap()
-    else {
+    .unwrap() else {
         panic!("Expected Explain(Sink)");
     };
+    assert!(matches!(*statement, SqlStatement::Sink { .. }));
     assert!(options.analyze);
 
     // 2. CTAS with LOCATION + WITH
@@ -2271,52 +2270,66 @@ fn copy_from_pushes_column_types_and_read_csv_supports_columns_option() {
     let TableFunctionSpec::File { options: opt0, .. } = &specs[0] else {
         panic!("expected File spec");
     };
-    assert!(opt0.contains(&("column_type_hint".into(), "zip=Utf8".into())));
-    assert!(opt0.contains(&("column_type_hint".into(), "amount=Decimal(18,4)".into())));
+    assert!(
+        opt0.column_type_hints
+            .contains(&("zip".into(), DataType::Utf8))
+    );
+    assert!(
+        opt0.column_type_hints
+            .contains(&("amount".into(), DataType::Decimal(18, 4)))
+    );
 
     let TableFunctionSpec::File { options: opt1, .. } = &specs[1] else {
         panic!("expected File spec");
     };
-    assert!(opt1.contains(&("column_type_pos".into(), "Utf8".into())));
-    assert!(opt1.contains(&("column_type_pos".into(), "Decimal(18,4)".into())));
+    assert!(opt1.column_type_positions.contains(&DataType::Utf8));
+    assert!(
+        opt1.column_type_positions
+            .contains(&DataType::Decimal(18, 4))
+    );
 
     let TableFunctionSpec::File { options: opt2, .. } = &specs[2] else {
         panic!("expected File spec");
     };
-    assert!(opt2.contains(&("column_type".into(), "zip=Utf8".into())));
-    assert!(opt2.contains(&("column_type".into(), "amount=Decimal(18,4)".into())));
+    assert!(opt2.column_types.contains(&("zip".into(), DataType::Utf8)));
+    assert!(
+        opt2.column_types
+            .contains(&("amount".into(), DataType::Decimal(18, 4)))
+    );
 
     let TableFunctionSpec::File { options: opt3, .. } = &specs[3] else {
         panic!("expected File spec");
     };
-    assert!(opt3.contains(&("column_type".into(), "zip=Utf8".into())));
+    assert!(opt3.column_types.contains(&("zip".into(), DataType::Utf8)));
 
     for idx in [4, 5] {
         let TableFunctionSpec::File { options, .. } = &specs[idx] else {
             panic!("expected File spec at {idx}");
         };
-        assert!(options.contains(&("column_type_hint".into(), "zip=Utf8".into())));
-        assert!(options.contains(&("column_type_hint".into(), "amount=Decimal(18,4)".into())));
+        assert!(
+            options
+                .column_type_hints
+                .contains(&("zip".into(), DataType::Utf8))
+        );
+        assert!(
+            options
+                .column_type_hints
+                .contains(&("amount".into(), DataType::Decimal(18, 4)))
+        );
     }
     let TableFunctionSpec::File { options: opt6, .. } = &specs[6] else {
         panic!("expected File spec");
     };
     assert_eq!(
-        *opt6,
-        vec![
-            ("column_type_pos".into(), "Decimal(18,4)".into()),
-            ("column_type_pos".into(), "Utf8".into()),
-        ]
+        opt6.column_type_positions,
+        vec![DataType::Decimal(18, 4), DataType::Utf8]
     );
     let TableFunctionSpec::File { options: opt7, .. } = &specs[7] else {
         panic!("expected File spec");
     };
     assert_eq!(
-        *opt7,
-        vec![
-            ("column_type_pos".into(), "Utf8".into()),
-            ("column_type_pos".into(), "Decimal(18,4)".into()),
-        ]
+        opt7.column_type_positions,
+        vec![DataType::Utf8, DataType::Decimal(18, 4)]
     );
     drop(specs);
 
@@ -2369,7 +2382,7 @@ fn copy_from_pushes_column_types_and_read_csv_supports_columns_option() {
             location,
             options,
             ..
-        }) if location == "./a.csv" && options.contains(&("delimiter".into(), "|".into()))
+        }) if location == "./a.csv" && options.delimiter == Some(b'|')
     ));
     drop(specs);
 

@@ -952,7 +952,7 @@ impl SqlBinder<'_> {
                     format: ScanFileFormat::Iceberg,
                     location: part.value.clone(),
                     time_travel: Some(time_travel),
-                    options: Vec::new(),
+                    options: Default::default(),
                 };
                 let resolved = self
                     .provider
@@ -1109,7 +1109,7 @@ impl SqlBinder<'_> {
                             format,
                             location: location.clone(),
                             time_travel: None,
-                            options: Vec::new(),
+                            options: Default::default(),
                         };
                         apply_insert_csv_hint(&mut spec, &hint);
                         if let Some(resolved) = self.provider.resolve_table_function(&spec)? {

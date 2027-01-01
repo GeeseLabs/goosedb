@@ -18,7 +18,14 @@
 
 use goose_ir::DataType;
 use goose_ir::Field;
+use goose_ir::LogicalPlan;
 use goose_ir::Schema;
+use goose_ir::SortExpr;
+use goose_ir::TableScanSpec;
+use goose_ir::col_ref;
+use goose_ir::combine_conjunction;
+use goose_ir::lit;
+use goose_ir::next_column_id;
 
 use crate::SqlError;
 use crate::binder::SqlBinder;
@@ -26,7 +33,6 @@ use crate::binder::SqlStatement;
 use crate::binder::declared_name;
 use crate::syntax::ast::Ident;
 use crate::syntax::ast::ShowStatement;
-use crate::syntax::ast::Statement;
 
 /// Catalog listed by an unqualified `SHOW TABLES` when no mount is selected.
 pub(crate) const MEMORY_CATALOG: &str = "memory";
@@ -248,40 +254,99 @@ fn show_schema(parts: &[Ident]) -> exn::Result<Option<String>, SqlError> {
     Ok(Some(names.join(".")))
 }
 
-fn literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
-
-fn filters(columns: &[(&str, Option<String>)]) -> String {
-    let predicates: Vec<String> = columns
-        .iter()
-        .filter_map(|(column, value)| Some(format!("{column} = {}", literal(value.as_ref()?))))
-        .collect();
-    if predicates.is_empty() {
-        String::new()
-    } else {
-        format!(" WHERE {}", predicates.join(" AND "))
-    }
-}
-
 impl SqlBinder<'_> {
-    fn show_sql(&self, show: ShowStatement) -> exn::Result<String, SqlError> {
-        Ok(match show {
-            ShowStatement::Catalogs => {
-                "SELECT catalog_name, catalog_type, read_only FROM system.catalogs \
-                 ORDER BY catalog_name"
-                    .to_owned()
-            }
+    fn bind_system_query(
+        &self,
+        table: &str,
+        predicates: &[(&str, Option<String>)],
+        projections: &[&str],
+        order_by: &[&str],
+    ) -> exn::Result<LogicalPlan, SqlError> {
+        let Some(base_schema) = self
+            .provider
+            .table_schema_checked(table)?
+            .or_else(|| system_table_schema(table))
+        else {
+            exn::bail!(SqlError::table_not_found(
+                self.provider.missing_table_message(table)
+            ));
+        };
+        let scan_schema = base_schema.with_global_ids();
+        fn field_in<'s>(schema: &'s Schema, col: &str) -> exn::Result<&'s Field, SqlError> {
+            schema.field_by_name(col).ok_or_else(|| {
+                SqlError::column_not_found(format!("Column '{col}' not found")).into()
+            })
+        }
+        let mut plan = LogicalPlan::TableScan(TableScanSpec::new(table, scan_schema.clone()));
+
+        let filter_exprs = predicates
+            .iter()
+            .filter_map(|(col, value)| Some((*col, value.as_ref()?)))
+            .map(|(col, value)| {
+                let field = field_in(&scan_schema, col)?;
+                Ok(col_ref(field).eq(lit(value.as_str())))
+            })
+            .collect::<exn::Result<Vec<_>, SqlError>>()?;
+        if let Some(predicate) = combine_conjunction(filter_exprs) {
+            plan = LogicalPlan::Filter {
+                input: Box::new(plan),
+                predicate,
+            };
+        }
+
+        let mut exprs = Vec::with_capacity(projections.len());
+        let mut out_fields = Vec::with_capacity(projections.len());
+        for &col in projections {
+            let field = field_in(&scan_schema, col)?;
+            exprs.push(col_ref(field));
+            out_fields.push(
+                Field::new(&field.name, field.data_type.clone(), field.nullable)
+                    .with_id(next_column_id()),
+            );
+        }
+        let out_schema = Schema::new(out_fields);
+        plan = LogicalPlan::Project {
+            input: Box::new(plan),
+            exprs,
+            schema: out_schema.clone(),
+        };
+
+        let sort_exprs = order_by
+            .iter()
+            .map(|&col| {
+                let field = field_in(&out_schema, col)?;
+                Ok(SortExpr {
+                    expr: col_ref(field),
+                    asc: true,
+                    nulls_first: false,
+                })
+            })
+            .collect::<exn::Result<Vec<_>, SqlError>>()?;
+        Ok(LogicalPlan::Sort {
+            input: Box::new(plan),
+            exprs: sort_exprs,
+        })
+    }
+
+    pub(crate) fn bind_show(&mut self, show: ShowStatement) -> exn::Result<SqlStatement, SqlError> {
+        let plan = match show {
+            ShowStatement::Catalogs => self.bind_system_query(
+                "system.catalogs",
+                &[],
+                &["catalog_name", "catalog_type", "read_only"],
+                &["catalog_name"],
+            )?,
             ShowStatement::Schemas { catalog } => {
                 let requested = catalog.as_ref().map(non_empty_ident).transpose()?;
                 let (catalog, _) =
                     self.provider
                         .resolve_show_scope(requested.as_deref(), None, false)?;
-                format!(
-                    "SELECT catalog_name, schema_name FROM system.schemas{} \
-                     ORDER BY catalog_name, schema_name",
-                    filters(&[("catalog_name", catalog)])
-                )
+                self.bind_system_query(
+                    "system.schemas",
+                    &[("catalog_name", catalog)],
+                    &["catalog_name", "schema_name"],
+                    &["catalog_name", "schema_name"],
+                )?
             }
             ShowStatement::Tables { catalog, schema } => {
                 let req_cat = catalog.as_ref().map(non_empty_ident).transpose()?;
@@ -291,11 +356,12 @@ impl SqlBinder<'_> {
                     req_ns.as_deref(),
                     true,
                 )?;
-                format!(
-                    "SELECT table_name, schema_name FROM system.tables{} \
-                     ORDER BY table_name, schema_name",
-                    filters(&[("catalog_name", catalog), ("schema_name", schema)])
-                )
+                self.bind_system_query(
+                    "system.tables",
+                    &[("catalog_name", catalog), ("schema_name", schema)],
+                    &["table_name", "schema_name"],
+                    &["table_name", "schema_name"],
+                )?
             }
             ShowStatement::Views { catalog, schema } => {
                 let req_cat = catalog.as_ref().map(non_empty_ident).transpose()?;
@@ -305,11 +371,12 @@ impl SqlBinder<'_> {
                     req_ns.as_deref(),
                     true,
                 )?;
-                format!(
-                    "SELECT view_name, schema_name FROM system.views{} \
-                     ORDER BY view_name, schema_name",
-                    filters(&[("catalog_name", catalog), ("schema_name", schema)])
-                )
+                self.bind_system_query(
+                    "system.views",
+                    &[("catalog_name", catalog), ("schema_name", schema)],
+                    &["view_name", "schema_name"],
+                    &["view_name", "schema_name"],
+                )?
             }
             ShowStatement::Properties(relation) => {
                 for part in &relation.0 {
@@ -323,36 +390,24 @@ impl SqlBinder<'_> {
                             .with_span(span)
                     );
                 };
-                format!(
-                    "SELECT key, value FROM system.table_properties{} ORDER BY key",
-                    filters(&[
+                self.bind_system_query(
+                    "system.table_properties",
+                    &[
                         ("catalog_name", Some(catalog)),
                         ("schema_name", Some(schema)),
                         ("table_name", Some(table)),
-                    ])
-                )
+                    ],
+                    &["key", "value"],
+                    &["key"],
+                )?
             }
-            ShowStatement::Settings => {
-                "SELECT name, value, default_value, locked, description FROM system.settings \
-                 ORDER BY name"
-                    .to_owned()
-            }
-        })
-    }
-
-    pub(crate) fn bind_show(&mut self, show: ShowStatement) -> exn::Result<SqlStatement, SqlError> {
-        let sql = self.show_sql(show)?;
-        let Statement::Query(query) = crate::syntax::parse(&sql)? else {
-            unreachable!("SHOW lowers to a query");
+            ShowStatement::Settings => self.bind_system_query(
+                "system.settings",
+                &[],
+                &["name", "value", "default_value", "locked", "description"],
+                &["name"],
+            )?,
         };
-        // Spans inside `query` point into the generated `SELECT ... FROM system.*` text,
-        // not the caller's `SHOW` statement.
-        let plan = self.bind_query(&query).map_err(|err| {
-            let mut stripped = (*err).clone();
-            stripped.span = None;
-            stripped.related_span = None;
-            err.raise(stripped)
-        })?;
         Ok(SqlStatement::Query(plan))
     }
 }

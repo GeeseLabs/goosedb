@@ -73,7 +73,7 @@ fn iceberg_at_selectors_bind_tables_and_read_iceberg() {
                 format: ScanFileFormat::Iceberg,
                 location: "./warehouse/orders".into(),
                 time_travel: Some(time_travel),
-                options: Vec::new(),
+                options: Default::default(),
             },
         };
         sql_to_plan(

@@ -222,7 +222,6 @@ impl SqlBinder<'_> {
             file_col: target.file_col,
             pos_col: target.pos_col,
             plan,
-            explain: None,
         })
     }
 
@@ -448,7 +447,6 @@ impl SqlBinder<'_> {
             pos_col: target.pos_col,
             row_id_col,
             plan,
-            explain: None,
         })
     }
 
@@ -930,7 +928,6 @@ impl SqlBinder<'_> {
             row_id_col,
             action_col,
             plan,
-            explain: None,
         })
     }
 

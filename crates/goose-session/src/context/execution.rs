@@ -196,11 +196,25 @@ impl SessionContext {
         &self,
         statement: SqlStatement,
     ) -> exn::Result<SqlStatement, DataFrameError> {
-        if let SqlStatement::DynamicPivot(pivot) = statement {
-            let values = self.pivot_values(pivot.discovery_plan())?;
-            pivot.resolve(values).map_err(DataFrameError::from_sql)
-        } else {
-            Ok(statement)
+        match statement {
+            SqlStatement::DynamicPivot(pivot) => {
+                let values = self.pivot_values(pivot.discovery_plan())?;
+                pivot.resolve(values).map_err(DataFrameError::from_sql)
+            }
+            SqlStatement::Explain { statement, options }
+                if matches!(statement.as_ref(), SqlStatement::DynamicPivot(_)) =>
+            {
+                let SqlStatement::DynamicPivot(pivot) = *statement else {
+                    unreachable!()
+                };
+                let values = self.pivot_values(pivot.discovery_plan())?;
+                let resolved = pivot.resolve(values).map_err(DataFrameError::from_sql)?;
+                Ok(SqlStatement::Explain {
+                    statement: Box::new(resolved),
+                    options,
+                })
+            }
+            other => Ok(other),
         }
     }
 
@@ -253,11 +267,8 @@ impl SessionContext {
     }
 
     pub fn runtime_statement(&self, mut statement: SqlStatement) -> SqlStatement {
-        match &mut statement {
-            SqlStatement::Sink { spec, .. }
-            | SqlStatement::Explain {
-                sink: Some(spec), ..
-            } if spec.format != goose_ir::SinkFormat::Memory => {
+        match statement.explain_target_mut().0 {
+            SqlStatement::Sink { spec, .. } if spec.format != goose_ir::SinkFormat::Memory => {
                 spec.options.write_origin = self.write_origin.clone();
                 if spec.options.idempotency_key().is_none()
                     && let Some(key) = self.commit_idempotency_key.as_deref()
@@ -589,7 +600,6 @@ impl SessionContext {
                 file_col,
                 pos_col,
                 plan,
-                explain,
             } => self.execute_dml(crate::context::DmlExecutionRequest {
                 kind: crate::context::DmlKind::Delete,
                 table,
@@ -597,7 +607,7 @@ impl SessionContext {
                 pos_col,
                 row_id_col: None,
                 plan,
-                explain,
+                explain: None,
             }),
             SqlStatement::Update {
                 table,
@@ -605,7 +615,6 @@ impl SessionContext {
                 pos_col,
                 row_id_col,
                 plan,
-                explain,
             } => self.execute_dml(crate::context::DmlExecutionRequest {
                 kind: crate::context::DmlKind::Update,
                 table,
@@ -613,7 +622,7 @@ impl SessionContext {
                 pos_col,
                 row_id_col: Some(row_id_col),
                 plan,
-                explain,
+                explain: None,
             }),
             SqlStatement::Merge {
                 table,
@@ -621,7 +630,6 @@ impl SessionContext {
                 pos_col,
                 row_id_col,
                 plan,
-                explain,
                 ..
             } => self.execute_dml(crate::context::DmlExecutionRequest {
                 kind: crate::context::DmlKind::Merge,
@@ -630,27 +638,93 @@ impl SessionContext {
                 pos_col,
                 row_id_col: Some(row_id_col),
                 plan,
-                explain,
+                explain: None,
             }),
-            SqlStatement::Explain {
-                plan,
-                sink,
-                options,
-            } => {
-                let sink = sink.map(|spec| *spec);
-                let result = if options.analyze {
-                    self.explain_analyze_with_trace(plan, sink, options.verbose, options.format)
-                } else {
-                    PlannedQuery {
-                        ctx: self,
-                        plan,
-                        sink,
-                    }
-                    .explain(options.verbose, options.format)
-                };
-                self.flush_pending_tables();
-                result.map(SqlOutput::Explain)
-            }
+            SqlStatement::Explain { statement, options } => match *statement {
+                SqlStatement::Query(plan) => {
+                    let result = if options.analyze {
+                        self.explain_analyze_with_trace(plan, None, options.verbose, options.format)
+                    } else {
+                        PlannedQuery {
+                            ctx: self,
+                            plan,
+                            sink: None,
+                        }
+                        .explain(options.verbose, options.format)
+                    };
+                    self.flush_pending_tables();
+                    result.map(SqlOutput::Explain)
+                }
+                SqlStatement::Sink { input, spec } => {
+                    let sink = Some(*spec);
+                    let result = if options.analyze {
+                        self.explain_analyze_with_trace(
+                            input,
+                            sink,
+                            options.verbose,
+                            options.format,
+                        )
+                    } else {
+                        PlannedQuery {
+                            ctx: self,
+                            plan: input,
+                            sink,
+                        }
+                        .explain(options.verbose, options.format)
+                    };
+                    self.flush_pending_tables();
+                    result.map(SqlOutput::Explain)
+                }
+                SqlStatement::Delete {
+                    table,
+                    file_col,
+                    pos_col,
+                    plan,
+                } => self.execute_dml(crate::context::DmlExecutionRequest {
+                    kind: crate::context::DmlKind::Delete,
+                    table,
+                    file_col,
+                    pos_col,
+                    row_id_col: None,
+                    plan,
+                    explain: Some(options),
+                }),
+                SqlStatement::Update {
+                    table,
+                    file_col,
+                    pos_col,
+                    row_id_col,
+                    plan,
+                } => self.execute_dml(crate::context::DmlExecutionRequest {
+                    kind: crate::context::DmlKind::Update,
+                    table,
+                    file_col,
+                    pos_col,
+                    row_id_col: Some(row_id_col),
+                    plan,
+                    explain: Some(options),
+                }),
+                SqlStatement::Merge {
+                    table,
+                    file_col,
+                    pos_col,
+                    row_id_col,
+                    plan,
+                    ..
+                } => self.execute_dml(crate::context::DmlExecutionRequest {
+                    kind: crate::context::DmlKind::Merge,
+                    table,
+                    file_col,
+                    pos_col,
+                    row_id_col: Some(row_id_col),
+                    plan,
+                    explain: Some(options),
+                }),
+                SqlStatement::DynamicPivot(_) => {
+                    unreachable!("dynamic pivot resolved during binding")
+                }
+                _ => unreachable!("EXPLAIN binder validates inner statement"),
+            },
             direct => self.execute_direct_ddl_or_metadata(direct, |_| None),
         }
     }

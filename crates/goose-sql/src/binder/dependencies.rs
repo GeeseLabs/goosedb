@@ -28,6 +28,7 @@ use crate::syntax::ast::CreateSource;
 use crate::syntax::ast::Distinct;
 use crate::syntax::ast::Exploratory;
 use crate::syntax::ast::Expr;
+use crate::syntax::ast::ExprKind;
 use crate::syntax::ast::FunctionArg;
 use crate::syntax::ast::FunctionArgExpr;
 use crate::syntax::ast::GroupByExpr;
@@ -48,6 +49,7 @@ use crate::syntax::ast::ShowStatement;
 use crate::syntax::ast::Statement;
 use crate::syntax::ast::TableFactor;
 use crate::syntax::ast::TableWithJoins;
+use crate::syntax::ast::Value;
 use crate::syntax::ast::WindowFrameBound;
 use crate::syntax::ast::WindowType;
 
@@ -97,14 +99,15 @@ struct SourceCollector<'a> {
     sources: Vec<StatementSource>,
     ctes: Vec<String>,
     dynamic_pivot: bool,
+    has_placeholder: bool,
     has_relation: &'a dyn Fn(&str) -> bool,
     rewrite: Option<RewriteState<'a>>,
 }
 
 /// Resolve CTE scopes without looking up any schemas, including in subqueries.
 pub fn statement_sources(sql: &str) -> exn::Result<StatementSources, SqlError> {
-    let statement = crate::syntax::parse(sql)?;
-    Ok(collect_sources(&statement, &|_| false))
+    let (statement, stmt_span) = crate::syntax::parse_spanned(sql)?;
+    Ok(collect_sources(&statement, stmt_span.end, &|_| false))
 }
 
 /// Expand deferred remote workspace views and qualify unqualified references using `default_db`
@@ -113,11 +116,12 @@ pub fn prepare_remote_sql(
     sql: &str,
     ctx: &RemoteRewriteContext<'_>,
 ) -> exn::Result<PreparedRemoteSql, SqlError> {
-    let statement = crate::syntax::parse(sql)?;
+    let (statement, stmt_span) = crate::syntax::parse_spanned(sql)?;
     let mut collector = SourceCollector {
         sources: Vec::new(),
         ctes: Vec::new(),
         dynamic_pivot: false,
+        has_placeholder: false,
         has_relation: &|_| false,
         rewrite: Some(RewriteState {
             ctx,
@@ -125,7 +129,7 @@ pub fn prepare_remote_sql(
             default_db_applied: true,
         }),
     };
-    collector.statement(&statement, sql);
+    collector.statement(&statement, stmt_span.end);
     let rw = collector.rewrite.expect("rewrite state installed");
     if rw.edits.is_empty() {
         return Ok(PreparedRemoteSql {
@@ -157,25 +161,10 @@ fn quote_dotted_ident(dotted: &str) -> String {
         .join(".")
 }
 
-/// Byte offset just past the last token of a parsed statement. Text appended
-/// here precedes trailing semicolons and cannot fall inside a trailing comment.
-fn statement_end(sql: &str) -> usize {
-    goose_parser::lex(sql)
-        .ok()
-        .and_then(|tokens| {
-            tokens
-                .iter()
-                .rev()
-                .find(|token| token.kind != goose_parser::Kind::Trivia && token.text != ";")
-                .map(|token| token.span.end)
-        })
-        .unwrap_or(sql.len())
-}
-
 impl StatementSources {
     /// Resolve unqualified query dependencies against declared names, without a schema lookup.
     pub fn for_view(sql: &str, has_relation: impl Fn(&str) -> bool) -> exn::Result<Self, SqlError> {
-        let statement = crate::syntax::parse(sql)?;
+        let (statement, stmt_span) = crate::syntax::parse_spanned(sql)?;
         match &statement {
             Statement::Query(_) | Statement::Exploratory(_) => {}
             Statement::Sample(_) => {
@@ -185,7 +174,7 @@ impl StatementSources {
                 "Workspace views require a single read-only query"
             )),
         }
-        let result = collect_sources(&statement, &has_relation);
+        let result = collect_sources(&statement, stmt_span.end, &has_relation);
         if result.dynamic_pivot {
             exn::bail!(SqlError::invalid_sql(
                 "Workspace views require a literal PIVOT value list"
@@ -204,10 +193,16 @@ pub(crate) fn validate_view_query(
         sources: Vec::new(),
         ctes: Vec::new(),
         dynamic_pivot: false,
+        has_placeholder: false,
         has_relation: &|_| false,
         rewrite: None,
     };
     collector.query(query);
+    if collector.has_placeholder {
+        exn::bail!(SqlError::invalid_sql(
+            "View definitions cannot contain parameters"
+        ));
+    }
     if collector
         .sources
         .iter()
@@ -228,15 +223,20 @@ pub(crate) fn validate_view_query(
     Ok(())
 }
 
-fn collect_sources(statement: &Statement, has_relation: &dyn Fn(&str) -> bool) -> StatementSources {
+fn collect_sources(
+    statement: &Statement,
+    stmt_end: usize,
+    has_relation: &dyn Fn(&str) -> bool,
+) -> StatementSources {
     let mut sources = SourceCollector {
         sources: Vec::new(),
         ctes: Vec::new(),
         dynamic_pivot: false,
+        has_placeholder: false,
         has_relation,
         rewrite: None,
     };
-    let read_only = sources.statement(statement, "");
+    let read_only = sources.statement(statement, stmt_end);
     StatementSources {
         sources: sources.sources,
         dynamic_pivot: sources.dynamic_pivot,
@@ -245,7 +245,7 @@ fn collect_sources(statement: &Statement, has_relation: &dyn Fn(&str) -> bool) -
 }
 
 impl SourceCollector<'_> {
-    fn statement(&mut self, statement: &Statement, raw_sql: &str) -> bool {
+    fn statement(&mut self, statement: &Statement, stmt_end: usize) -> bool {
         let inner = match statement {
             Statement::Explain { statement, .. } => statement.as_ref(),
             other => other,
@@ -277,10 +277,9 @@ impl SourceCollector<'_> {
                         && let Some(default_db) = rw.ctx.default_db
                     {
                         let default_cat = default_db.split('.').next().unwrap_or(default_db);
-                        let pos = statement_end(raw_sql);
                         rw.edits.push((
-                            pos,
-                            pos,
+                            stmt_end,
+                            stmt_end,
                             format!(" FROM {}", quote_sql_ident(default_cat)),
                         ));
                     }
@@ -291,10 +290,9 @@ impl SourceCollector<'_> {
                     if let Some(rw) = &mut self.rewrite
                         && let Some(default_db) = rw.ctx.default_db
                     {
-                        let pos = statement_end(raw_sql);
                         rw.edits.push((
-                            pos,
-                            pos,
+                            stmt_end,
+                            stmt_end,
                             format!(" FROM {}", quote_dotted_ident(default_db)),
                         ));
                     }
@@ -631,6 +629,9 @@ impl SourceCollector<'_> {
             self.optional(&l.limit);
             self.optional(&l.offset);
         }
+        if let Some(f) = &m.fetch {
+            self.optional(&f.quantity);
+        }
     }
 
     #[stacksafe::stacksafe]
@@ -930,6 +931,9 @@ impl SourceCollector<'_> {
 
     #[stacksafe::stacksafe]
     fn expr(&mut self, e: &Expr) {
+        if matches!(&e.kind, ExprKind::Value(v) if matches!(v.value, Value::Placeholder(_))) {
+            self.has_placeholder = true;
+        }
         if let Some(q) = e.subquery() {
             self.query(q);
         }

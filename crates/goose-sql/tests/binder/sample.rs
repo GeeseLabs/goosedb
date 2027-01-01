@@ -240,16 +240,18 @@ fn sample_calls_enforce_syntax_and_read_only_routes() {
                 plan
             }
             SqlStatement::Explain {
-                plan,
+                statement,
                 options:
                     ExplainOptions {
                         analyze: true,
                         verbose: true,
                         ..
                     },
-                ..
             } => {
                 assert!(sql.starts_with("EXPLAIN"));
+                let SqlStatement::Query(plan) = *statement else {
+                    panic!("Expected Explain(Query) for {sql}");
+                };
                 plan
             }
             _ => panic!("Expected a query or explain plan for {sql}"),

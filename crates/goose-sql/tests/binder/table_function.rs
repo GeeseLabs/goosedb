@@ -169,16 +169,14 @@ fn csv_options_are_normalized() {
             format: ScanFileFormat::Csv,
             location: "f.csv".to_owned(),
             time_travel: None,
-            options: [
-                ("delimiter", ";"),
-                ("header", "false"),
-                ("nullstr", "NA"),
-                ("nullstr", ""),
-                ("column_type", "n=Int64"),
-                ("sample_size", "10"),
-            ]
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .into(),
+            options: goose_sql::FileScanOptions {
+                delimiter: Some(b';'),
+                header: Some(false),
+                sample_size: Some(10),
+                null_strings: vec!["NA".to_owned(), String::new()],
+                column_types: vec![("n".to_owned(), goose_ir::DataType::Int64)],
+                ..Default::default()
+            },
         }
     );
 }
@@ -207,7 +205,7 @@ fn iceberg_selectors_reach_the_provider() {
                 format: ScanFileFormat::Iceberg,
                 location: "p".to_owned(),
                 time_travel,
-                options: Vec::new(),
+                options: Default::default(),
             },
             "{call}"
         );

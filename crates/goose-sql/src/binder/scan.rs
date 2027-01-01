@@ -220,6 +220,148 @@ impl fmt::Display for IcebergMetadataTable {
     }
 }
 
+/// Typed scan options shared by built-in file table functions (`read_csv`, `read_parquet`,
+/// `read_goose`, etc.) and `COPY FROM`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileScanOptions {
+    /// Target table inside a multi-table `.goose` container (`read_goose(..., table => ...)`).
+    pub table: Option<String>,
+    /// Delimited field separator byte (for example `b','`, `b'\t'`, `b';'`).
+    pub delimiter: Option<u8>,
+    /// Delimited quote byte.
+    pub quote: Option<u8>,
+    /// Delimited escape byte.
+    pub escape: Option<u8>,
+    /// Whether the first line of a delimited file is a header row.
+    pub header: Option<bool>,
+    /// Read all delimited columns as `Utf8` without type inference.
+    pub all_varchar: Option<bool>,
+    /// Pad short delimited rows with `NULL`.
+    pub null_padding: Option<bool>,
+    /// Skip malformed rows (`csv`, `tsv`, `jsonl`).
+    pub ignore_errors: Option<bool>,
+    /// Append a synthetic `filename` column (`parquet`, `avro`, `csv`, `tsv`, `jsonl`).
+    pub filename: Option<bool>,
+    /// Number of rows sampled for schema inference (`csv`, `tsv`).
+    pub sample_size: Option<u64>,
+    /// Literal strings interpreted as `NULL` in delimited files.
+    pub null_strings: Vec<String>,
+    /// Explicit per-column type overrides (`columns => {'col': 'TYPE'}`).
+    pub column_types: Vec<(String, goose_ir::DataType)>,
+    /// Soft per-column type hints inferred from `INSERT INTO ... BY NAME` / `COPY FROM`.
+    pub column_type_hints: Vec<(String, goose_ir::DataType)>,
+    /// Positional column type hints inferred from `INSERT INTO` / `COPY FROM (HEADER false)`.
+    pub column_type_positions: Vec<goose_ir::DataType>,
+}
+
+impl FileScanOptions {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub(crate) fn has_column_type_config(&self) -> bool {
+        !self.column_types.is_empty()
+            || !self.column_type_hints.is_empty()
+            || !self.column_type_positions.is_empty()
+    }
+
+    pub(crate) fn set_single_byte(
+        &mut self,
+        format: ScanFileFormat,
+        key: &str,
+        raw: &str,
+    ) -> exn::Result<(), SqlError> {
+        if !format.is_delimited() {
+            exn::bail!(SqlError::invalid_sql(format!(
+                "Option '{key}' is only supported for delimited formats"
+            )));
+        }
+        let value = if raw == r"\\" {
+            "\\"
+        } else if key == "delimiter" && raw == r"\t" {
+            "\t"
+        } else {
+            raw
+        };
+        let [byte] = value.as_bytes() else {
+            exn::bail!(SqlError::invalid_sql(format!(
+                "'{key}' requires a single-byte string"
+            )));
+        };
+        match key {
+            "delimiter" => self.delimiter = Some(*byte),
+            "quote" => self.quote = Some(*byte),
+            "escape" => self.escape = Some(*byte),
+            _ => unreachable!("checked single-byte option key"),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_sample_size(
+        &mut self,
+        format: ScanFileFormat,
+        count: i64,
+    ) -> exn::Result<(), SqlError> {
+        if !format.is_delimited() {
+            exn::bail!(SqlError::invalid_sql(
+                "Option 'sample_size' is only supported for delimited formats"
+            ));
+        }
+        if count <= 0 {
+            exn::bail!(SqlError::invalid_sql(
+                "sample_size requires a positive integer"
+            ));
+        }
+        self.sample_size = Some(count as u64);
+        Ok(())
+    }
+
+    pub(crate) fn set_bool(
+        &mut self,
+        format: ScanFileFormat,
+        key: &str,
+        value: bool,
+    ) -> exn::Result<(), SqlError> {
+        if !supports_bool_file_option(format, key) {
+            exn::bail!(SqlError::invalid_sql(format!(
+                "Option '{key}' is not supported for format '{format}'"
+            )));
+        }
+        match key {
+            "header" => self.header = Some(value),
+            "all_varchar" => self.all_varchar = Some(value),
+            "null_padding" => self.null_padding = Some(value),
+            "ignore_errors" => self.ignore_errors = Some(value),
+            "filename" => self.filename = Some(value),
+            _ => unreachable!("checked bool option key"),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_target_schema_hints(
+        &mut self,
+        format: ScanFileFormat,
+        target: &Schema,
+        by_position: bool,
+    ) {
+        if !format.is_delimited() || self.all_varchar == Some(true) || self.has_column_type_config()
+        {
+            return;
+        }
+        if by_position {
+            self.column_type_positions
+                .extend(target.fields.iter().map(|f| f.data_type.clone()));
+        } else {
+            self.column_type_hints.extend(
+                target
+                    .fields
+                    .iter()
+                    .map(|f| (f.name.clone(), f.data_type.clone())),
+            );
+        }
+    }
+}
+
 /// Structured specification of a SQL table-function or snapshot scan handed from
 /// the SQL binder to a [`crate::SchemaProvider`], keeping transport URI encoding
 /// outside the SQL binder.
@@ -256,7 +398,7 @@ pub enum TableFunctionSpec {
         format: ScanFileFormat,
         location: String,
         time_travel: Option<TimeTravel>,
-        options: Vec<(String, String)>,
+        options: FileScanOptions,
     },
     CustomFormat {
         driver: String,
@@ -306,6 +448,59 @@ pub(crate) fn custom_format_spec(
     })
 }
 
+pub(crate) struct FunctionArgPolicy<'a> {
+    pub(crate) require_unquoted_right_arrow: bool,
+    pub(crate) allow_null_key: bool,
+    pub(crate) bad_eq_lhs: &'a str,
+    pub(crate) unsupported_arg: &'a str,
+}
+
+/// Unpacks a table-function call argument into `(option_name, expr)`, supporting both
+/// `name => expr` / `name := expr` and `name = expr` syntax under one shared parser contract.
+pub(crate) fn unpack_function_arg<'a>(
+    arg: &'a ast::FunctionArg,
+    policy: &FunctionArgPolicy<'_>,
+) -> exn::Result<(Option<&'a str>, &'a ast::Expr), SqlError> {
+    match arg {
+        ast::FunctionArg::Named {
+            name,
+            arg: ast::FunctionArgExpr::Expr(expr),
+            operator,
+        } if !policy.require_unquoted_right_arrow
+            || (*operator == ast::FunctionArgOperator::RightArrow
+                && name.quote_style.is_none()) =>
+        {
+            Ok((Some(name.value.as_str()), expr))
+        }
+        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(ast::Expr {
+            kind:
+                ast::ExprKind::BinaryOp {
+                    left,
+                    op: ast::BinaryOperator::Eq,
+                    right,
+                },
+            ..
+        })) => {
+            let name = match &left.kind {
+                ast::ExprKind::Identifier(id)
+                    if !policy.require_unquoted_right_arrow || id.quote_style.is_none() =>
+                {
+                    id.value.as_str()
+                }
+                ast::ExprKind::Value(v)
+                    if policy.allow_null_key && matches!(v.value, ast::Value::Null) =>
+                {
+                    "null"
+                }
+                _ => exn::bail!(SqlError::invalid_sql(policy.bad_eq_lhs)),
+            };
+            Ok((Some(name), right.as_ref()))
+        }
+        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(expr)) => Ok((None, expr)),
+        _ => exn::bail!(SqlError::invalid_sql(policy.unsupported_arg)),
+    }
+}
+
 pub(crate) fn supports_bool_file_option(format: ScanFileFormat, key: &str) -> bool {
     match key {
         "ignore_errors" => matches!(
@@ -323,31 +518,6 @@ pub(crate) fn supports_bool_file_option(format: ScanFileFormat, key: &str) -> bo
         ),
         _ => false,
     }
-}
-
-pub(crate) fn validate_single_byte_option(key: &str, raw: &str) -> exn::Result<String, SqlError> {
-    let value = if raw == r"\\" {
-        "\\"
-    } else if key == "delimiter" && raw == r"\t" {
-        "\t"
-    } else {
-        raw
-    };
-    if value.len() != 1 {
-        exn::bail!(SqlError::invalid_sql(format!(
-            "'{key}' requires a single-byte string"
-        )));
-    }
-    Ok(value.to_owned())
-}
-
-pub(crate) fn validate_sample_size(count: i64) -> exn::Result<String, SqlError> {
-    if count <= 0 {
-        exn::bail!(SqlError::invalid_sql(
-            "sample_size requires a positive integer"
-        ));
-    }
-    Ok(count.to_string())
 }
 
 /// A column alias list may rename a prefix of the relation's columns, each to a distinct name.

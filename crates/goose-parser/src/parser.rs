@@ -52,9 +52,13 @@ type Result<T> = std::result::Result<T, SyntaxError>;
 // lists and left-associative operators are consumed in loops.
 const MAX_NESTING: usize = 128;
 
-pub fn parse(sql: &str) -> ParseResult<Statement> {
+pub fn parse_spanned(sql: &str) -> ParseResult<(Statement, SourceSpan)> {
     let tokens = crate::lexer::grammar_tokens(sql)?;
-    complete(sql, &tokens, statement::statement)
+    input::complete_spanned(sql, &tokens, statement::statement)
+}
+
+pub fn parse(sql: &str) -> ParseResult<Statement> {
+    parse_spanned(sql).map(|(stmt, _)| stmt)
 }
 
 pub fn parse_data_type(sql: &str) -> ParseResult<DataType> {

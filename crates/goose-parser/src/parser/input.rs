@@ -391,6 +391,18 @@ fn diagnose<'a, T>(
         .map_err(|e| e.into_error(sql).into())
 }
 
+pub(crate) fn complete_spanned<'a, T>(
+    sql: &str,
+    tokens: &'a [Token<'a>],
+    parser: fn(Grammar<'a>) -> Parsed<'a, T>,
+) -> ParseResult<(T, SourceSpan)> {
+    diagnose(sql, tokens, |mut i| {
+        let value = i.accept(spanned(parser))?;
+        i.finish()?;
+        Ok(value)
+    })
+}
+
 pub(crate) fn complete<'a, T>(
     sql: &str,
     tokens: &'a [Token<'a>],

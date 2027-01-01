@@ -108,9 +108,9 @@ impl SessionContext {
                     | SqlStatement::DropSchema { .. }
                     | SqlStatement::AlterTable { .. }
                     | SqlStatement::RenameTable { .. }
-                    | SqlStatement::Delete { explain: None, .. }
-                    | SqlStatement::Update { explain: None, .. }
-                    | SqlStatement::Merge { explain: None, .. }
+                    | SqlStatement::Delete { .. }
+                    | SqlStatement::Update { .. }
+                    | SqlStatement::Merge { .. }
             )
         {
             exn::bail!(DataFrameError::access_denied(
@@ -266,7 +266,6 @@ impl SessionContext {
                 file_col,
                 pos_col,
                 plan,
-                explain,
             } => self.execute_dml(crate::context::DmlExecutionRequest {
                 kind: crate::context::DmlKind::Delete,
                 table,
@@ -274,7 +273,7 @@ impl SessionContext {
                 pos_col,
                 row_id_col: None,
                 plan,
-                explain,
+                explain: None,
             }),
             SqlStatement::Update {
                 table,
@@ -282,7 +281,6 @@ impl SessionContext {
                 pos_col,
                 row_id_col,
                 plan,
-                explain,
             } => self.execute_dml(crate::context::DmlExecutionRequest {
                 kind: crate::context::DmlKind::Update,
                 table,
@@ -290,7 +288,7 @@ impl SessionContext {
                 pos_col,
                 row_id_col: Some(row_id_col),
                 plan,
-                explain,
+                explain: None,
             }),
             SqlStatement::Merge {
                 table,
@@ -298,7 +296,6 @@ impl SessionContext {
                 pos_col,
                 row_id_col,
                 plan,
-                explain,
                 ..
             } => self.execute_dml(crate::context::DmlExecutionRequest {
                 kind: crate::context::DmlKind::Merge,
@@ -307,8 +304,58 @@ impl SessionContext {
                 pos_col,
                 row_id_col: Some(row_id_col),
                 plan,
-                explain,
+                explain: None,
             }),
+            SqlStatement::Explain { statement, options } => match *statement {
+                SqlStatement::Delete {
+                    table,
+                    file_col,
+                    pos_col,
+                    plan,
+                } => self.execute_dml(crate::context::DmlExecutionRequest {
+                    kind: crate::context::DmlKind::Delete,
+                    table,
+                    file_col,
+                    pos_col,
+                    row_id_col: None,
+                    plan,
+                    explain: Some(options),
+                }),
+                SqlStatement::Update {
+                    table,
+                    file_col,
+                    pos_col,
+                    row_id_col,
+                    plan,
+                } => self.execute_dml(crate::context::DmlExecutionRequest {
+                    kind: crate::context::DmlKind::Update,
+                    table,
+                    file_col,
+                    pos_col,
+                    row_id_col: Some(row_id_col),
+                    plan,
+                    explain: Some(options),
+                }),
+                SqlStatement::Merge {
+                    table,
+                    file_col,
+                    pos_col,
+                    row_id_col,
+                    plan,
+                    ..
+                } => self.execute_dml(crate::context::DmlExecutionRequest {
+                    kind: crate::context::DmlKind::Merge,
+                    table,
+                    file_col,
+                    pos_col,
+                    row_id_col: Some(row_id_col),
+                    plan,
+                    explain: Some(options),
+                }),
+                _ => exn::bail!(DataFrameError::invalid_sql(
+                    "Expected a metadata or DDL statement"
+                )),
+            },
             SqlStatement::NoOp { message } => ddl_status_output(&message),
             _ => exn::bail!(DataFrameError::invalid_sql(
                 "Expected a metadata or DDL statement"

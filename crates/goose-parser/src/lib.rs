@@ -44,6 +44,7 @@ pub use lexer::quoted_location;
 pub use parser::catalog_command;
 pub use parser::parse;
 pub use parser::parse_data_type;
+pub use parser::parse_spanned;
 pub use split::split_sql_prefix;
 pub use split::split_sql_statement_ranges;
 pub use split::split_sql_statements;

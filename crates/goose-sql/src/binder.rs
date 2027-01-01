@@ -54,6 +54,7 @@ pub use guardrails::validate_read_only_sql;
 pub use sample::SampleDestination;
 pub use sample::SampleLoadSpec;
 pub use sample::load_sample_result_schema;
+pub use scan::FileScanOptions;
 pub use scan::IcebergMetadataTable;
 pub use scan::ResolvedTableSource;
 pub use scan::SampleCatalogKind;
@@ -528,7 +529,6 @@ pub enum SqlStatement {
         file_col: String,
         pos_col: String,
         plan: LogicalPlan,
-        explain: Option<crate::ExplainOptions>,
     },
     Update {
         table: String,
@@ -536,7 +536,6 @@ pub enum SqlStatement {
         pos_col: String,
         row_id_col: String,
         plan: LogicalPlan,
-        explain: Option<crate::ExplainOptions>,
     },
     Merge {
         table: String,
@@ -545,13 +544,11 @@ pub enum SqlStatement {
         row_id_col: String,
         action_col: String,
         plan: LogicalPlan,
-        explain: Option<crate::ExplainOptions>,
     },
     DynamicPivot(Box<DynamicPivot>),
     LoadSample(Box<SampleLoadSpec>),
     Explain {
-        plan: LogicalPlan,
-        sink: Option<Box<goose_ir::SinkSpec>>,
+        statement: Box<SqlStatement>,
         options: crate::ExplainOptions,
     },
     CreateView {
@@ -616,6 +613,43 @@ pub enum SqlStatement {
     NoOp {
         message: String,
     },
+}
+
+impl SqlStatement {
+    /// Unwraps an outer `EXPLAIN` wrapper into `(inner_statement, Some(options))`, or returns
+    /// `(self, None)` for non-EXPLAIN statements.
+    pub fn explain_target(&self) -> (&Self, Option<&crate::ExplainOptions>) {
+        match self {
+            Self::Explain { statement, options } => (statement.as_ref(), Some(options)),
+            other => (other, None),
+        }
+    }
+
+    /// Mutable counterpart to [`Self::explain_target`].
+    pub fn explain_target_mut(&mut self) -> (&mut Self, Option<&crate::ExplainOptions>) {
+        match self {
+            Self::Explain { statement, options } => (statement.as_mut(), Some(options)),
+            other => (other, None),
+        }
+    }
+
+    /// Returns `true` when this statement (or the statement wrapped by `EXPLAIN`) is an unresolved
+    /// dynamic `PIVOT`.
+    pub fn is_dynamic_pivot(&self) -> bool {
+        matches!(self.explain_target().0, Self::DynamicPivot(_))
+    }
+
+    fn logical_plan_mut(&mut self) -> Option<&mut LogicalPlan> {
+        match self.explain_target_mut().0 {
+            Self::Query(plan)
+            | Self::Sink { input: plan, .. }
+            | Self::Delete { plan, .. }
+            | Self::Update { plan, .. }
+            | Self::Merge { plan, .. } => Some(plan),
+            Self::DynamicPivot(pivot) => Some(&mut pivot.input),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -766,17 +800,9 @@ impl<'a> SqlBinder<'a> {
         self.folded_relation.set(false);
         self.session_dependent.set(false);
         let mut statement = self.bind_sql(sql)?;
-        let plan = match &mut statement {
-            SqlStatement::Query(plan)
-            | SqlStatement::Sink { input: plan, .. }
-            | SqlStatement::Explain { plan, .. }
-            | SqlStatement::Delete { plan, .. }
-            | SqlStatement::Update { plan, .. }
-            | SqlStatement::Merge { plan, .. } => plan,
-            SqlStatement::DynamicPivot(pivot) => &mut pivot.input,
-            _ => return Ok(statement),
-        };
-        self.provider.expand_views(plan, self)?;
+        if let Some(plan) = statement.logical_plan_mut() {
+            self.provider.expand_views(plan, self)?;
+        }
         Ok(statement)
     }
 
@@ -956,15 +982,6 @@ impl<'a> SqlBinder<'a> {
                 )?;
                 let span = view.query_sql_span;
                 let query_sql = sql[span.start..span.end].trim().to_owned();
-                if goose_parser::lex(&query_sql)
-                    .map_err(SqlError::from_parse)?
-                    .iter()
-                    .any(|t| t.kind == goose_parser::Kind::Parameter)
-                {
-                    exn::bail!(SqlError::invalid_sql(
-                        "View definitions cannot contain parameters"
-                    ));
-                }
                 let parts = alter::declared_parts(&view.name)?;
                 let name = goose_ir::RelationRef::format_parts(parts.iter().map(String::as_str));
                 let columns = view
@@ -1066,95 +1083,35 @@ impl<'a> SqlBinder<'a> {
                 self.explain_only |= !options.analyze;
                 let inner = self.bind_statement_inner(*statement, true, sql);
                 self.explain_only = prior;
-                match inner? {
-                    SqlStatement::Query(plan) => Ok(SqlStatement::Explain {
-                        plan,
-                        sink: None,
+                let inner = inner?;
+                match &inner {
+                    SqlStatement::Query(_)
+                    | SqlStatement::Sink { .. }
+                    | SqlStatement::DynamicPivot(_) => Ok(SqlStatement::Explain {
+                        statement: Box::new(inner),
                         options,
                     }),
-                    SqlStatement::Sink { input, spec } => Ok(SqlStatement::Explain {
-                        plan: input,
-                        sink: Some(spec),
-                        options,
-                    }),
-                    SqlStatement::Delete {
-                        table,
-                        file_col,
-                        pos_col,
-                        plan,
-                        ..
-                    } => {
+                    SqlStatement::Delete { .. }
+                    | SqlStatement::Update { .. }
+                    | SqlStatement::Merge { .. } => {
                         if options.analyze {
+                            let verb = match &inner {
+                                SqlStatement::Delete { .. } => "DELETE",
+                                SqlStatement::Update { .. } => "UPDATE",
+                                SqlStatement::Merge { .. } => "MERGE",
+                                _ => unreachable!(),
+                            };
                             exn::bail!(
-                                SqlError::invalid_sql(
-                                    "EXPLAIN ANALYZE is not supported for DELETE statements"
-                                )
+                                SqlError::invalid_sql(format!(
+                                    "EXPLAIN ANALYZE is not supported for {verb} statements"
+                                ))
                                 .with_span(keyword)
                             );
                         }
-                        Ok(SqlStatement::Delete {
-                            table,
-                            file_col,
-                            pos_col,
-                            plan,
-                            explain: Some(options),
+                        Ok(SqlStatement::Explain {
+                            statement: Box::new(inner),
+                            options,
                         })
-                    }
-                    SqlStatement::Update {
-                        table,
-                        file_col,
-                        pos_col,
-                        row_id_col,
-                        plan,
-                        ..
-                    } => {
-                        if options.analyze {
-                            exn::bail!(
-                                SqlError::invalid_sql(
-                                    "EXPLAIN ANALYZE is not supported for UPDATE statements"
-                                )
-                                .with_span(keyword)
-                            );
-                        }
-                        Ok(SqlStatement::Update {
-                            table,
-                            file_col,
-                            pos_col,
-                            row_id_col,
-                            plan,
-                            explain: Some(options),
-                        })
-                    }
-                    SqlStatement::Merge {
-                        table,
-                        file_col,
-                        pos_col,
-                        row_id_col,
-                        action_col,
-                        plan,
-                        ..
-                    } => {
-                        if options.analyze {
-                            exn::bail!(
-                                SqlError::invalid_sql(
-                                    "EXPLAIN ANALYZE is not supported for MERGE statements"
-                                )
-                                .with_span(keyword)
-                            );
-                        }
-                        Ok(SqlStatement::Merge {
-                            table,
-                            file_col,
-                            pos_col,
-                            row_id_col,
-                            action_col,
-                            plan,
-                            explain: Some(options),
-                        })
-                    }
-                    SqlStatement::DynamicPivot(mut pivot) => {
-                        pivot.explain = Some(options);
-                        Ok(SqlStatement::DynamicPivot(pivot))
                     }
                     SqlStatement::Explain { .. } => Err(exn::Exn::new(SqlError::invalid_sql(
                         "Nested EXPLAIN is not supported",

@@ -269,7 +269,8 @@ impl SessionContext {
         &self,
         statement: &SqlStatement,
     ) -> exn::Result<(), DataFrameError> {
-        let target = match statement {
+        let (inner, explain) = statement.explain_target();
+        let target = match inner {
             SqlStatement::DropTable { name, .. }
             | SqlStatement::CreateTable { name, .. }
             | SqlStatement::CloneTable { name, .. }
@@ -278,16 +279,13 @@ impl SessionContext {
             SqlStatement::Delete { table, .. }
             | SqlStatement::Update { table, .. }
             | SqlStatement::Merge { table, .. } => Some(table.as_str()),
-            SqlStatement::Sink { spec, .. }
-            | SqlStatement::Explain {
-                sink: Some(spec), ..
-            } => spec.table_name.as_deref(),
+            SqlStatement::Sink { spec, .. } => spec.table_name.as_deref(),
             _ => None,
         };
         if let Some(name) = target {
             self.validate_workspace_write(name)?;
         }
-        let table = match statement {
+        let table = match inner {
             SqlStatement::CreateTable {
                 name,
                 temporary: false,
@@ -299,15 +297,14 @@ impl SessionContext {
             SqlStatement::Delete { table, .. }
             | SqlStatement::Update { table, .. }
             | SqlStatement::Merge { table, .. } => Some(table.as_str()),
-            SqlStatement::Sink { spec, .. }
-            | SqlStatement::Explain {
-                sink: Some(spec), ..
-            } if spec.format != SinkFormat::Memory => spec.table_name.as_deref(),
+            SqlStatement::Sink { spec, .. } if spec.format != SinkFormat::Memory => {
+                spec.table_name.as_deref()
+            }
             _ => None,
         };
         self.validate_write_mount(table)?;
 
-        match statement {
+        match inner {
             SqlStatement::CreateTable {
                 format,
                 options,
@@ -319,12 +316,7 @@ impl SessionContext {
                     .map_err(DataFrameError::from)?;
                 Self::validate_storage_options(format, options, schema, false)?;
             }
-            SqlStatement::Sink { spec, input }
-            | SqlStatement::Explain {
-                plan: input,
-                sink: Some(spec),
-                ..
-            } => {
+            SqlStatement::Sink { spec, input } => {
                 spec.options
                     .validate_format_options(&spec.format)
                     .map_err(DataFrameError::from)?;
@@ -340,22 +332,16 @@ impl SessionContext {
             _ => {}
         }
         let check = |location: &str| self.validate_sink_path(location, table.is_some());
-        match statement {
+        match inner {
             SqlStatement::CreateTable {
                 temporary: true, ..
             } => (),
-            SqlStatement::Sink { spec, .. }
-            | SqlStatement::Explain {
-                sink: Some(spec), ..
-            } if spec.format == SinkFormat::Memory => (),
+            SqlStatement::Sink { spec, .. } if spec.format == SinkFormat::Memory => (),
             SqlStatement::CreateTable { location, .. }
             | SqlStatement::CloneTable { location, .. } => check(location)?,
-            SqlStatement::Sink { spec, .. }
-            | SqlStatement::Explain {
-                sink: Some(spec),
-                options: goose_sql::ExplainOptions { analyze: true, .. },
-                ..
-            } => check(&spec.target_path)?,
+            SqlStatement::Sink { spec, .. } if explain.is_none_or(|o| o.analyze) => {
+                check(&spec.target_path)?
+            }
             _ => {}
         }
         Ok(())
