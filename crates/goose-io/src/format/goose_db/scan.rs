@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub(crate) mod cursor;
+pub(crate) mod fetch_rows;
 use goose_ir::BinaryOp;
 use goose_ir::ScalarValue;
 mod local_uring;
@@ -921,6 +922,71 @@ impl GooseTableSource {
     /// Cumulative page-pruning and bytes-read counters observed during scans on this source.
     pub fn scan_metrics(&self) -> GooseScanMetrics {
         self.scan_metrics.snapshot()
+    }
+
+    /// Fetches ascending `row_ids` for projected column indices `cols` across the files of this
+    /// table source using 4 KiB-coalesced sub-page reads (`PageCodec::None`) with full-page
+    /// inflate fallback when `PageCodec != None`.
+    pub fn fetch_rows(
+        &self,
+        row_ids: &[u64],
+        cols: &[usize],
+    ) -> Result<goose_vector::RowVector, IoError> {
+        let (batch, _) = self.fetch_rows_with_bytes(row_ids, cols)?;
+        Ok(batch)
+    }
+
+    /// Like [`Self::fetch_rows`], additionally returning total physical bytes read.
+    pub fn fetch_rows_with_bytes(
+        &self,
+        row_ids: &[u64],
+        cols: &[usize],
+    ) -> Result<(goose_vector::RowVector, u64), IoError> {
+        let out_schema = Arc::new(self.schema.project(cols).map_err(IoError::from)?);
+        if row_ids.is_empty() {
+            let empty_cols = out_schema
+                .fields
+                .iter()
+                .map(|f| goose_vector::Vector::new_null(f.data_type.clone(), 0))
+                .collect();
+            let batch = goose_vector::RowVector::new_with_rows(out_schema, empty_cols, 0)
+                .map_err(IoError::from_vector)?;
+            return Ok((batch, 0));
+        }
+        let file_rows: Vec<u64> = self.files.iter().map(|f| f.file.total_rows).collect();
+        let file_groups =
+            goose_format::paged::resolve_stripe_rows(row_ids, &file_rows).into_io()?;
+        let mut batches = Vec::with_capacity(file_groups.len());
+        let mut total_bytes = 0u64;
+        for fg in file_groups {
+            let opened = &self.files[fg.stripe_idx];
+            let local_ids: Vec<u64> = fg.items.iter().map(|it| u64::from(it.local_row)).collect();
+            let (batch, bytes) = fetch_rows::fetch_rows_with_stats(
+                &opened.reader,
+                &opened.location,
+                &opened.file,
+                &local_ids,
+                cols,
+            )?;
+            total_bytes = total_bytes.saturating_add(bytes);
+            batches.push(batch);
+        }
+        let batch = if batches.len() == 1 {
+            batches.pop().unwrap()
+        } else {
+            let mut out_cols = Vec::with_capacity(cols.len());
+            for (c, field) in out_schema.fields.iter().enumerate() {
+                let parts: Vec<&goose_vector::Vector> =
+                    batches.iter().map(|b| &b.columns[c]).collect();
+                out_cols.push(
+                    goose_vector::Vector::concat(&field.data_type, &parts)
+                        .map_err(IoError::from_vector)?,
+                );
+            }
+            goose_vector::RowVector::new_with_rows(out_schema, out_cols, row_ids.len())
+                .map_err(IoError::from_vector)?
+        };
+        Ok((batch, total_bytes))
     }
 
     pub(crate) fn total_stripes(&self) -> usize {

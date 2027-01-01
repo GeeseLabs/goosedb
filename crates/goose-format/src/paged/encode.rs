@@ -101,6 +101,57 @@ pub struct PagePayload<'a> {
     pub length_range: Option<LengthRange>,
 }
 
+/// Policy deciding whether outer block compression (Lz4 / Zstd / Snappy / ZstdDict) is kept on
+/// an encoded page or `GOF1` offsets record.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PageCompressionPolicy {
+    /// Explicit codec or `EncoderProfile::CompactArchive`: keep outer compression whenever it
+    /// strictly shrinks the encoded bytes.
+    #[default]
+    Aggressive,
+    /// `CodecChoice::Auto` under `FastQuery` / `Balanced`: preserve `PageCodec::None` on
+    /// random-access algebraic encodings (`Constant`, `ForBitPack`, `DictBitPack`, `Fsst`,
+    /// `PforFastLanes1024`, `AlpFloat`, `GOF1`) unless outer compression saves at least 20% and
+    /// at least 512 bytes; gate streaming byte encodings (`Plain`, `DeltaBitPack`, `Rle`,
+    /// `ByteStreamSplit`, `VariantShredded`, `SubBlocks`) at 5% and 128 bytes.
+    AlgebraicFirst,
+}
+
+impl PageCompressionPolicy {
+    #[inline]
+    pub const fn from_options(codec_choice: CodecChoice, profile: EncoderProfile) -> Self {
+        match (codec_choice, profile) {
+            (CodecChoice::Auto, EncoderProfile::FastQuery | EncoderProfile::Balanced) => {
+                Self::AlgebraicFirst
+            }
+            _ => Self::Aggressive,
+        }
+    }
+
+    #[inline]
+    pub const fn should_accept(
+        self,
+        raw_len: usize,
+        compressed_len: usize,
+        random_access_algebraic: bool,
+    ) -> bool {
+        if compressed_len >= raw_len {
+            return false;
+        }
+        match self {
+            Self::Aggressive => true,
+            Self::AlgebraicFirst => {
+                let saved = raw_len - compressed_len;
+                if random_access_algebraic {
+                    saved >= 512 && compressed_len.saturating_mul(100) <= raw_len.saturating_mul(80)
+                } else {
+                    saved >= 128 && compressed_len.saturating_mul(100) <= raw_len.saturating_mul(95)
+                }
+            }
+        }
+    }
+}
+
 /// Appends the compressed, checksummed pages of one column chunk and builds its `PGI1` index.
 pub struct PageSink {
     data_offset: u64,
@@ -110,6 +161,7 @@ pub struct PageSink {
     pub total_nulls: u64,
     pub zstd_level: i32,
     pub split_offsets: bool,
+    pub compression_policy: PageCompressionPolicy,
 }
 
 /// Byte layout of a finished paged column chunk (with deferred `PGI1` bytes written at file tail).
@@ -131,6 +183,26 @@ pub struct StoredPage<'a> {
 }
 
 impl PageSink {
+    #[inline]
+    pub fn with_compression_policy(mut self, policy: PageCompressionPolicy) -> Self {
+        self.compression_policy = policy;
+        self
+    }
+
+    #[inline]
+    pub fn accept_compressed(
+        &self,
+        raw_len: usize,
+        compressed_len: usize,
+        encoding: PageEncoding,
+    ) -> bool {
+        self.compression_policy.should_accept(
+            raw_len,
+            compressed_len,
+            encoding.is_random_access_algebraic(),
+        )
+    }
+
     pub fn compress<'a>(
         &self,
         raw: &'a [u8],
@@ -139,7 +211,7 @@ impl PageSink {
     ) -> Result<StoredPage<'a>, FormatError> {
         if codec != PageCodec::None {
             let compressed = compress_page(raw, codec, self.zstd_level, None)?;
-            if compressed.len() < raw.len() {
+            if self.accept_compressed(raw.len(), compressed.len(), encoding) {
                 return Ok(StoredPage {
                     bytes: Cow::Owned(compressed),
                     raw_len: raw.len(),
@@ -170,6 +242,7 @@ impl PageSink {
             total_nulls: 0,
             zstd_level,
             split_offsets: false,
+            compression_policy: PageCompressionPolicy::Aggressive,
         })
     }
 
@@ -808,7 +881,8 @@ fn write_int_like_column(
         dict_codes = None;
     }
 
-    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
+    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?
+        .with_compression_policy(PageCompressionPolicy::from_options(codec_choice, profile));
     let mut stripe_min: Option<i64> = None;
     let mut stripe_max: Option<i64> = None;
     let mut raw = Vec::with_capacity(32 * 1024);

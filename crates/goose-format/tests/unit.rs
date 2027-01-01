@@ -20,3 +20,5 @@ mod container;
 mod fastlanes;
 #[path = "unit/length_stats.rs"]
 mod length_stats;
+#[path = "unit/paged/tile_fetch.rs"]
+mod tile_fetch;

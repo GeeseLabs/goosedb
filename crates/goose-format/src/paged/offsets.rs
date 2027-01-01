@@ -31,6 +31,7 @@ use crate::paged::BitSlice;
 use crate::paged::ByteViewSink;
 use crate::paged::INLINE_VIEW_MAX;
 use crate::paged::PageCodec;
+use crate::paged::PageCompressionPolicy;
 use crate::paged::SelectionWords;
 use crate::paged::bitpack::PageDecompressor;
 use crate::paged::bitpack::StripeDecomp;
@@ -58,7 +59,11 @@ const PAGE_KIND_CONSTANT: u8 = 1;
 const PAGE_KIND_VARIABLE: u8 = 2;
 const PAGE_FLAG_IS_ASCII: u8 = 1 << 2;
 const PAGE_FLAG_HAS_UTF8_DELTA: u8 = 1 << 3;
-const PAGE_FLAG_RESERVED_MASK: u8 = 0xF0;
+/// Present on `PAGE_KIND_VARIABLE` records with `num_rows > 64`: stores `num_rows.div_ceil(64)`
+/// little-endian `u32` cumulative payload byte checkpoints (cumulative end offset of each 64-row
+/// tile) immediately after `NullHeader` and before the FOR-bitpacked per-row `byte_len` stream.
+pub const PAGE_FLAG_TILE_PREFIX: u8 = 1 << 4;
+const PAGE_FLAG_RESERVED_MASK: u8 = 0xE0;
 
 const MAX_OFFSETS_PAGE_UNCOMPRESSED_BYTES: usize = 16 << 20;
 
@@ -147,6 +152,7 @@ pub struct OffsetsBlockBuilder {
     is_utf8: bool,
     preferred_codec: PageCodec,
     zstd_level: i32,
+    compression_policy: PageCompressionPolicy,
     entries: Vec<(u32, u32, PageCodec)>,
     payload: Vec<u8>,
     scratch: Vec<u8>,
@@ -167,10 +173,17 @@ impl OffsetsBlockBuilder {
             is_utf8,
             preferred_codec: codec,
             zstd_level,
+            compression_policy: PageCompressionPolicy::Aggressive,
             entries: Vec::with_capacity(page_count_hint),
             payload: Vec::with_capacity(page_count_hint.saturating_mul(256)),
             scratch: Vec::with_capacity(8192),
         }
+    }
+
+    #[inline]
+    pub fn with_compression_policy(mut self, policy: PageCompressionPolicy) -> Self {
+        self.compression_policy = policy;
+        self
     }
 
     /// Encodes one page's raw offsets record with adaptive compression into `self.payload`.
@@ -180,7 +193,17 @@ impl OffsetsBlockBuilder {
         if self.preferred_codec != PageCodec::None && self.scratch.len() >= 32 {
             let compressed =
                 compress_page(&self.scratch, self.preferred_codec, self.zstd_level, None)?;
-            if compressed.len().saturating_mul(100) <= self.scratch.len().saturating_mul(90) {
+            let keep = match self.compression_policy {
+                PageCompressionPolicy::Aggressive => {
+                    compressed.len().saturating_mul(100) <= self.scratch.len().saturating_mul(90)
+                }
+                PageCompressionPolicy::AlgebraicFirst => self.compression_policy.should_accept(
+                    self.scratch.len(),
+                    compressed.len(),
+                    true,
+                ),
+            };
+            if keep {
                 let comp_len = u32::try_from(compressed.len()).map_err(|_| {
                     FormatError::overflow("Goose compressed offsets page exceeds 4 GiB")
                 })?;
@@ -270,6 +293,7 @@ impl OffsetsBlockBuilder {
         }
         let is_ascii = !self.is_utf8 || all_ascii;
         let has_delta = self.is_utf8 && !is_ascii;
+        let emit_tile_prefix = num_rows > 64;
         let mut flags = PAGE_KIND_VARIABLE;
         if is_ascii {
             flags |= PAGE_FLAG_IS_ASCII;
@@ -277,9 +301,23 @@ impl OffsetsBlockBuilder {
         if has_delta {
             flags |= PAGE_FLAG_HAS_UTF8_DELTA;
         }
+        if emit_tile_prefix {
+            flags |= PAGE_FLAG_TILE_PREFIX;
+        }
         self.scratch.clear();
         self.scratch.push(flags);
         let _ = encode_null_header_with(num_rows, has_nulls, &is_valid, &mut self.scratch);
+        if emit_tile_prefix {
+            let mut acc = 0u32;
+            for chunk in byte_lens.chunks(64) {
+                for &l in chunk {
+                    acc = acc.checked_add(l).ok_or_else(|| {
+                        FormatError::overflow("Goose offsets tile prefix exceeds 4 GiB")
+                    })?;
+                }
+                self.scratch.extend_from_slice(&acc.to_le_bytes());
+            }
+        }
         encode_for_u32_stream(&byte_lens, &mut self.scratch);
         let (min_char_len, max_char_len) = if has_delta {
             let mut deltas = Vec::with_capacity(num_rows);
@@ -442,6 +480,34 @@ impl OffsetsBlock {
         self.is_utf8
     }
 
+    /// Returns the uncompressed raw bytes of `page_idx`, borrowing directly from `self.bytes`
+    /// when `codec == PageCodec::None` or decompressing into `decomp` scratch otherwise.
+    pub(crate) fn page_raw_slice<'a>(
+        &'a self,
+        page_idx: usize,
+        decomp: &mut PageDecompressor,
+        decomp_ctx: &'a mut StripeDecomp,
+    ) -> Result<&'a [u8], FormatError> {
+        let entry = self.entries.get(page_idx).ok_or_else(|| {
+            FormatError::data_corruption("Goose offsets page index out of bounds")
+        })?;
+        let slice = &self.bytes[entry.rel_offset..entry.rel_offset + entry.compressed_len];
+        decomp.decompress(slice, entry.uncompressed_len, entry.codec, decomp_ctx)
+    }
+
+    /// Parses a zero-copy borrowed view of page `page_idx` for O(1) tile checkpoint and single-row
+    /// offset lookups without materializing all `num_rows` lengths.
+    pub fn view_page<'a>(
+        &'a self,
+        page_idx: usize,
+        num_rows: usize,
+        decomp: &mut PageDecompressor,
+        decomp_ctx: &'a mut StripeDecomp,
+    ) -> Result<crate::paged::offsets_view::OffsetsPageView<'a>, FormatError> {
+        let raw = self.page_raw_slice(page_idx, decomp, decomp_ctx)?;
+        crate::paged::offsets_view::OffsetsPageView::parse(raw, num_rows, self.is_utf8)
+    }
+
     pub fn decode_page(
         &self,
         page_idx: usize,
@@ -469,9 +535,15 @@ impl OffsetsBlock {
         let kind_tag = page_flags & 0x03;
         let is_ascii = (page_flags & PAGE_FLAG_IS_ASCII) != 0;
         let has_delta = (page_flags & PAGE_FLAG_HAS_UTF8_DELTA) != 0;
+        let has_tile_prefix = (page_flags & PAGE_FLAG_TILE_PREFIX) != 0;
         if has_delta && (!self.is_utf8 || is_ascii) {
             exn::bail!(FormatError::data_corruption(
                 "Invalid UTF-8 delta flag in Goose offsets page"
+            ));
+        }
+        if has_tile_prefix && kind_tag != PAGE_KIND_VARIABLE {
+            exn::bail!(FormatError::data_corruption(
+                "PAGE_FLAG_TILE_PREFIX is only valid on variable Goose offsets pages"
             ));
         }
         match kind_tag {
@@ -554,9 +626,43 @@ impl OffsetsBlock {
                 } else if observed_nulls == num_rows {
                     all_null = true;
                 }
-                let body = &rest[body_start..];
+                let mut body = &rest[body_start..];
+                let tile_prefix_bytes = if has_tile_prefix {
+                    let num_tiles = num_rows.div_ceil(64);
+                    let need = num_tiles.checked_mul(4).ok_or_else(|| {
+                        FormatError::data_corruption("Goose offsets tile prefix overflow")
+                    })?;
+                    if need > body.len() {
+                        exn::bail!(FormatError::data_corruption(
+                            "Truncated Goose offsets tile prefix checkpoints"
+                        ));
+                    }
+                    let (prefix_raw, after_prefix) = body.split_at(need);
+                    body = after_prefix;
+                    Some(prefix_raw)
+                } else {
+                    None
+                };
                 let (byte_lens, after_bytes) =
                     decode_for_u32_stream(body, num_rows, tmp_u64, "byte_len")?;
+                if let Some(prefix_raw) = tile_prefix_bytes {
+                    let mut acc = 0u32;
+                    for (chunk, expected_bytes) in
+                        byte_lens.chunks(64).zip(prefix_raw.as_chunks::<4>().0)
+                    {
+                        for &l in chunk {
+                            acc = acc.checked_add(l).ok_or_else(|| {
+                                FormatError::data_corruption("Goose offsets payload sum overflow")
+                            })?;
+                        }
+                        let recorded = u32::from_le_bytes(*expected_bytes);
+                        if recorded != acc {
+                            exn::bail!(FormatError::data_corruption(
+                                "Goose offsets tile prefix checkpoint mismatch"
+                            ));
+                        }
+                    }
+                }
                 if let Some(bm) = &nulls {
                     for (i, &l) in byte_lens.iter().enumerate() {
                         if !bm.is_set(i) && l != 0 {
