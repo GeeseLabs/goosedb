@@ -606,7 +606,6 @@ pub const PROCESS_SINGLETON_ALLOWLIST: &[(&str, usize)] = &[
 pub const AMBIENT_GLOBAL_CONTEXT_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/goose-exec/src/pool.rs", 1),
     ("crates/goose-io/src/store/object_store.rs", 1),
-    ("crates/goose-vector/src/deadline.rs", 1),
 ];
 
 /// Reviewed call sites per file, `(path, count)`, that may only decrease. Each count is

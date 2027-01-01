@@ -653,6 +653,11 @@ impl GlobalContext {
         self.clock.unwrap_or_else(|| self.host.now())
     }
 
+    /// Monotonic nanoseconds on the process's real host clock.
+    pub fn host_monotonic_ns() -> u64 {
+        HostMode::System.monotonic_ns()
+    }
+
     /// Monotonic nanoseconds for deadlines and timeouts. Unlike
     /// [`now_system_time`](Self::now_system_time), it advances under a fixed wall clock.
     /// A simulation runtime is the only clock while installed, so deadlines and the

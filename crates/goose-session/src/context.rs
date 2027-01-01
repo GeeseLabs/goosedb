@@ -658,7 +658,9 @@ impl SessionContext {
     pub fn fork_for_discovery(&self, cancel: Option<Arc<std::sync::atomic::AtomicBool>>) -> Self {
         let mut session = self.fork();
         session.execution = self.execution.clone();
-        let _deadline = self.deadline().enter();
+        let _deadline = self
+            .deadline()
+            .enter_for_host(Arc::clone(self.global_context()));
         session.execution.query_deadline = goose_vector::QueryDeadline::current();
         if let Some(budget) = goose_vector::ScanByteBudget::current_entered() {
             session.execution.scan_byte_budget =

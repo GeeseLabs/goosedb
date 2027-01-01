@@ -365,8 +365,7 @@ impl PhysicalPlanStream {
         if self.deadline == QueryDeadline::default() {
             return None;
         }
-        let _global = self.global.enter();
-        (self.deadline.remaining_ms() == Some(0))
+        (self.deadline.remaining_ms_for_host(&self.global) == Some(0))
             .then(|| ExecError::cancelled("Query deadline expired"))
     }
 
@@ -772,7 +771,10 @@ impl LocalStreamContext {
         let _query = crate::pool::MorselThreadPool::enter_query(&self.config.tenant);
         // The captured deadline already includes the one active at capture. An inline
         // pull may run under another query's deadline or clock, so it is not merged.
-        let _deadline = self.config.query_deadline.replace();
+        let _deadline = self
+            .config
+            .query_deadline
+            .replace_for_host(Arc::clone(&self.global));
         let _scan_budget = self.config.scan_byte_budget.enter();
         let _cpu = self.config.scan_byte_budget.enter_query_cpu();
         let ctx = ExecutionContext {

@@ -213,18 +213,13 @@ impl QueryDeadline {
     }
 }
 
-fn ambient_host() -> Arc<goose_ir::GlobalContext> {
-    goose_ir::GlobalContext::current()
-}
-
 fn now_ns() -> u64 {
-    if let Some(now) = ACTIVE.with_borrow(|active| {
-        active
-            .host
-            .as_deref()
-            .map(goose_ir::GlobalContext::monotonic_ns)
-    }) {
-        return now;
-    }
-    ambient_host().monotonic_ns()
+    ACTIVE
+        .with_borrow(|active| {
+            active
+                .host
+                .as_deref()
+                .map(goose_ir::GlobalContext::monotonic_ns)
+        })
+        .unwrap_or_else(goose_ir::GlobalContext::host_monotonic_ns)
 }

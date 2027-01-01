@@ -256,8 +256,13 @@ mod simulated {
         let (runtime, context) = simulation(23);
         let _entered = simulated.then(|| context.enter());
         let (plan, catalog) = large_table();
+        let query_deadline = if simulated {
+            QueryDeadline::after_ms_for_host(&context, deadline_ms)
+        } else {
+            QueryDeadline::after_ms(deadline_ms)
+        };
         let config = ExecutionConfig {
-            query_deadline: QueryDeadline::after_ms(deadline_ms),
+            query_deadline,
             ..ExecutionConfig::default()
                 .with_num_drivers(2)
                 .with_batch_size(ROWS)
@@ -373,7 +378,7 @@ mod simulated {
             };
             // Only the configuration carries the deadline; nothing is active.
             let config = ExecutionConfig {
-                query_deadline: QueryDeadline::after_ms(Some(5)),
+                query_deadline: QueryDeadline::after_ms_for_host(&context, Some(5)),
                 ..ExecutionConfig::default()
                     .with_num_drivers(drivers)
                     .with_batch_size(ROWS)
@@ -392,10 +397,11 @@ mod simulated {
     fn a_stream_keeps_a_tighter_ambient_deadline_than_its_configuration() {
         let (runtime, context) = simulation(25);
         let _entered = context.enter();
-        let _ambient = QueryDeadline::after_ms(Some(5)).enter();
+        let _ambient = QueryDeadline::after_ms_for_host(&context, Some(5))
+            .enter_for_host(Arc::clone(&context));
         let (plan, catalog) = large_table();
         let config = ExecutionConfig {
-            query_deadline: QueryDeadline::after_ms(Some(60_000)),
+            query_deadline: QueryDeadline::after_ms_for_host(&context, Some(60_000)),
             ..ExecutionConfig::default()
                 .with_num_drivers(2)
                 .with_batch_size(ROWS)
@@ -459,7 +465,8 @@ mod simulated {
         let column = Vector::from_scalars(&DataType::Int64, &values).unwrap();
         let large = RowVector::new_with_rows(schema, vec![column], rows as usize).unwrap();
         for expire in [false, true] {
-            let _deadline = QueryDeadline::after_ms(Some(1)).enter();
+            let _deadline = QueryDeadline::after_ms_for_host(&context, Some(1))
+                .enter_for_host(Arc::clone(&context));
             let cancelled = Arc::new(AtomicBool::new(false));
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let output: RootOutput = {

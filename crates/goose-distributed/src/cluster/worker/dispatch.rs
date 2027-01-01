@@ -192,7 +192,7 @@ fn dispatch_worker_request(
         None
     };
     let deadline = msg.stage_deadline();
-    let _scope = deadline.enter();
+    let _scope = deadline.enter_for_host(Arc::clone(&state.host));
     if let Some((job, _)) = msg.stage_identity() {
         state.inbox.record_deadline(job, msg.query_deadline());
     }
@@ -205,7 +205,9 @@ fn dispatch_worker_request(
     {
         return WireMessage::error(ErrorCode::Cancelled, "Worker job cancelled");
     }
-    let _transfer_deadline = transfer_scope.as_ref().map(|(_, job)| job.enter());
+    let _transfer_deadline = transfer_scope
+        .as_ref()
+        .map(|(_, job)| job.enter_for_host(Arc::clone(&state.host)));
     let _transfer_interrupt = transfer_scope
         .as_ref()
         .map(|(cancelled, _)| crate::transport::InterruptScope::enter(&[cancelled]));
@@ -496,7 +498,7 @@ fn dispatch_worker_request(
             memory_limit_bytes,
             deadline,
         } => {
-            let _deadline_guard = deadline.enter();
+            let _deadline_guard = deadline.enter_for_host(Arc::clone(&state.host));
             let run = || -> Result<WireMessage, DistributedError> {
                 let cancelled = state.inbox.flag(job_id)?;
                 let mut store = open_worker_shuffle_store(

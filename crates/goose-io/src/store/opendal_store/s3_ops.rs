@@ -954,8 +954,10 @@ impl OpenDalObjectStore {
     }
 
     async fn cleanup_s3_cas_probe_key(&self, probe_key: &str) {
-        let res = crate::object_store::scope_io(
-            goose_vector::QueryDeadline::after_ms(Some(5_000)),
+        let res = crate::object_store::scope_io_for_host(
+            Arc::clone(&self.host),
+            Arc::clone(&self.io),
+            goose_vector::QueryDeadline::after_ms_for_host(&self.host, Some(5_000)),
             self.delete_object(probe_key),
         )
         .await;

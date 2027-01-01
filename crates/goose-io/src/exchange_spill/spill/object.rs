@@ -123,7 +123,8 @@ impl ObjectSpillShared {
         if self.io.is_io_runtime_thread_in() {
             self.governor.remote.queue.lock().push_back(item);
         } else {
-            let _scope = QueryDeadline::after_ms(Some(CLEANUP_DEADLINE_MS)).replace();
+            let _scope = QueryDeadline::after_ms_for_host(&self.host, Some(CLEANUP_DEADLINE_MS))
+                .replace_for_host(Arc::clone(&self.host));
             self.governor.remote.attempt(item);
         }
     }

@@ -349,6 +349,10 @@ impl IoGlobalContext {
         self.services.cores
     }
 
+    pub fn host(&self) -> &Arc<GlobalContext> {
+        self.scheduler.host()
+    }
+
     /// Instance-scoped counter tracking active `.goose` stripe column-encoder threads so
     /// concurrent sink writers share one `<= available_parallelism()` thread budget.
     pub fn stripe_encode_threads(&self) -> Arc<AtomicUsize> {

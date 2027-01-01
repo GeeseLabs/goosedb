@@ -669,7 +669,7 @@ impl JobManager {
         };
         let live = self.live_output(id);
         let result_mode = ResultMode::parse(req.result_mode.as_deref())?;
-        let deadline_scope = deadline.enter();
+        let deadline_scope = deadline.enter_for_host(Arc::clone(&control.global));
         let deadline = goose_vector::QueryDeadline::current();
         let mut committed = false;
         let mut last_sink = None;
@@ -909,7 +909,7 @@ impl JobManager {
             let _deadline = answer
                 .as_ref()
                 .is_ok_and(|q| !q.committed)
-                .then(|| deadline.enter());
+                .then(|| deadline.enter_for_host(Arc::clone(&control.global)));
             self.store.update(&r)
         };
         // The object store caches the CAS winner or marks an uncertain failure.

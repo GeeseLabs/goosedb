@@ -126,6 +126,7 @@ impl RecordBatchStream {
 
     pub(crate) fn distributed(
         schema: Schema,
+        host: Arc<goose_ir::GlobalContext>,
         cancelled: Arc<AtomicBool>,
         deadline: goose_vector::QueryDeadline,
         run: impl FnOnce(
@@ -145,7 +146,9 @@ impl RecordBatchStream {
             loop {
                 match acknowledged.recv_timeout(Duration::from_millis(50)) {
                     Ok(()) => return Ok(()),
-                    Err(mpsc::RecvTimeoutError::Timeout) if deadline.remaining_ms() == Some(0) => {
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                        if deadline.remaining_ms_for_host(&host) == Some(0) =>
+                    {
                         return Err(
                             goose_exec::ExecError::cancelled("Query deadline expired").into()
                         );
@@ -470,6 +473,12 @@ impl RecordBatchStream {
         + Send
         + 'static,
     ) -> exn::Result<Self, DataFrameError> {
-        Self::distributed(schema, cancelled, deadline, producer)
+        Self::distributed(
+            schema,
+            goose_ir::GlobalContext::builder_from_host().build(),
+            cancelled,
+            deadline,
+            producer,
+        )
     }
 }

@@ -51,6 +51,7 @@ const HOUR: u64 = 3_600_000 * MS;
 /// A simulated context, entered on the calling thread, and its pool.
 struct Sim {
     runtime: Arc<SimRuntime>,
+    context: Arc<GlobalContext>,
     pool: MorselThreadPool,
     _entered: goose_ir::GlobalContextGuard,
 }
@@ -61,10 +62,12 @@ fn simulate(config: SimConfig, workers: usize) -> Sim {
         .simulation(runtime.clone())
         .parallelism(workers)
         .build();
+    let _entered = context.enter();
     Sim {
         pool: MorselThreadPool::simulated(runtime.clone(), workers),
         runtime,
-        _entered: context.enter(),
+        context,
+        _entered,
     }
 }
 
@@ -314,7 +317,8 @@ fn simultaneous_timeout_and_wake_resume_a_driver_once() {
             move |_| signal.notify(),
         );
     }
-    let _deadline = goose_vector::QueryDeadline::after_ms(Some(10)).enter();
+    let _deadline = goose_vector::QueryDeadline::after_ms_for_host(&sim.context, Some(10))
+        .enter_for_host(Arc::clone(&sim.context));
     let resumed = Mutex::new(Vec::new());
     sim.pool.scope_quanta(2, &|_| false, &|driver, parked, _| {
         // Like a real driver, a blocked one looks at its source again when it resumes:
@@ -632,8 +636,8 @@ fn deadlines_are_exact_virtual_instants_and_cap_every_wait() {
     // A deadline that is not a whole number of milliseconds from the clock's origin.
     let sim = simulate(SimConfig::new(14), 1);
     sim.runtime.advance_to(1_234_567);
-    let deadline = goose_vector::QueryDeadline::after_ms(Some(3));
-    let _deadline = deadline.enter();
+    let deadline = goose_vector::QueryDeadline::after_ms_for_host(&sim.context, Some(3));
+    let _deadline = deadline.enter_for_host(Arc::clone(&sim.context));
     let signal = Arc::new(DriverSignal::default());
     let expired_at = Mutex::new(None);
     sim.pool.scope_quanta(1, &|_| (), &|_, (), _| {
@@ -648,13 +652,13 @@ fn deadlines_are_exact_virtual_instants_and_cap_every_wait() {
     // A polled source and a blocking wait never sleep past the deadline.
     let sim = simulate(SimConfig::new(15), 1);
     sim.runtime.advance_to(250_000);
-    let deadline = goose_vector::QueryDeadline::after_ms(Some(1));
-    let _deadline = deadline.enter();
+    let deadline = goose_vector::QueryDeadline::after_ms_for_host(&sim.context, Some(1));
+    let _deadline = deadline.enter_for_host(Arc::clone(&sim.context));
     DriverBlock::output_credit(None).wait_local();
     assert_eq!(sim.runtime.now_ns(), 250_000 + MS);
     let sim = simulate(SimConfig::new(16), 1);
-    let deadline = goose_vector::QueryDeadline::after_ms(Some(1));
-    let _deadline = deadline.enter();
+    let deadline = goose_vector::QueryDeadline::after_ms_for_host(&sim.context, Some(1));
+    let _deadline = deadline.enter_for_host(Arc::clone(&sim.context));
     let polls = Mutex::new(Vec::new());
     sim.pool.scope_quanta(1, &|_| (), &|_, (), _| {
         polls.lock().push(sim.runtime.now_ns());
@@ -730,7 +734,8 @@ fn credit_exhaustion_suspends_a_producer_until_the_simulated_consumer_grants_cre
         SimEvent::new(EventKind::Workload, "consumer", 0),
         move |_| consumer.grant(),
     );
-    let _deadline = goose_vector::QueryDeadline::after_ms(Some(5_000)).enter();
+    let _deadline = goose_vector::QueryDeadline::after_ms_for_host(&sim.context, Some(5_000))
+        .enter_for_host(Arc::clone(&sim.context));
     let sent_at = Mutex::new(Vec::new());
     let results = goose_exec::test_utils::pool::credit::run(1, |_| {
         for _ in 0..2 {
@@ -749,7 +754,8 @@ fn credit_exhaustion_suspends_a_producer_until_the_simulated_consumer_grants_cre
     // Without a consumer the suspended producer stops at the deadline instead of hanging.
     let sim = simulate(SimConfig::new(18), 1);
     let window = Window::new(1);
-    let _deadline = goose_vector::QueryDeadline::after_ms(Some(5)).enter();
+    let _deadline = goose_vector::QueryDeadline::after_ms_for_host(&sim.context, Some(5))
+        .enter_for_host(Arc::clone(&sim.context));
     let error = goose_exec::test_utils::pool::credit::run(1, |_| {
         window.send()?;
         window.send()
