@@ -185,6 +185,13 @@ impl GooseMorselCursor {
             });
             let skip_sidecars =
                 is_layout_only || is_index_only_valid || is_index_only_from_cached_pgi;
+            // Sidecar omission driven solely by this morsel's `page_range` (e.g. every page in
+            // this sub-stripe morsel is pruned by length bounds or answered by page stats) must
+            // stay local to this cursor: publishing an index-only `SharedColMeta` without `dict`,
+            // `fsst`, `zdict`, or `offsets` into `SharedStripeMeta` would break sibling morsels
+            // decoding unpruned pages of the same stripe.
+            let publish_shared =
+                !is_index_only_from_cached_pgi || is_layout_only || is_index_only_valid;
             let wanted_mask = if is_index_only_from_cached_pgi {
                 None
             } else {
@@ -217,6 +224,7 @@ impl GooseMorselCursor {
                             offsets: sliced.offsets,
                             page_dict_masks: None,
                             prefetched,
+                            publish_shared: true,
                         },
                     )?;
                     continue;
@@ -242,6 +250,7 @@ impl GooseMorselCursor {
                         offsets: None,
                         page_dict_masks: None,
                         prefetched: None,
+                        publish_shared,
                     },
                 )?;
                 continue;
@@ -311,6 +320,7 @@ impl GooseMorselCursor {
                             offsets: None,
                             page_dict_masks: None,
                             prefetched: None,
+                            publish_shared,
                         },
                     )?;
                 }
@@ -338,6 +348,7 @@ impl GooseMorselCursor {
             offsets: offsets_bytes,
             page_dict_masks,
             prefetched,
+            publish_shared,
         } = raw;
         let (shared_prefetched_data, local_prefetched_data) = match prefetched {
             Some(PrefetchedColData::Shared(b)) => (Some(b), None),
@@ -408,7 +419,7 @@ impl GooseMorselCursor {
             prefetched_data: shared_prefetched_data,
             page_dict_masks,
         });
-        if let Some(shared_stripe) = self.morsel.shared_meta() {
+        if publish_shared && let Some(shared_stripe) = self.morsel.shared_meta() {
             let mut guard = shared_stripe.cols.lock();
             if guard[col_i].is_none() {
                 guard[col_i] = Some(Arc::clone(&shared));
@@ -535,6 +546,7 @@ impl GooseMorselCursor {
                         offsets: raw_offsets[i].take(),
                         page_dict_masks: raw_masks[i].take(),
                         prefetched,
+                        publish_shared: true,
                     },
                 )?;
             }
