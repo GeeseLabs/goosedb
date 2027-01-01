@@ -89,7 +89,7 @@ fn sample_argument(i: Grammar<'_>) -> Parsed<'_, SampleArgument> {
     let list = rule! {#parens | #named_array | #array}.map(OptionValue::List);
     let signed = rule! {("+" | "-") ~ ^#number}.map(|(s, n)| {
         OptionValue::Scalar(OptionAtom::Number(if s.text == "-" {
-            format!("-{}", n.text)
+            format!("-{}", n.value())
         } else {
             n.value()
         }))

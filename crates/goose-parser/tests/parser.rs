@@ -1557,3 +1557,105 @@ fn catalog_sandbox_optimize_and_parse_error_diagnostic_branches() {
     assert_eq!(str_val.value.to_string(), "'o''k'");
     assert_eq!(str_val.into_string().as_deref(), Some("o'k"));
 }
+
+#[test]
+fn numeric_literals_support_sql2023_single_underscore_separators() {
+    let parse_first_value = |sql: &str| {
+        let stmt = parse(sql).unwrap_or_else(|e| panic!("failed to parse `{sql}`: {e}"));
+        let Statement::Query(q) = stmt else {
+            panic!("expected query for `{sql}`");
+        };
+        let SetExpr::Select(sel) = q.body.as_ref() else {
+            panic!("expected select for `{sql}`");
+        };
+        let SelectItem::UnnamedExpr(expr) = &sel.projection[0] else {
+            panic!("expected unnamed expr for `{sql}`");
+        };
+        match &expr.kind {
+            ExprKind::Value(v) => v.value.clone(),
+            other => panic!("expected value for `{sql}`, got {other:?}"),
+        }
+    };
+
+    assert_eq!(
+        parse_first_value("SELECT 1_000_000"),
+        Value::Number("1000000".to_owned())
+    );
+    assert_eq!(
+        parse_first_value("SELECT 3.141_592"),
+        Value::Number("3.141592".to_owned())
+    );
+    assert_eq!(
+        parse_first_value("SELECT .5_0"),
+        Value::Number(".50".to_owned())
+    );
+    assert_eq!(
+        parse_first_value("SELECT 5_0."),
+        Value::Number("50.".to_owned())
+    );
+    assert_eq!(
+        parse_first_value("SELECT 1_000.2_5e-1_0"),
+        Value::Number("1000.25e-10".to_owned())
+    );
+    assert_eq!(
+        parse_first_value("SELECT 0xff_00"),
+        Value::HexStringLiteral("ff00".to_owned())
+    );
+    assert_eq!(
+        parse_first_value("SELECT 0XAB_CD"),
+        Value::HexStringLiteral("ABCD".to_owned())
+    );
+    assert_eq!(
+        parse_first_value("SELECT 0b1010_0101"),
+        Value::Number("165".to_owned())
+    );
+    assert_eq!(
+        parse_first_value("SELECT 0B1111_0000_1111"),
+        Value::Number("3855".to_owned())
+    );
+
+    // Leading underscore is an identifier, not a numeric literal.
+    let ident_stmt = parse("SELECT _100").unwrap();
+    let Statement::Query(q) = ident_stmt else {
+        panic!("expected query");
+    };
+    let SetExpr::Select(sel) = q.body.as_ref() else {
+        panic!("expected select");
+    };
+    let SelectItem::UnnamedExpr(expr) = &sel.projection[0] else {
+        panic!("expected unnamed expr");
+    };
+    assert!(
+        matches!(&expr.kind, ExprKind::Identifier(id) if id.value == "_100"),
+        "expected identifier `_100`, got {:?}",
+        expr.kind
+    );
+
+    // Trailing, consecutive, boundary, or malformed underscores must be rejected.
+    for bad in [
+        "SELECT 100_",
+        "SELECT 1__000",
+        "SELECT 1_.0",
+        "SELECT 1._0",
+        "SELECT 1.5_",
+        "SELECT 1.5__0",
+        "SELECT 1e_5",
+        "SELECT 1e+_5",
+        "SELECT 1e5_",
+        "SELECT 1e1__0",
+        "SELECT 0x_ff",
+        "SELECT 0xff_",
+        "SELECT 0xff__00",
+        "SELECT 0b",
+        "SELECT 0b_101",
+        "SELECT 0b101_",
+        "SELECT 0b10__01",
+        "SELECT 0b102",
+        "SELECT ._5",
+    ] {
+        assert!(
+            parse(bad).is_err(),
+            "expected invalid numeric literal `{bad}` to be rejected"
+        );
+    }
+}

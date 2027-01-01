@@ -45,6 +45,7 @@ use crate::ast::WindowSpec;
 use crate::ast::WindowType;
 use crate::lexer::Kind;
 use crate::lexer::Token;
+use crate::lexer::strip_underscores;
 use crate::parser::NameRole;
 use crate::parser::expr;
 use crate::parser::ident;
@@ -490,6 +491,50 @@ fn date_field(i: Grammar<'_>) -> Parsed<'_, DateTimeField> {
     Ok((rest, field))
 }
 
+fn binary_to_decimal(bits: &str) -> String {
+    let mut value: u128 = 0;
+    let mut overflow = false;
+    for b in bits.bytes() {
+        if b == b'_' {
+            continue;
+        }
+        let bit = u128::from(b - b'0');
+        match value.checked_shl(1).and_then(|v| v.checked_add(bit)) {
+            Some(next) => value = next,
+            None => {
+                overflow = true;
+                break;
+            }
+        }
+    }
+    if !overflow {
+        return value.to_string();
+    }
+    let mut digits: Vec<u8> = vec![0];
+    for b in bits.bytes() {
+        if b == b'_' {
+            continue;
+        }
+        let mut carry = b - b'0';
+        for d in &mut digits {
+            let cur = (*d) * 2 + carry;
+            *d = cur % 10;
+            carry = cur / 10;
+        }
+        if carry != 0 {
+            digits.push(carry);
+        }
+    }
+    while digits.len() > 1 && *digits.last().unwrap() == 0 {
+        digits.pop();
+    }
+    digits
+        .into_iter()
+        .rev()
+        .map(|d| char::from(b'0' + d))
+        .collect()
+}
+
 pub(crate) fn literal(i: Grammar<'_>) -> Parsed<'_, ValueWithSpan> {
     let string = token_if(
         |t| t.kind == Kind::String && t.text.starts_with('\''),
@@ -505,14 +550,15 @@ pub(crate) fn literal(i: Grammar<'_>) -> Parsed<'_, ValueWithSpan> {
     let scalar = token_map(
         |t| {
             Some(match t.kind {
-                Kind::Hex => Value::HexStringLiteral(t.text[2..].to_owned()),
+                Kind::Hex => Value::HexStringLiteral(strip_underscores(&t.text[2..])),
+                Kind::Binary => Value::Number(binary_to_decimal(&t.text[2..])),
                 Kind::NationalString | Kind::EscapedString => Value::String(t.value()),
                 Kind::Parameter => Value::Placeholder(t.text.to_owned()),
                 Kind::Symbol if t.text == "?" => Value::Placeholder(t.text.to_owned()),
                 Kind::String if t.text.starts_with('$') || t.text.starts_with('\'') => {
                     Value::String(t.value())
                 }
-                Kind::Number => Value::Number(t.text.to_owned()),
+                Kind::Number => Value::Number(t.value()),
                 Kind::Word if t.word("NULL") => Value::Null,
                 Kind::Word if t.word("TRUE") || t.word("FALSE") => Value::Boolean(t.word("TRUE")),
                 _ => return None,
@@ -539,9 +585,14 @@ pub(crate) fn ty(i: Grammar<'_>) -> Parsed<'_, DataType> {
         name.push(' ');
         name.push_str(&second.text.to_ascii_uppercase());
     }
-    let integer = || token_map(|t| t.text.parse::<u64>().ok(), "Expected unsigned integer");
+    let integer = || {
+        token_map(
+            |t| (t.kind == Kind::Number).then(|| t.value().parse::<u64>().ok())?,
+            "Expected unsigned integer",
+        )
+    };
     let signed = token_map(
-        |t| t.text.parse::<i64>().ok().filter(|n| *n >= 0),
+        |t| (t.kind == Kind::Number).then(|| t.value().parse::<i64>().ok().filter(|n| *n >= 0))?,
         "Invalid scale",
     );
     let scale =
