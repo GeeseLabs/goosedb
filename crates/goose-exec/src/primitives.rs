@@ -46,3 +46,4 @@ pub(crate) mod scatter_agg_acc;
 pub(crate) mod span;
 pub(crate) mod tile;
 pub(crate) mod tuple_arena;
+pub(crate) mod workspace;

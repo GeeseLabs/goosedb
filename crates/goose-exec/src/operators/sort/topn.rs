@@ -14,13 +14,12 @@
 
 //! Unboxed columnar `TopN` candidate buffer.
 //!
-//! Instead of boxing every entering row into two heap-allocated `Vec<ScalarValue>` buffers,
-//! surviving candidates are kept in compact columnar [`RowVector`] chunks alongside their flat
+//! Surviving candidates are kept in compact columnar [`RowVector`] chunks alongside their flat
 //! sort-key columns. Incoming batches are filtered in place against both the shared `TopNCutoff`
 //! and the local `fetch`-th boundary (using a lossless `u64` normalized key when available, or
-//! direct flat-column comparison otherwise). Dead chunks are compacted down to at most `fetch`
-//! sorted rows whenever buffered rows reach `2 * fetch`, keeping memory bounded while eliminating
-//! per-row scalar boxing and string cloning.
+//! direct flat-column comparison otherwise). Buffered chunks are compacted down to at most `fetch`
+//! sorted rows whenever buffered rows reach the compaction threshold (which scales with `fetch`
+//! under bounded memory pools), keeping memory bounded without per-row scalar boxing.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -33,6 +32,9 @@ use goose_vector::RowVector;
 use goose_vector::Vector;
 
 use crate::error::ExecError;
+use crate::memory_pool::MemoryReservation;
+use crate::metrics::TopNCounters;
+use crate::operators::ordering::comparator;
 use crate::operators::sort::FinishSortParams;
 use crate::operators::sort::LocalSortState;
 use crate::operators::sort::SortPrograms;
@@ -42,7 +44,11 @@ use crate::operators::sort::gather_chunk_from_batches;
 use crate::operators::sort::input_allocations;
 use crate::operators::sort::merge;
 use crate::operators::sort::note_key_oom;
+use crate::operators::sort::programs::FlatKeyEvalState;
 use crate::operators::sort::radix;
+use crate::primitives::workspace::slice_referenced_columns;
+use crate::spill_buffer::BatchStream;
+use crate::spill_buffer::SpillableBatchBuffer;
 
 pub(crate) struct TopNIngestSpec<'a> {
     pub(crate) fetch: usize,
@@ -58,12 +64,6 @@ pub(crate) struct TopNIngestStats<'a> {
     pub(crate) evaluated_keys: &'a mut usize,
     pub(crate) key_oom: &'a mut bool,
 }
-use crate::memory_pool::MemoryPool;
-use crate::memory_pool::MemoryReservation;
-use crate::metrics::TopNCounters;
-use crate::operators::ordering::comparator;
-use crate::spill_buffer::BatchStream;
-use crate::spill_buffer::SpillableBatchBuffer;
 
 /// One retained columnar chunk of TopN candidates with its evaluated flat sort keys.
 pub(crate) struct RetainedChunk {
@@ -119,6 +119,25 @@ impl ColumnarTopN {
         self.total_rows == 0
     }
 
+    pub(crate) fn is_single_sorted_chunk(&self) -> bool {
+        self.chunks.len() == 1 && self.has_local_cutoff
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn total_rows(&self) -> usize {
+        self.total_rows
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.chunks.iter().map(|c| c.bytes).sum()
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn chunks(&self) -> &[RetainedChunk] {
+        &self.chunks
+    }
+
     pub(crate) fn take_chunks(&mut self) -> Vec<RetainedChunk> {
         self.total_rows = 0;
         self.has_local_cutoff = false;
@@ -164,35 +183,61 @@ impl ColumnarTopN {
             Some(sel) => sel,
             None => select_multi_fallback(&keys_vec, &offsets, total, keep, exprs, counters),
         };
-        let compacted_rows =
-            gather_chunk_from_batches(&rows_vec, &schema, &offsets, &selections, &selected)?
-                .into_compact();
-        let compacted_keys = gather_keys_from_chunks(&keys_vec, &offsets, &selected)?;
-        let new_bytes = RetainedChunk::unique_bytes(&compacted_rows, &compacted_keys);
-        // Both old and new chunks are live briefly while replacing; charge `new_bytes` before
-        // releasing old chunks so peak pool accounting remains conservative.
-        reservation.try_grow(new_bytes)?;
-        let old_bytes: usize = self.chunks.iter().map(|c| c.bytes).sum();
-        self.chunks.clear();
-        self.chunks.push(RetainedChunk {
-            rows: compacted_rows,
-            keys: compacted_keys,
-            bytes: new_bytes,
-        });
-        reservation.shrink(old_bytes.min(reservation.bytes()));
+
+        // Fast path: if every selected row is already the exact contiguous contents of a single
+        // existing chunk in order (always true for `fetch == 1` and for any sorted full-batch
+        // replacement), keep that chunk in place and drop all losers with zero extra allocation.
+        if let Some(bi) = self.chunks.iter().enumerate().find_map(|(bi, chunk)| {
+            let base = offsets[bi] as u32;
+            (chunk.rows.num_rows == keep
+                && selected
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &g)| g == base + i as u32))
+            .then_some(bi)
+        }) {
+            let survivor = self.chunks.swap_remove(bi);
+            let old_bytes: usize = self.chunks.iter().map(|c| c.bytes).sum();
+            self.chunks.clear();
+            self.chunks.push(survivor);
+            reservation.shrink(old_bytes.min(reservation.bytes()));
+        } else {
+            let bounded = reservation.pool().is_some_and(|p| p.is_bounded());
+            let gathered =
+                gather_chunk_from_batches(&rows_vec, &schema, &offsets, &selections, &selected)?;
+            let compacted_rows = if bounded {
+                gathered.into_detached_slabs()
+            } else {
+                gathered.into_compact()
+            };
+            let compacted_keys = gather_keys_from_chunks(&keys_vec, &offsets, &selected)?;
+            let new_bytes = RetainedChunk::unique_bytes(&compacted_rows, &compacted_keys);
+            // Both old and new chunks are live briefly while replacing; charge `new_bytes` before
+            // releasing old chunks so peak pool accounting remains conservative.
+            reservation.try_grow(new_bytes)?;
+            let old_bytes: usize = self.chunks.iter().map(|c| c.bytes).sum();
+            self.chunks.clear();
+            self.chunks.push(RetainedChunk {
+                rows: compacted_rows,
+                keys: compacted_keys,
+                bytes: new_bytes,
+            });
+            reservation.shrink(old_bytes.min(reservation.bytes()));
+        }
         self.total_rows = keep;
         self.has_local_cutoff = keep == fetch;
         counters.replacements = counters.replacements.saturating_add((total - keep) as u64);
         self.refresh_local_cutoff_u64(fetch, exprs);
         let published = self
             .has_local_cutoff
-            .then(|| self.chunks[0].keys[0].get_scalar(fetch - 1));
+            .then(|| self.chunks[0].keys.first().map(|k| k.get_scalar(fetch - 1)))
+            .flatten();
         Ok(published)
     }
 
     fn refresh_local_cutoff_u64(&mut self, fetch: usize, exprs: &[SortExpr]) {
         self.cutoff_u64 = None;
-        if !self.has_local_cutoff {
+        if !self.has_local_cutoff || exprs.is_empty() {
             return;
         }
         let keys = &self.chunks[0].keys;
@@ -247,72 +292,38 @@ impl ColumnarTopN {
         let counters = &mut *stats.counters;
         let evaluated_keys = &mut *stats.evaluated_keys;
         let key_oom = &mut *stats.key_oom;
+        let exprs = Arc::clone(&compiled.exprs);
+        if exprs.is_empty() && self.has_local_cutoff {
+            return Ok(());
+        }
+
+        let bounded = reservation.pool().is_some_and(|p| p.is_bounded());
         let mut scratch = MemoryReservation::new(reservation.pool().cloned(), "TopN keys");
         let (source, start, len) = input;
         let slice;
         let batch = if len == source.num_rows {
             source
         } else {
-            slice = crate::operators::window::slice_referenced_columns(
-                source,
-                start,
-                len,
-                referenced,
-                &mut scratch,
-            )?;
+            slice = slice_referenced_columns(source, start, len, referenced, &mut scratch)?;
             &slice
         };
+        let mut live = scratch.bytes();
         let mut seen = input_allocations(batch);
-        let compacted;
-        let eval_batch = if preserve_dictionaries {
-            compacted = note_key_oom(
-                crate::operators::sort::compact_dictionary_columns(
-                    batch,
-                    batch.selection.as_ref(),
-                    referenced,
-                    &mut scratch,
-                    &mut seen,
-                    None,
-                ),
-                key_oom,
-            )?;
-            &compacted
-        } else {
-            batch
-        };
-        let exprs = Arc::clone(&compiled.exprs);
-        let mut flat: Vec<FlatVector> = Vec::with_capacity(exprs.len());
-        for index in 0..exprs.len() {
-            let live = scratch.bytes();
-            let eval_scope = scratch.pool().and_then(MemoryPool::enter_eval_memory_scope);
-            let value = note_key_oom(
-                compiled.eval_one(index, eval_batch, preserve_dictionaries),
-                key_oom,
-            )?;
-            *evaluated_keys = index + 1;
-            let mut temporary = goose_ir::hash::TableSet::default();
-            let mut peak = live;
-            value.visit_allocations(&mut |id, bytes| {
-                if !seen.contains(&id) && temporary.insert(id) {
-                    peak = peak.saturating_add(bytes);
-                }
-            });
-            note_key_oom(scratch.absorb_eval_scope_resize(eval_scope, peak), key_oom)?;
-            note_key_oom(
-                scratch.try_grow(crate::operators::window::flatten_workspace_bytes(&value)),
-                key_oom,
-            )?;
-            let key = value.try_to_flat_shared().map_err(ExecError::from_vector)?;
-            drop(value);
-            let mut retained = live;
-            key.visit_allocations(&mut |id, bytes| {
-                if seen.insert(id) {
-                    retained = retained.saturating_add(bytes);
-                }
-            });
-            note_key_oom(scratch.try_resize(retained), key_oom)?;
-            flat.push(key);
-        }
+        let flat = note_key_oom(
+            compiled.flat_tracking_in(
+                batch,
+                1,
+                &mut scratch,
+                FlatKeyEvalState {
+                    live: &mut live,
+                    seen: &mut seen,
+                    evaluated_keys,
+                    preserve_dictionaries,
+                    referenced: Some(referenced),
+                },
+            ),
+            key_oom,
+        )?;
 
         let active = batch.active_rows();
         note_key_oom(
@@ -417,7 +428,10 @@ impl ColumnarTopN {
             return Ok(());
         }
 
-        // Never retain more than `fetch` candidates from one batch.
+        // Never retain more than `fetch` candidates from one batch. When keeping a full `fetch`
+        // rows from this batch, sort them in best-first key order so `compact()` can adopt the
+        // chunk in place with zero extra copy when it dominates earlier chunks.
+        let mut sorted_by_key = false;
         if candidates.len() > fetch {
             if let Some(layout) = radix::KeyLayout::plan_with_cap(&flat, &exprs, 8)
                 && layout.exact
@@ -428,6 +442,7 @@ impl ColumnarTopN {
                     }),
                     key_oom,
                 )?;
+                sorted_by_key = true;
             } else if let Some(layout) = radix::KeyLayout::plan_with_cap(&flat, &exprs, 16)
                 && layout.exact
             {
@@ -437,6 +452,10 @@ impl ColumnarTopN {
                     }),
                     key_oom,
                 )?;
+                sorted_by_key = true;
+            } else if exprs.is_empty() {
+                candidates.truncate(fetch);
+                sorted_by_key = true;
             } else {
                 let order = comparator(&flat, &exprs);
                 let calls = std::cell::Cell::new(0u64);
@@ -446,12 +465,26 @@ impl ColumnarTopN {
                 };
                 candidates.select_nth_unstable_by(fetch - 1, cmp);
                 candidates.truncate(fetch);
+                candidates.sort_unstable_by(cmp);
                 counters.comparisons = counters.comparisons.saturating_add(calls.get());
+                sorted_by_key = true;
             }
+        } else if candidates.len() == fetch && fetch > 1 && !exprs.is_empty() {
+            let order = comparator(&flat, &exprs);
+            let calls = std::cell::Cell::new(0u64);
+            let cmp = |a: &u32, b: &u32| {
+                calls.set(calls.get() + 1);
+                order(*a as usize, *b as usize).then_with(|| a.cmp(b))
+            };
+            candidates.sort_unstable_by(cmp);
+            counters.comparisons = counters.comparisons.saturating_add(calls.get());
+            sorted_by_key = true;
         }
 
-        // Preserve original row order inside the chunk so tie stability is deterministic.
-        candidates.sort_unstable();
+        if !sorted_by_key {
+            // Preserve original row order inside partial chunks so tie stability is deterministic.
+            candidates.sort_unstable();
+        }
         let kept_len = candidates.len();
         let est_chunk_bytes = source
             .decoded_bytes()
@@ -466,21 +499,49 @@ impl ColumnarTopN {
             return Err(err);
         }
 
-        let kept_rows = if kept_len == source.num_rows && source.selection.is_none() {
-            source.clone().into_compact()
-        } else if start == 0 {
-            source.take(&candidates).into_compact()
-        } else {
-            let source_indices: Vec<u32> = candidates.iter().map(|&r| r + start as u32).collect();
-            source.take(&source_indices).into_compact()
+        let identity_full = kept_len == source.num_rows
+            && source.selection.is_none()
+            && (!sorted_by_key || candidates.iter().enumerate().all(|(i, &r)| r == i as u32));
+        let kept_rows = {
+            let taken = if identity_full {
+                source.clone()
+            } else if start == 0 {
+                source.take(&candidates)
+            } else {
+                let source_indices: Vec<u32> =
+                    candidates.iter().map(|&r| r + start as u32).collect();
+                source.take(&source_indices)
+            };
+            if bounded {
+                taken.into_detached_slabs()
+            } else {
+                taken.into_compact()
+            }
         };
-        let kept_keys: Vec<FlatVector> = if kept_len == batch.num_rows && batch.selection.is_none()
-        {
+        let identity_batch = kept_len == batch.num_rows
+            && batch.selection.is_none()
+            && (!sorted_by_key || candidates.iter().enumerate().all(|(i, &r)| r == i as u32));
+        let kept_keys: Vec<FlatVector> = if identity_batch {
             flat.into_iter()
-                .map(|k| k.repack_sparse_slabs_opt().unwrap_or(k))
+                .map(|k| {
+                    if bounded {
+                        k.detach_oversized_slabs_opt().unwrap_or(k)
+                    } else {
+                        k.repack_sparse_slabs_opt().unwrap_or(k)
+                    }
+                })
                 .collect()
         } else {
-            flat.iter().map(|k| k.take(&candidates)).collect()
+            flat.iter()
+                .map(|k| {
+                    let taken = k.take(&candidates);
+                    if bounded {
+                        taken.detach_oversized_slabs_opt().unwrap_or(taken)
+                    } else {
+                        taken
+                    }
+                })
+                .collect()
         };
         let exact_bytes = RetainedChunk::unique_bytes(&kept_rows, &kept_keys);
         if exact_bytes > est_chunk_bytes
@@ -503,10 +564,15 @@ impl ColumnarTopN {
             bytes: exact_bytes,
         });
 
-        let compact_threshold = fetch.saturating_mul(2).max(4096);
+        let compact_threshold = if bounded {
+            fetch.saturating_mul(2).max(1)
+        } else {
+            fetch.saturating_mul(2).max(4096)
+        };
+        let max_chunks = if bounded { 4 } else { 16 };
         let should_compact = (!self.has_local_cutoff && self.total_rows >= fetch)
             || self.total_rows >= compact_threshold
-            || self.chunks.len() >= 16;
+            || self.chunks.len() >= max_chunks;
         if should_compact {
             drop(scratch);
             match self.compact(fetch, &exprs, reservation, counters) {
@@ -518,15 +584,18 @@ impl ColumnarTopN {
                     }
                 }
                 Err(err) => {
-                    // Roll back the just-appended chunk so `LocalTopNState`'s external-sort
-                    // fallback re-ingests `source[start..]` without duplicating rows or leaking
-                    // reserved bytes.
+                    // Roll back the just-appended chunk so `LocalTopNState`'s slice retry or
+                    // external-sort fallback re-ingests `source[start..]` without duplicating rows
+                    // or leaking reserved bytes.
                     if let Some(rolled_back) = self.chunks.pop() {
                         let dropped = rolled_back.rows.num_rows;
                         self.total_rows = self.total_rows.saturating_sub(dropped);
                         counters.payload_copies =
                             counters.payload_copies.saturating_sub(dropped as u64);
                         reservation.shrink(reservation.bytes().saturating_sub(before));
+                    }
+                    if err.code == ErrorCode::MemoryLimitExceeded && len > 1 {
+                        *key_oom = true;
                     }
                     return Err(err);
                 }
@@ -565,8 +634,10 @@ fn select_packed<K: Ord>(
         .map(|&r| (encode(r as usize), r))
         .collect();
     packed.select_nth_unstable(fetch - 1);
+    packed.truncate(fetch);
+    packed.sort_unstable();
     candidates.clear();
-    candidates.extend(packed.into_iter().take(fetch).map(|(_, r)| r));
+    candidates.extend(packed.into_iter().map(|(_, r)| r));
     scratch.shrink(bytes);
     Ok(())
 }
@@ -604,6 +675,9 @@ fn select_multi_fallback(
     exprs: &[SortExpr],
     counters: &mut TopNCounters,
 ) -> Vec<u32> {
+    if exprs.is_empty() {
+        return (0..keep as u32).collect();
+    }
     let mut indices: Vec<u32> = (0..total as u32).collect();
     let calls = std::cell::Cell::new(0u64);
     let cmp = |a: &u32, b: &u32| {
@@ -672,7 +746,8 @@ fn gather_keys_from_chunks(
 
 /// Final multi-driver columnar merge for `merge_topn_candidates`.
 pub(crate) fn merge_columnar_chunks(
-    chunks: Vec<RetainedChunk>,
+    mut chunks: Vec<RetainedChunk>,
+    single_sorted: bool,
     mut charge: MemoryReservation,
     compiled: Arc<SortPrograms>,
     params: &FinishSortParams<'_>,
@@ -688,6 +763,50 @@ pub(crate) fn merge_columnar_chunks(
             BatchStream::default(),
         ));
     }
+    check()?;
+    if single_sorted && chunks.len() == 1 {
+        let chunk = chunks.pop().expect("checked single chunk");
+        let rows = chunk.rows;
+        drop(chunk.keys);
+        let chunk_rows = params.batch_size.max(1);
+        let mut out = SpillableBatchBuffer::new(
+            params.memory_pool.clone(),
+            params.spill_runtime.clone(),
+            params.metrics.clone(),
+            "TopNOutput",
+        );
+        if skip == 0 && keep_end == rows.num_rows && rows.num_rows <= chunk_rows {
+            if crate::flow::is_active() {
+                params.metrics.add_output_bytes(rows.decoded_bytes() as u64);
+            }
+            // Ownership transfers directly into `out`, avoiding a transient 2x peak charge.
+            charge.clear();
+            out.push(rows)?;
+        } else {
+            let rows_bytes = rows.approx_memory_bytes();
+            charge.shrink(charge.bytes().saturating_sub(rows_bytes));
+            let mut offset = skip;
+            while offset < keep_end {
+                check()?;
+                let len = (keep_end - offset).min(chunk_rows);
+                let batch = rows.slice(offset, len);
+                if crate::flow::is_active() {
+                    params
+                        .metrics
+                        .add_output_bytes(batch.decoded_bytes() as u64);
+                }
+                out.push(batch)?;
+                offset += len;
+            }
+            drop(rows);
+            charge.clear();
+        }
+        let stream = out.finish()?;
+        params.metrics.add_rows_out(stream.num_rows() as u64);
+        params.metrics.add_batches_out(stream.num_batches() as u64);
+        return Ok(crate::operators::sort::MergedTopN::Done(stream));
+    }
+
     let out = match gather_columnar_chunks(
         &chunks,
         &mut charge,
@@ -749,6 +868,8 @@ fn gather_columnar_chunks(
     )? {
         Some(sel) => sel,
         None => {
+            let idx_bytes = total_rows.saturating_mul(size_of::<u32>());
+            charge.try_grow(idx_bytes)?;
             let all = select_multi_fallback(
                 &keys_vec,
                 &offsets,
@@ -757,6 +878,7 @@ fn gather_columnar_chunks(
                 params.sort_exprs,
                 counters,
             );
+            charge.shrink(idx_bytes);
             all[range].to_vec()
         }
     };

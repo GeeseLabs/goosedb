@@ -239,10 +239,12 @@ fn union_sink_needs_seal(
                 } else {
                     ctx.config.num_drivers.max(1)
                 };
+            // `ColumnarTopN` buffers up to `2 * fetch` rows before compacting into `fetch` rows,
+            // holding up to `3 * fetch` candidates simultaneously at compaction peak.
             let per_row =
-                crate::operators::sort::heap_candidate_bytes(schema.len(), programs.exprs.len())
-                    .saturating_add(schema.nominal_row_bytes());
+                crate::operators::sort::topn_candidate_bytes(schema, programs.exprs.len());
             let est_bytes = (*fetch as u64)
+                .saturating_mul(3)
                 .saturating_mul(per_row as u64)
                 .saturating_mul(drivers as u64);
             !pool.has_headroom_for(est_bytes)

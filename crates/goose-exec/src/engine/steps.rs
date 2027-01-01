@@ -330,7 +330,7 @@ pub enum DriverSink<'a> {
     WindowInput(
         SpillableBatchBuffer,
         Arc<OperatorMetrics>,
-        Option<crate::operators::window::RankPrefixState>,
+        Option<Box<crate::operators::window::RankPrefixState>>,
     ),
 
     HashAgg(AggregateSink),

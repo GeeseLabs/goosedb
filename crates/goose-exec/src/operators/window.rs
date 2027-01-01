@@ -44,10 +44,7 @@ use partition_sort::order_partition;
 pub use prefilter::RankPrefix;
 pub use prefilter::RankPrefixState;
 use prefilter::competing_partition_keys;
-pub use prefilter::concat_workspace_bytes;
-pub use prefilter::flatten_workspace_bytes;
 pub use prefilter::prefilter_with_keys;
-pub(crate) use prefilter::slice_referenced_columns;
 pub(crate) use prefilter::slice_selectivity;
 pub use prefilter::streaming_bounded_rank_prefilter;
 pub use spill::WindowStage;
@@ -67,6 +64,9 @@ use crate::operators::hash_agg::AggSpec;
 use crate::operators::ordering::comparator;
 use crate::operators::ordering::concat_batches;
 use crate::pool::MorselThreadPool;
+pub use crate::primitives::workspace::concat_workspace_bytes;
+pub use crate::primitives::workspace::flatten_workspace_bytes;
+pub(crate) use crate::primitives::workspace::slice_referenced_columns;
 
 pub struct PreparedWindow<'a> {
     expr: &'a WindowExpr,

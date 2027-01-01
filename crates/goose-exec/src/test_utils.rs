@@ -763,13 +763,8 @@ pub mod operators {
     pub mod sort {
         pub use crate::operators::ordering::compare_vector_row_to_scalar;
         pub use crate::operators::sort::cutoff::TopNCutoff;
-        pub use crate::operators::sort::heap_topn::HEAP_SLOT;
-        pub use crate::operators::sort::heap_topn::HeapItem;
         pub use crate::operators::sort::heap_topn::LocalTopNState;
-        pub use crate::operators::sort::heap_topn::heap_candidate_bytes;
         pub use crate::operators::sort::heap_topn::merge_topn_states;
-        pub use crate::operators::sort::heap_topn::sort_candidates;
-        pub use crate::operators::sort::heap_topn::topn_batch_workspace;
         pub use crate::operators::sort::merge::FinishSortParams;
         pub use crate::operators::sort::merge::LocalSortState;
         pub use crate::operators::sort::merge::SortOutput;
@@ -826,7 +821,7 @@ pub mod operators {
         }
 
         pub fn descriptor_bytes(ty: &goose_ir::DataType, len: usize) -> usize {
-            crate::operators::sort::descriptor_bytes(ty, len)
+            crate::primitives::workspace::descriptor_bytes(ty, len)
         }
 
         pub fn input_allocations(

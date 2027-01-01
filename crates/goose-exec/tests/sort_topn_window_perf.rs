@@ -440,18 +440,12 @@ fn columnar_topn_matches_full_sort_with_cutoff_skip_and_multidriver() {
         let pool = MemoryPool::new(64 << 20);
         let cutoff = TopNCutoff::new(&specs, fetch, Some(pool.clone())).unwrap();
         let programs = SortPrograms::new(Arc::clone(&specs));
-        let mut d0 = LocalTopNState::new_columnar_with_pool(
-            fetch,
-            Arc::clone(&programs),
-            Some(pool.clone()),
-        )
-        .with_cutoff(Some(Arc::clone(&cutoff)));
-        let mut d1 = LocalTopNState::new_columnar_with_pool(
-            fetch,
-            Arc::clone(&programs),
-            Some(pool.clone()),
-        )
-        .with_cutoff(Some(Arc::clone(&cutoff)));
+        let mut d0 =
+            LocalTopNState::new_with_pool(fetch, Arc::clone(&programs), Some(pool.clone()))
+                .with_cutoff(Some(Arc::clone(&cutoff)));
+        let mut d1 =
+            LocalTopNState::new_with_pool(fetch, Arc::clone(&programs), Some(pool.clone()))
+                .with_cutoff(Some(Arc::clone(&cutoff)));
         for (i, b) in batches.iter().enumerate() {
             if i.is_multiple_of(2) {
                 d0.ingest(b).unwrap();
@@ -1283,8 +1277,8 @@ fn sort_uneven_tail_larger_than_first_batch_no_panic() {
         // 2. ColumnarTopN compact + merge_columnar_chunks path.
         let fetch = 25usize;
         let programs = SortPrograms::new(Arc::clone(&specs));
-        let mut s1 = LocalTopNState::new_columnar_with_pool(fetch, Arc::clone(&programs), None);
-        let mut s2 = LocalTopNState::new_columnar_with_pool(fetch, Arc::clone(&programs), None);
+        let mut s1 = LocalTopNState::new_with_pool(fetch, Arc::clone(&programs), None);
+        let mut s2 = LocalTopNState::new_with_pool(fetch, Arc::clone(&programs), None);
         for (idx, b) in batches.iter().enumerate() {
             if idx.is_multiple_of(2) {
                 s1.ingest(b).unwrap();
@@ -1386,12 +1380,9 @@ fn columnar_topn_compact_oom_fallback_no_duplicates() {
             Some(Arc::clone(&runtime)),
             Arc::clone(&metrics),
         );
-        let mut topn = LocalTopNState::new_columnar_with_pool(
-            fetch,
-            Arc::clone(&programs),
-            Some(Arc::clone(&pool)),
-        )
-        .with_fallback(Some(fallback));
+        let mut topn =
+            LocalTopNState::new_with_pool(fetch, Arc::clone(&programs), Some(Arc::clone(&pool)))
+                .with_fallback(Some(fallback));
         for b in &batches {
             topn.ingest(b).unwrap();
         }
@@ -1838,7 +1829,7 @@ fn bench_d2_release_suite() {
         url_base_ms / url_radix_ms
     );
 
-    // 2. ORDER BY ... LIMIT 10_000 on 512k rows (columnar TopN vs legacy HeapItem).
+    // 2. ORDER BY ... LIMIT 10_000 on 512k rows (columnar TopN).
     let fetch = 10_000usize;
     let programs = SortPrograms::new(Arc::clone(&sort_specs));
     let t1 = Instant::now();
@@ -1866,37 +1857,8 @@ fn bench_d2_release_suite() {
     .unwrap();
     assert_eq!(stream.num_rows(), fetch);
     let topn_col_ms = t1.elapsed().as_secs_f64() * 1000.0;
-
-    let t1b = Instant::now();
-    let mut legacy = LocalTopNState::new(fetch, Arc::clone(&sort_specs));
-    for b in &sort_batches {
-        legacy.ingest(b).unwrap();
-    }
-    let metrics_b = OperatorMetrics::new_arc();
-    let stream_b = merge_topn_states(
-        vec![legacy],
-        FinishSortParams {
-            schema: Arc::clone(&sort_schema),
-            sort_exprs: &sort_specs,
-            batch_size: batch_rows,
-            drivers: 1,
-            fetch: Some(fetch),
-            skip: 0,
-            memory_pool: None,
-            spill_runtime: None,
-            cancelled: None,
-            parent_cancelled: None,
-            metrics: &metrics_b,
-        },
-    )
-    .unwrap();
-    assert_eq!(stream_b.num_rows(), fetch);
-    let topn_legacy_ms = t1b.elapsed().as_secs_f64() * 1000.0;
-    assert_rows_eq(&collect_stream(stream), &collect_stream(stream_b));
-    eprintln!(
-        "[D2-BENCH] 2. TopN LIMIT 10000 (512k rows): columnar={topn_col_ms:.2} ms vs legacy_boxed={topn_legacy_ms:.2} ms ({:.2}x)",
-        topn_legacy_ms / topn_col_ms
-    );
+    let _ = collect_stream(stream);
+    eprintln!("[D2-BENCH] 2. TopN LIMIT 10000 (512k rows): columnar={topn_col_ms:.2} ms");
 
     // 3. ROW_NUMBER() OVER (PARTITION BY uid ORDER BY ts DESC) <= 5 on 512k rows (500 partitions,
     //    ~1024 rows/partition, streaming 4 drivers + wide payload column).

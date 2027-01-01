@@ -799,7 +799,7 @@ impl LocalSortState {
             let live = retained_bytes.saturating_add(scratch);
             let mut evaluated_keys = 0;
             let keys = match self.reservation.try_resize(live).and_then(|()| {
-                let slice = crate::operators::window::slice_referenced_columns(
+                let slice = crate::primitives::workspace::slice_referenced_columns(
                     batch,
                     start,
                     len,

@@ -27,7 +27,6 @@ use std::sync::Arc;
 
 pub(crate) use cutoff::SplitRank;
 pub(crate) use cutoff::TopNCutoff;
-use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
@@ -38,12 +37,10 @@ use goose_vector::RowVector;
 use goose_vector::Vector;
 pub(crate) use heap_topn::LocalTopNState;
 pub(crate) use heap_topn::MergedTopN;
-pub(crate) use heap_topn::heap_candidate_bytes;
 pub(crate) use heap_topn::merge_topn_states;
 use heap_topn::note_key_oom;
-pub use heap_topn::scalar_slice_bytes;
+pub(crate) use heap_topn::topn_candidate_bytes;
 use heap_topn::topn_sort_fallback;
-pub use heap_topn::value_heap_bytes;
 pub(crate) use merge::FinishSortParams;
 pub(crate) use merge::LocalSortState;
 pub(crate) use merge::SortOutput;
@@ -61,6 +58,11 @@ use crate::operators::ordering::compare_scalars_with_sort;
 use crate::operators::ordering::compare_vector_row_to_scalar;
 use crate::operators::ordering::concat_batches;
 use crate::pool::MorselThreadPool;
+use crate::primitives::workspace::concat_workspace_bytes;
+use crate::primitives::workspace::descriptor_bytes;
+pub use crate::primitives::workspace::scalar_slice_bytes;
+use crate::primitives::workspace::slice_referenced_columns;
+pub use crate::primitives::workspace::value_heap_bytes;
 
 // Deferred input still needs every column. Share variable-width broadcasts
 // through their original Arc instead of copying the payload on each retry.
@@ -390,51 +392,26 @@ fn try_sort_multi_batch_direct(
     }
 
     let bounded = reservation.pool().is_some_and(|p| p.is_bounded());
+    let referenced = exprs_referenced_columns(sort_exprs.iter().map(|s| &s.expr), schema);
     let mut batch_keys: Vec<Vec<FlatVector>> = Vec::with_capacity(batches.len());
     for batch in batches {
-        let mut keys = Vec::with_capacity(sort_exprs.len());
-        for i in 0..sort_exprs.len() {
-            let val = if bounded {
-                let scope = reservation
-                    .pool()
-                    .and_then(MemoryPool::enter_eval_memory_scope);
-                let v = match compiled.eval_one(i, batch, true) {
-                    Ok(v) => v,
-                    Err(err) if err.code == ErrorCode::MemoryLimitExceeded => return Ok(None),
-                    Err(err) => return Err(err),
-                };
-                let mut tmp = goose_ir::hash::TableSet::default();
-                let mut peak = live;
-                v.visit_allocations(&mut |id, bytes| {
-                    if !seen.contains(&id) && tmp.insert(id) {
-                        peak = peak.saturating_add(bytes);
-                    }
-                });
-                if reservation.absorb_eval_scope_resize(scope, peak).is_err() {
-                    return Ok(None);
-                }
-                if reservation
-                    .try_grow(crate::operators::window::flatten_workspace_bytes(&v))
-                    .is_err()
-                {
-                    return Ok(None);
-                }
-                v
-            } else {
-                compiled.eval_one(i, batch, false)?
-            };
-            let flat = val.try_to_flat_shared().map_err(ExecError::from_vector)?;
-            drop(val);
-            flat.visit_allocations(&mut |id, bytes| {
-                if seen.insert(id) {
-                    live = live.saturating_add(bytes);
-                }
-            });
-            if reservation.try_resize(live).is_err() {
-                return Ok(None);
-            }
-            keys.push(flat);
-        }
+        let mut evaluated_keys = 0;
+        let keys = match compiled.flat_tracking_in(
+            batch,
+            1,
+            reservation,
+            programs::FlatKeyEvalState {
+                live: &mut live,
+                seen: &mut seen,
+                evaluated_keys: &mut evaluated_keys,
+                preserve_dictionaries: bounded,
+                referenced: Some(&referenced),
+            },
+        ) {
+            Ok(keys) => keys,
+            Err(err) if err.code == ErrorCode::MemoryLimitExceeded => return Ok(None),
+            Err(err) => return Err(err),
+        };
         batch_keys.push(keys);
     }
 
@@ -653,26 +630,6 @@ pub(crate) fn exprs_referenced_columns<'a>(
         referenced.fill(true);
     }
     referenced
-}
-
-pub(crate) fn descriptor_bytes(ty: &goose_ir::DataType, len: usize) -> usize {
-    match ty {
-        DataType::Boolean => len.div_ceil(8),
-        DataType::Int8 | DataType::UInt8 => len,
-        DataType::Int16 | DataType::UInt16 => len.saturating_mul(2),
-        DataType::Int32 | DataType::UInt32 | DataType::Float32 | DataType::Date32 => {
-            len.saturating_mul(4)
-        }
-        DataType::Int64 | DataType::UInt64 | DataType::Float64 | DataType::TimestampMicros => {
-            len.saturating_mul(8)
-        }
-        DataType::Decimal(..) => len.saturating_mul(16),
-        DataType::Null | DataType::Utf8 | DataType::Binary => {
-            len.saturating_mul(std::mem::size_of::<goose_vector::StringView>())
-        }
-        DataType::Variant => len.saturating_mul(std::mem::size_of::<goose_vector::VariantSlice>()),
-        _ => len.saturating_mul(ty.nominal_byte_width()),
-    }
 }
 
 fn take_shared_descriptor_bytes(values: &Vector, used_len: usize) -> usize {
@@ -957,7 +914,7 @@ pub(crate) fn merged_validation_input(
             }
         }
         let mut retained = memory.bytes();
-        memory.try_grow(crate::operators::window::concat_workspace_bytes(&parts))?;
+        memory.try_grow(concat_workspace_bytes(&parts))?;
         let refs = parts.iter().collect::<Vec<_>>();
         let column =
             Vector::concat(&parts[0].data_type(), &refs).map_err(ExecError::from_vector)?;
@@ -1017,13 +974,8 @@ pub(crate) fn validate_fallible_keys_in_order(
                     let current = if len == batch.num_rows {
                         batch
                     } else {
-                        slice = crate::operators::window::slice_referenced_columns(
-                            batch,
-                            start,
-                            len,
-                            referenced,
-                            &mut scratch,
-                        )?;
+                        slice =
+                            slice_referenced_columns(batch, start, len, referenced, &mut scratch)?;
                         &slice
                     };
                     let mut seen = input_allocations(current);

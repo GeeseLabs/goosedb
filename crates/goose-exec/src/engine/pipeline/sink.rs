@@ -230,7 +230,7 @@ pub fn build_driver_sink<'a>(
             Arc::clone(metrics),
             prefix
                 .as_ref()
-                .map(|p| p.driver_state(ctx.memory_pool.clone(), &ctx.config.fast_paths)),
+                .map(|p| Box::new(p.driver_state(ctx.memory_pool.clone(), &ctx.config.fast_paths))),
         )),
         PipelineSinkKind::Stream(stream) => Ok(DriverSink::Stream(stream.boxed_writer())),
         PipelineSinkKind::Pull(sink) => Ok(DriverSink::Pull(sink)),

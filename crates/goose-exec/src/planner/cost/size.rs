@@ -693,7 +693,7 @@ impl<'a> PlanSizer<'a> {
         config: &ExecutionConfig,
         ordered: bool,
     ) -> Strategy {
-        let item = crate::operators::sort::heap_candidate_bytes(schema.len(), keys.len());
+        let item = crate::operators::sort::topn_candidate_bytes(schema, keys.len());
         let heap = fetch
             .saturating_add(fetch.min(config.batch_size))
             .saturating_mul(item);

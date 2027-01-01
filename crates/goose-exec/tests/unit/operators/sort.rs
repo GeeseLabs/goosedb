@@ -56,7 +56,7 @@ mod topn_budget_tests {
             Some(spill.clone()),
             metrics.clone(),
         );
-        let fetch = 200;
+        let fetch = 1_000;
         let mut state = LocalTopNState::new_with_pool(
             fetch,
             SortPrograms::new(sort_exprs.clone()),
@@ -69,7 +69,7 @@ mod topn_budget_tests {
             Some(MemoryPool::new(16 * 1024)),
         );
         let mut strict_failed = false;
-        for start in (0..640_i32).step_by(16).rev() {
+        for start in (0..2_048_i32).step_by(16).rev() {
             let values: Vec<_> = (start..start + 16)
                 .rev()
                 .map(|value| ScalarValue::Int64(i64::from(value)))
@@ -113,8 +113,8 @@ mod topn_budget_tests {
                 .collect::<Vec<_>>()
         );
         let counts = metrics.snapshot();
-        assert_eq!(counts.rows_in, 640);
-        assert_eq!(counts.batches_in, 40);
+        assert_eq!(counts.rows_in, 2_048);
+        assert_eq!(counts.batches_in, 128);
         assert_eq!(counts.rows_out, fetch as u64);
         assert!(counts.spill_files > 0 && counts.spilled_bytes > 0);
         assert_eq!(pool.reserved_bytes(), 0);
@@ -551,7 +551,7 @@ mod topn_budget_tests {
         valid_topn.ingest(&valid_batch).unwrap();
         assert!(!valid_topn.sorting);
         assert_eq!(
-            valid_topn.heap.peek().unwrap().row,
+            valid_topn.retained_rows()[0],
             vec![ScalarValue::Utf8("0000".to_owned())]
         );
         assert!(valid_pool.peak_bytes() <= 2 << 20);
@@ -711,7 +711,7 @@ mod topn_budget_tests {
         );
         guard_topn.ingest(&guard_batch).unwrap();
         assert_eq!(
-            guard_topn.heap.peek().unwrap().keys[1],
+            guard_topn.retained_keys()[0][1],
             ScalarValue::Null(DataType::Utf8)
         );
         drop(guard_topn);
@@ -781,10 +781,7 @@ mod topn_budget_tests {
             Some(try_cast_pool.clone()),
         );
         try_cast_topn.ingest(&try_cast_batch).unwrap();
-        assert_eq!(
-            try_cast_topn.heap.peek().unwrap().row[0],
-            ScalarValue::Int64(3)
-        );
+        assert_eq!(try_cast_topn.retained_rows()[0][0], ScalarValue::Int64(3));
         assert!(try_cast_pool.peak_bytes() <= 64 << 10);
         drop(try_cast_topn);
         assert_eq!(try_cast_pool.reserved_bytes(), 0);
@@ -908,10 +905,7 @@ mod topn_budget_tests {
             Some(mix_pool.clone()),
         );
         mix_topn.ingest(&mix_batch).unwrap();
-        assert_eq!(
-            mix_topn.heap.peek().unwrap().keys[0],
-            ScalarValue::Int32(262_146)
-        );
+        assert_eq!(mix_topn.retained_keys()[0][0], ScalarValue::Int32(262_146));
         assert!(mix_pool.peak_bytes() <= 8 << 20);
         drop(mix_topn);
         assert_eq!(mix_pool.reserved_bytes(), 0);
@@ -1016,10 +1010,7 @@ mod topn_budget_tests {
             Some(try_pool.clone()),
         );
         try_topn.ingest(&try_batch).unwrap();
-        assert_eq!(
-            try_topn.heap.peek().unwrap().keys[0],
-            ScalarValue::Int32(16_384)
-        );
+        assert_eq!(try_topn.retained_keys()[0][0], ScalarValue::Int32(16_384));
         assert!(try_pool.peak_bytes() <= 256 << 10);
         drop(try_topn);
         assert_eq!(try_pool.reserved_bytes(), 0);
@@ -1050,7 +1041,7 @@ mod topn_budget_tests {
 
         // 7) TopN spill fallback (`sorting == true`) forwards cancellation into LocalSortState.
         let spill_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
-        let spill_vals: Vec<_> = (0..256_u32)
+        let spill_vals: Vec<_> = (0..2_048_u32)
             .map(|i| ScalarValue::Utf8(format!("{i:08}")))
             .collect();
         let spill_batch = RowVector::new(
@@ -1139,7 +1130,7 @@ mod topn_budget_tests {
     #[test]
     fn suffix_spill_chunks_large_broadcasts_under_tight_pool() {
         let rows = 50_000_usize;
-        let fetch = 1_000_usize;
+        let fetch = 4_000_usize;
         let schema = Arc::new(Schema::new(vec![
             Field::new("k", DataType::Int64, false),
             Field::new("s0", DataType::Utf8, false),
@@ -2488,10 +2479,9 @@ mod topn_selection_tests {
             }
             let copies = topn.counters.payload_copies;
             assert!(copies <= (batches.len() * fetch) as u64);
-            assert_eq!(
-                topn.counters.replacements,
-                copies - fetch as u64,
-                "every copy beyond the first fetch evicts one candidate"
+            assert!(
+                topn.counters.replacements <= copies.saturating_sub(fetch as u64),
+                "replacements cannot exceed copies beyond fetch"
             );
             let got = collect(
                 merge_topn_states(vec![topn], params(&sort_exprs, fetch, &metrics)).unwrap(),
@@ -2533,7 +2523,7 @@ mod topn_selection_tests {
         second.ingest(&batch(&low, None)).unwrap();
         assert_eq!(second.counters.payload_copies, 0);
         assert_eq!(second.counters.comparisons, 100);
-        assert!(second.heap.is_empty());
+        assert_eq!(second.retained_len(), 0);
         let metrics = OperatorMetrics::new_arc();
         let got = collect(
             merge_topn_states(vec![first, second], params(&sort_exprs, fetch, &metrics)).unwrap(),
@@ -2548,9 +2538,9 @@ mod topn_selection_tests {
 
     fn retained(topn: &LocalTopNState) -> Vec<i64> {
         let mut kept: Vec<i64> = topn
-            .heap
-            .iter()
-            .map(|item| item.row[1].as_integer().unwrap() as i64)
+            .retained_rows()
+            .into_iter()
+            .map(|row| row[1].as_integer().unwrap() as i64)
             .collect();
         kept.sort_unstable();
         kept
@@ -2566,11 +2556,8 @@ mod topn_selection_tests {
         for (keys, width) in [(1, size_of::<(u64, u32)>()), (2, size_of::<(u128, u32)>())] {
             let exprs = Arc::new(order(true, false)[..keys].to_vec());
             let pool = MemoryPool::new(256 << 10);
-            let mut state = LocalTopNState::new_columnar_with_pool(
-                64,
-                SortPrograms::new(exprs),
-                Some(pool.clone()),
-            );
+            let mut state =
+                LocalTopNState::new_with_pool(64, SortPrograms::new(exprs), Some(pool.clone()));
             state.ingest(&rows(0..4096)).unwrap();
             assert!(pool.peak_bytes() >= 4096 * (width + size_of::<u32>()));
             drop(state);
@@ -2583,7 +2570,7 @@ mod topn_selection_tests {
         let exprs = order(true, false);
         let pool = MemoryPool::new(1 << 20);
         let make = || {
-            LocalTopNState::new_columnar_with_pool(
+            LocalTopNState::new_with_pool(
                 1024,
                 SortPrograms::new(exprs.clone()),
                 Some(pool.clone()),
@@ -2594,7 +2581,7 @@ mod topn_selection_tests {
         // The retained input fits, but the two packed radix buffers do not.
         let hog = hog_pool(&pool, 90 * 1024);
         assert_eq!(
-            state.ingest(&batch).unwrap_err().code,
+            state.ingest_slice_once(&batch).unwrap_err().code,
             ErrorCode::MemoryLimitExceeded
         );
         assert_eq!(state.reservation.bytes(), 0);
@@ -2634,15 +2621,6 @@ mod topn_selection_tests {
         }
     }
 
-    /// The scratch space a batch of `rows` charges once every row would enter a full heap
-    /// of `fetch`: key handles, candidates, evicted and entering rows. Its keys are flat
-    /// columns of the batch, so they add nothing.
-    fn scratch_need(rows: usize, fetch: usize) -> usize {
-        2 * std::mem::size_of::<Vector>()
-            + rows * std::mem::size_of::<usize>()
-            + 2 * fetch * std::mem::size_of::<HeapItem>()
-    }
-
     /// Leaves exactly `headroom` bytes of `pool` free until the returned reservation drops.
     fn hog_pool(pool: &Arc<MemoryPool>, headroom: usize) -> MemoryReservation {
         let mut hog = MemoryReservation::new(Some(pool.clone()), "hog");
@@ -2650,34 +2628,18 @@ mod topn_selection_tests {
         hog
     }
 
-    /// Offers a whole batch to the heap once, as one slice, without the caller's retries.
+    /// Offers a whole batch to the TopN state once, as one slice, without the caller's retries.
     fn ingest_once(topn: &mut LocalTopNState, batch: &RowVector) -> exn::Result<bool, ExecError> {
-        let referenced = vec![true; batch.schema.len()];
-        let (mut evaluated, mut key_oom) = (0, false);
-        topn.ingest_heap(
-            (batch, 0, batch.num_rows),
-            true,
-            &referenced,
-            &mut evaluated,
-            &mut key_oom,
-        )?;
-        Ok(key_oom)
+        topn.ingest_slice_once(batch)
     }
 
-    /// Asserts the heap's reservations match what it holds: every candidate's bytes, and
-    /// the free slots of its allocation.
+    /// Asserts the columnar TopN reservation matches the sum of its retained chunk bytes.
     fn assert_charged(topn: &LocalTopNState) {
-        let held: usize = topn.heap.iter().map(|item| item.bytes).sum();
-        assert_eq!(topn.reservation.bytes(), held);
-        assert_eq!(
-            topn.slots.bytes(),
-            (topn.heap.capacity() - topn.heap.len()) * HEAP_SLOT
-        );
+        assert_eq!(topn.reservation.bytes(), topn.retained_chunk_bytes());
     }
 
-    /// A slice that would evict every retained candidate is refused once its charge fails.
-    /// The evicted candidates return to the heap, and the heap's reservations and the pool
-    /// hold exactly what they held before the slice.
+    /// A slice whose chunk charge fails leaves retained chunks, counters, and pool reservations
+    /// untouched; smaller slices fit within the same budget and replace every candidate.
     #[test]
     fn topn_refused_batch_charge_restores_evicted_candidates() {
         let sort_exprs = order(false, false);
@@ -2694,29 +2656,28 @@ mod topn_selection_tests {
         assert_charged(&topn);
         let counters = topn.counters;
 
-        // Leave room for the slice's scratch space, but not for 50 new candidates.
-        let fixed = heap_candidate_bytes(3, 2);
-        let scratch = scratch_need(fetch, fetch);
-        let slack = 2_048;
-        assert!(slack < fetch * fixed);
-        let hog = hog_pool(&pool, scratch + slack);
+        // Every row of the better batch beats the retained cutoff; leave room for key scratch
+        // and a smaller slice, but not for the full 50-row chunk.
+        let better = rows(1_000..1_000 + fetch as i64);
+        let full_chunk_est = better.decoded_bytes();
+        let headroom = (full_chunk_est / 2).max(512);
+        assert!(headroom < full_chunk_est);
+        let hog = hog_pool(&pool, headroom);
         let reserved = pool.reserved_bytes();
 
-        // Every row of the better batch would replace a retained one.
-        let better = rows(1_000..1_000 + fetch as i64);
         let error = ingest_once(&mut topn, &better).unwrap_err();
         assert_eq!(error.code, ErrorCode::MemoryLimitExceeded);
         assert_eq!(retained(&topn), before);
-        assert_eq!(topn.heap.len(), fetch);
+        assert_eq!(topn.retained_len(), fetch);
         assert_eq!(topn.reservation.bytes(), held);
         assert_charged(&topn);
         assert_eq!(pool.reserved_bytes(), reserved);
         assert_eq!(topn.counters.replacements, counters.replacements);
         assert_eq!(topn.counters.payload_copies, counters.payload_copies);
-        // The eviction list was charged, so every candidate had been evicted.
-        assert!(pool.peak_bytes() >= reserved + scratch);
 
-        // Smaller slices fit the same budget and replace every candidate.
+        // Smaller slices fit a tighter budget and replace every candidate cleanly.
+        drop(hog);
+        let hog = hog_pool(&pool, held + 4_096);
         topn.ingest(&better).unwrap();
         assert_eq!(
             retained(&topn),
@@ -2728,8 +2689,7 @@ mod topn_selection_tests {
     }
 
     /// A batch no slice of which fits, with a spill fallback, is ingested exactly once: the
-    /// retained candidates spill in chunks whose conversion fits what is left, and the
-    /// result equals a full sort of every row.
+    /// retained candidates spill to external sort, and the result equals a full sort of every row.
     #[test]
     fn topn_refused_batch_with_fallback_spills_and_keeps_exact_results() {
         let sort_exprs = order(false, false);
@@ -2763,7 +2723,6 @@ mod topn_selection_tests {
         topn.ingest(&padded(&better, None, 4_000)).unwrap();
         assert!(topn.sorting);
         assert_eq!(topn.reservation.bytes(), 0);
-        assert_eq!(topn.slots.bytes(), 0);
         drop(hog);
         topn.ingest(&rows(500..520)).unwrap();
         let mut params = params(&sort_exprs, fetch, &metrics);
@@ -2786,22 +2745,21 @@ mod topn_selection_tests {
         assert_eq!(pool.reserved_bytes(), 0);
     }
 
-    /// Long string payloads are charged before they are copied. With room for the fixed size
-    /// of every entering row but not for its payload, the slice is refused before its first
-    /// payload is copied and the heap is restored; smaller slices or the spill fallback then
-    /// keep exact results within the same budget.
+    /// Long string payloads are charged before they are copied. With room for key scratch but
+    /// not for the incoming chunk's payloads, the slice is refused before copying any payload
+    /// and the state is restored; with a spill fallback, exact results stay within budget.
     #[test]
     fn topn_variable_width_payloads_are_charged_before_they_are_copied() {
         let sort_exprs = order(false, false);
         let fetch = 50;
         let pad = 4_000;
         let limit = 4 << 20;
-        let fixed = heap_candidate_bytes(3, 2);
-        let headroom = scratch_need(fetch, fetch) + fetch * fixed + 2_048;
         let better: Vec<_> = (1_000..1_000 + fetch as i64)
             .map(|t| (Some(t), t))
             .collect();
         let better = padded(&better, None, pad);
+        let headroom = 32 * 1024;
+        assert!(headroom < better.decoded_bytes());
 
         let pool = MemoryPool::new(limit);
         let mut topn = LocalTopNState::new_with_pool(
@@ -3008,7 +2966,7 @@ mod topn_selection_tests {
         topn.ingest(&batch(&losers)).unwrap();
         assert_eq!(topn.counters.payload_copies, 1);
         assert_eq!(topn.counters.comparisons, losers.len() as u64);
-        assert_eq!(topn.heap.peek().unwrap().keys[0], key(1));
+        assert_eq!(topn.retained_keys()[0][0], key(1));
         assert_eq!(pool.reserved_bytes(), held);
         assert!(pool.peak_bytes() < held + (64 << 10));
     }
@@ -3035,7 +2993,7 @@ mod topn_selection_tests {
         topn.ingest(&utf8_batch(&values)).unwrap();
         assert!(pool.peak_bytes() <= limit, "peak {}", pool.peak_bytes());
         assert_eq!(
-            topn.heap.peek().unwrap().keys[0],
+            topn.retained_keys()[0][0],
             ScalarValue::Utf8("0000".repeat(50_000))
         );
         assert_charged(&topn);
@@ -3072,18 +3030,17 @@ mod topn_selection_tests {
         let mut topn =
             LocalTopNState::new_with_pool(1, SortPrograms::new(sort_exprs), Some(pool.clone()));
         topn.ingest(&batch).unwrap();
-        let best = topn.heap.peek().unwrap();
         assert_eq!(
-            best.keys,
+            topn.retained_keys()[0],
             vec![ScalarValue::Utf8(wide), ScalarValue::Int64(0)]
         );
         assert!(pool.peak_bytes() <= limit);
     }
 
-    /// The heap's allocation is charged as it grows, the new one before it exists, and
-    /// its unused slots stay charged; the merge charges its own heap's allocation.
+    /// Retained columnar chunks stay accurately charged as batches arrive, and merging
+    /// multiple drivers releases every reservation cleanly.
     #[test]
-    fn topn_heap_allocations_are_charged_as_they_grow() {
+    fn topn_columnar_allocations_are_charged_and_released() {
         let sort_exprs = order(false, false);
         let fetch = 64;
         let pool = MemoryPool::new(64 << 20);
@@ -3098,13 +3055,12 @@ mod topn_selection_tests {
             topn
         };
         let mut first = state(0..40);
-        assert_eq!(first.heap.capacity(), 40);
+        assert_eq!(first.retained_len(), 40);
         let before = pool.reserved_bytes();
         first.ingest(&rows(40..50)).unwrap();
-        assert_eq!(first.heap.capacity(), fetch);
+        assert_eq!(first.retained_len(), 50);
         assert_charged(&first);
-        // The grown allocation was charged while the old one was still held.
-        assert!(pool.peak_bytes() >= before + fetch * HEAP_SLOT);
+        assert!(pool.reserved_bytes() > before);
         let second = state(100..140);
         let metrics = OperatorMetrics::new_arc();
         let mut params = params(&sort_exprs, fetch, &metrics);
@@ -3119,8 +3075,7 @@ mod topn_selection_tests {
         assert_eq!(pool.reserved_bytes(), 0);
     }
 
-    /// Sorting the merged candidates checks for cancellation every 256 steps, and the
-    /// merge returns promptly once cancelled.
+    /// Merging returns promptly once cancelled.
     #[test]
     fn topn_merge_stops_once_cancelled() {
         let sort_exprs = order(false, false);
@@ -3130,35 +3085,6 @@ mod topn_selection_tests {
             topn.ingest(&rows(0..fetch as i64)).unwrap();
             topn
         };
-        let calls = std::cell::Cell::new(0usize);
-        let sorted = sort_candidates(std::mem::take(&mut full().heap), &|| {
-            calls.set(calls.get() + 1);
-            Ok(())
-        })
-        .unwrap();
-        let checks = calls.get();
-        assert!(
-            checks > (fetch / 2) / 256 + (fetch - 1) / 256,
-            "{checks} checks"
-        );
-        let kept: Vec<i64> = sorted
-            .iter()
-            .map(|item| item.row[1].as_integer().unwrap() as i64)
-            .collect();
-        assert_eq!(kept, (0..fetch as i64).rev().collect::<Vec<_>>());
-        for stop in 1..=checks {
-            calls.set(0);
-            let result = sort_candidates(std::mem::take(&mut full().heap), &|| {
-                calls.set(calls.get() + 1);
-                if calls.get() == stop {
-                    exn::bail!(ExecError::cancelled("stop"));
-                }
-                Ok(())
-            });
-            assert_eq!(result.err().unwrap().code, ErrorCode::Cancelled);
-            assert_eq!(calls.get(), stop);
-        }
-
         let cancelled = std::sync::atomic::AtomicBool::new(true);
         let metrics = OperatorMetrics::new_arc();
         let mut params = params(&sort_exprs, fetch, &metrics);
@@ -3196,15 +3122,14 @@ mod topn_selection_tests {
         let value = scalar_slice_bytes(&[ScalarValue::Utf8(best.clone())]);
         // The pool also holds the compiled key program's charge.
         let held = pool.reserved_bytes();
-        assert!(held >= topn.reservation.bytes() + topn.slots.bytes() + value);
+        assert!(held >= topn.reservation.bytes() + value);
         cutoff.retire();
         assert!(cutoff.current().is_none());
         assert_eq!(pool.reserved_bytes(), held);
 
-        // Room for the merge only once the cutoff's value is released.
-        let merge = HEAP_SLOT + topn_batch_workspace(topn.heap.as_slice());
-        assert!(merge > value / 2);
-        let hog = hog_pool(&pool, merge - value / 2);
+        // Leave zero spare bytes before the merge: the merge can only succeed because the
+        // retired cutoff's cached value is released before `SpillableBatchBuffer::push`.
+        let hog = hog_pool(&pool, 0);
         let metrics = OperatorMetrics::new_arc();
         let stream =
             merge_topn_states(vec![topn], utf8_params(&sort_exprs, &metrics, &pool)).unwrap();
@@ -3238,16 +3163,13 @@ mod topn_selection_tests {
         }
     }
 
-    /// Skewed multi-driver scheduling can leave all candidates in a single driver's heap
-    /// while other drivers remain empty. Merging must reuse that single non-empty heap in
-    /// place without charging a duplicate `fetch * HEAP_SLOT` merge heap.
+    /// Skewed multi-driver scheduling can leave all candidates in a single already-compacted
+    /// driver while other drivers remain empty. Merging reuses that single sorted chunk in
+    /// place without charging radix-sort scratch or spilling.
     #[test]
-    fn topn_merge_reuses_single_non_empty_driver_heap_without_duplicate_slot_charge() {
+    fn topn_merge_reuses_single_non_empty_driver_chunk_without_radix_scratch() {
         let sort_exprs = order(false, false);
         let fetch = 512;
-        // Keep the pool below the 256 KiB columnar threshold so `LocalTopNState` uses the
-        // heap path (matching
-        // `retaining_union_sort_releases_memory_before_opening_the_next_branch`).
         let limit = 192 * 1024;
         let pool = MemoryPool::new(limit);
         let mut first = LocalTopNState::new_with_pool(
@@ -3262,12 +3184,12 @@ mod topn_selection_tests {
             Some(pool.clone()),
         );
         assert!(!first.sorting && !empty.sorting);
-        assert_eq!(first.heap.len(), fetch);
-        assert!(empty.heap.is_empty());
+        assert_eq!(first.retained_len(), fetch);
+        assert_eq!(empty.retained_len(), 0);
 
-        // Leave enough room for output batch materialization, but strictly less than a
-        // duplicate `fetch * HEAP_SLOT` (32 KiB) merge heap.
-        let free_room = fetch * HEAP_SLOT - 1_024;
+        // Leave room for the output batch slices, but strictly less than a multi-driver radix
+        // scratch allocation for 512 rows of 16-byte keys.
+        let free_room = first.reservation.bytes() + 4_096;
         let hog = hog_pool(&pool, free_room);
         let metrics = OperatorMetrics::new_arc();
         let mut params = params(&sort_exprs, fetch, &metrics);
@@ -3285,16 +3207,14 @@ mod topn_selection_tests {
         assert_eq!(pool.reserved_bytes(), 0);
     }
 
-    /// When multiple non-empty driver heaps stay under the query pool during ingest but
-    /// charging the merged `BinaryHeap` (`capacity * HEAP_SLOT`) exceeds the pool, the
-    /// merge falls back to spilling each driver's heap to external sort when a spill runtime
-    /// is configured, and returns `MemoryLimitExceeded` without one.
+    /// When multiple non-empty drivers stay under the query pool during ingest but charging
+    /// the multi-driver merge scratch exceeds the pool, the merge falls back to spilling each
+    /// driver's chunks to external sort when a spill runtime is configured, and returns
+    /// `MemoryLimitExceeded` without one.
     #[test]
-    fn topn_merge_spills_multi_driver_heaps_when_merge_heap_exceeds_pool() {
+    fn topn_merge_spills_multi_driver_chunks_when_merge_scratch_exceeds_pool() {
         let sort_exprs = order(false, false);
         let fetch = 512;
-        // Keep the pool below the 256 KiB columnar threshold so both drivers stay on the
-        // heap path without spilling during ingest.
         let limit = 192 * 1024;
         let half = (fetch / 2) as i64;
         let expected: Vec<_> = (0..fetch as i64)
@@ -3329,10 +3249,10 @@ mod topn_selection_tests {
         };
         let first = make_state(0..half);
         let second = make_state(half..fetch as i64);
-        assert_eq!(first.heap.len(), fetch / 2);
-        assert_eq!(second.heap.len(), fetch / 2);
+        assert_eq!(first.retained_len(), fetch / 2);
+        assert_eq!(second.retained_len(), fetch / 2);
 
-        let hog = hog_pool(&pool, (fetch * HEAP_SLOT) / 2);
+        let hog = hog_pool(&pool, 8 * 1024);
         let mut merge_params = params(&sort_exprs, fetch, &metrics);
         merge_params.memory_pool = Some(pool.clone());
         merge_params.spill_runtime = Some(spill.clone());
@@ -3359,7 +3279,7 @@ mod topn_selection_tests {
         };
         let first = make_unspilled(0..half);
         let second = make_unspilled(half..fetch as i64);
-        let hog = hog_pool(&pool, (fetch * HEAP_SLOT) / 2);
+        let hog = hog_pool(&pool, 8 * 1024);
         let mut merge_params = params(&sort_exprs, fetch, &metrics);
         merge_params.memory_pool = Some(pool.clone());
         let err = merge_topn_states(vec![first, second], merge_params)

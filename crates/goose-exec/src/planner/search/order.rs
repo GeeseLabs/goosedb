@@ -229,7 +229,7 @@ fn trim_union(
     else {
         return child;
     };
-    let heap = crate::operators::sort::heap_candidate_bytes(schema.len(), keys.len())
+    let heap = crate::operators::sort::topn_candidate_bytes(schema, keys.len())
         .saturating_mul(fetch)
         .saturating_mul(config.num_drivers.max(1));
     if inputs.len() != plans.len() || heap.saturating_mul(inputs.len()) > limit / 4 {
