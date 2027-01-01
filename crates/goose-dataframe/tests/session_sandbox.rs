@@ -283,6 +283,9 @@ fn sandbox_deny_local_blocks_preregistered_local_tables_views_and_iceberg_metada
         "DESCRIBE secret_csv",
         "DESCRIBE secret_view",
         "DESCRIBE secret_ice",
+        "DESCRIBE SELECT * FROM secret_csv",
+        "DESCRIBE (SELECT * FROM secret_view)",
+        "DESCRIBE WITH c AS (SELECT * FROM secret_ice) SELECT * FROM c",
     ] {
         let err = ctx.execute_etl_sql(sql).unwrap_err();
         assert_eq!(err.code, ErrorCode::AccessDenied, "{sql}: {err}");

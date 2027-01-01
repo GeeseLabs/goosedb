@@ -1460,7 +1460,7 @@ fn statements_with_invalid_targets_or_options_return_structured_errors() {
             "MERGE INTO t AS dst USING (SELECT 1 AS a) AS src ON dst.a = src.a WHEN MATCHED THEN UPDATE SET a = src.a",
             "does not have a writable sink target",
         ),
-        ("TRUNCATE t", "TRUNCATE is not supported"),
+        ("EXPLAIN TRUNCATE TABLE t", "EXPLAIN is only supported"),
         ("DROP TABLE t, u", "exactly one table name"),
         ("DESCRIBE", "quoted path"),
         ("EXPLAIN", "Expected"),

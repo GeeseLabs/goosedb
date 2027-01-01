@@ -1659,3 +1659,53 @@ fn numeric_literals_support_sql2023_single_underscore_separators() {
         );
     }
 }
+
+#[test]
+fn describe_query_and_truncate_table_syntax() {
+    for sql in [
+        "DESCRIBE SELECT 1 AS x",
+        "DESC SELECT 1 + 2 AS s",
+        "DESCRIBE (SELECT a, b FROM t)",
+        "DESCRIBE (SELECT 1) UNION ALL SELECT 2",
+        "DESCRIBE WITH c AS (SELECT 1 AS a) SELECT a FROM c",
+        "DESCRIBE WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT n FROM c",
+        "DESCRIBE FROM t SELECT a",
+        "DESCRIBE FROM t",
+        "DESCRIBE VALUES (1, 'x')",
+    ] {
+        assert!(
+            matches!(parse(sql).unwrap(), Statement::DescribeQuery(_)),
+            "{sql}"
+        );
+    }
+
+    assert!(matches!(
+        parse(r#"DESCRIBE "select""#).unwrap(),
+        Statement::Describe(name) if name.0.len() == 1 && name.0[0].value == "select"
+    ));
+    assert!(matches!(
+        parse("DESCRIBE TABLE t").unwrap(),
+        Statement::Describe(name) if name.0.len() == 1 && name.0[0].value == "t"
+    ));
+    assert!(parse("DESCRIBE TABLE SELECT 1").is_err());
+
+    assert!(matches!(
+        parse("TRUNCATE t").unwrap(),
+        Statement::Truncate { name, if_exists: false } if name.0.len() == 1 && name.0[0].value == "t"
+    ));
+    assert!(matches!(
+        parse("TRUNCATE TABLE t").unwrap(),
+        Statement::Truncate { name, if_exists: false } if name.0.len() == 1 && name.0[0].value == "t"
+    ));
+    assert!(matches!(
+        parse("TRUNCATE IF EXISTS t").unwrap(),
+        Statement::Truncate { name, if_exists: true } if name.0.len() == 1 && name.0[0].value == "t"
+    ));
+    assert!(matches!(
+        parse(r#"TRUNCATE TABLE IF EXISTS lake.sales."Orders""#).unwrap(),
+        Statement::Truncate { name, if_exists: true }
+            if name.0.iter().map(|p| p.value.as_str()).collect::<Vec<_>>() == ["lake", "sales", "Orders"]
+    ));
+    assert!(parse("TRUNCATE TABLE").is_err());
+    assert!(parse("TRUNCATE IF EXISTS").is_err());
+}

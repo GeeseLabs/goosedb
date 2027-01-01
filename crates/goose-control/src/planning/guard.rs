@@ -314,6 +314,11 @@ impl ControlPlane {
             SqlStatement::DescribeTable { table_name } => {
                 self.check_table_location(state, table_name, TableAccess::Select)?
             }
+            SqlStatement::DescribeQuery { plan } => {
+                for name in plan.referenced_tables() {
+                    self.check_table_location(state, &name, TableAccess::Select)?;
+                }
+            }
             SqlStatement::CreateView { name, input, .. } => {
                 self.check_table_location(state, name, TableAccess::Write)?;
                 for source in input.referenced_tables() {
@@ -322,6 +327,7 @@ impl ControlPlane {
             }
             SqlStatement::DropView { name, .. }
             | SqlStatement::DropTable { name, .. }
+            | SqlStatement::TruncateTable { name, .. }
             | SqlStatement::CreateTable { name, .. }
             | SqlStatement::AlterTable { name, .. } => {
                 self.check_table_location(state, name, TableAccess::Write)?

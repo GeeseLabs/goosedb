@@ -178,3 +178,90 @@ DROP TEMP VIEW IF EXISTS tv_drop_if_exists
 
 statement error TableNotFound
 SELECT y FROM tv_drop_if_exists
+
+# TRUNCATE [TABLE] [IF EXISTS] empties rows while preserving schema and constraints.
+
+statement ok
+CREATE TEMP TABLE trunc_t (id BIGINT NOT NULL, label VARCHAR)
+
+statement ok
+INSERT INTO trunc_t VALUES (1, 'a'), (2, 'b')
+
+query I
+SELECT COUNT(*) FROM trunc_t
+----
+2
+
+statement ok
+TRUNCATE TABLE trunc_t
+
+query I
+SELECT COUNT(*) FROM trunc_t
+----
+0
+
+query TTTT
+DESCRIBE trunc_t
+----
+id BIGINT false false
+label VARCHAR true false
+
+statement ok
+INSERT INTO trunc_t VALUES (3, 'c')
+
+query IT
+SELECT id, label FROM trunc_t
+----
+3 c
+
+statement ok
+TRUNCATE trunc_t
+
+query I
+SELECT COUNT(*) FROM trunc_t
+----
+0
+
+statement ok
+TRUNCATE TABLE IF EXISTS trunc_t
+
+statement ok
+TRUNCATE TABLE IF EXISTS trunc_missing
+
+statement ok
+TRUNCATE IF EXISTS trunc_missing
+
+statement error TableNotFound
+TRUNCATE TABLE trunc_missing
+
+statement ok
+CREATE TEMP TABLE "TruncCase" (v INT)
+
+statement ok
+INSERT INTO "TruncCase" VALUES (10), (20)
+
+statement ok
+TRUNCATE TABLE "TruncCase"
+
+query I
+SELECT COUNT(*) FROM "TruncCase"
+----
+0
+
+statement ok
+CREATE TEMP VIEW trunc_v AS SELECT 1 AS x
+
+statement error InvalidSql
+TRUNCATE TABLE trunc_v
+
+statement error InvalidSql
+EXPLAIN TRUNCATE TABLE trunc_t
+
+statement ok
+DROP TEMP VIEW trunc_v
+
+statement ok
+DROP TABLE "TruncCase"
+
+statement ok
+DROP TABLE trunc_t

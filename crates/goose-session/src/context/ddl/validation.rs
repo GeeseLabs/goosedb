@@ -272,6 +272,7 @@ impl SessionContext {
         let (inner, explain) = statement.explain_target();
         let target = match inner {
             SqlStatement::DropTable { name, .. }
+            | SqlStatement::TruncateTable { name, .. }
             | SqlStatement::CreateTable { name, .. }
             | SqlStatement::CloneTable { name, .. }
             | SqlStatement::AlterTable { name, .. }
@@ -292,6 +293,7 @@ impl SessionContext {
                 ..
             }
             | SqlStatement::CloneTable { name, .. }
+            | SqlStatement::TruncateTable { name, .. }
             | SqlStatement::AlterTable { name, .. }
             | SqlStatement::RenameTable { name, .. } => Some(name.as_str()),
             SqlStatement::Delete { table, .. }

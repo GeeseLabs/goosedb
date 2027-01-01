@@ -29,6 +29,7 @@ pub fn validate_read_only_sql(sql: &str) -> exn::Result<(), SqlError> {
         Statement::Show(_)
         | Statement::Describe(_)
         | Statement::DescribeLocation(_)
+        | Statement::DescribeQuery(_)
         | Statement::Exploratory(_)
         | Statement::Query(_) => true,
         Statement::Sample(call) if call.procedure.writes_tables() => exn::bail!(

@@ -252,7 +252,7 @@ impl SourceCollector<'_> {
         };
         let mut read_only = true;
         match inner {
-            Statement::Query(q) => self.query(q),
+            Statement::Query(q) | Statement::DescribeQuery(q) => self.query(q),
             Statement::Describe(name) => self.table(name),
             Statement::Show(show) => match show {
                 ShowStatement::Catalogs | ShowStatement::Settings => {}
@@ -472,6 +472,7 @@ impl SourceCollector<'_> {
                             self.table(t);
                         }
                     }
+                    Statement::Truncate { name, .. } => self.table(name),
                     // A new table name is relative to the table it replaces.
                     Statement::AlterTable(alter) => self.table(&alter.table),
                     Statement::CreateSchema { name, .. } | Statement::DropSchema { name, .. } => {

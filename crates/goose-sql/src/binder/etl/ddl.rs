@@ -69,6 +69,21 @@ impl SqlBinder<'_> {
         })
     }
 
+    pub(crate) fn bind_truncate_table(
+        &self,
+        table: &ObjectName,
+        if_exists: bool,
+    ) -> exn::Result<SqlStatement, SqlError> {
+        if table.0.is_empty() || table.0.iter().any(|id| id.value.is_empty()) {
+            exn::bail!(SqlError::invalid_sql(
+                "TRUNCATE TABLE requires a non-empty table name"
+            ));
+        }
+        let name = self.resolve_table_reference(table)?;
+        self.provider.validate_table_write(&name, false)?;
+        Ok(SqlStatement::TruncateTable { name, if_exists })
+    }
+
     fn bind_empty_create_table(
         &self,
         name: String,

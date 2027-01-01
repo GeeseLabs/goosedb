@@ -466,7 +466,6 @@ fn long_additive_chains_bind_ordinary_and_interval_operands() {
 fn unsupported_statements_report_the_operation_without_echoing_values() {
     let catalog = test_catalog();
     for (sql, hint) in [
-        ("TRUNCATE TABLE private", "TRUNCATE"),
         ("BEGIN", "Multi-statement transactions"),
         ("COMMIT", "Multi-statement transactions"),
         ("ROLLBACK", "Multi-statement transactions"),
