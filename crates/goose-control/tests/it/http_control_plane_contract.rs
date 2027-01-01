@@ -92,10 +92,13 @@ async fn unified_submission_schema_parity_across_query_and_jobs() {
     let server = TestHttpServer::start(ControlPlane::new(Default::default())).await;
     let base = server.url();
 
-    // 1. `/api/v1/jobs` supports `dry_run: true` without creating a job.
+    // 1. `/api/v1/jobs` supports `dry_run: true` without creating a job and preserves nullability.
     let (status, preview) = post_json(
         &format!("{base}/api/v1/jobs"),
-        &json!({ "sql": "SELECT 42 AS answer", "dry_run": true }),
+        &json!({
+            "sql": "SELECT 42 AS answer, CAST(NULL AS DOUBLE) AS total",
+            "dry_run": true
+        }),
         &[],
     )
     .await;
@@ -104,7 +107,10 @@ async fn unified_submission_schema_parity_across_query_and_jobs() {
     assert_eq!(preview["read_only"], true);
     assert_eq!(
         preview["schema"],
-        json!([{ "name": "answer", "type": "BIGINT" }])
+        json!([
+            { "name": "answer", "type": "BIGINT", "nullable": false },
+            { "name": "total", "type": "DOUBLE", "nullable": true }
+        ])
     );
     assert!(preview.get("job_id").is_none());
 

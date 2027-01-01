@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // The build scripts also load global.rs by path, which changes the child module directory.
-#[path = "runtime/mod.rs"]
+#[path = "runtime.rs"]
 mod simulation;
 use std::any::Any;
 use std::cell::RefCell;

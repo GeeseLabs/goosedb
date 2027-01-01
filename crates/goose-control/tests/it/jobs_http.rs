@@ -2361,7 +2361,10 @@ async fn dry_run_binds_parameters_without_reading_rows_or_submitting_a_job() {
     assert_eq!(status, 200, "{page}");
     assert_eq!(page["dry_run"], true);
     assert_eq!(page["read_only"], true);
-    assert_eq!(page["schema"], json!([{"name":"answer","type":"BIGINT"}]));
+    assert_eq!(
+        page["schema"],
+        json!([{"name":"answer","type":"BIGINT","nullable":false}])
+    );
     assert!(page["plan_summary"].as_str().unwrap().contains("paced"));
     assert!(page["estimated_scan_bytes"].as_u64().unwrap() > 0);
     assert!(page.get("job_id").is_none() && page.get("rows").is_none());

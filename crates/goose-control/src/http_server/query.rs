@@ -215,7 +215,13 @@ pub(crate) async fn run_dry_run(
         let preview = ctrl.jobs.dry_run(&ctrl, request)?;
         let schema: Vec<_> = crate::catalog::schema_to_field_dtos(&preview.schema)
             .iter()
-            .map(|field| json!({"name": field.name, "type": sql_type(&field.data_type)}))
+            .map(|field| {
+                json!({
+                    "name": field.name,
+                    "type": sql_type(&field.data_type),
+                    "nullable": field.nullable,
+                })
+            })
             .collect();
         let build = |summary: &str| {
             HttpOut::json(
