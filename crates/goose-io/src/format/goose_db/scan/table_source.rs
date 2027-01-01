@@ -177,6 +177,162 @@ impl TableSource for GooseTableSource {
         ))
     }
 
+    fn exact_column_endpoints(
+        &self,
+        name: &str,
+        interrupt: &(dyn Fn() -> exn::Result<(), IoError> + Sync),
+        reserve: &mut dyn FnMut(usize) -> bool,
+    ) -> exn::Result<Option<goose_vector::ColumnEndpoints>, IoError> {
+        const INTERRUPT_EVERY: usize = 1024;
+        let Some(col) = self.schema.index_of(name) else {
+            return Ok(None);
+        };
+        let dt = &self.schema.field(col).data_type;
+        let is_varlen = matches!(dt, goose_ir::DataType::Utf8 | goose_ir::DataType::Binary);
+        let provable = matches!(
+            dt,
+            goose_ir::DataType::Int8
+                | goose_ir::DataType::Int16
+                | goose_ir::DataType::Int32
+                | goose_ir::DataType::Int64
+                | goose_ir::DataType::UInt8
+                | goose_ir::DataType::UInt16
+                | goose_ir::DataType::UInt32
+                | goose_ir::DataType::UInt64
+                | goose_ir::DataType::Date32
+                | goose_ir::DataType::TimestampMicros
+                | goose_ir::DataType::Decimal(..)
+                | goose_ir::DataType::Utf8
+                | goose_ir::DataType::Binary
+        );
+        if !provable {
+            return Ok(None);
+        }
+        let mut best: Option<(goose_ir::ScalarValue, goose_ir::ScalarValue)> = None;
+        let mut step = 0usize;
+        for f in &self.files {
+            for s_idx in 0..f.file.num_stripes() {
+                if step.is_multiple_of(INTERRUPT_EVERY) {
+                    interrupt()?;
+                }
+                step += 1;
+                let sv = f.file.stripe(s_idx)?;
+                let rows = sv.num_rows();
+                if rows == 0 {
+                    continue;
+                }
+                let Ok(col_view) = sv.column(col) else {
+                    return Ok(None);
+                };
+                let Ok(stats) = col_view.stats(dt) else {
+                    return Ok(None);
+                };
+                if stats.null_count == Some(rows) {
+                    continue;
+                }
+                // Variable-width bounds in `.goose` are truncated/bumped beyond
+                // `MAX_SCALAR_BYTES_LEN` (64 B); persisted length stats prove zero truncation.
+                if is_varlen
+                    && !f.file.stripe_length_range(s_idx, col).is_some_and(|r| {
+                        r.exact
+                            && r.max_byte_len <= goose_format::schema::MAX_SCALAR_BYTES_LEN as u32
+                    })
+                {
+                    return Ok(None);
+                }
+                let (Some(min), Some(max)) = (stats.min, stats.max) else {
+                    return Ok(None);
+                };
+                if min.is_null()
+                    || max.is_null()
+                    || min.sql_partial_cmp(&max).is_none_or(|o| o.is_gt())
+                {
+                    return Ok(None);
+                }
+                best = match best {
+                    None => Some((min, max)),
+                    Some((cur_min, cur_max)) => {
+                        let (Some(below), Some(above)) =
+                            (min.sql_partial_cmp(&cur_min), max.sql_partial_cmp(&cur_max))
+                        else {
+                            return Ok(None);
+                        };
+                        Some((
+                            if below.is_lt() { min } else { cur_min },
+                            if above.is_gt() { max } else { cur_max },
+                        ))
+                    }
+                };
+            }
+        }
+        interrupt()?;
+        let Some((min, max)) = best else {
+            return Ok(Some(goose_vector::ColumnEndpoints::NoValue));
+        };
+        let payload_bytes = match (&min, &max) {
+            (goose_ir::ScalarValue::Utf8(a), goose_ir::ScalarValue::Utf8(b)) => a.len() + b.len(),
+            (goose_ir::ScalarValue::Binary(a), goose_ir::ScalarValue::Binary(b)) => {
+                a.len() + b.len()
+            }
+            _ => 0,
+        };
+        if payload_bytes > 0 && !reserve(payload_bytes) {
+            return Ok(None);
+        }
+        Ok(Some(goose_vector::ColumnEndpoints::Range { min, max }))
+    }
+
+    fn split_sort_bounds(
+        &self,
+        split: &IoMorsel,
+        output: usize,
+        reserve: &mut dyn FnMut(usize) -> bool,
+    ) -> Option<goose_vector::SplitSortBounds> {
+        let gm = split.downcast_custom::<GooseMorsel>()?;
+        if gm.pushed_agg.is_some()
+            || gm.output_projection(output) != goose_ir::ColumnProjection::Full
+        {
+            return None;
+        }
+        let local_col = *gm.projection.get(output)?;
+        let orig_col = *gm.needed_cols.get(local_col)?;
+        let field = self.schema.fields.get(orig_col)?;
+        let sv = gm.file.stripe(gm.stripe_idx).ok()?;
+        let rows = sv.num_rows();
+        let col_view = sv.column(orig_col).ok()?;
+        let stats = col_view.stats(&field.data_type).ok()?;
+        let may_contain_nulls = stats.null_count != Some(0);
+        if stats.null_count == Some(rows) {
+            return Some(goose_vector::SplitSortBounds {
+                values: None,
+                may_contain_nulls: rows != 0,
+            });
+        }
+        let (min, max) = (stats.min?, stats.max?);
+        let is_nan = |v: &goose_ir::ScalarValue| match v {
+            goose_ir::ScalarValue::Float32(f) => f.is_nan(),
+            goose_ir::ScalarValue::Float64(f) => f.is_nan(),
+            _ => false,
+        };
+        if min.is_null() || max.is_null() || is_nan(&min) || is_nan(&max) {
+            return None;
+        }
+        let payload_bytes = match (&min, &max) {
+            (goose_ir::ScalarValue::Utf8(a), goose_ir::ScalarValue::Utf8(b)) => a.len() + b.len(),
+            (goose_ir::ScalarValue::Binary(a), goose_ir::ScalarValue::Binary(b)) => {
+                a.len() + b.len()
+            }
+            _ => 0,
+        };
+        if payload_bytes > 0 && !reserve(payload_bytes) {
+            return None;
+        }
+        Some(goose_vector::SplitSortBounds {
+            values: Some((min, max)),
+            may_contain_nulls,
+        })
+    }
+
     fn replayable_integer_bounds(&self, split: &IoMorsel, output: usize) -> Option<(i64, i64)> {
         let gm = split.downcast_custom::<GooseMorsel>()?;
         if !matches!(gm.source_ctx.reader, LocationReader::Local(_)) {
@@ -520,12 +676,28 @@ impl TableSource for GooseTableSource {
     }
 
     fn arm_morsels(&self, morsels: &[IoMorsel]) {
-        for morsel in morsels {
-            if let Some(gm) = morsel.downcast_custom::<GooseMorsel>()
-                && let Some(ticket) = gm.prefetch()
-            {
-                ticket.arm();
-            }
+        crate::parquet_reader::arm_prefetch_tickets(
+            morsels,
+            crate::goose_db::scan::goose_prefetch_ticket,
+        );
+    }
+
+    fn arm_morsels_ranked(
+        &self,
+        morsels: &[IoMorsel],
+        skip: &[Option<goose_vector::SplitSkipCheck>],
+        cancelled: &dyn Fn() -> bool,
+    ) {
+        if crate::parquet_reader::plan_prefetch_tickets(
+            morsels,
+            skip,
+            cancelled,
+            crate::goose_db::scan::goose_prefetch_ticket,
+        ) {
+            crate::parquet_reader::arm_prefetch_tickets(
+                morsels,
+                crate::goose_db::scan::goose_prefetch_ticket,
+            );
         }
     }
 

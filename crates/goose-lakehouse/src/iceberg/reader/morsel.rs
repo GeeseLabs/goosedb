@@ -32,11 +32,11 @@ use roaring::RoaringTreemap;
 
 use crate::IoError;
 use crate::iceberg::reader::IcebergTableSource;
+use crate::iceberg::reader::batch_adapter::IcebergBatchAdapter;
 use crate::iceberg::reader::deletes::BoundEqualityDelete;
 use crate::iceberg::reader::evolution::FileColumnSource;
 use crate::iceberg::reader::evolution::planned_leaves;
 use crate::iceberg::reader::evolution::promote_vector;
-use crate::parquet_decoder::eval_early_predicates;
 use crate::parquet_reader::collect_table_early_predicates;
 use crate::parquet_reader::indexed_morsel;
 use crate::parquet_reader::indexed_morsel_parts;
@@ -251,6 +251,37 @@ pub(crate) fn parquet_integer_bounds(split: &IoMorsel, output: usize) -> Option<
     let desc = m.physical.metadata.file_metadata().schema_descr();
     m.physical_scan()
         .integer_bounds(desc.get_column_root_idx(leaf))
+}
+
+pub(crate) fn parquet_sort_bounds(
+    split: &IoMorsel,
+    output: usize,
+    reserve: &mut dyn FnMut(usize) -> bool,
+) -> Option<goose_vector::SplitSortBounds> {
+    let (m, _) = indexed_morsel_parts(split)?;
+    if m.plan
+        .as_deref()
+        .is_some_and(|p| p.alignment.is_some() || p.arrow_cache.is_some())
+    {
+        return None;
+    }
+    let root = match &m.projection {
+        Some(cols) => *cols.get(output)?,
+        None => output,
+    };
+    let field = m.full_schema.fields.get(root)?;
+    let meta = match &m.object_store {
+        Some(ctx) => ctx.file_metadata.as_ref(),
+        None => m.local_metadata()?,
+    };
+    let desc = meta.file_metadata().schema_descr();
+    let name = desc.columns().get(root)?.name();
+    if field.name == name {
+        return m.sort_bounds(output, reserve);
+    }
+    let mut scan = m.clone();
+    Arc::make_mut(&mut scan.full_schema).fields[root].name = name.to_owned();
+    scan.sort_bounds(output, reserve)
 }
 
 pub(crate) struct ParquetTail<'a> {
@@ -678,90 +709,25 @@ fn adapt_window(
             .project(&proj_indices)
             .map_err(IoError::from)?,
     );
-
-    // 1. Apply position deletes / v3 Roaring64 deletion vectors first.
-    let mut sel = build_pos_delete_selection(morsel);
-    if sel.as_ref().is_some_and(|s| s.active_count() == 0) {
-        return Ok(None);
-    }
-
-    // 2. Collect early predicates and lazily load & adapt any needed table column once.
     let early_preds = collect_table_early_predicates(
         &morsel.full_schema,
         &morsel.runtime_filters,
         &morsel.scan_filters,
     );
-    let mut loaded_cols: HashMap<usize, Vector> =
-        HashMap::with_capacity(proj_indices.len() + early_preds.len());
-
-    // 3. Evaluate scan filters & runtime filters on adapted columns.
-    for (col_idx, preds) in &early_preds {
-        load_table_columns(morsel, &mut loaded_cols, &[*col_idx], None, max_bytes)?;
-        let vec = &loaded_cols[col_idx];
-        let next_sel = eval_early_predicates(preds, vec, sel.as_ref())?;
-        if next_sel.active_count() == 0 {
-            return Ok(None);
-        }
-        sel = Some(next_sel);
-    }
-
-    // 4. Evaluate equality deletes on surviving rows.
-    for bound in morsel.eq_deletes.iter() {
-        load_table_columns(
-            morsel,
-            &mut loaded_cols,
-            &bound.table_col_indices,
-            None,
-            max_bytes,
-        )?;
-        let eq_vecs: Vec<_> = bound
-            .table_col_indices
-            .iter()
-            .map(|ci| loaded_cols[ci].clone())
-            .collect();
-        if !bound.filter(&eq_vecs, morsel.num_rows, &mut sel)? {
-            return Ok(None);
-        }
-    }
-
-    // 5. Materialize projected output columns.
-    let rows = sel.filter(|s| !s.is_all_selected()).map(|s| s.to_indices());
-    if let Some(rows) = &rows {
-        // Tail children must use their page plan even when deletes leave a sparse selection.
-        if morsel.pages.is_some()
+    let adapter = IcebergBatchAdapter {
+        output_schema: &proj_schema,
+        projection: &proj_indices,
+        row_filter: &morsel.row_filter,
+        predicates: &early_preds,
+        eq_deletes: &morsel.eq_deletes,
+        num_rows: morsel.num_rows,
+        start_row: morsel.rg_file_row_offset + morsel.start_row_in_rg as u64,
+        preload_before_compact: morsel.pages.is_some()
             && morsel.scan_filters.is_empty()
-            && morsel.runtime_filters.is_empty()
-        {
-            load_table_columns(morsel, &mut loaded_cols, &proj_indices, None, max_bytes)?;
-        }
-        loaded_cols.retain(|ci, _| proj_indices.contains(ci));
-        for col in loaded_cols.values_mut() {
-            *col = col.take(rows);
-        }
-    }
-    load_table_columns(
-        morsel,
-        &mut loaded_cols,
-        &proj_indices,
-        rows.as_deref(),
-        max_bytes,
-    )?;
-    let out_cols = proj_indices
-        .iter()
-        .map(|ci| loaded_cols[ci].clone())
-        .collect();
-    RowVector::new_with_rows(
-        proj_schema,
-        out_cols,
-        rows.as_ref().map_or(morsel.num_rows, Vec::len),
-    )
-    .map(Some)
-    .map_err(IoError::from_vector)
-}
-
-fn build_pos_delete_selection(morsel: &IcebergAdaptedMorsel) -> Option<SelectivityVector> {
-    let start = morsel.rg_file_row_offset + morsel.start_row_in_rg as u64;
-    morsel.row_filter.build_selectivity(morsel.num_rows, start)
+            && morsel.runtime_filters.is_empty(),
+    };
+    adapter
+        .adapt(|loaded, indices, rows| load_table_columns(morsel, loaded, indices, rows, max_bytes))
 }
 
 fn load_table_columns(

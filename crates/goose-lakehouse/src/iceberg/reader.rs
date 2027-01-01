@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod batch_adapter;
 mod cache;
 mod costing;
 pub(crate) mod deletes;
@@ -880,6 +881,16 @@ impl IcebergTableSource {
     }
 }
 
+fn iceberg_prefetch_ticket(
+    morsel: &IoMorsel,
+) -> Option<&Arc<crate::parquet_reader::prefetch::PrefetchMorselTicket>> {
+    crate::parquet_reader::parquet_prefetch_ticket(morsel).or_else(|| {
+        morsel
+            .downcast_custom::<IcebergGooseMorsel>()
+            .and_then(|goose| crate::goose_db::scan::goose_prefetch_ticket(&goose.inner))
+    })
+}
+
 impl TableSource for IcebergTableSource {
     fn snapshot_metadata_location(&self) -> Option<&str> {
         self.metadata_location()
@@ -904,17 +915,41 @@ impl TableSource for IcebergTableSource {
     }
 
     fn arm_morsels(&self, morsels: &[IoMorsel]) {
-        if self.store.is_some() {
-            crate::parquet_reader::arm_parquet_prefetch(morsels);
+        crate::parquet_reader::arm_prefetch_tickets(morsels, iceberg_prefetch_ticket);
+    }
+
+    fn arm_morsels_ranked(
+        &self,
+        morsels: &[IoMorsel],
+        skip: &[Option<goose_vector::SplitSkipCheck>],
+        cancelled: &dyn Fn() -> bool,
+    ) {
+        if crate::parquet_reader::plan_prefetch_tickets(
+            morsels,
+            skip,
+            cancelled,
+            iceberg_prefetch_ticket,
+        ) {
+            crate::parquet_reader::arm_prefetch_tickets(morsels, iceberg_prefetch_ticket);
         }
-        for morsel in morsels {
-            if let Some(goose) = morsel.downcast_custom::<IcebergGooseMorsel>() {
-                goose
-                    .file
-                    .source
-                    .arm_morsels(std::slice::from_ref(&goose.inner));
-            }
+    }
+
+    fn split_sort_bounds(
+        &self,
+        split: &IoMorsel,
+        output: usize,
+        reserve: &mut dyn FnMut(usize) -> bool,
+    ) -> Option<goose_vector::SplitSortBounds> {
+        if let Some(goose) = split
+            .downcast_custom::<IcebergGooseMorsel>()
+            .filter(|goose| goose.adapt.is_none())
+        {
+            return goose
+                .file
+                .source
+                .split_sort_bounds(&goose.inner, output, reserve);
         }
+        morsel::parquet_sort_bounds(split, output, reserve)
     }
 
     fn release_morsel(&self, morsel: &IoMorsel) {

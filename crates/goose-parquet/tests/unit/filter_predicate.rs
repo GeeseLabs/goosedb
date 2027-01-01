@@ -147,3 +147,40 @@ fn negation_preserves_membership_nulls_and_float_nan() {
     assert!(select(&not(list.clone())).is_empty());
     assert_eq!(select(&not(not(list))), [0]);
 }
+
+#[test]
+fn estimate_column_selectivity_composes_range_and_runtime_filter() {
+    use goose_function::stats::ColumnStats;
+    use goose_parquet::filter::estimate_column_selectivity;
+    use goose_vector::runtime_filter::RuntimeFilter;
+
+    let stats = ColumnStats {
+        min: Some(ScalarValue::Int64(0)),
+        max: Some(ScalarValue::Int64(1000)),
+        null_count: Some(0),
+        nan_count: Some(0),
+    };
+    let range_only = [EarlyPredicate::Cmp {
+        op: BinaryOp::GtEq,
+        lit: ScalarValue::Int64(500),
+    }];
+    let sel_range =
+        estimate_column_selectivity(&range_only, &DataType::Int64, true, Some(&stats), None);
+    assert!((sel_range - 0.5).abs() < 0.05, "sel_range={sel_range}");
+
+    // Composing an Int runtime filter [500, 600] narrows selectivity well below the range-only 50%.
+    let rf = RuntimeFilter::from_int_domain("k", &DataType::Int64, 500, 600, None, 0.1).unwrap();
+    let combined = [
+        EarlyPredicate::Cmp {
+            op: BinaryOp::GtEq,
+            lit: ScalarValue::Int64(500),
+        },
+        EarlyPredicate::Runtime(rf),
+    ];
+    let sel_combined =
+        estimate_column_selectivity(&combined, &DataType::Int64, true, Some(&stats), None);
+    assert!(
+        sel_combined < sel_range * 0.4,
+        "expected combined selectivity ({sel_combined}) << range-only ({sel_range})"
+    );
+}

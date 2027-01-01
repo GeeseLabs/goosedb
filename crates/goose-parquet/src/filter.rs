@@ -177,11 +177,12 @@ pub fn is_unprojected_advisory_stage(stage: &FilterStage) -> bool {
 }
 
 /// Reorders filter stages online using empirical nanoseconds spent per eliminated row once
-/// every stage has passed warmup, while always keeping zero-match (`est_selectivity == 0.0`) stages
-/// first.
-pub fn reorder_stages_with_feedback(
-    stages: &mut [FilterStage],
+/// every stage has passed warmup, while always keeping zero-match stages first.
+pub fn reorder_stages_with_feedback_by<T>(
+    stages: &mut [T],
     feedback: Option<&AdaptiveFilterFeedback>,
+    key_col: impl Fn(&T) -> usize,
+    is_empty: impl Fn(&T) -> bool,
 ) {
     if stages.len() < 2 {
         return;
@@ -191,15 +192,30 @@ pub fn reorder_stages_with_feedback(
     };
     if !stages
         .iter()
-        .all(|s| fb.cost_per_eliminated_ns(s.col_idx).is_some())
+        .all(|s| fb.cost_per_eliminated_ns(key_col(s)).is_some())
     {
         return;
     }
     stages.sort_by_key(|s| {
-        let is_empty = s.est_selectivity == 0.0;
-        let score = fb.cost_per_eliminated_ns(s.col_idx).unwrap_or(u64::MAX / 2);
-        (if is_empty { 0u8 } else { 1u8 }, score, s.col_idx)
+        let col = key_col(s);
+        let score = fb.cost_per_eliminated_ns(col).unwrap_or(u64::MAX / 2);
+        (if is_empty(s) { 0u8 } else { 1u8 }, score, col)
     });
+}
+
+/// Reorders Parquet filter stages online using empirical nanoseconds spent per eliminated row once
+/// every stage has passed warmup, while always keeping zero-match (`est_selectivity == 0.0`) stages
+/// first.
+pub fn reorder_stages_with_feedback(
+    stages: &mut [FilterStage],
+    feedback: Option<&AdaptiveFilterFeedback>,
+) {
+    reorder_stages_with_feedback_by(
+        stages,
+        feedback,
+        |s| s.col_idx,
+        |s| s.est_selectivity == 0.0,
+    );
 }
 
 /// Only a filter checked again by a retained join may be deferred.
@@ -310,16 +326,21 @@ pub fn is_rg_tautology(
     }
 }
 
-/// Combined continuous selectivity for all predicates on one column in a row group.
-/// Discrete range bounds (`Cmp`/`Between` on integer, date/timestamp, or fixed-scale
-/// decimal columns) on the same column are intersected into a single interval before
-/// computing overlap against row-group min/max statistics.
-fn stage_rg_selectivity(
+/// Combined continuous selectivity for all predicates on one column in a row group or stripe.
+///
+/// Discrete range bounds (`Cmp`/`Between` on integer, date/timestamp, or fixed-scale decimal
+/// columns) on the same column are intersected into a single interval before computing overlap
+/// against min/max statistics, and runtime filters are always composed alongside range predicates.
+/// When `col_ndv` is provided (e.g. `.goose` catalog exact/HLL distinct count), equality, `IN`,
+/// and range denominators refine selectivity using that distinct count.
+pub fn estimate_column_selectivity(
     preds: &[EarlyPredicate],
     dt: &DataType,
     non_null: bool,
     col_stats: Option<&ColumnStats>,
+    col_ndv: Option<f64>,
 ) -> f64 {
+    let ndv = col_ndv.filter(|&n| n > 0.0);
     let rg_bounds = rg_int_bounds(col_stats, Some(dt));
     let stats_span = rg_bounds
         .filter(|&(lo, hi)| hi >= lo)
@@ -348,7 +369,7 @@ fn stage_rg_selectivity(
             EarlyPredicate::IsNotNull => 0.96,
             EarlyPredicate::Cmp {
                 op: BinaryOp::Eq, ..
-            } => 0.01,
+            } => ndv.map_or(0.01, |n| (1.0 / n).clamp(1e-9, 1.0)),
             EarlyPredicate::Cmp { .. } | EarlyPredicate::Like(_) | EarlyPredicate::NotLike(_) => {
                 0.5
             }
@@ -357,8 +378,14 @@ fn stage_rg_selectivity(
                 if vals.is_empty() {
                     0.0
                 } else {
-                    match stats_span {
-                        Some(span) if span > 0.0 => (vals.len() as f64 / span).clamp(1e-6, 1.0),
+                    let denom = match (stats_span, ndv) {
+                        (Some(span), Some(n)) => Some(span.max(n)),
+                        (Some(span), None) => Some(span),
+                        (None, Some(n)) => Some(n),
+                        (None, None) => None,
+                    };
+                    match denom {
+                        Some(d) if d > 0.0 => (vals.len() as f64 / d).clamp(1e-6, 1.0),
                         _ => (vals.len() as f64 * 0.02).clamp(1e-5, 0.5),
                     }
                 }
@@ -366,9 +393,27 @@ fn stage_rg_selectivity(
         };
     }
     if let (Some((rg_lo, rg_hi)), Some((lo, hi))) = (rg_bounds, int_range) {
-        sel *= estimate_rg_int_overlap(rg_lo, rg_hi, lo, hi);
+        if hi < lo || hi < rg_lo || lo > rg_hi {
+            return 0.0;
+        }
+        let ov_lo = rg_lo.max(lo);
+        let ov_hi = rg_hi.min(hi);
+        let rg_span = rg_hi.abs_diff(rg_lo) as f64 + 1.0;
+        let ov_span = ov_hi.abs_diff(ov_lo) as f64 + 1.0;
+        let denom = ndv.map_or(rg_span, |n| rg_span.max(n)).max(1.0);
+        let min_clamp = if ndv.is_some() { 1e-9 } else { 1e-6 };
+        sel *= (ov_span / denom).clamp(min_clamp, 1.0);
     }
     sel.clamp(0.0, 1.0)
+}
+
+fn stage_rg_selectivity(
+    preds: &[EarlyPredicate],
+    dt: &DataType,
+    non_null: bool,
+    col_stats: Option<&ColumnStats>,
+) -> f64 {
+    estimate_column_selectivity(preds, dt, non_null, col_stats, None)
 }
 
 /// Relative per-row predicate work in machine words. Bitmaps and scalar bounds
@@ -530,8 +575,14 @@ fn scalar_as_i128(sv: &ScalarValue, dt: Option<&DataType>) -> Option<i128> {
         };
     }
     match sv {
-        ScalarValue::Int32(v) | ScalarValue::Date32(v) => Some(*v as i128),
-        ScalarValue::Int64(v) | ScalarValue::TimestampMicros(v) => Some(*v as i128),
+        ScalarValue::Int8(v) => Some(i128::from(*v)),
+        ScalarValue::Int16(v) => Some(i128::from(*v)),
+        ScalarValue::Int32(v) | ScalarValue::Date32(v) => Some(i128::from(*v)),
+        ScalarValue::Int64(v) | ScalarValue::TimestampMicros(v) => Some(i128::from(*v)),
+        ScalarValue::UInt8(v) => Some(i128::from(*v)),
+        ScalarValue::UInt16(v) => Some(i128::from(*v)),
+        ScalarValue::UInt32(v) => Some(i128::from(*v)),
+        ScalarValue::UInt64(v) => Some(i128::from(*v)),
         ScalarValue::Decimal128(v, ..) if dt.is_none() => Some(*v),
         _ => None,
     }
@@ -666,6 +717,66 @@ fn push_unique_col(out: &mut Vec<usize>, col_idx: usize) {
     }
 }
 
+/// Generic adaptive column prefetch planner returning `(eager_cols, deferred_cols)`:
+/// - If unfiltered or (`expected_surviving >= 1.0` and `!force_defer_payload`): prefetch ALL filter
+///   + projected columns together (`deferred_cols` is empty).
+/// - Otherwise (ultra-selective or `force_defer_payload`): prefetch only the prefix of filter
+///   stages needed to drop expected surviving rows below `1.0` and place remaining filter +
+///   projected columns into `deferred_cols`.
+pub fn select_prefetch_columns_by<T>(
+    proj_indices: &[usize],
+    stages: &[T],
+    rows: usize,
+    col_of: impl Fn(&T) -> usize,
+    sel_of: impl Fn(&T) -> f64,
+    force_defer_payload: bool,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut eager = Vec::with_capacity(proj_indices.len() + stages.len());
+    let mut deferred = Vec::new();
+    if stages.is_empty() {
+        for &ci in proj_indices {
+            push_unique_col(&mut eager, ci);
+        }
+        return (eager, deferred);
+    }
+
+    let combined_sel: f64 = stages.iter().map(&sel_of).product();
+    let expected_surviving = combined_sel * (rows as f64);
+    if expected_surviving >= 1.0 && !force_defer_payload {
+        for stage in stages {
+            push_unique_col(&mut eager, col_of(stage));
+        }
+        for &ci in proj_indices {
+            push_unique_col(&mut eager, ci);
+        }
+        return (eager, deferred);
+    }
+
+    // Selective regime: prefetch filter columns up to the stage that drops E[rows] < 1.0.
+    let mut running_expected = rows as f64;
+    let mut eager_cut = 0usize;
+    for (idx, stage) in stages.iter().enumerate() {
+        push_unique_col(&mut eager, col_of(stage));
+        running_expected *= sel_of(stage);
+        eager_cut = idx + 1;
+        if running_expected < 1.0 {
+            break;
+        }
+    }
+    for stage in &stages[eager_cut..] {
+        let ci = col_of(stage);
+        if !eager.contains(&ci) {
+            push_unique_col(&mut deferred, ci);
+        }
+    }
+    for &ci in proj_indices {
+        if !eager.contains(&ci) {
+            push_unique_col(&mut deferred, ci);
+        }
+    }
+    (eager, deferred)
+}
+
 /// Adaptive column prefetch planner for a surviving row group:
 /// - If unfiltered or expected surviving rows per RG `>= 1.0`: prefetch ALL filter + projected
 ///   columns in ONE coalesced/parallel lookahead batch (hides 100% of TTFB while CPU still does
@@ -678,34 +789,13 @@ pub fn select_prefetch_columns(
     stages: &[FilterStage],
     rg_rows: usize,
 ) -> Vec<usize> {
-    let mut cols = Vec::with_capacity(proj_indices.len() + stages.len());
-    if stages.is_empty() {
-        for &ci in proj_indices {
-            push_unique_col(&mut cols, ci);
-        }
-        return cols;
-    }
-
-    let combined_sel: f64 = stages.iter().map(|s| s.est_selectivity).product();
-    let expected_surviving = combined_sel * (rg_rows as f64);
-    if expected_surviving >= 1.0 {
-        for stage in stages {
-            push_unique_col(&mut cols, stage.col_idx);
-        }
-        for &ci in proj_indices {
-            push_unique_col(&mut cols, ci);
-        }
-        return cols;
-    }
-
-    // Ultra-selective regime: prefetch only filter columns up to the stage that drops E[rows] < 1.0
-    let mut running_expected = rg_rows as f64;
-    for stage in stages {
-        push_unique_col(&mut cols, stage.col_idx);
-        running_expected *= stage.est_selectivity;
-        if running_expected < 1.0 {
-            break;
-        }
-    }
-    cols
+    select_prefetch_columns_by(
+        proj_indices,
+        stages,
+        rg_rows,
+        |s| s.col_idx,
+        |s| s.est_selectivity,
+        false,
+    )
+    .0
 }

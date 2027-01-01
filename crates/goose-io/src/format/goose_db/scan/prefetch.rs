@@ -49,8 +49,6 @@ use crate::goose_db::scan::GooseTableSource;
 use crate::goose_db::scan::SharedColMeta;
 #[cfg(feature = "test-utils")]
 use crate::goose_db::scan::SharedStripeMeta;
-use crate::goose_db::scan::extract_ordered_i128_bounds;
-use crate::goose_db::scan::scalar_to_ordered_i128;
 use crate::goose_db::skip_index::predicates_reject_nulls;
 use crate::goose_db::stripe;
 use crate::goose_db::stripe::BlockSpan;
@@ -200,65 +198,22 @@ pub(crate) fn estimate_col_selectivity(
 ) -> f64 {
     let col_view = sv.column(orig_col).ok();
     let col_stats = col_view.as_ref().and_then(|c| c.stats(col_type).ok());
+    let non_null = col_stats
+        .as_ref()
+        .is_some_and(|st| st.null_count == Some(0));
     let col_ndv = col_view
         .as_ref()
         .and_then(|c| c.distinct_count())
-        .map_or(0, |d| match d {
-            stripe::DistinctCount::Exact(n) | stripe::DistinctCount::Approximate(n) => n,
-        }) as f64;
-    let mut col_sel = 1.0f64;
-    // Fast exact ordered range/equality selectivity from stripe min/max bounds.
-    if let (Some((lo_b, hi_b)), Some(st)) = (
-        extract_ordered_i128_bounds(preds, col_type),
+        .map(|d| match d {
+            stripe::DistinctCount::Exact(n) | stripe::DistinctCount::Approximate(n) => n as f64,
+        });
+    goose_parquet::filter::estimate_column_selectivity(
+        preds,
+        col_type,
+        non_null,
         col_stats.as_ref(),
-    ) {
-        if let (Some(mn), Some(mx)) = (
-            st.min.as_ref().and_then(scalar_to_ordered_i128),
-            st.max.as_ref().and_then(scalar_to_ordered_i128),
-        ) && mn <= mx
-        {
-            let eff_lo = lo_b.map_or(mn, |l| l.max(mn));
-            let eff_hi = hi_b.map_or(mx, |h| h.min(mx));
-            if eff_lo > eff_hi {
-                return 0.0;
-            }
-            let domain_span = mx.abs_diff(mn) as f64 + 1.0;
-            let match_span = eff_hi.abs_diff(eff_lo) as f64 + 1.0;
-            let denom = domain_span.max(col_ndv).max(1.0);
-            col_sel = col_sel.min((match_span / denom).clamp(1e-9, 1.0));
-        }
-    } else {
-        // Non-ordered predicates (e.g. Utf8 Eq/InList/Like): use NDV for Eq/InList,
-        // conservative selectivity for Like/other so range/string filters still coalesce.
-        for p in preds {
-            match p {
-                EarlyPredicate::Cmp {
-                    op: goose_ir::BinaryOp::Eq,
-                    ..
-                } => {
-                    if col_ndv > 0.0 {
-                        col_sel = col_sel.min((1.0 / col_ndv).clamp(1e-9, 1.0));
-                    } else {
-                        col_sel = col_sel.min(0.05);
-                    }
-                }
-                EarlyPredicate::InSet(set) => {
-                    if col_ndv > 0.0 {
-                        col_sel = col_sel.min((set.len() as f64 / col_ndv).clamp(1e-9, 1.0));
-                    } else {
-                        col_sel = col_sel.min(0.10);
-                    }
-                }
-                EarlyPredicate::Runtime(rf) => {
-                    col_sel = col_sel.min(rf.estimated_selectivity.clamp(1e-9, 1.0));
-                }
-                _ => {
-                    col_sel = col_sel.min(0.25);
-                }
-            }
-        }
-    }
-    col_sel
+        col_ndv,
+    )
 }
 
 #[cfg(feature = "test-utils")]

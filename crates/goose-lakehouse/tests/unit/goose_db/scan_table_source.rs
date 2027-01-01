@@ -187,3 +187,133 @@ fn sub_stripe_planned_bytes_conserve_non_divisible_stripe_total() {
         .sum();
     assert_eq!(range_sum, stats.bytes_scanned);
 }
+
+#[test]
+fn goose_table_source_exact_column_endpoints_and_split_sort_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("endpoints.goose");
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("short_s", DataType::Utf8, true),
+        Field::new("long_s", DataType::Utf8, true),
+    ]);
+    let long_val = "x".repeat(80);
+    let batch1 = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[ScalarValue::Int64(10), ScalarValue::Int64(20)],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("alpha".into()),
+                    ScalarValue::Utf8("beta".into()),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("a".into()),
+                    ScalarValue::Utf8(long_val.clone()),
+                ],
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let batch2 = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[
+                    ScalarValue::Null(DataType::Int64),
+                    ScalarValue::Null(DataType::Int64),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("gamma".into()),
+                    ScalarValue::Null(DataType::Utf8),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[ScalarValue::Utf8("b".into()), ScalarValue::Utf8("c".into())],
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let opts = GooseWriteOptions {
+        stripe_rows: Some(2),
+        ..GooseWriteOptions::default()
+    };
+    let mut writer = GooseFileWriter::create(&path, &schema, opts).unwrap();
+    writer.write_batch(&batch1).unwrap();
+    writer.write_batch(&batch2).unwrap();
+    writer.finish().unwrap();
+
+    let file =
+        GooseFile::open_location(&path.to_string_lossy(), StorageCredentials::default()).unwrap();
+    let src = file.open_table("endpoints");
+
+    let no_interrupt = || Ok(());
+    assert_eq!(
+        src.exact_column_endpoints("id", &no_interrupt, &mut |_| true)
+            .unwrap(),
+        Some(goose_vector::ColumnEndpoints::Range {
+            min: ScalarValue::Int64(10),
+            max: ScalarValue::Int64(20),
+        })
+    );
+    assert_eq!(
+        src.exact_column_endpoints("short_s", &no_interrupt, &mut |_| true)
+            .unwrap(),
+        Some(goose_vector::ColumnEndpoints::Range {
+            min: ScalarValue::Utf8("alpha".into()),
+            max: ScalarValue::Utf8("gamma".into()),
+        })
+    );
+    // Rejecting payload reservation suppresses string endpoints cleanly.
+    assert_eq!(
+        src.exact_column_endpoints("short_s", &no_interrupt, &mut |_| false)
+            .unwrap(),
+        None
+    );
+    // Strings > 64 B may have truncated bounds, so exact_column_endpoints stays conservative.
+    assert_eq!(
+        src.exact_column_endpoints("long_s", &no_interrupt, &mut |_| true)
+            .unwrap(),
+        None
+    );
+
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024).with_drivers(1))
+        .unwrap();
+    assert_eq!(morsels.len(), 2);
+    let b0 = src
+        .split_sort_bounds(&morsels[0], 0, &mut |_| true)
+        .expect("stripe 0 id bounds");
+    assert_eq!(
+        b0.values,
+        Some((ScalarValue::Int64(10), ScalarValue::Int64(20)))
+    );
+    assert!(!b0.may_contain_nulls);
+    let b1 = src
+        .split_sort_bounds(&morsels[1], 0, &mut |_| true)
+        .expect("stripe 1 all-null id bounds");
+    assert_eq!(b1.values, None);
+    assert!(b1.may_contain_nulls);
+    assert!(
+        src.split_sort_bounds(&morsels[0], 1, &mut |_| false)
+            .is_none()
+    );
+}

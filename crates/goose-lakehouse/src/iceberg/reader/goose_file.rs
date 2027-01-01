@@ -67,7 +67,6 @@ use crate::iceberg::reader::morsel::eval_lineage_column;
 use crate::local_scan::LocalUringDriver;
 use crate::object_store::ObjectStore;
 use crate::parquet_decoder::EarlyPredicate;
-use crate::parquet_decoder::eval_early_predicates;
 use crate::parquet_reader::collect_table_early_predicates;
 use crate::parquet_reader::prefetch::MorselPrefetchHub;
 use crate::parquet_reader::prefetch::ObjectStoreScanOptions;
@@ -836,36 +835,7 @@ fn file_column_filters(
             _ => None,
         }
     };
-    let filters = filters
-        .iter()
-        .filter(|filter| {
-            let mut columns = std::collections::HashSet::new();
-            filter.referenced_columns(&mut columns);
-            columns.iter().all(|name| file_name(name).is_some())
-        })
-        .map(|filter| {
-            goose_ir::transform_expr_up_infallible(filter.clone(), &mut |mut expr| {
-                if let Expr::Column { name, .. } = &mut expr
-                    && let Some(mapped) = file_name(name).filter(|mapped| *mapped != name)
-                {
-                    *name = mapped.to_owned();
-                    return goose_ir::Transformed::yes(expr);
-                }
-                goose_ir::Transformed::no(expr)
-            })
-            .data
-        })
-        .collect();
-    let runtime_filters = runtime_filters
-        .iter()
-        .filter_map(|filter| {
-            let mapped = file_name(&filter.column_name)?;
-            let mut filter = filter.clone();
-            mapped.clone_into(&mut filter.column_name);
-            Some(filter)
-        })
-        .collect();
-    (filters, runtime_filters)
+    crate::table_source::remap_filters_to_file_names(filters, runtime_filters, file_name, true)
 }
 
 pub(crate) fn wrap_adapted_goose_cursor(
@@ -992,69 +962,30 @@ fn adapt_goose_batch(
     batch: &RowVector,
     start: u64,
 ) -> exn::Result<Option<RowVector>, IoError> {
-    let rows = batch.num_rows;
-    if rows == 0 {
-        return Ok(None);
-    }
-    // 1. Position deletes / deletion vectors or diff keep-set.
-    let mut sel = plan.row_filter.build_selectivity(rows, start);
-    if sel.as_ref().is_some_and(|s| s.active_count() == 0) {
-        return Ok(None);
-    }
-    let mut columns: HashMap<usize, Vector> = HashMap::new();
-
-    // 2. Scan and runtime filters on adapted columns.
-    for (column, preds) in &plan.predicates {
-        let vector = table_column(plan, batch, start, *column, &mut columns)?;
-        let next = eval_early_predicates(preds, &vector, sel.as_ref())?;
-        if next.active_count() == 0 {
-            return Ok(None);
-        }
-        sel = Some(next);
-    }
-
-    // 3. Equality deletes.
-    for delete in &plan.eq_deletes {
-        let keys = delete
-            .table_col_indices
-            .iter()
-            .map(|&column| table_column(plan, batch, start, column, &mut columns))
-            .collect::<exn::Result<Vec<_>, IoError>>()?;
-        if !delete.filter(&keys, rows, &mut sel)? {
-            return Ok(None);
-        }
-    }
-
-    // 4. Projected output rows.
-    let selected = sel.filter(|s| !s.is_all_selected()).map(|s| s.to_indices());
-    let mut out = Vec::with_capacity(plan.projection.len());
-    for &column in &plan.projection {
-        let vector = table_column(plan, batch, start, column, &mut columns)?;
-        out.push(match &selected {
-            Some(indices) => vector.take(indices),
-            None => vector,
-        });
-    }
-    RowVector::new_with_rows(
-        Arc::clone(&plan.output_schema),
-        out,
-        selected.as_ref().map_or(rows, Vec::len),
-    )
-    .map(Some)
-    .map_err(IoError::from_vector)
+    let adapter = crate::iceberg::reader::batch_adapter::IcebergBatchAdapter {
+        output_schema: &plan.output_schema,
+        projection: &plan.projection,
+        row_filter: &plan.row_filter,
+        predicates: &plan.predicates,
+        eq_deletes: &plan.eq_deletes,
+        num_rows: batch.num_rows,
+        start_row: start,
+        preload_before_compact: false,
+    };
+    adapter.adapt(|loaded, indices, rows| {
+        load_goose_columns(plan, batch, start, loaded, indices, rows)
+    })
 }
 
-/// Column `column` of the scanned schema for every row of `batch`.
-fn table_column(
+/// Loads and adapts any missing table columns from `batch`, optionally slicing to `rows`.
+fn load_goose_columns(
     plan: &GooseAdaptPlan,
     batch: &RowVector,
     start: u64,
-    column: usize,
     cache: &mut HashMap<usize, Vector>,
-) -> exn::Result<Vector, IoError> {
-    if let Some(vector) = cache.get(&column) {
-        return Ok(vector.clone());
-    }
+    indices: &[usize],
+    rows: Option<&[u32]>,
+) -> exn::Result<(), IoError> {
     let stored = |file_col_idx: usize| -> exn::Result<&Vector, IoError> {
         plan.file_columns
             .iter()
@@ -1062,30 +993,57 @@ fn table_column(
             .map(|i| &batch.columns[i])
             .ok_or_else(|| IoError::internal("Goose split omitted a planned column").into())
     };
-    let rows = batch.num_rows;
-    let target = &plan.full_schema.field(column).data_type;
-    let vector = match &plan.column_sources[column] {
-        FileColumnSource::Direct { file_col_idx } => stored(*file_col_idx)?.clone(),
-        FileColumnSource::Promoted { file_col_idx, .. } => {
-            promote_vector(stored(*file_col_idx)?, target)?
+    let batch_rows = batch.num_rows;
+    for &column in indices {
+        if cache.contains_key(&column) {
+            continue;
         }
-        FileColumnSource::Constant(value) => {
-            Vector::Constant(ConstantVector::new(value.clone(), rows))
-        }
-        FileColumnSource::Lineage {
-            file_col_idx,
-            fallback,
-            add_position,
-        } => {
-            let stored = file_col_idx.map(stored).transpose()?;
-            eval_lineage_column(start, rows, stored, *fallback, *add_position, None)?
-        }
-        FileColumnSource::Nested { .. } => {
-            exn::bail!(IoError::internal(
-                "Goose data files have no nested Parquet roots"
-            ))
-        }
-    };
-    cache.insert(column, vector.clone());
-    Ok(vector)
+        let target = &plan.full_schema.field(column).data_type;
+        let vector = match &plan.column_sources[column] {
+            FileColumnSource::Direct { file_col_idx } => {
+                let vec = stored(*file_col_idx)?;
+                match rows {
+                    Some(sel) => vec.take(sel),
+                    None => vec.clone(),
+                }
+            }
+            FileColumnSource::Promoted { file_col_idx, .. } => {
+                let promoted = promote_vector(stored(*file_col_idx)?, target)?;
+                match rows {
+                    Some(sel) => promoted.take(sel),
+                    None => promoted,
+                }
+            }
+            FileColumnSource::Constant(value) => Vector::Constant(ConstantVector::new(
+                value.clone(),
+                rows.map_or(batch_rows, <[u32]>::len),
+            )),
+            FileColumnSource::Lineage {
+                file_col_idx,
+                fallback,
+                add_position,
+            } => {
+                let stored_taken = match (file_col_idx.map(stored).transpose()?, rows) {
+                    (Some(vec), Some(sel)) => Some(vec.take(sel)),
+                    (Some(vec), None) => Some(vec.clone()),
+                    (None, _) => None,
+                };
+                eval_lineage_column(
+                    start,
+                    batch_rows,
+                    stored_taken.as_ref(),
+                    *fallback,
+                    *add_position,
+                    rows,
+                )?
+            }
+            FileColumnSource::Nested { .. } => {
+                exn::bail!(IoError::internal(
+                    "Goose data files have no nested Parquet roots"
+                ))
+            }
+        };
+        cache.insert(column, vector);
+    }
+    Ok(())
 }
