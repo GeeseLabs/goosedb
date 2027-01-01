@@ -14,6 +14,8 @@
 
 //! Self-describing, strictly immutable single-table `.goose` columnar files (`FILE_VERSION = 1`).
 
+pub use crate::goose_db::codec::decode::SharedDict;
+pub use crate::goose_db::codec::decode::decode_dict_vector;
 pub(crate) mod codec;
 pub(crate) mod root;
 pub mod scan;
@@ -258,9 +260,31 @@ impl GooseFile {
         &self.view
     }
 
-    /// Format version recorded in this file's trailer (`3`).
+    /// Format version recorded in this file's trailer (`1`).
     pub fn format_version(&self) -> u16 {
         self.view.trailer.version
+    }
+
+    /// Fetches ascending `row_ids` for projected column indices `cols` using 4 KiB-coalesced
+    /// sub-page range reads (`PageCodec::None`) with transparent full-page fallback.
+    pub fn fetch_rows(&self, row_ids: &[u64], cols: &[usize]) -> Result<RowVector, IoError> {
+        let (batch, _) = self.fetch_rows_with_bytes(row_ids, cols)?;
+        Ok(batch)
+    }
+
+    /// Like [`Self::fetch_rows`], additionally returning the total physical bytes read.
+    pub fn fetch_rows_with_bytes(
+        &self,
+        row_ids: &[u64],
+        cols: &[usize],
+    ) -> Result<(RowVector, u64), IoError> {
+        scan::fetch_rows::fetch_rows_with_stats(
+            &self.reader,
+            &self.location,
+            &self.view,
+            row_ids,
+            cols,
+        )
     }
 
     pub fn total_rows(&self) -> u64 {

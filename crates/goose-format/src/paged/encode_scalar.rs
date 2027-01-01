@@ -34,6 +34,7 @@ use crate::paged::bitpack::encode_null_header_with;
 use crate::paged::column_input::BitSlice;
 use crate::paged::column_input::VariantPageShredder;
 use crate::paged::column_input::WideI128Kind;
+use crate::paged::encode::PageCompressionPolicy;
 use crate::paged::encode::PagePayload;
 use crate::paged::encode::PageSink;
 use crate::paged::encode::PagedColumnWriteResult;
@@ -83,13 +84,14 @@ pub fn write_wide_i128_column(
         logical_bytes,
         encoding_choice,
         codec_choice,
+        profile,
         page_rows,
-        ..
     } = opts;
     let num_rows = vals.len();
     let page_codec = codec_choice_to_page_codec(codec_choice, PageCodec::Lz4);
     let split = encoding_choice == EncodingChoice::ByteStreamSplit;
-    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
+    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?
+        .with_compression_policy(PageCompressionPolicy::from_options(codec_choice, profile));
     let mut stripe_min: Option<i128> = None;
     let mut stripe_max: Option<i128> = None;
     let mut raw = Vec::with_capacity(64 * 1024);
@@ -178,7 +180,10 @@ pub fn write_u64_column(
             PageCodec::None
         },
     );
-    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
+    let mut sink =
+        PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?.with_compression_policy(
+            PageCompressionPolicy::from_options(codec_choice, opts.profile),
+        );
     let mut stripe_min: Option<u64> = None;
     let mut stripe_max: Option<u64> = None;
     let mut raw = Vec::with_capacity(32 * 1024);
@@ -256,15 +261,16 @@ pub fn write_f32_column(
         logical_bytes,
         encoding_choice,
         codec_choice,
+        profile,
         page_rows,
-        ..
     } = opts;
     let split = encoding_choice == EncodingChoice::ByteStreamSplit;
     let try_alp = encoding_choice == EncodingChoice::Auto;
     let num_rows = vals.len();
     let page_codec = codec_choice_to_page_codec(codec_choice, PageCodec::Lz4);
     let alp_codec = codec_choice_to_page_codec(codec_choice, PageCodec::None);
-    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
+    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?
+        .with_compression_policy(PageCompressionPolicy::from_options(codec_choice, profile));
     let mut stripe_min: Option<f32> = None;
     let mut stripe_max: Option<f32> = None;
     let mut stripe_has_nan = false;
@@ -385,15 +391,16 @@ pub fn write_f64_column(
         logical_bytes,
         encoding_choice,
         codec_choice,
+        profile,
         page_rows,
-        ..
     } = opts;
     let split = encoding_choice == EncodingChoice::ByteStreamSplit;
     let try_alp = encoding_choice == EncodingChoice::Auto;
     let num_rows = vals.len();
     let page_codec = codec_choice_to_page_codec(codec_choice, PageCodec::Lz4);
     let alp_codec = codec_choice_to_page_codec(codec_choice, PageCodec::None);
-    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
+    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?
+        .with_compression_policy(PageCompressionPolicy::from_options(codec_choice, profile));
     let mut stripe_min: Option<f64> = None;
     let mut stripe_max: Option<f64> = None;
     let mut stripe_has_nan = false;
@@ -513,12 +520,14 @@ pub fn write_bool_column(
     let WriteColOpts {
         logical_bytes,
         codec_choice,
+        profile,
         page_rows,
         ..
     } = opts;
     let num_rows = values.len();
     let page_codec = codec_choice_to_page_codec(codec_choice, PageCodec::None);
-    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
+    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?
+        .with_compression_policy(PageCompressionPolicy::from_options(codec_choice, profile));
     let mut stripe_min: Option<bool> = None;
     let mut stripe_max: Option<bool> = None;
     let mut raw = Vec::with_capacity(1024);
@@ -604,10 +613,12 @@ pub fn write_null_column(
     let WriteColOpts {
         logical_bytes,
         codec_choice,
+        profile,
         page_rows,
         ..
     } = opts;
-    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
+    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?
+        .with_compression_policy(PageCompressionPolicy::from_options(codec_choice, profile));
     let all_null_header = [1u8];
     for page_start in (0..num_rows).step_by(page_rows) {
         let len = (num_rows - page_start).min(page_rows);
@@ -654,12 +665,13 @@ pub fn write_variant_column<'a>(
     let WriteColOpts {
         logical_bytes,
         codec_choice,
+        profile,
         page_rows,
         encoding_choice,
-        ..
     } = opts;
     let page_codec = codec_choice_to_page_codec(codec_choice, PageCodec::Lz4);
-    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
+    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?
+        .with_compression_policy(PageCompressionPolicy::from_options(codec_choice, profile));
     let mut raw = Vec::with_capacity(16 * 1024);
 
     for page_start in (0..num_rows).step_by(page_rows) {

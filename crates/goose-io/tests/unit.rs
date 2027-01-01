@@ -23,6 +23,7 @@ mod unit {
     mod credentials;
     mod glob_hive;
     mod global;
+    mod goose_fetch_rows;
     mod http_client;
     mod io_channel;
     mod io_scheduler;

@@ -46,6 +46,7 @@ use crate::paged::bitpack::compress_page;
 use crate::paged::bitpack::encode_null_header_with;
 use crate::paged::bitpack::pack_u64_lanes;
 use crate::paged::column_input::BitSlice;
+use crate::paged::encode::PageCompressionPolicy;
 use crate::paged::encode::PagePayload;
 use crate::paged::encode::PageSink;
 use crate::paged::encode::PagedColumnWriteResult;
@@ -548,7 +549,9 @@ pub fn write_bytes_column<'a>(
             false
         });
 
-    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
+    let compression_policy = PageCompressionPolicy::from_options(codec_choice, opts.profile);
+    let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?
+        .with_compression_policy(compression_policy);
     sink.split_offsets = use_split_offsets;
     let offsets_codec = explicit_codec.unwrap_or(PageCodec::Zstd);
     let mut offsets_builder = use_split_offsets.then(|| {
@@ -558,6 +561,7 @@ pub fn write_bytes_column<'a>(
             offsets_codec,
             sink.zstd_level,
         )
+        .with_compression_policy(compression_policy)
     });
     let mut zstd_dict_pages = zstd_dict
         .as_deref()
@@ -752,12 +756,13 @@ pub fn write_bytes_column<'a>(
                     };
                 let compressed =
                     compress_page(&raw, sub_codec, sink.zstd_level, zstd_dict.as_deref())?;
-                let (final_bytes, final_codec) =
-                    if sub_codec != PageCodec::None && compressed.len() >= raw.len() {
-                        (raw.as_slice(), PageCodec::None)
-                    } else {
-                        (compressed.as_slice(), sub_codec)
-                    };
+                let (final_bytes, final_codec) = if sub_codec != PageCodec::None
+                    && sink.accept_compressed(raw.len(), compressed.len(), PageEncoding::SubBlocks)
+                {
+                    (compressed.as_slice(), sub_codec)
+                } else {
+                    (raw.as_slice(), PageCodec::None)
+                };
                 let sb_crc = crc32fast::hash(final_bytes);
                 page_hasher.update(final_bytes);
                 out.write_all(final_bytes).map_err(io_error)?;

@@ -347,7 +347,6 @@ impl SharedDict {
         self.vector.len()
     }
 
-    #[cfg(feature = "test-utils")]
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.vector.is_empty()

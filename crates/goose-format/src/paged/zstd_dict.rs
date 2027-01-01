@@ -114,11 +114,12 @@ impl ZstdDictPageCompressor {
         payload: PagePayload<'_>,
     ) -> Result<(), FormatError> {
         let compressed = self.compress(payload.raw)?;
-        let (bytes, codec) = if compressed.len() < payload.raw.len() {
-            (compressed.as_slice(), PageCodec::ZstdDict)
-        } else {
-            (payload.raw, PageCodec::None)
-        };
+        let (bytes, codec) =
+            if sink.accept_compressed(payload.raw.len(), compressed.len(), payload.encoding) {
+                (compressed.as_slice(), PageCodec::ZstdDict)
+            } else {
+                (payload.raw, PageCodec::None)
+            };
         out.write_all(bytes).map_err(io_error)?;
         sink.record(PageEntry {
             rel_offset: sink.rel_offset,

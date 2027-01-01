@@ -27,9 +27,11 @@ mod encode;
 mod encode_bytes;
 mod encode_scalar;
 mod fastlanes;
+mod fetch_plan;
 mod index;
 mod int_like;
 mod offsets;
+mod offsets_view;
 mod pfor;
 mod snappy;
 mod variant;
@@ -69,8 +71,10 @@ pub use self::column_input::WideI128Kind;
 pub use self::column_input::compute_logical_bytes;
 pub use self::decode::ByteViewSink;
 pub use self::decode::ConstantRaw;
+pub use self::decode::ForBitPackPage;
 pub use self::decode::INLINE_VIEW_MAX;
 pub use self::decode::PageDecodeScratch;
+pub use self::decode::PlainFixedPage;
 pub use self::decode::SelectionWords;
 pub use self::decode::check_packed_bytes;
 pub use self::decode::decode_constant_raw;
@@ -91,6 +95,9 @@ pub use self::decode::fill_words_from_le_bytes;
 pub use self::decode::for_bitpack_header;
 pub use self::decode::gather_byte_stream_split_into;
 pub use self::decode::words_from_le_bytes;
+pub use self::decode_bytes::DictBitPackPage;
+pub use self::decode_bytes::DictBytesView;
+pub use self::decode_bytes::DictI64View;
 pub use self::decode_bytes::decode_dict_codes_into;
 pub use self::decode_bytes::decode_dict_codes_selected_into;
 pub use self::decode_bytes::decode_dict_header;
@@ -112,6 +119,7 @@ pub use self::decode_page::decode_plain_bytes_owned_with_output;
 pub use self::decode_page::decode_plain_page_with_output;
 pub use self::decode_page::decode_utf8_fsst_with_output;
 pub use self::decode_page::int_kind_for_field;
+pub use self::encode::PageCompressionPolicy;
 pub use self::encode::PagePayload;
 pub use self::encode::PageSink;
 pub use self::encode::PageSinkSummary;
@@ -151,6 +159,19 @@ pub use self::fastlanes::eval_fastlanes_1024_cmp_words;
 pub use self::fastlanes::fastlanes_packed_len;
 pub use self::fastlanes::pack_fastlanes_1024;
 pub use self::fastlanes::unpack_fastlanes_1024_selected;
+pub use self::fetch_plan::ByteFetchRange;
+pub use self::fetch_plan::CoalescedFetchWindow;
+pub use self::fetch_plan::FETCH_COALESCE_GAP_BYTES;
+pub use self::fetch_plan::FETCH_MAX_COALESCED_SPAN_BYTES;
+pub use self::fetch_plan::PageFetchPlan;
+pub use self::fetch_plan::PageFetchStrategy;
+pub use self::fetch_plan::PageRowSelection;
+pub use self::fetch_plan::RowLookupItem;
+pub use self::fetch_plan::StripeRowSelection;
+pub use self::fetch_plan::coalesce_fetch_ranges;
+pub use self::fetch_plan::group_stripe_rows_by_page;
+pub use self::fetch_plan::plan_page_fetch;
+pub use self::fetch_plan::resolve_stripe_rows;
 pub use self::index::PageEntry;
 pub use self::index::PageIndex;
 pub use self::index::PageLayout;
@@ -166,6 +187,9 @@ pub use self::offsets::OffsetsBlockBuilder;
 pub use self::offsets::OffsetsBoolOut;
 pub use self::offsets::OffsetsLengthOut;
 pub use self::offsets::OffsetsPageKind;
+pub use self::offsets::PAGE_FLAG_TILE_PREFIX;
+pub use self::offsets_view::OffsetsPageView;
+pub use self::pfor::PforExceptionCursor;
 pub use self::pfor::PforPage;
 pub use self::pfor::decode_pfor_into;
 pub use self::pfor::decode_pfor_selected_into;
@@ -323,6 +347,21 @@ pub enum PageEncoding {
 }
 
 impl PageEncoding {
+    /// Returns true for random-access algebraic encodings that support O(1) sub-page tile seeking
+    /// when stored with `PageCodec::None`.
+    #[inline]
+    pub const fn is_random_access_algebraic(self) -> bool {
+        matches!(
+            self,
+            Self::Constant
+                | Self::ForBitPack
+                | Self::DictBitPack
+                | Self::Fsst
+                | Self::PforFastLanes1024
+                | Self::AlpFloat
+        )
+    }
+
     fn from_u8(v: u8) -> Result<Self, FormatError> {
         Ok(match v {
             0 => Self::Constant,

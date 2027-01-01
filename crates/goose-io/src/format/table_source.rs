@@ -50,6 +50,37 @@ pub trait RowDeleteMask: fmt::Debug + Send + Sync {
     fn contains(&self, row: u64) -> bool;
     fn range_cardinality(&self, start: u64, end_exclusive: u64) -> u64;
     fn range_cardinality_from(&self, start: u64) -> u64;
+
+    /// Returns a 64-lane liveness mask where bit `i` (`0..num_rows.min(64)`) is 1 iff row
+    /// `start_row + i` is NOT deleted. Fast-paths zero-delete and fully-deleted tiles in O(1).
+    fn tile_live_mask(&self, start_row: u64, num_rows: usize) -> u64 {
+        let len = num_rows.min(64);
+        if len == 0 {
+            return 0;
+        }
+        let full = if len == 64 {
+            u64::MAX
+        } else {
+            (1u64 << len) - 1
+        };
+        if self.is_empty() {
+            return full;
+        }
+        let del = self.range_cardinality(start_row, start_row.saturating_add(len as u64));
+        if del == 0 {
+            return full;
+        }
+        if del >= len as u64 {
+            return 0;
+        }
+        let mut live = 0u64;
+        for i in 0..len {
+            if !self.contains(start_row + i as u64) {
+                live |= 1u64 << i;
+            }
+        }
+        live
+    }
 }
 
 /// Compact sorted-vector [`RowDeleteMask`] for tests and small delete sets without pulling in

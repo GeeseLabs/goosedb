@@ -78,6 +78,53 @@ pub enum NullHeaderRaw<'a> {
     Bitmap(&'a [u8]),
 }
 
+impl<'a> NullHeaderRaw<'a> {
+    /// Returns whether `row_idx` is valid (non-null) in O(1).
+    #[inline]
+    pub fn is_valid(&self, row_idx: usize) -> bool {
+        match *self {
+            Self::AllValid => true,
+            Self::AllNull => false,
+            Self::Bitmap(bytes) => bytes
+                .get(row_idx >> 3)
+                .is_some_and(|&b| (b & (1u8 << (row_idx & 7))) != 0),
+        }
+    }
+
+    /// Returns the 64-lane validity word for `tile_idx` (`rows = tile_idx * 64 .. min(end,
+    /// num_rows)`), with bits past `num_rows` masked to 0.
+    #[inline]
+    pub fn tile_validity_word(&self, tile_idx: usize, num_rows: usize) -> u64 {
+        let start = tile_idx.saturating_mul(64);
+        if start >= num_rows {
+            return 0;
+        }
+        let count = (num_rows - start).min(64);
+        let mask = if count == 64 {
+            u64::MAX
+        } else {
+            (1u64 << count) - 1
+        };
+        match *self {
+            Self::AllValid => mask,
+            Self::AllNull => 0,
+            Self::Bitmap(bytes) => {
+                let byte_off = tile_idx * 8;
+                let word = match bytes.get(byte_off..).and_then(<[u8]>::first_chunk::<8>) {
+                    Some(chunk) => u64::from_le_bytes(*chunk),
+                    None => {
+                        let mut buf = [0u8; 8];
+                        let tail = bytes.get(byte_off..).unwrap_or_default();
+                        buf[..tail.len()].copy_from_slice(tail);
+                        u64::from_le_bytes(buf)
+                    }
+                };
+                word & mask
+            }
+        }
+    }
+}
+
 #[inline]
 pub const fn bit_width_u64(max_val: u64) -> u8 {
     if max_val == 0 {
