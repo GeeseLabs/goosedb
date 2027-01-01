@@ -375,7 +375,6 @@ pub const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
         0,
         0,
     ),
-    ("crates/goose-lakehouse/src/iceberg/rest_client.rs", 2, 0, 0),
     ("crates/goose-session/src/context/optimize.rs", 0, 0, 1),
     ("crates/goose-session/src/stream.rs", 0, 0, 1),
 ];
