@@ -341,3 +341,77 @@ fn subquery_volatility_propagates_through_scalar_exists_in_and_try() {
     };
     assert_eq!(mark_in_plan.volatility(), Volatility::Volatile);
 }
+
+#[test]
+fn scalar_func_null_behavior_table_covers_all_variants() {
+    use goose_ir::ScalarNullBehavior;
+
+    let mut strict_count = 0usize;
+    let mut all_null_count = 0usize;
+    let mut non_strict_count = 0usize;
+    for &func in ScalarFunc::ALL {
+        match func.null_behavior() {
+            ScalarNullBehavior::Strict => strict_count += 1,
+            ScalarNullBehavior::AllNull => all_null_count += 1,
+            ScalarNullBehavior::NonStrict => non_strict_count += 1,
+        }
+    }
+    assert_eq!(
+        strict_count + all_null_count + non_strict_count,
+        ScalarFunc::ALL.len()
+    );
+    assert_eq!(all_null_count, 3);
+    assert_eq!(
+        ScalarFunc::Coalesce.null_behavior(),
+        ScalarNullBehavior::AllNull
+    );
+    assert_eq!(
+        ScalarFunc::Greatest.null_behavior(),
+        ScalarNullBehavior::AllNull
+    );
+    assert_eq!(
+        ScalarFunc::Least.null_behavior(),
+        ScalarNullBehavior::AllNull
+    );
+    for non_strict in [
+        ScalarFunc::Concat,
+        ScalarFunc::ConcatWs,
+        ScalarFunc::NullIf,
+        ScalarFunc::ZeroIfNull,
+        ScalarFunc::TypeOf,
+        ScalarFunc::Xxhash64,
+        ScalarFunc::MakeArray,
+        ScalarFunc::JsonObject,
+        ScalarFunc::JsonSet,
+        ScalarFunc::QuantifiedArray,
+        ScalarFunc::SamplePriority,
+        ScalarFunc::Unnest,
+        ScalarFunc::Uuid,
+        ScalarFunc::UuidV7,
+        ScalarFunc::Random,
+        ScalarFunc::Pi,
+    ] {
+        assert_eq!(
+            non_strict.null_behavior(),
+            ScalarNullBehavior::NonStrict,
+            "{non_strict:?} must be NonStrict"
+        );
+    }
+    for strict_fn in [
+        ScalarFunc::ConcatStrict,
+        ScalarFunc::Upper,
+        ScalarFunc::OctetLength,
+        ScalarFunc::Div0,
+        ScalarFunc::NullIfZero,
+        ScalarFunc::ArrayContains,
+        ScalarFunc::JsonRemove,
+        ScalarFunc::IsNan,
+        ScalarFunc::CurrentSetting,
+    ] {
+        assert_eq!(
+            strict_fn.null_behavior(),
+            ScalarNullBehavior::Strict,
+            "{strict_fn:?} must be Strict"
+        );
+    }
+}

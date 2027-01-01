@@ -45,6 +45,7 @@ use crate::rules::min_max_length_fold::LenMetric;
 use crate::rules::min_max_length_fold::extract_length_call;
 use crate::rules::min_max_length_fold::resolve_scan_col;
 use crate::rules::min_max_length_fold::resolve_scan_col_with_index;
+use crate::support::bindings::classify_empty_literal_cmp;
 
 pub(crate) struct PartitionFilterOutcome {
     pub(crate) disjoint: bool,
@@ -531,7 +532,7 @@ impl<'a> PartitionEvalCtx<'a> {
         op: BinaryOp,
         right: &Expr,
     ) -> Option<(usize, LenMetric, BinaryOp, i128)> {
-        if !is_ordering_cmp(op) {
+        if !op.is_comparison() {
             return None;
         }
         if let Some((name, metric)) = extract_length_call(left, self.spec)
@@ -542,7 +543,7 @@ impl<'a> PartitionEvalCtx<'a> {
         if let Some((name, metric)) = extract_length_call(right, self.spec)
             && let Some(v) = expr_as_i128(left)
         {
-            return Some((self.len_col_index(name)?, metric, flip_cmp(op)?, v));
+            return Some((self.len_col_index(name)?, metric, op.flip_comparison()?, v));
         }
         None
     }
@@ -553,22 +554,9 @@ impl<'a> PartitionEvalCtx<'a> {
         op: BinaryOp,
         right: &Expr,
     ) -> Option<(usize, BinaryOp)> {
-        if !is_ordering_cmp(op) {
-            return None;
-        }
-        if let Some((name, dt)) = resolve_scan_col(left, self.spec)
-            && matches!(dt, DataType::Utf8 | DataType::Binary)
-            && is_empty_bytes_lit(right)
-        {
-            return Some((self.len_col_index(name)?, op));
-        }
-        if let Some((name, dt)) = resolve_scan_col(right, self.spec)
-            && matches!(dt, DataType::Utf8 | DataType::Binary)
-            && is_empty_bytes_lit(left)
-        {
-            return Some((self.len_col_index(name)?, flip_cmp(op)?));
-        }
-        None
+        let (name, norm_op) =
+            classify_empty_literal_cmp(left, op, right, |e| resolve_scan_col(e, self.spec))?;
+        Some((self.len_col_index(name)?, norm_op))
     }
 
     fn match_col_cmp<'b>(
@@ -577,7 +565,7 @@ impl<'a> PartitionEvalCtx<'a> {
         op: BinaryOp,
         right: &'b Expr,
     ) -> Option<(usize, BinaryOp, &'b ScalarValue)> {
-        if !is_ordering_cmp(op) {
+        if !op.is_comparison() {
             return None;
         }
         if let Some((_, name, _)) = resolve_scan_col_with_index(left, self.spec)
@@ -588,7 +576,7 @@ impl<'a> PartitionEvalCtx<'a> {
         if let Some((_, name, _)) = resolve_scan_col_with_index(right, self.spec)
             && let Expr::Literal(v) = left
         {
-            return Some((self.flt_col_index(name)?, flip_cmp(op)?, v));
+            return Some((self.flt_col_index(name)?, op.flip_comparison()?, v));
         }
         None
     }
@@ -612,64 +600,10 @@ pub(crate) fn collect_filter_columns(
         intern_flt(name);
         return;
     }
-    match expr {
-        Expr::BinaryExpr { left, right, .. } => {
-            collect_filter_columns(left, spec, intern_len, intern_flt);
-            collect_filter_columns(right, spec, intern_len, intern_flt);
-        }
-        Expr::IsNull(inner)
-        | Expr::IsNotNull(inner)
-        | Expr::UnaryExpr { expr: inner, .. }
-        | Expr::Cast { expr: inner, .. }
-        | Expr::TryCast { expr: inner, .. } => {
-            collect_filter_columns(inner, spec, intern_len, intern_flt);
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            collect_filter_columns(expr, spec, intern_len, intern_flt);
-            collect_filter_columns(low, spec, intern_len, intern_flt);
-            collect_filter_columns(high, spec, intern_len, intern_flt);
-        }
-        Expr::InList { expr, list, .. } => {
-            collect_filter_columns(expr, spec, intern_len, intern_flt);
-            for item in list {
-                collect_filter_columns(item, spec, intern_len, intern_flt);
-            }
-        }
-        Expr::ScalarFunction { args, .. } => {
-            for arg in args {
-                collect_filter_columns(arg, spec, intern_len, intern_flt);
-            }
-        }
-        _ => {}
-    }
-}
-
-#[inline]
-fn is_ordering_cmp(op: BinaryOp) -> bool {
-    matches!(
-        op,
-        BinaryOp::Eq
-            | BinaryOp::NotEq
-            | BinaryOp::Lt
-            | BinaryOp::LtEq
-            | BinaryOp::Gt
-            | BinaryOp::GtEq
-    )
-}
-
-#[inline]
-fn flip_cmp(op: BinaryOp) -> Option<BinaryOp> {
-    Some(match op {
-        BinaryOp::Eq => BinaryOp::Eq,
-        BinaryOp::NotEq => BinaryOp::NotEq,
-        BinaryOp::Lt => BinaryOp::Gt,
-        BinaryOp::LtEq => BinaryOp::GtEq,
-        BinaryOp::Gt => BinaryOp::Lt,
-        BinaryOp::GtEq => BinaryOp::LtEq,
-        _ => return None,
-    })
+    expr.any_child(|child| {
+        collect_filter_columns(child, spec, intern_len, intern_flt);
+        false
+    });
 }
 
 #[inline]
@@ -677,28 +611,7 @@ fn expr_as_i128(expr: &Expr) -> Option<i128> {
     let Expr::Literal(v) = expr else {
         return None;
     };
-    match *v {
-        ScalarValue::Int8(n) => Some(i128::from(n)),
-        ScalarValue::Int16(n) => Some(i128::from(n)),
-        ScalarValue::Int32(n) => Some(i128::from(n)),
-        ScalarValue::Int64(n) => Some(i128::from(n)),
-        ScalarValue::UInt8(n) => Some(i128::from(n)),
-        ScalarValue::UInt16(n) => Some(i128::from(n)),
-        ScalarValue::UInt32(n) => Some(i128::from(n)),
-        ScalarValue::UInt64(n) => Some(i128::from(n)),
-        _ => None,
-    }
-}
-
-#[inline]
-fn is_empty_bytes_lit(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::Literal(ScalarValue::Utf8(s)) if s.is_empty()
-    ) || matches!(
-        expr,
-        Expr::Literal(ScalarValue::Binary(b)) if b.is_empty()
-    )
+    v.as_integer()
 }
 
 #[inline]

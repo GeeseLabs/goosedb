@@ -34,8 +34,6 @@ use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::IrError;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
 use goose_ir::ScanField;
 use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
@@ -43,6 +41,7 @@ use goose_ir::TableScanSpec;
 use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::lit;
+use goose_ir::map_expr_children_infallible;
 use goose_ir::map_plan_children;
 use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
@@ -53,6 +52,9 @@ use stacksafe::stacksafe;
 use crate::BuiltinRuleId;
 use crate::OptimizerRule;
 use crate::support::bindings::ExprKey;
+use crate::support::bindings::LengthKind;
+use crate::support::bindings::classify_empty_literal_cmp;
+use crate::support::bindings::classify_length_call;
 
 /// Lowers pure length / empty-test / null-check column demands on `TableScan` into closed
 /// [`ScanField`] sub-column projections when supported by storage.
@@ -219,12 +221,15 @@ fn resolve_scan_col(expr: &Expr, schema: &Schema, slot_to_base: Option<&[usize]>
     }
 }
 
-fn is_empty_literal_for(expr: &Expr, col_dt: &DataType) -> bool {
-    match (col_dt, expr) {
-        (DataType::Utf8, Expr::Literal(ScalarValue::Utf8(s))) => s.is_empty(),
-        (DataType::Binary, Expr::Literal(ScalarValue::Binary(b))) => b.is_empty(),
-        _ => false,
-    }
+fn resolve_scan_col_typed<'a>(
+    expr: &Expr,
+    schema: &Schema,
+    slot_to_base: Option<&[usize]>,
+    base_schema: &'a Schema,
+) -> Option<(usize, &'a DataType)> {
+    let base_col = resolve_scan_col(expr, schema, slot_to_base)?;
+    let field = base_schema.fields.get(base_col)?;
+    Some((base_col, &field.data_type))
 }
 
 fn match_empty_test(
@@ -235,50 +240,30 @@ fn match_empty_test(
     slot_to_base: Option<&[usize]>,
     base_schema: &Schema,
 ) -> Option<(usize, EmptyTestKind)> {
-    if let Some(base_col) = resolve_scan_col(left, schema, slot_to_base)
-        && let Some(field) = base_schema.fields.get(base_col)
-        && is_empty_literal_for(right, &field.data_type)
-    {
-        return match op {
-            BinaryOp::Eq | BinaryOp::LtEq => Some((base_col, EmptyTestKind::IsEmpty)),
-            BinaryOp::NotEq | BinaryOp::Gt => Some((base_col, EmptyTestKind::IsNonEmpty)),
-            _ => None,
-        };
+    let (base_col, norm_op) = classify_empty_literal_cmp(left, op, right, |e| {
+        resolve_scan_col_typed(e, schema, slot_to_base, base_schema)
+    })?;
+    match norm_op {
+        BinaryOp::Eq | BinaryOp::LtEq => Some((base_col, EmptyTestKind::IsEmpty)),
+        BinaryOp::NotEq | BinaryOp::Gt => Some((base_col, EmptyTestKind::IsNonEmpty)),
+        _ => None,
     }
-    if let Some(base_col) = resolve_scan_col(right, schema, slot_to_base)
-        && let Some(field) = base_schema.fields.get(base_col)
-        && is_empty_literal_for(left, &field.data_type)
-    {
-        return match op {
-            BinaryOp::Eq | BinaryOp::GtEq => Some((base_col, EmptyTestKind::IsEmpty)),
-            BinaryOp::NotEq | BinaryOp::Lt => Some((base_col, EmptyTestKind::IsNonEmpty)),
-            _ => None,
-        };
-    }
-    None
 }
 
 fn match_length_call(
-    func: ScalarFunc,
-    args: &[Expr],
-    data_type: &DataType,
+    expr: &Expr,
     schema: &Schema,
     slot_to_base: Option<&[usize]>,
     base_schema: &Schema,
 ) -> Option<(usize, ColumnProjection)> {
-    if *data_type != DataType::Int32 || args.len() != 1 {
-        return None;
-    }
-    let base_col = resolve_scan_col(&args[0], schema, slot_to_base)?;
-    let field = base_schema.fields.get(base_col)?;
-    match (func, &field.data_type) {
-        (ScalarFunc::OctetLength, DataType::Utf8 | DataType::Binary) => {
-            Some((base_col, ColumnProjection::ByteLen))
-        }
-        (ScalarFunc::Length, DataType::Utf8) => Some((base_col, ColumnProjection::CharLen)),
-        (ScalarFunc::Length, DataType::Binary) => Some((base_col, ColumnProjection::ByteLen)),
-        _ => None,
-    }
+    let (base_col, kind) = classify_length_call(expr, |e| {
+        resolve_scan_col_typed(e, schema, slot_to_base, base_schema)
+    })?;
+    let proj = match kind {
+        LengthKind::Byte => ColumnProjection::ByteLen,
+        LengthKind::Char => ColumnProjection::CharLen,
+    };
+    Some((base_col, proj))
 }
 
 #[stacksafe]
@@ -290,58 +275,28 @@ fn collect_demand(
     demands: &mut [ColDemand],
     unresolved: &mut bool,
 ) {
-    match expr {
-        Expr::ScalarFunction {
-            func,
-            args,
-            data_type,
-        } => {
-            if let Some((base_col, proj)) =
-                match_length_call(*func, args, data_type, schema, slot_to_base, base_schema)
-            {
-                match proj {
-                    ColumnProjection::ByteLen => demands[base_col].byte_len = true,
-                    ColumnProjection::CharLen => demands[base_col].char_len = true,
-                    _ => unreachable!(),
-                }
-                return;
-            }
-            for arg in args {
-                collect_demand(arg, schema, slot_to_base, base_schema, demands, unresolved);
-            }
+    if let Some((base_col, proj)) = match_length_call(expr, schema, slot_to_base, base_schema) {
+        match proj {
+            ColumnProjection::ByteLen => demands[base_col].byte_len = true,
+            ColumnProjection::CharLen => demands[base_col].char_len = true,
+            _ => unreachable!(),
         }
+        return;
+    }
+    match expr {
         Expr::BinaryExpr {
             left, op, right, ..
-        } => {
-            if let Some((base_col, _)) =
-                match_empty_test(left, *op, right, schema, slot_to_base, base_schema)
-            {
-                demands[base_col].empty_test = true;
-                return;
-            }
-            collect_demand(left, schema, slot_to_base, base_schema, demands, unresolved);
-            collect_demand(
-                right,
-                schema,
-                slot_to_base,
-                base_schema,
-                demands,
-                unresolved,
-            );
+        } if let Some((base_col, _)) =
+            match_empty_test(left, *op, right, schema, slot_to_base, base_schema) =>
+        {
+            demands[base_col].empty_test = true;
+            return;
         }
-        Expr::IsNull(inner) | Expr::IsNotNull(inner) => {
-            if let Some(base_col) = resolve_scan_col(inner, schema, slot_to_base) {
-                demands[base_col].is_valid = true;
-                return;
-            }
-            collect_demand(
-                inner,
-                schema,
-                slot_to_base,
-                base_schema,
-                demands,
-                unresolved,
-            );
+        Expr::IsNull(inner) | Expr::IsNotNull(inner)
+            if let Some(base_col) = resolve_scan_col(inner, schema, slot_to_base) =>
+        {
+            demands[base_col].is_valid = true;
+            return;
         }
         Expr::Column { .. } => {
             if let Some(base_col) = resolve_scan_col(expr, schema, slot_to_base) {
@@ -349,98 +304,21 @@ fn collect_demand(
             } else {
                 *unresolved = true;
             }
+            return;
         }
-        Expr::UnaryExpr { expr: inner, .. }
-        | Expr::Cast { expr: inner, .. }
-        | Expr::TryCast { expr: inner, .. }
-        | Expr::Try(inner) => {
-            collect_demand(
-                inner,
-                schema,
-                slot_to_base,
-                base_schema,
-                demands,
-                unresolved,
-            );
-        }
-        Expr::Aggregate {
-            args,
-            order_by,
-            filter,
-            ..
-        } => {
-            for arg in args {
-                collect_demand(arg, schema, slot_to_base, base_schema, demands, unresolved);
-            }
-            for s in order_by {
-                collect_demand(
-                    &s.expr,
-                    schema,
-                    slot_to_base,
-                    base_schema,
-                    demands,
-                    unresolved,
-                );
-            }
-            if let Some(f) = filter {
-                collect_demand(f, schema, slot_to_base, base_schema, demands, unresolved);
-            }
-        }
-        Expr::Case {
-            operand,
-            when_then,
-            else_expr,
-            ..
-        } => {
-            if let Some(op) = operand {
-                collect_demand(op, schema, slot_to_base, base_schema, demands, unresolved);
-            }
-            for (w, t) in when_then {
-                collect_demand(w, schema, slot_to_base, base_schema, demands, unresolved);
-                collect_demand(t, schema, slot_to_base, base_schema, demands, unresolved);
-            }
-            if let Some(e) = else_expr {
-                collect_demand(e, schema, slot_to_base, base_schema, demands, unresolved);
-            }
-        }
-        Expr::Between {
-            expr: inner,
-            low,
-            high,
-            ..
-        } => {
-            collect_demand(
-                inner,
-                schema,
-                slot_to_base,
-                base_schema,
-                demands,
-                unresolved,
-            );
-            collect_demand(low, schema, slot_to_base, base_schema, demands, unresolved);
-            collect_demand(high, schema, slot_to_base, base_schema, demands, unresolved);
-        }
-        Expr::InList {
-            expr: inner, list, ..
-        } => {
-            collect_demand(
-                inner,
-                schema,
-                slot_to_base,
-                base_schema,
-                demands,
-                unresolved,
-            );
-            for item in list {
-                collect_demand(item, schema, slot_to_base, base_schema, demands, unresolved);
-            }
-        }
-        Expr::Literal(_)
-        | Expr::OuterColumn { .. }
-        | Expr::ScalarSubquery(_)
-        | Expr::Exists { .. }
-        | Expr::InSubquery { .. } => {}
+        _ => {}
     }
+    expr.any_child(|child| {
+        collect_demand(
+            child,
+            schema,
+            slot_to_base,
+            base_schema,
+            demands,
+            unresolved,
+        );
+        false
+    });
 }
 
 fn try_rewrite_leaf(
@@ -450,22 +328,16 @@ fn try_rewrite_leaf(
     base_schema: &Schema,
     lowered: &[Option<LoweredCol>],
 ) -> Option<Expr> {
+    if let Some((base_col, proj)) = match_length_call(expr, schema, slot_to_base, base_schema) {
+        let lc = lowered[base_col].as_ref()?;
+        let field = match proj {
+            ColumnProjection::ByteLen => lc.byte_len.as_ref(),
+            ColumnProjection::CharLen => lc.char_len.as_ref(),
+            _ => None,
+        }?;
+        return Some(col_ref(field));
+    }
     match expr {
-        Expr::ScalarFunction {
-            func,
-            args,
-            data_type,
-        } => {
-            let (base_col, proj) =
-                match_length_call(*func, args, data_type, schema, slot_to_base, base_schema)?;
-            let lc = lowered[base_col].as_ref()?;
-            let field = match proj {
-                ColumnProjection::ByteLen => lc.byte_len.as_ref(),
-                ColumnProjection::CharLen => lc.char_len.as_ref(),
-                _ => None,
-            }?;
-            Some(col_ref(field))
-        }
         Expr::BinaryExpr {
             left, op, right, ..
         } => {
@@ -528,82 +400,11 @@ fn rewrite_expr_in_place(
         *expr = replacement;
         return;
     }
-    match expr {
-        Expr::ScalarFunction { args, .. } => {
-            for a in args {
-                rewrite_expr_in_place(a, schema, slot_to_base, base_schema, lowered);
-            }
-        }
-        Expr::BinaryExpr { left, right, .. } => {
-            rewrite_expr_in_place(left, schema, slot_to_base, base_schema, lowered);
-            rewrite_expr_in_place(right, schema, slot_to_base, base_schema, lowered);
-        }
-        Expr::IsNull(inner)
-        | Expr::IsNotNull(inner)
-        | Expr::UnaryExpr { expr: inner, .. }
-        | Expr::Cast { expr: inner, .. }
-        | Expr::TryCast { expr: inner, .. }
-        | Expr::Try(inner) => {
-            rewrite_expr_in_place(inner, schema, slot_to_base, base_schema, lowered);
-        }
-        Expr::Aggregate {
-            args,
-            order_by,
-            filter,
-            ..
-        } => {
-            for a in args {
-                rewrite_expr_in_place(a, schema, slot_to_base, base_schema, lowered);
-            }
-            for s in order_by {
-                rewrite_expr_in_place(&mut s.expr, schema, slot_to_base, base_schema, lowered);
-            }
-            if let Some(f) = filter {
-                rewrite_expr_in_place(f, schema, slot_to_base, base_schema, lowered);
-            }
-        }
-        Expr::Case {
-            operand,
-            when_then,
-            else_expr,
-            ..
-        } => {
-            if let Some(op) = operand {
-                rewrite_expr_in_place(op, schema, slot_to_base, base_schema, lowered);
-            }
-            for (w, t) in when_then {
-                rewrite_expr_in_place(w, schema, slot_to_base, base_schema, lowered);
-                rewrite_expr_in_place(t, schema, slot_to_base, base_schema, lowered);
-            }
-            if let Some(e) = else_expr {
-                rewrite_expr_in_place(e, schema, slot_to_base, base_schema, lowered);
-            }
-        }
-        Expr::Between {
-            expr: inner,
-            low,
-            high,
-            ..
-        } => {
-            rewrite_expr_in_place(inner, schema, slot_to_base, base_schema, lowered);
-            rewrite_expr_in_place(low, schema, slot_to_base, base_schema, lowered);
-            rewrite_expr_in_place(high, schema, slot_to_base, base_schema, lowered);
-        }
-        Expr::InList {
-            expr: inner, list, ..
-        } => {
-            rewrite_expr_in_place(inner, schema, slot_to_base, base_schema, lowered);
-            for item in list {
-                rewrite_expr_in_place(item, schema, slot_to_base, base_schema, lowered);
-            }
-        }
-        Expr::Column { .. }
-        | Expr::Literal(_)
-        | Expr::OuterColumn { .. }
-        | Expr::ScalarSubquery(_)
-        | Expr::Exists { .. }
-        | Expr::InSubquery { .. } => {}
-    }
+    *expr = map_expr_children_infallible(expr.take(), |mut child| {
+        rewrite_expr_in_place(&mut child, schema, slot_to_base, base_schema, lowered);
+        Transformed::no(child)
+    })
+    .data;
 }
 
 fn fresh_derived_id(used_ids: &mut HashSet<ColumnId>) -> ColumnId {

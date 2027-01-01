@@ -30,9 +30,7 @@ use goose_ir::lit;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::SchemaSlotIndex;
 use goose_ir::properties::is_substitutable_eq_type;
-use goose_ir::split_conjunction_ref;
 
-use crate::rules::equivalence::bound;
 use crate::rules::equivalence::bound_in_root_from_schema;
 use crate::rules::equivalence::bound_in_root_indexed;
 use crate::rules::equivalence::child_slot_in_root_indexed;
@@ -42,8 +40,8 @@ use crate::rules::equivalence::constrained_column_in;
 use crate::rules::equivalence::domain_to_predicates;
 use crate::rules::equivalence::implied;
 use crate::rules::equivalence::propagate::Region;
-use crate::rules::equivalence::resolved_slot;
 use crate::rules::equivalence::resolved_slot_in;
+use crate::rules::predicate_pushdown::MAX_SUBSTITUTED_PREDICATE_NODES;
 use crate::rules::predicate_pushdown::safety::expr_is_non_volatile;
 use crate::support::bindings::ExprKey;
 use crate::support::bindings::all_conjuncts_ref;
@@ -542,149 +540,71 @@ impl Facts {
         }
     }
 }
-pub(crate) fn key_constraints(
-    plan: &LogicalPlan,
-    props: &LogicalProperties,
-    i: usize,
-) -> Vec<Expr> {
-    let schema = plan.schema_ref();
-    let mut direct = constraints(plan, i);
-    let known = direct
-        .iter()
-        .filter_map(|p| ProvenDomain::from_predicate(p, &schema).map(|(_, d)| d))
-        .map(compact)
-        .reduce(|a, b| compact(a.intersect(&b)));
-    for pred in restrictions(props, i, &schema, i) {
-        if let Some((_, d)) = ProvenDomain::from_predicate(&pred, &schema)
-            && !known.as_ref().is_some_and(|old| old.is_subset_of(&d))
-        {
-            direct.push(pred);
-        }
-    }
-    direct
-}
-
-// Return restrictions on the rows that reach an output column. Only descend through
-// operators which preserve that column's values, including nonempty grouping keys.
-#[stacksafe::stacksafe]
-pub(crate) fn constraints(plan: &LogicalPlan, key: usize) -> Vec<Expr> {
+/// Returns single-column restrictions proven for slot `i` directly from [`LogicalProperties`]
+/// (`enforced.domains`, `domains`, `constants`, and single-column `enforced.predicates`).
+pub(crate) fn key_constraints(schema: &Schema, props: &LogicalProperties, i: usize) -> Vec<Expr> {
+    let Some(field) = schema.fields.get(i) else {
+        return vec![];
+    };
+    let Some(col) = resolved_col_ref(schema, i) else {
+        return vec![];
+    };
     let mut out = Vec::new();
-    match plan {
-        LogicalPlan::Filter { input, predicate } => {
-            let input_schema = input.schema_ref();
-            out.extend(
-                split_conjunction_ref(predicate)
-                    .into_iter()
-                    .filter_map(|p| bound(p, &input_schema))
-                    .filter(|p| constrained_column(p, &input_schema) == Some(key)),
-            );
-            out.extend(constraints(input, key));
-        }
-        LogicalPlan::WithCtes { body: input, .. } => out.extend(constraints(input, key)),
-        LogicalPlan::Project {
-            input,
-            exprs,
-            schema,
-        }
-        | LogicalPlan::Aggregate {
-            input,
-            group_exprs: exprs,
-            schema,
-            ..
-        } => {
-            if matches!(
-                plan,
-                LogicalPlan::Aggregate {
-                    default_groups,
-                    grouping_sets,
-                    ..
-                } if !default_groups.is_empty()
-                    || (!grouping_sets.is_empty()
-                        && !grouping_sets.iter().all(|s| s.keys.contains(&key)))
-            ) {
-                return out;
-            }
-            let expr =
-                exprs.get(key).or_else(|| {
-                    let LogicalPlan::Aggregate {
-                        group_exprs,
-                        grouping_sets,
-                        aggr_exprs,
-                        default_groups,
-                        ..
-                    } = plan
-                    else {
-                        return None;
-                    };
-                    if !default_groups.is_empty()
-                        || !grouping_sets.is_empty()
-                        || group_exprs.is_empty()
-                    {
-                        return None;
-                    }
-                    let Expr::Aggregate {
-                        func:
-                            goose_ir::AggFunc::Min
-                            | goose_ir::AggFunc::Max
-                            | goose_ir::AggFunc::AnyValue,
-                        args,
-                        filter: None,
-                        ..
-                    } = aggr_exprs.get(key.checked_sub(group_exprs.len())?)?
-                    else {
-                        return None;
-                    };
-                    match args.as_slice() {
-                        [arg] => Some(arg),
-                        _ => None,
-                    }
-                });
-            if let Some(expr) = expr
-                && let Some(target) = resolved_col_ref(schema, key)
-            {
-                let target_field = schema.field(key);
-                if let Expr::Literal(val) = expr {
-                    if !val.is_null()
-                        && is_substitutable_eq_type(&target_field.data_type)
-                        && val.data_type() == target_field.data_type
-                    {
-                        out.push(target.eq(lit(val.clone())));
-                    }
-                } else if let Some(src) = resolved_slot(expr, &input.schema_ref()) {
-                    let in_schema = input.schema_ref();
-                    if in_schema.field(src).data_type == target_field.data_type {
-                        out.extend(
-                            constraints(input, src)
-                                .into_iter()
-                                .map(|p| rename_constraint(p, &target)),
-                        );
+    let mut emitted_domain: Option<ProvenDomain> = None;
+
+    if is_substitutable_eq_type(&field.data_type) {
+        if let Some(d) = props.enforced_domain(i).or_else(|| props.domain(i)) {
+            let values = if d.may_be_null() {
+                d.intersect(&ProvenDomain::null_only(field.data_type.clone()).complement())
+            } else {
+                d.clone()
+            };
+            if !values.is_empty() {
+                let mut bounds = domain_to_predicates(schema, i, &values);
+                bounds.retain(|p| !matches!(p, Expr::IsNotNull(_)));
+                let exact_point_set = bounds.len() == 1
+                    && matches!(
+                        &bounds[0],
+                        Expr::InList { negated: false, .. }
+                            | Expr::BinaryExpr {
+                                op: BinaryOp::Eq,
+                                ..
+                            }
+                    );
+                out.extend(bounds);
+                if !exact_point_set {
+                    for pt in values.excluded_points(MAX_SUBSTITUTED_PREDICATE_NODES) {
+                        out.push(col.clone().neq(lit(pt)));
                     }
                 }
+                emitted_domain = Some(values);
             }
         }
-        LogicalPlan::Join {
-            left,
-            right,
-            kind: goose_ir::JoinKind::Regular(join_type),
-            ..
-        } => {
-            let width = left.schema_ref().len();
-            if key < width
-                && matches!(
-                    join_type,
-                    JoinType::Inner | JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti
-                )
-            {
-                out.extend(constraints(left, key));
-            }
-            if key >= width && matches!(join_type, JoinType::Inner | JoinType::Right) {
-                out.extend(constraints(right, key - width));
-            }
+        if out.is_empty()
+            && let Some(v) = props.constants.get(&i)
+            && !v.is_null()
+            && v.data_type() == field.data_type
+        {
+            out.push(col.eq(lit(v.clone())));
         }
-        _ => {}
+    }
+
+    for pred in props.enforced_slot_predicates(i, schema) {
+        if constrained_column(&pred, schema) != Some(i) {
+            continue;
+        }
+        if let Some((_, d)) = ProvenDomain::from_predicate(&pred, schema)
+            && emitted_domain
+                .as_ref()
+                .is_some_and(|known| known.is_subset_of(&d))
+        {
+            continue;
+        }
+        out.push(pred);
     }
     out
 }
+
 pub(crate) fn rename_constraint(p: Expr, target: &Expr) -> Expr {
     substitute_columns(p, |c| column_id(c).map(|_| target.clone())).data
 }

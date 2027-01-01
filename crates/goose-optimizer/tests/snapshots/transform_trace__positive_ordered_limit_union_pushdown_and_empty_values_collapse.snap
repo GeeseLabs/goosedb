@@ -1,5 +1,6 @@
 ---
 source: crates/goose-optimizer/tests/transform_trace.rs
+assertion_line: 763
 expression: rendered
 ---
 == Initial Logical Plan == [verify: ok]
@@ -29,16 +30,6 @@ Limit: skip=0, fetch=Some(5)
          ├─ TableScan: live_b projection=[*]
          └─ Values: 0 rows, schema=[k: Int64, v: Int64]
               facts: rows=0 (empty), not_null=[k, v], bounds={k: empty, v: empty}
-[main iter 0] EquivalencePropagation (APPLIED) [verify: ok]
-Limit: skip=0, fetch=Some(5)
-│ facts: rows=0..=5, order=[k DESC NULLS FIRST]
-└─ Project: [k]
-   │ facts: order=[k DESC NULLS FIRST]
-   └─ Sort: [k DESC NULLS FIRST]
-      │ facts: order=[k DESC NULLS FIRST]
-      └─ UnionAll
-         ├─ TableScan: live_a projection=[*]
-         └─ TableScan: live_b projection=[*]
 [main iter 0] ProjectionPruning (APPLIED) [verify: ok]
 Limit: skip=0, fetch=Some(5)
 │ facts: rows=0..=5, order=[k DESC NULLS FIRST]
@@ -49,8 +40,12 @@ Limit: skip=0, fetch=Some(5)
       └─ UnionAll
          ├─ Project: [k]
          │  └─ TableScan: live_a projection=[k]
+         ├─ Project: [k]
+         │  └─ TableScan: live_b projection=[k]
          └─ Project: [k]
-            └─ TableScan: live_b projection=[k]
+            │ facts: rows=0 (empty), not_null=[k], bounds={k: empty}
+            └─ Values: 0 rows, schema=[k: Int64, v: Int64]
+                 facts: rows=0 (empty), not_null=[k, v], bounds={k: empty, v: empty}
 [main iter 0] LimitPushdown (APPLIED) [verify: ok]
 Project: [k]
 │ facts: rows=0..=5, order=[k DESC NULLS FIRST]
@@ -66,12 +61,16 @@ Project: [k]
          │     │ facts: order=[k DESC NULLS FIRST]
          │     └─ Project: [k]
          │        └─ TableScan: live_a projection=[k]
-         └─ Limit: skip=0, fetch=Some(5)
-            │ facts: rows=0..=5, order=[k DESC NULLS FIRST]
-            └─ Sort: [k DESC NULLS FIRST]
-               │ facts: order=[k DESC NULLS FIRST]
-               └─ Project: [k]
-                  └─ TableScan: live_b projection=[k]
+         ├─ Limit: skip=0, fetch=Some(5)
+         │  │ facts: rows=0..=5, order=[k DESC NULLS FIRST]
+         │  └─ Sort: [k DESC NULLS FIRST]
+         │     │ facts: order=[k DESC NULLS FIRST]
+         │     └─ Project: [k]
+         │        └─ TableScan: live_b projection=[k]
+         └─ Project: [k]
+            │ facts: rows=0 (empty), not_null=[k], bounds={k: empty}
+            └─ Values: 0 rows, schema=[k: Int64, v: Int64]
+                 facts: rows=0 (empty), not_null=[k, v], bounds={k: empty, v: empty}
 [main iter 0] RedundantElimination (APPLIED) [verify: ok]
 Project: [k]
 │ facts: rows=0..=5, order=[k DESC NULLS FIRST]

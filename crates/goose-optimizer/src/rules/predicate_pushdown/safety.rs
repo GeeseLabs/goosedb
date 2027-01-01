@@ -31,13 +31,13 @@ use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::split_conjunction;
 
 use crate::rules::predicate_pushdown::PartitionKeys;
-use crate::rules::predicate_pushdown::factor::factor_predicate;
 use crate::support::bindings::ExprKey;
 use crate::support::bindings::column_id;
 use crate::support::bindings::expr_has_subquery_or_outer;
 use crate::support::bindings::map_columns;
 use crate::support::bindings::resolved_col_ref;
 use crate::support::bindings::slot;
+use crate::support::disjunction::factor_predicate;
 use crate::support::disjunction::fold_equalities;
 
 pub(crate) fn normalize_predicate(

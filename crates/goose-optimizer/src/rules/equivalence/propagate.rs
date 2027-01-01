@@ -399,9 +399,7 @@ impl PropagateCtx<'_> {
                 || flags.need_props
                 || matches!(
                     &plan,
-                    LogicalPlan::Union { .. }
-                        | LogicalPlan::Project { .. }
-                        | LogicalPlan::Aggregate { .. }
+                    LogicalPlan::Project { .. } | LogicalPlan::Aggregate { .. }
                 ),
         };
         let orig_child_ids = orig_id.map(|id| self.memo.child_ids_of(id).to_vec());

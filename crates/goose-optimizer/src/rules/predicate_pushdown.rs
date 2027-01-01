@@ -13,7 +13,6 @@
 // limitations under the License.
 
 pub(crate) mod cte;
-pub(crate) mod factor;
 pub(crate) mod implied;
 pub(crate) mod outer_semi;
 pub(crate) mod push;
@@ -41,7 +40,9 @@ use goose_ir::properties::LogicalProperties;
 use goose_ir::split_conjunction_ref;
 
 use crate::BuiltinRuleId;
+use crate::MemoFactTag;
 use crate::OptimizerRule;
+use crate::SubtreePassTag;
 use crate::algebra::CteBlockAnalysis;
 use crate::algebra::SafeCtes;
 use crate::algebra::derive_node_props;
@@ -682,10 +683,39 @@ fn push_node(
                     saved_children.push((child as *const LogicalPlan as usize, gid));
                 }
             }
-            let input_schema_arc = input_id.map(|iid| ctx.memo.schema_of(iid));
-            let norm = match &input_schema_arc {
-                Some(s) => normalize_predicate(predicate.take(), s)?,
-                None => normalize_predicate(predicate.take(), &input.schema_ref())?,
+            let already_normalized = orig_id.is_some_and(|id| {
+                ctx.memo
+                    .get_bool_fact(id, ScopeId::EMPTY, MemoFactTag::NormalizedFilter as u8)
+                    == Some(true)
+                    || (ctx.memo.is_subtree_fixed(
+                        id,
+                        scope_id,
+                        SubtreePassTag::ConstantFolding as u8,
+                    ) && ctx.memo.is_subtree_fixed(
+                        id,
+                        scope_id,
+                        SubtreePassTag::Canonicalize as u8,
+                    ))
+            });
+            let norm = if already_normalized {
+                Transformed::no(predicate.take())
+            } else {
+                let input_schema_arc = input_id.map(|iid| ctx.memo.schema_of(iid));
+                let res = match &input_schema_arc {
+                    Some(s) => normalize_predicate(predicate.take(), s)?,
+                    None => normalize_predicate(predicate.take(), &input.schema_ref())?,
+                };
+                if !res.transformed
+                    && let Some(id) = orig_id
+                {
+                    ctx.memo.set_bool_fact(
+                        id,
+                        ScopeId::EMPTY,
+                        MemoFactTag::NormalizedFilter as u8,
+                        true,
+                    );
+                }
+                res
             };
             ctx.analysis.forget_node(input.as_ref());
             let mut filter_ctx = FilterPushCtx {
@@ -748,8 +778,6 @@ fn push_node(
 pub(crate) use cte::MAX_CTE_PREDICATE_NODES;
 #[cfg(feature = "test-utils")]
 pub(crate) use cte::expr_node_count;
-pub(crate) use factor::factor_common_conjuncts;
-pub(crate) use factor::factor_predicate;
 pub(crate) use implied::push_implied;
 use push::push_filter_through;
 pub(crate) use safety::MAX_PROJECTED_PREDICATE_BYTES;

@@ -31,15 +31,9 @@ use goose_ir::properties::expression_constant;
 use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::split_conjunction_ref;
 
-#[cfg(feature = "test-utils")]
-use crate::rules::equivalence::DirectConsts;
-#[cfg(feature = "test-utils")]
-use crate::rules::equivalence::bound;
 use crate::rules::equivalence::classes::key_constraints;
 use crate::rules::equivalence::classes::rename_constraint;
 use crate::rules::equivalence::classes::transfer_directed_bound;
-#[cfg(feature = "test-utils")]
-use crate::rules::equivalence::compact;
 use crate::rules::equivalence::implied;
 use crate::rules::equivalence::resolved_slot;
 use crate::rules::predicate_pushdown::MAX_SUBSTITUTED_PREDICATE_NODES;
@@ -47,146 +41,6 @@ use crate::support::bindings::ExprKey;
 use crate::support::bindings::resolved_col_ref;
 use crate::support::bindings::slot;
 use crate::support::bindings::substitute_columns;
-
-#[cfg(feature = "test-utils")]
-impl DirectConsts {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn get(&self, slot: usize) -> Option<&ScalarValue> {
-        self.entries.get(&(slot as isize - self.shift))
-    }
-
-    fn insert(&mut self, slot: usize, val: ScalarValue) {
-        self.entries.insert(slot as isize - self.shift, val);
-    }
-
-    fn shift_by(&mut self, delta: usize) {
-        self.shift += delta as isize;
-    }
-
-    fn merge_join(mut l: Self, mut r: Self, lw: usize) -> Self {
-        r.shift_by(lw);
-        if l.entries.len() < r.entries.len() {
-            std::mem::swap(&mut l, &mut r);
-        }
-        let diff = r.shift - l.shift;
-        for (k, v) in r.entries {
-            l.entries.insert(k + diff, v);
-        }
-        l
-    }
-}
-
-#[cfg(feature = "test-utils")]
-pub(crate) fn derive_direct_consts(
-    plan: &LogicalPlan,
-    mut children: Vec<DirectConsts>,
-) -> DirectConsts {
-    match plan {
-        LogicalPlan::Filter { input, predicate } => {
-            // Only singletons escape this pass. Keep small gaps for narrow
-            // ranges, then widen so a later equality can still prove a value.
-            let mut out = children.pop().unwrap_or_default();
-            let schema = input.schema_ref();
-            let mut domains = HashMap::<usize, ProvenDomain>::new();
-            for c in split_conjunction_ref(predicate) {
-                if let Some(bound_c) = bound(c, &schema)
-                    && let Some((slot, d)) = ProvenDomain::from_predicate(&bound_c, &schema)
-                {
-                    let d = compact(d);
-                    domains
-                        .entry(slot)
-                        .and_modify(|old| {
-                            *old = compact(old.intersect(&d));
-                        })
-                        .or_insert(d);
-                }
-            }
-            for (slot, d) in domains {
-                let dt = &schema.field(slot).data_type;
-                if is_substitutable_eq_type(dt)
-                    && let Some(val) = d.singleton_literal()
-                    && !val.is_null()
-                    && val.data_type() == *dt
-                {
-                    out.insert(slot, val);
-                }
-            }
-            out
-        }
-        LogicalPlan::WithCtes { .. } => children.pop().unwrap_or_default(),
-        LogicalPlan::Project {
-            input,
-            exprs,
-            schema,
-        }
-        | LogicalPlan::Aggregate {
-            input,
-            group_exprs: exprs,
-            schema,
-            ..
-        } => {
-            if matches!(
-                plan,
-                LogicalPlan::Aggregate {
-                    default_groups,
-                    grouping_sets,
-                    ..
-                } if !default_groups.is_empty() || !grouping_sets.is_empty()
-            ) {
-                return DirectConsts::new();
-            }
-            let child = children.pop().unwrap_or_default();
-            let in_schema = input.schema_ref();
-            let mut out = DirectConsts::new();
-            for (i, expr) in exprs.iter().enumerate() {
-                let Some(target) = schema.fields.get(i) else {
-                    continue;
-                };
-                if !is_substitutable_eq_type(&target.data_type) {
-                    continue;
-                }
-                match expr {
-                    Expr::Literal(val) if !val.is_null() && val.data_type() == target.data_type => {
-                        out.insert(i, val.clone());
-                    }
-                    other => {
-                        if let Some(src) = resolved_slot(other, &in_schema)
-                            && let Some(val) = child.get(src)
-                            && val.data_type() == target.data_type
-                        {
-                            out.insert(i, val.clone());
-                        }
-                    }
-                }
-            }
-            out
-        }
-        LogicalPlan::Join {
-            left,
-            kind: goose_ir::JoinKind::Regular(join_type),
-            ..
-        } => {
-            let mut kids = children.into_iter();
-            let l = kids.next().unwrap_or_default();
-            let mut r = kids.next().unwrap_or_default();
-            let lw = left.schema_ref().len();
-            // Match `constraints()` join-kind restrictions (Cross is excluded).
-            match join_type {
-                JoinType::Inner => DirectConsts::merge_join(l, r, lw),
-                JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti => l,
-                JoinType::Right => {
-                    r.shift_by(lw);
-                    r
-                }
-                _ => DirectConsts::new(),
-            }
-        }
-        _ => DirectConsts::new(),
-    }
-}
 
 pub(crate) fn drop_redundant_const_join_keys(
     plan: &mut LogicalPlan,
@@ -266,71 +120,6 @@ pub(crate) fn apply_constant_rewrites(
         schemas: child_schemas,
     } = children;
     match plan {
-        LogicalPlan::Union { inputs, schema } => {
-            if !child_props.iter().any(|p| p.is_contradictory()) {
-                return Ok((false, None));
-            }
-            let mut kept_inputs = Vec::with_capacity(inputs.len());
-            let mut kept_props = Vec::with_capacity(inputs.len());
-            for (branch, prop) in std::mem::take(inputs)
-                .into_iter()
-                .zip(std::mem::take(child_props))
-            {
-                if !prop.is_contradictory() {
-                    kept_inputs.push(branch);
-                    kept_props.push(prop);
-                }
-            }
-            if kept_inputs.is_empty() {
-                let empty = LogicalPlan::empty(schema.clone());
-                let props = Arc::new(LogicalProperties::from_children(&empty, vec![]));
-                let out_schema = props.schema.clone().expect("derived schema");
-                return Ok((
-                    true,
-                    Some(ConstRewriteCustom {
-                        plan: empty,
-                        props,
-                        schema: out_schema,
-                    }),
-                ));
-            }
-            if kept_inputs.len() == 1 {
-                // A one-input union still supplies the output column identities.
-                let only_schema_ref = kept_inputs[0].schema_ref();
-                let unwrapped = *only_schema_ref == *schema
-                    && only_schema_ref
-                        .fields
-                        .iter()
-                        .zip(&schema.fields)
-                        .all(|(a, b)| a.qualifier == b.qualifier);
-                drop(only_schema_ref);
-                if unwrapped {
-                    let only_branch = kept_inputs.pop().unwrap();
-                    let only_prop = kept_props.pop().unwrap();
-                    let only_schema = only_prop.schema.clone().expect("derived schema");
-                    return Ok((
-                        true,
-                        Some(ConstRewriteCustom {
-                            plan: only_branch,
-                            props: only_prop,
-                            schema: only_schema,
-                        }),
-                    ));
-                }
-            }
-            *inputs = kept_inputs;
-            let union_plan = std::mem::replace(plan, LogicalPlan::empty(Schema::empty()));
-            let props = Arc::new(LogicalProperties::from_shared(&union_plan, &kept_props));
-            let out_schema = props.schema.clone().expect("derived schema");
-            Ok((
-                true,
-                Some(ConstRewriteCustom {
-                    plan: union_plan,
-                    props,
-                    schema: out_schema,
-                }),
-            ))
-        }
         LogicalPlan::Project { exprs, schema, .. } => {
             let in_consts = &child_props[0].constants;
             if in_consts.is_empty() {
@@ -527,7 +316,7 @@ pub(crate) fn propagate_key_bounds(
         if keys.len() > MAX_SUBSTITUTED_PREDICATE_NODES {
             break;
         }
-        let preds = key_constraints(source, source_props, li);
+        let preds = key_constraints(&src_schema, source_props, li);
         let Some(column) = resolved_col_ref(&dst_schema, ri) else {
             continue;
         };

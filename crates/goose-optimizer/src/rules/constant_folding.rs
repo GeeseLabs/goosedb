@@ -287,6 +287,8 @@ pub(crate) fn simplify(
             | Expr::UnaryExpr { .. }
             | Expr::Cast { .. }
             | Expr::TryCast { .. }
+            | Expr::IsNull(_)
+            | Expr::IsNotNull(_)
             | Expr::Between { .. }
             | Expr::ScalarFunction { .. }
             | Expr::InList { .. } => !node.any_child(|e| !matches!(e, Expr::Literal(_))),
@@ -297,7 +299,10 @@ pub(crate) fn simplify(
         }
         match &mut node {
             Expr::BinaryExpr {
-                left, op, right, ..
+                left,
+                op,
+                right,
+                data_type,
             } => {
                 if all_lit {
                     return Ok(Transformed::no(node));
@@ -306,38 +311,9 @@ pub(crate) fn simplify(
                 if let Some(folded) = fold_boolean_identity(*op, left, right, schema) {
                     return Ok(Transformed::yes(folded));
                 }
-                if matches!(*op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) {
-                    let op = *op;
-                    let identity = if op == BinaryOp::Mul {
-                        is_one_lit
-                    } else {
-                        is_zero_lit
-                    };
-                    let operand_is_left = if identity(right) {
-                        Some(true)
-                    } else if op != BinaryOp::Sub && identity(left) {
-                        Some(false)
-                    } else {
-                        None
-                    };
-                    if let (Some(is_left), Ok(left_type), Ok(right_type)) = (
-                        operand_is_left,
-                        left.data_type(schema),
-                        right.data_type(schema),
-                    ) {
-                        let result_type =
-                            goose_ir::decimal::arithmetic_type(&left_type, op, &right_type);
-                        let operand_type = if is_left { &left_type } else { &right_type };
-                        // `-0.0 + 0` is `+0.0`, so a float sum keeps its zero operand.
-                        let signed_zero = op == BinaryOp::Add && operand_type.is_float();
-                        if result_type.as_ref() == Some(operand_type) && !signed_zero {
-                            return Ok(Transformed::yes(if is_left {
-                                left.take()
-                            } else {
-                                right.take()
-                            }));
-                        }
-                    }
+                if let Some(folded) = fold_arithmetic_identity(left, *op, right, data_type, schema)
+                {
+                    return Ok(Transformed::yes(folded));
                 }
                 Ok(Transformed::no(node))
             }
@@ -446,22 +422,6 @@ pub(crate) fn simplify(
                     transformed: changed,
                 })
             }
-            Expr::IsNull(inner) => {
-                if let Expr::Literal(v) = inner.as_ref() {
-                    return Ok(Transformed::yes(Expr::Literal(ScalarValue::Boolean(
-                        v.is_null(),
-                    ))));
-                }
-                Ok(Transformed::no(node))
-            }
-            Expr::IsNotNull(inner) => {
-                if let Expr::Literal(v) = inner.as_ref() {
-                    return Ok(Transformed::yes(Expr::Literal(ScalarValue::Boolean(
-                        !v.is_null(),
-                    ))));
-                }
-                Ok(Transformed::no(node))
-            }
             _ => Ok(Transformed::no(node)),
         }
     })?;
@@ -486,16 +446,54 @@ pub(crate) fn simplify(
     Ok(result)
 }
 
-fn is_zero_lit(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::Literal(ScalarValue::Int32(0) | ScalarValue::Int64(0))
-    )
-}
-
-fn is_one_lit(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::Literal(ScalarValue::Int32(1) | ScalarValue::Int64(1))
-    )
+/// Folds additive/multiplicative algebraic identities (`x + 0`, `0 + x`, `x - 0`, `x * 1`,
+/// `1 * x`) when the binary result type equals the non-identity operand type and float `-0.0`
+/// sign semantics are preserved. Shared between [`ConstantFolding`] and
+/// [`crate::rules::Canonicalize`].
+pub(crate) fn fold_arithmetic_identity(
+    left: &mut Expr,
+    op: BinaryOp,
+    right: &mut Expr,
+    data_type: &goose_ir::DataType,
+    schema: &Schema,
+) -> Option<Expr> {
+    let target = match op {
+        BinaryOp::Add | BinaryOp::Sub => 0_i128,
+        BinaryOp::Mul => 1_i128,
+        _ => return None,
+    };
+    let is_identity = |e: &Expr| matches!(e, Expr::Literal(v) if v.as_integer() == Some(target));
+    let operand_is_left = if is_identity(right) {
+        true
+    } else if op != BinaryOp::Sub && is_identity(left) {
+        false
+    } else {
+        return None;
+    };
+    let other = if operand_is_left { &*left } else { &*right };
+    if crate::verify::is_literal_expr(other) {
+        return None;
+    }
+    let (Ok(left_type), Ok(right_type)) = (left.data_type(schema), right.data_type(schema)) else {
+        return None;
+    };
+    let result_type = goose_ir::decimal::arithmetic_type(&left_type, op, &right_type);
+    let operand_type = if operand_is_left {
+        &left_type
+    } else {
+        &right_type
+    };
+    if *data_type != goose_ir::DataType::Null && data_type != operand_type {
+        return None;
+    }
+    // `-0.0 + 0` is `+0.0`, so a float sum keeps its zero operand.
+    let signed_zero = op == BinaryOp::Add && operand_type.is_float();
+    if result_type.as_ref() == Some(operand_type) && !signed_zero {
+        return Some(if operand_is_left {
+            left.take()
+        } else {
+            right.take()
+        });
+    }
+    None
 }

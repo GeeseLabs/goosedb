@@ -60,7 +60,9 @@ fn union_pruning_removes_empty_branches_alongside_non_volatile_survivors() {
             inputs,
             schema: schema.clone(),
         };
-        let (out, transformed) = EquivalencePropagation.optimize(union).unwrap();
+        let (out, transformed) = goose_optimizer::rules::RedundantElimination
+            .optimize(union)
+            .unwrap();
         assert!(transformed);
         let LogicalPlan::Union { inputs, .. } = &out else {
             panic!()
@@ -148,8 +150,8 @@ fn direct_constants_bound_interval_work_and_keep_late_equalities() {
         ),
     ] {
         let plan = filter(scan("t", &["k"]), predicate);
-        let constants = derive_direct_consts(&plan, vec![DirectConsts::new()]);
-        assert_eq!(constants.get(0), expected.as_ref());
+        let props = goose_ir::properties::LogicalProperties::derive(&plan);
+        assert_eq!(props.constants.get(&0), expected.as_ref());
     }
 }
 
@@ -1223,8 +1225,7 @@ fn right_deep_left_semi_chain_stays_linear() {
     // Every column already has the shared upper bound.
     assert_eq!(split_conjunction_ref(predicate).len(), 499);
 
-    // 400-leaf right-deep inner join with independent singletons merges DirectConsts in
-    // O(N log N) via lazy shift + small-to-large merging.
+    // 400-leaf right-deep inner join with independent singletons merges properties cleanly.
     let mut rd_plan = filter(scan("rd0", &["k0", "j0"]), col("k0").eq(lit(0i64)));
     for i in 1..400 {
         let tbl = format!("rd{i}");

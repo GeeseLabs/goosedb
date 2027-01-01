@@ -662,6 +662,49 @@ impl ValueDomain {
             .flatten();
         Some((lo, hi))
     }
+
+    /// Returns up to `max_points` isolated excluded values lying strictly inside gaps between
+    /// adjacent ranges (e.g. `k != 2` or small discrete `NOT IN` holes), in ascending order.
+    pub fn excluded_points(&self, max_points: usize) -> Vec<ScalarValue> {
+        const MAX_DISCRETE_GAP: i128 = 8;
+        if max_points == 0 || self.ranges.len() < 2 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some((min, max)) = discrete_limits(&self.data_type) {
+            for pair in self.ranges.windows(2) {
+                let Some(gap) = ValueRange::new(pair[0].end.clone(), pair[1].start.clone()) else {
+                    continue;
+                };
+                let Some((lo, hi)) = gap.closed_ordinals(min, max) else {
+                    continue;
+                };
+                if hi.checked_sub(lo).is_some_and(|d| d <= MAX_DISCRETE_GAP) {
+                    for ord in lo..=hi {
+                        out.push(from_ordinal(&self.data_type, ord));
+                        if out.len() == max_points {
+                            return out;
+                        }
+                    }
+                }
+            }
+        } else if matches!(self.data_type, DataType::Utf8 | DataType::Binary) {
+            for pair in self.ranges.windows(2) {
+                let Some(gap) = ValueRange::new(pair[0].end.clone(), pair[1].start.clone()) else {
+                    continue;
+                };
+                if let Some(norm) = normalize_lex_range(&self.data_type, gap)
+                    && let Some(pt) = norm.exact_point()
+                {
+                    out.push(pt.clone());
+                    if out.len() == max_points {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
+    }
 }
 
 // Only operations that preserve the source of the information belong here.
@@ -721,6 +764,10 @@ macro_rules! domain_operations {
 
         pub fn hull_bounds(&self) -> Option<(Option<&ScalarValue>, Option<&ScalarValue>)> {
             self.0.hull_bounds()
+        }
+
+        pub fn excluded_points(&self, max_points: usize) -> Vec<ScalarValue> {
+            self.0.excluded_points(max_points)
         }
     };
 }

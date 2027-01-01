@@ -18,6 +18,7 @@ use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarFunc;
+use goose_ir::ScalarNullBehavior;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::Transformed;
@@ -38,46 +39,14 @@ pub fn strict(e: &Expr, s: &dyn Fn(&Expr) -> bool) -> bool {
         Expr::InList { expr, list, .. } => !list.is_empty() && strict(expr, s),
         // A NULL bound can be masked by FALSE on the other comparison.
         Expr::Between { expr, .. } => strict(expr, s),
-        Expr::ScalarFunction { func, args, .. } => match func {
-            ScalarFunc::Coalesce => args
-                .iter()
-                .all(|arg| matches!(arg, Expr::Literal(v) if v.is_null()) || strict(arg, s)),
-            // The binary || operator binds to ConcatStrict. CONCAT skips NULLs.
-            ScalarFunc::ConcatStrict
-            | ScalarFunc::Like
-            | ScalarFunc::Lower
-            | ScalarFunc::Upper
-            | ScalarFunc::Trim
-            | ScalarFunc::Ltrim
-            | ScalarFunc::Rtrim
-            | ScalarFunc::Substring
-            | ScalarFunc::StartsWith
-            | ScalarFunc::EndsWith
-            | ScalarFunc::Contains
-            | ScalarFunc::Length
-            | ScalarFunc::Replace
-            | ScalarFunc::Translate
-            | ScalarFunc::SplitPart
-            | ScalarFunc::RegexpMatches
-            | ScalarFunc::RegexpExtract
-            | ScalarFunc::DateTrunc
-            | ScalarFunc::DatePart
-            | ScalarFunc::ExtractYear
-            | ScalarFunc::ExtractMonth
-            | ScalarFunc::ExtractDay
-            | ScalarFunc::ExtractEpoch
-            | ScalarFunc::Abs
-            | ScalarFunc::Ceil
-            | ScalarFunc::Floor
-            | ScalarFunc::Round
-            | ScalarFunc::Sqrt
-            | ScalarFunc::Ln
-            | ScalarFunc::Log10
-            | ScalarFunc::Exp
-            | ScalarFunc::Power
-            | ScalarFunc::JsonExtractScalar
-            | ScalarFunc::JsonExtract => args.iter().any(|arg| strict(arg, s)),
-            _ => false,
+        Expr::ScalarFunction { func, args, .. } => match func.null_behavior() {
+            ScalarNullBehavior::Strict => args.iter().any(|arg| strict(arg, s)),
+            ScalarNullBehavior::AllNull => {
+                args.iter()
+                    .all(|arg| matches!(arg, Expr::Literal(v) if v.is_null()) || strict(arg, s))
+                    && args.iter().any(|arg| strict(arg, s))
+            }
+            ScalarNullBehavior::NonStrict => false,
         },
         Expr::TryCast { expr, .. } | Expr::Cast { expr, .. } | Expr::UnaryExpr { expr, .. } => {
             strict(expr, s)

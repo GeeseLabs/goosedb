@@ -80,6 +80,7 @@ pub(crate) enum MemoFactTag {
     Infallible,
     StructInfallible,
     EquivSafeInv,
+    NormalizedFilter,
 }
 
 /// Closed identifier for built-in optimizer rules, unifying memo fixpoint keys (`as u16`),

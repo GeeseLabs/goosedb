@@ -337,8 +337,16 @@ pub mod cte {
 }
 
 pub mod disjunction {
+    use goose_ir::Expr;
+    use goose_ir::IrError;
+    use goose_ir::Transformed;
+
     pub use crate::support::disjunction::fold_chain;
     pub use crate::support::disjunction::fold_equalities;
+
+    pub fn factor_common_conjuncts(expr: Expr) -> Result<Transformed<Expr>, IrError> {
+        crate::support::disjunction::factor_common_conjuncts(expr)
+    }
 }
 
 pub mod equivalence {
@@ -349,15 +357,10 @@ pub mod equivalence {
 
     pub use crate::algebra::Scope;
     pub use crate::rules::EquivalencePropagation;
-    pub use crate::rules::equivalence::types::DirectConsts;
     pub use crate::rules::equivalence::types::Enforced;
 
     pub fn constrained_column(e: &Expr, schema: &Schema) -> Option<usize> {
         crate::rules::equivalence::constrained_column(e, schema)
-    }
-
-    pub fn derive_direct_consts(plan: &LogicalPlan, children: Vec<DirectConsts>) -> DirectConsts {
-        crate::rules::equivalence::derive_direct_consts(plan, children)
     }
 
     pub fn domain_to_predicates(schema: &Schema, i: usize, domain: &ProvenDomain) -> Vec<Expr> {
@@ -630,7 +633,7 @@ pub mod predicate_pushdown {
     }
 
     pub fn factor_common_conjuncts(expr: Expr) -> Result<Transformed<Expr>, IrError> {
-        crate::rules::predicate_pushdown::factor_common_conjuncts(expr)
+        crate::support::disjunction::factor_common_conjuncts(expr)
     }
 
     pub fn normalize_predicate(
