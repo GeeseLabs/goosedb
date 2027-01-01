@@ -436,7 +436,7 @@ fn goose_cooperative_cursor_steals_ready_stripes_and_yields_sole_worker_on_two_p
         p2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
         let _h = host2.enter();
-        MorselThreadPool::global()
+        MorselThreadPool::for_host(&host2)
             .for_tenant(&TenantTag::new("peer_tenant", 300).unwrap())
             .scope(1, &|_| {
                 let name = std::thread::current().name().unwrap_or("").to_owned();

@@ -550,12 +550,14 @@ fn backup_replaces_straggler(object_store: bool) {
         config.shuffle_mode = ShuffleMode::ObjectStore;
         config.shuffle_uri = Some(shuffle_dir.path().to_string_lossy().into_owned());
     }
-    let before = DistributedGlobalContext::current().speculation();
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&host));
+    let before = DistributedGlobalContext::of(&host).speculation();
     let (rows, profile, attempts) = run(&cluster, &exchange(scan()), &config);
 
     assert_eq!(values(&rows), (0..ROWS).collect::<Vec<_>>());
     assert_one_backup_won(&profile);
-    let total = DistributedGlobalContext::current().speculation();
+    let total = DistributedGlobalContext::of(&host).speculation();
     assert!(total.speculative_tasks_launched > before.speculative_tasks_launched);
     assert!(total.speculative_tasks_won > before.speculative_tasks_won);
 

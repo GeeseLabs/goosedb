@@ -659,8 +659,9 @@ pub(crate) fn eval_scalar_host(
     {
         return Ok(out);
     }
-    if entry.uses_host() {
-        let host = crate::pool::active_driver_host();
+    if entry.uses_host()
+        && let Some(host) = crate::pool::try_active_driver_host()
+    {
         entry
             .eval_for_host(&host, refs, None, ty, n)
             .map_err(ExecError::from_function)

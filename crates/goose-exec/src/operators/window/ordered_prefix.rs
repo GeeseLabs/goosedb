@@ -1002,7 +1002,7 @@ pub(crate) fn try_execute_ordered_batches(
         };
         metas = chunk;
     } else {
-        let parts = MorselThreadPool::global().map(active_chunks, eff, inspect_chunk);
+        let parts = MorselThreadPool::current().map(active_chunks, eff, inspect_chunk);
         for part in parts {
             let Some(chunk) = part? else {
                 return Ok(None);
@@ -1117,7 +1117,7 @@ pub(crate) fn try_execute_ordered_batches(
         let result = if active_chunks == 1 {
             build_chunk(0)?
         } else {
-            let parts = MorselThreadPool::global().map(active_chunks, eff, build_chunk);
+            let parts = MorselThreadPool::current().map(active_chunks, eff, build_chunk);
             let mut out = Vec::with_capacity(m);
             for part in parts {
                 out.extend(part?);

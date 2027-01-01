@@ -55,7 +55,7 @@ use crate::pool::morsel::ReadyPop;
 pub const INTERVAL_STRIDE: u64 = 32;
 
 pub struct ScanReadTimer {
-    host: Arc<GlobalContext>,
+    host: Option<Arc<GlobalContext>>,
     phase: u64,
     /// Under a simulation runtime this is virtual time, so a simulated profile
     /// never carries a host timestamp.
@@ -67,12 +67,19 @@ pub struct ScanReadTimer {
 impl ScanReadTimer {
     #[cfg(feature = "test-utils")]
     pub fn new(sequence: u64) -> Self {
-        Self::for_host(crate::pool::active_driver_host(), sequence)
+        let host = crate::pool::try_active_driver_host()
+            .unwrap_or_else(|| GlobalContext::builder_from_host().build());
+        Self::for_optional_host(Some(host), sequence)
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn for_host(host: Arc<GlobalContext>, sequence: u64) -> Self {
+        Self::for_optional_host(Some(host), sequence)
+    }
+
+    pub(crate) fn for_optional_host(host: Option<Arc<GlobalContext>>, sequence: u64) -> Self {
         let phase = sequence.wrapping_mul(13);
-        let cpu_start = Self::sample_cpu(&host, phase);
+        let cpu_start = Self::sample_cpu(host.as_deref(), phase);
         Self {
             host,
             phase,
@@ -82,9 +89,9 @@ impl ScanReadTimer {
         }
     }
 
-    fn sample_cpu(host: &GlobalContext, phase: u64) -> Option<u64> {
+    fn sample_cpu(host: Option<&GlobalContext>, phase: u64) -> Option<u64> {
         if phase.is_multiple_of(INTERVAL_STRIDE) {
-            host.thread_cpu_time_ns()
+            host.and_then(GlobalContext::thread_cpu_time_ns)
         } else {
             None
         }
@@ -92,17 +99,19 @@ impl ScanReadTimer {
 
     pub fn start(&mut self) {
         self.since = ProfileStart::now();
-        self.cpu_start = Self::sample_cpu(&self.host, self.phase);
+        self.cpu_start = Self::sample_cpu(self.host.as_deref(), self.phase);
     }
 
     pub fn stop(&mut self) -> u64 {
         let wall_ns = self.since.elapsed_ns();
         self.timing.read_intervals += 1;
         if self.phase.is_multiple_of(INTERVAL_STRIDE) {
-            let cpu = self
-                .cpu_start
-                .take()
-                .and_then(|start| self.host.thread_cpu_time_ns()?.checked_sub(start));
+            let cpu = self.cpu_start.take().and_then(|start| {
+                self.host
+                    .as_deref()?
+                    .thread_cpu_time_ns()?
+                    .checked_sub(start)
+            });
             if let Some(ns) = cpu {
                 self.timing.cpu_samples += 1;
                 self.timing.sampled_cpu_ns += ns;
@@ -402,12 +411,7 @@ pub(crate) fn run_table_source<'a>(
         let _morsel =
             goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Morsel { id: sequence });
         let _scan = source_metrics.enter_compute("Scan", || 0);
-        let timer_host = ctx
-            .memory_pool
-            .as_ref()
-            .and_then(|p| p.host().cloned())
-            .unwrap_or_else(crate::pool::active_driver_host);
-        let mut timer = ScanReadTimer::for_host(timer_host, sequence);
+        let mut timer = ScanReadTimer::for_optional_host(ctx.host(), sequence);
         let (headroom, read_rows) = compute_scan_headroom_and_rows(ScanHeadroomInput {
             target_bytes,
             max_bytes,

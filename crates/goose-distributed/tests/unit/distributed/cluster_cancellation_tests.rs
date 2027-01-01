@@ -84,7 +84,9 @@ impl TableSource for PacedScan {
         b: usize,
     ) -> exn::Result<Vec<RowVector>, goose_vector::IoError> {
         assert_eq!(
-            goose_exec::pool::MorselThreadPool::current_or_global().tenant(),
+            goose_exec::pool::MorselThreadPool::try_current()
+                .expect("read_morsel runs on worker pool")
+                .tenant(),
             &self.expected_tenant
         );
         if let Some(cap) = self.expected_cap {

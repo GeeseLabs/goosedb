@@ -378,7 +378,7 @@ pub(crate) fn merge_passes(
                         .collect(),
                 )
             };
-            let results = MorselThreadPool::global().map(groups.len(), workers, attempt);
+            let results = MorselThreadPool::current().map(groups.len(), workers, attempt);
             for (i, result) in results.into_iter().enumerate() {
                 pending.push(match result {
                     Err(err) if err.code == ErrorCode::MemoryLimitExceeded => attempt(i)?,
@@ -404,7 +404,7 @@ pub fn finish_kway_merge(
         &params.schema,
         params.batch_size,
         params.memory_pool.as_ref(),
-        &host,
+        host.as_deref(),
     )
     .1
     .min(runs.len().max(2));
@@ -422,7 +422,7 @@ pub fn finish_kway_merge(
         fan = fan.min((pool.available_bytes() / 2 / largest.max(1)).max(2));
     }
     if fan == 2 || params.spill_runtime.is_none() || params.memory_pool.is_none() {
-        return merge_attempt(runs, compiled, params, &host, t0, output, fan);
+        return merge_attempt(runs, compiled, params, host.as_deref(), t0, output, fan);
     }
     // Keep handles, not decoded frames, until the output is ready. Never
     // restart a pull cursor once a consumer may have observed a row.
@@ -437,7 +437,7 @@ pub fn finish_kway_merge(
             attempt,
             compiled.clone(),
             params.clone(),
-            &host,
+            host.as_deref(),
             t0,
             output,
             fan,
@@ -454,7 +454,7 @@ fn merge_attempt(
     mut runs: Vec<Box<dyn SpillFileReader>>,
     mut compiled: Arc<SortPrograms>,
     params: FinishSortParams<'_>,
-    host: &goose_ir::GlobalContext,
+    host: Option<&goose_ir::GlobalContext>,
     t0: Instant,
     output: SortOutput,
     max_fan: usize,

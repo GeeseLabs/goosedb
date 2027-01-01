@@ -1808,10 +1808,11 @@ fn high_cardinality_fused_groups_keep_their_packed_budget() {
     use goose_vector::SpillRuntime;
 
     // Ordinary radix staging must not require a second group table for packed keys.
-    let _guard = goose_ir::GlobalContext::isolated()
+    let sim_host = goose_ir::GlobalContext::isolated()
         .simulation(goose_ir::runtime::SimRuntime::from_seed(7))
-        .build()
-        .enter();
+        .build();
+    let _guard = sim_host.enter();
+    let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&sim_host));
     let catalog = Default::default();
     let schema = Schema::from_fields([
         Field::new("a", DataType::Int64, false),
@@ -2502,10 +2503,11 @@ fn fused_merge_charges_the_merged_tables() {
             let cancelled = std::sync::atomic::AtomicBool::new(false);
             let run = |limit: usize, spill: bool| {
                 // The simulated pool merges one partition at a time.
-                let _guard = goose_ir::GlobalContext::isolated()
+                let sim_host = goose_ir::GlobalContext::isolated()
                     .simulation(goose_ir::runtime::SimRuntime::from_seed(7))
-                    .build()
-                    .enter();
+                    .build();
+                let _guard = sim_host.enter();
+                let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&sim_host));
                 let config = goose_exec::ExecutionConfig::default().with_num_drivers(2);
                 let catalog = std::collections::HashMap::new();
                 let dir = tempfile::tempdir().unwrap();

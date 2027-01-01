@@ -28,7 +28,7 @@ use crate::spill_buffer::SpillableBatchBuffer;
 fn a_native_single_driver_pull_never_creates_the_worker_pool() {
     let host = goose_ir::GlobalContext::isolated().build();
     let _entered = host.enter();
-    let exec = goose_exec::ExecGlobalContext::current();
+    let exec = goose_exec::ExecGlobalContext::of(&host);
     let output: RootOutput = Arc::new(|_| Ok(()));
     let sink = PhysicalPullSink::for_output(
         output,

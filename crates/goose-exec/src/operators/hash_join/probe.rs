@@ -941,9 +941,9 @@ impl HashJoinTable {
         emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
         debug_assert!(compact_probe.selection.is_none());
-        let start_ns = self.host.monotonic_ns();
+        let start_ns = crate::pool::monotonic_ns(self.host.as_deref());
         self.probe_cross_pairs(compact_probe, spec, pair_range, stop, emit_batch, || {
-            self.host.monotonic_ns().saturating_sub(start_ns)
+            crate::pool::monotonic_ns(self.host.as_deref()).saturating_sub(start_ns)
         })
     }
 

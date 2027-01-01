@@ -1060,7 +1060,7 @@ pub mod primitives {
                 schema,
                 &mut Vec::new(),
                 0,
-                crate::pool::active_driver_host(),
+                crate::pool::try_active_driver_host(),
             )
         }
 
@@ -1307,7 +1307,7 @@ pub mod primitives {
                         ChainStep::Project { op, name } => FusedStep::Project { op, name },
                     })
                     .collect();
-                FusedFilterProjectOp::try_compile_chain(input_schema, internal, host)
+                FusedFilterProjectOp::try_compile_chain(input_schema, internal, Some(host))
                     .ok()
                     .map(Self)
             }

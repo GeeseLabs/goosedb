@@ -616,7 +616,8 @@ impl Coordinator {
     pub(crate) fn resolve_host(&self) -> Arc<goose_ir::GlobalContext> {
         self.host
             .clone()
-            .unwrap_or_else(goose_exec::pool::active_driver_host)
+            .or_else(goose_exec::pool::try_active_driver_host)
+            .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build())
     }
 
     pub fn with_worker_activity(
@@ -806,6 +807,7 @@ impl Coordinator {
             }
             ExecutionMode::DistributedInProcess { num_workers } => {
                 let host = self.resolve_host();
+                let _driver_host = goose_exec::pool::enter_driver_host(Arc::clone(&host));
                 let nw = (*num_workers).max(1);
                 let mut stages = StageExchanges::with_workers_for_host(
                     host,
@@ -856,6 +858,7 @@ impl Coordinator {
                     ));
                 }
                 let host = self.resolve_host();
+                let _driver_host = goose_exec::pool::enter_driver_host(Arc::clone(&host));
                 let resolved_shuffle = resolve_object_store_shuffle(config, worker_addrs)?;
                 let shuffle_used = Arc::new(AtomicBool::new(resolved_shuffle.always().is_some()));
                 let overflow_dispatched = Arc::new(AtomicBool::new(false));
@@ -1000,10 +1003,11 @@ impl Coordinator {
                 };
                 // A static partition has no split-claim RPC. Sample its cumulative counters
                 // over the existing worker transport while a tracked query is running.
-                let flow_workers = goose_exec::flow::resolve_config()
+                let flow_workers = goose_exec::flow::resolve_config_for_host(&host)
                     .map(|_| goose_exec::flow::DistributedFlowWorkers::new(worker_addrs));
                 let mut flow_sampler = flow_workers.as_ref().and_then(|workers| {
-                    goose_exec::flow::FlowSampler::start_distributed(
+                    goose_exec::flow::FlowSampler::start_distributed_for_host(
+                        Arc::clone(&host),
                         plan,
                         Arc::clone(workers),
                         config.query_hash.as_deref(),
@@ -1139,7 +1143,8 @@ impl Coordinator {
                         let workers: Vec<_> = candidates
                             .into_iter()
                             .filter(|addr| {
-                                crate::transport::probe_worker_with_auth(
+                                crate::transport::probe_worker_in_with_auth(
+                                    &host,
                                     addr,
                                     auth_snapshot.as_ref(),
                                 )

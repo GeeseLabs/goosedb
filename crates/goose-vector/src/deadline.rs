@@ -176,11 +176,19 @@ impl QueryDeadline {
     /// to `host` without reading ambient thread-local host state.
     #[must_use]
     pub fn enter_for_host(self, host: Arc<goose_ir::GlobalContext>) -> impl Drop {
-        let prior_deadline = ACTIVE.with_borrow(|active| active.deadline);
+        self.enter_for_optional_host(Some(host))
+    }
+
+    /// Like [`enter_for_host`](Self::enter_for_host), preserving any enclosing host binding when
+    /// `host` is `None`.
+    #[must_use]
+    pub fn enter_for_optional_host(self, host: Option<Arc<goose_ir::GlobalContext>>) -> impl Drop {
+        let (prior_deadline, prior_host) =
+            ACTIVE.with_borrow(|active| (active.deadline, active.host.clone()));
         Restore(
             ACTIVE.replace(ActiveDeadline {
                 deadline: self.earliest(prior_deadline),
-                host: Some(host),
+                host: host.or(prior_host),
             }),
             PhantomData,
         )
@@ -203,10 +211,21 @@ impl QueryDeadline {
     /// to `host` without reading ambient thread-local host state.
     #[must_use]
     pub fn replace_for_host(self, host: Arc<goose_ir::GlobalContext>) -> impl Drop {
+        self.replace_for_optional_host(Some(host))
+    }
+
+    /// Like [`replace_for_host`](Self::replace_for_host), preserving any enclosing host binding
+    /// when `host` is `None`.
+    #[must_use]
+    pub fn replace_for_optional_host(
+        self,
+        host: Option<Arc<goose_ir::GlobalContext>>,
+    ) -> impl Drop {
+        let prior_host = ACTIVE.with_borrow(|active| active.host.clone());
         Restore(
             ACTIVE.replace(ActiveDeadline {
                 deadline: self,
-                host: Some(host),
+                host: host.or(prior_host),
             }),
             PhantomData,
         )

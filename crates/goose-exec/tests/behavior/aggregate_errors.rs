@@ -474,6 +474,7 @@ fn distinct_aggregate_evaluates_its_volatile_filter_once() {
             .simulation(runtime.clone())
             .build();
         let _guard = host.enter();
+        let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&host));
         let config = ExecutionConfig::default().with_num_drivers(1);
         let pool = goose_exec::MemoryPool::for_host(1 << 20, host);
         let mut ctx = ExecutionContext::local(&config, &tables).with_memory_pool(pool.clone());

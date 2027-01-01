@@ -42,7 +42,7 @@ pub(crate) fn run_driver_tasks<T: Send>(
 ) -> exn::Result<Vec<T>, ExecError> {
     let outcomes: Vec<Mutex<Option<exn::Result<T, ExecError>>>> =
         (0..count).map(|_| Mutex::new(None)).collect();
-    MorselThreadPool::global().scope(count, &|idx| {
+    MorselThreadPool::current_scope(count, &|idx| {
         *outcomes[idx].lock() = Some(work(idx));
     });
     outcomes
@@ -87,14 +87,15 @@ pub(crate) fn run_sink_driver_tasks_quanta<'a, S: Send>(
         }
         advance(state)
     };
-    let host = ctx
-        .memory_pool
-        .as_ref()
-        .and_then(|pool| pool.host().cloned())
-        .unwrap_or_else(crate::pool::active_driver_host);
+    let host = ctx.host();
     schedule_on(
         host,
-        |host| MorselThreadPool::current_or_for_host(host).for_tenant(&ctx.config.tenant),
+        |host| {
+            host.map(|h| MorselThreadPool::current_or_for_host(h).for_tenant(&ctx.config.tenant))
+                .or_else(|| {
+                    MorselThreadPool::try_current().map(|p| p.for_tenant(&ctx.config.tenant))
+                })
+        },
         sink_kind,
         count,
         &init,
@@ -108,8 +109,12 @@ pub fn schedule_sink_drivers<'a, S: Send>(
     init: &(impl Fn(usize) -> exn::Result<SinkDriverState<'a, S>, ExecError> + Sync),
     more: &(impl Fn(&mut SinkDriverState<'a, S>) -> exn::Result<bool, ExecError> + Sync),
 ) -> exn::Result<Vec<DriverSink<'a>>, ExecError> {
-    schedule_sink_drivers_for_host(
-        crate::pool::active_driver_host(),
+    schedule_on(
+        crate::pool::try_active_driver_host(),
+        |host| {
+            host.map(MorselThreadPool::current_or_for_host)
+                .or_else(MorselThreadPool::try_current)
+        },
         sink_kind,
         count,
         init,
@@ -117,6 +122,7 @@ pub fn schedule_sink_drivers<'a, S: Send>(
     )
 }
 
+#[cfg(feature = "test-utils")]
 pub fn schedule_sink_drivers_for_host<'a, S: Send>(
     host: Arc<goose_ir::GlobalContext>,
     sink_kind: &PipelineSinkKind<'a>,
@@ -125,8 +131,8 @@ pub fn schedule_sink_drivers_for_host<'a, S: Send>(
     more: &(impl Fn(&mut SinkDriverState<'a, S>) -> exn::Result<bool, ExecError> + Sync),
 ) -> exn::Result<Vec<DriverSink<'a>>, ExecError> {
     schedule_on(
-        host,
-        MorselThreadPool::current_or_for_host,
+        Some(host),
+        |host| host.map(MorselThreadPool::current_or_for_host),
         sink_kind,
         count,
         init,
@@ -136,8 +142,8 @@ pub fn schedule_sink_drivers_for_host<'a, S: Send>(
 
 // Resolve the pool lazily so an inline pull never starts worker threads.
 fn schedule_on<'a, S: Send>(
-    host: Arc<goose_ir::GlobalContext>,
-    pool: impl FnOnce(&goose_ir::GlobalContext) -> Arc<MorselThreadPool>,
+    host: Option<Arc<goose_ir::GlobalContext>>,
+    pool: impl FnOnce(Option<&goose_ir::GlobalContext>) -> Option<Arc<MorselThreadPool>>,
     sink_kind: &PipelineSinkKind<'a>,
     count: usize,
     init: &(impl Fn(usize) -> exn::Result<SinkDriverState<'a, S>, ExecError> + Sync),
@@ -151,13 +157,18 @@ fn schedule_on<'a, S: Send>(
         _ => None,
     };
     // Checks the context only: a native query must not create the process pool here.
-    if pull.is_some() && crate::pool::simulation_active_for_host(&host) {
+    if pull.is_some()
+        && host
+            .as_deref()
+            .is_some_and(crate::pool::simulation_active_for_host)
+    {
         // A simulated pool runs every driver on one thread, so no pull sink may park
         // it on the output slot. Each driver yields to the cooperative scheduler
         // instead, and the first error retires its siblings. Credit-paced sinks below
         // keep their continuations, which suspend as blocked simulated drivers. A
         // cancelled stream or query fails the driver instead of ending it as complete.
-        let result = run_driver_tasks_quanta(&pool(&host), count, init, &|state| {
+        let sim_pool = pool(host.as_deref()).expect("simulated host has a morsel pool");
+        let result = run_driver_tasks_quanta(&sim_pool, count, init, &|state| {
             if let Some(sink) = pull
                 && sink.producer_retired()?
             {
@@ -186,7 +197,10 @@ fn schedule_on<'a, S: Send>(
                 let mut state = init(d)?;
                 while !sink.producer_retired()? && more(&mut state)? {
                     if let Some(reason) = state.blocked.take() {
-                        reason.wait_local_for_host(host);
+                        match host {
+                            Some(host) => reason.wait_local_for_host(host),
+                            None => reason.wait_local(),
+                        }
                     }
                 }
                 Ok(state.sink)
@@ -200,7 +214,7 @@ fn schedule_on<'a, S: Send>(
                 | PipelineSinkKind::HashAggStreamingPartial(_, PartialSink::Shuffle(_))
         )
     {
-        let _driver = pool(&host).enter_driver();
+        let _driver = pool(host.as_deref()).map(|p| p.enter_driver());
         return crate::pool::credit::run(count, |d| {
             let mut state = init(d)?;
             while more(&mut state)? {
@@ -209,7 +223,21 @@ fn schedule_on<'a, S: Send>(
             Ok(state.sink)
         });
     }
-    run_driver_tasks_quanta(&pool(&host), count, init, more)
+    if let Some(pool) = pool(host.as_deref()) {
+        run_driver_tasks_quanta(&pool, count, init, more)
+    } else {
+        (0..count)
+            .map(|d| {
+                let mut state = init(d)?;
+                while more(&mut state)? {
+                    if let Some(reason) = state.blocked.take() {
+                        reason.wait_local();
+                    }
+                }
+                Ok(state.sink)
+            })
+            .collect()
+    }
 }
 
 pub fn run_driver_tasks_quanta<'a, S: Send>(
@@ -260,18 +288,21 @@ pub fn run_driver_tasks_quanta<'a, S: Send>(
         .collect()
 }
 
-/// Runs pull-stream drivers outside `MorselThreadPool::global()` so a paused consumer
+type ScopedSinkWork<'a, T> =
+    dyn Fn(usize, Option<&goose_ir::GlobalContext>) -> exn::Result<T, ExecError> + Sync + 'a;
+
+/// Runs pull-stream drivers outside the morsel pool so a paused consumer
 /// holding a channel-full pull stream cannot block a pool worker during nested scopes.
 fn run_scoped_sink_drivers<T: Send>(
-    global: Arc<goose_ir::GlobalContext>,
-    pool: impl FnOnce(&goose_ir::GlobalContext) -> Arc<MorselThreadPool>,
+    global: Option<Arc<goose_ir::GlobalContext>>,
+    pool: impl FnOnce(Option<&goose_ir::GlobalContext>) -> Option<Arc<MorselThreadPool>>,
     count: usize,
     missing_msg: &'static str,
     abort: &(dyn Fn() + Sync),
-    work: &(dyn Fn(usize, &goose_ir::GlobalContext) -> exn::Result<T, ExecError> + Sync),
+    work: &ScopedSinkWork<'_, T>,
 ) -> exn::Result<Vec<T>, ExecError> {
     if count <= 1 {
-        return match work(0, &global) {
+        return match work(0, global.as_deref()) {
             Ok(value) => Ok(vec![value]),
             Err(error) => {
                 abort();
@@ -281,7 +312,7 @@ fn run_scoped_sink_drivers<T: Send>(
     }
     let first_error = Mutex::new(None);
     let outcomes: Vec<Mutex<Option<T>>> = (0..count).map(|_| Mutex::new(None)).collect();
-    let pool = pool(&global);
+    let pool = pool(global.as_deref());
     let deadline = goose_vector::QueryDeadline::current();
     let scan_budget = goose_vector::ScanByteBudget::current();
     let record_error = |error: exn::Exn<ExecError>| {
@@ -291,7 +322,7 @@ fn run_scoped_sink_drivers<T: Send>(
             abort();
         }
     };
-    let run_one = |driver: usize, host: &goose_ir::GlobalContext| {
+    let run_one = |driver: usize, host: Option<&goose_ir::GlobalContext>| {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(driver, host)))
             .unwrap_or_else(|_| Err(ExecError::internal("Pipeline driver panicked").into()));
         match outcome {
@@ -310,11 +341,11 @@ fn run_scoped_sink_drivers<T: Send>(
             match std::thread::Builder::new()
                 .name(format!("goose-pull-{driver}"))
                 .spawn_scoped(scope, move || {
-                    let _global = global.enter();
-                    let _query = pool.enter_driver();
-                    let _deadline = deadline.enter();
+                    let _global = global.as_ref().map(goose_ir::GlobalContext::enter);
+                    let _query = pool.as_ref().map(MorselThreadPool::enter_driver);
+                    let _deadline = deadline.enter_for_optional_host(global.clone());
                     let _scan_budget = scan_budget.enter();
-                    run_one(driver, &global);
+                    run_one(driver, global.as_deref());
                 }) {
                 Ok(handle) => handles.push(handle),
                 Err(error) => {
@@ -328,7 +359,7 @@ fn run_scoped_sink_drivers<T: Send>(
                 }
             }
         }
-        run_one(0, &global);
+        run_one(0, global.as_deref());
         for handle in handles {
             if handle.join().is_err() {
                 record_error(ExecError::internal("Pipeline driver panicked").into());

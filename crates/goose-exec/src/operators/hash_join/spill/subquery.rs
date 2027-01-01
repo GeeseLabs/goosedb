@@ -134,7 +134,7 @@ fn emit_subquery_empty_build(
     facts: Option<BuildDomainFacts>,
     out: &mut Emit<'_>,
 ) -> exn::Result<(), ExecError> {
-    let t0 = params.host.monotonic_ns();
+    let t0 = crate::pool::monotonic_ns(params.host.as_deref());
     let uncorrelated_in = params.join_type == JoinType::LeftMarkIn && params.build_keys.len() == 1;
     let probe_programs =
         uncorrelated_in.then(|| KeyPrograms::new(&params.probe_keys, &params.probe_schema));
@@ -175,7 +175,7 @@ fn emit_subquery_empty_build(
     })?;
     params
         .metrics
-        .add_wall_ns(params.host.monotonic_ns().saturating_sub(t0));
+        .add_wall_ns(crate::pool::monotonic_ns(params.host.as_deref()).saturating_sub(t0));
     Ok(())
 }
 
@@ -253,7 +253,7 @@ impl<'a> SubqueryPartitionTable<'a> {
             params.drivers,
             crate::operators::hash_join::direct_memory_budget_for_host(
                 params.memory_pool.as_ref(),
-                &params.host,
+                params.host.as_deref(),
             ),
             &lookup_null_eq,
             |extra| charge.try_resize(base_bytes.saturating_add(extra)),
@@ -544,7 +544,7 @@ pub(crate) fn execute_subquery_partition(
             drop(load_res);
             drop(build_reader);
 
-            let t0 = params.host.monotonic_ns();
+            let t0 = crate::pool::monotonic_ns(params.host.as_deref());
             let probe_programs = KeyPrograms::new(&params.probe_keys, &params.probe_schema)
                 .with_pool(params.memory_pool.as_ref());
             let scalar_dt = (params.join_type == JoinType::Single)
@@ -589,7 +589,7 @@ pub(crate) fn execute_subquery_partition(
             })?;
             params
                 .metrics
-                .add_wall_ns(params.host.monotonic_ns().saturating_sub(t0));
+                .add_wall_ns(crate::pool::monotonic_ns(params.host.as_deref()).saturating_sub(t0));
             Ok(None)
         }
     }
@@ -656,7 +656,7 @@ pub fn chunked_subquery_join(
             .as_deref()
             .filter(|pool| pool.is_bounded())
             .map_or_else(
-                || unpooled_chunk_bytes(&params.host),
+                || unpooled_chunk_bytes(params.host.as_deref()),
                 |pool| pool.available_bytes().saturating_sub(probe_reserve) / 3,
             );
         let start = cursor;

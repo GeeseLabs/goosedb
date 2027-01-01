@@ -98,7 +98,7 @@ pub struct FusedFilterProjectOp {
     compaction_threshold: f64,
     output_schema: Arc<Schema>,
     steps: Vec<FusedStep>,
-    host: Arc<goose_ir::GlobalContext>,
+    host: Option<Arc<goose_ir::GlobalContext>>,
 }
 
 impl FusedFilterProjectOp {
@@ -108,7 +108,7 @@ impl FusedFilterProjectOp {
     pub(crate) fn try_compile_chain(
         input_schema: Arc<Schema>,
         steps: Vec<FusedStep>,
-        host: Arc<goose_ir::GlobalContext>,
+        host: Option<Arc<goose_ir::GlobalContext>>,
     ) -> Result<Box<Self>, Vec<FusedStep>> {
         if steps.len() < 2 {
             return Err(steps);
@@ -291,13 +291,13 @@ impl FusedFilterProjectOp {
             return self.replay_original(batch);
         }
 
-        let global = &self.host;
-        let t0_ns = global.monotonic_ns();
+        let host = self.host.as_deref();
+        let t0_ns = crate::pool::monotonic_ns(host);
         let num_rows = batch.num_rows;
         let in_rows = batch.active_rows();
         let mut counts = self.projection.program.filter_counts();
         if num_rows == 0 || in_rows == 0 {
-            let wall_ns = global.monotonic_ns().saturating_sub(t0_ns);
+            let wall_ns = crate::pool::monotonic_ns(host).saturating_sub(t0_ns);
             self.record_fused_metrics(0, counts, 0, None, wall_ns);
             return Ok(None);
         }
@@ -331,7 +331,7 @@ impl FusedFilterProjectOp {
                 out = out.with_selection(sel);
             }
             let out_bytes = crate::flow::is_active().then(|| out.decoded_bytes() as u64);
-            let wall_ns = global.monotonic_ns().saturating_sub(t0_ns);
+            let wall_ns = crate::pool::monotonic_ns(host).saturating_sub(t0_ns);
             self.record_fused_metrics(in_rows as u64, counts, in_rows as u64, out_bytes, wall_ns);
             return Ok(Some(out));
         }
@@ -557,7 +557,7 @@ impl FusedFilterProjectOp {
         result?;
 
         if kept_rows == 0 {
-            let wall_ns = global.monotonic_ns().saturating_sub(t0_ns);
+            let wall_ns = crate::pool::monotonic_ns(host).saturating_sub(t0_ns);
             self.record_fused_metrics(in_rows as u64, counts, 0, None, wall_ns);
             return Ok(None);
         }
@@ -584,7 +584,7 @@ impl FusedFilterProjectOp {
                 .map_err(ExecError::from_vector)?
                 .with_selection(sel);
             let out_bytes = crate::flow::is_active().then(|| out.decoded_bytes() as u64);
-            let wall_ns = global.monotonic_ns().saturating_sub(t0_ns);
+            let wall_ns = crate::pool::monotonic_ns(host).saturating_sub(t0_ns);
             self.record_fused_metrics(in_rows as u64, counts, kept_rows as u64, out_bytes, wall_ns);
             return Ok(Some(out));
         }
@@ -597,7 +597,7 @@ impl FusedFilterProjectOp {
         let out = RowVector::new_with_rows(Arc::clone(&self.output_schema), cols, kept_rows)
             .map_err(ExecError::from_vector)?;
         let out_bytes = crate::flow::is_active().then(|| out.decoded_bytes() as u64);
-        let wall_ns = global.monotonic_ns().saturating_sub(t0_ns);
+        let wall_ns = crate::pool::monotonic_ns(host).saturating_sub(t0_ns);
         self.record_fused_metrics(in_rows as u64, counts, kept_rows as u64, out_bytes, wall_ns);
         Ok(Some(out))
     }
@@ -629,7 +629,7 @@ pub(crate) fn step_output_schema(cur: &Schema, step: &StreamStep) -> Option<Sche
 pub(crate) fn fuse_filter_project_steps(
     source: &PipelineSource<'_>,
     steps: &mut Vec<StreamStep>,
-    host: &Arc<goose_ir::GlobalContext>,
+    host: Option<&Arc<goose_ir::GlobalContext>>,
 ) {
     if steps.len() < 2 {
         return;
@@ -668,7 +668,7 @@ pub(crate) fn fuse_filter_project_steps(
                 match FusedFilterProjectOp::try_compile_chain(
                     Arc::new(input_schema),
                     run,
-                    Arc::clone(host),
+                    host.cloned(),
                 ) {
                     Ok(fused) => {
                         out.push(StreamStep::FusedFilterProject(fused));

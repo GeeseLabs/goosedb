@@ -551,6 +551,12 @@ impl GlobalContext {
         })
     }
 
+    /// Returns the lexically entered context on this thread, if any, without
+    /// consulting any process-wide ambient fallback.
+    pub fn entered() -> Option<Arc<Self>> {
+        CURRENT.with(|current| current.borrow().clone())
+    }
+
     /// Enters a context for a synchronous scope.
     pub fn enter(self: &Arc<Self>) -> GlobalContextGuard {
         GlobalContextGuard(

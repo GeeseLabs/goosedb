@@ -58,7 +58,8 @@ fn first_driver_error_retires_siblings() {
         }
         Ok(true)
     };
-    let pool = goose_exec::pool::MorselThreadPool::global();
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let pool = goose_exec::pool::MorselThreadPool::for_host(&host);
     let err = run_driver_tasks_quanta(&pool, 4, &init, &advance)
         .err()
         .expect("the failing driver must fail the pipeline");
@@ -231,7 +232,7 @@ fn single_huge_morsel_cooperatively_yields_between_batches_on_one_worker() {
         first_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let _h = host.enter();
         let interactive = TenantTag::new("interactive", 300).unwrap();
-        goose_exec::pool::MorselThreadPool::global()
+        goose_exec::pool::MorselThreadPool::for_host(&host)
             .for_tenant(&interactive)
             .scope(1, &|_| {
                 assert!(

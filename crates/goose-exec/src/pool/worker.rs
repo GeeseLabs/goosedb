@@ -33,13 +33,13 @@ use crate::pool::MorselThreadPool;
 use crate::pool::NodePoolScope;
 use crate::pool::QuantumBudget;
 use crate::pool::QuantumStep;
-use crate::pool::active_driver_host;
 use crate::pool::nested_ns;
 use crate::pool::node_pool_clone;
 use crate::pool::profiling;
 use crate::pool::replace_current_driver;
 use crate::pool::replace_current_pipeline_driver;
 use crate::pool::replace_driver_host;
+use crate::pool::try_active_driver_host;
 
 pub(crate) type ErasedFn =
     *const (dyn Fn(usize, &QuantumBudget<'_>) -> QuantumStep<()> + Sync + 'static);
@@ -158,7 +158,7 @@ impl Driver0Path {
 /// Capture once at submission, independently of driver tuning and scheduling state.
 pub(crate) struct QueryExecutionScope {
     node: Option<Arc<MorselThreadPool>>,
-    context: Arc<goose_ir::GlobalContext>,
+    context: Option<Arc<goose_ir::GlobalContext>>,
     pub(crate) tenant: goose_ir::TenantTag,
     deadline: goose_vector::QueryDeadline,
     scan_budget: goose_vector::ScanByteBudget,
@@ -171,20 +171,15 @@ impl QueryExecutionScope {
         let host = node
             .as_ref()
             .and_then(|p| p.host().cloned())
-            .unwrap_or_else(active_driver_host);
-        Self::capture_for_host(host)
-    }
-
-    pub(crate) fn capture_for_host(context: Arc<goose_ir::GlobalContext>) -> Self {
-        let node = node_pool_clone();
+            .or_else(try_active_driver_host);
         let tenant = node
             .as_ref()
             .map_or_else(Default::default, |p| p.tenant().clone());
-        Self::for_host(context, tenant, node)
+        Self::for_optional_host(host, tenant, node)
     }
 
-    pub(crate) fn for_host(
-        context: Arc<goose_ir::GlobalContext>,
+    pub(crate) fn for_optional_host(
+        context: Option<Arc<goose_ir::GlobalContext>>,
         tenant: goose_ir::TenantTag,
         node: Option<Arc<MorselThreadPool>>,
     ) -> Self {
@@ -197,16 +192,25 @@ impl QueryExecutionScope {
         }
     }
 
-    pub(crate) fn host(&self) -> &Arc<goose_ir::GlobalContext> {
-        &self.context
+    pub(crate) fn host(&self) -> Option<&Arc<goose_ir::GlobalContext>> {
+        self.context.as_ref()
     }
 
     /// Install the submitting query for synchronous APIs that still read ambient state.
     #[must_use]
-    pub(crate) fn enter(&self) -> (impl Drop, impl Drop, impl Drop, NodePoolScope) {
+    pub(crate) fn enter(
+        &self,
+    ) -> (
+        impl Drop,
+        impl Drop,
+        Option<goose_ir::GlobalContextGuard>,
+        NodePoolScope,
+    ) {
         let node = MorselThreadPool::enter_worker(self.node.clone());
-        let context = self.context.enter();
-        let deadline = self.deadline.replace_for_host(Arc::clone(&self.context));
+        let context = self.context.as_ref().map(goose_ir::GlobalContext::enter);
+        let deadline = self
+            .deadline
+            .replace_for_optional_host(self.context.clone());
         let scan = self.scan_budget.enter();
         (scan, deadline, context, node)
     }
@@ -410,7 +414,7 @@ pub(crate) fn with_driver<T>(
     }
     let _guard = Restore(
         replace_current_driver(Some((std::ptr::from_ref(pool), query.tenant.clone()))),
-        replace_driver_host(Some(Arc::clone(&query.context))),
+        replace_driver_host(query.context.clone()),
         replace_current_pipeline_driver(Some((pipeline, driver))),
     );
     run()
@@ -455,7 +459,7 @@ pub(crate) fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize
     };
     let cpu = task
         .worker_node
-        .then(|| CpuCharge::start_for_host(task.query.host()));
+        .then(|| CpuCharge::start_for_host(task.query.host().map(Arc::as_ref)));
     // Safety: the caller observes both remaining and in_flight under completion.lock().
     let result = catch_unwind(AssertUnwindSafe(|| {
         let _driver = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Driver {
@@ -482,7 +486,7 @@ pub(crate) fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize
     let elapsed = cpu
         .map_or_else(
             || budget.elapsed_ns(),
-            |c| c.elapsed_for_host(task.query.host()),
+            |c| c.elapsed_for_host(task.query.host().map(Arc::as_ref)),
         )
         .max(1);
     let mut next = match result {

@@ -193,7 +193,7 @@ impl CandidateIndex {
         headroom: usize,
         check: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
     ) -> exn::Result<(), ExecError> {
-        let pool = MorselThreadPool::global();
+        let pool = MorselThreadPool::current();
         let workers = MorselThreadPool::effective_workers(
             batches.num_rows(),
             8,

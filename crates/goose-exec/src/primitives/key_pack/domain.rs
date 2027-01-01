@@ -361,7 +361,7 @@ pub(crate) fn compute_domain_bounds(
     let chunk = rows.div_ceil(workers);
     let num_chunks = rows.div_ceil(chunk);
     let _phase = goose_ir::timeline::phase("measure key domains");
-    let partials = MorselThreadPool::global().map(num_chunks, workers, |c| {
+    let partials = MorselThreadPool::current().map(num_chunks, workers, |c| {
         let start = c * chunk;
         let end = (start + chunk).min(rows);
         scan_chunk(start, end)

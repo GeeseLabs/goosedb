@@ -399,7 +399,7 @@ fn parallel_ungrouped(
     let chunk_size = batches.len().div_ceil(num_chunks);
     let active_chunks = batches.len().div_ceil(chunk_size);
     let partials: Vec<exn::Result<ColumnarAccs, ExecError>> =
-        MorselThreadPool::global().map(active_chunks, eff, |ci| {
+        MorselThreadPool::current().map(active_chunks, eff, |ci| {
             let start = ci * chunk_size;
             let end = (start + chunk_size).min(batches.len());
             let mut local = fixed_accumulators(specs, 1);
@@ -589,7 +589,7 @@ fn parallel_partitioned<K: PackedWord + Send + Sync + 'static>(
         return Err(err);
     }
 
-    let pool = MorselThreadPool::global();
+    let pool = MorselThreadPool::current();
     // Pass 1: Exact per-worker partition count followed by exact-capacity scatter so skewed hot
     // keys never over-allocate beyond `total_rows * scatter_row_bytes`.
     let batch_chunks = batches.len().div_ceil(eff).max(1);

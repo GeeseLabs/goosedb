@@ -53,6 +53,7 @@ struct Sim {
     runtime: Arc<SimRuntime>,
     context: Arc<GlobalContext>,
     pool: MorselThreadPool,
+    _driver: goose_exec::pool::DriverHostScope,
     _entered: goose_ir::GlobalContextGuard,
 }
 
@@ -63,10 +64,12 @@ fn simulate(config: SimConfig, workers: usize) -> Sim {
         .parallelism(workers)
         .build();
     let _entered = context.enter();
+    let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&context));
     Sim {
-        pool: MorselThreadPool::simulated(runtime.clone(), workers),
+        pool: MorselThreadPool::simulated(runtime.clone(), workers).with_host(Arc::clone(&context)),
         runtime,
         context,
+        _driver,
         _entered,
     }
 }
@@ -780,8 +783,9 @@ fn simulated_contexts_never_take_a_host_or_worker_node_pool() {
         goose_exec::ExecGlobalContext::with_morsel_threads_for_host(&context, 2),
     ));
     let _entered = context.enter();
+    let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&context));
     let _node = MorselThreadPool::enter_worker(Some(Arc::new(MorselThreadPool::new(1))));
-    let pool = MorselThreadPool::global();
+    let pool = MorselThreadPool::try_current().unwrap();
     assert!(pool.simulates(&runtime));
     let thread = std::thread::current().id();
     pool.scope(4, &|_| assert_eq!(std::thread::current().id(), thread));

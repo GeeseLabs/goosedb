@@ -40,7 +40,6 @@ use crate::protocol::OutgoingExchange;
 use crate::protocol::WireMessage;
 use crate::result_stream::ResultChannel;
 use crate::transport::TransferScopes;
-use crate::transport::clear_credit_connections;
 
 pub fn handle_worker_request(
     msg: WireMessage,
@@ -402,7 +401,7 @@ fn dispatch_worker_request(
             {
                 lease.refund_remaining();
             }
-            clear_credit_connections(job_id);
+            crate::transport::clear_credit_connections_in(&state.host, job_id);
             drained.map_or_else(wire_err, |()| {
                 if matches!(msg, WireMessage::ClearJob { .. }) {
                     // A different pipeline can own a reserved ticket before its stage starts.

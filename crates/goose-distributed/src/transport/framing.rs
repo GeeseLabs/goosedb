@@ -106,7 +106,9 @@ pub fn is_transient_failure(error: &Exn<DistributedError>) -> bool {
 }
 
 pub fn host_cpus() -> usize {
-    goose_exec::pool::active_driver_host().available_parallelism()
+    goose_exec::pool::try_active_driver_host()
+        .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build())
+        .available_parallelism()
 }
 
 pub(crate) fn rpc_timeout(max: Duration) -> exn::Result<Duration, DistributedError> {
@@ -530,11 +532,11 @@ impl TimeoutCache {
         tenant: &goose_ir::TenantTag,
     ) -> exn::Result<WireMessage, DistributedError> {
         let FrameHeader { len, tag, deadline } = header;
-        let pool = receive_pool.cloned().unwrap_or_else(|| {
-            crate::DistributedGlobalContext::of(&goose_exec::pool::active_driver_host())
-                .receive_pool()
+        let pool = receive_pool.cloned().or_else(|| {
+            goose_exec::pool::try_active_driver_host()
+                .map(|host| crate::DistributedGlobalContext::of(&host).receive_pool())
         });
-        let mut charge = goose_exec::MemoryReservation::new(Some(pool), "TCP receive");
+        let mut charge = goose_exec::MemoryReservation::new(pool, "TCP receive");
         // A pull reply is charged before the shuffle reader can arbitrate
         // its wire and decode buffers. Reclaim downstream runs here too,
         // while the body is still on the socket and outside the stream lock.
@@ -908,7 +910,8 @@ pub(crate) fn with_scheduled_transfer<T>(
     if !tag.is_some_and(is_bulk_tag) {
         return transfer();
     }
-    let driver_host = goose_exec::pool::active_driver_host();
+    let driver_host = goose_exec::pool::try_active_driver_host()
+        .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build());
     let host = goose_vector::io_scheduler::HostIoScheduler::current_for_host(&driver_host);
     let queue = match direction {
         Direction::Send => &host.network,

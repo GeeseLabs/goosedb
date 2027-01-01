@@ -73,15 +73,15 @@ struct DriverStats {
 impl DriverStats {
     fn finish(
         &mut self,
-        host: &GlobalContext,
+        host: Option<&GlobalContext>,
         close: impl FnOnce() -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
-        let cpu = host.thread_cpu_time_ns();
+        let cpu = host.and_then(GlobalContext::thread_cpu_time_ns);
         let start = ProfileStart::now();
         close()?;
         self.finishes += 1;
         self.finish_wall_ns += start.elapsed_ns();
-        match cpu.and_then(|v| host.thread_cpu_time_ns()?.checked_sub(v)) {
+        match cpu.and_then(|v| host?.thread_cpu_time_ns()?.checked_sub(v)) {
             Some(ns) => self.finish_cpu_ns += ns,
             None => self.cpu_ns = None,
         }
@@ -97,12 +97,24 @@ pub fn schedule<S, T>(
     consume: impl Fn(&mut S, T) -> exn::Result<(), ExecError> + Sync,
     close: impl Fn(S) -> exn::Result<(), ExecError> + Sync,
 ) -> exn::Result<OutputSchedule, ExecError> {
-    let host = crate::pool::active_driver_host();
-    schedule_for_host(&host, admission, open, next, consume, close)
+    let host = crate::pool::try_active_driver_host();
+    schedule_for_optional_host(host.as_deref(), admission, open, next, consume, close)
 }
 
+#[cfg(feature = "test-utils")]
 pub fn schedule_for_host<S, T>(
     host: &GlobalContext,
+    admission: Admission,
+    open: impl Fn() -> S + Sync,
+    next: impl Fn() -> exn::Result<Option<T>, ExecError> + Sync,
+    consume: impl Fn(&mut S, T) -> exn::Result<(), ExecError> + Sync,
+    close: impl Fn(S) -> exn::Result<(), ExecError> + Sync,
+) -> exn::Result<OutputSchedule, ExecError> {
+    schedule_for_optional_host(Some(host), admission, open, next, consume, close)
+}
+
+fn schedule_for_optional_host<S, T>(
+    host: Option<&GlobalContext>,
     admission: Admission,
     open: impl Fn() -> S + Sync,
     next: impl Fn() -> exn::Result<Option<T>, ExecError> + Sync,
@@ -133,7 +145,7 @@ pub fn schedule_for_host<S, T>(
     };
     let run = |_| -> exn::Result<DriverStats, ExecError> {
         let mut stats = DriverStats {
-            cpu_ns: host.thread_cpu_time_ns(),
+            cpu_ns: host.and_then(GlobalContext::thread_cpu_time_ns),
             ..Default::default()
         };
         if !stopped.load(Ordering::Acquire) {
@@ -141,7 +153,7 @@ pub fn schedule_for_host<S, T>(
         }
         stats.cpu_ns = stats
             .cpu_ns
-            .and_then(|t| host.thread_cpu_time_ns()?.checked_sub(t));
+            .and_then(|t| host?.thread_cpu_time_ns()?.checked_sub(t));
         Ok(stats)
     };
     // Only retained, unordered hash output enters the pool. Its publication
@@ -153,8 +165,13 @@ pub fn schedule_for_host<S, T>(
         vec![credit::cooperative(|| run(0))?]
     } else {
         let count = summary.admitted as usize;
-        crate::pool::MorselThreadPool::current_or_for_host(host)
-            .map(count, count, run)
+        let mapped = match host {
+            Some(host) => {
+                crate::pool::MorselThreadPool::current_or_for_host(host).map(count, count, run)
+            }
+            None => crate::pool::MorselThreadPool::current_map(count, count, run),
+        };
+        mapped
             .into_iter()
             .collect::<exn::Result<Vec<_>, ExecError>>()?
     };
@@ -181,11 +198,7 @@ pub(crate) fn drain(
     stream: &dyn StageShuffleSink,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<OutputSchedule, ExecError> {
-    let host = ctx
-        .memory_pool
-        .as_ref()
-        .and_then(|pool| pool.host().cloned())
-        .unwrap_or_else(crate::pool::active_driver_host);
+    let host = ctx.host();
     let admission = Admission {
         requested: ctx.config.num_drivers,
         units: rows.num_batches(),
@@ -194,8 +207,8 @@ pub(crate) fn drain(
         concurrent: stream.concurrent_writers(),
         capacity: stream.writer_capacity(),
     };
-    schedule_for_host(
-        &host,
+    schedule_for_optional_host(
+        host.as_deref(),
         admission,
         || stream.boxed_writer(),
         || rows.next_charged_batch_checking(None, "Shuffle root", &|| ctx.check_cancelled()),
@@ -215,11 +228,7 @@ pub(crate) fn finish_stream(
     stream: &dyn StageShuffleSink,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<OutputSchedule, ExecError> {
-    let host = ctx
-        .memory_pool
-        .as_ref()
-        .and_then(|pool| pool.host().cloned())
-        .unwrap_or_else(crate::pool::active_driver_host);
+    let host = ctx.host();
     let admission = Admission {
         requested: ctx.config.num_drivers,
         units: sinks.len(),
@@ -229,8 +238,8 @@ pub(crate) fn finish_stream(
         capacity: stream.writer_capacity(),
     };
     let pending = Mutex::new(sinks.into_iter());
-    schedule_for_host(
-        &host,
+    schedule_for_optional_host(
+        host.as_deref(),
         admission,
         || (),
         || {

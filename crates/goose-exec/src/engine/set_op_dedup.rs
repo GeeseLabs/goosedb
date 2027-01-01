@@ -296,7 +296,7 @@ pub struct SetOpDedup {
     out_left_slots: Vec<usize>,
     identity_output: bool,
     agg_schema: Arc<Schema>,
-    host: Arc<GlobalContext>,
+    host: Option<Arc<GlobalContext>>,
     pool: Option<Arc<MemoryPool>>,
     pub(crate) join_metrics: Arc<OperatorMetrics>,
     pub(crate) agg_metrics: Arc<OperatorMetrics>,
@@ -409,7 +409,7 @@ impl SetOpDedup {
             }
         };
 
-        let host = MemoryPool::resolve_host(ctx.memory_pool.as_ref());
+        let host = ctx.host();
         ctx.config.fast_paths.record(FastPath::JoinSetOpDedup);
         Ok(Some((
             matched.left,
@@ -439,7 +439,7 @@ impl SetOpDedup {
         if active_in == 0 {
             return Ok(None);
         }
-        let start_ns = self.host.monotonic_ns();
+        let start_ns = crate::pool::monotonic_ns(self.host.as_deref());
         let mut out_bits = MutableBitmap::new_all_unset(batch.num_rows);
         let kept = match &self.state {
             State::Empty => 0,
@@ -497,7 +497,7 @@ impl SetOpDedup {
                 &mut out_bits,
             )?,
         };
-        let elapsed_ns = self.host.monotonic_ns().saturating_sub(start_ns);
+        let elapsed_ns = crate::pool::monotonic_ns(self.host.as_deref()).saturating_sub(start_ns);
         self.join_metrics.add_wall_ns(elapsed_ns);
         if kept == 0 {
             return Ok(None);

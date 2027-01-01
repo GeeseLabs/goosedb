@@ -350,7 +350,7 @@ impl HashJoinTable {
                     emit(batch)?;
                 }
             } else {
-                for batch in MorselThreadPool::global().map(n, n, gather) {
+                for batch in MorselThreadPool::current().map(n, n, gather) {
                     if let Some(batch) = batch? {
                         emit(batch)?;
                     }

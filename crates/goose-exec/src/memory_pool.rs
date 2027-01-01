@@ -105,12 +105,10 @@ impl std::fmt::Debug for MemoryPool {
 
 impl MemoryPool {
     pub fn new(limit_bytes: usize) -> Arc<Self> {
-        let host = Self::resolve_host(None);
-        Self::with_container(
-            limit_bytes,
-            None,
-            goose_vector::ContainerMemory::current_for_host(&host),
-        )
+        let host = Self::resolve_host(None)
+            .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build());
+        let container = goose_vector::ContainerMemory::current_for_host(&host);
+        Self::with_container(limit_bytes, None, container)
     }
 
     /// Creates a pool explicitly bound to `host` so admission, fault injection, and
@@ -120,16 +118,16 @@ impl MemoryPool {
         Self::with_container(limit_bytes, Some(host), container)
     }
 
-    pub(crate) fn host(&self) -> Option<&Arc<goose_ir::GlobalContext>> {
+    pub fn host(&self) -> Option<&Arc<goose_ir::GlobalContext>> {
         self.host.as_ref()
     }
 
-    /// Returns the pool's explicitly bound host context, or resolves the active driver/worker
-    /// host context when no explicit host was bound.
-    pub(crate) fn resolve_host(pool: Option<&Arc<Self>>) -> Arc<goose_ir::GlobalContext> {
+    /// Returns the pool's explicitly bound host context, or the active driver/worker
+    /// host context when bound on the current thread.
+    pub(crate) fn resolve_host(pool: Option<&Arc<Self>>) -> Option<Arc<goose_ir::GlobalContext>> {
         pool.and_then(|p| p.host.as_ref())
             .cloned()
-            .unwrap_or_else(crate::pool::active_driver_host)
+            .or_else(crate::pool::try_active_driver_host)
     }
 
     pub fn worker_root_for_host(
@@ -141,12 +139,10 @@ impl MemoryPool {
     }
 
     pub fn worker_root(limit_bytes: usize) -> Arc<Self> {
-        let host = Self::resolve_host(None);
-        Self::with_container(
-            limit_bytes,
-            None,
-            goose_vector::ContainerMemory::for_worker_for_host(&host, limit_bytes),
-        )
+        let host = Self::resolve_host(None)
+            .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build());
+        let container = goose_vector::ContainerMemory::for_worker_for_host(&host, limit_bytes);
+        Self::with_container(limit_bytes, None, container)
     }
 
     fn with_container(
@@ -342,13 +338,13 @@ impl MemoryPool {
         if bytes > 0 && goose_ir::runtime::simulation_installed() {
             let ambient;
             let context = match self.host.as_deref() {
-                Some(host) => host,
+                Some(host) => Some(host),
                 None => {
-                    ambient = crate::pool::active_driver_host();
-                    &ambient
+                    ambient = crate::pool::try_active_driver_host();
+                    ambient.as_deref()
                 }
             };
-            if let Some(runtime) = context.simulation() {
+            if let Some(runtime) = context.and_then(|ctx| ctx.simulation()) {
                 // An exhausted event budget ends the run like any other simulation failure.
                 let fired = runtime
                     .inject(goose_ir::runtime::FaultPoint::MemoryReserve)

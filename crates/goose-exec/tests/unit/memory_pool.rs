@@ -194,8 +194,9 @@ fn separate_queries_share_container_capacity_and_roll_back_failed_growth() {
         .cgroup_memory_limit_bytes(Some(2560))
         .build();
     let _host = host.enter();
-    let first = MemoryPool::new(1024);
-    let second = MemoryPool::unbounded();
+    let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&host));
+    let first = MemoryPool::for_host(1024, Arc::clone(&host));
+    let second = MemoryPool::for_host(usize::MAX, Arc::clone(&host));
     let mut a = MemoryReservation::new(Some(first), "a");
     let mut b = MemoryReservation::new(Some(second), "b");
     a.try_grow(1024).unwrap();
@@ -519,6 +520,7 @@ fn an_unwinding_charge_gives_back_the_shared_slabs_it_acquired() {
         let mut second = MemoryReservation::new(Some(pool.clone()), "second");
         let payload = {
             let _entered = context.enter();
+            let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&context));
             catch_unwind(AssertUnwindSafe(|| second.charge_batch(10, slabs, None)))
                 .expect_err("an exhausted event budget unwinds")
         };
@@ -624,6 +626,7 @@ fn adaptive_quantum_amortizes_small_grows_preserves_ceiling_and_zeros_on_drop() 
     };
     {
         let _entered = simulation.enter();
+        let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&simulation));
         let simulated = grow_stream();
         assert_eq!(simulated.slack_bytes(), 0);
         assert_eq!(pool.reserved_bytes(), simulated.bytes());

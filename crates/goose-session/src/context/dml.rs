@@ -931,7 +931,7 @@ impl SessionContext {
             DmlKind::Delete | DmlKind::Update => None,
         };
         req.write_origin = self.write_origin.clone();
-        let workers = MorselThreadPool::current_or_global();
+        let workers = MorselThreadPool::current_or_for_host(&self.global);
         let scope = |n, f: &(dyn Fn(usize) + Sync)| workers.scope(n, &|i| f(i));
         let commit_res = positions.commit(
             req,

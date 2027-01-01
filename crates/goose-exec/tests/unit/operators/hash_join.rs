@@ -3360,6 +3360,7 @@ fn right_semi_join_matches_left_semi_join_with_swapped_inputs() {
                         .parallelism(4)
                         .build();
                     let _guard = sim_ctx.enter();
+                    let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&sim_ctx));
                     let (sim_rows, sim_spilled) = run(&right, 4, Some(&spill_dir));
                     assert_eq!(sim_rows, expected, "sim seed={seed} right semi join");
                     assert!(

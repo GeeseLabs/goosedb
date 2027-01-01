@@ -343,8 +343,10 @@ pub fn execute_single_partition_with_facts(
             drop(load_res);
             drop(build_reader);
             #[cfg(feature = "test-utils")]
-            if depth >= 1 {
-                crate::ExecGlobalContext::of(&params.host)
+            if depth >= 1
+                && let Some(host) = params.host.as_deref()
+            {
+                crate::ExecGlobalContext::of(host)
                     .level2_in_memory_joins
                     .fetch_add(1, Ordering::Relaxed);
             }
@@ -557,7 +559,7 @@ pub fn chunked_join(
             .as_deref()
             .filter(|pool| pool.is_bounded())
             .map_or_else(
-                || unpooled_chunk_bytes(&params.host),
+                || unpooled_chunk_bytes(params.host.as_deref()),
                 |pool| pool.available_bytes().saturating_sub(probe_reserve) / 3,
             );
         let start = cursor;

@@ -68,7 +68,7 @@ pub fn parallel_copy_slices<T: Copy + Default + Send + Sync + 'static>(
     if total_rows == 0 {
         return out;
     }
-    let pool = MorselThreadPool::global();
+    let pool = MorselThreadPool::current();
     let eff_drivers =
         MorselThreadPool::effective_workers(total_rows, std::mem::size_of::<T>().max(4), drivers);
     let workers = eff_drivers.min(slices.len()).max(1);
@@ -283,7 +283,7 @@ pub fn concat_utf8_parallel(
         "concat_utf8_parallel partition row mismatch"
     );
 
-    MorselThreadPool::global().scope(groups.len(), &|gid| {
+    MorselThreadPool::current().scope(groups.len(), &|gid| {
         let (s_start, s_end, rows) = groups[gid];
         let mut dst = dst_chunks[gid].lock();
         let mut local_nulls = any_null.then(|| MutableBitmap::with_capacity(rows));
@@ -504,7 +504,7 @@ pub(crate) fn compact_batches_fast(batches: Vec<RowVector>, drivers: usize) -> V
     // are released as each worker finishes rather than remaining pinned until the whole map ends.
     let slots: Vec<Mutex<Option<RowVector>>> =
         batches.into_iter().map(|b| Mutex::new(Some(b))).collect();
-    MorselThreadPool::global()
+    MorselThreadPool::current()
         .map(slots.len(), workers, |i| {
             slots[i]
                 .lock()
@@ -606,7 +606,7 @@ pub(crate) fn concat_projected_columns_owned(
             .iter()
             .map(|&col| Mutex::new(std::mem::take(&mut col_vecs[col])))
             .collect();
-        MorselThreadPool::global()
+        MorselThreadPool::current()
             .map(orig_cols.len(), workers, |slot| {
                 let dt = &out_schema.field(slot).data_type;
                 let inputs = std::mem::take(&mut *slots[slot].lock());

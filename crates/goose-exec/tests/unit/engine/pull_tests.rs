@@ -121,6 +121,7 @@ mod simulated {
     fn a_simulated_stream_stays_bounded_by_its_pool() {
         let (_runtime, context) = simulation(21);
         let _entered = context.enter();
+        let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&context));
         let (plan, catalog) = large_table();
         let config = ExecutionConfig::default()
             .with_num_drivers(4)
@@ -215,6 +216,7 @@ mod simulated {
     fn a_simulated_stream_returns_every_batch_before_a_later_error() {
         let (_runtime, context) = simulation(22);
         let _entered = context.enter();
+        let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&context));
         let schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
         let catalog = HashMap::from([(
             "failing".to_owned(),
@@ -254,7 +256,12 @@ mod simulated {
         interrupt: impl FnOnce(&SimRuntime),
     ) -> (goose_ir::ErrorCode, String) {
         let (runtime, context) = simulation(23);
-        let _entered = simulated.then(|| context.enter());
+        let _entered = simulated.then(|| {
+            (
+                context.enter(),
+                goose_exec::pool::enter_driver_host(Arc::clone(&context)),
+            )
+        });
         let (plan, catalog) = large_table();
         let query_deadline = if simulated {
             QueryDeadline::after_ms_for_host(&context, deadline_ms)
@@ -365,6 +372,7 @@ mod simulated {
         for drivers in [1, 2] {
             let (runtime, context) = simulation(24);
             let _entered = context.enter();
+            let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&context));
             assert_eq!(QueryDeadline::current(), QueryDeadline::default());
             let schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
             let catalog = HashMap::from([(
@@ -397,6 +405,7 @@ mod simulated {
     fn a_stream_keeps_a_tighter_ambient_deadline_than_its_configuration() {
         let (runtime, context) = simulation(25);
         let _entered = context.enter();
+        let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&context));
         let _ambient = QueryDeadline::after_ms_for_host(&context, Some(5))
             .enter_for_host(Arc::clone(&context));
         let (plan, catalog) = large_table();
@@ -431,7 +440,12 @@ mod simulated {
     fn direct_output_cancelled_by_its_callback_fails_on_host_and_simulated_pools() {
         for simulated in [false, true] {
             let (_runtime, context) = simulation(26);
-            let _entered = simulated.then(|| context.enter());
+            let _entered = simulated.then(|| {
+                (
+                    context.enter(),
+                    goose_exec::pool::enter_driver_host(Arc::clone(&context)),
+                )
+            });
             let (plan, catalog) = large_table();
             let config = ExecutionConfig::default()
                 .with_num_drivers(2)
@@ -459,6 +473,7 @@ mod simulated {
     fn root_chunks_stop_between_chunks_on_cancellation_or_deadline() {
         let (runtime, context) = simulation(27);
         let _entered = context.enter();
+        let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&context));
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
         let rows = 40_000;
         let values: Vec<_> = (0..rows).map(ScalarValue::Int64).collect();
@@ -540,7 +555,12 @@ mod simulated {
     fn a_panicking_catalog_release_fails_host_and_simulated_streams() {
         for simulated in [false, true] {
             let (_runtime, context) = simulation(28);
-            let _entered = simulated.then(|| context.enter());
+            let _entered = simulated.then(|| {
+                (
+                    context.enter(),
+                    goose_exec::pool::enter_driver_host(Arc::clone(&context)),
+                )
+            });
             let schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
             let plan = PhysicalPlan::Scan {
                 spec: TableScanSpec::new("panic_on_drop", schema.clone()),
@@ -586,6 +606,7 @@ mod simulated {
     fn cancelling_a_simulated_stream_retires_its_suspended_producer() {
         let (_runtime, context) = simulation(30);
         let _entered = context.enter();
+        let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&context));
         let (plan, catalog) = large_table();
         let table = Arc::downgrade(&catalog["t"]);
         let config = ExecutionConfig::default()

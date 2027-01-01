@@ -235,7 +235,7 @@ pub fn fill_exact_bitset_chunks(
         let scratch_bytes = words.saturating_mul(chunks.len()).saturating_mul(8);
         let mut scratch = MemoryReservation::new(pool.cloned(), "RuntimeFilterScratch");
         if scratch_bytes <= budget && scratch.try_grow(scratch_bytes).is_ok() {
-            let locals = MorselThreadPool::global().map(chunks.len(), chunks.len(), |w| {
+            let locals = MorselThreadPool::current().map(chunks.len(), chunks.len(), |w| {
                 let mut bits = vec![0u64; words];
                 fill_exact_bitset_chunk(&mut bits, &chunks[w], bounds, narrow, false)
                     .then_some(bits)
@@ -251,11 +251,11 @@ pub fn fill_exact_bitset_chunks(
     }
     // Initialize disjoint ranges before random atomic updates. Otherwise a
     // first read can map a shared zero page and the following write faults again.
-    let workers = MorselThreadPool::global().num_workers().min(chunks.len());
+    let workers = MorselThreadPool::current().num_workers().min(chunks.len());
     let mut bits = lookup::fill_chunks::<u64>(words, workers, |_, _| {});
     let atomics = AtomicU64::from_mut_slice(&mut bits);
     let failed = AtomicBool::new(false);
-    MorselThreadPool::global().scope(chunks.len(), &|ci| {
+    MorselThreadPool::current().scope(chunks.len(), &|ci| {
         if failed.load(Ordering::Relaxed) {
             return;
         }
@@ -305,14 +305,14 @@ fn fill_word_masks(
         return Some(words);
     }
     let mut words = if preinit_parallel {
-        let workers = MorselThreadPool::global().num_workers().min(chunks.len());
+        let workers = MorselThreadPool::current().num_workers().min(chunks.len());
         lookup::fill_chunks::<u64>(len, workers, |_, _| {})
     } else {
         vec![0u64; len]
     };
     let atomics = AtomicU64::from_mut_slice(&mut words);
     let failed = AtomicBool::new(false);
-    MorselThreadPool::global().scope(chunks.len(), &|ci| {
+    MorselThreadPool::current().scope(chunks.len(), &|ci| {
         if failed.load(Ordering::Relaxed) {
             return;
         }
@@ -494,7 +494,7 @@ pub fn sketch_int_domain(
         return Some((lo, hi, sketch.count()));
     }
     let chunk = len.div_ceil(workers);
-    let parts = MorselThreadPool::global().map(workers, workers, |w| {
+    let parts = MorselThreadPool::current().map(workers, workers, |w| {
         let start = (w * chunk).min(len);
         scan(start..(start + chunk).min(len))
     });
@@ -537,7 +537,7 @@ pub fn sketch_utf8_domain<'a>(
         return (min, max, sketch.count());
     }
     let chunk = len.div_ceil(workers);
-    let parts = MorselThreadPool::global().map(workers, workers, |w| {
+    let parts = MorselThreadPool::current().map(workers, workers, |w| {
         let start = (w * chunk).min(len);
         scan(start..(start + chunk).min(len))
     });

@@ -570,6 +570,7 @@ pub fn execute_optimize_target_with_cancel_for_host(
                 target,
                 &config,
                 CompactionWorkers {
+                    global,
                     worker_addrs,
                     rpc_auth,
                     local_threads,
@@ -733,6 +734,7 @@ impl Drop for WorkerJob<'_> {
 }
 
 struct CompactionWorkers<'a> {
+    global: &'a goose_ir::GlobalContext,
     worker_addrs: &'a [String],
     rpc_auth: Option<&'a RpcAuthToken>,
     local_threads: usize,
@@ -750,6 +752,7 @@ fn execute_data_compaction_with_cancel(
     use goose_lakehouse::iceberg::*;
     let io = DistributedError::from_io;
     let CompactionWorkers {
+        global,
         worker_addrs,
         rpc_auth,
         local_threads,
@@ -800,7 +803,7 @@ fn execute_data_compaction_with_cancel(
     }
     leases.sort_unstable();
     leases.truncate(groups.len());
-    let pool = MorselThreadPool::current_or_global();
+    let pool = MorselThreadPool::current_or_for_host(global);
     let threads = local_threads.max(1);
     let active = threads.min(groups.len());
     let width = if leases.is_empty() {

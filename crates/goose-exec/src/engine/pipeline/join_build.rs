@@ -529,7 +529,7 @@ pub fn drain_grace_build(
     }
     let active_drivers = permits.len();
     let next_idx = std::sync::atomic::AtomicUsize::new(start_idx);
-    MorselThreadPool::global()
+    MorselThreadPool::current()
         .map(active_drivers, active_drivers, |driver| {
             let mut permit = permits[driver].lock();
             loop {

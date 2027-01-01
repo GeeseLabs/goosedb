@@ -82,7 +82,7 @@ fn resolve_ties_in_place<K: Copy + Eq + Send + Sync>(
         return;
     }
     // Split out large runs so small tie groups execute in parallel without nested contention.
-    let pool = MorselThreadPool::global();
+    let pool = MorselThreadPool::current();
     let mut small: Vec<Mutex<&mut [(K, u32)]>> = Vec::new();
     let mut large: Vec<&mut [(K, u32)]> = Vec::new();
     let mut cursor = 0usize;
@@ -270,7 +270,7 @@ fn build_single_parallel<T: Copy + Send + Sync>(
     if eff <= 1 || n < PARALLEL_RADIX_MIN_ROWS {
         return (0..n).map(encode).collect();
     }
-    let pool = MorselThreadPool::global();
+    let pool = MorselThreadPool::current();
     let chunk = n.div_ceil(eff).max(4096);
     let mut out: Vec<T> = Vec::with_capacity(n);
     {
@@ -444,7 +444,7 @@ fn build_multi_parallel<T: Copy + Send + Sync>(
         }
         return out;
     }
-    let pool = MorselThreadPool::global();
+    let pool = MorselThreadPool::current();
     {
         let mut rem = &mut out.spare_capacity_mut()[..total_rows];
         let mut slices: Vec<Mutex<&mut [MaybeUninit<T>]>> = Vec::with_capacity(batch_keys.len());

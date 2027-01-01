@@ -148,7 +148,7 @@ impl SortPrograms {
             Ok(key)
         };
         if parallel {
-            MorselThreadPool::global()
+            MorselThreadPool::current()
                 .map(self.exprs.len(), drivers, evaluate)
                 .into_iter()
                 .map(admit)

@@ -312,6 +312,19 @@ pub struct ExecutionContext<'a> {
 }
 
 impl<'a> ExecutionContext<'a> {
+    pub(crate) fn host(&self) -> Option<Arc<goose_ir::GlobalContext>> {
+        self.memory_pool
+            .as_ref()
+            .and_then(|pool| pool.host().cloned())
+            .or_else(|| self.config.host.clone())
+            .or_else(crate::pool::try_active_driver_host)
+    }
+
+    pub(crate) fn resolve_or_build_host(&self) -> Arc<goose_ir::GlobalContext> {
+        self.host()
+            .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build())
+    }
+
     pub(crate) fn effective_cancelled(&self) -> Option<&std::sync::atomic::AtomicBool> {
         self.cancel.as_ref().map(CancelFlag::as_atomic)
     }
@@ -504,7 +517,8 @@ impl ProfileStart {
 }
 fn virtual_now_ns() -> Option<u64> {
     goose_ir::runtime::simulation_installed()
-        .then(crate::pool::active_driver_host)
+        .then(crate::pool::try_active_driver_host)
+        .flatten()
         .and_then(|context| context.simulation().map(|runtime| runtime.now_ns()))
 }
 
@@ -525,8 +539,11 @@ impl LocalFlowScope {
         enter_fallback_cpu: bool,
     ) -> Self {
         if ctx.flow_registry.is_none() && ctx.worker_shard.is_none() && flow_sampling_enabled() {
-            let budget =
-                ensure_tracked_flow_budget(&ctx.config.scan_byte_budget, ctx.config.num_drivers);
+            let budget = ensure_tracked_flow_budget(
+                ctx.host().as_ref(),
+                &ctx.config.scan_byte_budget,
+                ctx.config.num_drivers,
+            );
             // Enter query CPU tracking on the caller thread before spawning the sampler so the
             // coordinator thread is already visible on the t_ms=0 baseline sample.
             let cpu_scope = budget.enter_query_cpu();
@@ -568,16 +585,16 @@ impl LocalFlowScope {
 }
 
 pub(crate) fn ensure_tracked_flow_budget(
+    host: Option<&Arc<goose_ir::GlobalContext>>,
     budget: &goose_vector::ScanByteBudget,
     num_drivers: usize,
 ) -> goose_vector::ScanByteBudget {
     let tracked = if budget.is_tracked() {
         budget.clone()
+    } else if let Some(host) = host.cloned().or_else(crate::pool::try_active_driver_host) {
+        goose_vector::ScanByteBudget::tracked_for_host(host, budget.remaining())
     } else {
-        goose_vector::ScanByteBudget::tracked_for_host(
-            crate::pool::active_driver_host(),
-            budget.remaining(),
-        )
+        budget.clone()
     };
     if tracked.query_cpu().is_none() {
         tracked.set_cpu_capacity(num_drivers.max(1));

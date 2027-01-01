@@ -102,7 +102,11 @@ impl Continuation {
             self.start.set(fastant::Instant::now());
         }
         *self.quantum.borrow_mut() = grant.quantum;
-        self.cpu.set(self.pool.worker_node.then(CpuCharge::start));
+        self.cpu.set(
+            self.pool
+                .worker_node
+                .then(|| CpuCharge::start_for_host(self.pool.host().map(Arc::as_ref))),
+        );
         true
     }
     fn report(&self, event: Event) -> bool {
@@ -110,7 +114,9 @@ impl Continuation {
             .send((
                 event,
                 nested_ns().saturating_sub(self.nested_start.get()),
-                self.cpu.get().map_or(0, CpuCharge::elapsed),
+                self.cpu
+                    .get()
+                    .map_or(0, |c| c.elapsed_for_host(self.pool.host().map(Arc::as_ref))),
             ))
             .is_ok()
     }
@@ -269,7 +275,9 @@ pub fn run<T: Send>(
     let path = goose_ir::task_path::Fork::detach(count);
     let branch = path.branch();
     let detach_ns = branch.now_ns();
-    let pool = MorselThreadPool::global();
+    let Some(pool) = MorselThreadPool::try_current() else {
+        return (0..count).map(work).collect();
+    };
     let query = QueryExecutionScope::capture();
     let aborted = AtomicBool::new(false);
     struct AbortOnUnwind<'a> {

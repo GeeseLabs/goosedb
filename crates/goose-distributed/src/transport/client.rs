@@ -141,13 +141,18 @@ pub fn spawn_rpc<'scope, 'env, T: Send + 'scope>(
     scope: &'scope std::thread::Scope<'scope, 'env>,
     run: impl FnOnce() -> T + Send + 'scope,
 ) -> std::thread::ScopedJoinHandle<'scope, T> {
+    let host = goose_exec::pool::try_active_driver_host();
     let deadline = goose_vector::QueryDeadline::current();
     let budget = goose_vector::ScanByteBudget::current();
-    scope.spawn(goose_exec::global::with_current(move || {
-        let _deadline = deadline.enter();
+    scope.spawn(move || {
+        let _driver = host
+            .as_ref()
+            .map(|h| goose_exec::pool::enter_driver_host(Arc::clone(h)));
+        let _context = host.as_ref().map(goose_ir::GlobalContext::enter);
+        let _deadline = deadline.enter_for_optional_host(host);
         let _budget = budget.enter();
         run()
-    }))
+    })
 }
 
 fn cluster_auth_error() -> DistributedError {
@@ -255,7 +260,8 @@ pub const MAX_IDLE_PER_PEER: usize = 8;
 pub const MAX_IDLE_CONNECTIONS: usize = 256;
 
 fn max_idle_connections() -> usize {
-    goose_exec::pool::active_driver_host()
+    goose_exec::pool::try_active_driver_host()
+        .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build())
         .open_file_limit()
         .map_or(MAX_IDLE_CONNECTIONS, |limit| (limit / 4).clamp(16, 1024))
 }
@@ -522,10 +528,6 @@ impl ConnectionPool {
 
 // A scan credit listener belongs to one job. Its port can be rebound before the
 // previous accepted socket has observed shutdown.
-pub(crate) fn clear_credit_connections(job: u64) {
-    clear_credit_connections_in(&goose_exec::pool::active_driver_host(), job);
-}
-
 pub(crate) fn clear_credit_connections_in(host: &goose_ir::GlobalContext, job: u64) {
     crate::DistributedGlobalContext::of(host)
         .rpc_pool()
@@ -593,8 +595,11 @@ fn exchange_payload_typed(
     mut output: Option<ResultReceiver<'_>>,
     receive_pool: Option<&Arc<goose_exec::MemoryPool>>,
 ) -> exn::Result<WireMessage, DistributedError> {
-    let pool =
-        crate::DistributedGlobalContext::of(&goose_exec::pool::active_driver_host()).rpc_pool();
+    let host = receive_pool
+        .and_then(|p| p.host().cloned())
+        .or_else(goose_exec::pool::try_active_driver_host)
+        .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build());
+    let pool = crate::DistributedGlobalContext::of(&host).rpc_pool();
     if crate::transport::tunnel::is_tunnel_addr(addr) {
         let session = pool.get_tunnel(addr).ok_or_else(|| {
             DistributedError::transport(format!("Worker {addr}: control tunnel is not connected"))
@@ -648,15 +653,7 @@ fn exchange_payload_typed(
 
 /// A fresh, idempotent health check independent of any stale pooled socket.
 pub fn probe_worker(addr: &str) -> exn::Result<(), DistributedError> {
-    probe_worker_in(&goose_exec::pool::active_driver_host(), addr)
-}
-
-/// A fresh, idempotent health check using `host`'s RPC pool for tunnel lookups.
-pub fn probe_worker_in(
-    host: &goose_ir::GlobalContext,
-    addr: &str,
-) -> exn::Result<(), DistributedError> {
-    probe_worker_in_with_auth(host, addr, None)
+    probe_worker_with_auth(addr, None)
 }
 
 /// A fresh, idempotent health check using optional cluster RPC authentication.
@@ -664,7 +661,8 @@ pub fn probe_worker_with_auth(
     addr: &str,
     auth: Option<&RpcAuthToken>,
 ) -> exn::Result<(), DistributedError> {
-    probe_worker_in_with_auth(&goose_exec::pool::active_driver_host(), addr, auth)
+    let host = goose_exec::pool::try_active_driver_host();
+    probe_worker_inner(host.as_deref(), addr, auth)
 }
 
 /// A fresh, idempotent health check using `host`'s RPC pool and optional cluster RPC
@@ -674,7 +672,20 @@ pub fn probe_worker_in_with_auth(
     addr: &str,
     auth: Option<&RpcAuthToken>,
 ) -> exn::Result<(), DistributedError> {
+    probe_worker_inner(Some(host), addr, auth)
+}
+
+fn probe_worker_inner(
+    host: Option<&goose_ir::GlobalContext>,
+    addr: &str,
+    auth: Option<&RpcAuthToken>,
+) -> exn::Result<(), DistributedError> {
     if crate::transport::tunnel::is_tunnel_addr(addr) {
+        let Some(host) = host else {
+            exn::bail!(DistributedError::transport(format!(
+                "Worker {addr}: control tunnel is not connected"
+            )));
+        };
         let session = crate::DistributedGlobalContext::of(host)
             .rpc_pool()
             .get_tunnel(addr)

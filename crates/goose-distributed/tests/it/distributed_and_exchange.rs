@@ -205,7 +205,8 @@ fn test_nested_morsel_pool_scope_zero_deadlock() {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
     let total = AtomicUsize::new(0);
-    let pool = goose_exec::pool::MorselThreadPool::global();
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let pool = goose_exec::pool::MorselThreadPool::for_host(&host);
     let outer = pool.num_workers() + 4;
     pool.scope(outer, &|i| {
         pool.scope(4, &|j| {

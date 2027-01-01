@@ -498,7 +498,7 @@ fn try_sort_multi_batch_direct(
             .saturating_add(total_sel_bytes),
     )?;
     let size = batch_size.max(1);
-    let pool = MorselThreadPool::global();
+    let pool = MorselThreadPool::current();
     let num_chunks = output_rows.div_ceil(size);
     let out = pool
         .map(num_chunks, eff, |i| {
@@ -578,7 +578,7 @@ fn sort_batches_parallel_with_reservation(
     }
 
     u32::try_from(n).map_err(|_| ExecError::internal("Sort input exceeds vector row limit"))?;
-    let pool = MorselThreadPool::global();
+    let pool = MorselThreadPool::current();
     let drivers = MorselThreadPool::effective_workers(n, 32, drivers);
     let live = input_bytes
         .saturating_add(merged_bytes)

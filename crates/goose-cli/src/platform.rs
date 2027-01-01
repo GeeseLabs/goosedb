@@ -432,7 +432,7 @@ impl BackgroundReconciler {
             goose_control::background_reconcile_task_for_host(ctx, &self.inflight, spill_due)
         {
             ctx.service_or_init(goose_distributed::DistributedGlobalContext::for_host)
-                .spawn_background_reconcile(task);
+                .spawn_background_reconcile_for_host(Arc::clone(ctx), task);
         }
     }
 }

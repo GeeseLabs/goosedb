@@ -296,7 +296,7 @@ pub struct PhysicalPlanStream {
     /// the end of the stream.
     pub(crate) parent_cancelled: Option<Arc<AtomicBool>>,
     pub(crate) deadline: QueryDeadline,
-    pub(crate) global: Arc<GlobalContext>,
+    pub(crate) global: Option<Arc<GlobalContext>>,
 }
 
 impl PhysicalPlanStream {
@@ -365,8 +365,11 @@ impl PhysicalPlanStream {
         if self.deadline == QueryDeadline::default() {
             return None;
         }
-        (self.deadline.remaining_ms_for_host(&self.global) == Some(0))
-            .then(|| ExecError::cancelled("Query deadline expired"))
+        let expired = match &self.global {
+            Some(global) => self.deadline.remaining_ms_for_host(global) == Some(0),
+            None => self.deadline.remaining_ms() == Some(0),
+        };
+        expired.then(|| ExecError::cancelled("Query deadline expired"))
     }
 
     /// Ends the stream with `error`, releasing every batch still held for it.
@@ -689,8 +692,9 @@ pub fn execute_to_output(
 ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), ExecError> {
     ctx.check_cancelled()?;
     let started = ProfileStart::now();
-    let _query = crate::pool::MorselThreadPool::enter_query(&ctx.config.tenant);
-    let _deadline = ctx.config.query_deadline.enter();
+    let host = ctx.resolve_or_build_host();
+    let _query = crate::pool::MorselThreadPool::enter_query_for_host(&host, &ctx.config.tenant);
+    let _deadline = ctx.config.query_deadline.enter_for_host(host);
     let pool = MemoryPool::for_execution(ctx.memory_pool.as_ref(), ctx.config.memory_limit_bytes);
     let cache = CteResults::default();
     let mut flow = crate::engine::LocalFlowScope::start(plan, ctx, &pool, false);
@@ -745,7 +749,7 @@ fn inline_root(mut plan: &PhysicalPlan) -> bool {
 struct StreamGuard {
     parent_cancelled: Option<Arc<AtomicBool>>,
     deadline: QueryDeadline,
-    global: Arc<GlobalContext>,
+    global: Option<Arc<GlobalContext>>,
 }
 
 /// Query-scoped resources captured before an owned plan and catalog enter a local result stream.
@@ -768,7 +772,8 @@ impl LocalStreamContext {
         work: impl FnOnce(&ExecutionContext<'_>) -> exn::Result<T, ExecError>,
     ) -> exn::Result<T, ExecError> {
         let _global = self.global.enter();
-        let _query = crate::pool::MorselThreadPool::enter_query(&self.config.tenant);
+        let _query =
+            crate::pool::MorselThreadPool::enter_query_for_host(&self.global, &self.config.tenant);
         // The captured deadline already includes the one active at capture. An inline
         // pull may run under another query's deadline or clock, so it is not merged.
         let _deadline = self
@@ -861,7 +866,17 @@ impl LocalStreamContext {
         context: &ExecutionContext<'_>,
         host: Arc<GlobalContext>,
     ) -> exn::Result<Self, ExecError> {
+        Self::capture_with_host(context, host)
+    }
+
+    fn capture_with_host(
+        context: &ExecutionContext<'_>,
+        host: Arc<GlobalContext>,
+    ) -> exn::Result<Self, ExecError> {
         let mut config = context.config.clone();
+        if config.host.is_none() {
+            config.host = Some(Arc::clone(&host));
+        }
         // The stream runs on other threads and after this call returns, so it keeps the
         // tighter of the configured deadline and the one active here.
         config.query_deadline = config.query_deadline.earliest(QueryDeadline::current());
@@ -885,8 +900,7 @@ impl LocalStreamContext {
 
     /// Capture cancellation, budgets, runtimes and tenant scopes without retaining catalog borrows.
     pub fn capture(context: &ExecutionContext<'_>) -> exn::Result<Self, ExecError> {
-        let host = MemoryPool::resolve_host(context.memory_pool.as_ref());
-        Self::capture_for_host(context, host)
+        Self::capture_with_host(context, context.resolve_or_build_host())
     }
 
     /// Transfer a bound physical plan and its catalog snapshot into the stream.
@@ -900,15 +914,13 @@ impl LocalStreamContext {
         let guard = StreamGuard {
             parent_cancelled: self.parent_cancelled.clone(),
             deadline: self.config.query_deadline,
-            global: Arc::clone(&self.global),
+            global: Some(Arc::clone(&self.global)),
         };
         let simulated = self.global.simulation().is_some();
-        let flow_enabled = {
-            let _global = self.global.enter();
-            crate::engine::flow_sampling_enabled()
-        };
+        let flow_enabled = crate::flow::resolve_config_for_host(&self.global).is_some();
         if flow_enabled {
             self.config.scan_byte_budget = crate::engine::ensure_tracked_flow_budget(
+                Some(&self.global),
                 &self.config.scan_byte_budget,
                 self.config.num_drivers,
             );

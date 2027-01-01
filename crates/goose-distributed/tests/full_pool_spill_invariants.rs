@@ -933,6 +933,7 @@ fn run_shuffle_partition_store_seed(seed: u64, rng: &mut SplitMix64, stats: &mut
         .simulation(goose_ir::runtime::SimRuntime::new(sim_cfg))
         .build();
     let _entered = ctx.enter();
+    let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&ctx));
 
     let pool = MemoryPool::new(limit);
     let rcfg = ShuffleReservoirConfig::with_limits(limit, u64::MAX, 1, 1);
@@ -2553,6 +2554,7 @@ fn run_operator_fuzz_seed(seed: u64, stats: &mut F4Stats) {
             .simulation(goose_ir::runtime::SimRuntime::new(sim_cfg))
             .build();
         let _entered = gctx.enter();
+        let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&gctx));
 
         let mut exec_ctx = ExecutionContext::local(&adv_cfg, &adv_catalog)
             .with_memory_pool(Arc::clone(&pool))
@@ -2777,6 +2779,7 @@ fn consume_once_fetch_failure_preserves_chunks_for_retry() {
                 ))
                 .build();
             let _entered = sim.enter();
+            let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&sim));
             let err = if use_local_fetch {
                 store.fetch_local(req).unwrap_err()
             } else {

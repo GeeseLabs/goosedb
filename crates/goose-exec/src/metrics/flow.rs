@@ -81,8 +81,7 @@ impl goose_ir::runtime::Service for FlowSink {
 /// Gates decoded-byte accounting on sampling in the active instance.
 #[inline]
 pub fn is_active() -> bool {
-    let host = crate::pool::active_driver_host();
-    is_active_for_host(&host)
+    crate::pool::try_active_driver_host().is_some_and(|host| is_active_for_host(&host))
 }
 
 #[inline]
@@ -130,8 +129,9 @@ pub enum FlowSampleConfigResolution {
 /// [`FlowSampleConfigResolution::Invalid`] when `GOOSE_FLOW_SAMPLE_MS` is malformed or missing
 /// `GOOSE_FLOW_SAMPLE_OUT`.
 pub fn resolve_config_checked() -> FlowSampleConfigResolution {
-    let host = crate::pool::active_driver_host();
-    resolve_config_checked_for_host(&host)
+    crate::pool::try_active_driver_host().map_or(FlowSampleConfigResolution::Disabled, |host| {
+        resolve_config_checked_for_host(&host)
+    })
 }
 
 pub fn resolve_config_checked_for_host(host: &GlobalContext) -> FlowSampleConfigResolution {
@@ -733,7 +733,7 @@ impl FlowSampler {
         let host = pool
             .host()
             .cloned()
-            .unwrap_or_else(crate::pool::active_driver_host);
+            .or_else(crate::pool::try_active_driver_host)?;
         Self::start_local_for_host(host, plan, pool, spill, budget, query_hash, build_commit)
     }
 
@@ -766,13 +766,8 @@ impl FlowSampler {
         query_hash: Option<&str>,
         build_commit: Option<&str>,
     ) -> Option<Self> {
-        Self::start_distributed_for_host(
-            crate::pool::active_driver_host(),
-            plan,
-            workers,
-            query_hash,
-            build_commit,
-        )
+        let host = crate::pool::try_active_driver_host()?;
+        Self::start_distributed_for_host(host, plan, workers, query_hash, build_commit)
     }
 
     pub fn start_distributed_for_host(

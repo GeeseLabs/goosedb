@@ -279,22 +279,27 @@ impl Coordinator {
             let workers =
                 host.extension_or_init(|ctx| ResultWorkers::new(ctx.available_parallelism()));
             let producer = workers
-                .start(goose_exec::global::with_current(move || {
-                    let _deadline = deadline.enter();
-                    let _budget = budget.enter();
-                    let options = crate::cluster::coordinator::ExecuteOptions {
-                        output: Some(&output),
-                        cancel: parent,
-                        ..Default::default()
-                    };
-                    match coordinator.execute_plan_with_options(&plan, &config, &catalog, options) {
-                        Ok((_, profile)) => Some(Box::new(profile)),
-                        Err(error) => {
-                            let _ = sender.send(Err(error));
-                            None
+                .start(goose_exec::global::with_host(
+                    Arc::clone(&host),
+                    move || {
+                        let _deadline = deadline.enter();
+                        let _budget = budget.enter();
+                        let options = crate::cluster::coordinator::ExecuteOptions {
+                            output: Some(&output),
+                            cancel: parent,
+                            ..Default::default()
+                        };
+                        match coordinator
+                            .execute_plan_with_options(&plan, &config, &catalog, options)
+                        {
+                            Ok((_, profile)) => Some(Box::new(profile)),
+                            Err(error) => {
+                                let _ = sender.send(Err(error));
+                                None
+                            }
                         }
-                    }
-                }))
+                    },
+                ))
                 .map_err(|e| ExecError::internal(format!("Could not start result stream: {e}")))?;
             return Ok(PagedQueryResult {
                 inner: PagedResultInner::InProcess {

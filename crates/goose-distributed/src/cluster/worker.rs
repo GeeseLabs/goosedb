@@ -52,7 +52,7 @@ use crate::transport::RpcAuthToken;
 use crate::transport::TunnelSender;
 use crate::transport::data_server::DataFetchServer;
 use crate::transport::send_scan_charge_with_auth;
-use crate::transport::start_stage_listener_with_data;
+use crate::transport::start_stage_listener_with_data_for_host;
 use crate::transport::tunnel::PendingCall;
 
 /// Multi-threaded Worker node executing physical stages over direct TCP and/or an outbound
@@ -330,7 +330,12 @@ impl WorkerNode {
     }
 
     pub fn start(bind_addr: &str, config: ExecutionConfig) -> exn::Result<Self, DistributedError> {
-        Self::start_for_host(goose_exec::pool::active_driver_host(), bind_addr, config)
+        let host = config
+            .host
+            .clone()
+            .or_else(goose_exec::pool::try_active_driver_host)
+            .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build());
+        Self::start_for_host(host, bind_addr, config)
     }
 
     pub fn start_for_host(
@@ -346,12 +351,12 @@ impl WorkerNode {
         config: ExecutionConfig,
         storage: Arc<dyn WorkerStorageProvider>,
     ) -> exn::Result<Self, DistributedError> {
-        Self::start_with_storage_for_host(
-            goose_exec::pool::active_driver_host(),
-            bind_addr,
-            config,
-            storage,
-        )
+        let host = config
+            .host
+            .clone()
+            .or_else(goose_exec::pool::try_active_driver_host)
+            .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build());
+        Self::start_with_storage_for_host(host, bind_addr, config, storage)
     }
 
     pub fn start_with_storage_for_host(
@@ -369,13 +374,12 @@ impl WorkerNode {
         storage: Arc<dyn WorkerStorageProvider>,
         auth: Option<RpcAuthToken>,
     ) -> exn::Result<Self, DistributedError> {
-        Self::start_with_storage_and_token_for_host(
-            goose_exec::pool::active_driver_host(),
-            bind_addr,
-            config,
-            storage,
-            auth,
-        )
+        let host = config
+            .host
+            .clone()
+            .or_else(goose_exec::pool::try_active_driver_host)
+            .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build());
+        Self::start_with_storage_and_token_for_host(host, bind_addr, config, storage, auth)
     }
 
     pub fn start_with_storage_and_token_for_host(
@@ -395,13 +399,13 @@ impl WorkerNode {
         auth: Option<RpcAuthToken>,
         observer: Option<FragmentObserver>,
     ) -> exn::Result<Self, DistributedError> {
+        let host = config
+            .host
+            .clone()
+            .or_else(goose_exec::pool::try_active_driver_host)
+            .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build());
         Self::start_with_optional_observer_for_host(
-            goose_exec::pool::active_driver_host(),
-            bind_addr,
-            config,
-            storage,
-            auth,
-            observer,
+            host, bind_addr, config, storage, auth, observer,
         )
     }
 
@@ -423,13 +427,12 @@ impl WorkerNode {
         auth: Option<RpcAuthToken>,
         observer: Option<FragmentObserver>,
     ) -> exn::Result<Self, DistributedError> {
-        Self::start_tunnel_only_for_host(
-            goose_exec::pool::active_driver_host(),
-            config,
-            storage,
-            auth,
-            observer,
-        )
+        let host = config
+            .host
+            .clone()
+            .or_else(goose_exec::pool::try_active_driver_host)
+            .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build());
+        Self::start_tunnel_only_for_host(host, config, storage, auth, observer)
     }
 
     /// Starts a tunnel-only worker bound to an explicit [`goose_ir::GlobalContext`].
@@ -465,7 +468,7 @@ impl WorkerNode {
             .memory_limit_bytes
             .map_or(usize::MAX, |limit| (limit / 2).max(1));
         let is_default_inbox = config.worker_inbox_limit_bytes
-            == goose_exec::config::default_worker_inbox_limit_bytes()
+            == goose_exec::config::default_worker_inbox_limit_bytes_for_host(&host)
             || config.worker_inbox_limit_bytes
                 == goose_exec::config::DEFAULT_WORKER_INBOX_LIMIT_BYTES;
         let shuffle_limit = if is_default_inbox {
@@ -500,7 +503,11 @@ impl WorkerNode {
             scan_credits: Mutex::default(),
             observer,
             local_addr,
-            partition_store: ShufflePartitionStore::new(shuffle_pool, config.shuffle_force_spill),
+            partition_store: ShufflePartitionStore::new_for_host(
+                Arc::clone(&host),
+                shuffle_pool,
+                config.shuffle_force_spill,
+            ),
             slots: Arc::new(WorkerSlots::for_host(
                 Arc::clone(&host),
                 worker_capacity_for_host(&host, config.num_drivers, config.memory_limit_bytes),
@@ -525,7 +532,8 @@ impl WorkerNode {
             Some((listener, _)) => {
                 let st = Arc::clone(&state);
                 let sh = Arc::clone(&shutdown);
-                let listener = start_stage_listener_with_data(
+                let listener = start_stage_listener_with_data_for_host(
+                    Some(Arc::clone(&state.host)),
                     listener,
                     Arc::clone(&shutdown),
                     false,
@@ -551,6 +559,11 @@ impl WorkerNode {
             shutdown,
             listener,
         })
+    }
+
+    /// Returns this worker's host runtime context.
+    pub fn host(&self) -> &Arc<goose_ir::GlobalContext> {
+        &self.state.host
     }
 
     /// Returns this worker's unified pull-based shuffle partition store.

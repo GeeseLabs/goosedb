@@ -110,7 +110,7 @@ impl HashAggExec {
         ctx: &ExecutionContext<'_>,
     ) -> exn::Result<Vec<RowVector>, ExecError> {
         let drivers = inputs.len();
-        let host = MemoryPool::resolve_host(ctx.memory_pool.as_ref());
+        let host = ctx.host();
         let plan = FusedAggPlan::try_compile(self, &inputs[0].schema, &mut Vec::new(), 0, host)
             .expect("fusible aggregate");
         let spill = ctx.spill_runtime.as_ref().map(|runtime| {
@@ -304,13 +304,13 @@ fn merge_grouped_partitions<K: PackedKey>(
     // Size buckets exactly, even under skew. The reservation covers one gid per group.
     let mut bucket_res = MemoryReservation::new(ctx.memory_pool.clone(), "FusedPrimitivesBuckets");
     bucket_res.try_resize(total_groups.saturating_mul(size_of::<u32>()))?;
-    let per_src_buckets = MorselThreadPool::global()
+    let per_src_buckets = MorselThreadPool::current()
         .map(tables.len(), num_drivers, |i| {
             group_buckets(&tables[i].0, num_parts, ctx)
         })
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
-    let part_batches = MorselThreadPool::global().map(
+    let part_batches = MorselThreadPool::current().map(
         num_parts,
         num_drivers,
         |p| -> exn::Result<Vec<RowVector>, ExecError> {
@@ -532,7 +532,7 @@ pub(crate) fn finalize_aggregate(
         return finalize_standard_grouping_states(exec, spill_coord, pairs, nonowner_global, ctx);
     }
 
-    let t0_ns = plan.host.monotonic_ns();
+    let t0_ns = crate::pool::monotonic_ns(plan.host.as_deref());
     let drivers = outcomes.into_iter().filter_map(|outcome| match outcome {
         AggregateOutcome::Primitive(mode, charge) => Some((mode, charge)),
         AggregateOutcome::Evicted | AggregateOutcome::Ordinary(..) => None,
@@ -565,7 +565,7 @@ pub(crate) fn finalize_aggregate(
     };
 
     exec.metrics
-        .add_wall_ns(plan.host.monotonic_ns().saturating_sub(t0_ns));
+        .add_wall_ns(crate::pool::monotonic_ns(plan.host.as_deref()).saturating_sub(t0_ns));
 
     // All driver tables are gone. Charge the single completed stream as
     // a blocking boundary with headroom for downstream operators.

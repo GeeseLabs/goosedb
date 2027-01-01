@@ -1168,7 +1168,7 @@ fn subquery_grace_spill_left_mark_left_mark_in_and_single_full_semantics() {
     };
     let params = GraceJoinParams {
         plan: &source,
-        host: goose_ir::GlobalContext::current(),
+        host: Some(goose_ir::GlobalContext::current()),
         batch_size: 64,
         drivers: 1,
         memory_pool: Some(Arc::clone(&chunk_pool)),
@@ -1281,7 +1281,7 @@ fn level2_uniform_repartition_runs_in_memory_hash_join_not_chunked_fallback() {
     let host = goose_ir::GlobalContext::current();
     let params = GraceJoinParams {
         plan: &source,
-        host: Arc::clone(&host),
+        host: Some(Arc::clone(&host)),
         batch_size: 256,
         drivers: 1,
         memory_pool: Some(Arc::clone(&pool)),

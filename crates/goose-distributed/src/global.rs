@@ -104,7 +104,9 @@ pub struct DistributedGlobalContext {
 
 impl Default for DistributedGlobalContext {
     fn default() -> Self {
-        Self::for_host(&goose_exec::pool::active_driver_host())
+        let host = goose_exec::pool::try_active_driver_host()
+            .unwrap_or_else(|| GlobalContext::builder_from_host().build());
+        Self::for_host(&host)
     }
 }
 
@@ -124,10 +126,6 @@ impl DistributedGlobalContext {
 
     pub fn of(host: &GlobalContext) -> Arc<Self> {
         host.service_or_init(Self::for_host)
-    }
-
-    pub fn current() -> Arc<Self> {
-        Self::of(&goose_exec::pool::active_driver_host())
     }
 
     /// Uses a separate TCP connection pool for this context.
@@ -163,7 +161,8 @@ impl DistributedGlobalContext {
 
     /// Defers remote shuffle job cleanup when immediate deletion fails (for example on S3 `503`).
     pub fn defer_shuffle_cleanup(&self, store: Arc<dyn goose_vector::ShuffleStore>, job_id: u64) {
-        self.defer_shuffle_cleanup_for_host(&goose_exec::pool::active_driver_host(), store, job_id);
+        let host = goose_exec::pool::try_active_driver_host();
+        self.defer_shuffle_cleanup_inner(host.as_deref(), store, job_id);
     }
 
     /// Defers remote shuffle job cleanup using `host`'s monotonic clock.
@@ -173,7 +172,19 @@ impl DistributedGlobalContext {
         store: Arc<dyn goose_vector::ShuffleStore>,
         job_id: u64,
     ) {
-        let now = host.monotonic_ns();
+        self.defer_shuffle_cleanup_inner(Some(host), store, job_id);
+    }
+
+    fn defer_shuffle_cleanup_inner(
+        &self,
+        host: Option<&GlobalContext>,
+        store: Arc<dyn goose_vector::ShuffleStore>,
+        job_id: u64,
+    ) {
+        let now = host.map_or_else(
+            GlobalContext::host_monotonic_ns,
+            GlobalContext::monotonic_ns,
+        );
         let mut q = self.pending_shuffle_cleanups.lock();
         if !q
             .iter()
@@ -209,7 +220,7 @@ impl DistributedGlobalContext {
     /// Idempotently retries all deferred remote shuffle job cleanups using `host`'s monotonic
     /// clock.
     pub fn reconcile_shuffle_cleanup_for_host(&self, host: &GlobalContext) -> usize {
-        self.reconcile_shuffle_cleanup_inner(host, false)
+        self.reconcile_shuffle_cleanup_inner(Some(host), false)
     }
 
     /// Idempotently retries deferred remote shuffle job cleanups whose exponential backoff has
@@ -222,17 +233,17 @@ impl DistributedGlobalContext {
     /// Idempotently retries due deferred remote shuffle job cleanups using `host`'s monotonic
     /// clock.
     pub fn reconcile_shuffle_cleanup_due_for_host(&self, host: &GlobalContext) -> usize {
-        self.reconcile_shuffle_cleanup_inner(host, true)
+        self.reconcile_shuffle_cleanup_inner(Some(host), true)
     }
 
     fn reconcile_shuffle_cleanup_with_current(&self, respect_backoff: bool) -> usize {
-        let host = goose_exec::pool::active_driver_host();
-        self.reconcile_shuffle_cleanup_inner(&host, respect_backoff)
+        let host = goose_exec::pool::try_active_driver_host();
+        self.reconcile_shuffle_cleanup_inner(host.as_deref(), respect_backoff)
     }
 
     fn reconcile_shuffle_cleanup_inner(
         &self,
-        host: &GlobalContext,
+        host: Option<&GlobalContext>,
         respect_backoff: bool,
     ) -> usize {
         if self
@@ -250,7 +261,10 @@ impl DistributedGlobalContext {
         }
         let _flight = SingleFlightGuard(&self.reconcile_shuffle_in_flight);
 
-        let now = host.monotonic_ns();
+        let now = host.map_or_else(
+            GlobalContext::host_monotonic_ns,
+            GlobalContext::monotonic_ns,
+        );
         let mut due = Vec::new();
         {
             let mut q = self.pending_shuffle_cleanups.lock();
@@ -282,7 +296,10 @@ impl DistributedGlobalContext {
                     .fetch_add(1, Ordering::Relaxed);
             } else {
                 item.attempts = item.attempts.saturating_add(1);
-                let retry_now = host.monotonic_ns();
+                let retry_now = host.map_or_else(
+                    GlobalContext::host_monotonic_ns,
+                    GlobalContext::monotonic_ns,
+                );
                 let expired = item.attempts >= MAX_SHUFFLE_CLEANUP_ATTEMPTS
                     || retry_now.saturating_sub(item.enqueued_ns) >= MAX_SHUFFLE_CLEANUP_TTL_NS;
                 if !expired {
@@ -320,15 +337,20 @@ impl DistributedGlobalContext {
     }
 
     /// Runs a background maintenance closure (such as deferred spill/shuffle cleanup
-    /// reconciliation) off the caller's async runtime threads on the shared shuffle drain pool.
-    pub fn spawn_background_reconcile(&self, work: impl FnOnce() + Send + 'static) {
+    /// reconciliation) off the caller's async runtime threads on the shared shuffle drain pool,
+    /// explicitly bound to `host`.
+    pub fn spawn_background_reconcile_for_host(
+        &self,
+        host: Arc<GlobalContext>,
+        work: impl FnOnce() + Send + 'static,
+    ) {
         let task: PullPrefetchTask = Box::new(move |execute: bool| {
             if !execute {
                 return;
             }
             work();
         });
-        let _ = self.shuffle_drain_pool().push(task);
+        let _ = self.shuffle_drain_pool().push_for_host(host, task);
     }
 
     pub fn receive_pool(&self) -> Arc<MemoryPool> {

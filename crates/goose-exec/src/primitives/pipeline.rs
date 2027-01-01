@@ -117,7 +117,7 @@ pub struct FusedAggPlan {
     pub(super) agg_specs: Arc<Vec<AggSpec>>,
     pub agg_arg_regs: Vec<Option<Reg>>,
     acc_bytes_per_group: usize,
-    pub(crate) host: Arc<goose_ir::GlobalContext>,
+    pub(crate) host: Option<Arc<goose_ir::GlobalContext>>,
     tail_steps: Vec<StreamStep>,
 }
 
@@ -161,7 +161,7 @@ impl FusedAggPlan {
         tail_input_schema: &Schema,
         steps: &mut Vec<StreamStep>,
         tail_start: usize,
-        host: Arc<goose_ir::GlobalContext>,
+        host: Option<Arc<goose_ir::GlobalContext>>,
     ) -> Option<Arc<Self>> {
         let schema_matches = match agg_exec.mode {
             HashAggMode::Single => {
@@ -844,7 +844,7 @@ impl AggregateDriver {
         if batch.active_rows() == 0 || matches!(self.state, DriverStateKind::Ordinary(_)) {
             return Ok(None);
         }
-        let start = plan.host.monotonic_ns();
+        let start = crate::pool::monotonic_ns(plan.host.as_deref());
         Ok(
             HostBatchView::from_row_vector_for_program(batch, &plan.program)
                 .map(|view| (view, start)),
@@ -868,7 +868,6 @@ impl AggregateDriver {
             return self.ingest_fallback(batch, flow_bytes, check).map(|_| ());
         };
         let flow_active = crate::flow::is_active();
-        let global = &plan.host;
         let mut inner = self.state.active();
 
         let cols = view.cols_slice();
@@ -1161,7 +1160,7 @@ impl AggregateDriver {
         };
         self.exec
             .metrics
-            .add_wall_ns(global.monotonic_ns().saturating_sub(t0_ns));
+            .add_wall_ns(crate::pool::monotonic_ns(plan.host.as_deref()).saturating_sub(t0_ns));
 
         let mut filter_outputs = counts.into_outputs(surviving_rows);
         // A suffix can stop at any filter. Its ordinary operators already

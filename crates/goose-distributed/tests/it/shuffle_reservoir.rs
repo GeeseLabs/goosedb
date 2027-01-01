@@ -98,21 +98,27 @@ fn instances_share_runtime_pools_and_keep_separate_accounting() {
     let host = root();
     let _entered = host.enter();
     let io = IoGlobalContext::of(&host);
-    let exec = ExecGlobalContext::current();
-    let dist = DistributedGlobalContext::current();
+    let exec = ExecGlobalContext::of(&host);
+    let dist = DistributedGlobalContext::of(&host);
     let runtime = io_runtime();
-    let pool = MorselThreadPool::global();
+    let pool = MorselThreadPool::for_host(&host);
     for (child, shared) in [(host.fork_instance(), true), (root(), false)] {
         let _child = child.enter();
-        assert_eq!(Arc::ptr_eq(&pool, &MorselThreadPool::global()), shared);
+        assert_eq!(
+            Arc::ptr_eq(&pool, &MorselThreadPool::for_host(&child)),
+            shared
+        );
         assert_eq!(Arc::ptr_eq(&runtime, &io_runtime()), shared);
         assert!(!Arc::ptr_eq(&io, &IoGlobalContext::of(&child)));
-        assert!(!Arc::ptr_eq(&exec, &ExecGlobalContext::current()));
-        assert!(!Arc::ptr_eq(&dist, &DistributedGlobalContext::current()));
+        assert!(!Arc::ptr_eq(&exec, &ExecGlobalContext::of(&child)));
+        assert!(!Arc::ptr_eq(&dist, &DistributedGlobalContext::of(&child)));
         let (tx, rx) = std::sync::mpsc::channel();
-        DistributedGlobalContext::current().spawn_background_reconcile(move || {
-            tx.send(GlobalContext::current()).unwrap();
-        });
+        DistributedGlobalContext::of(&child).spawn_background_reconcile_for_host(
+            Arc::clone(&child),
+            move || {
+                tx.send(GlobalContext::current()).unwrap();
+            },
+        );
         let observed = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(Arc::ptr_eq(&child, &observed));
     }
@@ -647,7 +653,7 @@ fn hybrid_partition_store_enospc_s3_overflow_and_skew_slice_exact_parity() {
     store.clear_job(job_id);
     s3_store.cleanup_job(job_id).unwrap();
     assert_eq!(s3_store.object_count(), 0);
-    let snap = DistributedGlobalContext::current().shuffle_reservoir_snapshot();
+    let snap = DistributedGlobalContext::of(store.host()).shuffle_reservoir_snapshot();
     assert_eq!(snap.inflight_local_slots, 0);
     assert_eq!(snap.inflight_s3_slots, 0);
 }
@@ -1047,13 +1053,18 @@ fn g4_deferred_cleanup_on_s3_503_reconciles_to_zero_and_range_order_auto_parity(
     obj_cfg.shuffle_mode = ShuffleMode::ObjectStore;
     obj_cfg.shuffle_uri = Some("s3://mock-bucket/shuffle".to_owned());
     obj_cfg.stage_execution_mode = StageExecutionMode::Batch;
-    let coord = Coordinator::with_sink_runtime(storage.clone() as Arc<dyn SinkRuntime>);
+    let host = GlobalContext::isolated().build();
+    let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&host));
+    let coord = Coordinator::with_sink_runtime_for_host(
+        Arc::clone(&host),
+        storage.clone() as Arc<dyn SinkRuntime>,
+    );
     let (obj_batches, _) = coord.execute_plan(&plan, &obj_cfg, &catalog).unwrap();
     assert_eq!(collect_i64_pairs(&obj_batches), expected);
 
     // First cleanup failed with 503 -> must be queued in PendingGC (`pending_shuffle_cleanups >=
     // 1`).
-    let exec_ctx = DistributedGlobalContext::current();
+    let exec_ctx = DistributedGlobalContext::of(&host);
     assert!(
         exec_ctx.pending_shuffle_cleanups() >= 1,
         "failed S3 cleanup must enqueue into background reconcile_cleanup"
@@ -1124,7 +1135,9 @@ fn g4_coalesce_shuffle_segments_retries_single_group_on_transient_503() {
     let (expected_batches, _) = Coordinator::execute(&plan, &local_cfg, &catalog).unwrap();
     let expected = collect_i64_pairs(&expected_batches);
 
-    let before_retries = DistributedGlobalContext::current()
+    let host = GlobalContext::isolated().build();
+    let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&host));
+    let before_retries = DistributedGlobalContext::of(&host)
         .shuffle_reservoir_snapshot()
         .coalesce_retries_total;
     let mut cfg = ExecutionConfig::default().with_execution_mode(ExecutionMode::DistributedTcp {
@@ -1137,11 +1150,12 @@ fn g4_coalesce_shuffle_segments_retries_single_group_on_transient_503() {
     cfg.object_store_coalesce_min_producers = 4;
     cfg.object_store_coalesce_max_cell_bytes = u64::MAX;
 
-    let coord = Coordinator::with_sink_runtime(storage as Arc<dyn SinkRuntime>);
+    let coord =
+        Coordinator::with_sink_runtime_for_host(Arc::clone(&host), storage as Arc<dyn SinkRuntime>);
     let (actual_batches, _) = coord.execute_plan(&plan, &cfg, &catalog).unwrap();
     assert_eq!(collect_i64_pairs(&actual_batches), expected);
 
-    let after_retries = DistributedGlobalContext::current()
+    let after_retries = DistributedGlobalContext::of(&host)
         .shuffle_reservoir_snapshot()
         .coalesce_retries_total;
     assert!(
@@ -1484,7 +1498,7 @@ fn hot_local_admits_up_to_65pct_high_watermark_and_respects_45pct_drain_hysteres
     assert!(table.partition_bytes[1] > 0);
     store.clear_job(job_id);
     assert_eq!(pool.reserved_bytes(), 0);
-    let snap = DistributedGlobalContext::current().shuffle_reservoir_snapshot();
+    let snap = DistributedGlobalContext::of(store.host()).shuffle_reservoir_snapshot();
     assert_eq!(snap.inflight_local_slots, 0);
     assert_eq!(snap.inflight_s3_slots, 0);
 }

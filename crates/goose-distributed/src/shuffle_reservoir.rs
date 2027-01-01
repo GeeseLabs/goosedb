@@ -67,7 +67,8 @@ impl ShuffleReservoirConfig {
     /// worker's shuffle pool limit, effective host/cgroup CPU cores, and memory envelope.
     #[cfg(feature = "test-utils")]
     pub fn for_host(pool_limit_bytes: usize) -> Self {
-        let host = goose_exec::pool::active_driver_host();
+        let host = goose_exec::pool::try_active_driver_host()
+            .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build());
         Self::for_host_context(&host, pool_limit_bytes)
     }
 

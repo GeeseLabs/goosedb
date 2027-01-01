@@ -280,7 +280,7 @@ pub(crate) fn encode_flat_utf8_parallel(
     // all-short-inline columns bail out immediately with zero allocation.
     let found_out_of_line = AtomicBool::new(false);
     let width_flags: Vec<(bool, bool)> =
-        crate::pool::MorselThreadPool::global().map(num_chunks, num_chunks, |c| {
+        crate::pool::MorselThreadPool::current().map(num_chunks, num_chunks, |c| {
             let start = c * chunk_size;
             let end = (start + chunk_size).min(row_count);
             if start >= end {
@@ -320,7 +320,7 @@ pub(crate) fn encode_flat_utf8_parallel(
 
     let aborted = AtomicBool::new(false);
     let chunks: Vec<Option<ChunkDict<'_>>> =
-        crate::pool::MorselThreadPool::global().map(num_chunks, num_chunks, |c| {
+        crate::pool::MorselThreadPool::current().map(num_chunks, num_chunks, |c| {
             let start = c * chunk_size;
             let end = (start + chunk_size).min(row_count);
             if start >= end {
@@ -395,7 +395,7 @@ pub(crate) fn encode_flat_utf8_parallel(
         let out_bytes = row_count.checked_mul(size_of::<T>())?;
         reservation.try_grow(out_bytes).ok()?;
         let mapped: Vec<Vec<T>> =
-            crate::pool::MorselThreadPool::global().map(active_chunks, active_chunks, |c| {
+            crate::pool::MorselThreadPool::current().map(active_chunks, active_chunks, |c| {
                 let src = &ready_chunks[c].codes;
                 let remap = &remaps[c];
                 let mut out = Vec::with_capacity(src.len());

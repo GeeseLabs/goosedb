@@ -310,7 +310,7 @@ fn apply_post_filter(
                 }
                 chunks.push(parking_lot::Mutex::new(piece));
             }
-            let filtered = MorselThreadPool::global().map(chunks.len(), eff, |ci| {
+            let filtered = MorselThreadPool::current().map(chunks.len(), eff, |ci| {
                 let piece = std::mem::take(&mut *chunks[ci].lock());
                 let mut out = Vec::with_capacity(piece.len());
                 for batch in piece {
@@ -550,7 +550,7 @@ fn execute_charged(
         .collect();
     let deferred = limit.is_some() && indices.len() < input.len();
     let workers = config.num_drivers.max(1);
-    let pool = MorselThreadPool::global();
+    let pool = MorselThreadPool::current();
     let input_schema = Arc::new(input.clone());
     let batch = {
         let src = prefiltered
@@ -804,7 +804,9 @@ fn execute_charged(
             });
             reservation.try_grow(new_bytes)
         };
-        let parallel = (workers > 1).then_some((pool.as_ref(), workers));
+        let parallel = (workers > 1)
+            .then(|| pool.as_pool().map(|p| (p, workers)))
+            .flatten();
         programs.evaluate(first, parallel, evaluate_key, &mut charge_vector)?
     };
     let eval_filter_chunked_bounded = |pred: &Expr,

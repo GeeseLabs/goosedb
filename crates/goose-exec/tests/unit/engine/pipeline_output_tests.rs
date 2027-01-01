@@ -145,6 +145,7 @@ fn simulated_single_lane_output_suspends_on_credit_instead_of_waiting() {
         .parallelism(2)
         .build();
     let _entered = context.enter();
+    let _driver = goose_exec::pool::enter_driver_host(Arc::clone(&context));
     let credit = Arc::new(Credit::default());
     let units = 6;
     runtime.schedule_at(MS, SimEvent::new(EventKind::Workload, "consumer", 0), {

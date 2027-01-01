@@ -203,7 +203,7 @@ impl HashJoinTable {
             join_type,
             right_output_indices,
             metrics,
-            MorselThreadPool::global().num_workers(),
+            MorselThreadPool::current().num_workers(),
         )
     }
 
@@ -251,7 +251,9 @@ impl HashJoinTable {
             null_equals_null,
             fast_paths,
         } = spec;
-        let drivers = drivers.max(1).min(MorselThreadPool::global().num_workers());
+        let drivers = drivers
+            .max(1)
+            .min(MorselThreadPool::current().num_workers());
         let t0 = Instant::now();
         if join_type.appends_subquery_value() {
             return Err(exn::Exn::new(ExecError::internal(
@@ -259,8 +261,8 @@ impl HashJoinTable {
             )));
         }
         let host = MemoryPool::resolve_host(memory_pool.as_ref());
-        let rf_memory_budget = rf_memory_budget_for_host(memory_pool.as_ref(), &host);
-        let max_direct_bytes = direct_memory_budget_for_host(memory_pool.as_ref(), &host);
+        let rf_memory_budget = rf_memory_budget_for_host(memory_pool.as_ref(), host.as_deref());
+        let max_direct_bytes = direct_memory_budget_for_host(memory_pool.as_ref(), host.as_deref());
         let flow_build_bytes = if crate::flow::is_active() {
             batches
                 .iter()
@@ -282,7 +284,7 @@ impl HashJoinTable {
                     build_key_expr: &build_key_exprs[0],
                     join_type,
                     null_eq: null_equals_null.first().copied().unwrap_or(false),
-                    host: &host,
+                    host: host.as_ref(),
                 },
                 ExistenceBitsetBudgets {
                     drivers,
@@ -396,7 +398,7 @@ impl HashJoinTable {
                 let num_batches = non_empty.len();
                 if needs_keys && key_ordinals.iter().any(Option::is_none) {
                     let _keys_phase = goose_ir::timeline::phase("evaluate build keys");
-                    let pool = MorselThreadPool::global();
+                    let pool = MorselThreadPool::current();
                     let key_drivers = MorselThreadPool::effective_workers(n, 8, drivers);
                     let computed = key_ordinals
                         .iter()
@@ -589,7 +591,7 @@ impl HashJoinTable {
 
                 if needs_keys && key_ordinals.iter().any(Option::is_none) {
                     let _keys_phase = goose_ir::timeline::phase("evaluate build keys");
-                    let pool = MorselThreadPool::global();
+                    let pool = MorselThreadPool::current();
                     let key_drivers = MorselThreadPool::effective_workers(n, 8, drivers);
                     let computed = key_ordinals
                         .iter()
@@ -1261,7 +1263,7 @@ impl HashJoinTable {
             if bound_workers > 1 {
                 let chunk = n.div_ceil(bound_workers);
                 let tasks = n.div_ceil(chunk);
-                let parts = MorselThreadPool::global().map(tasks, bound_workers, |tid| {
+                let parts = MorselThreadPool::current().map(tasks, bound_workers, |tid| {
                     let start = tid * chunk;
                     let end = (start + chunk).min(n);
                     scan_bounds(start, end)

@@ -434,7 +434,9 @@ impl TunnelSession {
 
 /// Registers a coordinator-side worker control tunnel in the active host's RPC pool.
 pub fn register_worker_tunnel(addr: String, session: Arc<TunnelSession>) {
-    register_worker_tunnel_in(&goose_exec::pool::active_driver_host(), addr, session);
+    let host = goose_exec::pool::try_active_driver_host()
+        .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build());
+    register_worker_tunnel_in(&host, addr, session);
 }
 
 /// Registers a coordinator-side worker control tunnel in `host`'s RPC pool.
@@ -451,7 +453,9 @@ pub fn register_worker_tunnel_in(
 /// Unregisters a coordinator-side worker control tunnel if the registered session matches
 /// `session`.
 pub fn unregister_worker_tunnel(addr: &str, session: &Arc<TunnelSession>) {
-    unregister_worker_tunnel_in(&goose_exec::pool::active_driver_host(), addr, session);
+    let host = goose_exec::pool::try_active_driver_host()
+        .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build());
+    unregister_worker_tunnel_in(&host, addr, session);
 }
 
 /// Unregisters a coordinator-side worker control tunnel in `host`'s RPC pool if the registered
@@ -473,12 +477,9 @@ pub fn dispatch_coordinator_tunnel_request(
     call_id: u64,
     payload: &[u8],
 ) -> Vec<u8> {
-    dispatch_coordinator_tunnel_request_in(
-        &goose_exec::pool::active_driver_host(),
-        expected_worker_addr,
-        call_id,
-        payload,
-    )
+    let host = goose_exec::pool::try_active_driver_host()
+        .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build());
+    dispatch_coordinator_tunnel_request_in(&host, expected_worker_addr, call_id, payload)
 }
 
 /// Dispatches an inbound worker-initiated RPC using `host`'s RPC pool.

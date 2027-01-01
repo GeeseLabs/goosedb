@@ -175,8 +175,8 @@ impl AggSpillCoordinator {
         // on the first replay pass and execute across all driver threads in parallel, while
         // capping partition count by `spill_limit / 4` (at 16 KiB/writer) so tiny containers
         // never exhaust the dedicated `SpillWorkspace`.
-        let host = pool.and_then(|p| p.host()).unwrap_or(&exec.host);
-        let spill_limit_cap = container_spill_partition_cap(host);
+        let host = pool.and_then(|p| p.host()).or(exec.host.as_ref());
+        let spill_limit_cap = host.and_then(|h| container_spill_partition_cap(h));
         let desired_min_parts = match pool.filter(|p| p.is_bounded()) {
             Some(p) if p.limit_bytes() >= 64 << 20 => {
                 drivers.saturating_mul(8).clamp(32, 64).next_power_of_two()
@@ -233,7 +233,7 @@ impl AggSpillCoordinator {
         if stage.sealed_bytes() == 0 {
             return Ok(false);
         }
-        let t0 = self.exec.host.monotonic_ns();
+        let t0 = crate::pool::monotonic_ns(self.exec.host.as_deref());
         let mut hash_buf = Vec::new();
         stage.spill_sealed_partials(
             &self.exec.agg_specs,
@@ -244,7 +244,7 @@ impl AggSpillCoordinator {
         self.flush_staged()?;
         self.exec
             .metrics
-            .add_wall_ns(self.exec.host.monotonic_ns().saturating_sub(t0));
+            .add_wall_ns(crate::pool::monotonic_ns(self.exec.host.as_deref()).saturating_sub(t0));
         Ok(true)
     }
 
@@ -725,8 +725,8 @@ impl AggSpillCoordinator {
         let host = memory_pool
             .as_deref()
             .and_then(|p| p.host())
-            .unwrap_or(&self.exec.host);
-        if let Some(cap) = container_spill_partition_cap(host) {
+            .or(self.exec.host.as_ref());
+        if let Some(cap) = host.and_then(|h| container_spill_partition_cap(h)) {
             parts = parts.min(cap);
         }
         let mut sub_writers: Vec<_> = (0..parts)
@@ -914,7 +914,7 @@ impl DistinctAggregation<'_> {
         drivers: usize,
     ) -> exn::Result<Vec<RowVector>, ExecError> {
         let count = drivers.min(batches.len());
-        let work = crate::pool::MorselThreadPool::global().map(count, count, |i| {
+        let work = crate::pool::MorselThreadPool::current().map(count, count, |i| {
             let mut state = self.exec.new_spill_partition_state();
             let mut charge = MemoryReservation::new(self.resources.pool.clone(), "HashAggDistinct");
             for batch in &batches[i * batches.len() / count..(i + 1) * batches.len() / count] {
