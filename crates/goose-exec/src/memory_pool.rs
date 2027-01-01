@@ -262,7 +262,7 @@ impl MemoryPool {
         self.limit_bytes < usize::MAX
     }
 
-    fn host_budget(&self) -> Option<&goose_vector::ContainerMemory> {
+    pub(crate) fn host_budget(&self) -> Option<&goose_vector::ContainerMemory> {
         let mut root = self;
         while let Some(parent) = &root.parent {
             root = parent;

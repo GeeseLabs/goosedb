@@ -141,12 +141,21 @@ type EmitPartition<'a> = dyn FnMut(RowVector) -> exn::Result<(), ExecError> + 'a
 
 /// Upper bound on concurrent radix spill partitions so compact writer buffers (`16 KiB` each)
 /// stay within a quarter of the container's dedicated `SpillWorkspace`.
-fn container_spill_partition_cap(host: &goose_ir::GlobalContext) -> Option<usize> {
-    goose_vector::ContainerMemory::current_for_host(host).map(|budget| {
-        let max_writer_share = budget.spill_limit() / 4;
-        let raw = (max_writer_share / (16 << 10)).max(2);
-        (1usize << raw.ilog2()).clamp(2, 64)
-    })
+fn spill_partition_cap_from_budget(budget: &goose_vector::ContainerMemory) -> usize {
+    let max_writer_share = budget.spill_limit() / 4;
+    let raw = (max_writer_share / (16 << 10)).max(2);
+    (1usize << raw.ilog2()).clamp(2, 64)
+}
+
+fn container_spill_partition_cap(
+    pool: Option<&MemoryPool>,
+    host: Option<&goose_ir::GlobalContext>,
+) -> Option<usize> {
+    if let Some(budget) = pool.and_then(MemoryPool::host_budget) {
+        return Some(spill_partition_cap_from_budget(budget));
+    }
+    host.and_then(goose_vector::ContainerMemory::current_for_host)
+        .map(|budget| spill_partition_cap_from_budget(&budget))
 }
 
 /// Shared coordinator managing radix-partitioned spill files for a single `HashAggExec`.
@@ -176,7 +185,7 @@ impl AggSpillCoordinator {
         // capping partition count by `spill_limit / 4` (at 16 KiB/writer) so tiny containers
         // never exhaust the dedicated `SpillWorkspace`.
         let host = pool.and_then(|p| p.host()).or(exec.host.as_ref());
-        let spill_limit_cap = host.and_then(|h| container_spill_partition_cap(h));
+        let spill_limit_cap = container_spill_partition_cap(pool, host.map(Arc::as_ref));
         let desired_min_parts = match pool.filter(|p| p.is_bounded()) {
             Some(p) if p.limit_bytes() >= 64 << 20 => {
                 drivers.saturating_mul(8).clamp(32, 64).next_power_of_two()
@@ -726,7 +735,9 @@ impl AggSpillCoordinator {
             .as_deref()
             .and_then(|p| p.host())
             .or(self.exec.host.as_ref());
-        if let Some(cap) = host.and_then(|h| container_spill_partition_cap(h)) {
+        if let Some(cap) =
+            container_spill_partition_cap(memory_pool.as_deref(), host.map(Arc::as_ref))
+        {
             parts = parts.min(cap);
         }
         let mut sub_writers: Vec<_> = (0..parts)
