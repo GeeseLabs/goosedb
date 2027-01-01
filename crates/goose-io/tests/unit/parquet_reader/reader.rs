@@ -2813,7 +2813,9 @@ mod object_store_scan {
                     Arc::new(Int64Array::from_iter_values(
                         (0..ROWS).map(|row| (rg * ROWS + row) as i64),
                     )),
-                    Arc::new(StringArray::from_iter_values((0..ROWS).map(|_| "X"))),
+                    Arc::new(StringArray::from_iter_values(
+                        (0..ROWS).map(|row| if row == ROWS - 1 { "W" } else { "X" }),
+                    )),
                     Arc::new(StringArray::from_iter_values(
                         (0..ROWS).map(|row| if matches(row) { "Y" } else { "Z" }),
                     )),

@@ -119,7 +119,7 @@ impl ParquetTableSource {
             || filters.iter().any(|e| !expr_only_uses_schema(e, physical))
             || runtime_filters
                 .iter()
-                .any(|f| physical.index_of(&f.column_name).is_none())
+                .any(|f| f.resolve_index(physical).is_none())
         {
             return self.plan_lazy_or_hive_morsels(req, owned);
         }
@@ -365,7 +365,7 @@ impl ParquetTableSource {
             .collect();
         let phys_rfs: Vec<RuntimeFilter> = runtime_filters
             .iter()
-            .filter(|rf| self.physical_schema.index_of(&rf.column_name).is_some())
+            .filter(|rf| rf.resolve_index(&self.physical_schema).is_some())
             .cloned()
             .collect();
         let sparse = SparseRowGroups::new(&self.physical_schema, &phys_rfs);

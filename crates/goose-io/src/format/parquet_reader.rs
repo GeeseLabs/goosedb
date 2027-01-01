@@ -868,7 +868,7 @@ impl ParquetTableSource {
             .filter_map(|(idx, pred)| Some((idx.checked_sub(physical)?, pred)))
             .collect::<Vec<_>>();
         for rf in runtime {
-            if let Some(idx) = self.schema.index_of(&rf.column_name)
+            if let Some(idx) = rf.resolve_index(&self.schema)
                 && idx >= physical
                 && rf
                     .logical_type()

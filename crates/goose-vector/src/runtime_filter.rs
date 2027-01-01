@@ -27,11 +27,14 @@ pub use exact_bitset::CompressedBitsetPlan;
 pub use exact_bitset::EXACT_BITSET_MAX_SPAN;
 pub use exact_bitset::ExactBitset;
 pub use exact_bitset::exact_bitset_allowed_with_budget;
+use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
+use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::col;
+use goose_ir::col_ref;
 use goose_ir::hash::hash_bytes;
 use goose_ir::lit;
 use goose_ir::types::OrderedF32;
@@ -90,6 +93,8 @@ pub enum RuntimeFilterKind {
 pub struct RuntimeFilter {
     pub producer_join_id: Option<u64>,
     pub column_name: String,
+    pub column_id: Option<ColumnId>,
+    pub target_slot: Option<usize>,
     pub kind: RuntimeFilterKind,
     pub estimated_selectivity: f64,
     pub(crate) logical_type: Option<DataType>,
@@ -100,6 +105,71 @@ impl RuntimeFilter {
     pub fn with_producer_join_id(mut self, id: u64) -> Self {
         self.producer_join_id = Some(id);
         self
+    }
+
+    /// Attaches a bound [`ColumnId`] so schema lookups bypass column-name string matching.
+    pub fn with_column_id(mut self, id: ColumnId) -> Self {
+        self.column_id = (id != ColumnId::UNBOUND).then_some(id);
+        self
+    }
+
+    /// Attaches a direct schema slot index so scan planning resolves in `O(1)`.
+    pub fn with_target_slot(mut self, slot: usize) -> Self {
+        self.target_slot = Some(slot);
+        self
+    }
+
+    /// Attaches the bound [`ColumnId`] from `field`, if present.
+    pub fn for_field(self, field: &Field) -> Self {
+        self.with_column_id(field.column_id())
+    }
+
+    /// Resolves this runtime filter against `schema`, preferring typed `target_slot`, then bound
+    /// [`ColumnId`], and falling back to `column_name` only when neither typed identifier is set.
+    pub fn resolve_index(&self, schema: &Schema) -> Option<usize> {
+        if let Some(slot) = self.target_slot {
+            let field = schema.fields.get(slot)?;
+            if let Some(id) = self.column_id.filter(|&id| id != ColumnId::UNBOUND)
+                && field.column_id() != ColumnId::UNBOUND
+                && field.column_id() != id
+            {
+                return schema.index_of_id(id);
+            }
+            return Some(slot);
+        }
+        if let Some(id) = self.column_id.filter(|&id| id != ColumnId::UNBOUND) {
+            if let Some(idx) = schema.index_of_id(id) {
+                return Some(idx);
+            }
+            if schema
+                .fields
+                .iter()
+                .any(|f| f.column_id() != ColumnId::UNBOUND)
+            {
+                return None;
+            }
+        }
+        schema.index_of(&self.column_name)
+    }
+
+    /// Resolves the target [`Field`] in `schema` via [`Self::resolve_index`].
+    pub fn resolve_field<'a>(&self, schema: &'a Schema) -> Option<&'a Field> {
+        self.resolve_index(schema).map(|idx| schema.field(idx))
+    }
+
+    /// Returns `true` when `self` and `other` target the same column (comparing typed slot /
+    /// [`ColumnId`] when available, otherwise `column_name`).
+    pub fn same_target(&self, other: &Self) -> bool {
+        match (self.target_slot, other.target_slot) {
+            (Some(a), Some(b)) => a == b,
+            _ => match (
+                self.column_id.filter(|&id| id != ColumnId::UNBOUND),
+                other.column_id.filter(|&id| id != ColumnId::UNBOUND),
+            ) {
+                (Some(a), Some(b)) => a == b,
+                _ => self.column_name == other.column_name,
+            },
+        }
     }
 
     pub fn allocated_bytes(&self) -> usize {
@@ -217,6 +287,8 @@ impl RuntimeFilter {
         Self {
             producer_join_id: None,
             column_name: column_name.into(),
+            column_id: None,
+            target_slot: None,
             kind: RuntimeFilterKind::Empty,
             estimated_selectivity: 0.0,
             logical_type: None,
@@ -288,6 +360,8 @@ impl RuntimeFilter {
         Some(Self {
             producer_join_id: None,
             column_name: column_name.into(),
+            column_id: None,
+            target_slot: None,
             kind: RuntimeFilterKind::Int {
                 width,
                 min,
@@ -499,6 +573,8 @@ impl RuntimeFilter {
         Self {
             producer_join_id: None,
             column_name,
+            column_id: None,
+            target_slot: None,
             kind: RuntimeFilterKind::Utf8 {
                 min: min.unwrap_or_default().to_owned(),
                 max: max.unwrap_or_default().to_owned(),
@@ -513,14 +589,13 @@ impl RuntimeFilter {
     /// Zone-map filter expression pushed into Parquet/Iceberg metadata pruning.
     #[cfg(feature = "test-utils")]
     pub fn to_zone_map_expr(&self) -> Expr {
-        self.build_zone_map_expr(self.logical_type.as_ref())
+        self.build_zone_map_expr(None, self.logical_type.as_ref())
     }
 
     pub fn to_zone_map_expr_for_schema(&self, schema: &Schema) -> Expr {
-        let dt = schema
-            .field_by_name(&self.column_name)
-            .map(|f| &f.data_type);
-        self.build_zone_map_expr(dt.or(self.logical_type.as_ref()))
+        let field = self.resolve_field(schema);
+        let dt = field.map(|f| &f.data_type);
+        self.build_zone_map_expr(field, dt.or(self.logical_type.as_ref()))
     }
 
     /// Signed integers compare across widths. Temporal keys require their native width,
@@ -544,10 +619,14 @@ impl RuntimeFilter {
         }
     }
 
-    fn build_zone_map_expr(&self, ty: Option<&DataType>) -> Expr {
+    fn build_zone_map_expr(&self, field: Option<&Field>, ty: Option<&DataType>) -> Expr {
         if ty.is_some_and(|target| !self.accepts_type(target)) {
             return lit(true);
         }
+        let target_col = || match field {
+            Some(f) => col_ref(f),
+            None => col(&self.column_name),
+        };
         let bound = |v: i64, width: IntFilterWidth| match self.logical_type.as_ref().or(ty) {
             Some(DataType::Decimal(p, s)) => ScalarValue::Decimal128(v.into(), *p, *s),
             Some(DataType::Date32) => ScalarValue::Date32(v as i32),
@@ -567,7 +646,7 @@ impl RuntimeFilter {
             sparse.filter(|(keys, _)| BloomFilter::sparse_key_bytes(keys.len()) != 0)
         {
             return Expr::InList {
-                expr: Box::new(col(&self.column_name)),
+                expr: Box::new(target_col()),
                 list: keys.iter().map(|&v| lit(bound(v, width))).collect(),
                 negated: false,
             };
@@ -584,10 +663,10 @@ impl RuntimeFilter {
             ),
         };
         if lo == hi {
-            col(&self.column_name).eq(lit(lo))
+            target_col().eq(lit(lo))
         } else {
             Expr::Between {
-                expr: Box::new(col(&self.column_name)),
+                expr: Box::new(target_col()),
                 negated: false,
                 low: Box::new(lit(lo)),
                 high: Box::new(lit(hi)),
@@ -667,6 +746,8 @@ impl RuntimeFilter {
                 Some((min, max)) => Self {
                     producer_join_id: None,
                     column_name: name.to_owned(),
+                    column_id: None,
+                    target_slot: None,
                     kind: RuntimeFilterKind::Range { min, max },
                     estimated_selectivity: 0.5,
                     logical_type: Some(target.clone()),

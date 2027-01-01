@@ -15,12 +15,12 @@
 //! Single-file, synchronous Parquet scans.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::fs::File;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use goose_function::stats::can_prune_with_filters;
+use goose_ir::ColumnId;
 use goose_ir::Expr;
 use goose_ir::Schema;
 use goose_ir::split_conjunction;
@@ -194,7 +194,12 @@ impl<R: ChunkRangeReader + Length + Send + Sync + 'static> ParquetReader<R> {
         }
         let filters = &options.filters;
         let runtime = &options.runtime_filters;
-        let mut referenced = HashSet::new();
+        let schema_has_ids = self
+            .schema
+            .fields
+            .iter()
+            .any(|f| f.column_id() != ColumnId::UNBOUND);
+        let mut required = projection.to_vec();
         for expr in filters.iter().cloned().flat_map(split_conjunction) {
             if !filter::parquet_supports_exact_filter(&self.schema, &expr)
                 && !variant::supports_struct_filter(&self.metadata, &self.schema, &expr)
@@ -203,22 +208,59 @@ impl<R: ChunkRangeReader + Length + Send + Sync + 'static> ParquetReader<R> {
                     "Unsupported Parquet filter expression"
                 ));
             }
-            expr.referenced_columns(&mut referenced);
+            let mut err: Option<IoError> = None;
+            let _ = expr.any_expr(&mut |node| {
+                let Expr::Column { id, name, .. } = node else {
+                    return false;
+                };
+                if *id != ColumnId::UNBOUND && schema_has_ids {
+                    if let Some(index) = self.schema.index_of_id(*id) {
+                        required.push(index);
+                        return false;
+                    }
+                    err = Some(IoError::invalid_sql(format!(
+                        "Unknown Parquet filter column {name}"
+                    )));
+                    return true;
+                }
+                let Some(index) = self.schema.index_of(name) else {
+                    err = Some(IoError::invalid_sql(format!(
+                        "Unknown Parquet filter column {name}"
+                    )));
+                    return true;
+                };
+                if self.schema.fields[index + 1..]
+                    .iter()
+                    .any(|f| f.name == *name)
+                {
+                    err = Some(IoError::invalid_sql(format!(
+                        "Ambiguous Parquet filter column {name}"
+                    )));
+                    return true;
+                }
+                required.push(index);
+                false
+            });
+            if let Some(e) = err {
+                exn::bail!(e);
+            }
         }
-        referenced.extend(runtime.iter().map(|rf| rf.column_name.clone()));
-        let mut required = projection.to_vec();
-        for name in referenced {
-            let Some(index) = self.schema.index_of(&name) else {
+        for rf in runtime {
+            let Some(index) = rf.resolve_index(&self.schema) else {
                 exn::bail!(IoError::invalid_sql(format!(
-                    "Unknown Parquet filter column {name}"
+                    "Unknown Parquet filter column {}",
+                    rf.column_name
                 )));
             };
-            if self.schema.fields[index + 1..]
-                .iter()
-                .any(|f| f.name == name)
+            if rf.target_slot.is_none()
+                && rf.column_id.is_none_or(|id| id == ColumnId::UNBOUND)
+                && self.schema.fields[index + 1..]
+                    .iter()
+                    .any(|f| f.name == rf.column_name)
             {
                 exn::bail!(IoError::invalid_sql(format!(
-                    "Ambiguous Parquet filter column {name}"
+                    "Ambiguous Parquet filter column {}",
+                    rf.column_name
                 )));
             }
             required.push(index);

@@ -18,12 +18,12 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use goose_ir::BinaryOp;
+use goose_function::stats::ColumnStats;
+use goose_function::stats::ColumnStatsUnit;
+use goose_function::stats::eval_predicate_on_stats;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_vector::IoError;
-use goose_vector::runtime_filter::IntFilterWidth;
-use goose_vector::runtime_filter::RuntimeFilterKind;
 use parking_lot::Mutex;
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
@@ -560,116 +560,15 @@ fn page_may_match(
     dt: &DataType,
     bounds: Option<&(ScalarValue, ScalarValue)>,
 ) -> bool {
-    match predicate {
-        EarlyPredicate::IsNull => return all_null || null_count != Some(0),
-        EarlyPredicate::IsNotNull => return !all_null,
-        EarlyPredicate::Runtime(filter) if filter.logical_type().is_some_and(|tag| tag != dt) => {
-            return true;
-        }
-        _ if all_null => return false,
-        _ => {}
-    }
-    let Some((min, max)) = bounds else {
-        return true;
+    let stats = ColumnStats {
+        min: bounds.map(|(lo, _)| lo.clone()),
+        max: bounds.map(|(_, hi)| hi.clone()),
+        null_count: null_count.and_then(|c| u64::try_from(c).ok()),
+        nan_count: nan_count.and_then(|c| u64::try_from(c).ok()),
     };
-    if bounds_may_match(predicate, dt, min, max) {
-        return true;
-    }
-    // The column index describes the non-NaN interval. When a writer omits
-    // nan_counts, include the NaN singleton as a second possible interval.
-    if nan_count == Some(0) {
-        return false;
-    }
-    let nan = match dt {
-        DataType::Float32 => ScalarValue::Float32(f32::NAN),
-        DataType::Float64 => ScalarValue::Float64(f64::NAN),
-        _ => return false,
-    };
-    bounds_may_match(predicate, dt, &nan, &nan)
-}
-
-fn bounds_may_match(
-    predicate: &EarlyPredicate,
-    dt: &DataType,
-    min: &ScalarValue,
-    max: &ScalarValue,
-) -> bool {
-    match predicate {
-        EarlyPredicate::Cmp { op, lit } => {
-            let lo = min.sql_partial_cmp(lit);
-            let hi = max.sql_partial_cmp(lit);
-            match op {
-                BinaryOp::Eq => lo != Some(Ordering::Greater) && hi != Some(Ordering::Less),
-                BinaryOp::NotEq => lo != Some(Ordering::Equal) || hi != Some(Ordering::Equal),
-                BinaryOp::Lt => !matches!(lo, Some(Ordering::Equal | Ordering::Greater)),
-                BinaryOp::LtEq => lo != Some(Ordering::Greater),
-                BinaryOp::Gt => !matches!(hi, Some(Ordering::Equal | Ordering::Less)),
-                BinaryOp::GtEq => hi != Some(Ordering::Less),
-                _ => true,
-            }
-        }
-        EarlyPredicate::Between { low, high } => {
-            max.sql_partial_cmp(low) != Some(Ordering::Less)
-                && min.sql_partial_cmp(high) != Some(Ordering::Greater)
-        }
-        EarlyPredicate::InSet(values) => values.iter().any(|lit| {
-            min.sql_partial_cmp(lit) != Some(Ordering::Greater)
-                && max.sql_partial_cmp(lit) != Some(Ordering::Less)
-        }),
-        EarlyPredicate::Like(pattern) => {
-            let (ScalarValue::Utf8(lo), ScalarValue::Utf8(hi)) = (min, max) else {
-                return true;
-            };
-            // All matches must start with the bytes before the first wildcard.
-            // Testing the lower endpoint this way also handles maximal prefixes.
-            let prefix = &pattern[..pattern.find(['%', '_']).unwrap_or(pattern.len())];
-            hi.as_str() >= prefix && (lo.as_str() <= prefix || lo.starts_with(prefix))
-        }
-        EarlyPredicate::Runtime(filter) => {
-            if let Some(keys) = filter.sorted_integer_keys(dt) {
-                return !goose_function::predicate::sparse_keys_exclude_scalars(keys, min, max);
-            }
-            let overlaps = |low: &ScalarValue, high: &ScalarValue| {
-                max.sql_partial_cmp(low) != Some(Ordering::Less)
-                    && min.sql_partial_cmp(high) != Some(Ordering::Greater)
-            };
-            let integer_bound = |value: i64, narrow: bool| {
-                Some(match dt {
-                    DataType::Decimal(p, s) if !narrow && filter.logical_type() == Some(dt) => {
-                        ScalarValue::Decimal128(value.into(), *p, *s)
-                    }
-                    DataType::Date32 if narrow => ScalarValue::Date32(i32::try_from(value).ok()?),
-                    DataType::TimestampMicros if !narrow => ScalarValue::TimestampMicros(value),
-                    DataType::Int32 | DataType::Int64 if narrow => {
-                        ScalarValue::Int32(i32::try_from(value).ok()?)
-                    }
-                    DataType::Int32 | DataType::Int64 => ScalarValue::Int64(value),
-                    _ => return None,
-                })
-            };
-            let integer_overlaps = |lo, hi, narrow| {
-                integer_bound(lo, narrow)
-                    .zip(integer_bound(hi, narrow))
-                    .is_none_or(|(lo, hi)| overlaps(&lo, &hi))
-            };
-            match &filter.kind {
-                RuntimeFilterKind::Empty => false,
-                RuntimeFilterKind::Int {
-                    width, min, max, ..
-                } => integer_overlaps(*min, *max, *width == IntFilterWidth::Int32),
-                RuntimeFilterKind::Range { min, max } => overlaps(min, max),
-                RuntimeFilterKind::Utf8 {
-                    min: low,
-                    max: high,
-                    ..
-                } => match (min, max) {
-                    (ScalarValue::Utf8(min), ScalarValue::Utf8(max)) => min <= high && max >= low,
-                    _ => true,
-                },
-            }
-        }
-        _ => true,
-    }
+    let unit =
+        ColumnStatsUnit::from_parts(Some(&stats), all_null, !all_null && null_count == Some(0));
+    eval_predicate_on_stats(predicate, unit, dt).may_match()
 }
 
 fn append_range(ranges: &mut Vec<Range<usize>>, range: Range<usize>) {

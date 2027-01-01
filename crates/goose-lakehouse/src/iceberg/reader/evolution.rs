@@ -236,7 +236,7 @@ pub(crate) fn build_direct_parquet_plan(
         }
     }
     for rf in runtime_filters {
-        let idx = table_schema.index_of(&rf.column_name).or_else(|| {
+        let idx = rf.resolve_index(table_schema).or_else(|| {
             table_schema
                 .fields
                 .iter()

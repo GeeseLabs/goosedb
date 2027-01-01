@@ -533,10 +533,10 @@ impl crate::table_source::CustomMorsel for IcebergAdaptedMorsel {
                     .as_ref()
                     .is_some_and(|cols| cols.iter().filter(|&&col| col == ci).count() > 1)
                     || opaque_cols.get(ci).copied().unwrap_or(false)
-                    || self
-                        .runtime_filters
-                        .iter()
-                        .any(|rf| rf.column_name.eq_ignore_ascii_case(name))
+                    || self.runtime_filters.iter().any(|rf| {
+                        rf.resolve_index(&self.full_schema) == Some(ci)
+                            || rf.column_name.eq_ignore_ascii_case(name)
+                    })
                     || self
                         .eq_deletes
                         .iter()

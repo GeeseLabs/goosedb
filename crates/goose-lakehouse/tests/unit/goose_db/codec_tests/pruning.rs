@@ -52,8 +52,11 @@ mod tests {
             (Float32(3.0), Float32(4.0), true),
             (Float64(-1.0), Float32(0.0), true),
             (Float32(2.0), Float64(3.0), false),
-            (Float32(f32::NAN), Float32(0.0), false),
-            (Float32(3.0), Float64(f64::NAN), false),
+            (Float32(0.0), Float64(f64::NAN), false),
+            // Under SQL total float ordering (NaN > +Inf) on a NaN-free page (`PageMinMax::F64`),
+            // both [NaN, 0.0] (empty) and [3.0, NaN] (min > 2.0) are disjoint from [1.0, 2.0].
+            (Float32(f32::NAN), Float32(0.0), true),
+            (Float32(3.0), Float64(f64::NAN), true),
         ] {
             let pred = EarlyPredicate::Between { low, high };
             assert_eq!(
@@ -61,6 +64,19 @@ mod tests {
                 pruned
             );
         }
+        // Pages that may contain NaN omit `PageMinMax::F64` (`PageMinMax::None`) and never prune.
+        let nan_page = PageEntry {
+            min_max: PageMinMax::None,
+            ..page
+        };
+        assert!(!page_pruned_by_predicates(
+            &nan_page,
+            &DataType::Float32,
+            &[EarlyPredicate::Between {
+                low: Float32(3.0),
+                high: Float64(f64::NAN),
+            }],
+        ));
     }
 
     #[test]

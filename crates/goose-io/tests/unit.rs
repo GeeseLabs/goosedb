@@ -36,6 +36,7 @@ mod unit {
     mod pread;
     mod prefetch;
     mod range_source;
+    mod scan_agg;
     mod spill;
     mod uring;
     mod windows_file;

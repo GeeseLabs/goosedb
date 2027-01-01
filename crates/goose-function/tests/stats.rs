@@ -334,3 +334,158 @@ fn partition_range_and_length_range_helpers_preserve_nullability_and_tautology()
     assert!(nullability_range(true, true).contains_null());
     assert!(!nullability_range(true, false).contains_null());
 }
+
+#[test]
+fn tri_state_stats_predicate_algebra_unifies_prune_filter_and_always_true() {
+    use goose_function::predicate::EarlyPredicate;
+    use goose_function::stats::ColumnStatsUnit;
+    use goose_function::stats::StatsPredicateOutcome;
+    use goose_function::stats::eval_predicate_on_stats;
+    use goose_function::stats::eval_predicates_on_stats;
+    use goose_ir::BinaryOp;
+    use goose_vector::RuntimeFilter;
+
+    let int_stats = stats(
+        Some(ScalarValue::Int64(10)),
+        Some(ScalarValue::Int64(20)),
+        Some(0),
+        Some(0),
+    );
+    let unit = ColumnStatsUnit::from_stats(&int_stats, Some(100));
+
+    assert_eq!(
+        eval_predicate_on_stats(
+            &EarlyPredicate::Cmp {
+                op: BinaryOp::GtEq,
+                lit: ScalarValue::Int64(5),
+            },
+            unit,
+            &DataType::Int64,
+        ),
+        StatsPredicateOutcome::AlwaysTrue
+    );
+    assert_eq!(
+        eval_predicate_on_stats(
+            &EarlyPredicate::Cmp {
+                op: BinaryOp::Gt,
+                lit: ScalarValue::Int64(20),
+            },
+            unit,
+            &DataType::Int64,
+        ),
+        StatsPredicateOutcome::Prune
+    );
+    assert_eq!(
+        eval_predicate_on_stats(
+            &EarlyPredicate::Cmp {
+                op: BinaryOp::Eq,
+                lit: ScalarValue::Int64(15),
+            },
+            unit,
+            &DataType::Int64,
+        ),
+        StatsPredicateOutcome::Filter
+    );
+
+    // Conjunction short-circuits to Prune if any predicate prunes, AlwaysTrue only if all are.
+    assert_eq!(
+        eval_predicates_on_stats(
+            &[
+                EarlyPredicate::IsNotNull,
+                EarlyPredicate::Between {
+                    low: ScalarValue::Int64(0),
+                    high: ScalarValue::Int64(30),
+                },
+            ],
+            unit,
+            &DataType::Int64,
+        ),
+        StatsPredicateOutcome::AlwaysTrue
+    );
+    assert_eq!(
+        eval_predicates_on_stats(
+            &[
+                EarlyPredicate::IsNotNull,
+                EarlyPredicate::Cmp {
+                    op: BinaryOp::Eq,
+                    lit: ScalarValue::Int64(99),
+                },
+            ],
+            unit,
+            &DataType::Int64,
+        ),
+        StatsPredicateOutcome::Prune
+    );
+
+    // Float comparisons never return AlwaysTrue, and respect nan_count for Prune.
+    let f_no_nan = stats(
+        Some(ScalarValue::Float64(1.0)),
+        Some(ScalarValue::Float64(2.0)),
+        Some(0),
+        Some(0),
+    );
+    let f_maybe_nan = stats(
+        Some(ScalarValue::Float64(1.0)),
+        Some(ScalarValue::Float64(2.0)),
+        Some(0),
+        None,
+    );
+    let gt_zero = EarlyPredicate::Cmp {
+        op: BinaryOp::Gt,
+        lit: ScalarValue::Float64(0.0),
+    };
+    let eq_nan = EarlyPredicate::Cmp {
+        op: BinaryOp::Eq,
+        lit: ScalarValue::Float64(f64::NAN),
+    };
+    assert_eq!(
+        eval_predicate_on_stats(
+            &gt_zero,
+            ColumnStatsUnit::from_stats(&f_no_nan, Some(10)),
+            &DataType::Float64
+        ),
+        StatsPredicateOutcome::Filter
+    );
+    assert_eq!(
+        eval_predicate_on_stats(
+            &eq_nan,
+            ColumnStatsUnit::from_stats(&f_no_nan, Some(10)),
+            &DataType::Float64
+        ),
+        StatsPredicateOutcome::Prune
+    );
+    assert_eq!(
+        eval_predicate_on_stats(
+            &eq_nan,
+            ColumnStatsUnit::from_stats(&f_maybe_nan, Some(10)),
+            &DataType::Float64
+        ),
+        StatsPredicateOutcome::Filter
+    );
+
+    // RuntimeFilter: RangeOnly covering bounds -> AlwaysTrue; Exact/Bloom -> Filter; Empty ->
+    // Prune.
+    let range_rf = RuntimeFilter::from_int_domain("k", &DataType::Int64, 0, 50, None, 0.5).unwrap();
+    let exact_rf = RuntimeFilter::from_key_vectors(
+        "k",
+        &DataType::Int64,
+        &[goose_vector::FlatVector::Int64 {
+            values: goose_vector::AlignedBuffer::from_slice(&[10, 20]),
+            nulls: None,
+        }],
+    )
+    .unwrap();
+    let empty_rf = RuntimeFilter::empty("k");
+    assert_eq!(
+        eval_predicate_on_stats(&EarlyPredicate::Runtime(range_rf), unit, &DataType::Int64),
+        StatsPredicateOutcome::AlwaysTrue
+    );
+    assert_eq!(
+        eval_predicate_on_stats(&EarlyPredicate::Runtime(exact_rf), unit, &DataType::Int64),
+        StatsPredicateOutcome::Filter
+    );
+    assert_eq!(
+        eval_predicate_on_stats(&EarlyPredicate::Runtime(empty_rf), unit, &DataType::Int64),
+        StatsPredicateOutcome::Prune
+    );
+}

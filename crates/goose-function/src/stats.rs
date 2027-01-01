@@ -16,6 +16,7 @@
 
 use std::cmp::Ordering;
 
+use goose_ir::BinaryOp;
 use goose_ir::ColumnLengthStats;
 use goose_ir::ColumnStatistics;
 use goose_ir::DataType;
@@ -24,8 +25,13 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 pub use goose_vector::DataRange;
 use goose_vector::NullRange;
+use goose_vector::runtime_filter::IntFilterWidth;
+use goose_vector::runtime_filter::IntMembership;
+use goose_vector::runtime_filter::RuntimeFilterKind;
 
 use crate::eval_expr_range_with;
+use crate::predicate::EarlyPredicate;
+use crate::predicate::sparse_keys_exclude_scalars;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnStats {
@@ -373,4 +379,393 @@ pub fn can_prune_with_filters(
     col_stats: &[Option<ColumnStats>],
 ) -> bool {
     can_prune_with_stats(filters, schema, |index| col_stats.get(index)?.as_ref())
+}
+
+// =============================================================================
+// Unified Tri-State Column-Statistics Predicate Algebra (Prune | Filter | AlwaysTrue)
+// =============================================================================
+
+/// Tri-state outcome of evaluating one or more [`EarlyPredicate`]s against column statistics
+/// (file, row group, stripe, or data page).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatsPredicateOutcome {
+    /// Mathematically guaranteed that zero rows in the unit can satisfy the predicate(s).
+    Prune,
+    /// Some rows may match and some may fail; row-level evaluation is required.
+    Filter,
+    /// Mathematically guaranteed that every row in the unit satisfies the predicate(s).
+    AlwaysTrue,
+}
+
+impl StatsPredicateOutcome {
+    #[inline]
+    pub const fn is_pruned(self) -> bool {
+        matches!(self, Self::Prune)
+    }
+
+    #[inline]
+    pub const fn is_always_true(self) -> bool {
+        matches!(self, Self::AlwaysTrue)
+    }
+
+    #[inline]
+    pub const fn may_match(self) -> bool {
+        !self.is_pruned()
+    }
+
+    /// Conjunction (`AND`) of two tri-state predicate outcomes on the same unit.
+    #[inline]
+    pub const fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Prune, _) | (_, Self::Prune) => Self::Prune,
+            (Self::AlwaysTrue, Self::AlwaysTrue) => Self::AlwaysTrue,
+            _ => Self::Filter,
+        }
+    }
+}
+
+/// Statistics descriptor for one storage unit (file, row group, stripe, or page).
+#[derive(Debug, Clone, Copy)]
+pub struct ColumnStatsUnit<'a> {
+    pub stats: Option<&'a ColumnStats>,
+    pub num_rows: Option<u64>,
+    pub all_null: bool,
+    pub non_null: bool,
+}
+
+impl<'a> ColumnStatsUnit<'a> {
+    /// Builds a unit descriptor from [`ColumnStats`] and an optional exact row count.
+    pub fn from_stats(stats: &'a ColumnStats, num_rows: Option<u64>) -> Self {
+        let all_null = num_rows.is_some_and(|n| stats.null_count == Some(n));
+        let non_null = stats.null_count == Some(0);
+        Self {
+            stats: Some(stats),
+            num_rows,
+            all_null,
+            non_null,
+        }
+    }
+
+    /// Builds a unit descriptor when nullability flags are known independently of [`ColumnStats`]
+    /// (e.g. Parquet `is_null_page` / `max_def_level == 0`).
+    pub fn from_parts(stats: Option<&'a ColumnStats>, all_null: bool, non_null: bool) -> Self {
+        Self {
+            stats,
+            num_rows: None,
+            all_null,
+            non_null: non_null || (!all_null && stats.is_some_and(|s| s.null_count == Some(0))),
+        }
+    }
+}
+
+fn scalar_comparable_with_type(sv: &ScalarValue, dt: &DataType) -> bool {
+    match (sv, dt) {
+        (ScalarValue::Boolean(_), DataType::Boolean)
+        | (ScalarValue::Binary(_), DataType::Binary)
+        | (ScalarValue::Utf8(_), DataType::Utf8)
+        | (ScalarValue::Date32(_), DataType::Date32)
+        | (ScalarValue::TimestampMicros(_), DataType::TimestampMicros)
+        | (ScalarValue::Decimal128(..), DataType::Decimal(..))
+        | (
+            ScalarValue::Float32(_) | ScalarValue::Float64(_),
+            DataType::Float32 | DataType::Float64,
+        )
+        | (ScalarValue::Int32(_) | ScalarValue::Int64(_), DataType::Float64) => true,
+        _ => dt.is_integer() && sv.data_type().is_integer(),
+    }
+}
+
+fn usable_bounds(stats: &ColumnStats) -> Option<(&ScalarValue, &ScalarValue)> {
+    let (lo, hi) = (stats.min.as_ref()?, stats.max.as_ref()?);
+    matches!(
+        lo.sql_partial_cmp(hi),
+        Some(Ordering::Less | Ordering::Equal)
+    )
+    .then_some((lo, hi))
+}
+
+fn eval_cmp_bounds(
+    op: BinaryOp,
+    lit: &ScalarValue,
+    dt: &DataType,
+    min: &ScalarValue,
+    max: &ScalarValue,
+    allow_always_true: bool,
+) -> StatsPredicateOutcome {
+    if lit.is_null() {
+        return StatsPredicateOutcome::Prune;
+    }
+    if !scalar_comparable_with_type(lit, dt) {
+        return StatsPredicateOutcome::Filter;
+    }
+    let (Some(lo), Some(hi)) = (min.sql_partial_cmp(lit), max.sql_partial_cmp(lit)) else {
+        return StatsPredicateOutcome::Filter;
+    };
+    let pruned = match op {
+        BinaryOp::Eq => lo.is_gt() || hi.is_lt(),
+        BinaryOp::NotEq => lo.is_eq() && hi.is_eq(),
+        BinaryOp::Lt => lo.is_ge(),
+        BinaryOp::LtEq => lo.is_gt(),
+        BinaryOp::Gt => hi.is_le(),
+        BinaryOp::GtEq => hi.is_lt(),
+        _ => false,
+    };
+    if pruned {
+        return StatsPredicateOutcome::Prune;
+    }
+    if allow_always_true {
+        let tautology = match op {
+            BinaryOp::Eq => lo.is_eq() && hi.is_eq(),
+            BinaryOp::NotEq => hi.is_lt() || lo.is_gt(),
+            BinaryOp::Lt => hi.is_lt(),
+            BinaryOp::LtEq => hi.is_le(),
+            BinaryOp::Gt => lo.is_gt(),
+            BinaryOp::GtEq => lo.is_ge(),
+            _ => false,
+        };
+        if tautology {
+            return StatsPredicateOutcome::AlwaysTrue;
+        }
+    }
+    StatsPredicateOutcome::Filter
+}
+
+fn eval_between_bounds(
+    low: &ScalarValue,
+    high: &ScalarValue,
+    dt: &DataType,
+    min: &ScalarValue,
+    max: &ScalarValue,
+    allow_always_true: bool,
+) -> StatsPredicateOutcome {
+    eval_cmp_bounds(BinaryOp::GtEq, low, dt, min, max, allow_always_true).and(eval_cmp_bounds(
+        BinaryOp::LtEq,
+        high,
+        dt,
+        min,
+        max,
+        allow_always_true,
+    ))
+}
+
+fn runtime_int_bound(
+    value: i64,
+    narrow: bool,
+    dt: &DataType,
+    logical_type: Option<&DataType>,
+) -> Option<ScalarValue> {
+    Some(match dt {
+        DataType::Decimal(p, s) if !narrow && logical_type == Some(dt) => {
+            ScalarValue::Decimal128(value.into(), *p, *s)
+        }
+        DataType::Date32 if narrow => ScalarValue::Date32(i32::try_from(value).ok()?),
+        DataType::TimestampMicros if !narrow => ScalarValue::TimestampMicros(value),
+        DataType::Int32 | DataType::Int64 if narrow => {
+            ScalarValue::Int32(i32::try_from(value).ok()?)
+        }
+        DataType::Int32 | DataType::Int64 => ScalarValue::Int64(value),
+        _ => return None,
+    })
+}
+
+fn eval_predicate_on_interval(
+    pred: &EarlyPredicate,
+    dt: &DataType,
+    min: &ScalarValue,
+    max: &ScalarValue,
+    allow_always_true: bool,
+) -> StatsPredicateOutcome {
+    match pred {
+        EarlyPredicate::Cmp { op, lit } => {
+            eval_cmp_bounds(*op, lit, dt, min, max, allow_always_true)
+        }
+        EarlyPredicate::Between { low, high } => {
+            eval_between_bounds(low, high, dt, min, max, allow_always_true)
+        }
+        EarlyPredicate::InSet(values) => {
+            if values.is_empty() {
+                return StatsPredicateOutcome::Prune;
+            }
+            let mut all_pruned = true;
+            let mut any_always_true = false;
+            for v in values {
+                match eval_cmp_bounds(BinaryOp::Eq, v, dt, min, max, allow_always_true) {
+                    StatsPredicateOutcome::Prune => {}
+                    StatsPredicateOutcome::AlwaysTrue => {
+                        all_pruned = false;
+                        any_always_true = true;
+                    }
+                    StatsPredicateOutcome::Filter => {
+                        all_pruned = false;
+                    }
+                }
+            }
+            if all_pruned {
+                StatsPredicateOutcome::Prune
+            } else if any_always_true {
+                StatsPredicateOutcome::AlwaysTrue
+            } else {
+                StatsPredicateOutcome::Filter
+            }
+        }
+        EarlyPredicate::Like(pattern) => {
+            let (ScalarValue::Utf8(lo), ScalarValue::Utf8(hi)) = (min, max) else {
+                return StatsPredicateOutcome::Filter;
+            };
+            // Literal prefix before the first wildcard or escape character.
+            let prefix = &pattern[..pattern.find(['%', '_', '\\']).unwrap_or(pattern.len())];
+            if !prefix.is_empty()
+                && (hi.as_str() < prefix || (lo.as_str() > prefix && !lo.starts_with(prefix)))
+            {
+                return StatsPredicateOutcome::Prune;
+            }
+            if allow_always_true
+                && *dt == DataType::Utf8
+                && let Some(pure_prefix) = pattern
+                    .strip_suffix('%')
+                    .filter(|p| !p.contains(['%', '_', '\\']))
+                && lo.starts_with(pure_prefix)
+                && hi.starts_with(pure_prefix)
+            {
+                return StatsPredicateOutcome::AlwaysTrue;
+            }
+            StatsPredicateOutcome::Filter
+        }
+        EarlyPredicate::Runtime(filter) => {
+            if let Some(keys) = filter.sorted_integer_keys(dt)
+                && sparse_keys_exclude_scalars(keys, min, max)
+            {
+                return StatsPredicateOutcome::Prune;
+            }
+            match &filter.kind {
+                RuntimeFilterKind::Empty => StatsPredicateOutcome::Prune,
+                RuntimeFilterKind::Int {
+                    width,
+                    min: rf_lo,
+                    max: rf_hi,
+                    membership,
+                } => {
+                    let narrow = *width == IntFilterWidth::Int32;
+                    let Some((lo, hi)) =
+                        runtime_int_bound(*rf_lo, narrow, dt, filter.logical_type())
+                            .zip(runtime_int_bound(*rf_hi, narrow, dt, filter.logical_type()))
+                    else {
+                        return StatsPredicateOutcome::Filter;
+                    };
+                    // Exact bitsets and Bloom filters can still reject keys inside [min, max].
+                    let range_always_true =
+                        allow_always_true && *membership == IntMembership::RangeOnly;
+                    eval_between_bounds(&lo, &hi, dt, min, max, range_always_true)
+                }
+                RuntimeFilterKind::Range {
+                    min: rf_lo,
+                    max: rf_hi,
+                } => eval_between_bounds(rf_lo, rf_hi, dt, min, max, allow_always_true),
+                RuntimeFilterKind::Utf8 {
+                    min: rf_lo,
+                    max: rf_hi,
+                    ..
+                } => match (min, max) {
+                    (ScalarValue::Utf8(lo), ScalarValue::Utf8(hi)) if hi < rf_lo || lo > rf_hi => {
+                        StatsPredicateOutcome::Prune
+                    }
+                    _ => StatsPredicateOutcome::Filter,
+                },
+            }
+        }
+        EarlyPredicate::IsNull | EarlyPredicate::IsNotNull | EarlyPredicate::NotLike(_) => {
+            StatsPredicateOutcome::Filter
+        }
+    }
+}
+
+/// Evaluates one [`EarlyPredicate`] against column statistics (`unit`), returning a sound
+/// tri-state [`StatsPredicateOutcome`] (`Prune | Filter | AlwaysTrue`).
+pub fn eval_predicate_on_stats(
+    pred: &EarlyPredicate,
+    unit: ColumnStatsUnit<'_>,
+    dt: &DataType,
+) -> StatsPredicateOutcome {
+    if unit.num_rows == Some(0) {
+        return StatsPredicateOutcome::AlwaysTrue;
+    }
+    match pred {
+        EarlyPredicate::IsNull => {
+            return if unit.all_null {
+                StatsPredicateOutcome::AlwaysTrue
+            } else if unit.non_null {
+                StatsPredicateOutcome::Prune
+            } else {
+                StatsPredicateOutcome::Filter
+            };
+        }
+        EarlyPredicate::IsNotNull => {
+            return if unit.all_null {
+                StatsPredicateOutcome::Prune
+            } else if unit.non_null {
+                StatsPredicateOutcome::AlwaysTrue
+            } else {
+                StatsPredicateOutcome::Filter
+            };
+        }
+        EarlyPredicate::Runtime(filter) if filter.logical_type().is_some_and(|tag| tag != dt) => {
+            return StatsPredicateOutcome::Filter;
+        }
+        _ if unit.all_null => return StatsPredicateOutcome::Prune,
+        EarlyPredicate::Runtime(filter) if matches!(filter.kind, RuntimeFilterKind::Empty) => {
+            return StatsPredicateOutcome::Prune;
+        }
+        _ => {}
+    }
+
+    let Some(stats) = unit.stats else {
+        return StatsPredicateOutcome::Filter;
+    };
+    let Some((min, max)) = usable_bounds(stats) else {
+        return StatsPredicateOutcome::Filter;
+    };
+
+    // Never certify AlwaysTrue on float value comparisons (NaN / signed-zero edge cases).
+    let allow_always_true = unit.non_null && !dt.is_float();
+    let outcome = eval_predicate_on_interval(pred, dt, min, max, allow_always_true);
+    if outcome != StatsPredicateOutcome::Prune {
+        return outcome;
+    }
+
+    // For floating-point columns whose stats omit NaNs, include the NaN singleton interval
+    // unless `nan_count == Some(0)` explicitly rules out NaN values.
+    if stats.known_nan_count() == Some(0) {
+        return StatsPredicateOutcome::Prune;
+    }
+    let nan = match dt {
+        DataType::Float32 => ScalarValue::Float32(f32::NAN),
+        DataType::Float64 => ScalarValue::Float64(f64::NAN),
+        _ => return StatsPredicateOutcome::Prune,
+    };
+    if eval_predicate_on_interval(pred, dt, &nan, &nan, false).may_match() {
+        StatsPredicateOutcome::Filter
+    } else {
+        StatsPredicateOutcome::Prune
+    }
+}
+
+/// Evaluates a conjunction of [`EarlyPredicate`]s on one column unit, returning `Prune` if any
+/// predicate prunes the unit, `AlwaysTrue` if every predicate is guaranteed true on every row,
+/// and `Filter` otherwise.
+pub fn eval_predicates_on_stats(
+    preds: &[EarlyPredicate],
+    unit: ColumnStatsUnit<'_>,
+    dt: &DataType,
+) -> StatsPredicateOutcome {
+    if preds.is_empty() || unit.num_rows == Some(0) {
+        return StatsPredicateOutcome::AlwaysTrue;
+    }
+    let mut combined = StatsPredicateOutcome::AlwaysTrue;
+    for pred in preds {
+        combined = combined.and(eval_predicate_on_stats(pred, unit, dt));
+        if combined.is_pruned() {
+            return StatsPredicateOutcome::Prune;
+        }
+    }
+    combined
 }

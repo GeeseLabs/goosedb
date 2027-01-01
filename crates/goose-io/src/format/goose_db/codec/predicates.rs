@@ -30,6 +30,7 @@ use goose_format::paged::IntKind;
 use goose_format::paged::PageDecodeScratch;
 use goose_format::paged::PageEncoding;
 use goose_format::paged::PageEntry;
+use goose_format::paged::PageMinMax;
 use goose_format::paged::select_unpacked_dict_codes_words;
 use goose_format::pruning::FormatCmpOp;
 use goose_format::pruning::FormatPredicate;
@@ -47,6 +48,9 @@ use goose_function::predicate::MAX_BLOOM_PROBES;
 use goose_function::predicate::compile_early_predicates;
 use goose_function::predicate::eval_compiled_early_predicates;
 use goose_function::predicate::eval_early_predicates;
+use goose_function::stats::ColumnStats;
+use goose_function::stats::ColumnStatsUnit;
+use goose_function::stats::eval_predicates_on_stats;
 use goose_function::string::LiteralLikeMatcher;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
@@ -202,14 +206,153 @@ pub fn predicates_supported_by_offsets(preds: &[EarlyPredicate], data_type: &Dat
     goose_format::pruning::predicates_supported_by_offsets(&fmt, &field)
 }
 
+/// Converts a `.goose` `PGI1` [`PageEntry`]'s zone-map bounds and null count into a format-agnostic
+/// [`ColumnStats`] for unified tri-state predicate evaluation.
+pub(crate) fn page_entry_to_column_stats(entry: &PageEntry, data_type: &DataType) -> ColumnStats {
+    let (min, max, nan_count) = match &entry.min_max {
+        PageMinMax::None => (None, None, None),
+        PageMinMax::Bool(lo, hi) if *data_type == DataType::Boolean => (
+            Some(ScalarValue::Boolean(*lo)),
+            Some(ScalarValue::Boolean(*hi)),
+            Some(0),
+        ),
+        PageMinMax::I64(lo, hi) => match data_type {
+            DataType::Int8 => (
+                i8::try_from(*lo).ok().map(ScalarValue::Int8),
+                i8::try_from(*hi).ok().map(ScalarValue::Int8),
+                Some(0),
+            ),
+            DataType::Int16 => (
+                i16::try_from(*lo).ok().map(ScalarValue::Int16),
+                i16::try_from(*hi).ok().map(ScalarValue::Int16),
+                Some(0),
+            ),
+            DataType::Int32 => (
+                i32::try_from(*lo).ok().map(ScalarValue::Int32),
+                i32::try_from(*hi).ok().map(ScalarValue::Int32),
+                Some(0),
+            ),
+            DataType::Int64 => (
+                Some(ScalarValue::Int64(*lo)),
+                Some(ScalarValue::Int64(*hi)),
+                Some(0),
+            ),
+            DataType::UInt8 => (
+                u8::try_from(*lo).ok().map(ScalarValue::UInt8),
+                u8::try_from(*hi).ok().map(ScalarValue::UInt8),
+                Some(0),
+            ),
+            DataType::UInt16 => (
+                u16::try_from(*lo).ok().map(ScalarValue::UInt16),
+                u16::try_from(*hi).ok().map(ScalarValue::UInt16),
+                Some(0),
+            ),
+            DataType::UInt32 => (
+                u32::try_from(*lo).ok().map(ScalarValue::UInt32),
+                u32::try_from(*hi).ok().map(ScalarValue::UInt32),
+                Some(0),
+            ),
+            DataType::Date32 => (
+                i32::try_from(*lo).ok().map(ScalarValue::Date32),
+                i32::try_from(*hi).ok().map(ScalarValue::Date32),
+                Some(0),
+            ),
+            DataType::TimestampMicros => {
+                let lo_us = lo.div_euclid(1_000);
+                let hi_us = hi
+                    .div_euclid(1_000)
+                    .checked_add(i64::from(hi.rem_euclid(1_000) != 0));
+                (
+                    Some(ScalarValue::TimestampMicros(lo_us)),
+                    hi_us.map(ScalarValue::TimestampMicros),
+                    Some(0),
+                )
+            }
+            DataType::Decimal(p, s) => (
+                Some(ScalarValue::Decimal128(i128::from(*lo), *p, *s)),
+                Some(ScalarValue::Decimal128(i128::from(*hi), *p, *s)),
+                Some(0),
+            ),
+            _ => (None, None, None),
+        },
+        PageMinMax::U64(lo, hi) if *data_type == DataType::UInt64 => (
+            Some(ScalarValue::UInt64(*lo)),
+            Some(ScalarValue::UInt64(*hi)),
+            Some(0),
+        ),
+        PageMinMax::I128(lo, hi) => match data_type {
+            DataType::Decimal(p, s) => (
+                Some(ScalarValue::Decimal128(*lo, *p, *s)),
+                Some(ScalarValue::Decimal128(*hi, *p, *s)),
+                Some(0),
+            ),
+            DataType::TimestampMicros => {
+                let lo_us = i64::try_from(lo.div_euclid(1_000)).ok();
+                let hi_us = hi
+                    .div_euclid(1_000)
+                    .checked_add(i128::from(hi.rem_euclid(1_000) != 0))
+                    .and_then(|v| i64::try_from(v).ok());
+                (
+                    lo_us.map(ScalarValue::TimestampMicros),
+                    hi_us.map(ScalarValue::TimestampMicros),
+                    Some(0),
+                )
+            }
+            _ => (None, None, None),
+        },
+        PageMinMax::F64(lo, hi) if !lo.is_nan() && !hi.is_nan() => match data_type {
+            DataType::Float32 => (
+                Some(ScalarValue::Float32(*lo as f32)),
+                Some(ScalarValue::Float32(*hi as f32)),
+                // `.goose` only emits `PageMinMax::F64` on pages containing zero NaN values.
+                Some(0),
+            ),
+            DataType::Float64 => (
+                Some(ScalarValue::Float64(*lo)),
+                Some(ScalarValue::Float64(*hi)),
+                Some(0),
+            ),
+            _ => (None, None, None),
+        },
+        PageMinMax::Bytes {
+            lo,
+            hi,
+            truncated_flags,
+        } if *truncated_flags == 0 => match data_type {
+            DataType::Utf8 => (
+                std::str::from_utf8(lo)
+                    .ok()
+                    .map(|s| ScalarValue::Utf8(s.to_owned())),
+                std::str::from_utf8(hi)
+                    .ok()
+                    .map(|s| ScalarValue::Utf8(s.to_owned())),
+                Some(0),
+            ),
+            DataType::Binary => (
+                Some(ScalarValue::Binary(lo.clone())),
+                Some(ScalarValue::Binary(hi.clone())),
+                Some(0),
+            ),
+            _ => (None, None, None),
+        },
+        _ => (None, None, None),
+    };
+    ColumnStats {
+        min,
+        max,
+        null_count: Some(u64::from(entry.null_count)),
+        nan_count,
+    }
+}
+
 pub fn page_pruned_by_predicates(
     entry: &PageEntry,
     data_type: &DataType,
     preds: &[EarlyPredicate],
 ) -> bool {
-    let field = goose_field_from_ir(1, &Field::new("x", data_type.clone(), true));
-    let fmt = to_format_predicates(preds, data_type);
-    goose_format::pruning::page_pruned_by_predicates(entry, &field, &fmt)
+    let stats = page_entry_to_column_stats(entry, data_type);
+    let unit = ColumnStatsUnit::from_stats(&stats, Some(u64::from(entry.num_rows)));
+    eval_predicates_on_stats(preds, unit, data_type).is_pruned()
 }
 
 pub(crate) fn page_pruned_by_length_predicates(

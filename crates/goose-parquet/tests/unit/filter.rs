@@ -392,3 +392,60 @@ fn parquet_error_to_io_preserves_nested_typed_io_errors_and_maps_corruption() {
     assert_eq!(corrupt.code, ErrorCode::DataCorruption);
     assert!(corrupt.message.contains("bad thrift header"));
 }
+
+#[test]
+fn typed_column_id_and_slot_addressing_bypass_column_name_lookups() {
+    use goose_ir::ColumnId;
+    use goose_ir::Field;
+    use goose_ir::col_with_id;
+    use goose_ir::lit;
+
+    let id_a = ColumnId(101);
+    let id_b = ColumnId(202);
+    let schema = Schema::new(vec![
+        Field::new("x", DataType::Int64, false).with_id(id_a),
+        Field::new("x", DataType::Int64, false).with_id(id_b),
+    ]);
+
+    // Bound ColumnId resolves slot 1 even when `column_name` is stale or duplicated.
+    let keys = [-1_000_000i64, 5, 1_000_000];
+    let rf_by_id = RuntimeFilter::from_i64_keys("stale_alias", &keys).with_column_id(id_b);
+    assert_eq!(rf_by_id.resolve_index(&schema), Some(1));
+    assert!(rf_by_id.same_target(&RuntimeFilter::empty("other_name").with_column_id(id_b)));
+    assert!(!rf_by_id.same_target(&RuntimeFilter::empty("stale_alias").with_column_id(id_a)));
+
+    let sparse = SparseRowGroups::new(&schema, std::slice::from_ref(&rf_by_id));
+    let stats_hit = ColumnStats {
+        min: Some(ScalarValue::Int64(5)),
+        max: Some(ScalarValue::Int64(5)),
+        null_count: Some(0),
+        nan_count: Some(0),
+    };
+    let stats_gap = ColumnStats {
+        min: Some(ScalarValue::Int64(100)),
+        max: Some(ScalarValue::Int64(500)),
+        null_count: Some(0),
+        nan_count: Some(0),
+    };
+    // Slot 0 has gap, slot 1 has hit -> rf_by_id targets slot 1 so row group survives.
+    assert!(!sparse.excludes(&[Some(stats_gap.clone()), Some(stats_hit.clone())]));
+    // Slot 1 has gap -> rf_by_id prunes the row group.
+    assert!(sparse.excludes(&[Some(stats_hit), Some(stats_gap)]));
+
+    // `expr_only_uses_schema` checks bound ColumnId without falling back to name matches.
+    let bound_present = col_with_id(id_b, None, "renamed", DataType::Int64).eq(lit(5i64));
+    let bound_missing = col_with_id(ColumnId(999), None, "x", DataType::Int64).eq(lit(5i64));
+    assert!(expr_only_uses_schema(&bound_present, &schema));
+    assert!(!expr_only_uses_schema(&bound_missing, &schema));
+
+    // Direct target_slot resolves in O(1) and overrides string lookup.
+    let rf_by_slot = RuntimeFilter::empty("unused").with_target_slot(1);
+    assert_eq!(rf_by_slot.resolve_index(&schema), Some(1));
+
+    // Bound expressions and runtime filters still resolve against an unbound physical file schema.
+    let physical = Schema::new(vec![Field::new("seq", DataType::Int64, false)]);
+    let bound_physical_expr = col_with_id(ColumnId(77), None, "seq", DataType::Int64).lt(lit(100));
+    assert!(expr_only_uses_schema(&bound_physical_expr, &physical));
+    let bound_physical_rf = RuntimeFilter::empty("seq").with_column_id(ColumnId(77));
+    assert_eq!(bound_physical_rf.resolve_index(&physical), Some(0));
+}

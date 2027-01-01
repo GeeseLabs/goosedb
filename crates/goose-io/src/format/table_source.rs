@@ -785,6 +785,8 @@ pub fn remap_filters_to_file_names<'a>(
             let mut filter = filter.clone();
             if filter.column_name != mapped {
                 mapped.clone_into(&mut filter.column_name);
+                filter.column_id = None;
+                filter.target_slot = None;
             }
             Some(filter)
         })
