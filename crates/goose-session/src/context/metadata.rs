@@ -55,11 +55,13 @@ impl SessionContext {
                 .describe_goose_location(table_name)?
                 .map(|(_, schema)| schema)
                 .unwrap_or_else(describe_fields_schema),
+            SqlStatement::DescribeQuery { .. } => describe_fields_schema(),
             SqlStatement::CreateView { .. }
             | SqlStatement::DropView { .. }
             | SqlStatement::CreateTable { .. }
             | SqlStatement::CloneTable { .. }
             | SqlStatement::DropTable { .. }
+            | SqlStatement::TruncateTable { .. }
             | SqlStatement::CreateSchema { .. }
             | SqlStatement::DropSchema { .. }
             | SqlStatement::AlterTable { .. }
@@ -91,6 +93,7 @@ impl SessionContext {
                 }
                 self.build_describe_table_batch(&table_name)
             }
+            SqlStatement::DescribeQuery { plan } => describe_fields_batch(&plan.schema(), &[]),
             _ => unreachable!("expected a metadata statement"),
         }
     }

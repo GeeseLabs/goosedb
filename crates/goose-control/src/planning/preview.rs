@@ -241,12 +241,14 @@ impl QueryPreview {
             SqlStatement::CreateView { .. } => "CreateView",
             SqlStatement::DropView { .. } => "DropView",
             SqlStatement::DescribeTable { .. } => "DescribeTable",
+            SqlStatement::DescribeQuery { .. } => "DescribeQuery",
             SqlStatement::CreateTable { .. } => "CreateTable",
             SqlStatement::CloneTable { .. } => "CloneTable",
             SqlStatement::DropTable { .. } => {
                 control.validate_purge(state, statement)?;
                 "DropTable"
             }
+            SqlStatement::TruncateTable { .. } => "TruncateTable",
             SqlStatement::CreateSchema { .. } => "CreateSchema",
             SqlStatement::DropSchema { .. } => "DropSchema",
             SqlStatement::AlterTable { .. } => "AlterTable",

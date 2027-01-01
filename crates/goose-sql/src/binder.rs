@@ -568,6 +568,13 @@ pub enum SqlStatement {
     DescribeTable {
         table_name: String,
     },
+    DescribeQuery {
+        plan: LogicalPlan,
+    },
+    TruncateTable {
+        name: String,
+        if_exists: bool,
+    },
     CreateTable {
         name: String,
         temporary: bool,
@@ -1046,6 +1053,10 @@ impl<'a> SqlBinder<'a> {
                 }
                 Ok(SqlStatement::DescribeTable { table_name: name })
             }
+            Statement::DescribeQuery(q) => Ok(SqlStatement::DescribeQuery {
+                plan: self.bind_query(&q)?,
+            }),
+            Statement::Truncate { name, if_exists } => self.bind_truncate_table(&name, if_exists),
             Statement::Drop {
                 names,
                 temporary,

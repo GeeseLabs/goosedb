@@ -89,14 +89,72 @@ widened INTEGER true false
 unsigned_sum UINT16 true false
 shout VARCHAR true false
 
-# DESCRIBE accepts a table name or a quoted location, not a query. The result shape of a query
-# is available without creating a table.
+# DESCRIBE accepts a table name, a quoted location, or a query (including parenthesized queries,
+# WITH CTEs, FROM-first queries, and VALUES) without executing scans or expressions.
 
-statement error InvalidSql
-DESCRIBE SELECT 1
+query TTTT
+DESCRIBE SELECT 1 AS one
+----
+one BIGINT false false
 
-statement error InvalidSql
+query TTTT
+DESC SELECT id, id + 1 AS next_id, CAST(NULL AS DATE) AS no_day, CAST(tiny AS INT) AS widened, utiny + usmall AS unsigned_sum, label || '!' AS shout FROM describe_types
+----
+id BIGINT false false
+next_id BIGINT false false
+no_day DATE true false
+widened INTEGER true false
+unsigned_sum UINT16 true false
+shout VARCHAR true false
+
+query TTTT
 DESCRIBE (SELECT id FROM describe_types)
+----
+id BIGINT false false
+
+query TTTT
+DESCRIBE (SELECT id FROM describe_types) UNION ALL SELECT 1
+----
+id BIGINT false false
+
+query TTTT
+DESCRIBE WITH cte AS (SELECT id, label FROM describe_types) SELECT id, label FROM cte
+----
+id BIGINT false false
+label VARCHAR true false
+
+query TTTT
+DESCRIBE WITH RECURSIVE counter(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM counter WHERE n < 5) SELECT n FROM counter
+----
+n BIGINT true false
+
+query TTTT
+DESCRIBE FROM describe_types SELECT id, price
+----
+id BIGINT false false
+price DECIMAL(10,2) false false
+
+query TTTT
+DESCRIBE VALUES (1, 'a')
+----
+column1 BIGINT true false
+column2 VARCHAR true false
+
+query TTTT
+DESCRIBE SELECT CAST('not_a_num' AS BIGINT) AS boom FROM describe_types WHERE 1 % 0 = 1
+----
+boom BIGINT false false
+
+query_schema
+DESCRIBE SELECT 1 AS one
+----
+column_name:Utf8:notnull
+data_type:Utf8:notnull
+nullable:Boolean:notnull
+partition_key:Boolean:notnull
+
+statement error InvalidSql
+DESCRIBE TABLE SELECT 1
 
 query_schema
 SELECT id, id + 1 AS next_id, CAST(NULL AS DATE) AS no_day, CAST(tiny AS INT) AS widened, utiny + usmall AS unsigned_sum, label || '!' AS shout FROM describe_types

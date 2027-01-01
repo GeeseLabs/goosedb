@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod clone;
+mod truncate;
 mod validation;
 
 use std::sync::Arc;
@@ -57,6 +58,7 @@ impl SessionContext {
     ) -> exn::Result<SqlOutput, DataFrameError> {
         let changed_stamp = match &statement {
             SqlStatement::DropTable { name, .. }
+            | SqlStatement::TruncateTable { name, .. }
             | SqlStatement::CreateTable { name, .. }
             | SqlStatement::CloneTable { name, .. }
             | SqlStatement::AlterTable { name, .. }
@@ -69,6 +71,7 @@ impl SessionContext {
             SqlStatement::CreateTable { .. }
                 | SqlStatement::CloneTable { .. }
                 | SqlStatement::DropTable { .. }
+                | SqlStatement::TruncateTable { .. }
                 | SqlStatement::CreateSchema { .. }
                 | SqlStatement::DropSchema { .. }
                 | SqlStatement::AlterTable { .. }
@@ -104,6 +107,7 @@ impl SessionContext {
                     | SqlStatement::CreateTable { .. }
                     | SqlStatement::CloneTable { .. }
                     | SqlStatement::DropTable { .. }
+                    | SqlStatement::TruncateTable { .. }
                     | SqlStatement::CreateSchema { .. }
                     | SqlStatement::DropSchema { .. }
                     | SqlStatement::AlterTable { .. }
@@ -118,7 +122,8 @@ impl SessionContext {
             ));
         }
         match statement {
-            metadata @ SqlStatement::DescribeTable { .. } => {
+            metadata
+            @ (SqlStatement::DescribeTable { .. } | SqlStatement::DescribeQuery { .. }) => {
                 let (batches, schema) = self.metadata_batches(metadata, virtual_table_schema)?;
                 Ok(rows_output(batches, schema))
             }
@@ -241,6 +246,10 @@ impl SessionContext {
                 purge,
             } => {
                 let msg = self.execute_drop_table_ddl(&name, if_exists, purge, temporary)?;
+                ddl_status_output(&msg)
+            }
+            SqlStatement::TruncateTable { name, if_exists } => {
+                let msg = self.execute_truncate_table_ddl(&name, if_exists)?;
                 ddl_status_output(&msg)
             }
             view @ (SqlStatement::CreateView { .. } | SqlStatement::DropView { .. }) => {
@@ -839,6 +848,7 @@ impl SessionContext {
                 "Memory sink requires TEMP execution"
             )),
             SinkFormat::Goose => {
+                let prev_partition_by = std::mem::take(&mut target.partition_by);
                 let source = goose_lakehouse::BuiltinFileFormat::Goose
                     .open(name, location, credentials, None, None, Default::default())
                     .map_err(DataFrameError::from_io)?;
@@ -848,6 +858,7 @@ impl SessionContext {
                 ) {
                     target = goose_sink_target(location.clone(), source.as_ref())?;
                 }
+                target.partition_by = prev_partition_by;
                 source
             }
             SinkFormat::Parquet => {

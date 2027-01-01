@@ -240,3 +240,325 @@ read_only=true"#,
         session.validate_statement_location(&statement).unwrap();
     }
 }
+
+#[test]
+fn describe_query_inspects_schema_without_executing_and_works_read_only() {
+    let mut ctx = SessionContext::new();
+    ctx.execute_etl_sql(
+        "CREATE TEMP TABLE items (id BIGINT NOT NULL, price DECIMAL(10, 2), label VARCHAR);
+         INSERT INTO items VALUES (1, 12.50, 'a'), (2, 25.00, 'b');",
+    )
+    .unwrap();
+    ctx.set_read_only(true);
+
+    // CAST('not_a_num' AS BIGINT) would fail at runtime if executed, proving zero-execution.
+    for sql in [
+        "DESCRIBE SELECT id, CAST('not_a_num' AS BIGINT) AS boom, label FROM items WHERE 1 % 0 = 1",
+        "DESC (SELECT id, CAST('not_a_num' AS BIGINT) AS boom, label FROM items WHERE 1 % 0 = 1)",
+        "DESCRIBE WITH cte AS (SELECT id, CAST('not_a_num' AS BIGINT) AS boom, label FROM items) SELECT id, boom, label FROM cte",
+        "DESCRIBE FROM items SELECT id, CAST('not_a_num' AS BIGINT) AS boom, label",
+    ] {
+        let rows = crate::query_rows(&ctx, sql);
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    ScalarValue::Utf8("id".into()),
+                    ScalarValue::Utf8("BIGINT".into()),
+                    ScalarValue::Boolean(false),
+                    ScalarValue::Boolean(false),
+                ],
+                vec![
+                    ScalarValue::Utf8("boom".into()),
+                    ScalarValue::Utf8("BIGINT".into()),
+                    ScalarValue::Boolean(false),
+                    ScalarValue::Boolean(false),
+                ],
+                vec![
+                    ScalarValue::Utf8("label".into()),
+                    ScalarValue::Utf8("VARCHAR".into()),
+                    ScalarValue::Boolean(true),
+                    ScalarValue::Boolean(false),
+                ],
+            ],
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn truncate_table_preserves_metadata_across_backends_and_enforces_governance() {
+    use goose_lakehouse::governance::WriteOriginWire;
+    use goose_lakehouse::iceberg::metadata::IcebergTableMetadata;
+    use goose_lakehouse::workspace::TrustPosture;
+
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("cas_wh");
+    let ro_warehouse = dir.path().join("ro_wh");
+    let dir_mount = dir.path().join("dir_mount");
+    std::fs::create_dir_all(&warehouse).unwrap();
+    std::fs::create_dir_all(&ro_warehouse).unwrap();
+    std::fs::create_dir_all(&dir_mount).unwrap();
+
+    // Seed a table inside the read-only catalog before mounting it read-only.
+    let mut seed = SessionContext::new();
+    seed.apply_workspace_text(
+        &format!(
+            r#"[catalogs.ro_cat]
+type = "cas"
+uri = "{}"
+read_only = false"#,
+            ro_warehouse.to_string_lossy().replace('\\', "/")
+        ),
+        TrustPosture::TrustedHost,
+    )
+    .unwrap();
+    seed.execute_etl_sql("CREATE TABLE ro_cat.default.frozen AS SELECT 1::BIGINT AS id")
+        .unwrap();
+
+    let mut ctx = SessionContext::new();
+    ctx.apply_workspace_text(
+        &format!(
+            r#"[catalogs.lake]
+type = "cas"
+uri = "{}"
+read_only = false
+
+[catalogs.ro_cat]
+type = "cas"
+uri = "{}"
+read_only = true
+
+[catalogs.local_dir]
+type = "directory"
+uri = "{}"
+read_only = false"#,
+            warehouse.to_string_lossy().replace('\\', "/"),
+            ro_warehouse.to_string_lossy().replace('\\', "/"),
+            dir_mount.to_string_lossy().replace('\\', "/"),
+        ),
+        TrustPosture::TrustedHost,
+    )
+    .unwrap();
+
+    // 1. Standalone Iceberg table: preserves exact schema/field IDs, properties, and partition
+    //    spec.
+    let ice_loc = dir.path().join("standalone_ice");
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE standalone_ice (id BIGINT NOT NULL, bucket_key BIGINT, label VARCHAR) \
+         USING ICEBERG PARTITION BY (bucket(4, bucket_key)) LOCATION '{}' \
+         WITH ('tier' = 'gold', 'owner' = 'analytics');
+         INSERT INTO standalone_ice VALUES (1, 10, 'a'), (2, 20, 'b');",
+        ice_loc.display()
+    ))
+    .unwrap();
+    let meta_before = IcebergTableMetadata::load_from_table_dir(&ice_loc).unwrap();
+    let snap_before = meta_before.current_snapshot_id.unwrap();
+
+    ctx.execute_etl_sql("TRUNCATE TABLE standalone_ice")
+        .unwrap();
+    assert_eq!(
+        crate::query_rows(&ctx, "SELECT COUNT(*) FROM standalone_ice"),
+        vec![vec![ScalarValue::Int64(0)]]
+    );
+    let meta_after = IcebergTableMetadata::load_from_table_dir(&ice_loc).unwrap();
+    assert_ne!(meta_after.current_snapshot_id, Some(snap_before));
+    assert_eq!(meta_after.current_schema_id, meta_before.current_schema_id);
+    assert_eq!(meta_after.schemas, meta_before.schemas);
+    assert_eq!(meta_after.default_spec_id, meta_before.default_spec_id);
+    assert_eq!(meta_after.partition_specs, meta_before.partition_specs);
+    assert_eq!(
+        meta_after.extra.get("default-sort-order-id"),
+        meta_before.extra.get("default-sort-order-id")
+    );
+    assert_eq!(
+        meta_after.extra.get("sort-orders"),
+        meta_before.extra.get("sort-orders")
+    );
+    assert_eq!(meta_after.properties, meta_before.properties);
+    assert_eq!(
+        meta_after.properties.get("tier").map(String::as_str),
+        Some("gold")
+    );
+    // Prior snapshot remains intact for time-travel.
+    assert_eq!(
+        crate::query_rows(
+            &ctx,
+            &format!("SELECT COUNT(*) FROM standalone_ice AT (VERSION => {snap_before})")
+        ),
+        vec![vec![ScalarValue::Int64(2)]]
+    );
+    // Subsequent INSERT works seamlessly on the truncated table.
+    ctx.execute_etl_sql("INSERT INTO standalone_ice VALUES (3, 30, 'c')")
+        .unwrap();
+    assert_eq!(
+        crate::query_rows(&ctx, "SELECT id, label FROM standalone_ice"),
+        vec![vec![ScalarValue::Int64(3), ScalarValue::Utf8("c".into())]]
+    );
+
+    // 2. Standalone `.goose` table (directory + single-file) and directory-mounted `.goose` table.
+    let goose_loc = dir.path().join("standalone_gs");
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE standalone_gs (id BIGINT NOT NULL, tag VARCHAR) USING GOOSE LOCATION '{}';
+         INSERT INTO standalone_gs VALUES (1, 'x'), (2, 'y');",
+        goose_loc.display()
+    ))
+    .unwrap();
+    ctx.execute_etl_sql("TRUNCATE TABLE standalone_gs").unwrap();
+    assert_eq!(
+        crate::query_rows(&ctx, "SELECT COUNT(*) FROM standalone_gs"),
+        vec![vec![ScalarValue::Int64(0)]]
+    );
+    assert_eq!(
+        crate::query_rows(&ctx, "DESCRIBE standalone_gs"),
+        vec![
+            vec![
+                ScalarValue::Utf8("id".into()),
+                ScalarValue::Utf8("BIGINT".into()),
+                ScalarValue::Boolean(false),
+                ScalarValue::Boolean(false),
+            ],
+            vec![
+                ScalarValue::Utf8("tag".into()),
+                ScalarValue::Utf8("VARCHAR".into()),
+                ScalarValue::Boolean(true),
+                ScalarValue::Boolean(false),
+            ],
+        ]
+    );
+    ctx.execute_etl_sql("INSERT INTO standalone_gs VALUES (9, 'z')")
+        .unwrap();
+    assert_eq!(
+        crate::query_rows(&ctx, "SELECT id, tag FROM standalone_gs"),
+        vec![vec![ScalarValue::Int64(9), ScalarValue::Utf8("z".into())]]
+    );
+
+    let single_goose = dir.path().join("single.goose");
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE single_gs USING GOOSE LOCATION '{}' AS SELECT 1::BIGINT AS id, 's'::VARCHAR AS tag",
+        single_goose.display()
+    ))
+    .unwrap();
+    ctx.execute_etl_sql("TRUNCATE TABLE single_gs").unwrap();
+    assert_eq!(
+        crate::query_rows(&ctx, "SELECT COUNT(*) FROM single_gs"),
+        vec![vec![ScalarValue::Int64(0)]]
+    );
+
+    ctx.execute_etl_sql(
+        "CREATE TABLE local_dir.mounted_gs USING GOOSE AS SELECT 1::BIGINT AS id, 'm'::VARCHAR AS tag",
+    )
+    .unwrap();
+    ctx.execute_etl_sql("TRUNCATE TABLE local_dir.mounted_gs")
+        .unwrap();
+    assert_eq!(
+        crate::query_rows(&ctx, "SELECT COUNT(*) FROM local_dir.mounted_gs"),
+        vec![vec![ScalarValue::Int64(0)]]
+    );
+
+    // 3. S3-CAS catalog Iceberg + `.goose` tables with WriteOrigin governance (`goose.managed_by`).
+    ctx.set_write_origin(WriteOriginWire::Managed("pipeline_a".into()));
+    ctx.execute_etl_sql(
+        "CREATE TABLE lake.sales.managed_ice (id BIGINT, p VARCHAR) \
+         PARTITION BY (p) WITH ('tier' = 'platinum');
+         INSERT INTO lake.sales.managed_ice VALUES (1, 'us'), (2, 'eu');",
+    )
+    .unwrap();
+    ctx.execute_etl_sql(
+        "CREATE TABLE lake.sales.managed_gs USING GOOSE WITH ('tier' = 'silver') \
+         AS SELECT 1::BIGINT AS id, 'g'::VARCHAR AS tag",
+    )
+    .unwrap();
+
+    // Adhoc and mismatched Managed writers are denied before mutating data.
+    for origin in [
+        WriteOriginWire::Adhoc,
+        WriteOriginWire::Managed("pipeline_b".into()),
+    ] {
+        ctx.set_write_origin(origin);
+        for tbl in ["lake.sales.managed_ice", "lake.sales.managed_gs"] {
+            let err = ctx
+                .execute_etl_sql(&format!("TRUNCATE TABLE {tbl}"))
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::AccessDenied, "{tbl}: {err}");
+        }
+    }
+    assert_eq!(
+        crate::query_rows(&ctx, "SELECT COUNT(*) FROM lake.sales.managed_ice"),
+        vec![vec![ScalarValue::Int64(2)]]
+    );
+    assert_eq!(
+        crate::query_rows(&ctx, "SELECT COUNT(*) FROM lake.sales.managed_gs"),
+        vec![vec![ScalarValue::Int64(1)]]
+    );
+
+    // Matching Managed writer succeeds and preserves properties and partitions.
+    ctx.set_write_origin(WriteOriginWire::Managed("pipeline_a".into()));
+    ctx.execute_etl_sql("TRUNCATE TABLE lake.sales.managed_ice")
+        .unwrap();
+    ctx.execute_etl_sql("TRUNCATE TABLE lake.sales.managed_gs")
+        .unwrap();
+    assert_eq!(
+        crate::query_rows(&ctx, "SELECT COUNT(*) FROM lake.sales.managed_ice"),
+        vec![vec![ScalarValue::Int64(0)]]
+    );
+    assert_eq!(
+        crate::query_rows(&ctx, "SELECT COUNT(*) FROM lake.sales.managed_gs"),
+        vec![vec![ScalarValue::Int64(0)]]
+    );
+    assert_eq!(
+        crate::query_rows(&ctx, "DESCRIBE lake.sales.managed_ice"),
+        vec![
+            vec![
+                ScalarValue::Utf8("id".into()),
+                ScalarValue::Utf8("BIGINT".into()),
+                ScalarValue::Boolean(true),
+                ScalarValue::Boolean(false),
+            ],
+            vec![
+                ScalarValue::Utf8("p".into()),
+                ScalarValue::Utf8("VARCHAR".into()),
+                ScalarValue::Boolean(true),
+                ScalarValue::Boolean(true),
+            ],
+        ]
+    );
+    let ice_props = crate::query_rows(&ctx, "SHOW PROPERTIES FROM lake.sales.managed_ice");
+    assert!(ice_props.contains(&vec![
+        ScalarValue::Utf8("tier".into()),
+        ScalarValue::Utf8("platinum".into()),
+    ]));
+    assert!(ice_props.contains(&vec![
+        ScalarValue::Utf8("goose.managed_by".into()),
+        ScalarValue::Utf8("pipeline_a".into()),
+    ]));
+    let gs_props = crate::query_rows(&ctx, "SHOW PROPERTIES FROM lake.sales.managed_gs");
+    assert!(gs_props.contains(&vec![
+        ScalarValue::Utf8("tier".into()),
+        ScalarValue::Utf8("silver".into()),
+    ]));
+    assert!(gs_props.contains(&vec![
+        ScalarValue::Utf8("goose.managed_by".into()),
+        ScalarValue::Utf8("pipeline_a".into()),
+    ]));
+    ctx.set_write_origin(WriteOriginWire::Adhoc);
+
+    // 4. Read-only catalog and read-only session posture enforcement + Parquet rejection.
+    let err = ctx
+        .execute_etl_sql("TRUNCATE TABLE ro_cat.default.frozen")
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AccessDenied, "{err}");
+
+    ctx.execute_etl_sql("CREATE TABLE lake.sales.pq_tbl USING PARQUET AS SELECT 1::BIGINT AS id")
+        .unwrap();
+    let err = ctx
+        .execute_etl_sql("TRUNCATE TABLE lake.sales.pq_tbl")
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSql, "{err}");
+
+    ctx.execute_etl_sql("CREATE TEMP TABLE mem_t AS SELECT 1::BIGINT AS id")
+        .unwrap();
+    ctx.set_read_only(true);
+    let err = ctx.execute_etl_sql("TRUNCATE TABLE mem_t").unwrap_err();
+    assert_eq!(err.code, ErrorCode::AccessDenied, "{err}");
+}

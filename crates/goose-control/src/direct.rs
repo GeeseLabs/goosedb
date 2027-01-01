@@ -486,6 +486,7 @@ impl ControlPlane {
         self.validate_statement_output(&session, &stmt)?;
         let referenced_tables = match stmt.explain_target().0 {
             SqlStatement::DescribeTable { table_name } => session.relation_sources(table_name),
+            SqlStatement::DescribeQuery { plan } => plan.referenced_tables(),
             SqlStatement::CloneTable { source, .. } => session.relation_sources(source),
             SqlStatement::Delete { plan, .. }
             | SqlStatement::Update { plan, .. }
@@ -709,6 +710,7 @@ impl ControlPlane {
                 let publishes_storage = matches!(
                     &direct,
                     SqlStatement::DropTable { .. }
+                        | SqlStatement::TruncateTable { .. }
                         | SqlStatement::CreateTable { .. }
                         | SqlStatement::CloneTable { .. }
                         | SqlStatement::AlterTable { .. }
@@ -719,6 +721,7 @@ impl ControlPlane {
                     SqlStatement::CreateTable { .. } => ("CreateTable", true),
                     SqlStatement::CloneTable { .. } => ("CloneTable", true),
                     SqlStatement::DropTable { .. } => ("DropTable", true),
+                    SqlStatement::TruncateTable { .. } => ("TruncateTable", true),
                     SqlStatement::CreateSchema { .. } => ("CreateSchema", true),
                     SqlStatement::DropSchema { .. } => ("DropSchema", true),
                     SqlStatement::AlterTable { .. } => ("AlterTable", true),
@@ -726,6 +729,7 @@ impl ControlPlane {
                     SqlStatement::CreateView { .. } => ("CreateView", true),
                     SqlStatement::DropView { .. } => ("DropView", true),
                     SqlStatement::DescribeTable { .. } => ("DescribeTable", false),
+                    SqlStatement::DescribeQuery { .. } => ("DescribeQuery", false),
                     _ => ("NoOp", false),
                 };
                 self.validate_purge(&state, &direct)?;

@@ -123,7 +123,7 @@ fn statement_body(i: Grammar<'_>) -> Parsed<'_, Statement> {
     let (create, copy, call) = (storage::create, storage::copy, storage::call);
     let (create_schema, drop_schema, alter) =
         (alter::create_schema, alter::drop_schema, alter::alter_table);
-    rule! { #exploratory | #select | #catalog | #create_view | #drop_view | #create_schema | #drop_schema | #alter | #create | #copy | #call | #insert | #drop_table | #describe | #show | #delete | #update | #merge | #unsupported }.parse(i)
+    rule! { #exploratory | #select | #catalog | #create_view | #drop_view | #create_schema | #drop_schema | #alter | #create | #copy | #call | #insert | #drop_table | #describe | #show | #delete | #update | #merge | #truncate_table | #unsupported }.parse(i)
 }
 
 fn create_view(i: Grammar<'_>) -> Parsed<'_, Statement> {
@@ -358,18 +358,38 @@ fn drop_table(i: Grammar<'_>) -> Parsed<'_, Statement> {
 }
 
 fn describe(i: Grammar<'_>) -> Parsed<'_, Statement> {
-    let path = spanned(
-        token_if(
-            |t| t.kind == Kind::String && t.text.starts_with('\''),
-            "Expected a quoted path",
+    fn relation_target(i: Grammar<'_>) -> Parsed<'_, Statement> {
+        let path = spanned(
+            token_if(
+                |t| t.kind == Kind::String && t.text.starts_with('\''),
+                "Expected a quoted path",
+            )
+            .map(|t| t.value()),
         )
-        .map(|t| t.value()),
-    )
-    .map(Statement::DescribeLocation);
-    let named = name.map(Statement::Describe);
-    rule! { ("DESCRIBE" | "DESC") ~ "TABLE"? ~ ^(#path | #named) }
-        .map(|(_, _, statement)| statement)
+        .map(Statement::DescribeLocation);
+        let named = name.map(Statement::Describe);
+        rule! { #path | #named }.parse(i)
+    }
+    let table_target = rule! { "TABLE" ~ ^#relation_target }.map(|(_, s)| s);
+    let query_target = rule! { &(#query_start | "(") ~ ^#query }
+        .map(|(_, q)| Statement::DescribeQuery(Box::new(q)));
+    rule! { ("DESCRIBE" | "DESC") ~ ^(#table_target | #query_target | #relation_target) }
+        .map(|(_, statement)| statement)
         .parse(i)
+}
+
+fn truncate_table(i: Grammar<'_>) -> Parsed<'_, Statement> {
+    let (rest, (_, _, if_exists, name)) = rule! {
+        "TRUNCATE" ~ "TABLE"? ~ ("IF" ~ ^"EXISTS")? ~ ^#name : "TRUNCATE TABLE"
+    }
+    .parse(i)?;
+    Ok((
+        rest,
+        Statement::Truncate {
+            name,
+            if_exists: if_exists.is_some(),
+        },
+    ))
 }
 
 fn show(i: Grammar<'_>) -> Parsed<'_, Statement> {
@@ -422,14 +442,11 @@ fn show(i: Grammar<'_>) -> Parsed<'_, Statement> {
 }
 
 fn unsupported(i: Grammar<'_>) -> Parsed<'_, Statement> {
-    let truncate = rule! { "TRUNCATE" ~ "TABLE"? ~ ^#name }.map(|_| {
-        "TRUNCATE is not supported; replace the table with INSERT OVERWRITE or CREATE OR REPLACE TABLE"
-    });
     let simple = rule! { ("BEGIN" | "COMMIT" | "ROLLBACK") ~ "TRANSACTION"? }.map(|_| TRANSACTION);
     let start = rule! { "START" ~ ^"TRANSACTION" }.map(|_| TRANSACTION);
     let savepoint = rule! { "SAVEPOINT" ~ ^#ident }.map(|_| TRANSACTION);
     let release = rule! { "RELEASE" ~ "SAVEPOINT"? ~ ^#ident }.map(|_| TRANSACTION);
-    rule! { #truncate | #simple | #start | #savepoint | #release }
+    rule! { #simple | #start | #savepoint | #release }
         .map(Statement::Unsupported)
         .parse(i)
 }

@@ -208,5 +208,10 @@ pub enum Statement {
     },
     AlterTable(Box<ParsedAlterTable>),
     Describe(ObjectName),
+    DescribeQuery(Box<Query>),
+    Truncate {
+        name: ObjectName,
+        if_exists: bool,
+    },
     Unsupported(&'static str),
 }

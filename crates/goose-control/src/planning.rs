@@ -239,9 +239,11 @@ impl ControlPlane {
             | SqlStatement::Context(_)
             | SqlStatement::LoadSample(_)
             | SqlStatement::DescribeTable { .. }
+            | SqlStatement::DescribeQuery { .. }
             | SqlStatement::CreateTable { .. }
             | SqlStatement::CloneTable { .. }
             | SqlStatement::DropTable { .. }
+            | SqlStatement::TruncateTable { .. }
             | SqlStatement::CreateSchema { .. }
             | SqlStatement::DropSchema { .. }
             | SqlStatement::AlterTable { .. }

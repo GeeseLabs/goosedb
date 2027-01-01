@@ -79,7 +79,7 @@ pub(crate) struct SnapshotTotals {
 }
 
 impl SnapshotTotals {
-    const EMPTY: Self = Self {
+    pub(crate) const EMPTY: Self = Self {
         files: 0,
         records: 0,
         bytes: Some(0),

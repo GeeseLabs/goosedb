@@ -35,6 +35,7 @@ pub(crate) mod snapshot;
 pub(crate) use snapshot::validate_staged_partition_map;
 pub(crate) use snapshot::validate_staged_partition_map_with_lookup;
 pub(crate) mod stats;
+mod truncate;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

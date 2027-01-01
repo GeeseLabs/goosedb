@@ -275,6 +275,92 @@ SELECT t.* REPLACE (3 AS k, 4 AS K) FROM (VALUES (1)) t(k)
 statement error InvalidSql
 SELECT k FROM (VALUES (1)) t(k) ORDER BY ALL, k
 
+statement error InvalidSql
+SELECT k FROM (VALUES (1)) t(k) ORDER BY k, ALL
+
+statement error InvalidSql
+SELECT k FROM (VALUES (1)) t(k) ORDER BY ALL, ALL
+
+# ORDER BY ALL expands deterministically left-to-right across all output columns, including
+# NULL ordering, EXCLUDE/REPLACE, set operations, VALUES, and quoted "all" identifiers.
+
+query II nosort
+SELECT a, b FROM (VALUES (2, 1), (1, 3), (1, NULL), (NULL, 2)) t(a, b) ORDER BY ALL ASC NULLS FIRST
+----
+NULL 2
+1 NULL
+1 3
+2 1
+
+query II nosort
+SELECT a, b FROM (VALUES (2, 1), (1, 3), (1, NULL), (NULL, 2)) t(a, b) ORDER BY ALL DESC NULLS LAST
+----
+2 1
+1 3
+1 NULL
+NULL 2
+
+query II nosort
+SELECT a, b FROM (VALUES (2, 1), (1, 3), (1, NULL), (NULL, 2)) t(a, b) ORDER BY ALL DESC NULLS FIRST
+----
+NULL 2
+2 1
+1 NULL
+1 3
+
+query II nosort
+SELECT * EXCLUDE (mid) FROM (VALUES (2, 99, 'b'), (1, 88, 'z'), (1, 77, 'a')) t(a, mid, c) ORDER BY ALL
+----
+1 a
+1 z
+2 b
+
+query II nosort
+SELECT * REPLACE (a * 10 AS a) FROM (VALUES (2, 1), (1, 2), (1, 1)) t(a, b) ORDER BY ALL DESC
+----
+20 1
+10 2
+10 1
+
+query II nosort
+SELECT a, b FROM (VALUES (2, 'b'), (1, 'a')) t(a, b)
+UNION SELECT 1, 'c'
+ORDER BY ALL
+----
+1 a
+1 c
+2 b
+
+query II nosort
+SELECT a, b FROM (VALUES (2, 'b'), (1, 'a'), (1, 'c')) t(a, b)
+INTERSECT SELECT a, b FROM (VALUES (1, 'c'), (2, 'b')) u(a, b)
+ORDER BY ALL DESC
+----
+2 b
+1 c
+
+query II nosort
+SELECT a, b FROM (VALUES (2, 'b'), (1, 'a'), (1, 'c')) t(a, b)
+EXCEPT SELECT 1, 'a'
+ORDER BY ALL
+----
+1 c
+2 b
+
+query II nosort
+VALUES (2, 1), (1, 3), (1, 2) ORDER BY ALL
+----
+1 2
+1 3
+2 1
+
+query II nosort
+SELECT v AS "all", k FROM (VALUES (30, 1), (10, 2), (20, 3)) t(v, k) ORDER BY "all"
+----
+10 2
+20 3
+30 1
+
 # Sparse equal join keys can carry different labels. A NULL key never matches.
 query ITI rowsort
 SELECT fk, label, COUNT(*)

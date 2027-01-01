@@ -435,7 +435,8 @@ impl SessionContext {
             SqlStatement::Explain { .. } => exn::bail!(DataFrameError::invalid_sql(
                 "EXPLAIN requires statement execution"
             )),
-            metadata @ SqlStatement::DescribeTable { .. } => {
+            metadata
+            @ (SqlStatement::DescribeTable { .. } | SqlStatement::DescribeQuery { .. }) => {
                 let (batches, schema) = self.metadata_batches(metadata, |_| None)?;
                 let rows = batches
                     .iter()
@@ -464,6 +465,7 @@ impl SessionContext {
             | SqlStatement::CreateTable { .. }
             | SqlStatement::CloneTable { .. }
             | SqlStatement::DropTable { .. }
+            | SqlStatement::TruncateTable { .. }
             | SqlStatement::CreateSchema { .. }
             | SqlStatement::DropSchema { .. }
             | SqlStatement::AlterTable { .. }
