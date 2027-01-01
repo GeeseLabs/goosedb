@@ -129,21 +129,29 @@ impl SelectSpecials {
         if self.windows.is_empty() {
             return false;
         }
-        expr.any_expr(
-            &mut |e| matches!(e, UntypedExpr::Column { id, .. } if self.windows.contains_key(id)),
-        )
+        expr.any_expr(&mut |e| match e {
+            UntypedExpr::Column { id, .. } => self.windows.contains_key(id),
+            UntypedExpr::Typed(typed) => self.contains_window(typed),
+            _ => false,
+        })
     }
 
     pub(crate) fn untyped_contains_special(&self, expr: &UntypedExpr) -> bool {
         if self.groupings.is_empty() && self.windows.is_empty() {
             return false;
         }
-        expr.any_expr(&mut |e| {
-            matches!(
-                e,
-                UntypedExpr::Column { id, .. }
-                    if self.groupings.contains_key(id) || self.windows.contains_key(id)
-            )
+        expr.any_expr(&mut |e| match e {
+            UntypedExpr::Column { id, .. } => {
+                self.groupings.contains_key(id) || self.windows.contains_key(id)
+            }
+            UntypedExpr::Typed(typed) => typed.any_expr(&mut |inner| {
+                matches!(
+                    inner,
+                    Expr::Column { id, .. }
+                        if self.groupings.contains_key(id) || self.windows.contains_key(id)
+                )
+            }),
+            _ => false,
         })
     }
 
@@ -292,7 +300,8 @@ impl SqlBinder<'_> {
         Ok(match inner {
             UntypedExpr::Literal(_)
             | UntypedExpr::Column { .. }
-            | UntypedExpr::OuterColumn { .. } => inner,
+            | UntypedExpr::OuterColumn { .. }
+            | UntypedExpr::Typed(_) => inner,
             _ => UntypedExpr::Located {
                 expr: Box::new(inner),
                 span,

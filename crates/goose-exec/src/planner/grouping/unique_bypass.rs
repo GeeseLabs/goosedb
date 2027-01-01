@@ -306,7 +306,7 @@ fn build_speculative_pruned_unique_input(
     }
     let mut mark_expr = |expr: &Expr| {
         let mut keys = HashSet::new();
-        expr.referenced_ids_in(&raw_input_schema, &mut keys);
+        expr.referenced_column_ids(&mut keys);
         for k in keys {
             if let Some(idx) = raw_input_schema.index_of_id(k) {
                 live_slots[idx] = true;
@@ -334,7 +334,7 @@ fn build_speculative_pruned_unique_input(
             PhysicalPlan::Filter { input, predicate } => {
                 let s = input.schema();
                 let mut keys = HashSet::new();
-                predicate.referenced_ids_in(&s, &mut keys);
+                predicate.referenced_column_ids(&mut keys);
                 for k in keys {
                     if let Some(idx) = s.index_of_id(k)
                         && let Some(slot) = live_slots.get_mut(idx)
@@ -365,7 +365,7 @@ fn build_speculative_pruned_unique_input(
                 }
                 let mut required = HashSet::new();
                 for expr in exprs.iter() {
-                    expr.referenced_ids_in(&in_schema, &mut required);
+                    expr.referenced_column_ids(&mut required);
                 }
                 crate::planner::prune_join_outputs(input, &required, catalog);
                 break;

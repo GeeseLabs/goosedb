@@ -78,7 +78,7 @@ pub(crate) fn compute_step_needed_cols(
     let mut needed = vec![false; source_schema.len()];
     let mut mark_expr = |expr: &Expr| {
         let mut keys = HashSet::new();
-        expr.referenced_ids_in(source_schema, &mut keys);
+        expr.referenced_column_ids(&mut keys);
         for k in keys {
             if let Some(idx) = source_schema.index_of_id(k) {
                 needed[idx] = true;

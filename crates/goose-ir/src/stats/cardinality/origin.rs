@@ -836,7 +836,7 @@ pub(crate) fn resolve_column_origin<'a>(
             for f in &spec.filters {
                 for conjunct in split_conjunction_ref(f) {
                     let mut refs = HashSet::new();
-                    conjunct.referenced_ids_in(&spec.schema, &mut refs);
+                    conjunct.referenced_column_ids(&mut refs);
                     if target_id.is_bound() && refs.contains(&target_id) {
                         col_filters.push((conjunct, spec.schema.clone()));
                     }
@@ -899,13 +899,13 @@ pub(crate) fn resolve_column_origin<'a>(
             let field = schema.field(slot);
             let key = field.column_id();
             let mut referenced = HashSet::new();
-            predicate.referenced_ids_in(&schema, &mut referenced);
+            predicate.referenced_column_ids(&mut referenced);
             let mut origin = resolve_column_origin(input, id, ctes)?;
             if referenced.contains(&key) {
                 origin.filtered = true;
                 for conjunct in split_conjunction_ref(predicate) {
                     let mut refs = HashSet::new();
-                    conjunct.referenced_ids_in(&schema, &mut refs);
+                    conjunct.referenced_column_ids(&mut refs);
                     if refs.contains(&key) {
                         origin.col_filters.push((conjunct, schema.as_ref().clone()));
                     }

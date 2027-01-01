@@ -95,11 +95,11 @@ impl JoinType {
             }
         }
         for (l, r) in on.iter().map(|(l, r)| (l, r)).chain(times) {
-            l.referenced_ids_in(ls, &mut join_req);
-            r.referenced_ids_in(rs, &mut join_req);
+            l.referenced_column_ids(&mut join_req);
+            r.referenced_column_ids(&mut join_req);
         }
         if let Some(f) = filter {
-            f.referenced_ids_in(&ls.merge(rs), &mut join_req);
+            f.referenced_column_ids(&mut join_req);
         }
         let available = |schema: &Schema| {
             schema

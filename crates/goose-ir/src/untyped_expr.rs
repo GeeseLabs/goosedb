@@ -57,6 +57,9 @@ pub enum UntypedExpr {
         expr: Box<Self>,
         span: crate::SourceSpan,
     },
+    /// Already type-checked [`Expr`] subtree preserved across SQL alias resolution so
+    /// `type_check` returns it in O(1) without re-walking or re-typing the subtree.
+    Typed(Expr),
     OuterColumn {
         id: ColumnId,
         qualifier: Option<String>,
@@ -157,24 +160,20 @@ impl Drop for UntypedExpr {
         if self.is_leaf() {
             return;
         }
-        let mut stack = Vec::new();
-        let push_children = |node: &mut Self, stack: &mut Vec<Self>| {
-            let Ok(()) = node.try_for_each_child_mut(|child| {
-                if !child.is_leaf() {
-                    stack.push(child.take());
-                }
-                Ok::<_, std::convert::Infallible>(())
-            });
-        };
-        push_children(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            push_children(&mut node, &mut stack);
-        }
+        let mut stack = crate::expr::DropWorklist::default();
+        crate::expr::push_untyped_drop_children(self, &mut stack);
+        stack.drain();
     }
 }
 
-crate::expr::impl_ir_clone!(UntypedExpr; Located, JsonCast);
-crate::expr::impl_expr_walk!(UntypedExpr; Located, JsonCast);
+crate::expr::for_each_shared_expr_variant!(
+    crate::expr::impl_ir_clone,
+    UntypedExpr,
+    skip_cached,
+    extra_tuples: [Typed],
+    extra_structs: [Located { expr, span }, JsonCast { expr, try_cast }]
+);
+crate::expr::impl_expr_walk!(UntypedExpr; Located, JsonCast, Typed);
 
 impl From<SortExpr> for UntypedSortExpr {
     fn from(s: SortExpr) -> Self {
@@ -200,152 +199,131 @@ impl From<WindowExpr> for UntypedWindowExpr {
     }
 }
 
-impl From<Expr> for UntypedExpr {
-    #[stacksafe]
-    fn from(mut expr: Expr) -> Self {
-        match &mut expr {
-            Expr::OuterColumn {
-                id,
-                qualifier,
-                name,
-                data_type,
-                nullable,
-                depth,
-            } => UntypedExpr::OuterColumn {
-                id: *id,
-                qualifier: qualifier.take(),
-                name: std::mem::take(name),
-                data_type: std::mem::replace(data_type, DataType::Null),
-                nullable: *nullable,
-                depth: *depth,
-            },
-            Expr::ScalarSubquery(plan) => UntypedExpr::ScalarSubquery(Box::new(plan.take())),
-            Expr::Exists { subquery, negated } => UntypedExpr::Exists {
-                subquery: Box::new(subquery.take()),
-                negated: *negated,
-            },
-            Expr::InSubquery {
-                comparison,
-                expr,
-                subquery,
-                negated,
-            } => UntypedExpr::InSubquery {
-                comparison: *comparison,
-                expr: Box::new(UntypedExpr::from(expr.take())),
-                subquery: Box::new(subquery.take()),
-                negated: *negated,
-            },
-            Expr::Column {
-                id,
-                qualifier,
-                name,
-                ..
-            } => UntypedExpr::Column {
-                id: *id,
-                qualifier: qualifier.take(),
-                name: std::mem::take(name),
-            },
-            Expr::Literal(v) => {
-                UntypedExpr::Literal(std::mem::replace(v, ScalarValue::Null(DataType::Null)))
-            }
-            Expr::BinaryExpr {
-                left, op, right, ..
-            } => UntypedExpr::BinaryExpr {
-                left: Box::new(UntypedExpr::from(left.take())),
-                op: *op,
-                right: Box::new(UntypedExpr::from(right.take())),
-            },
-            Expr::UnaryExpr { op, expr, .. } => UntypedExpr::UnaryExpr {
-                op: *op,
-                expr: Box::new(UntypedExpr::from(expr.take())),
-            },
-            Expr::Cast { expr, data_type } => UntypedExpr::Cast {
-                expr: Box::new(UntypedExpr::from(expr.take())),
-                data_type: std::mem::replace(data_type, DataType::Null),
-            },
-            Expr::TryCast { expr, data_type } => UntypedExpr::TryCast {
-                expr: Box::new(UntypedExpr::from(expr.take())),
-                data_type: std::mem::replace(data_type, DataType::Null),
-            },
-            Expr::Try(expr) => UntypedExpr::Try(Box::new(UntypedExpr::from(expr.take()))),
-            Expr::Aggregate {
-                func,
-                args,
-                order_by,
-                distinct,
-                ignore_nulls,
-                limit,
-                filter,
-                ..
-            } => UntypedExpr::Aggregate {
-                func: *func,
-                args: std::mem::take(args)
-                    .into_iter()
-                    .map(UntypedExpr::from)
-                    .collect(),
+trait MoveToUntyped<Out> {
+    fn move_to_untyped(&mut self) -> Out;
+}
 
-                order_by: std::mem::take(order_by)
-                    .into_iter()
-                    .map(|s| UntypedSortExpr {
-                        expr: UntypedExpr::from(s.expr),
-                        asc: s.asc,
-                        nulls_first: s.nulls_first,
-                    })
-                    .collect(),
-                distinct: *distinct,
-                ignore_nulls: *ignore_nulls,
-                limit: *limit,
-                filter: filter.take().map(|e| Box::new(UntypedExpr::from(*e))),
-            },
-            Expr::ScalarFunction { func, args, .. } => UntypedExpr::ScalarFunction {
-                func: *func,
-                args: std::mem::take(args)
-                    .into_iter()
-                    .map(UntypedExpr::from)
-                    .collect(),
-            },
-            Expr::Case {
-                operand,
-                when_then,
-                else_expr,
-                ..
-            } => UntypedExpr::Case {
-                operand: operand
-                    .take()
-                    .map(|mut e| Box::new(UntypedExpr::from(e.take()))),
-                when_then: std::mem::take(when_then)
-                    .into_iter()
-                    .map(|(w, t)| (UntypedExpr::from(w), UntypedExpr::from(t)))
-                    .collect(),
-                else_expr: else_expr
-                    .take()
-                    .map(|mut e| Box::new(UntypedExpr::from(e.take()))),
-            },
-            Expr::IsNull(e) => UntypedExpr::IsNull(Box::new(UntypedExpr::from(e.take()))),
-            Expr::IsNotNull(e) => UntypedExpr::IsNotNull(Box::new(UntypedExpr::from(e.take()))),
-            Expr::Between {
-                expr,
-                negated,
-                low,
-                high,
-            } => UntypedExpr::Between {
-                expr: Box::new(UntypedExpr::from(expr.take())),
-                negated: *negated,
-                low: Box::new(UntypedExpr::from(low.take())),
-                high: Box::new(UntypedExpr::from(high.take())),
-            },
-            Expr::InList {
-                expr,
-                list,
-                negated,
-            } => UntypedExpr::InList {
-                expr: Box::new(UntypedExpr::from(expr.take())),
-                list: std::mem::take(list)
-                    .into_iter()
-                    .map(UntypedExpr::from)
-                    .collect(),
-                negated: *negated,
-            },
-        }
+macro_rules! impl_copy_move_to_untyped {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl MoveToUntyped<$ty> for $ty {
+                #[inline]
+                fn move_to_untyped(&mut self) -> $ty {
+                    *self
+                }
+            }
+        )*
+    };
+}
+
+impl_copy_move_to_untyped!(
+    ColumnId,
+    bool,
+    usize,
+    BinaryOp,
+    UnaryOp,
+    AggFunc,
+    ScalarFunc,
+    Option<u64>,
+);
+
+impl MoveToUntyped<String> for String {
+    #[inline]
+    fn move_to_untyped(&mut self) -> String {
+        std::mem::take(self)
     }
 }
+
+impl MoveToUntyped<Option<String>> for Option<String> {
+    #[inline]
+    fn move_to_untyped(&mut self) -> Option<String> {
+        self.take()
+    }
+}
+
+impl MoveToUntyped<DataType> for DataType {
+    #[inline]
+    fn move_to_untyped(&mut self) -> DataType {
+        std::mem::replace(self, DataType::Null)
+    }
+}
+
+impl MoveToUntyped<ScalarValue> for ScalarValue {
+    #[inline]
+    fn move_to_untyped(&mut self) -> ScalarValue {
+        std::mem::replace(self, ScalarValue::Null(DataType::Null))
+    }
+}
+
+impl MoveToUntyped<Box<LogicalPlan>> for Box<LogicalPlan> {
+    #[inline]
+    fn move_to_untyped(&mut self) -> Box<LogicalPlan> {
+        Box::new(self.take())
+    }
+}
+
+impl MoveToUntyped<Box<UntypedExpr>> for Box<Expr> {
+    #[inline]
+    fn move_to_untyped(&mut self) -> Box<UntypedExpr> {
+        Box::new(UntypedExpr::from(self.take()))
+    }
+}
+
+impl MoveToUntyped<Option<Box<UntypedExpr>>> for Option<Box<Expr>> {
+    #[inline]
+    fn move_to_untyped(&mut self) -> Option<Box<UntypedExpr>> {
+        self.take()
+            .map(|mut e| Box::new(UntypedExpr::from(e.take())))
+    }
+}
+
+impl MoveToUntyped<Vec<UntypedExpr>> for Vec<Expr> {
+    #[inline]
+    fn move_to_untyped(&mut self) -> Vec<UntypedExpr> {
+        std::mem::take(self)
+            .into_iter()
+            .map(UntypedExpr::from)
+            .collect()
+    }
+}
+
+impl MoveToUntyped<Vec<UntypedSortExpr>> for Vec<SortExpr> {
+    #[inline]
+    fn move_to_untyped(&mut self) -> Vec<UntypedSortExpr> {
+        std::mem::take(self)
+            .into_iter()
+            .map(UntypedSortExpr::from)
+            .collect()
+    }
+}
+
+impl MoveToUntyped<Vec<(UntypedExpr, UntypedExpr)>> for Vec<(Expr, Expr)> {
+    #[inline]
+    fn move_to_untyped(&mut self) -> Vec<(UntypedExpr, UntypedExpr)> {
+        std::mem::take(self)
+            .into_iter()
+            .map(|(w, t)| (UntypedExpr::from(w), UntypedExpr::from(t)))
+            .collect()
+    }
+}
+
+macro_rules! impl_from_expr_for_untyped {
+    (
+        tuples: [$($tuple:ident),* $(,)?];
+        structs: [$($variant:ident { $($field:ident),+ } $(cached [$($cached:ident),+])?),* $(,)?]
+    ) => {
+        impl From<Expr> for UntypedExpr {
+            #[stacksafe]
+            fn from(mut expr: Expr) -> Self {
+                match &mut expr {
+                    $(Expr::$tuple(v) => UntypedExpr::$tuple(v.move_to_untyped()),)*
+                    $(Expr::$variant { $($field,)+ $($($cached: _,)+)? } => UntypedExpr::$variant {
+                        $($field: $field.move_to_untyped(),)+
+                    },)*
+                }
+            }
+        }
+    };
+}
+
+crate::expr::for_each_shared_expr_variant!(impl_from_expr_for_untyped);

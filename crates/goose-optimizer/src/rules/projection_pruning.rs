@@ -283,38 +283,19 @@ fn window_must_retain(w: &goose_ir::WindowExpr) -> bool {
 }
 
 fn required_for<'a>(
-    input: &LogicalPlan,
     mut keys: HashSet<ColumnId>,
     expressions: impl IntoIterator<Item = &'a Expr>,
 ) -> HashSet<ColumnId> {
-    add_required_keys(&input.schema_ref(), &mut keys, expressions);
+    add_required_keys(&mut keys, expressions);
     keys
 }
 
-// Evaluation uses the first matching slot, even if a duplicate would prevent
-// synthesizing a new reference. Share one index across all projection outputs.
 fn add_required_keys<'a>(
-    schema: &Schema,
     keys: &mut HashSet<ColumnId>,
     expressions: impl IntoIterator<Item = &'a Expr>,
 ) {
     for expr in expressions {
-        expr.any_expr(&mut |node| {
-            match node {
-                Expr::Column { id, .. } => {
-                    if id.is_bound() {
-                        keys.insert(*id);
-                    }
-                }
-                Expr::ScalarSubquery(p)
-                | Expr::Exists { subquery: p, .. }
-                | Expr::InSubquery { subquery: p, .. } => {
-                    p.outer_reference_ids_in(1, schema, keys);
-                }
-                _ => {}
-            }
-            false
-        });
+        expr.referenced_column_ids(keys);
     }
 }
 
@@ -372,7 +353,7 @@ fn passthrough_input<'a>(
 ) -> Option<(&'a LogicalPlan, HashSet<ColumnId>)> {
     match plan {
         LogicalPlan::Filter { input, predicate } => {
-            Some((input, required_for(input, required.clone(), [predicate])))
+            Some((input, required_for(required.clone(), [predicate])))
         }
         LogicalPlan::Unnest {
             input,
@@ -381,11 +362,11 @@ fn passthrough_input<'a>(
             ..
         } => Some((
             input,
-            required_for(input, required.clone(), exprs.iter().chain(outer_on)),
+            required_for(required.clone(), exprs.iter().chain(outer_on)),
         )),
         LogicalPlan::Sort { input, exprs } => Some((
             input,
-            required_for(input, required.clone(), exprs.iter().map(|e| &e.expr)),
+            required_for(required.clone(), exprs.iter().map(|e| &e.expr)),
         )),
         LogicalPlan::Limit { input, .. } => Some((input, required.clone())),
         _ => None,
@@ -511,7 +492,7 @@ fn collect_cte_uses_memo<'a>(
                 .filter(|(expr, field)| keeps_projection(expr, field, required))
                 .map(|(expr, _)| expr);
             let cid = child_ids.and_then(|ids| ids.first().copied());
-            collect(input, required_for(input, HashSet::new(), kept), cid)
+            collect(input, required_for(HashSet::new(), kept), cid)
         }
         LogicalPlan::Window {
             input,
@@ -526,7 +507,7 @@ fn collect_cte_uses_memo<'a>(
                 .filter(|(_, keep)| *keep)
                 .flat_map(|(w, _)| w.expressions());
             let cid = child_ids.and_then(|ids| ids.first().copied());
-            collect(input, required_for(input, required.clone(), exprs), cid)
+            collect(input, required_for(required.clone(), exprs), cid)
         }
         LogicalPlan::Aggregate {
             input,
@@ -545,7 +526,7 @@ fn collect_cte_uses_memo<'a>(
             let cid = child_ids.and_then(|ids| ids.first().copied());
             collect(
                 input,
-                required_for(input, HashSet::new(), group_exprs.iter().chain(kept)),
+                required_for(HashSet::new(), group_exprs.iter().chain(kept)),
                 cid,
             )
         }
@@ -765,7 +746,7 @@ fn prune_inner(
             } else {
                 owned_needed = {
                     let mut n = required.clone();
-                    add_required_keys(&spec.schema, &mut n, &spec.filters);
+                    add_required_keys(&mut n, &spec.filters);
                     n
                 };
                 &owned_needed
@@ -804,19 +785,13 @@ fn prune_inner(
             schema,
         } => {
             let cid = child_ids.as_ref().and_then(|ids| ids.first().copied());
-            let in_schema_arc = cid.map(|id| memo.schema_of(id));
-            let input_schema = match &in_schema_arc {
-                Some(s) => std::borrow::Cow::Borrowed(s.as_ref()),
-                None => input.schema_ref(),
-            };
             let any_dropped = exprs
                 .iter()
                 .zip(schema.fields.iter())
                 .any(|(expr, field)| !keeps_projection(expr, field, required));
             if !any_dropped {
                 let mut child_req = HashSet::new();
-                add_required_keys(&input_schema, &mut child_req, exprs.iter());
-                drop(input_schema);
+                add_required_keys(&mut child_req, exprs.iter());
                 let (new_input, child_changed, next_cid) =
                     prune_with_id(input.take(), &child_req, uses, cid, memo)?;
                 **input = new_input;
@@ -859,8 +834,7 @@ fn prune_inner(
                 };
 
             let mut child_req = HashSet::new();
-            add_required_keys(&input_schema, &mut child_req, &final_exprs);
-            drop(input_schema);
+            add_required_keys(&mut child_req, &final_exprs);
             let (new_input, child_changed, next_cid) =
                 prune_with_id(input.take(), &child_req, uses, cid, memo)?;
             **input = new_input;
@@ -906,20 +880,11 @@ fn prune_inner(
                 }
             }
             let cid = child_ids.as_ref().and_then(|ids| ids.first().copied());
-            let in_schema_arc = cid.map(|id| memo.schema_of(id));
             let mut child_req = required.clone();
-            match &in_schema_arc {
-                Some(s) => add_required_keys(
-                    s,
-                    &mut child_req,
-                    kept_windows.iter().flat_map(|w| w.expressions()),
-                ),
-                None => add_required_keys(
-                    &input.schema_ref(),
-                    &mut child_req,
-                    kept_windows.iter().flat_map(|w| w.expressions()),
-                ),
-            }
+            add_required_keys(
+                &mut child_req,
+                kept_windows.iter().flat_map(|w| w.expressions()),
+            );
             let (new_input, child_changed, next_cid) =
                 prune_with_id(input.take(), &child_req, uses, cid, memo)?;
             if kept_windows.is_empty() {
@@ -997,13 +962,9 @@ fn prune_inner(
                 kept.push(count);
             }
             *aggr_exprs = kept;
-            let mut child_req = HashSet::new();
-            add_required_keys(
-                &input_schema,
-                &mut child_req,
-                group_exprs.iter().chain(aggr_exprs.iter()),
-            );
             drop(input_schema);
+            let mut child_req = HashSet::new();
+            add_required_keys(&mut child_req, group_exprs.iter().chain(aggr_exprs.iter()));
             let (new_input, input_changed, next_cid) =
                 prune_with_id(input.take(), &child_req, uses, cid, memo)?;
             **input = new_input;

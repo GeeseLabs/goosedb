@@ -148,7 +148,7 @@ fn fold_elided_join_projections(
         needed.clone_from(&left_out);
         let mut refs = HashSet::new();
         for key in keys {
-            key.referenced_ids_in(input, &mut refs);
+            key.referenced_column_ids(&mut refs);
         }
         for key in refs {
             let Some(slot) = input.index_of_id(key) else {

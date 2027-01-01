@@ -95,7 +95,7 @@ pub struct DictJoinPlan {
 fn reads_slot(expr: &Expr, schema: &Schema, slot: usize) -> bool {
     let field = schema.field(slot);
     let mut keys = HashSet::new();
-    expr.referenced_ids_in(schema, &mut keys);
+    expr.referenced_column_ids(&mut keys);
     keys.contains(&field.column_id())
         || expr.any_expr(&mut |e| matches!(e, Expr::Column { name, .. } if *name == field.name))
 }
@@ -350,7 +350,7 @@ pub fn plan_dictionary_joins(
             .iter()
             .filter(|e| column_slot(e, &input_schema).is_none()),
     ) {
-        expr.referenced_ids_in(&input_schema, &mut referenced);
+        expr.referenced_column_ids(&mut referenced);
     }
     for &key in &referenced {
         if input_schema.index_of_id(key).is_none() {

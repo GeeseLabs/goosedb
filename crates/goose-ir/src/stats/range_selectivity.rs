@@ -166,7 +166,7 @@ pub(crate) fn conjunction_fraction<'a>(
     let mut source = None;
     for term in remaining {
         let mut refs = HashSet::new();
-        term.referenced_ids_in(schema, &mut refs);
+        term.referenced_column_ids(&mut refs);
         if let Some((fraction, origin)) = refs
             .is_disjoint(&covered)
             .then(|| disjoint_branch_fraction(term, schema, column_stats, frequency))

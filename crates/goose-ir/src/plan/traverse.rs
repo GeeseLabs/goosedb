@@ -195,30 +195,9 @@ impl LogicalPlan {
     }
 
     /// Collect authoritative bound [`ColumnId`] references to a given enclosing query,
-    /// resolving unbound outer references against `schema`.
-    #[stacksafe::stacksafe]
-    pub fn outer_reference_ids_in(
-        &self,
-        depth: usize,
-        schema: &Schema,
-        out: &mut HashSet<ColumnId>,
-    ) {
-        self.any_expr(&mut |e| {
-            if let Expr::OuterColumn { id, depth: d, .. } = e {
-                if *d == depth && id.is_bound() {
-                    out.insert(*id);
-                }
-            } else if let Some(p) = e.subquery_plan() {
-                p.outer_reference_ids_in(depth + 1, schema, out);
-            }
-            false
-        });
-    }
-
-    /// Collect authoritative bound [`ColumnId`] references to a given enclosing query,
     /// respecting nested lexical scopes.
     #[stacksafe::stacksafe]
-    pub(crate) fn outer_reference_ids(&self, depth: usize, out: &mut HashSet<ColumnId>) {
+    pub fn outer_reference_ids(&self, depth: usize, out: &mut HashSet<ColumnId>) {
         self.any_expr(&mut |e| {
             if let Expr::OuterColumn { id, depth: d, .. } = e {
                 if *d == depth && id.is_bound() {

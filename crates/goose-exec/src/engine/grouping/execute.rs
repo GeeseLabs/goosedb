@@ -822,7 +822,7 @@ fn try_enable_narrow_decimal_scan(
     };
     let mut group_keys = std::collections::HashSet::new();
     for g in &agg_exec.group_exprs {
-        g.referenced_ids_in(input_schema, &mut group_keys);
+        g.referenced_column_ids(&mut group_keys);
     }
     let mut group_slots = vec![false; input_schema.len()];
     for key in group_keys {
