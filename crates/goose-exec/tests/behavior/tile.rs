@@ -171,7 +171,7 @@ fn probe_visits_are_after_the_residual_and_before_downstream_filters() {
     let probe = col_ref(ls.field(0));
     let key = col_ref(rs.field(0));
     let value = col_ref(rs.field(1));
-    let label = |k| ScalarValue::Utf8(format!("long variable payload for {k}").into());
+    let label = |k| ScalarValue::Utf8(format!("long variable payload for {k}"));
     let null = || ScalarValue::Null(DataType::Int64);
     let catalog = Default::default();
     for kind in [

@@ -171,7 +171,7 @@ fn build_cardinality_counts_only_sql_matching_keys() {
             let payload = |x| match ty {
                 DataType::Int32 => ScalarValue::Int32(x as i32),
                 DataType::Int64 => Int64(x),
-                _ => ScalarValue::Utf8(format!("a common prefix for {x}").into()),
+                _ => ScalarValue::Utf8(format!("a common prefix for {x}")),
             };
             let schema = Arc::new(Schema::from_fields([
                 Field::new("k", DataType::Int64, false),

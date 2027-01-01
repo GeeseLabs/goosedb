@@ -317,7 +317,7 @@ pub const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ),
     ("crates/goose-exec/src/operators/sort/merge.rs", 1, 0, 0),
     ("crates/goose-exec/src/operators/unnest.rs", 1, 0, 0),
-    ("crates/goose-exec/src/operators/witness.rs", 2, 0, 0),
+    ("crates/goose-exec/src/operators/witness.rs", 1, 0, 0),
     ("crates/goose-exec/src/pool.rs", 4, 0, 1),
     ("crates/goose-exec/src/pool/credit.rs", 1, 0, 2),
     ("crates/goose-exec/src/pool/signal.rs", 1, 0, 0),
