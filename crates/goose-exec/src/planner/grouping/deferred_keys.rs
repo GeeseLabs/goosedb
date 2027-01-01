@@ -277,7 +277,7 @@ fn plan_one_deferred_join(
             .iter()
             .filter(|e| column_slot(e, group_input).is_none()),
     ) {
-        expr.referenced_ids_in(group_input, &mut referenced);
+        expr.referenced_column_ids(&mut referenced);
     }
     for key in referenced {
         group_input.index_of_id(key)?;

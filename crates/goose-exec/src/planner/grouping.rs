@@ -83,7 +83,7 @@ fn compute_needed_output_cols(exprs: &[&Expr], schema: &Schema) -> Vec<bool> {
     let mut keys = HashSet::new();
     for expr in exprs {
         keys.clear();
-        expr.referenced_ids_in(schema, &mut keys);
+        expr.referenced_column_ids(&mut keys);
         for k in &keys {
             if let Some(idx) = schema.index_of_id(*k) {
                 needed[idx] = true;

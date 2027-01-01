@@ -409,7 +409,7 @@ fn push_distinct_below_join(
         let mut key_ndvs = Vec::with_capacity(keys.len());
         for k in &keys {
             let mut columns = HashSet::new();
-            k.referenced_ids_in(&fs, &mut columns);
+            k.referenced_column_ids(&mut columns);
             let ndv = join_keys
                 .iter()
                 .find(|(l, r)| (if swapped { r } else { l }) == k)

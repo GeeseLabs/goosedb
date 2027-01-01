@@ -48,7 +48,10 @@ impl SqlBinder<'_> {
             // Without a literal sigma, wildcards treat both forms alike. Keep
             // LIKE(LOWER(column), ...) recognizable for scan pushdown.
             let normalize_sigma = match &pattern {
-                UntypedExpr::Literal(ScalarValue::Utf8(s)) => s.contains(['Σ', 'σ', 'ς']),
+                UntypedExpr::Literal(ScalarValue::Utf8(s))
+                | UntypedExpr::Typed(Expr::Literal(ScalarValue::Utf8(s))) => {
+                    s.contains(['Σ', 'σ', 'ς'])
+                }
                 _ => true,
             };
             if let Some(esc) = escape.take() {
@@ -233,7 +236,8 @@ fn ilike_fold(value: UntypedExpr, normalize_sigma: bool) -> UntypedExpr {
 // Re-quote escape pairs before folding so an ordinary letter cannot turn
 // into an escape. A trailing escape stays unpaired for LIKE to diagnose.
 fn ilike_pattern(pattern: UntypedExpr, escape: UntypedExpr) -> (UntypedExpr, UntypedExpr) {
-    if let UntypedExpr::Literal(ScalarValue::Utf8(token)) = &escape
+    if let UntypedExpr::Literal(ScalarValue::Utf8(token))
+    | UntypedExpr::Typed(Expr::Literal(ScalarValue::Utf8(token))) = &escape
         && token.chars().all(|c| !c.is_alphabetic())
     {
         return (pattern, escape);
@@ -265,6 +269,9 @@ fn untyped_is_volatile(expr: &UntypedExpr) -> bool {
         | UntypedExpr::Exists { subquery: plan, .. }
         | UntypedExpr::InSubquery { subquery: plan, .. } => {
             plan.volatility() == goose_ir::Volatility::Volatile
+        }
+        UntypedExpr::Typed(typed) => {
+            typed.intrinsic_properties().volatility == goose_ir::Volatility::Volatile
         }
         _ => false,
     })

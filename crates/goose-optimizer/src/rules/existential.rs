@@ -377,7 +377,6 @@ struct DisjointInnerEquiJoin<'a> {
     left_keys: HashSet<ColumnId>,
     right_keys: HashSet<ColumnId>,
     on: Vec<(Expr, Expr)>,
-    schema: &'a Schema,
 }
 
 fn match_disjoint_inner_equijoin(plan: &LogicalPlan) -> Option<DisjointInnerEquiJoin<'_>> {
@@ -386,7 +385,7 @@ fn match_disjoint_inner_equijoin(plan: &LogicalPlan) -> Option<DisjointInnerEqui
         right,
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
         condition,
-        schema,
+        ..
     } = plan
     else {
         return None;
@@ -422,7 +421,6 @@ fn match_disjoint_inner_equijoin(plan: &LogicalPlan) -> Option<DisjointInnerEqui
         left_keys,
         right_keys,
         on,
-        schema,
     })
 }
 
@@ -515,7 +513,7 @@ fn semi_unprojected_join_side<'a>(
     let kept_project_slots = if let Some((proj_exprs, proj_schema)) = project_opt {
         let mut agg_refs = HashSet::new();
         for g in group_exprs {
-            g.referenced_ids_in(proj_schema, &mut agg_refs);
+            g.referenced_column_ids(&mut agg_refs);
         }
         if agg_refs.is_empty() {
             return None;
@@ -526,7 +524,7 @@ fn semi_unprojected_join_side<'a>(
                 if !proj_exprs[idx].is_deterministic_scalar() {
                     return None;
                 }
-                proj_exprs[idx].referenced_ids_in(eq.schema, &mut refs);
+                proj_exprs[idx].referenced_column_ids(&mut refs);
                 kept.push(idx);
             } else if !matches!(&proj_exprs[idx], Expr::Column { .. }) {
                 // Do not drop an unused projection expression that may fail at runtime.
@@ -536,7 +534,7 @@ fn semi_unprojected_join_side<'a>(
         Some(kept)
     } else {
         for g in group_exprs {
-            g.referenced_ids_in(eq.schema, &mut refs);
+            g.referenced_column_ids(&mut refs);
         }
         None
     };

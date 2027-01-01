@@ -539,7 +539,7 @@ fn execute_charged(
     let mut names = std::collections::HashSet::new();
     for w in exprs {
         for e in w.expressions() {
-            e.referenced_ids_in(input, &mut names);
+            e.referenced_column_ids(&mut names);
         }
     }
     let indices: Vec<_> = input

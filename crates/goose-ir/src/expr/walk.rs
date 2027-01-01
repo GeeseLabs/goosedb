@@ -15,16 +15,18 @@
 use std::collections::HashSet;
 
 use goose_types::ColumnId;
-use goose_types::Schema;
 
 use crate::LogicalPlan;
+use crate::UntypedExpr;
 use crate::expr::Expr;
 use crate::expr::ScalarFunc;
 
-/// Store plans and expressions at their own sizes while preserving worklist order.
+/// Store plans, typed expressions, and untyped expressions at their own sizes while draining
+/// nested trees iteratively without stack recursion.
 #[derive(Default)]
 pub(crate) struct DropWorklist {
     exprs: Vec<Expr>,
+    untyped: Vec<UntypedExpr>,
     plans: Vec<(usize, crate::LogicalPlan)>,
 }
 
@@ -32,6 +34,12 @@ impl DropWorklist {
     pub(crate) fn push_expr(&mut self, expr: Expr) {
         if !expr.is_leaf() {
             self.exprs.push(expr);
+        }
+    }
+
+    pub(crate) fn push_untyped(&mut self, expr: UntypedExpr) {
+        if !expr.is_leaf() {
+            self.untyped.push(expr);
         }
     }
 
@@ -44,7 +52,9 @@ impl DropWorklist {
 
     pub(crate) fn drain(mut self) {
         loop {
-            if self
+            if let Some(mut node) = self.untyped.pop() {
+                push_untyped_drop_children(&mut node, &mut self);
+            } else if self
                 .plans
                 .last()
                 .is_some_and(|(depth, _)| *depth == self.exprs.len())
@@ -58,6 +68,25 @@ impl DropWorklist {
             }
         }
     }
+}
+
+pub(crate) fn push_untyped_drop_children(node: &mut UntypedExpr, stack: &mut DropWorklist) {
+    match node {
+        UntypedExpr::Typed(inner) => {
+            stack.push_expr(inner.take());
+            return;
+        }
+        UntypedExpr::ScalarSubquery(plan)
+        | UntypedExpr::Exists { subquery: plan, .. }
+        | UntypedExpr::InSubquery { subquery: plan, .. } => {
+            stack.push_plan(plan.take());
+        }
+        _ => {}
+    }
+    let Ok(()) = node.try_for_each_child_mut(|child| {
+        stack.push_untyped(child.take());
+        Ok::<_, std::convert::Infallible>(())
+    });
 }
 
 fn push_expr_drop_children(node: &mut Expr, stack: &mut DropWorklist) {
@@ -89,7 +118,7 @@ enum ScopeRef<'a> {
 }
 
 macro_rules! expr_children {
-    ($name:ident, $iter:ident, $deref:ident $(,$mutable:ident)? $(; $located:ident, $json_cast:ident)?) => {
+    ($name:ident, $iter:ident, $deref:ident $(,$mutable:ident)? $(; $located:ident, $json_cast:ident, $typed:ident)?) => {
         pub(crate) fn $name<'a, E>(
             &'a $($mutable)? self,
             mut visit: impl FnMut(&'a $($mutable)? Self) -> Result<(), E>,
@@ -122,7 +151,7 @@ macro_rules! expr_children {
                     list.$iter().try_for_each(visit)
                 }
                 Self::Column { .. } | Self::OuterColumn { .. } | Self::ScalarSubquery(_)
-                | Self::Exists { .. } | Self::Literal(_) => Ok(()),
+                | Self::Exists { .. } | Self::Literal(_) $(| Self::$typed(_))? => Ok(()),
             }
         }
     };
@@ -130,10 +159,10 @@ macro_rules! expr_children {
 pub(crate) use expr_children;
 
 macro_rules! impl_expr_walk {
-    ($ty:ident $(; $located:ident, $json_cast:ident)?) => {
+    ($ty:ident $(; $located:ident, $json_cast:ident, $typed:ident)?) => {
         impl $ty {
-            $crate::expr::expr_children!(try_for_each_child_mut, iter_mut, as_deref_mut, mut $(; $located, $json_cast)?);
-            fn is_leaf(&self) -> bool {
+            $crate::expr::expr_children!(try_for_each_child_mut, iter_mut, as_deref_mut, mut $(; $located, $json_cast, $typed)?);
+            pub(crate) fn is_leaf(&self) -> bool {
                 matches!(
                     self,
                     Self::Literal(_)
@@ -141,7 +170,7 @@ macro_rules! impl_expr_walk {
                         | Self::OuterColumn { .. }
                 )
             }
-            $crate::expr::expr_children!(try_for_each_child, iter, as_deref $(; $located, $json_cast)?);
+            $crate::expr::expr_children!(try_for_each_child, iter, as_deref $(; $located, $json_cast, $typed)?);
             /// Walk this expression within its lexical scope. Subquery plans are separate scopes.
             #[stacksafe::stacksafe]
             pub fn any_expr<'a>(&'a self, test: &mut impl FnMut(&'a Self) -> bool) -> bool {
@@ -236,18 +265,6 @@ impl Expr {
                 visit(ScopeRef::Subquery(subquery));
             }
             false
-        });
-    }
-
-    /// Collect bound [`ColumnId`]s referenced by this expression.
-    pub fn referenced_ids_in(&self, schema: &Schema, out: &mut HashSet<ColumnId>) {
-        self.walk_scope_refs(&mut |node| match node {
-            ScopeRef::Column(id, _, _) => {
-                if id.is_bound() {
-                    out.insert(id);
-                }
-            }
-            ScopeRef::Subquery(subquery) => subquery.outer_reference_ids_in(1, schema, out),
         });
     }
 

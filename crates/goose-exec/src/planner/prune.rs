@@ -332,9 +332,8 @@ fn prune_with<'a>(
     expressions: impl IntoIterator<Item = &'a Expr>,
     state: &mut Pruning<'_>,
 ) {
-    let schema = input.schema();
     for expr in expressions {
-        expr.referenced_ids_in(&schema, &mut required);
+        expr.referenced_column_ids(&mut required);
     }
     prune(input, &required, state);
 }
@@ -356,10 +355,8 @@ fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnId>, state: &mut Prun
                         .get(&spec.table_name)
                         .is_some_and(|ts| ts.supports_native_sub_column_scan());
                     let mut filter_ids = HashSet::new();
-                    if let Ok(fs) = spec.filter_schema() {
-                        for filter in &spec.filters {
-                            filter.referenced_ids_in(&fs, &mut filter_ids);
-                        }
+                    for filter in &spec.filters {
+                        filter.referenced_column_ids(&mut filter_ids);
                     }
                     let mut kept_output = Vec::with_capacity(spec.scan_fields.len());
                     for sf in std::mem::take(&mut spec.scan_fields) {
@@ -422,7 +419,7 @@ fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnId>, state: &mut Prun
                 let mut keys = required.clone();
                 if let Some(Partitioning::Hash(exprs, _)) = partitioning {
                     for key in exprs {
-                        key.referenced_ids_in(schema, &mut keys);
+                        key.referenced_column_ids(&mut keys);
                     }
                 }
                 let all_match_by_key = schema.fields.iter().all(|f| {
@@ -484,7 +481,7 @@ fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnId>, state: &mut Prun
                 if required.contains(&field.column_id())
                     || !goose_function::expr_is_infallible(expr, Some(&in_schema))
                 {
-                    expr.referenced_ids_in(&in_schema, &mut child_req);
+                    expr.referenced_column_ids(&mut child_req);
                     schema.fields.push(field);
                     true
                 } else {

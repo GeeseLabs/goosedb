@@ -1494,3 +1494,21 @@ fn approx_quantiles_validates_each_element_exactly() {
         assert_eq!(quantile(element), Err(ErrorCode::InvalidSql));
     }
 }
+
+#[test]
+fn typed_untyped_expr_passes_through_without_rechecking_and_still_guards_try() {
+    let schema = schema();
+    let typed_col = type_check(col("i64"), &schema).unwrap();
+    // Already-typed subtrees pass straight through type_check even against an empty schema.
+    let passthrough = type_check(UntypedExpr::Typed(typed_col.clone()), &Schema::empty()).unwrap();
+    assert_eq!(passthrough, typed_col);
+
+    // TRY must still reject aggregates hidden inside an already-typed alias subtree.
+    let typed_agg = type_check(aggregate(AggFunc::Sum, vec![col("i64")]), &schema).unwrap();
+    let err = type_check(
+        UntypedExpr::Try(Box::new(UntypedExpr::Typed(typed_agg))),
+        &schema,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSql);
+}

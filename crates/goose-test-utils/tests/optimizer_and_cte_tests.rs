@@ -982,6 +982,28 @@ fn exact_coercion_validation_iterative_drop_and_oracle_case() {
             }
             drop(untyped);
 
+            let mut deep_typed = Expr::Literal(ScalarValue::Int64(1));
+            for _ in 0..6_000 {
+                deep_typed = Expr::BinaryExpr {
+                    left: Box::new(deep_typed),
+                    op: BinaryOp::Add,
+                    right: Box::new(Expr::Literal(ScalarValue::Int64(1))),
+                    data_type: DataType::Int64,
+                };
+            }
+            let untyped_typed = UntypedExpr::Typed(deep_typed);
+            drop(untyped_typed);
+
+            let mut deep_subquery = LogicalPlan::one_row();
+            for _ in 0..4_000 {
+                deep_subquery = LogicalPlan::Filter {
+                    input: Box::new(deep_subquery),
+                    predicate: Expr::Literal(ScalarValue::Boolean(true)),
+                };
+            }
+            let untyped_subquery = UntypedExpr::ScalarSubquery(Box::new(deep_subquery));
+            drop(untyped_subquery);
+
             let empty = LogicalPlan::one_row();
             let mut p = empty;
             for _ in 0..4_000 {

@@ -52,14 +52,20 @@ pub(crate) struct InputSite {
 
 impl InputSite {
     pub(crate) fn of(expr: &UntypedExpr) -> Self {
+        let is_literal = |e: &UntypedExpr| {
+            matches!(
+                e,
+                UntypedExpr::Literal(_) | UntypedExpr::Typed(Expr::Literal(_))
+            )
+        };
         match expr {
             UntypedExpr::Located { span, expr } => Self {
                 span: Some(*span),
-                literal: matches!(expr.as_ref(), UntypedExpr::Literal(_)),
+                literal: is_literal(expr),
             },
             _ => Self {
                 span: None,
-                literal: matches!(expr, UntypedExpr::Literal(_)),
+                literal: is_literal(expr),
             },
         }
     }
@@ -105,18 +111,29 @@ fn check_cast_node(
 
 /// Checks that TRY cannot enclose operations evaluated outside the scalar kernel.
 pub(crate) fn validate_try_operand(expr: &UntypedExpr) -> exn::Result<(), FunctionError> {
-    if expr.any_expr(&mut |node| {
-        matches!(
-            node,
-            UntypedExpr::Aggregate { .. }
-                | UntypedExpr::ScalarFunction {
-                    func: ScalarFunc::Unnest,
-                    ..
-                }
-                | UntypedExpr::ScalarSubquery(_)
-                | UntypedExpr::InSubquery { .. }
-                | UntypedExpr::Exists { .. }
-        )
+    if expr.any_expr(&mut |node| match node {
+        UntypedExpr::Aggregate { .. }
+        | UntypedExpr::ScalarFunction {
+            func: ScalarFunc::Unnest,
+            ..
+        }
+        | UntypedExpr::ScalarSubquery(_)
+        | UntypedExpr::InSubquery { .. }
+        | UntypedExpr::Exists { .. } => true,
+        UntypedExpr::Typed(typed) => typed.any_expr(&mut |inner| {
+            matches!(
+                inner,
+                Expr::Aggregate { .. }
+                    | Expr::ScalarFunction {
+                        func: ScalarFunc::Unnest,
+                        ..
+                    }
+                    | Expr::ScalarSubquery(_)
+                    | Expr::InSubquery { .. }
+                    | Expr::Exists { .. }
+            )
+        }),
+        _ => false,
     }) {
         exn::bail!(FunctionError::invalid_sql(
             "TRY requires a scalar expression"
@@ -139,6 +156,7 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
             diagnostic.span = Some(*span);
             err.raise(diagnostic)
         }),
+        UntypedExpr::Typed(inner) => Ok(inner.take()),
         UntypedExpr::OuterColumn {
             id,
             qualifier,

@@ -106,7 +106,7 @@ impl SqlBinder<'_> {
             .find_name(scope, qualifier, name, aliases)?
             .map(|found| match found {
                 ResolvedName::Column(col, depth) => scope_column_expr(col, depth),
-                ResolvedName::Alias(expr) => UntypedExpr::from(expr.clone()),
+                ResolvedName::Alias(expr) => UntypedExpr::Typed(expr.clone()),
             }))
     }
 

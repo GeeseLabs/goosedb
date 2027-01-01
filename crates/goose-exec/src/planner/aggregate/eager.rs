@@ -485,7 +485,7 @@ pub(crate) fn join_with_cost(
     let mut dimension_key = false;
     for g in &groups {
         let mut columns = HashSet::new();
-        g.referenced_ids_in(&ds, &mut columns);
+        g.referenced_column_ids(&mut columns);
         if !columns.is_empty() && columns.iter().all(|&c| ds.index_of_id(c).is_some()) {
             dimension_key = true;
         } else if !total_argument(g, &fs, None) {
@@ -652,7 +652,7 @@ pub(crate) fn join_with_cost(
         let mut key_ndvs = Vec::with_capacity(keys.len());
         for k in &keys {
             let mut columns = HashSet::new();
-            k.referenced_ids_in(&fs, &mut columns);
+            k.referenced_column_ids(&mut columns);
             let ndv = on
                 .iter()
                 .find(|(l, r)| (if swapped { r } else { l }) == k)

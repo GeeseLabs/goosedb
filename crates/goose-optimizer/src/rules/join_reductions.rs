@@ -196,11 +196,10 @@ fn pull_scalar_cross_above_aggregate(
     {
         return None;
     }
-    let combined = ms.merge(&ss);
 
     for g in group_exprs {
         let mut refs = HashSet::new();
-        g.referenced_ids_in(&combined, &mut refs);
+        g.referenced_column_ids(&mut refs);
         if refs.iter().any(|k| scalar_keys.contains(k)) {
             return None;
         }
@@ -218,7 +217,7 @@ fn pull_scalar_cross_above_aggregate(
     for (idx, a) in aggr_exprs.iter().enumerate() {
         let out_field = schema.field(group_exprs.len() + idx);
         let mut refs = HashSet::new();
-        a.referenced_ids_in(&combined, &mut refs);
+        a.referenced_column_ids(&mut refs);
         let touches_main = refs.iter().any(|k| main_keys.contains(k));
         let touches_scalar = refs.iter().any(|k| scalar_keys.contains(k));
         if !touches_scalar {

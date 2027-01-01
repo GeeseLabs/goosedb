@@ -32,6 +32,7 @@ use stacksafe::stacksafe;
 pub(crate) use walk::DropWorklist;
 pub(crate) use walk::expr_children;
 pub(crate) use walk::impl_expr_walk;
+pub(crate) use walk::push_untyped_drop_children;
 
 use crate::IrError;
 use crate::types::ColumnId;
@@ -177,33 +178,64 @@ macro_rules! impl_node_clone {
     };
 }
 
-// Bound expressions cache the result type of operators. Untyped expressions share their shape.
-macro_rules! impl_ir_clone {
-    ($ty:ident $(, $result_type:ident)? $(; $located:ident, $json_cast:ident)?) => {
-        $crate::expr::impl_node_clone! {
-            $ty;
-            ScalarSubquery, Literal, Try, IsNull, IsNotNull;
-            $($located { expr, span }, $json_cast { expr, try_cast },)?
-            OuterColumn { id, qualifier, name, data_type, nullable, depth },
-            Exists { subquery, negated },
-            InSubquery { expr, subquery, negated, comparison },
-            Column { id, qualifier, name $(, $result_type)? },
-            BinaryExpr { left, op, right $(, $result_type)? },
-            UnaryExpr { op, expr $(, $result_type)? },
-            Cast { expr, data_type },
-            TryCast { expr, data_type },
-            Aggregate { func, args, order_by, distinct, ignore_nulls, limit, filter $(, $result_type)? },
-            ScalarFunction { func, args $(, $result_type)? },
-            Case { operand, when_then, else_expr $(, $result_type)? },
-            Between { expr, negated, low, high },
-            InList { expr, list, negated }
+// Shared structural variants of `Expr` (which caches `data_type` on operators) and
+// `UntypedExpr`. Drives both exhaustive `Clone` implementations and `From<Expr> for UntypedExpr`.
+macro_rules! for_each_shared_expr_variant {
+    ($mac:path $(, $($extra:tt)*)?) => {
+        $mac! {
+            $($($extra)*;)?
+            tuples: [ScalarSubquery, Literal, Try, IsNull, IsNotNull];
+            structs: [
+                OuterColumn { id, qualifier, name, data_type, nullable, depth },
+                Exists { subquery, negated },
+                InSubquery { expr, subquery, negated, comparison },
+                Column { id, qualifier, name } cached [data_type],
+                BinaryExpr { left, op, right } cached [data_type],
+                UnaryExpr { op, expr } cached [data_type],
+                Cast { expr, data_type },
+                TryCast { expr, data_type },
+                Aggregate { func, args, order_by, distinct, ignore_nulls, limit, filter } cached [data_type],
+                ScalarFunction { func, args } cached [data_type],
+                Case { operand, when_then, else_expr } cached [data_type],
+                Between { expr, negated, low, high },
+                InList { expr, list, negated },
+            ]
         }
     };
 }
+
+macro_rules! impl_ir_clone {
+    (
+        $ty:ident, include_cached;
+        tuples: [$($tuple:ident),* $(,)?];
+        structs: [$($variant:ident { $($field:ident),+ } $(cached [$($cached:ident),+])?),* $(,)?]
+    ) => {
+        $crate::expr::impl_node_clone! {
+            $ty;
+            $($tuple),*;
+            $($variant { $($field),+ $(, $($cached),+)? }),*
+        }
+    };
+    (
+        $ty:ident, skip_cached,
+        extra_tuples: [$($extra_tuple:ident),* $(,)?],
+        extra_structs: [$($extra_variant:ident { $($extra_field:ident),+ }),* $(,)?];
+        tuples: [$($tuple:ident),* $(,)?];
+        structs: [$($variant:ident { $($field:ident),+ } $(cached [$($cached:ident),+])?),* $(,)?]
+    ) => {
+        $crate::expr::impl_node_clone! {
+            $ty;
+            $($extra_tuple,)* $($tuple),*;
+            $($extra_variant { $($extra_field),+ },)*
+            $($variant { $($field),+ }),*
+        }
+    };
+}
+pub(crate) use for_each_shared_expr_variant;
 pub(crate) use impl_ir_clone;
 pub(crate) use impl_node_clone;
 
-impl_ir_clone!(Expr, data_type);
+for_each_shared_expr_variant!(impl_ir_clone, Expr, include_cached);
 
 /// A literal compared and hashed by physical representation via [`ScalarValue::bitwise_eq`]
 /// and [`ScalarValue::bitwise_hash`], as [`Expr::Literal`] is, rather than by SQL value.

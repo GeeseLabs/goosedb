@@ -223,7 +223,7 @@ pub(crate) fn has_parent_reference(plan: &LogicalPlan) -> bool {
 pub(crate) fn refers_to_left(right: &LogicalPlan, left: &LogicalPlan) -> bool {
     let schema = left.schema_ref();
     let mut ids = HashSet::new();
-    right.outer_reference_ids_in(1, &schema, &mut ids);
+    right.outer_reference_ids(1, &mut ids);
     ids.iter().any(|&id| schema.index_of_id(id).is_some())
 }
 
