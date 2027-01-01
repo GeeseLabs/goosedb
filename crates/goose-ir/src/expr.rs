@@ -781,7 +781,8 @@ impl Expr {
                 | ScalarFunc::ArrayLength
                 | ScalarFunc::ArrayPosition
                 | ScalarFunc::QuantifiedArray
-                | ScalarFunc::ObjectKeys => true,
+                | ScalarFunc::ObjectKeys
+                | ScalarFunc::CurrentSetting => true,
                 ScalarFunc::MakeArray
                 | ScalarFunc::JsonObject
                 | ScalarFunc::Concat

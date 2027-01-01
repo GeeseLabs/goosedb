@@ -25,7 +25,6 @@ use crate::binder::InsertCsvHint;
 use crate::binder::SqlBinder;
 use crate::binder::expr::SelectAliases;
 use crate::binder::expr::bind_data_type;
-use crate::binder::query::reject_unnest;
 use crate::binder::scan::FileScanOptions;
 use crate::binder::scan::FunctionArgPolicy;
 use crate::binder::scan::IcebergMetadataTable;
@@ -328,16 +327,11 @@ impl SqlBinder<'_> {
             &check_schema,
         )
         .map_err(SqlError::from_function)?;
-        reject_unnest(&expr, &format!("{} arguments", series.kind))?;
-        if self.contains_aggregate(&expr)
-            || self.contains_window(&expr)
-            || self.contains_grouping(&expr)
-        {
-            exn::bail!(SqlError::invalid_sql(format!(
-                "{}() arguments cannot use aggregate, window or grouping functions",
-                series.kind
-            )));
-        }
+        self.validate_scalar_clause_expr(
+            &expr,
+            &format!("{} arguments", series.kind),
+            series.span,
+        )?;
         if let goose_ir::Expr::ScalarFunction { args, .. } = &expr
             && args.len() == 3
             && registry.eval_constant_expr(&args[2]) == Some(ScalarValue::Int64(0))

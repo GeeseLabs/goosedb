@@ -36,6 +36,9 @@ pub struct AggregateDescriptor {
     pub name: &'static str,
     pub sql_callable: bool,
     pub aliases: &'static [&'static str],
+    pub supports_within_group: bool,
+    pub supports_order_by: bool,
+    pub supports_limit: bool,
 }
 
 fn resolve_aggregate_return_type(

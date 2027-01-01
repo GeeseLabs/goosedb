@@ -434,6 +434,34 @@ pub(crate) fn check_scalar_function(
                 }
             }
         }
+        ScalarArguments::CurrentSetting => {
+            let name_ty = args[0].get_type();
+            if !matches!(name_ty, DataType::Utf8 | DataType::Null) {
+                let mut err = FunctionError::type_mismatch(format!(
+                    "CURRENT_SETTING setting name must be VARCHAR, got {name_ty}"
+                ));
+                err.span = sites.first().and_then(|s| s.span);
+                exn::bail!(err);
+            }
+            coerce_in_place(&mut args[0], &DataType::Utf8);
+
+            let ok_ty = args[1].get_type();
+            if !matches!(ok_ty, DataType::Boolean | DataType::Null) {
+                let mut err = FunctionError::type_mismatch(format!(
+                    "CURRENT_SETTING missing_ok must be BOOLEAN, got {ok_ty}"
+                ));
+                err.span = sites.get(1).and_then(|s| s.span);
+                exn::bail!(err);
+            }
+            coerce_in_place(&mut args[1], &DataType::Boolean);
+
+            let snap_ty = args[2].get_type();
+            if snap_ty != DataType::Variant {
+                exn::bail!(FunctionError::type_mismatch(format!(
+                    "CURRENT_SETTING snapshot must be VARIANT, got {snap_ty}"
+                )));
+            }
+        }
     }
     Ok(goose_ir::scalar_fn(func, args))
 }

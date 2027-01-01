@@ -32,8 +32,9 @@ use goose_ir::Schema;
 use goose_ir::next_column_id;
 pub(crate) use transform::allocate_cte_id;
 use transform::build_aggregate_plan;
+pub(crate) use transform::coerce_boolean_predicate;
 pub(crate) use transform::reject_unnest;
-pub(crate) use transform::require_boolean;
+pub(crate) use transform::validate_scalar_clause_expr_with_specials;
 
 use crate::binder::BoundSelect;
 use crate::binder::SqlBinder;
@@ -516,20 +517,23 @@ impl SqlBinder<'_> {
         self.apply_planned_order(plan, out_scope, order)
     }
 
-    fn bind_select_from(&mut self, from: &[TableWithJoins]) -> exn::Result<BoundSelect, SqlError> {
-        let mut iter = from.iter();
-        let Some(first) = iter.next() else {
-            return Ok((LogicalPlan::one_row(), BindScope::default()));
-        };
-        let (mut acc_plan, mut acc_scope) = self.bind_table_with_joins(first)?;
-        for next_twj in iter {
+    pub(crate) fn bind_from_clauses(
+        &mut self,
+        mut acc_plan: LogicalPlan,
+        mut acc_scope: BindScope,
+        from: &[TableWithJoins],
+        lateral_label: &str,
+    ) -> exn::Result<BoundSelect, SqlError> {
+        for next_twj in from {
             if crate::binder::join::is_unnest(&next_twj.relation) {
+                crate::binder::join::reject_right_or_full_join(&next_twj.joins, lateral_label)?;
                 (acc_plan, acc_scope) =
                     self.bind_table_unnest(acc_plan, acc_scope, &next_twj.relation)?;
                 (acc_plan, acc_scope) = self.bind_joins(acc_plan, acc_scope, &next_twj.joins)?;
                 continue;
             }
             if crate::binder::join::is_flatten(&next_twj.relation) {
+                crate::binder::join::reject_right_or_full_join(&next_twj.joins, lateral_label)?;
                 (acc_plan, acc_scope) =
                     self.bind_table_flatten(acc_plan, acc_scope, &next_twj.relation)?;
                 (acc_plan, acc_scope) = self.bind_joins(acc_plan, acc_scope, &next_twj.joins)?;
@@ -542,10 +546,7 @@ impl SqlBinder<'_> {
                 if let PreparedSeries::Unnest { expr, uses_left } = prepared
                     && (series.lateral || uses_left || next_twj.joins.is_empty())
                 {
-                    crate::binder::join::reject_right_or_full_join(
-                        &next_twj.joins,
-                        "Comma-joined LATERAL table function",
-                    )?;
+                    crate::binder::join::reject_right_or_full_join(&next_twj.joins, lateral_label)?;
                     (acc_plan, acc_scope) = self
                         .bind_series_unnest_join(acc_plan, acc_scope, &series, expr, false, None)?;
                     (acc_plan, acc_scope) =
@@ -565,6 +566,19 @@ impl SqlBinder<'_> {
                 self.apply_join(acc_plan, acc_scope, r_plan, r_scope, JoinType::Cross, None)?;
         }
         Ok((acc_plan, acc_scope))
+    }
+
+    fn bind_select_from(&mut self, from: &[TableWithJoins]) -> exn::Result<BoundSelect, SqlError> {
+        let Some((first, rest)) = from.split_first() else {
+            return Ok((LogicalPlan::one_row(), BindScope::default()));
+        };
+        let (acc_plan, acc_scope) = self.bind_table_with_joins(first)?;
+        self.bind_from_clauses(
+            acc_plan,
+            acc_scope,
+            rest,
+            "Comma-joined LATERAL table function",
+        )
     }
 
     fn bind_select_projection(
@@ -670,22 +684,10 @@ impl SqlBinder<'_> {
         from_scope: &BindScope,
         aliases: &SelectAliases,
     ) -> exn::Result<LogicalPlan, SqlError> {
-        let mut pred = self.bind_expr_with_aliases(selection, from_scope, aliases)?;
-        reject_unnest(&pred, "WHERE")?;
-        require_boolean(&mut pred, "WHERE")?;
-        if self.contains_aggregate(&pred) {
-            exn::bail!(SqlError::invalid_sql(
-                "Aggregate functions are not allowed in WHERE"
-            ));
-        }
-        if self.contains_grouping(&pred) {
-            exn::bail!(SqlError::invalid_sql("GROUPING is not allowed in WHERE"));
-        }
-        if self.contains_window(&pred) {
-            exn::bail!(SqlError::invalid_sql(
-                "Window functions are not allowed in WHERE"
-            ));
-        }
+        let pred = self.bind_expr_with_aliases(selection, from_scope, aliases)?;
+        self.validate_scalar_clause_expr(&pred, "WHERE", selection.span)?;
+        let pred = coerce_boolean_predicate(pred, "WHERE")
+            .map_err(|err| SqlError::at_span(err, selection.span))?;
         Ok(LogicalPlan::Filter {
             input: Box::new(plan),
             predicate: pred,
@@ -751,7 +753,8 @@ fn validate_select_clauses(
                 SqlError::invalid_sql(format!("UNNEST is not allowed in {clause}")).with_span(span)
             );
         }
-        require_boolean(predicate, clause).map_err(|err| SqlError::at_span(err, span))?;
+        *predicate = coerce_boolean_predicate(predicate.take(), clause)
+            .map_err(|err| SqlError::at_span(err, span))?;
     }
     if bound_having
         .as_ref()

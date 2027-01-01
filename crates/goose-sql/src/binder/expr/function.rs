@@ -59,6 +59,7 @@ struct AggregateModifiers<'a> {
 struct BindContext<'a> {
     scope: &'a BindScope,
     aliases: &'a SelectAliases,
+    default_within_group: Option<&'a [ast::OrderByExpr]>,
 }
 
 impl SqlBinder<'_> {
@@ -77,30 +78,41 @@ impl SqlBinder<'_> {
         };
         let count_if = fname == "COUNT_IF";
         let count_distinct = fname == "COUNT_DISTINCT";
-        let aggregate = if count_if || count_distinct {
-            Some(AggFunc::Count)
+        let agg_desc = if count_if || count_distinct {
+            FuncRegistry::get().aggregate(AggFunc::Count)
         } else {
-            FuncRegistry::get()
-                .lookup_sql_aggregate(&fname)
-                .map(|desc| desc.func)
+            FuncRegistry::get().lookup_sql_aggregate(&fname)
         };
-        if func.filter.is_some() && aggregate.is_none() && func.over.is_none() {
+        let aggregate = agg_desc.map(|desc| desc.func);
+        let inherited_window = if self.in_scope_pipeline
+            && func.over.is_none()
+            && (count_if || FuncRegistry::get().lookup_sql_window(&fname).is_some())
+        {
+            self.pipe_window_spec
+                .borrow()
+                .clone()
+                .map(ast::WindowType::WindowSpec)
+        } else {
+            None
+        };
+        let effective_over = func.over.as_ref().or(inherited_window.as_ref());
+        let default_within_group = if self.in_scope_pipeline && effective_over.is_none() {
+            self.pipe_within_group.borrow().clone()
+        } else {
+            None
+        };
+        if func.filter.is_some() && aggregate.is_none() && effective_over.is_none() {
             exn::bail!(SqlError::invalid_sql(format!(
                 "FILTER on {fname} is not supported"
             )));
         }
-        if !func.within_group.is_empty()
-            && !matches!(
-                fname.as_str(),
-                "PERCENTILE_CONT" | "MODE" | "PERCENTILE_DISC"
-            )
-        {
+        if !func.within_group.is_empty() && !agg_desc.is_some_and(|d| d.supports_within_group) {
             exn::bail!(SqlError::invalid_sql(format!(
                 "Unsupported modifiers on {fname}"
             )));
         }
         if matches!(func.args, FunctionArguments::None)
-            && func.over.is_none()
+            && effective_over.is_none()
             && func.null_treatment.is_none()
             && let [part] = func.name.0.as_slice()
             && part.quote_style.is_none()
@@ -124,11 +136,8 @@ impl SqlBinder<'_> {
                                     "Duplicate ORDER BY clause on {fname}"
                                 )));
                             }
-                            if func.over.is_some()
-                                || !matches!(
-                                    aggregate,
-                                    Some(AggFunc::ArrayAgg | AggFunc::StringAgg)
-                                )
+                            if effective_over.is_some()
+                                || !agg_desc.is_some_and(|d| d.supports_order_by)
                             {
                                 exn::bail!(SqlError::invalid_sql(format!(
                                     "Unsupported argument clause on {fname}"
@@ -142,7 +151,9 @@ impl SqlBinder<'_> {
                                     "Duplicate LIMIT clause on {fname}"
                                 )));
                             }
-                            if func.over.is_some() || aggregate != Some(AggFunc::ArrayAgg) {
+                            if effective_over.is_some()
+                                || !agg_desc.is_some_and(|d| d.supports_limit)
+                            {
                                 exn::bail!(SqlError::invalid_sql(format!(
                                     "Unsupported LIMIT clause on {fname}"
                                 )));
@@ -175,6 +186,13 @@ impl SqlBinder<'_> {
                 )
             }
         };
+        if clause_order_by.is_none()
+            && effective_over.is_none()
+            && agg_desc.is_some_and(|d| d.supports_order_by)
+            && let Some(keys) = default_within_group.as_deref()
+        {
+            clause_order_by = Some(keys);
+        }
         if count_distinct {
             if args_list.len() != 1
                 || matches!(args_list, [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)])
@@ -194,7 +212,7 @@ impl SqlBinder<'_> {
         };
         let ignore_nulls = matches!(null_treatment, Some(ast::NullTreatment::IgnoreNulls));
         if null_treatment.is_some() {
-            let allowed = if func.over.is_some() {
+            let allowed = if effective_over.is_some() {
                 FuncRegistry::get()
                     .lookup_sql_window(&fname)
                     .is_some_and(|desc| desc.func.supports_null_treatment())
@@ -245,7 +263,7 @@ impl SqlBinder<'_> {
         }
 
         if fname == "GROUPING" && unquoted {
-            if func.over.is_some() || distinct || !(1..=63).contains(&args_list.len()) {
+            if effective_over.is_some() || distinct || !(1..=63).contains(&args_list.len()) {
                 exn::bail!(SqlError::invalid_sql(
                     "GROUPING requires 1 through 63 unmodified arguments"
                 ));
@@ -267,23 +285,27 @@ impl SqlBinder<'_> {
                 name: display,
             });
         }
-        let ctx = BindContext { scope, aliases };
+        let ctx = BindContext {
+            scope,
+            aliases,
+            default_within_group: default_within_group.as_deref(),
+        };
         let input = CallInput {
             args: args_list,
             distinct,
             ignore_nulls,
         };
         if count_if {
-            return self.lower_count_if(func, input, ctx);
+            return self.lower_count_if(func, effective_over, input, ctx);
         }
-        if let Some(over) = &func.over {
+        if let Some(over) = effective_over {
             return self.lower_window_function(func, &fname, input, over, None, ctx);
         }
-        if let Some(kind) = aggregate {
+        if let Some(desc) = agg_desc {
             return self.lower_aggregate_function(
                 func,
                 &fname,
-                kind,
+                desc,
                 input,
                 AggregateModifiers {
                     limit,
@@ -301,6 +323,7 @@ impl SqlBinder<'_> {
     fn lower_count_if(
         &self,
         func: &Function,
+        over: Option<&ast::WindowType>,
         input: CallInput<'_>,
         ctx: BindContext<'_>,
     ) -> exn::Result<UntypedExpr, SqlError> {
@@ -312,7 +335,10 @@ impl SqlBinder<'_> {
         if input.distinct {
             exn::bail!(SqlError::invalid_sql("COUNT_IF does not accept DISTINCT"));
         }
-        let predicate = Self::locate_operand(self.lower_expr(arg, ctx.scope, ctx.aliases)?, arg);
+        let saved_window = self.pipe_window_spec.replace(None);
+        let lowered = self.lower_expr(arg, ctx.scope, ctx.aliases);
+        self.pipe_window_spec.replace(saved_window);
+        let predicate = Self::locate_operand(lowered?, arg);
         let schema = self.schema_with_specials(&ctx.scope.schema());
         let checked = goose_function::type_check(predicate.clone(), &schema)
             .map_err(SqlError::from_function)?;
@@ -336,7 +362,7 @@ impl SqlBinder<'_> {
             distinct: false,
             ignore_nulls: false,
         };
-        if let Some(over) = &func.over {
+        if let Some(over) = over {
             return self.lower_window_function(
                 func,
                 "COUNT",
@@ -346,10 +372,13 @@ impl SqlBinder<'_> {
                 ctx,
             );
         }
+        let count_desc = FuncRegistry::get()
+            .aggregate(AggFunc::Count)
+            .expect("COUNT aggregate registered");
         let mut count = self.lower_aggregate_function(
             func,
             "COUNT",
-            AggFunc::Count,
+            count_desc,
             count_input,
             AggregateModifiers {
                 limit: None,
@@ -369,6 +398,21 @@ impl SqlBinder<'_> {
     }
 
     fn lower_window_function(
+        &self,
+        func: &Function,
+        fname: &str,
+        input: CallInput<'_>,
+        over: &ast::WindowType,
+        extra_filter: Option<(UntypedExpr, bool)>,
+        ctx: BindContext<'_>,
+    ) -> exn::Result<UntypedExpr, SqlError> {
+        let saved_window = self.pipe_window_spec.replace(None);
+        let result = self.lower_window_function_inner(func, fname, input, over, extra_filter, ctx);
+        self.pipe_window_spec.replace(saved_window);
+        result
+    }
+
+    fn lower_window_function_inner(
         &self,
         func: &Function,
         fname: &str,
@@ -489,11 +533,12 @@ impl SqlBinder<'_> {
         &self,
         func: &Function,
         fname: &str,
-        kind: AggFunc,
+        desc: &goose_function::aggr::AggregateDescriptor,
         input: CallInput<'_>,
         mods: AggregateModifiers<'_>,
         ctx: BindContext<'_>,
     ) -> exn::Result<UntypedExpr, SqlError> {
+        let kind = desc.func;
         let mut args = if kind == AggFunc::Count
             && !input.distinct
             && (input.args.is_empty()
@@ -511,29 +556,34 @@ impl SqlBinder<'_> {
             self.lower_fn_args(input.args, ctx.scope, ctx.aliases)?
         };
         let mut order_by = Vec::new();
-        if matches!(fname, "PERCENTILE_CONT" | "PERCENTILE_DISC" | "MODE") {
-            let [sort] = func.within_group.as_slice() else {
+        if desc.supports_within_group {
+            let within_group = if !func.within_group.is_empty() {
+                func.within_group.as_slice()
+            } else {
+                ctx.default_within_group.unwrap_or(&[])
+            };
+            let [sort] = within_group else {
                 exn::bail!(SqlError::invalid_sql(format!(
                     "{fname} requires a single WITHIN GROUP order key"
                 )));
             };
             let key = self.lower_expr(&sort.expr, ctx.scope, ctx.aliases)?;
-            let desc = matches!(sort.options.sort, Some(ast::OrderBySort::Desc));
-            if fname != "PERCENTILE_CONT" {
+            let desc_order = matches!(sort.options.sort, Some(ast::OrderBySort::Desc));
+            if kind != AggFunc::PercentileCont {
                 order_by.push(UntypedSortExpr {
                     expr: key.clone(),
-                    asc: !desc,
+                    asc: !desc_order,
                     nulls_first: sort.options.nulls_first.unwrap_or(false),
                 });
             }
-            if fname == "MODE" {
+            if kind == AggFunc::Mode {
                 ensure_arity_untyped(fname, &args, 0)?;
                 args = vec![key];
             } else {
                 let [quantile]: [UntypedExpr; 1] = args
                     .try_into()
                     .map_err(|_| SqlError::invalid_sql(format!("{fname} expects one quantile")))?;
-                let quantile = if desc && fname == "PERCENTILE_CONT" {
+                let quantile = if desc_order && kind == AggFunc::PercentileCont {
                     UntypedExpr::BinaryExpr {
                         left: Box::new(UntypedExpr::Literal(ScalarValue::Float64(1.0))),
                         op: BinaryOp::Sub,
@@ -833,143 +883,22 @@ impl SqlBinder<'_> {
                 *arg = Self::locate_operand(arg.take(), expr);
             }
         }
-        let missing_ok_arg = (bound_args.len() == 2).then(|| bound_args.pop().expect("2nd arg"));
+        let missing_ok_arg = if bound_args.len() == 2 {
+            bound_args.pop().expect("2nd arg")
+        } else {
+            UntypedExpr::Literal(ScalarValue::Boolean(false))
+        };
         let name_arg = bound_args.pop().expect("1st arg");
-
-        // Type-check `LOWER(name_arg)` (accepts only `Utf8` / `Null -> Utf8`) and optional
-        // `NOT missing_ok_arg` (accepts only `Boolean` / `Null -> Boolean`) upfront so type
-        // errors surface immediately with spans and constant calls fold at bind time.
-        let check_schema = self.schema_with_specials(&scope.schema());
-        let lower_name_untyped = UntypedExpr::ScalarFunction {
-            func: ScalarFunc::Lower,
-            args: vec![name_arg.clone()],
-        };
-        let _ = goose_function::type_check(lower_name_untyped.clone(), &check_schema)
-            .map_err(SqlError::from_function)?;
-        let typed_name = goose_function::type_check(name_arg.clone(), &check_schema)
-            .map_err(SqlError::from_function)?;
-        let typed_missing_ok = match &missing_ok_arg {
-            Some(flag) => {
-                let _ = goose_function::type_check(
-                    UntypedExpr::UnaryExpr {
-                        op: UnaryOp::Not,
-                        expr: Box::new(flag.clone()),
-                    },
-                    &check_schema,
-                )
-                .map_err(SqlError::from_function)?;
-                Some(
-                    goose_function::type_check(flag.clone(), &check_schema)
-                        .map_err(SqlError::from_function)?,
-                )
-            }
-            None => None,
-        };
-
         self.session_dependent.set(true);
-        let active_schema = self.provider.current_schema();
-        let session_settings = self.provider.current_settings();
-        let read_only = self.provider.is_session_read_only();
-        let timeout_ms = self.provider.session_timeout_ms();
-
-        let const_name = FuncRegistry::get().eval_constant_expr(&typed_name);
-        let const_missing_ok = match &typed_missing_ok {
-            Some(expr) => FuncRegistry::get().eval_constant_expr(expr),
-            None => Some(ScalarValue::Boolean(false)),
-        };
-
-        let null_utf8 = || UntypedExpr::Cast {
-            expr: Box::new(UntypedExpr::Literal(ScalarValue::Null(DataType::Null))),
-            data_type: DataType::Utf8,
-        };
-
-        if let (Some(name_val), Some(flag_val)) = (const_name, const_missing_ok) {
-            if matches!(name_val, ScalarValue::Null(_)) || matches!(flag_val, ScalarValue::Null(_))
-            {
-                return Ok(null_utf8());
-            }
-            let ScalarValue::Utf8(raw_name) = name_val else {
-                exn::bail!(SqlError::type_mismatch(
-                    "CURRENT_SETTING setting name must be VARCHAR"
-                ));
-            };
-            let ScalarValue::Boolean(missing_ok) = flag_val else {
-                exn::bail!(SqlError::type_mismatch(
-                    "CURRENT_SETTING missing_ok must be BOOLEAN"
-                ));
-            };
-            return match goose_function::resolve_current_setting(
-                &raw_name,
-                &session_settings,
-                &active_schema,
-                read_only,
-                timeout_ms,
-            ) {
-                Some(value) => Ok(UntypedExpr::Literal(ScalarValue::Utf8(value))),
-                None if missing_ok => Ok(null_utf8()),
-                None => exn::bail!(SqlError::invalid_sql(format!(
-                    "Unrecognized configuration parameter '{raw_name}'"
-                ))),
-            };
-        }
-
-        // Dynamic expression fallback: evaluate row-by-row over the merged session setting table.
-        let mut when_then = Vec::new();
-        let name_is_null = UntypedExpr::IsNull(Box::new(lower_name_untyped.clone()));
-        let null_guard = match &missing_ok_arg {
-            Some(flag) => UntypedExpr::BinaryExpr {
-                left: Box::new(name_is_null),
-                op: BinaryOp::Or,
-                right: Box::new(UntypedExpr::IsNull(Box::new(UntypedExpr::UnaryExpr {
-                    op: UnaryOp::Not,
-                    expr: Box::new(flag.clone()),
-                }))),
-            },
-            None => name_is_null,
-        };
-        when_then.push((null_guard, null_utf8()));
-        for (key_lower, val) in goose_function::merged_current_settings(
-            &session_settings,
-            &active_schema,
-            read_only,
-            timeout_ms,
-        ) {
-            when_then.push((
-                UntypedExpr::BinaryExpr {
-                    left: Box::new(lower_name_untyped.clone()),
-                    op: BinaryOp::Eq,
-                    right: Box::new(UntypedExpr::Literal(ScalarValue::Utf8(key_lower))),
-                },
-                UntypedExpr::Literal(ScalarValue::Utf8(val)),
-            ));
-        }
-        let fail_unrecognized = UntypedExpr::Cast {
-            expr: Box::new(UntypedExpr::Cast {
-                expr: Box::new(UntypedExpr::ScalarFunction {
-                    func: ScalarFunc::ConcatStrict,
-                    args: vec![
-                        UntypedExpr::Literal(ScalarValue::Utf8(
-                            "Unrecognized configuration parameter: ".to_owned(),
-                        )),
-                        name_arg,
-                    ],
-                }),
-                data_type: DataType::Int64,
-            }),
-            data_type: DataType::Utf8,
-        };
-        let else_branch = match missing_ok_arg {
-            Some(flag) => UntypedExpr::Case {
-                operand: None,
-                when_then: vec![(flag, null_utf8())],
-                else_expr: Some(Box::new(fail_unrecognized)),
-            },
-            None => fail_unrecognized,
-        };
-        Ok(UntypedExpr::Case {
-            operand: None,
-            when_then,
-            else_expr: Some(Box::new(else_branch)),
+        let snapshot = goose_function::encode_current_settings_snapshot(
+            &self.provider.current_settings(),
+            &self.provider.current_schema(),
+            self.provider.is_session_read_only(),
+            self.provider.session_timeout_ms(),
+        );
+        Ok(UntypedExpr::ScalarFunction {
+            func: ScalarFunc::CurrentSetting,
+            args: vec![name_arg, missing_ok_arg, UntypedExpr::Literal(snapshot)],
         })
     }
 
@@ -1028,24 +957,6 @@ fn unsupported_sql_function_message(fname: &str, arg_count: usize) -> String {
 }
 
 fn suggest_sql_function(name: &str) -> Option<&'static str> {
-    const SYNTAX_SQL_FUNCTIONS: &[&str] = &[
-        "ARRAY",
-        "COUNT_IF",
-        "IF",
-        "MOD",
-        "NOW",
-        "CURRENT_TIMESTAMP",
-        "CURRENT_DATE",
-        "CURRENT_CATALOG",
-        "CURRENT_DATABASE",
-        "CURRENT_SCHEMA",
-        "CURRENT_SCHEMAS",
-        "CURRENT_SETTING",
-        "CURRENT_USER",
-        "SESSION_USER",
-        "USER",
-        "VERSION",
-    ];
     let registered = FuncRegistry::get()
         .sql_function_names()
         .filter(|candidate| {
@@ -1053,7 +964,7 @@ fn suggest_sql_function(name: &str) -> Option<&'static str> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         });
-    goose_parser::suggest_similar(name, registered.chain(SYNTAX_SQL_FUNCTIONS.iter().copied()))
+    goose_parser::suggest_similar(name, registered)
 }
 
 fn combine_count_if_filter(

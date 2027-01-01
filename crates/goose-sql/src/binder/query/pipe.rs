@@ -14,33 +14,25 @@
 
 //! Left-to-right binding for composable ScopeQL relational pipelines.
 
-use goose_function::FuncRegistry;
-use goose_ir::BinaryOp;
-use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_ir::SortExpr;
-use goose_ir::WindowExpr;
-use goose_ir::WindowFunc;
-use goose_ir::binary;
 use goose_ir::col_ref;
 use goose_ir::col_with_id;
-use goose_ir::next_column_id;
 
 use crate::binder::SqlBinder;
 use crate::binder::declared_name;
 use crate::binder::expr::NamedExpr;
 use crate::binder::expr::SelectAliases;
 use crate::binder::expr::SelectSpecials;
-use crate::binder::expr::object_name_str;
 use crate::binder::grouping::Grouping;
 use crate::binder::query::OutputSite;
 use crate::binder::query::OutputSites;
 use crate::binder::query::build_aggregate_plan;
+use crate::binder::query::order::DistinctOnPlan;
 use crate::binder::query::order::OrderPlan;
+use crate::binder::query::order::PlannedOrderKey;
 use crate::binder::query::reject_unnest;
 use crate::binder::query::validate_expr_specials;
 use crate::binder::scope::BindScope;
@@ -50,8 +42,6 @@ use crate::error::SqlError;
 use crate::syntax::ast;
 use crate::syntax::ast::Expr as SqlExpr;
 use crate::syntax::ast::ExprKind;
-use crate::syntax::ast::FunctionArgumentClause;
-use crate::syntax::ast::FunctionArguments;
 use crate::syntax::ast::ScopeClause;
 use crate::syntax::ast::ScopeGroupBy;
 use crate::syntax::ast::SelectItem;
@@ -196,7 +186,44 @@ impl SqlBinder<'_> {
                 }
                 ScopeClause::DistinctOn { keys, by, span } => {
                     (plan, scope) = materialize_visible(plan, scope);
-                    plan = self.bind_scope_distinct_on(plan, &scope, keys, by, *span)?;
+                    if keys.is_empty() {
+                        exn::bail!(
+                            SqlError::invalid_sql("DISTINCT ON requires at least one expression")
+                                .with_span(Some(*span))
+                        );
+                    }
+                    let mut seen_keys = Vec::with_capacity(keys.len());
+                    let mut distinct_keys = Vec::with_capacity(keys.len());
+                    for key in keys {
+                        let bound = self
+                            .bind_expr(key, &scope)
+                            .map_err(|err| SqlError::at_span(err, key.span))?;
+                        self.validate_scalar_clause_expr(&bound, "DISTINCT ON", key.span)?;
+                        if !seen_keys.contains(&bound) {
+                            seen_keys.push(bound.clone());
+                            distinct_keys.push(PlannedOrderKey::OutExpr(bound));
+                        }
+                    }
+                    let mut order_keys = Vec::with_capacity(by.len());
+                    for ord in by {
+                        let bound = self
+                            .bind_expr(&ord.expr, &scope)
+                            .map_err(|err| SqlError::at_span(err, ord.expr.span))?;
+                        self.validate_scalar_clause_expr(&bound, "DISTINCT ON BY", ord.expr.span)?;
+                        let asc = !matches!(ord.options.sort, Some(ast::OrderBySort::Desc));
+                        let nulls_first = ord.options.nulls_first.unwrap_or(false);
+                        order_keys.push((PlannedOrderKey::OutExpr(bound), asc, nulls_first));
+                    }
+                    let distinct_on = DistinctOnPlan {
+                        keys: distinct_keys,
+                        prospective_slot_by_id: Default::default(),
+                    };
+                    let order = OrderPlan {
+                        keys: order_keys,
+                        prospective_slot_by_id: Default::default(),
+                        visible_len: scope.cols.len(),
+                    };
+                    plan = self.apply_distinct_on(plan, &scope, distinct_on, &order)?;
                     current_sites.clear();
                     current_sites.resize(plan.schema().len(), OutputSite::default());
                 }
@@ -397,140 +424,117 @@ impl SqlBinder<'_> {
                 let bound = self
                     .bind_expr(&key.expr, &scope)
                     .map_err(|err| SqlError::at_span(err, key.expr.span))?;
-                reject_unnest(&bound, "WITHIN GROUP ORDER BY")?;
-                if self.contains_aggregate(&bound)
-                    || self.contains_grouping(&bound)
-                    || self.contains_window(&bound)
-                {
-                    exn::bail!(
-                        SqlError::invalid_sql(
-                            "WITHIN GROUP ORDER BY cannot contain GROUPING, aggregate, or window functions"
-                        )
-                        .with_span(key.expr.span)
-                    );
-                }
+                self.validate_scalar_clause_expr(&bound, "WITHIN GROUP ORDER BY", key.expr.span)?;
             }
             // Clear any specials captured while validating within_group.
             self.specials.replace(SelectSpecials::default());
         }
 
-        let rewritten_aggs: Vec<SelectItem> = if within_group.is_empty() {
-            aggregates.to_vec()
-        } else {
-            aggregates
-                .iter()
-                .map(|item| inject_within_group_item(item, within_group))
-                .collect()
-        };
-
-        let (grouping, combined_projs) = match group_by {
-            ScopeGroupBy::None => {
-                let (mut agg_projs, mut aliases) =
-                    self.bind_select_projection(&rewritten_aggs, &scope, None)?;
-                plan = self.lift_unnests(plan, &mut scope, &mut agg_projs, &mut aliases)?;
-                (Grouping::simple(Vec::new()), agg_projs)
-            }
-            ScopeGroupBy::All => {
-                let (mut projs, mut aliases) =
-                    self.bind_select_projection(&rewritten_aggs, &scope, None)?;
-                plan = self.lift_unnests(plan, &mut scope, &mut projs, &mut aliases)?;
-                let grouping = Grouping::bind(
-                    self,
-                    &ast::GroupByExpr::All,
-                    &scope,
-                    &plan.schema(),
-                    &projs,
-                    &aliases,
-                )?;
-                (grouping, projs)
-            }
-            ScopeGroupBy::Items(items)
-                if items.iter().any(ast::GroupByItem::is_extended_grouping) =>
-            {
-                let keys: Vec<SqlExpr> = items.iter().map(|item| item.expr.clone()).collect();
-                let (mut agg_projs, mut aliases) = if rewritten_aggs.is_empty() {
-                    (Vec::new(), SelectAliases::new())
-                } else {
-                    self.bind_select_projection(&rewritten_aggs, &scope, None)?
-                };
-                plan = self.lift_unnests(plan, &mut scope, &mut agg_projs, &mut aliases)?;
-                let grouping = Grouping::bind(
-                    self,
-                    &ast::GroupByExpr::Expressions(keys),
-                    &scope,
-                    &plan.schema(),
-                    &agg_projs,
-                    &aliases,
-                )?;
-                let mut group_projs: Vec<NamedExpr> = grouping
-                    .exprs
-                    .iter()
-                    .map(|expr| {
-                        let name = match expr {
-                            Expr::Column { id, .. } => scope
-                                .cols
-                                .iter()
-                                .find(|col| col.id == *id)
-                                .map(|col| col.orig_name.clone())
-                                .unwrap_or_else(|| expr.output_name().to_owned()),
-                            _ => expr.output_name().to_owned(),
-                        };
-                        NamedExpr::with_name(expr.clone(), name)
-                    })
-                    .collect();
-                group_projs.extend(agg_projs);
-                if group_projs.is_empty() {
-                    exn::bail!(
-                        SqlError::invalid_sql(
-                            "GROUP BY without grouping keys requires a SELECT or AGGREGATE clause"
-                        )
-                        .with_span(Some(span))
-                    );
+        let prev_within = self
+            .pipe_within_group
+            .replace((!within_group.is_empty()).then(|| within_group.to_vec()));
+        let bound_group = (|| -> exn::Result<(LogicalPlan, Grouping, Vec<NamedExpr>), SqlError> {
+            match group_by {
+                ScopeGroupBy::None => {
+                    let (mut agg_projs, mut aliases) =
+                        self.bind_select_projection(aggregates, &scope, None)?;
+                    plan = self.lift_unnests(plan, &mut scope, &mut agg_projs, &mut aliases)?;
+                    Ok((plan, Grouping::simple(Vec::new()), agg_projs))
                 }
-                (grouping, group_projs)
-            }
-            ScopeGroupBy::Items(items) => {
-                let mut group_exprs = Vec::with_capacity(items.len());
-                let mut group_projs = Vec::with_capacity(items.len());
-                let mut group_aliases = SelectAliases::new();
-                for item in items {
-                    let bound = self
-                        .bind_expr(&item.expr, &scope)
-                        .map_err(|err| SqlError::at_span(err, item.expr.span))?;
-                    reject_unnest(&bound, "GROUP BY")?;
-                    if self.contains_grouping(&bound)
-                        || self.contains_aggregate(&bound)
-                        || self.contains_window(&bound)
-                    {
+                ScopeGroupBy::All => {
+                    let (mut projs, mut aliases) =
+                        self.bind_select_projection(aggregates, &scope, None)?;
+                    plan = self.lift_unnests(plan, &mut scope, &mut projs, &mut aliases)?;
+                    let grouping = Grouping::bind(
+                        self,
+                        &ast::GroupByExpr::All,
+                        &scope,
+                        &plan.schema(),
+                        &projs,
+                        &aliases,
+                    )?;
+                    Ok((plan, grouping, projs))
+                }
+                ScopeGroupBy::Items(items)
+                    if items.iter().any(ast::GroupByItem::is_extended_grouping) =>
+                {
+                    let keys: Vec<SqlExpr> = items.iter().map(|item| item.expr.clone()).collect();
+                    let (mut agg_projs, mut aliases) = if aggregates.is_empty() {
+                        (Vec::new(), SelectAliases::new())
+                    } else {
+                        self.bind_select_projection(aggregates, &scope, None)?
+                    };
+                    plan = self.lift_unnests(plan, &mut scope, &mut agg_projs, &mut aliases)?;
+                    let grouping = Grouping::bind(
+                        self,
+                        &ast::GroupByExpr::Expressions(keys),
+                        &scope,
+                        &plan.schema(),
+                        &agg_projs,
+                        &aliases,
+                    )?;
+                    let mut group_projs: Vec<NamedExpr> = grouping
+                        .exprs
+                        .iter()
+                        .map(|expr| {
+                            let name = match expr {
+                                Expr::Column { id, .. } => scope
+                                    .cols
+                                    .iter()
+                                    .find(|col| col.id == *id)
+                                    .map(|col| col.orig_name.clone())
+                                    .unwrap_or_else(|| expr.output_name().to_owned()),
+                                _ => expr.output_name().to_owned(),
+                            };
+                            NamedExpr::with_name(expr.clone(), name)
+                        })
+                        .collect();
+                    group_projs.extend(agg_projs);
+                    if group_projs.is_empty() {
                         exn::bail!(
                             SqlError::invalid_sql(
-                                "GROUP BY cannot contain GROUPING, aggregate or window functions"
+                                "GROUP BY without grouping keys requires a SELECT or AGGREGATE clause"
                             )
-                            .with_span(item.expr.span)
+                            .with_span(Some(span))
                         );
                     }
-                    let named = if let Some(alias) = &item.alias {
-                        let name = declared_name(alias);
-                        group_aliases.push((name.clone(), bound.clone()));
-                        NamedExpr::aliased(bound.clone(), name).at(item.expr.span)
-                    } else {
-                        let name = source_expr_name(&bound, &item.expr, &scope);
-                        NamedExpr::with_name(bound.clone(), name).at(item.expr.span)
-                    };
-                    if !group_exprs.contains(&bound) {
-                        group_exprs.push(bound);
-                        group_projs.push(named);
-                    } else if item.alias.is_some() {
-                        group_projs.push(named);
-                    }
+                    Ok((plan, grouping, group_projs))
                 }
-                let mut agg_projs =
-                    self.bind_items_with_aliases(&rewritten_aggs, &scope, &mut group_aliases)?;
-                plan = self.lift_unnests(plan, &mut scope, &mut agg_projs, &mut group_aliases)?;
-                group_projs.extend(agg_projs);
-                (Grouping::simple(group_exprs), group_projs)
+                ScopeGroupBy::Items(items) => {
+                    let mut group_exprs = Vec::with_capacity(items.len());
+                    let mut group_projs = Vec::with_capacity(items.len());
+                    let mut group_aliases = SelectAliases::new();
+                    for item in items {
+                        let bound = self
+                            .bind_expr(&item.expr, &scope)
+                            .map_err(|err| SqlError::at_span(err, item.expr.span))?;
+                        self.validate_scalar_clause_expr(&bound, "GROUP BY", item.expr.span)?;
+                        let named = if let Some(alias) = &item.alias {
+                            let name = declared_name(alias);
+                            group_aliases.push((name.clone(), bound.clone()));
+                            NamedExpr::aliased(bound.clone(), name).at(item.expr.span)
+                        } else {
+                            let name = source_expr_name(&bound, &item.expr, &scope);
+                            NamedExpr::with_name(bound.clone(), name).at(item.expr.span)
+                        };
+                        if !group_exprs.contains(&bound) {
+                            group_exprs.push(bound);
+                            group_projs.push(named);
+                        } else if item.alias.is_some() {
+                            group_projs.push(named);
+                        }
+                    }
+                    let mut agg_projs =
+                        self.bind_items_with_aliases(aggregates, &scope, &mut group_aliases)?;
+                    plan =
+                        self.lift_unnests(plan, &mut scope, &mut agg_projs, &mut group_aliases)?;
+                    group_projs.extend(agg_projs);
+                    Ok((plan, Grouping::simple(group_exprs), group_projs))
+                }
             }
-        };
+        })();
+        self.pipe_within_group.replace(prev_within);
+        let (plan, grouping, combined_projs) = bound_group?;
 
         validate_expr_specials(
             combined_projs.iter().map(|p| (&p.expr, p.span)),
@@ -583,37 +587,26 @@ impl SqlBinder<'_> {
             let bound = self
                 .bind_expr(key, &scope)
                 .map_err(|err| SqlError::at_span(err, key.span))?;
-            reject_unnest(&bound, "GROUP BY")?;
-            if self.contains_aggregate(&bound)
-                || self.contains_grouping(&bound)
-                || self.contains_window(&bound)
-            {
-                exn::bail!(
-                    SqlError::invalid_sql(
-                        "GROUP BY cannot contain GROUPING, aggregate or window functions"
-                    )
-                    .with_span(key.span)
-                );
-            }
+            self.validate_scalar_clause_expr(&bound, "GROUP BY", key.span)?;
         }
         for key in within_group {
             let bound = self
                 .bind_expr(&key.expr, &scope)
                 .map_err(|err| SqlError::at_span(err, key.expr.span))?;
-            reject_unnest(&bound, "WITHIN GROUP ORDER BY")?;
-            if self.contains_aggregate(&bound)
-                || self.contains_grouping(&bound)
-                || self.contains_window(&bound)
-            {
+            self.validate_scalar_clause_expr(&bound, "WITHIN GROUP ORDER BY", key.expr.span)?;
+        }
+        self.specials.replace(SelectSpecials::default());
+
+        for item in windows {
+            if let SelectItem::Wildcard(opts) | SelectItem::QualifiedWildcard(_, opts) = item {
                 exn::bail!(
                     SqlError::invalid_sql(
-                        "WITHIN GROUP ORDER BY cannot contain GROUPING, aggregate, or window functions"
+                        "Wildcards are not allowed in pipeline WINDOW; input columns are already preserved"
                     )
-                    .with_span(key.expr.span)
+                    .with_span(opts.span.or(Some(span)))
                 );
             }
         }
-        self.specials.replace(SelectSpecials::default());
 
         let spec = ast::WindowSpec {
             window_name: None,
@@ -621,34 +614,10 @@ impl SqlBinder<'_> {
             order_by: within_group.to_vec(),
             window_frame: None,
         };
-        let mut rewritten = Vec::with_capacity(windows.len());
-        for item in windows {
-            match item {
-                SelectItem::Wildcard(opts) | SelectItem::QualifiedWildcard(_, opts) => {
-                    exn::bail!(
-                        SqlError::invalid_sql(
-                            "Wildcards are not allowed in pipeline WINDOW; input columns are already preserved"
-                        )
-                        .with_span(opts.span.or(Some(span)))
-                    );
-                }
-                SelectItem::UnnamedExpr(e) => {
-                    let mut cloned = e.clone();
-                    inject_window_spec(&mut cloned, &spec);
-                    rewritten.push(SelectItem::UnnamedExpr(cloned));
-                }
-                SelectItem::ExprWithAlias { expr, alias } => {
-                    let mut cloned = expr.clone();
-                    inject_window_spec(&mut cloned, &spec);
-                    rewritten.push(SelectItem::ExprWithAlias {
-                        expr: cloned,
-                        alias: alias.clone(),
-                    });
-                }
-            }
-        }
-
-        let (win_projs, _) = self.bind_select_projection(&rewritten, &scope, None)?;
+        let prev_window = self.pipe_window_spec.replace(Some(spec));
+        let bound_windows = self.bind_select_projection(windows, &scope, None);
+        self.pipe_window_spec.replace(prev_window);
+        let (win_projs, _) = bound_windows?;
         for pe in &win_projs {
             if self.contains_aggregate(&pe.expr) {
                 exn::bail!(
@@ -716,100 +685,6 @@ impl SqlBinder<'_> {
             schema: final_schema,
         };
         Ok((out_plan, BindScope::new(out_cols)))
-    }
-
-    fn bind_scope_distinct_on(
-        &mut self,
-        plan: LogicalPlan,
-        scope: &BindScope,
-        keys: &[SqlExpr],
-        by: &[ast::OrderByExpr],
-        span: goose_parser::SourceSpan,
-    ) -> exn::Result<LogicalPlan, SqlError> {
-        if keys.is_empty() {
-            exn::bail!(
-                SqlError::invalid_sql("DISTINCT ON requires at least one expression")
-                    .with_span(Some(span))
-            );
-        }
-        let mut partition_by = Vec::with_capacity(keys.len());
-        for key in keys {
-            let bound = self
-                .bind_expr(key, scope)
-                .map_err(|err| SqlError::at_span(err, key.span))?;
-            reject_unnest(&bound, "DISTINCT ON")?;
-            if self.contains_aggregate(&bound)
-                || self.contains_grouping(&bound)
-                || self.contains_window(&bound)
-            {
-                exn::bail!(
-                    SqlError::invalid_sql(
-                        "DISTINCT ON cannot contain GROUPING, aggregate, or window functions"
-                    )
-                    .with_span(key.span)
-                );
-            }
-            if !partition_by.contains(&bound) {
-                partition_by.push(bound);
-            }
-        }
-        let mut order_by = Vec::with_capacity(by.len());
-        for ord in by {
-            let bound = self
-                .bind_expr(&ord.expr, scope)
-                .map_err(|err| SqlError::at_span(err, ord.expr.span))?;
-            reject_unnest(&bound, "DISTINCT ON BY")?;
-            if self.contains_aggregate(&bound)
-                || self.contains_grouping(&bound)
-                || self.contains_window(&bound)
-            {
-                exn::bail!(
-                    SqlError::invalid_sql(
-                        "DISTINCT ON BY cannot contain GROUPING, aggregate, or window functions"
-                    )
-                    .with_span(ord.expr.span)
-                );
-            }
-            let asc = !matches!(ord.options.sort, Some(ast::OrderBySort::Desc));
-            let nulls_first = ord.options.nulls_first.unwrap_or(false);
-            order_by.push(SortExpr::new(bound, asc, nulls_first));
-        }
-
-        let base_schema = plan.schema();
-        let rn_name = self.next_unique_col("__scope_distinct_rn");
-        let rn_field = Field::new(rn_name, DataType::Int64, false).with_id(next_column_id());
-        let mut win_schema = base_schema.clone();
-        win_schema.fields.push(rn_field.clone());
-        let window = WindowExpr {
-            func: WindowFunc::RowNumber,
-            args: Vec::new(),
-            partition_by,
-            order_by,
-            frame: None,
-            filter: None,
-            ignore_nulls: false,
-            data_type: DataType::Int64,
-        };
-        let windowed = LogicalPlan::Window {
-            input: Box::new(plan),
-            window_exprs: vec![window],
-            partition_limit: Some(1),
-            schema: win_schema,
-        };
-        let filtered = LogicalPlan::Filter {
-            input: Box::new(windowed),
-            predicate: binary(
-                col_ref(&rn_field),
-                BinaryOp::Eq,
-                Expr::Literal(ScalarValue::Int64(1)),
-            ),
-        };
-        let exprs = base_schema.fields.iter().map(col_ref).collect();
-        Ok(LogicalPlan::Project {
-            input: Box::new(filtered),
-            exprs,
-            schema: base_schema,
-        })
     }
 
     fn bind_items_with_aliases(
@@ -914,89 +789,4 @@ fn attach_dropped_column_hint(
         "; column '{matched}' was dropped by the preceding SELECT — move {clause} before SELECT or include '{matched}' in SELECT"
     ));
     err.raise(updated)
-}
-
-fn inject_within_group_item(item: &SelectItem, within_group: &[ast::OrderByExpr]) -> SelectItem {
-    match item {
-        SelectItem::UnnamedExpr(e) => {
-            let mut cloned = e.clone();
-            inject_within_group_expr(&mut cloned, within_group);
-            SelectItem::UnnamedExpr(cloned)
-        }
-        SelectItem::ExprWithAlias { expr, alias } => {
-            let mut cloned = expr.clone();
-            inject_within_group_expr(&mut cloned, within_group);
-            SelectItem::ExprWithAlias {
-                expr: cloned,
-                alias: alias.clone(),
-            }
-        }
-        other => other.clone(),
-    }
-}
-
-#[stacksafe::stacksafe]
-fn inject_within_group_expr(expr: &mut SqlExpr, within_group: &[ast::OrderByExpr]) {
-    if let ExprKind::Function(func) = &mut expr.kind {
-        if func.over.is_none() {
-            let fname = object_name_str(&func.name).to_ascii_uppercase();
-            if matches!(
-                fname.as_str(),
-                "ARRAY_AGG" | "JSON_ARRAYAGG" | "STRING_AGG" | "LISTAGG"
-            ) && let FunctionArguments::List(list) = &mut func.args
-                && !list
-                    .clauses
-                    .iter()
-                    .any(|c| matches!(c, FunctionArgumentClause::OrderBy(_)))
-            {
-                list.clauses
-                    .push(FunctionArgumentClause::OrderBy(within_group.to_vec()));
-            } else if matches!(
-                fname.as_str(),
-                "PERCENTILE_CONT" | "PERCENTILE_DISC" | "MODE"
-            ) && func.within_group.is_empty()
-            {
-                func.within_group = within_group.to_vec();
-            }
-        }
-        if let FunctionArguments::List(list) = &mut func.args {
-            for arg in &mut list.args {
-                let (ast::FunctionArg::Named { arg, .. } | ast::FunctionArg::Unnamed(arg)) = arg;
-                if let ast::FunctionArgExpr::Expr(e) = arg {
-                    inject_within_group_expr(e, within_group);
-                }
-            }
-        }
-        return;
-    }
-    let Ok(()) = expr.try_for_each_child_mut::<std::convert::Infallible>(|child| {
-        inject_within_group_expr(child, within_group);
-        Ok(())
-    });
-}
-
-#[stacksafe::stacksafe]
-fn inject_window_spec(expr: &mut SqlExpr, spec: &ast::WindowSpec) {
-    if let ExprKind::Function(func) = &mut expr.kind {
-        if func.over.is_none() {
-            let fname = object_name_str(&func.name).to_ascii_uppercase();
-            if fname == "COUNT_IF" || FuncRegistry::get().lookup_sql_window(&fname).is_some() {
-                func.over = Some(ast::WindowType::WindowSpec(spec.clone()));
-                return;
-            }
-        }
-        if let FunctionArguments::List(list) = &mut func.args {
-            for arg in &mut list.args {
-                let (ast::FunctionArg::Named { arg, .. } | ast::FunctionArg::Unnamed(arg)) = arg;
-                if let ast::FunctionArgExpr::Expr(e) = arg {
-                    inject_window_spec(e, spec);
-                }
-            }
-        }
-        return;
-    }
-    let Ok(()) = expr.try_for_each_child_mut::<std::convert::Infallible>(|child| {
-        inject_window_spec(child, spec);
-        Ok(())
-    });
 }

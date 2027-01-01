@@ -160,6 +160,7 @@ const fn is_sql_callable(func: ScalarFunc) -> bool {
             | ScalarFunc::JsonExtractString
             | ScalarFunc::JsonExtractScalar
             | ScalarFunc::QuantifiedArray
+            | ScalarFunc::CurrentSetting
     )
 }
 
@@ -1167,6 +1168,12 @@ impl FuncRegistry {
                 (2, Some(2)),
                 |args, active, _, len| variant::array::eval_arrays_overlap(args, active, len)
             ),
+            scalar_entry!(
+                CurrentSetting,
+                ScalarArguments::CurrentSetting,
+                (3, Some(3)),
+                crate::pg_compat::eval_current_setting
+            ),
         ];
 
         for entry in entries {
@@ -1247,6 +1254,12 @@ impl FuncRegistry {
                     name,
                     sql_callable,
                     aliases,
+                    supports_within_group: matches!(
+                        func,
+                        AggFunc::PercentileCont | AggFunc::PercentileDisc | AggFunc::Mode
+                    ),
+                    supports_order_by: matches!(func, AggFunc::ArrayAgg | AggFunc::StringAgg),
+                    supports_limit: func.supports_limit(),
                 },
             );
         }

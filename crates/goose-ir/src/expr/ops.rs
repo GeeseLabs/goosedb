@@ -391,7 +391,8 @@ impl ScalarFunc {
             | Self::ArraySort
             | Self::ArrayToString
             | Self::ArraysOverlap
-            | Self::QuantifiedArray => crate::Volatility::Immutable,
+            | Self::QuantifiedArray
+            | Self::CurrentSetting => crate::Volatility::Immutable,
         }
     }
 
@@ -552,7 +553,8 @@ impl ScalarFunc {
             | Self::ArraySort
             | Self::ArrayToString
             | Self::ArraysOverlap
-            | Self::QuantifiedArray => false,
+            | Self::QuantifiedArray
+            | Self::CurrentSetting => false,
         }
     }
 }
@@ -693,4 +695,5 @@ scalar_functions! {
     Chr => "CHR",
     QuantifiedArray => "QUANTIFIED_ARRAY",
     Translate => "TRANSLATE",
+    CurrentSetting => "CURRENT_SETTING",
 }

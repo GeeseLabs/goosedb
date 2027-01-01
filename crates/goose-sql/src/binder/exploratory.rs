@@ -536,16 +536,12 @@ fn validate_exploratory_key(
     expr: &Expr,
     specials: &crate::binder::expr::SelectSpecials,
 ) -> exn::Result<(), SqlError> {
-    if specials.contains_window(expr)
-        || specials.contains_aggregate(expr)
-        || specials.contains_grouping(expr)
-        || specials.contains_unnest(expr)
-    {
-        exn::bail!(SqlError::invalid_sql(
-            "Expected a scalar exploratory expression"
-        ));
-    }
-    Ok(())
+    crate::binder::query::validate_scalar_clause_expr_with_specials(
+        expr,
+        specials,
+        "exploratory expression",
+        None,
+    )
 }
 
 fn summary_agg(func: AggFunc, args: Vec<Expr>, data_type: DataType, label: &str) -> (Expr, String) {

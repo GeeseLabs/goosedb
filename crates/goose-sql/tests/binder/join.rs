@@ -620,7 +620,7 @@ fn lateral_table_function_negative_guards_report_structured_errors() {
         (
             "SELECT * FROM t, LATERAL generate_series(1, MAX(t.a)) g(v)",
             ErrorCode::InvalidSql,
-            "cannot use aggregate, window or grouping functions",
+            "Aggregate functions are not allowed in generate_series arguments",
         ),
         (
             "SELECT * FROM t, LATERAL generate_series(1, 0) g(v) RIGHT JOIN u ON TRUE",
@@ -656,4 +656,18 @@ fn lateral_table_function_negative_guards_report_structured_errors() {
             error.message
         );
     }
+}
+
+#[test]
+fn join_on_null_coerces_to_boolean() {
+    let plan = bind("SELECT t.a FROM t JOIN u ON NULL");
+    plan.verify(goose_ir::verify::Phase::Bound).unwrap();
+    let Some(LogicalPlan::Join {
+        condition: Some(cond),
+        ..
+    }) = find_plan(&plan, &|p| matches!(p, LogicalPlan::Join { .. }))
+    else {
+        panic!("expected Join with ON condition, got {plan:?}");
+    };
+    assert_eq!(cond.get_type(), DataType::Boolean);
 }

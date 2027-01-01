@@ -26,7 +26,6 @@ use goose_ir::SinkFormat;
 use goose_ir::SinkSpec;
 use goose_ir::SinkWriteMode;
 use goose_ir::TableScanSpec;
-use goose_ir::cast;
 
 use crate::binder::InsertCsvHint;
 use crate::binder::SinkTableTarget;
@@ -37,10 +36,10 @@ use crate::binder::etl::align_expr_to_field;
 use crate::binder::etl::options::EtlOptionBuilder;
 use crate::binder::etl::options::normalize_partition_cols;
 use crate::binder::expr::object_name_str;
-use crate::binder::scan::PreparedSeries;
-use crate::binder::scan::series_table_function;
+use crate::binder::query::coerce_boolean_predicate;
 use crate::binder::scope::BindScope;
 use crate::binder::scope::IdentRef;
+use crate::binder::scope::ScopeCol;
 use crate::binder::scope::exact_relation_name;
 use crate::binder::scope::ident_parts;
 use crate::error::SqlError;
@@ -66,6 +65,13 @@ struct DmlTargetScan {
     row_id_field: Option<Field>,
     scan: LogicalPlan,
     scope: BindScope,
+}
+
+struct AssignmentTarget<'a> {
+    scope: &'a BindScope,
+    cols: &'a [ScopeCol],
+    schema: &'a Schema,
+    op_label: &'a str,
 }
 
 pub(crate) enum InsertColumns<'a> {
@@ -247,58 +253,12 @@ impl SqlBinder<'_> {
             .row_id_field
             .ok_or_else(|| SqlError::invalid_sql("Missing DML row_id field"))?;
 
-        let mut acc_plan = target.scan;
-        let mut acc_scope = target.scope.clone();
-        for twj in from {
-            if crate::binder::join::is_unnest(&twj.relation) {
-                crate::binder::join::reject_right_or_full_join(
-                    &twj.joins,
-                    "UPDATE FROM UNNEST/FLATTEN",
-                )?;
-                (acc_plan, acc_scope) =
-                    self.bind_table_unnest(acc_plan, acc_scope, &twj.relation)?;
-                (acc_plan, acc_scope) = self.bind_joins(acc_plan, acc_scope, &twj.joins)?;
-                continue;
-            }
-            if crate::binder::join::is_flatten(&twj.relation) {
-                crate::binder::join::reject_right_or_full_join(
-                    &twj.joins,
-                    "UPDATE FROM UNNEST/FLATTEN",
-                )?;
-                (acc_plan, acc_scope) =
-                    self.bind_table_flatten(acc_plan, acc_scope, &twj.relation)?;
-                (acc_plan, acc_scope) = self.bind_joins(acc_plan, acc_scope, &twj.joins)?;
-                continue;
-            }
-            if let Some(series) = series_table_function(&twj.relation) {
-                let prepared = self
-                    .prepare_series(&series, &acc_scope)
-                    .map_err(|err| SqlError::at_span(err, series.span))?;
-                if let PreparedSeries::Unnest { expr, uses_left } = prepared
-                    && (series.lateral || uses_left || twj.joins.is_empty())
-                {
-                    crate::binder::join::reject_right_or_full_join(
-                        &twj.joins,
-                        "UPDATE FROM UNNEST/FLATTEN",
-                    )?;
-                    (acc_plan, acc_scope) = self
-                        .bind_series_unnest_join(acc_plan, acc_scope, &series, expr, false, None)?;
-                    (acc_plan, acc_scope) = self.bind_joins(acc_plan, acc_scope, &twj.joins)?;
-                    continue;
-                }
-            }
-            let is_lat = crate::binder::join::is_lateral(&twj.relation);
-            let (r_plan, r_scope) = if is_lat {
-                self.outer_scopes.push(acc_scope.clone());
-                let bound = self.bind_table_with_joins(twj);
-                self.outer_scopes.pop();
-                bound?
-            } else {
-                self.bind_table_with_joins(twj)?
-            };
-            (acc_plan, acc_scope) =
-                self.apply_join(acc_plan, acc_scope, r_plan, r_scope, JoinType::Cross, None)?;
-        }
+        let (acc_plan, acc_scope) = self.bind_from_clauses(
+            target.scan,
+            target.scope.clone(),
+            from,
+            "UPDATE FROM UNNEST/FLATTEN",
+        )?;
 
         let filtered = if let Some(pred) = selection {
             self.bind_where_filter(acc_plan, pred, &acc_scope, &Default::default())
@@ -307,75 +267,17 @@ impl SqlBinder<'_> {
             acc_plan
         };
 
-        let mut assigned: Vec<Option<Expr>> = vec![None; target.base_schema.len()];
-        for assign in assignments {
-            let parts = ident_parts(&assign.column);
-            let (qual, col_ref) = match parts.as_slice() {
-                [leaf] => (None, *leaf),
-                [prefix @ .., leaf] => (Some(prefix), *leaf),
-                [] => exn::bail!(SqlError::invalid_sql("Empty UPDATE assignment target")),
-            };
-            let resolved = target
-                .scope
-                .resolve(qual, col_ref)
-                .map_err(|err| err.into_sql_error())?;
-            let col_idx = target_cols
-                .iter()
-                .position(|c| c.id == resolved.id)
-                .ok_or_else(|| {
-                    SqlError::invalid_sql(format!(
-                        "UPDATE target column '{}' not found",
-                        col_ref.value
-                    ))
-                })?;
-            if assigned[col_idx].is_some() {
-                exn::bail!(SqlError::invalid_sql(format!(
-                    "Duplicate UPDATE assignment to column '{}'",
-                    target.base_schema.field(col_idx).name
-                )));
-            }
-
-            let bound = self
-                .bind_expr(&assign.value, &acc_scope)
-                .map_err(|err| SqlError::at_span(err, assign.value.span))?;
-            crate::binder::query::reject_unnest(&bound, "SET")?;
-            if self.contains_aggregate(&bound) {
-                exn::bail!(
-                    SqlError::invalid_sql("Aggregate functions are not allowed in SET")
-                        .with_span(assign.value.span)
-                );
-            }
-            if self.contains_grouping(&bound) {
-                exn::bail!(
-                    SqlError::invalid_sql("GROUPING is not allowed in SET")
-                        .with_span(assign.value.span)
-                );
-            }
-            if self.contains_window(&bound) {
-                exn::bail!(
-                    SqlError::invalid_sql("Window functions are not allowed in SET")
-                        .with_span(assign.value.span)
-                );
-            }
-
-            let target_field = target.base_schema.field(col_idx);
-            if !target_field.nullable && matches!(&bound, Expr::Literal(v) if v.is_null()) {
-                exn::bail!(
-                    SqlError::invalid_sql(format!(
-                        "Cannot assign NULL to NOT NULL column '{}'",
-                        target_field.name
-                    ))
-                    .with_span(assign.value.span)
-                );
-            }
-            let coerced = if matches!(&bound, Expr::Literal(v) if v.is_null()) {
-                goose_ir::lit(ScalarValue::Null(target_field.data_type.clone()))
-            } else {
-                align_expr_to_field(bound, target_field)
-                    .map_err(|err| SqlError::at_span(err, assign.value.span))?
-            };
-            assigned[col_idx] = Some(coerced);
-        }
+        let mut assigned = self.bind_target_assignments(
+            assignments,
+            &AssignmentTarget {
+                scope: &target.scope,
+                cols: &target_cols,
+                schema: &target.base_schema,
+                op_label: "UPDATE",
+            },
+            &acc_scope,
+            "SET",
+        )?;
 
         let file_id = target
             .file_field
@@ -450,34 +352,100 @@ impl SqlBinder<'_> {
         })
     }
 
-    fn validate_dml_scalar_expr(
+    fn resolve_target_column_index(
+        column: &ObjectName,
+        target_scope: &BindScope,
+        target_cols: &[ScopeCol],
+        op_label: &str,
+        empty_message: &str,
+    ) -> exn::Result<usize, SqlError> {
+        let parts = ident_parts(column);
+        let (qual, col_ref) = match parts.as_slice() {
+            [leaf] => (None, *leaf),
+            [prefix @ .., leaf] => (Some(prefix), *leaf),
+            [] => exn::bail!(SqlError::invalid_sql(empty_message)),
+        };
+        let resolved = target_scope
+            .resolve(qual, col_ref)
+            .map_err(|err| err.into_sql_error())?;
+        target_cols
+            .iter()
+            .position(|c| c.id == resolved.id)
+            .ok_or_else(|| {
+                exn::Exn::new(SqlError::invalid_sql(format!(
+                    "{op_label} target column '{}' not found",
+                    col_ref.value
+                )))
+            })
+    }
+
+    fn bind_target_column_value(
         &self,
-        expr: &Expr,
+        value: &ast::Expr,
+        value_scope: &BindScope,
+        target_field: &Field,
         clause_name: &str,
-        span: Option<goose_parser::SourceSpan>,
-    ) -> exn::Result<(), SqlError> {
-        crate::binder::query::reject_unnest(expr, clause_name)?;
-        if self.contains_aggregate(expr) {
+    ) -> exn::Result<Expr, SqlError> {
+        let bound = self
+            .bind_expr(value, value_scope)
+            .map_err(|err| SqlError::at_span(err, value.span))?;
+        self.validate_scalar_clause_expr(&bound, clause_name, value.span)?;
+        if !target_field.nullable && matches!(&bound, Expr::Literal(v) if v.is_null()) {
             exn::bail!(
                 SqlError::invalid_sql(format!(
-                    "Aggregate functions are not allowed in {clause_name}"
+                    "Cannot assign NULL to NOT NULL column '{}'",
+                    target_field.name
                 ))
-                .with_span(span)
+                .with_span(value.span)
             );
         }
-        if self.contains_grouping(expr) {
-            exn::bail!(
-                SqlError::invalid_sql(format!("GROUPING is not allowed in {clause_name}"))
-                    .with_span(span)
-            );
+        if matches!(&bound, Expr::Literal(v) if v.is_null()) {
+            Ok(goose_ir::lit(ScalarValue::Null(
+                target_field.data_type.clone(),
+            )))
+        } else {
+            align_expr_to_field(bound, target_field)
+                .map_err(|err| SqlError::at_span(err, value.span))
         }
-        if self.contains_window(expr) {
-            exn::bail!(
-                SqlError::invalid_sql(format!("Window functions are not allowed in {clause_name}"))
-                    .with_span(span)
-            );
+    }
+
+    fn bind_target_assignments(
+        &self,
+        assignments: &[UpdateAssignment],
+        target: &AssignmentTarget<'_>,
+        value_scope: &BindScope,
+        clause_name: &str,
+    ) -> exn::Result<Vec<Option<Expr>>, SqlError> {
+        let mut assigned: Vec<Option<Expr>> = vec![None; target.schema.len()];
+        let duplicate_label = if target.op_label == "UPDATE" {
+            "UPDATE"
+        } else {
+            "MERGE UPDATE"
+        };
+        let empty_msg = format!("Empty {} assignment target", target.op_label);
+        for assign in assignments {
+            let col_idx = Self::resolve_target_column_index(
+                &assign.column,
+                target.scope,
+                target.cols,
+                target.op_label,
+                &empty_msg,
+            )?;
+            if assigned[col_idx].is_some() {
+                exn::bail!(SqlError::invalid_sql(format!(
+                    "Duplicate {duplicate_label} assignment to column '{}'",
+                    target.schema.field(col_idx).name
+                )));
+            }
+            let coerced = self.bind_target_column_value(
+                &assign.value,
+                value_scope,
+                target.schema.field(col_idx),
+                clause_name,
+            )?;
+            assigned[col_idx] = Some(coerced);
         }
-        Ok(())
+        Ok(assigned)
     }
 
     pub(crate) fn bind_merge(
@@ -577,14 +545,9 @@ impl SqlBinder<'_> {
                 let bound_cond = self
                     .bind_expr(cond, scope)
                     .map_err(|err| SqlError::at_span(err, cond.span))?;
-                self.validate_dml_scalar_expr(&bound_cond, "MERGE WHEN", cond.span)?;
-                crate::binder::query::require_boolean(&bound_cond, "MERGE WHEN")
+                self.validate_scalar_clause_expr(&bound_cond, "MERGE WHEN", cond.span)?;
+                let bool_cond = coerce_boolean_predicate(bound_cond, "MERGE WHEN")
                     .map_err(|err| SqlError::at_span(err, cond.span))?;
-                let bool_cond = if bound_cond.get_type() == DataType::Boolean {
-                    bound_cond
-                } else {
-                    cast(bound_cond, DataType::Boolean)
-                };
                 Expr::Case {
                     operand: None,
                     when_then: vec![(match_guard, bool_cond)],
@@ -609,58 +572,17 @@ impl SqlBinder<'_> {
                             "MERGE UPDATE requires at least one SET assignment"
                         ));
                     }
-                    let mut assigned: Vec<Option<Expr>> = vec![None; base_len];
-                    for assign in assignments {
-                        let parts = ident_parts(&assign.column);
-                        let (qual, col_ref) = match parts.as_slice() {
-                            [leaf] => (None, *leaf),
-                            [prefix @ .., leaf] => (Some(prefix), *leaf),
-                            [] => {
-                                exn::bail!(SqlError::invalid_sql("Empty MERGE assignment target"))
-                            }
-                        };
-                        let resolved = target_only_scope
-                            .resolve(qual, col_ref)
-                            .map_err(|err| err.into_sql_error())?;
-                        let col_idx = target_cols
-                            .iter()
-                            .position(|c| c.id == resolved.id)
-                            .ok_or_else(|| {
-                                SqlError::invalid_sql(format!(
-                                    "MERGE target column '{}' not found",
-                                    col_ref.value
-                                ))
-                            })?;
-                        if assigned[col_idx].is_some() {
-                            exn::bail!(SqlError::invalid_sql(format!(
-                                "Duplicate MERGE UPDATE assignment to column '{}'",
-                                target.base_schema.field(col_idx).name
-                            )));
-                        }
-                        let bound = self
-                            .bind_expr(&assign.value, &joined_scope)
-                            .map_err(|err| SqlError::at_span(err, assign.value.span))?;
-                        self.validate_dml_scalar_expr(&bound, "MERGE SET", assign.value.span)?;
-                        let target_field = target.base_schema.field(col_idx);
-                        if !target_field.nullable
-                            && matches!(&bound, Expr::Literal(v) if v.is_null())
-                        {
-                            exn::bail!(
-                                SqlError::invalid_sql(format!(
-                                    "Cannot assign NULL to NOT NULL column '{}'",
-                                    target_field.name
-                                ))
-                                .with_span(assign.value.span)
-                            );
-                        }
-                        let coerced = if matches!(&bound, Expr::Literal(v) if v.is_null()) {
-                            goose_ir::lit(ScalarValue::Null(target_field.data_type.clone()))
-                        } else {
-                            align_expr_to_field(bound, target_field)
-                                .map_err(|err| SqlError::at_span(err, assign.value.span))?
-                        };
-                        assigned[col_idx] = Some(coerced);
-                    }
+                    let mut assigned = self.bind_target_assignments(
+                        assignments,
+                        &AssignmentTarget {
+                            scope: &target_only_scope,
+                            cols: target_cols,
+                            schema: &target.base_schema,
+                            op_label: "MERGE",
+                        },
+                        &joined_scope,
+                        "MERGE SET",
+                    )?;
                     let row_exprs = (0..base_len)
                         .map(|idx| match assigned[idx].take() {
                             Some(e) => e,
@@ -691,29 +613,12 @@ impl SqlBinder<'_> {
                             )));
                         }
                         for (idx, val) in values.iter().enumerate() {
-                            let bound = self
-                                .bind_expr(val, &src_only_scope)
-                                .map_err(|err| SqlError::at_span(err, val.span))?;
-                            self.validate_dml_scalar_expr(&bound, "MERGE INSERT", val.span)?;
-                            let target_field = target.base_schema.field(idx);
-                            if !target_field.nullable
-                                && matches!(&bound, Expr::Literal(v) if v.is_null())
-                            {
-                                exn::bail!(
-                                    SqlError::invalid_sql(format!(
-                                        "Cannot assign NULL to NOT NULL column '{}'",
-                                        target_field.name
-                                    ))
-                                    .with_span(val.span)
-                                );
-                            }
-                            let coerced = if matches!(&bound, Expr::Literal(v) if v.is_null()) {
-                                goose_ir::lit(ScalarValue::Null(target_field.data_type.clone()))
-                            } else {
-                                align_expr_to_field(bound, target_field)
-                                    .map_err(|err| SqlError::at_span(err, val.span))?
-                            };
-                            assigned[idx] = Some(coerced);
+                            assigned[idx] = Some(self.bind_target_column_value(
+                                val,
+                                &src_only_scope,
+                                target.base_schema.field(idx),
+                                "MERGE INSERT",
+                            )?);
                         }
                     } else {
                         if columns.len() != values.len() {
@@ -724,55 +629,25 @@ impl SqlBinder<'_> {
                             )));
                         }
                         for (col, val) in columns.iter().zip(values.iter()) {
-                            let parts = ident_parts(col);
-                            let (qual, col_ref) = match parts.as_slice() {
-                                [leaf] => (None, *leaf),
-                                [prefix @ .., leaf] => (Some(prefix), *leaf),
-                                [] => {
-                                    exn::bail!(SqlError::invalid_sql("Empty MERGE INSERT column"))
-                                }
-                            };
-                            let resolved = target_only_scope
-                                .resolve(qual, col_ref)
-                                .map_err(|err| err.into_sql_error())?;
-                            let col_idx = target_cols
-                                .iter()
-                                .position(|c| c.id == resolved.id)
-                                .ok_or_else(|| {
-                                    SqlError::invalid_sql(format!(
-                                        "MERGE target column '{}' not found",
-                                        col_ref.value
-                                    ))
-                                })?;
+                            let col_idx = Self::resolve_target_column_index(
+                                col,
+                                &target_only_scope,
+                                target_cols,
+                                "MERGE",
+                                "Empty MERGE INSERT column",
+                            )?;
                             if assigned[col_idx].is_some() {
                                 exn::bail!(SqlError::invalid_sql(format!(
                                     "Duplicate MERGE INSERT column '{}'",
                                     target.base_schema.field(col_idx).name
                                 )));
                             }
-                            let bound = self
-                                .bind_expr(val, &src_only_scope)
-                                .map_err(|err| SqlError::at_span(err, val.span))?;
-                            self.validate_dml_scalar_expr(&bound, "MERGE INSERT", val.span)?;
-                            let target_field = target.base_schema.field(col_idx);
-                            if !target_field.nullable
-                                && matches!(&bound, Expr::Literal(v) if v.is_null())
-                            {
-                                exn::bail!(
-                                    SqlError::invalid_sql(format!(
-                                        "Cannot assign NULL to NOT NULL column '{}'",
-                                        target_field.name
-                                    ))
-                                    .with_span(val.span)
-                                );
-                            }
-                            let coerced = if matches!(&bound, Expr::Literal(v) if v.is_null()) {
-                                goose_ir::lit(ScalarValue::Null(target_field.data_type.clone()))
-                            } else {
-                                align_expr_to_field(bound, target_field)
-                                    .map_err(|err| SqlError::at_span(err, val.span))?
-                            };
-                            assigned[col_idx] = Some(coerced);
+                            assigned[col_idx] = Some(self.bind_target_column_value(
+                                val,
+                                &src_only_scope,
+                                target.base_schema.field(col_idx),
+                                "MERGE INSERT",
+                            )?);
                         }
                     }
                     let mut row_exprs = Vec::with_capacity(base_len);

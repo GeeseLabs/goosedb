@@ -592,44 +592,62 @@ pub(crate) fn reject_unnest(expr: &Expr, clause: &str) -> exn::Result<(), SqlErr
     Ok(())
 }
 
-pub(crate) trait BooleanPredicate {
-    fn predicate_type(&self) -> DataType;
-    fn coerce_null_to_boolean(&mut self);
-}
-
-impl BooleanPredicate for &Expr {
-    fn predicate_type(&self) -> DataType {
-        self.get_type()
-    }
-
-    fn coerce_null_to_boolean(&mut self) {}
-}
-
-impl BooleanPredicate for &mut Expr {
-    fn predicate_type(&self) -> DataType {
-        self.get_type()
-    }
-
-    fn coerce_null_to_boolean(&mut self) {
-        **self = goose_function::check::coerce_to(self.take(), &DataType::Boolean);
-    }
-}
-
-/// A filtering clause keeps a row only where its condition is TRUE.
-pub(crate) fn require_boolean(
-    mut expr: impl BooleanPredicate,
-    clause: &str,
-) -> exn::Result<(), SqlError> {
-    let ty = expr.predicate_type();
+/// Validates that `expr` has type `BOOLEAN` (coercing untyped `NULL` to `BOOLEAN`).
+pub(crate) fn coerce_boolean_predicate(expr: Expr, clause: &str) -> exn::Result<Expr, SqlError> {
+    let ty = expr.get_type();
     if !matches!(ty, DataType::Boolean | DataType::Null) {
         exn::bail!(SqlError::type_mismatch(format!(
             "{clause} condition must be BOOLEAN, got {ty}"
         )));
     }
-    if ty == DataType::Null {
-        expr.coerce_null_to_boolean();
+    Ok(if ty == DataType::Null {
+        goose_function::check::coerce_to(expr, &DataType::Boolean)
+    } else {
+        expr
+    })
+}
+
+/// Rejects `UNNEST`, aggregate, `GROUPING`, and window expressions inside a scalar-only clause.
+pub(crate) fn validate_scalar_clause_expr_with_specials(
+    expr: &Expr,
+    specials: &SelectSpecials,
+    clause: &str,
+    span: Option<goose_parser::SourceSpan>,
+) -> exn::Result<(), SqlError> {
+    if specials.contains_unnest(expr) {
+        exn::bail!(
+            SqlError::invalid_sql(format!("UNNEST is not allowed in {clause}")).with_span(span)
+        );
+    }
+    if specials.contains_aggregate(expr) {
+        exn::bail!(
+            SqlError::invalid_sql(format!("Aggregate functions are not allowed in {clause}"))
+                .with_span(span)
+        );
+    }
+    if specials.contains_grouping(expr) {
+        exn::bail!(
+            SqlError::invalid_sql(format!("GROUPING is not allowed in {clause}")).with_span(span)
+        );
+    }
+    if specials.contains_window(expr) {
+        exn::bail!(
+            SqlError::invalid_sql(format!("Window functions are not allowed in {clause}"))
+                .with_span(span)
+        );
     }
     Ok(())
+}
+
+impl SqlBinder<'_> {
+    pub(crate) fn validate_scalar_clause_expr(
+        &self,
+        expr: &Expr,
+        clause: &str,
+        span: Option<goose_parser::SourceSpan>,
+    ) -> exn::Result<(), SqlError> {
+        validate_scalar_clause_expr_with_specials(expr, &self.specials.borrow(), clause, span)
+    }
 }
 
 /// After aggregation a clause may read only grouping keys and aggregate results,

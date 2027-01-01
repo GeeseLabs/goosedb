@@ -666,6 +666,23 @@ fn pg_compat_functions_and_pg_catalog_views_preserve_types_oids_and_security_inv
             "expected error for `{bad_fn_sql}`"
         );
     }
+    let dyn_err = ctx
+        .execute_etl_sql("SELECT current_setting(k, false) FROM (VALUES ('no_such_setting')) t(k)")
+        .unwrap_err();
+    assert_eq!(dyn_err.code, ErrorCode::InvalidSql, "{dyn_err:?}");
+    assert!(
+        dyn_err
+            .message
+            .contains("Unrecognized configuration parameter 'no_such_setting'"),
+        "{dyn_err:?}"
+    );
+    assert_eq!(
+        query_rows(
+            &mut ctx,
+            "SELECT CASE WHEN false THEN current_setting('no_such_setting') ELSE 'ok' END"
+        ),
+        vec![vec![utf8("ok")]]
+    );
 
     // All 4 functions appear in `system.functions`.
     let registered_compat = query_rows(
