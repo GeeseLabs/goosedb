@@ -632,7 +632,9 @@ impl SessionContext {
         } else {
             None
         };
-        let _deadline = self.deadline().enter();
+        let _deadline = self
+            .deadline()
+            .enter_for_host(Arc::clone(self.global_context()));
         let mut budget = goose_vector::ScanByteBudget::current();
         if let Some(cancel) = &self.execution.cancel_flag {
             budget = budget.with_cancellation(cancel.clone());

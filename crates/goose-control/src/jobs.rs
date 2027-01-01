@@ -438,10 +438,10 @@ impl JobManager {
         }
         job.coordinator_id = self.coordinator_id.clone();
         let timeout = ceiling(req.limits.timeout_ms, self.options.default_timeout_ms);
-        let deadline = goose_vector::QueryDeadline::after_ms(ceiling(
-            timeout,
-            control.principal.quota.max_timeout_ms,
-        ));
+        let deadline = goose_vector::QueryDeadline::after_ms_for_host(
+            &control.global,
+            ceiling(timeout, control.principal.quota.max_timeout_ms),
+        );
         let flag = Arc::<AtomicBool>::default();
         let budget = goose_vector::ScanByteBudget::tracked_with_cancellation(
             ceiling(
@@ -515,7 +515,7 @@ impl JobManager {
             (Some(content), _) => Some(content),
             (None, _) => None,
         };
-        let deadline_scope = deadline.enter();
+        let deadline_scope = deadline.enter_for_host(Arc::clone(&control.global));
         let deadline = goose_vector::QueryDeadline::current();
         let mut active = self.active.lock();
         let max_total = self

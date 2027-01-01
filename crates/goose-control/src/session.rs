@@ -458,7 +458,8 @@ impl ControlPlane {
             .chain(self.jobs.options.default_timeout_ms)
             .chain(self.principal.quota.max_timeout_ms)
             .min();
-        let deadline = goose_vector::QueryDeadline::after_ms(timeout).enter();
+        let deadline = goose_vector::QueryDeadline::after_ms_for_host(&self.global, timeout)
+            .enter_for_host(Arc::clone(&self.global));
         let current = goose_vector::ScanByteBudget::current();
         let budget = if current.remaining().is_none() && current.progress().is_none() {
             Some(

@@ -908,9 +908,8 @@ pub(crate) fn with_scheduled_transfer<T>(
     if !tag.is_some_and(is_bulk_tag) {
         return transfer();
     }
-    let host = goose_vector::io_scheduler::HostIoScheduler::current_for_host(
-        &goose_exec::pool::active_driver_host(),
-    );
+    let driver_host = goose_exec::pool::active_driver_host();
+    let host = goose_vector::io_scheduler::HostIoScheduler::current_for_host(&driver_host);
     let queue = match direction {
         Direction::Send => &host.network,
         Direction::Receive => &host.network_receive,
@@ -918,7 +917,7 @@ pub(crate) fn with_scheduled_transfer<T>(
     let remaining =
         time_remaining(deadline).map_err(|e| link_error("TCP transfer admission", e))?;
     let millis = u64::try_from(remaining.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX);
-    let admission = goose_vector::QueryDeadline::after_ms(Some(millis));
+    let admission = goose_vector::QueryDeadline::after_ms_for_host(&driver_host, Some(millis));
     let permit = if interruptible() {
         queue.acquire_blocking_interruptible(
             tenant,

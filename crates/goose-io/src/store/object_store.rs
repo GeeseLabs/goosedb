@@ -113,7 +113,7 @@ pub(crate) fn spawn_blocking_io_for_host<T: Send + 'static>(
 ) -> tokio::task::JoinHandle<T> {
     io.runtime().spawn_blocking(move || {
         let _host = host.enter();
-        let _deadline = deadline.replace();
+        let _deadline = deadline.replace_for_host(Arc::clone(&host));
         work()
     })
 }
@@ -433,8 +433,10 @@ pub async fn before_deadline<T>(
     deadline: goose_vector::QueryDeadline,
     future: impl Future<Output = exn::Result<T, IoError>>,
 ) -> exn::Result<T, IoError> {
-    let deadline = deadline.earliest(IoRequestContext::for_poll().await.deadline);
-    match deadline.remaining_ms() {
+    let request = IoRequestContext::for_poll().await;
+    let deadline = deadline.earliest(request.deadline);
+    let (host, _) = request.resolved_host_and_io();
+    match deadline.remaining_ms_for_host(&host) {
         Some(0) => exn::bail!(IoError::new(
             goose_ir::ErrorCode::Cancelled,
             "Storage deadline expired"
@@ -501,9 +503,11 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    let captured = IoRequestContext::capture().with_tenant(tenant);
+    let (host, _) = captured.resolved_host_and_io();
     let request = IoRequestContext {
-        deadline: QueryDeadline::after_ms(Some(15_000)),
-        ..IoRequestContext::capture().with_tenant(tenant)
+        deadline: QueryDeadline::after_ms_for_host(&host, Some(15_000)),
+        ..captured
     };
     run_io_with_request(request, fut)
 }
@@ -518,10 +522,7 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    let deadline = {
-        let _entered = host.enter();
-        QueryDeadline::after_ms(Some(15_000))
-    };
+    let deadline = QueryDeadline::after_ms_for_host(host, Some(15_000));
     let request = IoRequestContext {
         deadline,
         ..IoRequestContext::for_host(Arc::clone(host), Arc::clone(io)).with_tenant(tenant)

@@ -112,7 +112,9 @@ pub fn cleanup_aborted_remote_compaction_in(
         return;
     };
     let table_loc = {
-        let _cleanup_deadline = goose_vector::QueryDeadline::after_ms(Some(15_000)).replace();
+        let _cleanup_deadline =
+            goose_vector::QueryDeadline::after_ms_for_host(io.host(), Some(15_000))
+                .replace_for_host(Arc::clone(io.host()));
         find_latest_metadata_location_in_store(&store, trimmed)
     }
     .ok()

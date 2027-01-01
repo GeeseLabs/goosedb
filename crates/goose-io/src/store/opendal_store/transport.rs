@@ -328,9 +328,10 @@ impl HttpTransport for ScheduledTransport {
             stop = interruption(
                 cancel_message,
                 None,
-                goose_vector::QueryDeadline::after_ms(Some(
-                    crate::opendal_store::DEFAULT_OP_TIMEOUT.as_millis() as u64,
-                )),
+                goose_vector::QueryDeadline::after_ms_for_host(
+                    &self.host,
+                    Some(crate::opendal_store::DEFAULT_OP_TIMEOUT.as_millis() as u64),
+                ),
             );
         }
         if self

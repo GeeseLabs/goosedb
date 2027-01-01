@@ -188,13 +188,15 @@ impl Drop for OpenDalSpillUpload {
             io.defer_segment_abort(writer, None);
             return;
         }
+        let host_for_abort = Arc::clone(&host);
         let io_for_abort = Arc::clone(&io);
         crate::object_store::run_cleanup_io_for_host(
             &host,
             &io,
             goose_ir::TenantTag::default(),
             async move {
-                let deadline = QueryDeadline::after_ms(Some(ABORT_DEADLINE_MS));
+                let deadline =
+                    QueryDeadline::after_ms_for_host(&host_for_abort, Some(ABORT_DEADLINE_MS));
                 if let Err(error) = crate::object_store::before_deadline(deadline, async {
                     writer
                         .abort()
@@ -247,11 +249,8 @@ impl RemoteSpillBackend for OpenDalSpillBackend {
         }
         let store = Arc::clone(&self.store);
         let key_owned = key.to_owned();
-        let deadline = {
-            let _entered = self.host.enter();
-            QueryDeadline::after_ms(Some(CLEANUP_DEADLINE_MS))
-        }
-        .earliest(QueryDeadline::current());
+        let deadline = QueryDeadline::after_ms_for_host(&self.host, Some(CLEANUP_DEADLINE_MS))
+            .earliest(QueryDeadline::current());
         crate::object_store::run_io_for_host(&self.host, &self.io, async move {
             crate::object_store::scope_request(
                 goose_vector::ScanByteBudget::default(),

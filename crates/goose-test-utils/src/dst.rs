@@ -221,7 +221,7 @@ fn simulate(
     let _entered = context.enter();
     // A caller's deadline counts host milliseconds; never compare it with virtual time.
     // The guard restores the caller's deadline before the host context returns.
-    let _deadline = QueryDeadline::default().replace();
+    let _deadline = QueryDeadline::default().replace_for_host(Arc::clone(&context));
     // Declared last, so on an unwinding body the timers are cleared first, inside the
     // simulated context.
     let _clear = ClearPendingTimers(&runtime);

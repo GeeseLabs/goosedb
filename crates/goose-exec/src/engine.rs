@@ -118,7 +118,8 @@ pub fn execute_physical_plan(
     let started = ProfileStart::now();
     // The configured deadline covers the whole execution, merged with any tighter one
     // already active, so a driver parked on I/O still wakes when it expires.
-    let _deadline = ctx.config.query_deadline.enter();
+    let host = MemoryPool::resolve_host(ctx.memory_pool.as_ref());
+    let _deadline = ctx.config.query_deadline.enter_for_host(host);
     let mut sink_summary = None;
     let cache = CteResults::default();
     let memory_pool =
@@ -820,7 +821,8 @@ fn execute_sink_node(
     ctx: &ExecutionContext<'_>,
     sink_summary: &mut Option<SinkCommitInfo>,
 ) -> exn::Result<(Vec<RowVector>, ExecutionProfileNode), ExecError> {
-    let _deadline = ctx.config.query_deadline.enter();
+    let host = MemoryPool::resolve_host(ctx.memory_pool.as_ref());
+    let _deadline = ctx.config.query_deadline.enter_for_host(host);
     ctx.check_cancelled()?;
     let runtime = ctx.sink_runtime.as_ref().ok_or_else(|| {
         ExecError::internal(
