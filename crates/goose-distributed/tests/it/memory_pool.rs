@@ -307,15 +307,16 @@ fn subquery_join_charges_build_and_probe_while_both_inputs_are_live() {
     let ctx = ExecutionContext::local(&config, &catalog).with_memory_pool(pool.clone());
     let (batches, profile) = execute_physical_plan(&plan, &ctx).unwrap();
     assert_eq!(batches.iter().map(RowVector::active_rows).sum::<usize>(), 0);
+    // Fusing membership and selection preserves both physical occurrences.
+    let root = profile.root.as_ref().unwrap();
+    assert_eq!(root.operator, "FilterExec (NOT IN)");
+    let mark = profile.operator(goose_ir::PlanId::new(1)).unwrap();
     assert!(
-        profile
-            .root
-            .as_ref()
-            .unwrap()
-            .operator
-            .contains("NULL-aware anti membership"),
+        mark.operator.contains("NULL-aware anti membership"),
         "{profile:?}"
     );
+    assert_eq!(root.children.len(), 1);
+    assert_eq!(root.children[0].metrics.plan_id, mark.metrics.plan_id);
     assert_eq!(pool.reserved_bytes(), 0);
 }
 
