@@ -35,13 +35,13 @@
 //! # }
 //! ```
 
-pub mod chunk;
+mod chunk;
 pub mod decoder;
 pub mod endpoints;
 pub mod filter;
 pub mod metadata;
 pub mod pruning;
-pub mod reader;
+mod reader;
 pub mod schema;
 pub mod variant;
 

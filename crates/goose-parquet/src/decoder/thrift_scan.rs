@@ -294,10 +294,229 @@ pub struct FastPageScanner<'a> {
     pos: usize,
 }
 
+#[inline]
+fn require_non_negative_usize(
+    val: Option<i32>,
+    missing: &'static str,
+    negative: &'static str,
+) -> Result<usize, FastPageError> {
+    let raw = val.ok_or_else(|| FastPageError::Invalid(missing.into()))?;
+    usize::try_from(raw).map_err(|_| FastPageError::Invalid(negative.into()))
+}
+
 impl<'a> FastPageScanner<'a> {
     #[inline]
     pub fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
+    }
+
+    fn parse_data_page_header_v1(&mut self) -> Result<RawPageKind, FastPageError> {
+        let mut num_values: Option<i32> = None;
+        let mut encoding: Option<Encoding> = None;
+        let mut def_enc: Option<Encoding> = None;
+        let mut rep_enc: Option<Encoding> = None;
+        let mut sub_last = 0i16;
+        loop {
+            let (st, sid) = read_thrift_field_header(self.data, &mut self.pos, sub_last)?;
+            if st == 0 {
+                break;
+            }
+            match (sid, st) {
+                (1, 5) => num_values = Some(read_thrift_i32(self.data, &mut self.pos)?),
+                (2, 5) => {
+                    encoding = Some(decode_parquet_encoding(read_thrift_i32(
+                        self.data,
+                        &mut self.pos,
+                    )?)?)
+                }
+                (3, 5) => {
+                    def_enc = Some(decode_parquet_encoding(read_thrift_i32(
+                        self.data,
+                        &mut self.pos,
+                    )?)?)
+                }
+                (4, 5) => {
+                    rep_enc = Some(decode_parquet_encoding(read_thrift_i32(
+                        self.data,
+                        &mut self.pos,
+                    )?)?)
+                }
+                _ => skip_thrift_value(self.data, &mut self.pos, st, 1)?,
+            }
+            sub_last = sid;
+        }
+        let nv = require_non_negative_usize(
+            num_values,
+            "Missing DataPageHeader.num_values",
+            "Negative DataPageHeader.num_values",
+        )?;
+        if rep_enc.is_none() {
+            return Err(FastPageError::Invalid(
+                "Missing DataPageHeader.repetition_level_encoding".into(),
+            ));
+        }
+        Ok(RawPageKind::DataV1 {
+            num_values: nv,
+            encoding: encoding
+                .ok_or_else(|| FastPageError::Invalid("Missing DataPageHeader.encoding".into()))?,
+            def_level_encoding: def_enc.ok_or_else(|| {
+                FastPageError::Invalid("Missing DataPageHeader.definition_level_encoding".into())
+            })?,
+        })
+    }
+
+    fn parse_dictionary_page_header(&mut self) -> Result<RawPageKind, FastPageError> {
+        let mut num_values: Option<i32> = None;
+        let mut encoding: Option<Encoding> = None;
+        let mut sub_last = 0i16;
+        loop {
+            let (st, sid) = read_thrift_field_header(self.data, &mut self.pos, sub_last)?;
+            if st == 0 {
+                break;
+            }
+            match (sid, st) {
+                (1, 5) => num_values = Some(read_thrift_i32(self.data, &mut self.pos)?),
+                (2, 5) => {
+                    encoding = Some(decode_parquet_encoding(read_thrift_i32(
+                        self.data,
+                        &mut self.pos,
+                    )?)?)
+                }
+                _ => skip_thrift_value(self.data, &mut self.pos, st, 1)?,
+            }
+            sub_last = sid;
+        }
+        let nv = require_non_negative_usize(
+            num_values,
+            "Missing DictionaryPageHeader.num_values",
+            "Negative DictionaryPageHeader.num_values",
+        )?;
+        match encoding {
+            Some(Encoding::PLAIN | Encoding::PLAIN_DICTIONARY) => {}
+            Some(_) => return Err(FastPageError::Fallback),
+            None => {
+                return Err(FastPageError::Invalid(
+                    "Missing DictionaryPageHeader.encoding".into(),
+                ));
+            }
+        }
+        Ok(RawPageKind::Dictionary { num_values: nv })
+    }
+
+    fn parse_data_page_header_v2(&mut self) -> Result<RawPageKind, FastPageError> {
+        let mut num_values: Option<i32> = None;
+        let mut num_nulls: Option<i32> = None;
+        let mut num_rows: Option<i32> = None;
+        let mut encoding: Option<Encoding> = None;
+        let mut def_len: Option<i32> = None;
+        let mut rep_len: Option<i32> = None;
+        let mut is_compressed = true;
+        let mut sub_last = 0i16;
+        loop {
+            let (st, sid) = read_thrift_field_header(self.data, &mut self.pos, sub_last)?;
+            if st == 0 {
+                break;
+            }
+            match (sid, st) {
+                (1, 5) => num_values = Some(read_thrift_i32(self.data, &mut self.pos)?),
+                (2, 5) => num_nulls = Some(read_thrift_i32(self.data, &mut self.pos)?),
+                (3, 5) => num_rows = Some(read_thrift_i32(self.data, &mut self.pos)?),
+                (4, 5) => {
+                    encoding = Some(decode_parquet_encoding(read_thrift_i32(
+                        self.data,
+                        &mut self.pos,
+                    )?)?)
+                }
+                (5, 5) => def_len = Some(read_thrift_i32(self.data, &mut self.pos)?),
+                (6, 5) => rep_len = Some(read_thrift_i32(self.data, &mut self.pos)?),
+                (7, 1) => is_compressed = true,
+                (7, 2) => is_compressed = false,
+                _ => skip_thrift_value(self.data, &mut self.pos, st, 1)?,
+            }
+            sub_last = sid;
+        }
+        let nv = require_non_negative_usize(
+            num_values,
+            "Missing DataPageHeaderV2.num_values",
+            "Negative DataPageHeaderV2.num_values",
+        )?;
+        let nn = require_non_negative_usize(
+            num_nulls,
+            "Missing DataPageHeaderV2.num_nulls",
+            "Negative DataPageHeaderV2.num_nulls",
+        )?;
+        let dl = require_non_negative_usize(
+            def_len,
+            "Missing DataPageHeaderV2.definition_levels_byte_length",
+            "Negative def_levels_byte_length",
+        )?;
+        let rl = require_non_negative_usize(
+            rep_len,
+            "Missing DataPageHeaderV2.repetition_levels_byte_length",
+            "Negative rep_levels_byte_length",
+        )?;
+        let rows = require_non_negative_usize(
+            num_rows,
+            "Missing DataPageHeaderV2.num_rows",
+            "Negative DataPageHeaderV2.num_rows",
+        )?;
+        if nn > nv || (rl == 0 && rows != nv) {
+            return Err(FastPageError::Invalid(
+                "Inconsistent DataPageV2 row or null count".into(),
+            ));
+        }
+        Ok(RawPageKind::DataV2 {
+            num_values: nv,
+            num_nulls: nn,
+            encoding: encoding.ok_or_else(|| {
+                FastPageError::Invalid("Missing DataPageHeaderV2.encoding".into())
+            })?,
+            def_levels_byte_len: dl,
+            rep_levels_byte_len: rl,
+            is_compressed,
+        })
+    }
+
+    fn slice_verified_payload(
+        &mut self,
+        kind: &RawPageKind,
+        uncomp: usize,
+        comp: usize,
+        crc: Option<i32>,
+    ) -> Result<&'a [u8], FastPageError> {
+        if comp > self.data.len() - self.pos {
+            return Err(FastPageError::Invalid(
+                "Truncated Parquet page payload".into(),
+            ));
+        }
+        if let RawPageKind::DataV2 {
+            def_levels_byte_len,
+            rep_levels_byte_len,
+            ..
+        } = *kind
+        {
+            let prefix = def_levels_byte_len
+                .checked_add(rep_levels_byte_len)
+                .ok_or_else(|| FastPageError::Invalid("Invalid DataPageV2 level lengths".into()))?;
+            if prefix > comp || prefix > uncomp {
+                return Err(FastPageError::Invalid(
+                    "Invalid DataPageV2 level prefix length".into(),
+                ));
+            }
+        }
+        let end = self.pos + comp;
+        let payload = &self.data[self.pos..end];
+        if let Some(expected_crc) = crc {
+            let actual_crc = crc32_ieee(payload);
+            if actual_crc != expected_crc as u32 {
+                return Err(FastPageError::Invalid(format!(
+                    "Page CRC checksum mismatch: expected {:#010x}, got {:#010x}",
+                    expected_crc as u32, actual_crc
+                )));
+            }
+        }
+        self.pos = end;
+        Ok(payload)
     }
 
     pub fn next_page(&mut self) -> Result<Option<RawPage<'a>>, FastPageError> {
@@ -326,195 +545,13 @@ impl<'a> FastPageScanner<'a> {
                 (2, 5) => uncompressed_size = Some(read_thrift_i32(self.data, &mut self.pos)?),
                 (3, 5) => compressed_size = Some(read_thrift_i32(self.data, &mut self.pos)?),
                 (4, 5) => crc = Some(read_thrift_i32(self.data, &mut self.pos)?),
-                // DataPageHeader (field 5)
-                (5, 12) => {
-                    let mut num_values: Option<i32> = None;
-                    let mut encoding: Option<Encoding> = None;
-                    let mut def_enc: Option<Encoding> = None;
-                    let mut rep_enc: Option<Encoding> = None;
-                    let mut sub_last = 0i16;
-                    loop {
-                        let (st, sid) =
-                            read_thrift_field_header(self.data, &mut self.pos, sub_last)?;
-                        if st == 0 {
-                            break;
-                        }
-                        match (sid, st) {
-                            (1, 5) => num_values = Some(read_thrift_i32(self.data, &mut self.pos)?),
-                            (2, 5) => {
-                                encoding = Some(decode_parquet_encoding(read_thrift_i32(
-                                    self.data,
-                                    &mut self.pos,
-                                )?)?)
-                            }
-                            (3, 5) => {
-                                def_enc = Some(decode_parquet_encoding(read_thrift_i32(
-                                    self.data,
-                                    &mut self.pos,
-                                )?)?)
-                            }
-                            (4, 5) => {
-                                rep_enc = Some(decode_parquet_encoding(read_thrift_i32(
-                                    self.data,
-                                    &mut self.pos,
-                                )?)?)
-                            }
-                            _ => skip_thrift_value(self.data, &mut self.pos, st, 1)?,
-                        }
-                        sub_last = sid;
-                    }
-                    let nv = usize::try_from(num_values.ok_or_else(|| {
-                        FastPageError::Invalid("Missing DataPageHeader.num_values".into())
-                    })?)
-                    .map_err(|_| {
-                        FastPageError::Invalid("Negative DataPageHeader.num_values".into())
-                    })?;
-                    if rep_enc.is_none() {
-                        return Err(FastPageError::Invalid(
-                            "Missing DataPageHeader.repetition_level_encoding".into(),
-                        ));
-                    }
-                    kind = Some(RawPageKind::DataV1 {
-                        num_values: nv,
-                        encoding: encoding.ok_or_else(|| {
-                            FastPageError::Invalid("Missing DataPageHeader.encoding".into())
-                        })?,
-                        def_level_encoding: def_enc.ok_or_else(|| {
-                            FastPageError::Invalid(
-                                "Missing DataPageHeader.definition_level_encoding".into(),
-                            )
-                        })?,
-                    });
-                }
-                // IndexPageHeader (field 6)
+                (5, 12) => kind = Some(self.parse_data_page_header_v1()?),
                 (6, 12) => {
                     skip_thrift_value(self.data, &mut self.pos, 12, 1)?;
                     kind = Some(RawPageKind::Index);
                 }
-                // DictionaryPageHeader (field 7)
-                (7, 12) => {
-                    let mut num_values: Option<i32> = None;
-                    let mut encoding: Option<Encoding> = None;
-                    let mut sub_last = 0i16;
-                    loop {
-                        let (st, sid) =
-                            read_thrift_field_header(self.data, &mut self.pos, sub_last)?;
-                        if st == 0 {
-                            break;
-                        }
-                        match (sid, st) {
-                            (1, 5) => num_values = Some(read_thrift_i32(self.data, &mut self.pos)?),
-                            (2, 5) => {
-                                encoding = Some(decode_parquet_encoding(read_thrift_i32(
-                                    self.data,
-                                    &mut self.pos,
-                                )?)?)
-                            }
-                            _ => skip_thrift_value(self.data, &mut self.pos, st, 1)?,
-                        }
-                        sub_last = sid;
-                    }
-                    let nv = usize::try_from(num_values.ok_or_else(|| {
-                        FastPageError::Invalid("Missing DictionaryPageHeader.num_values".into())
-                    })?)
-                    .map_err(|_| {
-                        FastPageError::Invalid("Negative DictionaryPageHeader.num_values".into())
-                    })?;
-                    match encoding {
-                        Some(Encoding::PLAIN | Encoding::PLAIN_DICTIONARY) => {}
-                        Some(_) => return Err(FastPageError::Fallback),
-                        None => {
-                            return Err(FastPageError::Invalid(
-                                "Missing DictionaryPageHeader.encoding".into(),
-                            ));
-                        }
-                    }
-                    kind = Some(RawPageKind::Dictionary { num_values: nv });
-                }
-                // DataPageHeaderV2 (field 8)
-                (8, 12) => {
-                    let mut num_values: Option<i32> = None;
-                    let mut num_nulls: Option<i32> = None;
-                    let mut num_rows: Option<i32> = None;
-                    let mut encoding: Option<Encoding> = None;
-                    let mut def_len: Option<i32> = None;
-                    let mut rep_len: Option<i32> = None;
-                    let mut is_compressed = true;
-                    let mut sub_last = 0i16;
-                    loop {
-                        let (st, sid) =
-                            read_thrift_field_header(self.data, &mut self.pos, sub_last)?;
-                        if st == 0 {
-                            break;
-                        }
-                        match (sid, st) {
-                            (1, 5) => num_values = Some(read_thrift_i32(self.data, &mut self.pos)?),
-                            (2, 5) => num_nulls = Some(read_thrift_i32(self.data, &mut self.pos)?),
-                            (3, 5) => num_rows = Some(read_thrift_i32(self.data, &mut self.pos)?),
-                            (4, 5) => {
-                                encoding = Some(decode_parquet_encoding(read_thrift_i32(
-                                    self.data,
-                                    &mut self.pos,
-                                )?)?)
-                            }
-                            (5, 5) => def_len = Some(read_thrift_i32(self.data, &mut self.pos)?),
-                            (6, 5) => rep_len = Some(read_thrift_i32(self.data, &mut self.pos)?),
-                            (7, 1) => is_compressed = true,
-                            (7, 2) => is_compressed = false,
-                            _ => skip_thrift_value(self.data, &mut self.pos, st, 1)?,
-                        }
-                        sub_last = sid;
-                    }
-                    let nv = usize::try_from(num_values.ok_or_else(|| {
-                        FastPageError::Invalid("Missing DataPageHeaderV2.num_values".into())
-                    })?)
-                    .map_err(|_| {
-                        FastPageError::Invalid("Negative DataPageHeaderV2.num_values".into())
-                    })?;
-                    let nn = usize::try_from(num_nulls.ok_or_else(|| {
-                        FastPageError::Invalid("Missing DataPageHeaderV2.num_nulls".into())
-                    })?)
-                    .map_err(|_| {
-                        FastPageError::Invalid("Negative DataPageHeaderV2.num_nulls".into())
-                    })?;
-                    let dl = usize::try_from(def_len.ok_or_else(|| {
-                        FastPageError::Invalid(
-                            "Missing DataPageHeaderV2.definition_levels_byte_length".into(),
-                        )
-                    })?)
-                    .map_err(|_| {
-                        FastPageError::Invalid("Negative def_levels_byte_length".into())
-                    })?;
-                    let rl = usize::try_from(rep_len.ok_or_else(|| {
-                        FastPageError::Invalid(
-                            "Missing DataPageHeaderV2.repetition_levels_byte_length".into(),
-                        )
-                    })?)
-                    .map_err(|_| {
-                        FastPageError::Invalid("Negative rep_levels_byte_length".into())
-                    })?;
-                    let rows = usize::try_from(num_rows.ok_or_else(|| {
-                        FastPageError::Invalid("Missing DataPageHeaderV2.num_rows".into())
-                    })?)
-                    .map_err(|_| {
-                        FastPageError::Invalid("Negative DataPageHeaderV2.num_rows".into())
-                    })?;
-                    if nn > nv || (rl == 0 && rows != nv) {
-                        return Err(FastPageError::Invalid(
-                            "Inconsistent DataPageV2 row or null count".into(),
-                        ));
-                    }
-                    kind = Some(RawPageKind::DataV2 {
-                        num_values: nv,
-                        num_nulls: nn,
-                        encoding: encoding.ok_or_else(|| {
-                            FastPageError::Invalid("Missing DataPageHeaderV2.encoding".into())
-                        })?,
-                        def_levels_byte_len: dl,
-                        rep_levels_byte_len: rl,
-                        is_compressed,
-                    });
-                }
+                (7, 12) => kind = Some(self.parse_dictionary_page_header()?),
+                (8, 12) => kind = Some(self.parse_data_page_header_v2()?),
                 _ => skip_thrift_value(self.data, &mut self.pos, ftype, 1)?,
             }
             last_id = fid;
@@ -534,47 +571,17 @@ impl<'a> FastPageScanner<'a> {
             }
             _ => return Err(FastPageError::Fallback),
         };
-        let uncomp = usize::try_from(uncompressed_size.ok_or_else(|| {
-            FastPageError::Invalid("Missing PageHeader.uncompressed_page_size".into())
-        })?)
-        .map_err(|_| FastPageError::Invalid("Negative uncompressed_page_size".into()))?;
-        let comp = usize::try_from(compressed_size.ok_or_else(|| {
-            FastPageError::Invalid("Missing PageHeader.compressed_page_size".into())
-        })?)
-        .map_err(|_| FastPageError::Invalid("Negative compressed_page_size".into()))?;
-
-        if comp > self.data.len() - self.pos {
-            return Err(FastPageError::Invalid(
-                "Truncated Parquet page payload".into(),
-            ));
-        }
-        if let RawPageKind::DataV2 {
-            def_levels_byte_len,
-            rep_levels_byte_len,
-            ..
-        } = kind
-        {
-            let prefix = def_levels_byte_len
-                .checked_add(rep_levels_byte_len)
-                .ok_or_else(|| FastPageError::Invalid("Invalid DataPageV2 level lengths".into()))?;
-            if prefix > comp || prefix > uncomp {
-                return Err(FastPageError::Invalid(
-                    "Invalid DataPageV2 level prefix length".into(),
-                ));
-            }
-        }
-        let end = self.pos + comp;
-        let payload = &self.data[self.pos..end];
-        if let Some(expected_crc) = crc {
-            let actual_crc = crc32_ieee(payload);
-            if actual_crc != expected_crc as u32 {
-                return Err(FastPageError::Invalid(format!(
-                    "Page CRC checksum mismatch: expected {:#010x}, got {:#010x}",
-                    expected_crc as u32, actual_crc
-                )));
-            }
-        }
-        self.pos = end;
+        let uncomp = require_non_negative_usize(
+            uncompressed_size,
+            "Missing PageHeader.uncompressed_page_size",
+            "Negative uncompressed_page_size",
+        )?;
+        let comp = require_non_negative_usize(
+            compressed_size,
+            "Missing PageHeader.compressed_page_size",
+            "Negative compressed_page_size",
+        )?;
+        let payload = self.slice_verified_payload(&kind, uncomp, comp, crc)?;
         Ok(Some(RawPage {
             kind,
             uncompressed_size: uncomp,
@@ -804,7 +811,7 @@ pub fn decompress_raw_page<'a>(
     ))))
 }
 
-pub fn parse_raw_data_page<'a>(
+pub(crate) fn parse_raw_data_page<'a>(
     kind: &RawPageKind,
     buf: &'a [u8],
     max_def: i16,

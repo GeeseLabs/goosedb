@@ -71,7 +71,6 @@ use parquet::file::reader::SerializedFileReader;
 use parquet::schema::types::Type as ParquetType;
 
 use self::arrow_convert::LogicalLayout;
-pub use self::arrow_convert::arrow_array_to_variant_vector;
 pub use self::arrow_convert::ipc_array_to_vector;
 use self::arrow_convert::record_batch_to_row_vector;
 pub use self::binary_variant::encode_variant;
@@ -466,26 +465,17 @@ impl<'a> ArrowScan<'a> {
             .collect(self.morsel.delete_positions)
     }
 
-    fn open<T: parquet::file::reader::ChunkReader + Clone + 'static>(
-        &mut self,
-        source: T,
+    fn build_projection_plan(
+        &self,
+        parquet_schema: &parquet::schema::types::SchemaDescriptor,
+        row_group: &parquet::file::metadata::RowGroupMetaData,
         proj_indices: &[usize],
-        proj_schema: &Arc<Schema>,
         selected: Option<&[u32]>,
-        max_window_bytes: usize,
-    ) -> exn::Result<ArrowDecoder, IoError> {
-        let morsel = self.morsel;
-        let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(
-            source.clone(),
-            self.metadata.clone(),
-        );
-        let parquet_schema = builder.parquet_schema().clone();
-        let predicates = &self.predicates;
-        let struct_filters = &self.struct_filters;
+    ) -> ProjectionPlan {
         let mut decoded_indices = proj_indices.to_vec();
         if selected.is_none() {
-            decoded_indices.extend(predicates.iter().map(|(index, _)| *index));
-            decoded_indices.extend(struct_filters.pushdown.iter().map(|filter| filter.root));
+            decoded_indices.extend(self.predicates.iter().map(|(index, _)| *index));
+            decoded_indices.extend(self.struct_filters.pushdown.iter().map(|f| f.root));
         }
         decoded_indices.sort_unstable();
         decoded_indices.dedup();
@@ -506,31 +496,31 @@ impl<'a> ArrowScan<'a> {
                     .then_some(root_leaf_start[root])
             })
             .collect();
-        let arrow_roots = decoded_indices
+        let arrow_roots: Vec<_> = decoded_indices
             .iter()
             .copied()
             .zip(&legacy_leaves)
             .filter_map(|(root, legacy)| legacy.is_none().then_some(root))
-            .collect::<Vec<_>>();
+            .collect();
         let mask = nested_projection::project_leaves(
-            &parquet_schema,
-            builder.metadata().row_group(morsel.row_group_idx),
+            parquet_schema,
+            row_group,
             &arrow_roots,
             proj_indices,
-            predicates,
-            struct_filters,
-            morsel.struct_leaf_paths,
+            &self.predicates,
+            &self.struct_filters,
+            self.morsel.struct_leaf_paths,
         );
         // Each evolved root has its own projected physical children and logical layout.
-        let evolution = decoded_indices
+        let evolution: Vec<_> = decoded_indices
             .iter()
             .map(|root| self.cache.and_then(|c| c.projections.get(root).cloned()))
-            .collect::<Vec<_>>();
+            .collect();
         let mask = if evolution.iter().any(Option::is_some) {
             let mut leaves = Vec::new();
-            for (&root, selected) in decoded_indices.iter().zip(&evolution) {
-                if let Some((_, selected)) = selected.as_deref() {
-                    leaves.extend_from_slice(selected);
+            for (&root, evolved) in decoded_indices.iter().zip(&evolution) {
+                if let Some((_, selected_leaves)) = evolved.as_deref() {
+                    leaves.extend_from_slice(selected_leaves);
                 } else {
                     let end = root_leaf_start
                         .get(root + 1)
@@ -541,29 +531,58 @@ impl<'a> ArrowScan<'a> {
                     );
                 }
             }
-            parquet::arrow::ProjectionMask::leaves(&parquet_schema, leaves)
+            parquet::arrow::ProjectionMask::leaves(parquet_schema, leaves)
         } else {
             mask
         };
-        let group = builder.metadata().row_group(morsel.row_group_idx);
-        let mut width = decoded_indices
+        ProjectionPlan {
+            decoded_indices,
+            legacy_leaves,
+            evolution,
+            mask,
+        }
+    }
+
+    fn charge_and_size_batch<T: parquet::file::reader::ChunkReader>(
+        &self,
+        source: &T,
+        parquet_schema: &parquet::schema::types::SchemaDescriptor,
+        group: &parquet::file::metadata::RowGroupMetaData,
+        plan: &ProjectionPlan,
+        rows: usize,
+        max_window_bytes: usize,
+    ) -> exn::Result<(usize, usize), IoError> {
+        let mut width = plan
+            .decoded_indices
             .iter()
-            .map(|&i| morsel.full_schema.field(i).data_type.nominal_byte_width())
+            .map(|&i| {
+                self.morsel
+                    .full_schema
+                    .field(i)
+                    .data_type
+                    .nominal_byte_width()
+            })
             .fold(0usize, usize::saturating_add);
-        for index in (0..parquet_schema.num_columns()).filter(|&i| mask.leaf_included(i)) {
+        for index in (0..parquet_schema.num_columns()).filter(|&i| plan.mask.leaf_included(i)) {
             fallback::charge_column(group, index)?;
-            fallback::validate_column_chunk(group, index, &source)?;
+            fallback::validate_column_chunk(group, index, source)?;
             width = width.saturating_add(
                 (group.column(index).uncompressed_size() as usize)
                     .div_ceil(group.num_rows().max(1) as usize),
             );
         }
-        let rows = selected.map_or(morsel.num_rows, <[u32]>::len);
         let batch_size = self
             .batch_size
             .min(rows)
             .max(1)
             .min((max_window_bytes / width.max(1)).max(1));
+        Ok((width, batch_size))
+    }
+
+    fn build_row_selectors(
+        &self,
+        selected: Option<&[u32]>,
+    ) -> exn::Result<Vec<RowSelector>, IoError> {
         let mut selectors = Vec::new();
         let mut cursor = 0;
         let mut add = |start: usize, len| {
@@ -576,7 +595,7 @@ impl<'a> ArrowScan<'a> {
         if let Some(rows) = selected {
             if rows
                 .last()
-                .is_some_and(|&last| last as usize >= morsel.num_rows)
+                .is_some_and(|&last| last as usize >= self.morsel.num_rows)
                 || !rows.is_sorted_by(|a, b| a < b)
             {
                 return Err(
@@ -584,44 +603,100 @@ impl<'a> ArrowScan<'a> {
                 );
             }
             for run in rows.chunk_by(|a, b| a.checked_add(1) == Some(*b)) {
-                add(morsel.start_row_in_rg + run[0] as usize, run.len());
+                add(self.morsel.start_row_in_rg + run[0] as usize, run.len());
             }
         } else {
-            add(morsel.start_row_in_rg, morsel.num_rows);
+            add(self.morsel.start_row_in_rg, self.morsel.num_rows);
         }
-        let nested_legacy = (0..parquet_schema.num_columns())
+        Ok(selectors)
+    }
+
+    fn open_legacy_int96_readers<T: parquet::file::reader::ChunkReader + 'static>(
+        &self,
+        source: T,
+        parquet_schema: &parquet::schema::types::SchemaDescriptor,
+        arrow_schema: &arrow_schema::SchemaRef,
+        mask: &parquet::arrow::ProjectionMask,
+        legacy_leaves: &[Option<usize>],
+        selectors: &[RowSelector],
+    ) -> exn::Result<
+        Vec<
+            Option<(
+                parquet::column::reader::ColumnReader,
+                parquet::schema::types::ColumnDescPtr,
+            )>,
+        >,
+        IoError,
+    > {
+        let nested_legacy: Vec<_> = (0..parquet_schema.num_columns())
             .filter(|&leaf| {
                 mask.leaf_included(leaf)
                     && parquet_schema.column(leaf).physical_type() == PhysicalType::INT96
             })
-            .collect::<Vec<_>>();
-        let legacy = if legacy_leaves.iter().any(Option::is_some) || !nested_legacy.is_empty() {
-            let physical = SerializedFileReader::new(source).map_err(crate::parquet_error_to_io)?;
-            let row_group = physical
-                .get_row_group(morsel.row_group_idx)
-                .map_err(crate::parquet_error_to_io)?;
-            legacy::validate_selected(
-                row_group.as_ref(),
-                builder.schema(),
-                &nested_legacy,
-                &selectors,
-            )?;
-            legacy_leaves
-                .iter()
-                .map(|index| {
-                    index
-                        .map(|index| {
-                            let mut reader =
-                                fallback::open_rg_column_reader(row_group.as_ref(), index)?;
-                            fallback::skip_column_records(&mut reader, morsel.start_row_in_rg)?;
-                            Ok((reader, parquet_schema.column(index)))
-                        })
-                        .transpose()
-                })
-                .collect::<exn::Result<Vec<_>, IoError>>()?
-        } else {
-            Vec::new()
-        };
+            .collect();
+        if !legacy_leaves.iter().any(Option::is_some) && nested_legacy.is_empty() {
+            return Ok(Vec::new());
+        }
+        let physical = SerializedFileReader::new(source).map_err(crate::parquet_error_to_io)?;
+        let row_group = physical
+            .get_row_group(self.morsel.row_group_idx)
+            .map_err(crate::parquet_error_to_io)?;
+        legacy::validate_selected(row_group.as_ref(), arrow_schema, &nested_legacy, selectors)?;
+        legacy_leaves
+            .iter()
+            .map(|index| {
+                index
+                    .map(|index| {
+                        let mut reader =
+                            fallback::open_rg_column_reader(row_group.as_ref(), index)?;
+                        fallback::skip_column_records(&mut reader, self.morsel.start_row_in_rg)?;
+                        Ok((reader, parquet_schema.column(index)))
+                    })
+                    .transpose()
+            })
+            .collect()
+    }
+
+    fn open<T: parquet::file::reader::ChunkReader + Clone + 'static>(
+        &mut self,
+        source: T,
+        proj_indices: &[usize],
+        proj_schema: &Arc<Schema>,
+        selected: Option<&[u32]>,
+        max_window_bytes: usize,
+    ) -> exn::Result<ArrowDecoder, IoError> {
+        let morsel = self.morsel;
+        let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(
+            source.clone(),
+            self.metadata.clone(),
+        );
+        let parquet_schema = builder.parquet_schema().clone();
+        let group = builder.metadata().row_group(morsel.row_group_idx);
+        let plan = self.build_projection_plan(&parquet_schema, group, proj_indices, selected);
+        let rows = selected.map_or(morsel.num_rows, <[u32]>::len);
+        let (width, batch_size) = self.charge_and_size_batch(
+            &source,
+            &parquet_schema,
+            group,
+            &plan,
+            rows,
+            max_window_bytes,
+        )?;
+        let ProjectionPlan {
+            decoded_indices,
+            legacy_leaves,
+            evolution,
+            mask,
+        } = plan;
+        let selectors = self.build_row_selectors(selected)?;
+        let legacy = self.open_legacy_int96_readers(
+            source,
+            &parquet_schema,
+            builder.schema(),
+            &mask,
+            &legacy_leaves,
+            &selectors,
+        )?;
         let decoded_schema = Arc::new(
             morsel
                 .full_schema
@@ -674,6 +749,15 @@ impl<'a> ArrowScan<'a> {
             width,
         })
     }
+}
+
+type RootEvolution = Option<Arc<(Layout, Vec<usize>)>>;
+
+struct ProjectionPlan {
+    decoded_indices: Vec<usize>,
+    legacy_leaves: Vec<Option<usize>>,
+    evolution: Vec<RootEvolution>,
+    mask: parquet::arrow::ProjectionMask,
 }
 
 /// A nested scan holds decoder state and admits one conversion window at a time.

@@ -205,7 +205,7 @@ pub fn decode_fallback_payload_column(
     })
 }
 
-pub fn validate_column_chunk<R: parquet::file::reader::ChunkReader>(
+pub(crate) fn validate_column_chunk<R: parquet::file::reader::ChunkReader>(
     rg_meta: &RowGroupMetaData,
     col_idx: usize,
     source: &R,
@@ -630,6 +630,314 @@ pub fn skip_column_records(reader: &mut ColumnReader, count: usize) -> exn::Resu
     Ok(())
 }
 
+fn decode_uuid_chunk(
+    reader: &mut parquet::column::reader::ColumnReaderImpl<
+        parquet::data_type::FixedLenByteArrayType,
+    >,
+    values: &mut Vec<parquet::data_type::FixedLenByteArray>,
+    def_levels: &mut Vec<i16>,
+    max_def: i16,
+    chunk: usize,
+) -> exn::Result<Vector, IoError> {
+    let (rows, non_nulls) =
+        read_exact_records(reader, values, def_levels, max_def, chunk, "converted")?;
+    let has_nulls = non_nulls < rows;
+    let bitmap_bytes = if has_nulls {
+        rows.div_ceil(64).saturating_mul(8)
+    } else {
+        0
+    };
+    let mut guard = EvalScratchGuard::default();
+    guard
+        .try_reserve_total(
+            rows.saturating_mul(std::mem::size_of::<StringView>())
+                .saturating_add(non_nulls.saturating_mul(36))
+                .saturating_add(bitmap_bytes),
+        )
+        .map_err(crate::from_vector)?;
+    let mut views = MutableBuffer::<StringView>::with_capacity(rows);
+    let mut payload = Vec::with_capacity(non_nulls.saturating_mul(36));
+    let mut valid = has_nulls.then(|| MutableBitmap::with_capacity(rows));
+    visit_records(values, def_levels, max_def, |value| {
+        if let Some(valid) = &mut valid {
+            valid.push(value.is_some());
+        }
+        let Some(value) = value else {
+            views.push(StringView::default());
+            return Ok(());
+        };
+        let uuid = uuid_text(value.data())?;
+        let end = payload
+            .len()
+            .checked_add(uuid.len())
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| {
+                IoError::data_corruption("Parquet UUID chunk exceeds 32-bit view offset")
+            })?;
+        let offset = end - uuid.len() as u32;
+        payload.extend_from_slice(&uuid);
+        views.push(StringView::new_out_of_line(&uuid, 0, offset));
+        Ok(())
+    })?;
+    let buffers = if payload.is_empty() {
+        Vec::new()
+    } else {
+        vec![payload.into()]
+    };
+    guard.transfer_to_scope();
+    Ok(Vector::Flat(FlatVector::Utf8 {
+        views: views.freeze(),
+        buffers: Arc::new(buffers),
+        nulls: valid.map(MutableBitmap::freeze),
+        is_ascii: true,
+    }))
+}
+
+fn decode_converted_scalar_chunk(
+    reader: &mut ColumnReader,
+    encoding: ScalarEncoding,
+    dt: &DataType,
+    max_def: i16,
+    chunk: usize,
+    scratch: &mut DecodeScratch,
+) -> exn::Result<Vector, IoError> {
+    encoding.check_target_type(dt)?;
+    let def_levels = &mut scratch.def_levels;
+    let micros = |values, nulls| micros_vector(dt, values, nulls);
+    match (reader, encoding) {
+        (ColumnReader::Int32ColumnReader(reader), ScalarEncoding::TimeMillis) => read_converted(
+            reader,
+            &mut scratch.i32_vals,
+            def_levels,
+            max_def,
+            chunk,
+            |value| encoding.micros(i64::from(*value)),
+            micros,
+        ),
+        (
+            ColumnReader::Int64ColumnReader(reader),
+            ScalarEncoding::TimestampMillis
+            | ScalarEncoding::TimestampNanos
+            | ScalarEncoding::TimeMicros
+            | ScalarEncoding::TimeNanos,
+        ) => read_converted(
+            reader,
+            &mut scratch.i64_vals,
+            def_levels,
+            max_def,
+            chunk,
+            |value| encoding.micros(*value),
+            micros,
+        ),
+        (ColumnReader::Int96ColumnReader(reader), ScalarEncoding::Int96) => read_converted(
+            reader,
+            &mut scratch.int96_vals,
+            def_levels,
+            max_def,
+            chunk,
+            |value| int96_to_micros(value.data()),
+            micros,
+        ),
+        (ColumnReader::FixedLenByteArrayColumnReader(reader), ScalarEncoding::Float16) => {
+            read_converted(
+                reader,
+                &mut scratch.fixed_len_byte_array_values,
+                def_levels,
+                max_def,
+                chunk,
+                |value| {
+                    let lane = value.data().try_into().map_err(|_| {
+                        IoError::data_corruption("Invalid converted Parquet scalar width")
+                    })?;
+                    Ok(float16_to_f32(u16::from_le_bytes(lane)))
+                },
+                |values, nulls| Ok(Vector::Flat(FlatVector::Float32 { values, nulls })),
+            )
+        }
+        (ColumnReader::FixedLenByteArrayColumnReader(reader), ScalarEncoding::Uuid) => {
+            decode_uuid_chunk(
+                reader,
+                &mut scratch.fixed_len_byte_array_values,
+                def_levels,
+                max_def,
+                chunk,
+            )
+        }
+        _ => exn::bail!(IoError::data_corruption(
+            "Unexpected storage for converted Parquet scalar"
+        )),
+    }
+}
+
+fn decode_decimal_chunk(
+    reader: &mut ColumnReader,
+    spec: DecimalSpec,
+    max_def: i16,
+    chunk: usize,
+    scratch: &mut DecodeScratch,
+) -> exn::Result<Vector, IoError> {
+    let def_levels = &mut scratch.def_levels;
+    match reader {
+        ColumnReader::Int32ColumnReader(r) => read_decimal_column(
+            r,
+            &mut scratch.i32_vals,
+            def_levels,
+            max_def,
+            chunk,
+            spec,
+            |v| Ok(i128::from(*v)),
+        ),
+        ColumnReader::Int64ColumnReader(r) => read_decimal_column(
+            r,
+            &mut scratch.i64_vals,
+            def_levels,
+            max_def,
+            chunk,
+            spec,
+            |v| Ok(i128::from(*v)),
+        ),
+        ColumnReader::ByteArrayColumnReader(r) => read_decimal_column(
+            r,
+            &mut scratch.byte_array_values,
+            def_levels,
+            max_def,
+            chunk,
+            spec,
+            |v| goose_ir::decimal::from_be_bytes(v.data()),
+        ),
+        ColumnReader::FixedLenByteArrayColumnReader(r) => read_decimal_column(
+            r,
+            &mut scratch.fixed_len_byte_array_values,
+            def_levels,
+            max_def,
+            chunk,
+            spec,
+            |v| goose_ir::decimal::from_be_bytes(v.data()),
+        ),
+        _ => Err(exn::Exn::new(IoError::data_corruption(
+            "Unsupported Parquet decimal physical type",
+        ))),
+    }
+}
+
+fn decode_parquet_integer_chunk(
+    reader: &mut ColumnReader,
+    storage: DataType,
+    dt: &DataType,
+    max_def: i16,
+    chunk: usize,
+    scratch: &mut DecodeScratch,
+) -> exn::Result<Vector, IoError> {
+    let def_levels = &mut scratch.def_levels;
+    let raw = match (reader, storage) {
+        (ColumnReader::Int32ColumnReader(r), DataType::Int32) => read_prim_column(
+            r,
+            &mut scratch.i32_vals,
+            def_levels,
+            max_def,
+            chunk,
+            |values, nulls| FlatVector::Int32 { values, nulls },
+        ),
+        (ColumnReader::Int64ColumnReader(r), DataType::Int64) => read_prim_column(
+            r,
+            &mut scratch.i64_vals,
+            def_levels,
+            max_def,
+            chunk,
+            |values, nulls| FlatVector::Int64 { values, nulls },
+        ),
+        _ => exn::bail!(IoError::data_corruption(
+            "Unexpected Parquet integer physical type"
+        )),
+    };
+    crate::decoder::decode_parquet_integer(raw?, dt)
+}
+
+fn decode_bool_chunk(
+    reader: &mut parquet::column::reader::ColumnReaderImpl<parquet::data_type::BoolType>,
+    bool_vals: &mut Vec<bool>,
+    def_levels: &mut Vec<i16>,
+    max_def: i16,
+    chunk: usize,
+) -> exn::Result<Vector, IoError> {
+    let (read, _) = read_exact_records(reader, bool_vals, def_levels, max_def, chunk, "bool")?;
+    if max_def == 0 || bool_vals.len() == read {
+        return Ok(Vector::Flat(FlatVector::Boolean {
+            values: Bitmap::from_bools(bool_vals),
+            nulls: None,
+        }));
+    }
+    let mut out = MutableBitmap::with_capacity(read);
+    let mut nulls = MutableBitmap::with_capacity(read);
+    let mut has_null = false;
+    let mut v_idx = 0usize;
+    for &d in def_levels.iter() {
+        let present = d == max_def;
+        nulls.push(present);
+        if present {
+            out.push(bool_vals[v_idx]);
+            v_idx += 1;
+        } else {
+            has_null = true;
+            out.push(false);
+        }
+    }
+    Ok(Vector::Flat(FlatVector::Boolean {
+        values: out.freeze(),
+        nulls: has_null.then(|| nulls.freeze()),
+    }))
+}
+
+fn decode_json_variant_chunk(
+    reader: &mut parquet::column::reader::ColumnReaderImpl<parquet::data_type::ByteArrayType>,
+    byte_array_values: &mut Vec<ByteArray>,
+    def_levels: &mut Vec<i16>,
+    max_def: i16,
+    chunk: usize,
+) -> exn::Result<Vector, IoError> {
+    let (read, _) = read_exact_records(
+        reader,
+        byte_array_values,
+        def_levels,
+        max_def,
+        chunk,
+        "variant",
+    )?;
+    let mut builder = goose_vector::VariantVectorBuilder::with_capacity(read);
+    let mut vb = goose_ir::VariantBuilder::new();
+    let push_json = |data: &[u8],
+                     vb: &mut goose_ir::VariantBuilder,
+                     builder: &mut goose_vector::VariantVectorBuilder|
+     -> exn::Result<(), IoError> {
+        let s = std::str::from_utf8(data).map_err(|e| {
+            IoError::data_corruption(format!("Invalid UTF-8 in parquet variant: {e}"))
+        })?;
+        vb.clear();
+        goose_ir::variant::parse_json_into(s, vb).map_err(|e| {
+            IoError::data_corruption(format!("Invalid JSON in parquet variant: {e}"))
+        })?;
+        builder.try_append_builder(vb).map_err(crate::from_vector)?;
+        Ok(())
+    };
+    if max_def == 0 || byte_array_values.len() == read {
+        for byte_array in byte_array_values.iter() {
+            push_json(byte_array.data(), &mut vb, &mut builder)?;
+        }
+    } else {
+        let mut v_idx = 0usize;
+        for &d in def_levels.iter() {
+            if d == max_def {
+                push_json(byte_array_values[v_idx].data(), &mut vb, &mut builder)?;
+                v_idx += 1;
+            } else {
+                builder.append_null();
+            }
+        }
+    }
+    byte_array_values.clear();
+    Ok(Vector::Flat(builder.finish()))
+}
+
 pub fn decode_column_chunk(
     reader: &mut ColumnReader,
     descr: &ColumnDescriptor,
@@ -638,229 +946,26 @@ pub fn decode_column_chunk(
     scratch: &mut DecodeScratch,
 ) -> exn::Result<Vector, IoError> {
     let max_def = descr.max_def_level();
-    let def_levels = &mut scratch.def_levels;
-    def_levels.clear();
+    scratch.def_levels.clear();
 
     if let Some(encoding) = scalar_encoding(descr)? {
-        encoding.check_target_type(dt)?;
-        let micros = |values, nulls| micros_vector(dt, values, nulls);
-        return match (reader, encoding) {
-            (ColumnReader::Int32ColumnReader(reader), ScalarEncoding::TimeMillis) => {
-                read_converted(
-                    reader,
-                    &mut scratch.i32_vals,
-                    def_levels,
-                    max_def,
-                    chunk,
-                    |value| encoding.micros(i64::from(*value)),
-                    micros,
-                )
-            }
-            (
-                ColumnReader::Int64ColumnReader(reader),
-                ScalarEncoding::TimestampMillis
-                | ScalarEncoding::TimestampNanos
-                | ScalarEncoding::TimeMicros
-                | ScalarEncoding::TimeNanos,
-            ) => read_converted(
-                reader,
-                &mut scratch.i64_vals,
-                def_levels,
-                max_def,
-                chunk,
-                |value| encoding.micros(*value),
-                micros,
-            ),
-            (ColumnReader::Int96ColumnReader(reader), ScalarEncoding::Int96) => read_converted(
-                reader,
-                &mut scratch.int96_vals,
-                def_levels,
-                max_def,
-                chunk,
-                |value| int96_to_micros(value.data()),
-                micros,
-            ),
-            (ColumnReader::FixedLenByteArrayColumnReader(reader), ScalarEncoding::Float16) => {
-                read_converted(
-                    reader,
-                    &mut scratch.fixed_len_byte_array_values,
-                    def_levels,
-                    max_def,
-                    chunk,
-                    |value| {
-                        let lane = value.data().try_into().map_err(|_| {
-                            IoError::data_corruption("Invalid converted Parquet scalar width")
-                        })?;
-                        Ok(float16_to_f32(u16::from_le_bytes(lane)))
-                    },
-                    |values, nulls| Ok(Vector::Flat(FlatVector::Float32 { values, nulls })),
-                )
-            }
-            (ColumnReader::FixedLenByteArrayColumnReader(reader), ScalarEncoding::Uuid) => {
-                let values = &mut scratch.fixed_len_byte_array_values;
-                let (rows, non_nulls) =
-                    read_exact_records(reader, values, def_levels, max_def, chunk, "converted")?;
-                let has_nulls = non_nulls < rows;
-                let bitmap_bytes = if has_nulls {
-                    rows.div_ceil(64).saturating_mul(8)
-                } else {
-                    0
-                };
-                let mut guard = EvalScratchGuard::default();
-                guard
-                    .try_reserve_total(
-                        rows.saturating_mul(std::mem::size_of::<StringView>())
-                            .saturating_add(non_nulls.saturating_mul(36))
-                            .saturating_add(bitmap_bytes),
-                    )
-                    .map_err(crate::from_vector)?;
-                let mut views = MutableBuffer::<StringView>::with_capacity(rows);
-                let mut payload = Vec::with_capacity(non_nulls.saturating_mul(36));
-                let mut valid = has_nulls.then(|| MutableBitmap::with_capacity(rows));
-                visit_records(values, def_levels, max_def, |value| {
-                    if let Some(valid) = &mut valid {
-                        valid.push(value.is_some());
-                    }
-                    let Some(value) = value else {
-                        views.push(StringView::default());
-                        return Ok(());
-                    };
-                    let uuid = uuid_text(value.data())?;
-                    let end = payload
-                        .len()
-                        .checked_add(uuid.len())
-                        .and_then(|n| u32::try_from(n).ok())
-                        .ok_or_else(|| {
-                            IoError::data_corruption(
-                                "Parquet UUID chunk exceeds 32-bit view offset",
-                            )
-                        })?;
-                    let offset = end - uuid.len() as u32;
-                    payload.extend_from_slice(&uuid);
-                    views.push(StringView::new_out_of_line(&uuid, 0, offset));
-                    Ok(())
-                })?;
-                let buffers = if payload.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![payload.into()]
-                };
-                guard.transfer_to_scope();
-                Ok(Vector::Flat(FlatVector::Utf8 {
-                    views: views.freeze(),
-                    buffers: Arc::new(buffers),
-                    nulls: valid.map(MutableBitmap::freeze),
-                    is_ascii: true,
-                }))
-            }
-            _ => exn::bail!(IoError::data_corruption(
-                "Unexpected storage for converted Parquet scalar"
-            )),
-        };
+        return decode_converted_scalar_chunk(reader, encoding, dt, max_def, chunk, scratch);
     }
-
     if *dt == DataType::Null {
         return Ok(Vector::new_null(DataType::Null, chunk));
     }
-
     if let DataType::Decimal(precision, scale) = *dt {
         let spec = DecimalSpec { precision, scale };
-        return match reader {
-            ColumnReader::Int32ColumnReader(r) => read_decimal_column(
-                r,
-                &mut scratch.i32_vals,
-                def_levels,
-                max_def,
-                chunk,
-                spec,
-                |v| Ok(i128::from(*v)),
-            ),
-            ColumnReader::Int64ColumnReader(r) => read_decimal_column(
-                r,
-                &mut scratch.i64_vals,
-                def_levels,
-                max_def,
-                chunk,
-                spec,
-                |v| Ok(i128::from(*v)),
-            ),
-            ColumnReader::ByteArrayColumnReader(r) => read_decimal_column(
-                r,
-                &mut scratch.byte_array_values,
-                def_levels,
-                max_def,
-                chunk,
-                spec,
-                |v| goose_ir::decimal::from_be_bytes(v.data()),
-            ),
-            ColumnReader::FixedLenByteArrayColumnReader(r) => read_decimal_column(
-                r,
-                &mut scratch.fixed_len_byte_array_values,
-                def_levels,
-                max_def,
-                chunk,
-                spec,
-                |v| goose_ir::decimal::from_be_bytes(v.data()),
-            ),
-            _ => Err(exn::Exn::new(IoError::data_corruption(
-                "Unsupported Parquet decimal physical type",
-            ))),
-        };
+        return decode_decimal_chunk(reader, spec, max_def, chunk, scratch);
     }
     if let Some(storage) = crate::decoder::parquet_integer_storage(dt) {
-        let raw = match (reader, storage) {
-            (ColumnReader::Int32ColumnReader(r), DataType::Int32) => read_prim_column(
-                r,
-                &mut scratch.i32_vals,
-                def_levels,
-                max_def,
-                chunk,
-                |values, nulls| FlatVector::Int32 { values, nulls },
-            ),
-            (ColumnReader::Int64ColumnReader(r), DataType::Int64) => read_prim_column(
-                r,
-                &mut scratch.i64_vals,
-                def_levels,
-                max_def,
-                chunk,
-                |values, nulls| FlatVector::Int64 { values, nulls },
-            ),
-            _ => exn::bail!(IoError::data_corruption(
-                "Unexpected Parquet integer physical type"
-            )),
-        };
-        return crate::decoder::decode_parquet_integer(raw?, dt);
+        return decode_parquet_integer_chunk(reader, storage, dt, max_def, chunk, scratch);
     }
+
+    let def_levels = &mut scratch.def_levels;
     match (reader, dt) {
         (ColumnReader::BoolColumnReader(r), DataType::Boolean) => {
-            let bool_vals = &mut scratch.bool_vals;
-            let (read, _) = read_exact_records(r, bool_vals, def_levels, max_def, chunk, "bool")?;
-            if max_def == 0 || bool_vals.len() == read {
-                Ok(Vector::Flat(FlatVector::Boolean {
-                    values: Bitmap::from_bools(bool_vals),
-                    nulls: None,
-                }))
-            } else {
-                let mut out = MutableBitmap::with_capacity(read);
-                let mut nulls = MutableBitmap::with_capacity(read);
-                let mut has_null = false;
-                let mut v_idx = 0usize;
-                for &d in def_levels.iter() {
-                    let present = d == max_def;
-                    nulls.push(present);
-                    if present {
-                        out.push(bool_vals[v_idx]);
-                        v_idx += 1;
-                    } else {
-                        has_null = true;
-                        out.push(false);
-                    }
-                }
-                Ok(Vector::Flat(FlatVector::Boolean {
-                    values: out.freeze(),
-                    nulls: has_null.then(|| nulls.freeze()),
-                }))
-            }
+            decode_bool_chunk(r, &mut scratch.bool_vals, def_levels, max_def, chunk)
         }
         (ColumnReader::Int32ColumnReader(r), DataType::Int32) => read_prim_column(
             r,
@@ -921,44 +1026,13 @@ pub fn decode_column_chunk(
                 max_def,
             )
         }
-        (ColumnReader::ByteArrayColumnReader(r), DataType::Variant) => {
-            let byte_array_values = &mut scratch.byte_array_values;
-            let (read, _) =
-                read_exact_records(r, byte_array_values, def_levels, max_def, chunk, "variant")?;
-            let mut builder = goose_vector::VariantVectorBuilder::with_capacity(read);
-            let mut vb = goose_ir::VariantBuilder::new();
-            let push_json = |data: &[u8],
-                             vb: &mut goose_ir::VariantBuilder,
-                             builder: &mut goose_vector::VariantVectorBuilder|
-             -> exn::Result<(), IoError> {
-                let s = std::str::from_utf8(data).map_err(|e| {
-                    IoError::data_corruption(format!("Invalid UTF-8 in parquet variant: {e}"))
-                })?;
-                vb.clear();
-                goose_ir::variant::parse_json_into(s, vb).map_err(|e| {
-                    IoError::data_corruption(format!("Invalid JSON in parquet variant: {e}"))
-                })?;
-                builder.try_append_builder(vb).map_err(crate::from_vector)?;
-                Ok(())
-            };
-            if max_def == 0 || byte_array_values.len() == read {
-                for byte_array in byte_array_values.iter() {
-                    push_json(byte_array.data(), &mut vb, &mut builder)?;
-                }
-            } else {
-                let mut v_idx = 0usize;
-                for &d in def_levels.iter() {
-                    if d == max_def {
-                        push_json(byte_array_values[v_idx].data(), &mut vb, &mut builder)?;
-                        v_idx += 1;
-                    } else {
-                        builder.append_null();
-                    }
-                }
-            }
-            byte_array_values.clear();
-            Ok(Vector::Flat(builder.finish()))
-        }
+        (ColumnReader::ByteArrayColumnReader(r), DataType::Variant) => decode_json_variant_chunk(
+            r,
+            &mut scratch.byte_array_values,
+            def_levels,
+            max_def,
+            chunk,
+        ),
         (ColumnReader::FixedLenByteArrayColumnReader(r), DataType::Utf8 | DataType::Binary) => {
             read_and_build_bytes(
                 r,

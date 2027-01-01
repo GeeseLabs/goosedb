@@ -706,7 +706,7 @@ fn err_dict_id_oob(id: u32, dict_len: usize) -> exn::Exn<IoError> {
 }
 
 #[inline(always)]
-pub fn check_dict_id(id: u32, dict_len: usize) -> exn::Result<usize, IoError> {
+pub(crate) fn check_dict_id(id: u32, dict_len: usize) -> exn::Result<usize, IoError> {
     let index = id as usize;
     if index < dict_len {
         Ok(index)
