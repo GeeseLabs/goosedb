@@ -210,10 +210,6 @@ fn ambient_host() -> std::sync::Arc<goose_ir::GlobalContext> {
     crate::caching::ambient_host()
 }
 
-fn ambient_io() -> std::sync::Arc<crate::IoGlobalContext> {
-    crate::IoGlobalContext::of(&ambient_host())
-}
-
 /// Extensions of the data files of a dataset in `format`.
 fn dataset_extensions_in(lh: &crate::LakehouseGlobalContext, format: &str) -> Vec<String> {
     let format = format.trim().to_ascii_lowercase();
@@ -1274,10 +1270,6 @@ fn delete_location_files_with(
         }
     }
     Ok(())
-}
-
-pub(crate) fn invalidate_local_snapshots(location: &str) {
-    invalidate_local_snapshots_in(&ambient_io(), location);
 }
 
 pub(crate) fn invalidate_local_snapshots_in(io: &crate::IoGlobalContext, location: &str) {

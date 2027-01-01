@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use goose_ir::CasGenericCatalogWrite;
 use goose_ir::ErrorCode;
@@ -43,6 +44,7 @@ use crate::sink::lock;
 use crate::sink::lock::lock_sink_target;
 
 pub(crate) struct GenericCatalogSink<'a> {
+    pub(crate) host: &'a Arc<goose_ir::GlobalContext>,
     pub(crate) io: &'a crate::IoGlobalContext,
     pub(crate) lh: &'a crate::LakehouseGlobalContext,
     pub(crate) config: &'a SinkConfig,
@@ -256,7 +258,8 @@ impl GenericCatalogSink<'_> {
             declared: None,
             staged_layouts: &[],
         };
-        let published = crate::sink::publish_dataset(&staged, next, self.schema, files, rules);
+        let published =
+            crate::sink::publish_dataset(self.host, &staged, next, self.schema, files, rules);
         let run_outputs = published
             .as_ref()
             .ok()
@@ -293,10 +296,10 @@ impl GenericCatalogSink<'_> {
                     log::warn!("Failed to remove a replaced table version: {error}");
                 }
                 if !old.is_remote() {
-                    crate::location::invalidate_local_snapshots(old.as_str());
+                    crate::location::invalidate_local_snapshots_in(self.io, old.as_str());
                 }
-                crate::caching::invalidate_process_cache_version(old.as_str());
-                crate::caching::invalidate_process_cache_version_prefix(old.as_str());
+                crate::caching::invalidate_process_cache_version_in(self.io, old.as_str());
+                crate::caching::invalidate_process_cache_version_prefix_in(self.io, old.as_str());
             }
             CommitOutcome::NotCommitted(_) => {
                 if let Some((target_path, outputs)) = &run_outputs {
@@ -305,6 +308,7 @@ impl GenericCatalogSink<'_> {
                     self.remove_published_files(next, target_path, outputs, false);
                 } else if remote {
                     crate::sink::sweep_uncommitted_remote_run_objects(
+                        self.host,
                         self.io,
                         self.lh,
                         config,
@@ -416,7 +420,7 @@ impl GenericCatalogSink<'_> {
                 declared: declared.as_ref(),
                 staged_layouts: &staged_layouts,
             };
-            crate::sink::publish_dataset(&local, target, self.schema, files, rules)?
+            crate::sink::publish_dataset(self.host, &local, target, self.schema, files, rules)?
         };
         let outcome = if cas.is_dml_write {
             match self.check_current_location() {
@@ -511,9 +515,11 @@ impl GenericCatalogSink<'_> {
     ) {
         let files: Vec<String> = outputs.iter().cloned().collect();
         if is_remote_uri(location) {
-            if let Ok(store) =
-                OpenDalObjectStore::from_uri(location, self.config.credentials.clone())
-            {
+            if let Ok(store) = OpenDalObjectStore::from_uri_for_host(
+                Arc::clone(self.host),
+                location,
+                self.config.credentials.clone(),
+            ) {
                 let _ = lock::delete_remote_objects(&store, &files, true);
             }
             return;

@@ -1248,7 +1248,7 @@ pub fn invalidate_process_cache_version(key: &str) {
     invalidate_process_cache_version_in(&ambient_io(), key);
 }
 
-pub(crate) fn invalidate_process_cache_version_in(io: &crate::IoGlobalContext, key: &str) {
+pub fn invalidate_process_cache_version_in(io: &crate::IoGlobalContext, key: &str) {
     if let Some(cache) = process_cache_in(io) {
         cache.invalidate_version(key);
     }
@@ -1258,7 +1258,7 @@ pub fn invalidate_process_cache_version_prefix(key: &str) {
     invalidate_process_cache_version_prefix_in(&ambient_io(), key);
 }
 
-pub(crate) fn invalidate_process_cache_version_prefix_in(io: &crate::IoGlobalContext, key: &str) {
+pub fn invalidate_process_cache_version_prefix_in(io: &crate::IoGlobalContext, key: &str) {
     if let Some(cache) = process_cache_in(io) {
         cache.invalidate_version_prefix(key);
     }

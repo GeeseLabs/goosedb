@@ -56,7 +56,7 @@ use crate::sink::hive::scalar_to_partition_string;
 use crate::sink::lock::STAGING_DIR_PREFIX;
 use crate::sink::lock::delete_remote_objects;
 use crate::sink::lock::ensure_directories;
-use crate::sink::lock::new_run_id;
+use crate::sink::lock::new_run_id_for_host;
 use crate::sink::lock::remote_single_file_staging_prefix;
 use crate::sink::lock::validate_staging_dir_location;
 use crate::sink::memory::GooseMemory;
@@ -109,6 +109,7 @@ struct IcebergSinkState {
 /// while preserving partition columns inside the Parquet files for full stats/pruning.
 pub struct DriverSinkWriter {
     pub(crate) io_wait: Option<goose_vector::source::SinkIoWait>,
+    host: Arc<goose_ir::GlobalContext>,
     io: Arc<crate::IoGlobalContext>,
     config: SinkConfig,
     schema: Schema,
@@ -151,17 +152,12 @@ impl DriverSinkWriter {
         worker_id: usize,
         driver_id: usize,
     ) -> exn::Result<Self, IoError> {
-        Self::new_in(
-            crate::object_store::ambient_io(),
-            config,
-            schema,
-            staging_dir,
-            worker_id,
-            driver_id,
-        )
+        let (host, io) = crate::object_store::ambient_host_and_io();
+        Self::new_for_host(host, io, config, schema, staging_dir, worker_id, driver_id)
     }
 
-    pub fn new_in(
+    pub fn new_for_host(
+        host: Arc<goose_ir::GlobalContext>,
         io: Arc<crate::IoGlobalContext>,
         mut config: SinkConfig,
         schema: Schema,
@@ -171,7 +167,7 @@ impl DriverSinkWriter {
     ) -> exn::Result<Self, IoError> {
         let target_loc = config.target_location();
         config.check_target_write(&target_loc)?;
-        let lh = crate::LakehouseGlobalContext::of(&crate::object_store::ambient_host());
+        let lh = crate::LakehouseGlobalContext::of(&host);
         let custom_driver = config.resolve_custom_driver_in(&lh)?;
         if config.format == SinkFormat::Memory && custom_driver.is_none() {
             exn::bail!(IoError::invalid_sql("Memory sink requires a session"));
@@ -270,7 +266,9 @@ impl DriverSinkWriter {
             .and_then(|n| n.strip_prefix(STAGING_DIR_PREFIX))
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
-        let run_id = shared_run_id.clone().unwrap_or_else(new_run_id);
+        let run_id = shared_run_id
+            .clone()
+            .unwrap_or_else(|| new_run_id_for_host(&host));
         let part_prefix = match attempt {
             Some(id) => format!("part-{run_id}-w{worker_id}-a{id}"),
             None => format!("part-{run_id}-w{worker_id}"),
@@ -281,7 +279,8 @@ impl DriverSinkWriter {
         }
 
         let remote_store = if is_remote_uri(&target_loc) {
-            Some(Arc::new(OpenDalObjectStore::from_uri(
+            Some(Arc::new(OpenDalObjectStore::from_uri_for_host(
+                Arc::clone(&host),
                 &target_loc,
                 config.credentials.clone(),
             )?))
@@ -300,7 +299,6 @@ impl DriverSinkWriter {
                 temporal_columns: config.iceberg_temporal_columns.clone(),
                 schema: schema.clone(),
             });
-            let lh = crate::LakehouseGlobalContext::of(&crate::object_store::ambient_host());
             let (write_schema, data_format) = shared_iceberg_write_layout_in(&lh, key, || {
                 let (ice_schema, format) = resolve_iceberg_write_layout_location(
                     &target_loc,
@@ -339,6 +337,7 @@ impl DriverSinkWriter {
         };
 
         Ok(Self {
+            host,
             io,
             config,
             schema,
@@ -882,9 +881,13 @@ impl DriverSinkWriter {
         let st = Arc::clone(store);
         let uri_c = uri.clone();
         if exclusive {
-            crate::run_io(async move { st.write_if_not_exists(&uri_c, data).await })?;
+            crate::object_store::run_io_for_host(&self.host, &self.io, async move {
+                st.write_if_not_exists(&uri_c, data).await
+            })?;
         } else {
-            crate::run_io(async move { st.write_all(&uri_c, data).await })?;
+            crate::object_store::run_io_for_host(&self.host, &self.io, async move {
+                st.write_all(&uri_c, data).await
+            })?;
         }
         self.remote_uploaded_uris.push(uri.clone());
         Ok(uri)
