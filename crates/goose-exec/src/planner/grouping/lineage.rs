@@ -12,15 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Column lineage from a grouping input's source to its group keys.
+//! Structural column lineage from a grouping input's source to its group keys.
 
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::Schema;
+use goose_ir::properties::column_slot;
 
-use crate::engine::grouping::bare_column_index;
-use crate::operators::hash_join::HashJoinTable;
 use crate::planner::properties::join_input_slots;
 
 /// How one pipeline step or plan node maps its input columns to its output columns.
@@ -74,7 +73,7 @@ pub(crate) fn trace<'a, S, T: Copy>(
             } => {
                 let next = exprs
                     .iter()
-                    .map(|expr| match bare_column_index(expr, schema) {
+                    .map(|expr| match column_slot(expr, schema) {
                         Some(slot) => Some(carried(slot)),
                         None => allow_computed.then_some(None),
                     })
@@ -115,7 +114,7 @@ pub(crate) fn integer_probe_slot(
     probe_schema: &Schema,
     build_type: &DataType,
 ) -> Option<usize> {
-    bare_column_index(probe, probe_schema).filter(|&slot| {
+    column_slot(probe, probe_schema).filter(|&slot| {
         let ty = &probe_schema.field(slot).data_type;
         ty == build_type
             || matches!(
@@ -125,17 +124,44 @@ pub(crate) fn integer_probe_slot(
     })
 }
 
-/// O(1) structural check for a single-integer inner join whose build key can
-/// stand in for an equal, losslessly comparable probe column once verified unique.
-pub(crate) fn single_integer_inner_keys(
-    table: &HashJoinTable,
-    probe_keys: &[Expr],
+/// Whether `dt` can be indexed by a single-integer hash join lookup layout.
+pub(crate) fn is_single_int_key_type(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::Date32
+            | DataType::TimestampMicros
+    )
+}
+
+/// Static structural check for a single-integer inner `HashJoin` plan node whose build key can
+/// stand in for an equal, losslessly comparable probe column once runtime uniqueness is verified.
+pub(crate) fn single_integer_inner_plan_keys(
+    join_type: JoinType,
+    on: &[(Expr, Expr)],
+    null_equals_null: &[bool],
     probe_schema: &Schema,
+    build_schema: &Schema,
 ) -> Option<(usize, Option<usize>)> {
-    let [probe] = probe_keys else { return None };
-    if table.join_type != JoinType::Inner {
+    if join_type != JoinType::Inner || null_equals_null.first().copied().unwrap_or(false) {
         return None;
     }
-    let (build, build_type) = table.single_integer_key_col()?;
-    Some((build, integer_probe_slot(probe, probe_schema, &build_type)))
+    let [(probe, build)] = on else {
+        return None;
+    };
+    let build_key = column_slot(build, build_schema)?;
+    let build_type = &build_schema.field(build_key).data_type;
+    if !is_single_int_key_type(build_type) {
+        return None;
+    }
+    Some((
+        build_key,
+        integer_probe_slot(probe, probe_schema, build_type),
+    ))
 }

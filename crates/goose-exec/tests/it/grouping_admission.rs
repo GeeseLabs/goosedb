@@ -51,6 +51,7 @@ fn ordered_aggregation_needs_bounded_state_under_a_memory_budget() {
         (variance, DataType::Float64, true),
     ] {
         let plan = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(PhysicalPlan::Sort {
                 input: Box::new(PhysicalPlan::Values {
                     schema: schema.clone(),
@@ -150,6 +151,7 @@ fn grouping_specializations_match_hash_grouping_when_switched_off() {
         let mut fields: Vec<_> = keys.iter().map(|&k| schema.field(k).clone()).collect();
         fields.push(Field::new("total", DataType::Int64, true));
         PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(input),
             group_exprs: keys.iter().map(|&k| col_ref(schema.field(k))).collect(),
             aggr_exprs: vec![goose_ir::sum(col_ref(schema.field(3)))],

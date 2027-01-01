@@ -28,12 +28,12 @@ use goose_vector::RowVector;
 use goose_vector::Vector;
 
 use crate::engine::grouping::dictionary::ExecutionContext;
-use crate::engine::grouping::dictionary::MAX_UNIQUE_BUILD_DICT_ROWS;
 use crate::engine::grouping::dictionary::bare_column_index;
 use crate::engine::grouping::dictionary::table::ArenaStringTable;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
+use crate::planner::grouping::dictionary::MAX_UNIQUE_BUILD_DICT_ROWS;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
 

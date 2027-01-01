@@ -202,6 +202,7 @@ fn fused_except_overflow_matches_grouping_across_shard_resizes() {
         .chain([i64::MIN, i64::MAX, -1, 1])
         .collect();
     let plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::HashJoin {
             build_side: Default::default(),
             left: Box::new(values(
@@ -330,6 +331,7 @@ fn fused_set_op_dedup_handles_narrow_i64_domain_integers() {
             rows: rows.into_iter().map(|v| vec![v]).collect(),
         };
         let plan = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(PhysicalPlan::HashJoin {
                 build_side: Default::default(),
                 left: Box::new(values(left_vals)),

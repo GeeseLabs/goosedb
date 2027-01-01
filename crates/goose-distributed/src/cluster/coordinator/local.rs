@@ -87,6 +87,7 @@ impl LocalStages<'_> {
             },
         )?;
         goose_exec::planner::build_side::prepare(&mut plan, self.state.catalog);
+        goose_exec::planner::grouping::prepare(&mut plan, self.state.catalog);
         let Some(runtime) = sink else {
             let (rows, profile, _) = self.dispatch(&plan, None, None)?;
             return Ok((rows, profile, None));

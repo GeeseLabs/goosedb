@@ -50,6 +50,7 @@ fn grouping_metadata_roundtrip_validates_types_width_and_mode() {
         decode_physical_plan(&mut BufReader::new(&w.buf))
     };
     let agg = |default_groups, mode| PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         input: Box::new(input.clone()),
         group_exprs: vec![col("k")],

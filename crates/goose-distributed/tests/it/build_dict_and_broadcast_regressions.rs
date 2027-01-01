@@ -207,7 +207,8 @@ fn tuple_store_build_side_dictionary_encoding_recovers_and_matches_oracle() {
     let p_brand = goose_ir::col_ref(part_schema.field(1));
     let p_type = goose_ir::col_ref(part_schema.field(2));
     let p_size = goose_ir::col_ref(part_schema.field(3));
-    let plan = PhysicalPlan::HashAgg {
+    let mut plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::HashJoin {
             left: Box::new(PhysicalPlan::Scan {
                 spec: TableScanSpec::new("partsupp", ps_schema),
@@ -230,6 +231,7 @@ fn tuple_store_build_side_dictionary_encoding_recovers_and_matches_oracle() {
         schema: agg_schema.clone(),
         mode: HashAggMode::Single,
     };
+    goose_exec::planner::grouping::prepare(&mut plan, &cat);
 
     let coord = Coordinator::default();
     let cfg_enabled = ExecutionConfig::default().with_num_drivers(4);
@@ -353,10 +355,12 @@ fn tuple_store_unique_bypass_proves_unique_and_catches_duplicates() {
         let final_schema = Schema::new(vec![d_id.clone(), final_sum]);
 
         let sum_expr = sum(col_ref(&f_amt));
-        let plan = PhysicalPlan::HashAgg {
+        let mut plan = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(PhysicalPlan::Project {
                 input: Box::new(PhysicalPlan::HashJoin {
                     left: Box::new(PhysicalPlan::HashAgg {
+                        grouping_plan: Default::default(),
                         input: Box::new(PhysicalPlan::Scan {
                             spec: TableScanSpec::new("fact", fact_schema),
                         }),
@@ -388,6 +392,7 @@ fn tuple_store_unique_bypass_proves_unique_and_catches_duplicates() {
             schema: final_schema.clone(),
             mode: HashAggMode::Final,
         };
+        goose_exec::planner::grouping::prepare(&mut plan, &cat);
 
         let coord = Coordinator::default();
         let cfg = ExecutionConfig::default()
@@ -907,8 +912,10 @@ fn work_lease_mode_a_stripe_listing_below_threshold_skips_mode_b() {
 
     let agg_schema = Schema::new(vec![Field::new("cnt", DataType::Int64, false)]);
     let plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::Exchange {
             input: Box::new(PhysicalPlan::HashAgg {
+                grouping_plan: Default::default(),
                 input: Box::new(PhysicalPlan::Scan {
                     spec: TableScanSpec::new("stripes", schema.clone()),
                 }),
@@ -993,8 +1000,10 @@ fn work_lease_mode_a_stripe_listing_below_threshold_skips_mode_b() {
     });
     cat.insert("pq_multi".into(), pq_wrapped);
     let pq_plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::Exchange {
             input: Box::new(PhysicalPlan::HashAgg {
+                grouping_plan: Default::default(),
                 input: Box::new(PhysicalPlan::Scan {
                     spec: TableScanSpec::new("pq_multi", schema),
                 }),

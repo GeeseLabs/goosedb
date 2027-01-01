@@ -533,6 +533,7 @@ fn ordered_groups_topn_and_spilled_frames() {
 
     let key = col_ref(schema.field(0));
     let plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::Sort {
             input: Box::new(PhysicalPlan::Scan {
                 spec: goose_ir::TableScanSpec::new("t", schema.clone()),

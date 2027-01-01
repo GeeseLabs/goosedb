@@ -260,6 +260,7 @@ pub(crate) fn try_build_pruned_distributed_rollup(
     let key_len = rollup_keys.len();
     if schema.len() != key_len + rollup_aggs.len() {
         return PrunedRollup::Unchanged(PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(PhysicalPlan::Expand {
                 input: partial_level0,
                 projections,
@@ -305,6 +306,7 @@ pub(crate) fn try_build_pruned_distributed_rollup(
         schema: expand_schema,
     };
     let pruned_rollup = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(expand),
         group_exprs: rollup_keys,
         aggr_exprs: rollup_aggs,
@@ -389,6 +391,7 @@ pub(crate) fn try_split_distributed_rollup(
         schema: expand_schema.clone(),
     };
     let lower_rollup = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(lower_expand),
         group_exprs: rollup_keys.clone(),
         aggr_exprs: rollup_aggs.clone(),
@@ -404,6 +407,7 @@ pub(crate) fn try_split_distributed_rollup(
         schema: expand_schema,
     };
     let upper_partial = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(upper_expand),
         group_exprs: rollup_keys.clone(),
         aggr_exprs: rollup_aggs.clone(),
@@ -417,6 +421,7 @@ pub(crate) fn try_split_distributed_rollup(
         partitioning: Partitioning::Hash(rollup_keys.clone(), num_workers),
     };
     let upper_final = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(upper_exchange),
         group_exprs: rollup_keys,
         aggr_exprs: rollup_aggs,

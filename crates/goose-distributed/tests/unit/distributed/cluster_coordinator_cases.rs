@@ -205,6 +205,7 @@ pub(super) fn operation(case: &Case, inputs: Vec<P>, distributed: bool) -> P {
             let out = groups.merge(&Schema::new(vec![Field::new("n", DataType::Int64, false)]));
             let expr = count(col(&schema.field(0).name));
             let agg = |input: P, mode, expr: Expr| P::HashAgg {
+                grouping_plan: Default::default(),
                 input: Box::new(input),
                 group_exprs: keys.clone(),
                 aggr_exprs: vec![expr],

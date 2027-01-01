@@ -112,6 +112,7 @@ fn fragment(case: &Case, mut inputs: Vec<P>) -> P {
     let input = Box::new(inputs.remove(0));
     match case.op {
         Operator::Final => P::HashAgg {
+            grouping_plan: Default::default(),
             input,
             group_exprs: keys,
             aggr_exprs: vec![],

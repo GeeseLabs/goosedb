@@ -1080,6 +1080,7 @@ pub fn plan(
         }
         let states = stream.schema();
         stream = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(stream),
             group_exprs: keys.clone(),
             aggr_exprs: args.to_vec(),

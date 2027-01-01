@@ -166,6 +166,7 @@ pub(crate) fn plan_pair_distinct(
     let pair_schema = Schema::new(fields);
     let bound: Vec<_> = pair_schema.fields.iter().map(col_ref).collect();
     let aggregate = |input, keys| PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(input),
         group_exprs: keys,
         aggr_exprs: vec![],
@@ -200,6 +201,7 @@ pub(crate) fn plan_pair_distinct(
         })
         .collect();
     Ok(PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(pairs),
         group_exprs: bound[..groups.len()].to_vec(),
         aggr_exprs,
@@ -660,6 +662,7 @@ pub(crate) fn plan_distributed_distinct(
         let mut fields: Vec<Field> = stage1_out_schema.fields[..stage1_key_count].to_vec();
         fields.extend(stage2_plain_fields.iter().cloned());
         let plan = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(stage2_input),
             group_exprs: stage2_keys,
             aggr_exprs: stage1_aggs,
@@ -673,6 +676,7 @@ pub(crate) fn plan_distributed_distinct(
         let mut fields: Vec<Field> = expand_fields[..stage1_key_count].to_vec();
         fields.extend(stage2_plain_fields.iter().cloned());
         let plan = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(filtered),
             group_exprs: stage1_keys,
             aggr_exprs: stage1_aggs,
@@ -773,6 +777,7 @@ pub(crate) fn plan_distributed_distinct(
         let stage3_input =
             OutputLayout::partition(stage3_part, num_workers, true).enforce(stage3_partial);
         PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(stage3_input),
             group_exprs: stage3_final_keys,
             aggr_exprs: stage3_aggs,
@@ -783,6 +788,7 @@ pub(crate) fn plan_distributed_distinct(
         }
     } else {
         PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(stage2),
             group_exprs: stage3_group_cols,
             aggr_exprs: stage3_aggs,

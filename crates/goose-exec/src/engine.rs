@@ -459,6 +459,7 @@ fn execute_cascading_rollup(
     sink_summary: &mut Option<SinkCommitInfo>,
 ) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
     let PhysicalPlan::HashAgg {
+        grouping_plan: rollup_grouping_plan,
         input: expand_input,
         group_exprs,
         aggr_exprs,
@@ -507,6 +508,7 @@ fn execute_cascading_rollup(
     };
     let (mut source, profile, child_dicts) = match input.as_ref() {
         PhysicalPlan::HashAgg {
+            grouping_plan: child_grouping_plan,
             default_key_positions,
             default_groups: child_defaults,
             input: child_in,
@@ -518,6 +520,7 @@ fn execute_cascading_rollup(
             GroupingRequest {
                 plan: Some(input.as_ref()),
                 input: child_in,
+                grouping_plan: Some(child_grouping_plan),
                 group_exprs: child_groups.clone(),
                 aggr_exprs: child_aggs,
                 mode: child_mode.clone(),
@@ -545,30 +548,15 @@ fn execute_cascading_rollup(
     let mut unified_reservations = Vec::new();
     let mut decode_slots: Vec<Option<Vector>> = vec![None; group_exprs.len()];
     let input = if !child_dicts.is_empty() {
-        let orig_child_schema = input.schema();
-        let n = group_exprs.len();
         let mut decode_now = Vec::new();
         for mut dict in child_dicts {
             let child_slot = dict.group_slot;
-            let mut matching = projections[0][..n]
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| bare_column_index(e, &orig_child_schema) == Some(child_slot))
-                .map(|(j, _)| j);
-            let rollup_slot = matching.next().filter(|_| matching.next().is_none());
-            let used_in_states = projections[0][n..]
-                .iter()
-                .any(|e| bare_column_index(e, &orig_child_schema) == Some(child_slot));
-            let passthrough_ok = rollup_slot.is_some_and(|slot| {
-                !used_in_states
-                    && projections.iter().all(|set| {
-                        bare_column_index(&set[slot], &orig_child_schema) == Some(child_slot)
-                            || matches!(&set[slot], Expr::Literal(v) if v.is_null())
-                    })
-                    && default_groups.iter().all(|row| row[slot].is_null())
-            });
-            if passthrough_ok {
-                let slot = rollup_slot.unwrap();
+            if let Some(slot) = rollup_grouping_plan
+                .rollup_dict_passthrough
+                .get(child_slot)
+                .copied()
+                .flatten()
+            {
                 rollup_input_schema.fields[child_slot].data_type = dict.code_type.clone();
                 decode_slots[slot] = Some(dict.labels().clone());
                 dict.group_slot = slot;
@@ -705,6 +693,7 @@ fn execute_distinct(
             GroupingRequest {
                 plan: Some(plan),
                 input,
+                grouping_plan: None,
                 group_exprs: positional.fields.iter().map(goose_ir::col_ref).collect(),
                 aggr_exprs: &[],
                 mode: HashAggMode::Single,
@@ -1083,6 +1072,7 @@ pub(crate) fn execute_node_stream(
             ..
         } => execute_cascading_rollup(plan, ctx, sink_summary),
         PhysicalPlan::HashAgg {
+            grouping_plan,
             default_key_positions,
             default_groups,
             input,
@@ -1110,6 +1100,7 @@ pub(crate) fn execute_node_stream(
                 GroupingRequest {
                     plan: Some(plan),
                     input,
+                    grouping_plan: Some(grouping_plan),
                     group_exprs: group_exprs.clone(),
                     aggr_exprs,
                     mode: mode.clone(),

@@ -616,7 +616,7 @@ pub(crate) fn execute_subquery_join(
     let (mut probe, lp) = execute_node_stream(left, ctx, sink_summary)?;
     if crate::engine::pipeline::decompose::should_short_circuit_empty_join_side(
         *join_type,
-        crate::engine::pipeline::decompose::JoinEmptySide::Left,
+        crate::planner::guards::JoinEmptySide::Left,
         right,
         &mut probe,
         ctx,

@@ -309,6 +309,7 @@ fn set_op_and_distinct_agg_spill_transitions_survive_tight_pool() {
         Field::new("cnt", DataType::Int64, false),
     ]);
     let agg_plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(scan("l", &schema)),

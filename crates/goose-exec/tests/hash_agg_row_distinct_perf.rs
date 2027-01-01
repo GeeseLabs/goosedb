@@ -262,6 +262,7 @@ fn bench_d3b2_hash_agg() {
         spec: TableScanSpec::new("mv", (*mv_schema).clone()),
     };
     let mv_plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(mv_scan),
@@ -298,6 +299,7 @@ fn bench_d3b2_hash_agg() {
         spec: TableScanSpec::new("cd", (*cd_schema).clone()),
     };
     let cd_i64_plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(cd_scan_i64),
@@ -320,6 +322,7 @@ fn bench_d3b2_hash_agg() {
         spec: TableScanSpec::new("cd", (*cd_schema).clone()),
     };
     let cd_utf8_plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(cd_scan_utf8),
@@ -342,6 +345,7 @@ fn bench_d3b2_hash_agg() {
         spec: TableScanSpec::new("cd", (*cd_schema).clone()),
     };
     let sd_i64_plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(sd_scan_i64),
@@ -364,6 +368,7 @@ fn bench_d3b2_hash_agg() {
         spec: TableScanSpec::new("cd", (*cd_schema).clone()),
     };
     let sd_dec_plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(sd_scan_dec),
@@ -558,6 +563,7 @@ fn row_major_multi_varlen_group_by_matches_oracle_across_types_nulls_and_drivers
         )),
     );
     let plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(PhysicalPlan::Scan {
@@ -625,6 +631,7 @@ fn row_major_multi_varlen_spills_under_tight_memory_pool_and_matches_oracle() {
         )),
     );
     let plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(PhysicalPlan::Scan {
@@ -844,6 +851,7 @@ fn flat_count_and_sum_distinct_match_oracle_and_spill_under_tight_memory() {
         Arc::new(MemoryTableSource::new("t_dist", (*schema).clone(), batches)),
     );
     let plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(PhysicalPlan::Scan {

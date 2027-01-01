@@ -953,6 +953,7 @@ fn ranked_unique_join_payload_is_recovered_for_the_winning_group() {
             fetch: 1,
             exprs: vec![SortExpr::new(n_col, false, false)],
             input: Box::new(PhysicalPlan::HashAgg {
+                grouping_plan: Default::default(),
                 input: Box::new(input),
                 mode: HashAggMode::Single,
                 group_exprs: vec![goose_ir::col_ref(&in_fk), goose_ir::col_ref(&in_label)],
@@ -986,11 +987,12 @@ fn ranked_unique_join_payload_is_recovered_for_the_winning_group() {
             schema: Schema::new(vec![schema.field(2).clone(), schema.field(0).clone()]),
         }
     };
-    for (plan, ranked_groups, count) in [
+    for (mut plan, ranked_groups, count) in [
         (ranked(first.clone()), true, 2),
         (ranked(second(&[1, 2])), true, 2),
         (ranked(second(&[1, 2, 2])), false, 4),
     ] {
+        goose_exec::planner::grouping::prepare(&mut plan, &HashMap::new());
         let (rows, profile) = execute_physical_plan(
             &plan,
             &ExecutionContext::local(&ExecutionConfig::default(), &HashMap::new()),
@@ -1049,10 +1051,11 @@ fn deferred_rank_preserves_qualified_columns_with_the_same_name() {
             })
             .collect(),
     };
-    let ranked = PhysicalPlan::TopN {
+    let mut ranked = PhysicalPlan::TopN {
         fetch: 1,
         exprs: vec![SortExpr::new(col_ref(&a_metric), false, false)],
         input: Box::new(PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(PhysicalPlan::HashJoin {
                 left: Box::new(fact),
                 right: Box::new(dim),
@@ -1072,6 +1075,7 @@ fn deferred_rank_preserves_qualified_columns_with_the_same_name() {
             schema: Schema::new(vec![fk, d_metric, label, a_metric]),
         }),
     };
+    goose_exec::planner::grouping::prepare(&mut ranked, &HashMap::new());
     let (rows, profile) = execute_physical_plan(
         &ranked,
         &ExecutionContext::local(&ExecutionConfig::default(), &HashMap::new()),

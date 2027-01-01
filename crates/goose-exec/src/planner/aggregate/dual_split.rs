@@ -135,6 +135,7 @@ fn build_side_pre_agg(
 
     let plan = if workers <= 1 {
         PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(side),
             group_exprs: keys,
             aggr_exprs: aggs,
@@ -160,6 +161,7 @@ fn build_side_pre_agg(
             .map(col_ref)
             .collect();
         PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(exchanged),
             group_exprs: final_groups,
             aggr_exprs: aggs,
@@ -635,6 +637,7 @@ pub(crate) fn try_dual_side_split(
 
     let outer_agg = if workers <= 1 {
         PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(join_plan),
             group_exprs: final_group_exprs,
             aggr_exprs: final_aggs,
@@ -671,6 +674,7 @@ pub(crate) fn try_dual_side_split(
             .map(col_ref)
             .collect();
         PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(exchanged),
             group_exprs: final_groups,
             aggr_exprs: final_aggs,

@@ -29,8 +29,8 @@ use goose_vector::Vector;
 
 use crate::engine::ExecutionContext;
 use crate::engine::execute_node;
-use crate::engine::pipeline::decompose::enclosing_join_may_filter;
 use crate::planner::PhysicalPlan;
+use crate::planner::guards::enclosing_join_may_filter;
 
 #[test]
 fn nested_grouped_membership_allows_unfiltered_enclosing_lookup_and_guards_selective() {
@@ -1061,6 +1061,7 @@ fn preserved_membership_crosses_flipped_inner_join_into_grouped_probe() {
             ],
             schema: scaled,
             input: Box::new(PhysicalPlan::HashAgg {
+                grouping_plan: Default::default(),
                 input: scan("lineitem", &lineitem),
                 mode: HashAggMode::Single,
                 group_exprs: vec![

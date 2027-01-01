@@ -531,6 +531,7 @@ fn distributed_values_and_broadcast_join_require_single_gather_before_sort() {
         partitioning: goose_ir::Partitioning::Hash(vec![col_ref(&f_x)], 4),
     };
     let rollup_agg = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(hashed_vals),
         group_exprs: vec![col_ref(&f_x)],
         aggr_exprs: vec![],

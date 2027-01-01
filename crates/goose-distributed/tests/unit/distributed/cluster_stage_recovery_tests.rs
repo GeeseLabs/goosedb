@@ -384,6 +384,7 @@ fn auto_root_pair_restarts_on_survivor_before_output() {
     };
     *partitioning = goose_ir::Partitioning::Hash(vec![goose_ir::col("x")], 3);
     let plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         schema: input.schema(),
         input: Box::new(input),
         group_exprs: vec![goose_ir::col("x")],

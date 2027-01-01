@@ -815,6 +815,7 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
             Field::new("total", DataType::Decimal(38, 0), true).with_id(goose_ir::next_column_id()),
         ]);
         let group = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(PhysicalPlan::Scan {
                 spec: TableScanSpec::new("measure", schema.clone()),
             }),
@@ -1921,6 +1922,7 @@ fn physical_filter_rows_uses_group_key_ndv_for_final_hash_agg() {
     };
     let partial_schema = fields(&["key", "key"]).with_global_ids();
     let partial = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(scan),
         group_exprs: vec![col_ref(schema.field(1)), col_ref(schema.field(0))],
         aggr_exprs: vec![],
@@ -1930,6 +1932,7 @@ fn physical_filter_rows_uses_group_key_ndv_for_final_hash_agg() {
         default_groups: vec![],
     };
     let final_agg = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(partial),
         group_exprs: vec![col_ref(partial_schema.field(1))],
         aggr_exprs: vec![],

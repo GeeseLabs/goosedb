@@ -12,21 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Grouping stages: run a `HashAgg` or `Distinct` input pipeline into grouped state and
-//! return either complete batches or a pipeline source for the parent.
+//! Grouping stages: execute a planner-prepared `HashAgg` or `Distinct` pipeline into
+//! grouped state and return either complete batches or a pipeline source for the parent.
 //!
-//! - [`execute`] chooses a grouping strategy for one request.
+//! - [`execute`] drives grouping execution using planner-prepared [`GroupingPlan`] metadata.
 //! - [`inputs`] binds raw rows for replayable aggregates.
 //! - [`standard`] runs the hash grouping path, including spill and parallel group sizing.
-//! - [`unique_bypass`] skips final hashing when the input group key is proven unique.
-//! - [`deferred_keys`] defers functionally dependent join keys until after grouping.
-//! - [`lineage`] traces columns from the input's source to the group keys.
+//! - [`unique_bypass`] verifies runtime build-column uniqueness for final-agg bypass.
+//! - [`deferred_keys`] applies planned FD key deferral and recovers deferred payloads.
+//! - [`dictionary`] encodes/decodes planned unique-join Utf8 dictionaries.
 
 pub(crate) mod deferred_keys;
 pub(crate) mod dictionary;
 pub(crate) mod execute;
 pub(crate) mod inputs;
-pub(crate) mod lineage;
 pub(crate) mod partial;
 pub(crate) mod sink;
 pub(crate) mod standard;
@@ -35,13 +34,13 @@ pub(crate) mod unique_bypass;
 use std::collections::HashSet;
 
 use goose_ir::Expr;
+use goose_ir::JoinType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 
 pub(crate) use self::execute::execute_grouping_filtered;
 use self::execute::execute_grouping_filtered_inner;
 pub(crate) use self::partial::try_execute_partial_for_shuffle;
-pub(crate) use self::unique_bypass::partial_agg_group_count;
 use crate::engine::ExecutionContext;
 use crate::engine::pipeline::PipelineSinkKind;
 use crate::engine::pipeline::run_decomposed_pipeline;
@@ -51,12 +50,16 @@ use crate::engine::steps::StreamStep;
 use crate::error::ExecError;
 use crate::metrics::ExecutionProfileNode;
 use crate::operators::hash_agg::HashAggMode;
+use crate::operators::hash_join::HashJoinTable;
+use crate::planner::GroupingPlan;
 use crate::planner::PhysicalPlan;
+pub(crate) use crate::planner::grouping::unique_bypass::partial_agg_group_count;
 use crate::spill_buffer::BatchStream;
 
 pub struct GroupingRequest<'plan, 'a> {
     pub plan: Option<&'plan PhysicalPlan>,
     pub input: &'plan PhysicalPlan,
+    pub grouping_plan: Option<&'plan GroupingPlan>,
     pub group_exprs: Vec<Expr>,
     pub aggr_exprs: &'a [Expr],
     pub mode: HashAggMode,
@@ -98,6 +101,24 @@ pub(crate) fn compute_step_needed_cols(
 }
 
 pub(crate) use goose_ir::properties::column_slot as bare_column_index;
+
+/// O(1) runtime check for a single-integer inner join table whose build key matches
+/// a losslessly comparable bare probe column.
+pub(crate) fn single_integer_inner_keys(
+    table: &HashJoinTable,
+    probe_keys: &[Expr],
+    probe_schema: &Schema,
+) -> Option<(usize, Option<usize>)> {
+    let [probe] = probe_keys else { return None };
+    if table.join_type != JoinType::Inner {
+        return None;
+    }
+    let (build, build_type) = table.single_integer_key_col()?;
+    Some((
+        build,
+        crate::planner::grouping::lineage::integer_probe_slot(probe, probe_schema, &build_type),
+    ))
+}
 
 pub(crate) enum GroupingOutput<'plan> {
     Complete(BatchStream, ExecutionProfileNode),

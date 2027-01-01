@@ -414,6 +414,7 @@ fn q01_fused_decimal_skips_dynamic_dict_perfect_hash_and_matches_oracle() {
         Field::new("sum_disc_price", DataType::Decimal(38, 4), true),
     ]);
     let plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(PhysicalPlan::Filter {

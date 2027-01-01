@@ -20,8 +20,11 @@ use std::sync::Arc;
 use goose_exec::ProfileOperatorKind as Kind;
 use goose_exec::config::ExecutionConfig;
 use goose_exec::metrics::ExecutionProfileNode;
+use goose_exec::planner::grouping::deferred_keys::plan_deferred_keys;
+use goose_exec::planner::grouping::dictionary::plan_dictionary_joins;
 use goose_ir::DataType;
 use goose_ir::Field;
+use goose_ir::JoinType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::col;
@@ -29,17 +32,17 @@ use goose_vector::Vector;
 
 use super::build_sparse_int64_join;
 use crate::engine::ExecutionContext;
-use crate::engine::grouping::GroupingRequest;
-use crate::engine::grouping::deferred_keys::try_defer_unique_join_group_keys;
+use crate::engine::grouping::deferred_keys::apply_deferred_key_plans;
+use crate::engine::grouping::dictionary::apply_dictionary_plans;
 use crate::engine::steps::StreamStep;
-use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan;
 
 #[test]
 fn q9_shaped_orders_join_skips_uniqueness_scans_in_defer_and_dictionary() {
     // The orders join outputs only Date32 (no Utf8), and GROUP BY uses
-    // (nation, o_year) — not o_orderkey. Neither try_defer_unique_join_group_keys nor
-    // dictionary::prepare should touch Lookup::unique_integer_type().
+    // (nation, o_year) — not o_orderkey. Neither plan_deferred_keys nor
+    // plan_dictionary_joins emits candidates, so runtime never touches
+    // Lookup::unique_integer_type().
     let sparse_keys: Vec<i64> = (0..64).map(|i| (i + 1) * 1_000_000_000_i64).collect();
     let dates = Vector::from_scalars(
         &DataType::Date32,
@@ -52,7 +55,7 @@ fn q9_shaped_orders_join_skips_uniqueness_scans_in_defer_and_dictionary() {
         Field::new("o_orderkey", DataType::Int64, false),
         Field::new("o_orderdate", DataType::Date32, false),
     ]);
-    let table = build_sparse_int64_join(build_schema, &sparse_keys, dates);
+    let table = build_sparse_int64_join(build_schema.clone(), &sparse_keys, dates);
 
     let probe_schema = Schema::new(vec![
         Field::new("l_orderkey", DataType::Int64, false),
@@ -66,7 +69,7 @@ fn q9_shaped_orders_join_skips_uniqueness_scans_in_defer_and_dictionary() {
         table: Arc::clone(&table),
         probe_keys: vec![col("l_orderkey")].into(),
         residual_filter: None,
-        probe_schema,
+        probe_schema: probe_schema.clone(),
         output_schema: Arc::clone(&join_out_schema),
         output_projection: Some((vec![1], vec![1])),
         batch_size: 1024,
@@ -81,48 +84,52 @@ fn q9_shaped_orders_join_skips_uniqueness_scans_in_defer_and_dictionary() {
         },
     }];
 
-    let input_plan = PhysicalPlan::EmptyRelation {
-        produce_one_row: false,
+    let input_plan = PhysicalPlan::HashJoin {
+        build_side: Default::default(),
+        left: Box::new(PhysicalPlan::EmptyRelation {
+            produce_one_row: false,
+            schema: probe_schema,
+        }),
+        right: Box::new(PhysicalPlan::EmptyRelation {
+            produce_one_row: false,
+            schema: build_schema,
+        }),
+        join_type: JoinType::Inner,
+        on: vec![(col("l_orderkey"), col("o_orderkey"))],
+        null_equals_null: vec![false],
+        filter: None,
         schema: join_out_schema.as_ref().clone(),
+        output_projection: Some((vec![1], vec![1])),
     };
     let agg_schema = Schema::new(vec![
         Field::new("nation", DataType::Utf8, false),
         Field::new("o_orderdate", DataType::Date32, false),
     ]);
-    let req = GroupingRequest {
-        plan: None,
-        input: &input_plan,
-        group_exprs: vec![col("nation"), col("o_orderdate")],
-        aggr_exprs: &[],
-        mode: HashAggMode::Single,
-        schema: &agg_schema,
-        default_groups: &[],
-        default_key_positions: &[],
-        operator: "HashAggExec (Single)".into(),
-        needed_output_cols: None,
-        positional_input: None,
-    };
+    let group_exprs = vec![col("nation"), col("o_orderdate")];
+    let catalog = HashMap::new();
 
-    assert!(try_defer_unique_join_group_keys(&mut steps, &req, &[], usize::MAX).is_none());
+    let deferred_plans = plan_deferred_keys(&input_plan, &group_exprs, &[], &agg_schema, &[]);
+    assert!(deferred_plans.is_empty());
+    assert!(apply_deferred_key_plans(&mut steps, &deferred_plans, usize::MAX).is_none());
     assert!(
         !table.unique_single_int_checked(),
-        "defer_build_keys must not scan DomainU64 uniqueness when join key is not in GROUP BY"
+        "deferred key path must not scan DomainU64 uniqueness when join key is not in GROUP BY"
     );
 
-    // Drop our extra Arc ref so dictionary::prepare passes Arc::get_mut
-    // and reaches the per-column Utf8 guard.
+    // Drop our extra Arc ref so dictionary path passes Arc::get_mut.
     let mut steps_for_dict = steps;
     let weak = Arc::downgrade(&table);
     drop(table);
-    let catalog = HashMap::new();
     let config = ExecutionConfig::default();
     let ctx = ExecutionContext::local(&config, &catalog);
-    let dicts = crate::engine::grouping::dictionary::prepare(&mut steps_for_dict, None, &req, &ctx);
+    let dict_plans = plan_dictionary_joins(&input_plan, &group_exprs, &[], &agg_schema, &catalog);
+    assert!(dict_plans.is_empty());
+    let dicts = apply_dictionary_plans(&mut steps_for_dict, None, &dict_plans, &ctx);
     assert!(dicts.is_empty());
     let strong = weak.upgrade().expect("step holds sole table ref");
     assert!(
         !strong.unique_single_int_checked(),
-        "crate::engine::grouping::dictionary::prepare must not scan DomainU64 uniqueness when join has no Utf8 outputs"
+        "dictionary path must not scan DomainU64 uniqueness when join has no Utf8 outputs"
     );
 }
 
@@ -151,12 +158,13 @@ fn defer_build_keys_verifies_uniqueness_when_structurally_eligible() {
             build_schema.field(1).clone(),
         ]));
         let l_orderkey = goose_ir::col_ref(probe_schema.field(0));
+        let o_orderkey = goose_ir::col_ref(build_schema.field(0));
         let c_name = goose_ir::col_ref(build_schema.field(1));
         let mut steps = vec![StreamStep::HashJoinProbe {
             table: Arc::clone(&table),
             probe_keys: vec![l_orderkey.clone()].into(),
             residual_filter: None,
-            probe_schema,
+            probe_schema: probe_schema.clone(),
             output_schema: Arc::clone(&join_out_schema),
             output_projection: Some((vec![0], vec![1])),
             batch_size: 1024,
@@ -170,25 +178,28 @@ fn defer_build_keys_verifies_uniqueness_when_structurally_eligible() {
                 children: vec![],
             },
         }];
-        let input_plan = PhysicalPlan::EmptyRelation {
-            produce_one_row: false,
+        let input_plan = PhysicalPlan::HashJoin {
+            build_side: Default::default(),
+            left: Box::new(PhysicalPlan::EmptyRelation {
+                produce_one_row: false,
+                schema: probe_schema,
+            }),
+            right: Box::new(PhysicalPlan::EmptyRelation {
+                produce_one_row: false,
+                schema: build_schema.clone(),
+            }),
+            join_type: JoinType::Inner,
+            on: vec![(l_orderkey.clone(), o_orderkey)],
+            null_equals_null: vec![false],
+            filter: None,
             schema: join_out_schema.as_ref().clone(),
+            output_projection: Some((vec![0], vec![1])),
         };
         let agg_schema = join_out_schema.as_ref().clone();
-        let req = GroupingRequest {
-            plan: None,
-            input: &input_plan,
-            group_exprs: vec![l_orderkey, c_name],
-            aggr_exprs: &[],
-            mode: HashAggMode::Single,
-            schema: &agg_schema,
-            default_groups: &[],
-            default_key_positions: &[],
-            operator: "HashAggExec (Single)".into(),
-            needed_output_cols: None,
-            positional_input: None,
-        };
-        let deferred = try_defer_unique_join_group_keys(&mut steps, &req, &[], usize::MAX);
+        let group_exprs = vec![l_orderkey, c_name];
+        let plans = plan_deferred_keys(&input_plan, &group_exprs, &[], &agg_schema, &[]);
+        assert_eq!(plans.len(), 1);
+        let deferred = apply_deferred_key_plans(&mut steps, &plans, usize::MAX);
         (deferred.is_some(), table.unique_single_int_checked())
     };
 

@@ -246,6 +246,7 @@ fn union_elastic_backpressure_ample_vs_tight_matrix() {
         schema: base_schema.clone(),
     };
     let agg_over = |input: PhysicalPlan| PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(input),
         group_exprs: vec![col("k")],
         aggr_exprs: vec![sum(col("v")), count_star()],
@@ -569,6 +570,7 @@ fn union_spill_boundary_flushes_partial_coalescer_tail_under_tight_memory() {
     // bytes; SpillBoundary must flush both its resident prefix and its 60-row coalescer tail to 0.
     let branch_one = PhysicalPlan::Project {
         input: Box::new(PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(PhysicalPlan::Scan {
                 spec: TableScanSpec::new("second", schema.clone()),
             }),

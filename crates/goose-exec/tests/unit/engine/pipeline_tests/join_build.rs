@@ -72,6 +72,7 @@ fn retained_join_build_reserves_for_its_probe_before_the_probe_opens() {
     ]);
     let lit = |n| Expr::Literal(ScalarValue::Int64(n));
     let rollup = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::Expand {
             input: Box::new(values("p")),
             projections: vec![

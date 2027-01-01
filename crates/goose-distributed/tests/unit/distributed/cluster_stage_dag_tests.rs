@@ -412,6 +412,7 @@ fn auto_pipeline_gate_isolates_tight_memory_and_unlocks_aqe_while_keeping_light_
     let hash_part = Partitioning::Hash(vec![col("k")], 4);
     let single_part = Partitioning::Single;
     let final_agg = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::ExchangeSource {
             exchange_id: 1,
             schema: schema.clone(),
@@ -426,6 +427,7 @@ fn auto_pipeline_gate_isolates_tight_memory_and_unlocks_aqe_while_keeping_light_
         default_key_positions: vec![],
     };
     let scalar_agg = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::ExchangeSource {
             exchange_id: 1,
             schema: schema.clone(),
@@ -671,6 +673,7 @@ fn estimate_plan_memory_tracks_stateful_ops_broadcast_builds_and_confidence() {
 
     // Grouped HashAgg is stateful; scalar HashAgg is not.
     let grouped = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(known_scan.clone()),
         mode: HashAggMode::Partial,
         group_exprs: vec![col("k")],
@@ -685,6 +688,7 @@ fn estimate_plan_memory_tracks_stateful_ops_broadcast_builds_and_confidence() {
     assert!(!grouped_est.low_confidence);
 
     let scalar = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(known_scan),
         mode: HashAggMode::Partial,
         group_exprs: vec![],
@@ -1297,6 +1301,7 @@ fn gated_empty_inline_preserves_consumer_column_ids_and_strict_layouts() {
     // (a) Single gate + skipped EmptyRelation -> HashAgg(Final, group=[]) must run on 1 worker
     //     with zero layout repair error.
     let mut single_gate_plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::HashJoin {
             left: Box::new(PhysicalPlan::EmptyRelation {
                 produce_one_row: false,

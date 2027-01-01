@@ -22,6 +22,8 @@
 pub mod aggregate;
 pub(crate) mod cost;
 pub mod filter_lineage;
+pub mod grouping;
+pub mod guards;
 pub(crate) mod join;
 pub(crate) mod physical;
 pub mod properties;
@@ -53,6 +55,7 @@ use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
 use goose_ir::split_conjunction_ref;
 use goose_vector::TableSource;
+pub use grouping::GroupingPlan;
 pub use join::build_side;
 pub use join::build_side::BuildSide;
 pub use join::build_side::LeftBuild;
@@ -333,6 +336,7 @@ impl<'a> PhysicalPlanner<'a> {
         let root_req = all_field_keys(&phys.schema());
         prune_join_outputs(&mut phys, &root_req, self.catalog);
         build_side::prepare(&mut phys, self.catalog);
+        grouping::prepare(&mut phys, self.catalog);
         #[cfg(debug_assertions)]
         phys.verify_for_workers(num_workers).map_err(|err| {
             exn::Exn::new(ExecError::internal(format!(

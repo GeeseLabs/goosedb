@@ -151,7 +151,7 @@ pub fn build(
     };
     if crate::engine::pipeline::decompose::should_short_circuit_empty_join_side(
         *join_type,
-        crate::engine::pipeline::decompose::JoinEmptySide::Left,
+        crate::planner::guards::JoinEmptySide::Left,
         right,
         &mut batches,
         ctx,

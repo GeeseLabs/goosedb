@@ -672,7 +672,8 @@ fn row_filters_after_the_join_encode_only_unread_payloads() {
     let catalog = Default::default();
     let ctx = ExecutionContext::local(&config, &catalog);
     for (input, encoded, keep) in cases {
-        let agg = PhysicalPlan::HashAgg {
+        let mut agg = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             default_key_positions: vec![],
             default_groups: vec![],
             input: Box::new(input),
@@ -681,6 +682,7 @@ fn row_filters_after_the_join_encode_only_unread_payloads() {
             mode: HashAggMode::Single,
             schema: Schema::new(vec![label.clone(), field("total", DataType::Int64)]),
         };
+        goose_exec::planner::grouping::prepare(&mut agg, &catalog);
         let (batches, profile) = crate::engine::execute_physical_plan(&agg, &ctx).unwrap();
         let tree = profile.format_tree();
         assert_eq!(
@@ -829,6 +831,7 @@ fn pre_aggregated_probe_below_join_declines_oversized_build_dictionary() {
             .collect(),
     };
     let pre_agg = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(fact),
@@ -859,7 +862,8 @@ fn pre_aggregated_probe_below_join_declines_oversized_build_dictionary() {
         schema: Schema::new(vec![fk.clone(), day.clone(), dk.clone(), label.clone()]),
         output_projection: None,
     };
-    let top_agg = PhysicalPlan::HashAgg {
+    let mut top_agg = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(join),
@@ -871,6 +875,7 @@ fn pre_aggregated_probe_below_join_declines_oversized_build_dictionary() {
 
     let config = goose_exec::ExecutionConfig::default().with_num_drivers(2);
     let catalog = Default::default();
+    goose_exec::planner::grouping::prepare(&mut top_agg, &catalog);
     let ctx = ExecutionContext::local(&config, &catalog);
     let (batches, profile) = crate::engine::execute_physical_plan(&top_agg, &ctx).unwrap();
     let tree = profile.format_tree();

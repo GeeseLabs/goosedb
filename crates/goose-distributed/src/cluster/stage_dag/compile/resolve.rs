@@ -76,6 +76,7 @@ impl StageDag {
             &|_, _| true,
             &|mut stage, _, _| {
                 goose_exec::planner::build_side::prepare(&mut stage.plan, state.catalog);
+                goose_exec::planner::grouping::prepare(&mut stage.plan, state.catalog);
                 let single_reader = state.single_reader_outputs.lock().contains(&stage.exchange);
                 layouts.check_fragment(
                     &mut stage.plan,

@@ -12,16 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Encode a low-cardinality build payload once, then recover its SQL value after grouping.
+//! Runtime dictionary encoding and post-grouping decoding for planner-prepared
+//! [`DictJoinPlan`] candidates.
+
 pub(crate) mod encode;
 pub(crate) mod rollup;
 pub(crate) mod table;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use fastant::Instant;
 use goose_ir::DataType;
 use goose_ir::JoinType;
+use goose_ir::Schema;
 use goose_vector::Vector;
 
 use self::encode::EncodedColumn;
@@ -30,34 +34,24 @@ use self::encode::encode_with_drivers;
 pub(crate) use self::rollup::drain_and_unify_rollup_input;
 use crate::ExecError;
 use crate::ExecutionContext;
-use crate::HashAggMode;
-use crate::PhysicalPlan;
-use crate::engine::Expr;
-use crate::engine::GroupingRequest;
-use crate::engine::HashSet;
-use crate::engine::Schema;
 use crate::engine::StreamStep;
 use crate::engine::bare_column_index;
 use crate::engine::grouping::deferred_keys::map_group_output;
-use crate::engine::grouping::deferred_keys::through_single_int_probes;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
-use crate::planner::properties::join_input_slots;
+use crate::planner::grouping::DictJoinPlan;
+use crate::planner::grouping::DictSuffixStep;
+use crate::planner::grouping::dictionary::MAX_UNIQUE_BUILD_DICT_ROWS;
+use crate::planner::grouping::dictionary::MIN_BUILD_ROWS_PER_LABEL;
+use crate::planner::grouping::dictionary::MIN_INLINE_PROBE_ROWS_PER_BUILD_ROW;
+use crate::planner::grouping::dictionary::MIN_PROBE_ROWS_PER_BUILD_ROW;
+use crate::planner::grouping::dictionary::MIN_PROBE_ROWS_PER_LABEL;
+use crate::planner::grouping::dictionary::MIN_PROBE_ROWS_PER_UNIQUE_BUILD_ROW;
+use crate::planner::grouping::dictionary::SMALL_BUILD_LABEL_CAP;
 use crate::spill_buffer::BatchStream;
 
-// Price one pass over the build, then require reuse on both sides of the join.
-const MIN_PROBE_ROWS_PER_BUILD_ROW: usize = 4;
-const MIN_INLINE_PROBE_ROWS_PER_BUILD_ROW: usize = 8;
-const MIN_BUILD_ROWS_PER_LABEL: usize = 4;
 pub const PARALLEL_ENCODE_MIN_ROWS: usize = 65_536;
 const PARALLEL_ENCODE_MIN_CHUNK_ROWS: usize = 16_384;
-const SMALL_BUILD_LABEL_CAP: usize = 4096;
-const MIN_PROBE_ROWS_PER_LABEL: usize = 64;
-// A unique or high-cardinality dimension string column (e.g. item.i_product_name) still
-// pays off once every build row is probed many times: encoding once replaces repeated
-// string hashing/cloning across the probe and aggregation with a fixed u32 code.
-const MIN_PROBE_ROWS_PER_UNIQUE_BUILD_ROW: usize = 32;
-const MAX_UNIQUE_BUILD_DICT_ROWS: usize = 512_000;
 // Packed keys already encode strings of 3 bytes or fewer directly without a dictionary.
 pub const PACKED_INLINE_STR_MAX: u32 = 3;
 
@@ -133,131 +127,6 @@ pub fn decode_all(
     Ok(result)
 }
 
-/// Whether `expr` may read `slot`. Any reference by the field's name also counts, so an
-/// unresolved or ambiguous column conservatively keeps the payload in its SQL type.
-fn reads_slot(expr: &Expr, schema: &Schema, slot: usize) -> bool {
-    let field = schema.field(slot);
-    let mut keys = HashSet::new();
-    expr.referenced_ids_in(schema, &mut keys);
-    keys.contains(&field.column_id())
-        || expr.any_expr(&mut |e| matches!(e, Expr::Column { name, .. } if *name == field.name))
-}
-
-/// Use the same structural payload-lineage check as deferred grouping. Every intermediate
-/// step must pass the column through exactly once without consuming it as a key. Row
-/// filters keep every input slot in place, so they qualify when they do not read the payload.
-/// Returns `(route_slots, suffix_join_indices)` where each suffix join must be verified
-/// unique before rewriting the payload column.
-fn payload_route<'a>(
-    steps: &'a [StreamStep],
-    mut schema: &'a Schema,
-    mut slot: usize,
-) -> Option<(Vec<usize>, Vec<usize>)> {
-    let mut slots = vec![slot];
-    let mut suffix_joins = Vec::new();
-    for (step_idx, step) in steps.iter().enumerate() {
-        match step {
-            StreamStep::Filter { op, .. } => {
-                if reads_slot(&op.predicate, schema, slot) {
-                    return None;
-                }
-                slots.push(slot);
-                continue;
-            }
-            StreamStep::NotIn(membership) => {
-                let output = membership.output_schema();
-                if membership.probe_slot() == slot || output.len() != schema.len() + 1 {
-                    return None;
-                }
-                schema = output;
-                slots.push(slot);
-                continue;
-            }
-            _ => {}
-        }
-        let lineage = through_single_int_probes(std::slice::from_ref(step), schema)?;
-        if !lineage.suffix_joins.is_empty() {
-            suffix_joins.push(step_idx);
-        }
-        if lineage.protected.contains(&slot) {
-            return None;
-        }
-        let mut outputs = lineage
-            .columns
-            .iter()
-            .enumerate()
-            .filter(|(_, origin)| **origin == Some(slot));
-        let next = outputs.next()?.0;
-        if outputs.next().is_some() {
-            return None;
-        }
-        if matches!(step, StreamStep::Project { .. })
-            && bare_column_index(&goose_ir::col_ref(schema.field(slot)), schema) != Some(slot)
-        {
-            return None;
-        }
-        schema = lineage.group_input;
-        slot = next;
-        slots.push(slot);
-    }
-    Some((slots, suffix_joins))
-}
-
-/// Estimate uses of the payload at its originating hash probe, before later joins.
-/// Returns `(estimate, inline_estimate)`, where `inline_estimate` additionally
-/// tightens inner-join selectivity via column NDV so inline (`<= 12B`) string
-/// keys only encode when genuine probe reuse clears the higher inline threshold.
-fn probe_rows(
-    mut plan: &PhysicalPlan,
-    mut slot: usize,
-    ctx: &ExecutionContext<'_>,
-) -> Option<(usize, usize)> {
-    loop {
-        match plan {
-            PhysicalPlan::Project { input, exprs, .. } => {
-                slot = bare_column_index(exprs.get(slot)?, &input.schema_ref())?;
-                plan = input;
-            }
-            PhysicalPlan::Filter { input, .. } => plan = input,
-            PhysicalPlan::HashJoin {
-                left,
-                join_type: JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMarkIn,
-                output_projection,
-                ..
-            } => {
-                // Probe columns pass through in place. A mark column follows them.
-                let (probe, _) =
-                    join_input_slots(slot, left.schema_ref().len(), output_projection.as_ref());
-                slot = probe?;
-                plan = left;
-            }
-            PhysicalPlan::HashJoin {
-                left,
-                join_type: JoinType::Inner,
-                output_projection,
-                ..
-            } => {
-                let (probe, build) =
-                    join_input_slots(slot, left.schema_ref().len(), output_projection.as_ref());
-                if build.is_some() {
-                    let filter_est =
-                        crate::planner::cardinality::estimated_filter_rows(left, ctx.catalog)?;
-                    let refined = crate::planner::cardinality::fact_rows(left, ctx.catalog)
-                        .map(|base| {
-                            base as f64
-                                * crate::planner::cardinality::selectivity(left, ctx.catalog, None)
-                        })
-                        .map_or(filter_est, |sel_est| filter_est.min(sel_est));
-                    return Some((filter_est.max(0.0) as usize, refined.max(0.0) as usize));
-                }
-                slot = probe?;
-                plan = left;
-            }
-            _ => return None,
-        }
-    }
-}
-
 /// Whether every step prior to the candidate join is non-expanding, so a
 /// materialized pipeline source's row count is a hard upper bound on probe rows.
 fn prefix_is_non_expanding(prefix_before_join: &[StreamStep]) -> bool {
@@ -277,43 +146,83 @@ fn prefix_is_non_expanding(prefix_before_join: &[StreamStep]) -> bool {
     })
 }
 
-pub fn prepare(
+fn dict_schema_compatible(actual: &Schema, expected: &Schema) -> bool {
+    actual.fields.len() == expected.fields.len()
+        && actual.fields.iter().zip(&expected.fields).all(|(a, e)| {
+            a.name == e.name
+                && a.qualifier == e.qualifier
+                && a.id == e.id
+                && a.nullable == e.nullable
+                && (a.data_type == e.data_type
+                    || (e.data_type == DataType::Utf8
+                        && matches!(
+                            a.data_type,
+                            DataType::UInt8 | DataType::UInt16 | DataType::UInt32
+                        )))
+        })
+}
+
+fn dict_suffix_matches(suffix: &[StreamStep], expected: &[DictSuffixStep]) -> bool {
+    if suffix.len() != expected.len() {
+        return false;
+    }
+    suffix
+        .iter()
+        .zip(expected)
+        .all(|(step, spec)| match (step, spec) {
+            (StreamStep::Filter { .. }, DictSuffixStep::Filter) => true,
+            (
+                StreamStep::NotIn(membership),
+                DictSuffixStep::NotIn {
+                    probe_slot,
+                    output_len,
+                },
+            ) => {
+                membership.probe_slot() == *probe_slot
+                    && membership.output_schema().len() == *output_len
+            }
+            (StreamStep::Project { op, .. }, DictSuffixStep::Project { output_schema }) => {
+                dict_schema_compatible(op.output_schema.as_ref(), output_schema)
+            }
+            (
+                StreamStep::HashJoinProbe {
+                    table,
+                    residual_filter: None,
+                    probe_schema,
+                    output_schema,
+                    ..
+                },
+                DictSuffixStep::HashJoinProbe {
+                    probe_schema: exp_probe,
+                    output_schema: exp_out,
+                },
+            ) => {
+                table.join_type == JoinType::Inner
+                    && table.single_integer_key_col().is_some()
+                    && dict_schema_compatible(probe_schema, exp_probe)
+                    && dict_schema_compatible(output_schema.as_ref(), exp_out)
+            }
+            _ => false,
+        })
+}
+
+/// Applies planner-prepared [`DictJoinPlan`] entries against the live join tables in `steps`,
+/// verifying runtime uniqueness and build-to-probe reuse ratios before encoding build strings.
+pub fn apply_dictionary_plans(
     steps: &mut [StreamStep],
     materialized_source_rows: Option<usize>,
-    req: &GroupingRequest<'_, '_>,
+    plans: &[DictJoinPlan],
     ctx: &ExecutionContext<'_>,
 ) -> Vec<GroupDictionary> {
-    if !matches!(req.mode, HashAggMode::Single | HashAggMode::Partial)
-        || !req.default_groups.is_empty()
-        || !req
-            .schema
-            .fields
-            .iter()
-            .take(req.group_exprs.len())
-            .any(|f| f.data_type == DataType::Utf8)
-        || !steps
-            .iter()
-            .any(|s| matches!(s, StreamStep::HashJoinProbe { .. }))
-    {
+    if plans.is_empty() {
         return Vec::new();
-    }
-    let input = req.input.schema();
-    let mut referenced = HashSet::new();
-    for expr in req.aggr_exprs.iter().chain(
-        req.group_exprs
-            .iter()
-            .filter(|e| bare_column_index(e, &input).is_none()),
-    ) {
-        expr.referenced_ids_in(&input, &mut referenced);
-    }
-    for &key in &referenced {
-        if input.index_of_id(key).is_none() {
-            return Vec::new();
-        }
     }
     let mut encoded_dicts = Vec::new();
     let mut encoded_groups = HashSet::new();
-    for step_idx in 0..steps.len() {
+    for join_plan in plans {
+        let Some(step_idx) = steps.len().checked_sub(join_plan.suffix_len) else {
+            continue;
+        };
         let (prefix, suffix) = steps.split_at_mut(step_idx + 1);
         let (prefix_before_join, join_step) = prefix.split_at_mut(step_idx);
         let Some(StreamStep::HashJoinProbe {
@@ -327,7 +236,13 @@ pub fn prepare(
         else {
             continue;
         };
-        if table.join_type != JoinType::Inner || table.single_integer_key_col().is_none() {
+        if table.join_type != JoinType::Inner
+            || table.single_integer_key_col().is_none()
+            || !dict_schema_compatible(probe_schema, &join_plan.probe_schema)
+            || !dict_schema_compatible(output_schema.as_ref(), &join_plan.join_output_schema)
+            || output_projection.is_some() != join_plan.has_output_projection
+            || !dict_suffix_matches(suffix, &join_plan.suffix_steps)
+        {
             continue;
         }
         let build_rows = table.build_batch.num_rows;
@@ -335,14 +250,14 @@ pub fn prepare(
         let Some(table) = Arc::get_mut(table) else {
             continue;
         };
-        struct EncodeCandidate {
+        struct EncodeCandidate<'a> {
             join_slot: usize,
             input_slot: usize,
             group_slot: usize,
             packed: usize,
             max_labels: usize,
             allow_inline: bool,
-            route: Vec<usize>,
+            route: &'a [usize],
             estimate: usize,
         }
         let mut verified_unique = false;
@@ -350,52 +265,14 @@ pub fn prepare(
         let mut candidates = Vec::new();
         let mut planned_groups = HashSet::new();
         let mut planned_packed = HashSet::new();
-        for join_slot in 0..output_schema.len() {
-            if output_schema.field(join_slot).data_type != DataType::Utf8 {
-                continue;
-            }
-            let Some(right) =
-                join_input_slots(join_slot, probe_schema.len(), output_projection.as_ref()).1
-            else {
-                continue;
-            };
-            if output_projection
-                .as_ref()
-                .is_some_and(|(_, cols)| cols.iter().filter(|&&r| r == right).count() != 1)
+        for col_plan in &join_plan.candidates {
+            if encoded_groups.contains(&col_plan.group_slot)
+                || planned_groups.contains(&col_plan.group_slot)
             {
                 continue;
             }
-            let Some((route, suffix_joins)) = payload_route(suffix, output_schema, join_slot)
-            else {
-                continue;
-            };
-            let Some(&input_slot) = route.last() else {
-                continue;
-            };
-            let field = input.field(input_slot);
-            if referenced.contains(&field.column_id())
-                || bare_column_index(&goose_ir::col_ref(field), &input) != Some(input_slot)
-            {
-                continue;
-            }
-            let mut uses = req
-                .group_exprs
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| bare_column_index(e, &input) == Some(input_slot));
-            let Some((group_slot, _)) = uses.next() else {
-                continue;
-            };
-            if uses.next().is_some()
-                || encoded_groups.contains(&group_slot)
-                || planned_groups.contains(&group_slot)
-            {
-                continue;
-            }
-            let Some((mut estimate, mut inline_estimate)) = probe_rows(req.input, input_slot, ctx)
-            else {
-                continue;
-            };
+            let mut estimate = col_plan.estimate;
+            let mut inline_estimate = col_plan.inline_estimate;
             if let Some(source_rows) = materialized_source_rows
                 && source_rows < estimate
                 && *prefix_non_expanding
@@ -424,11 +301,17 @@ pub fn prepare(
                 .min(u32::MAX as usize);
             let allow_inline = build_rows <= inline_estimate / MIN_INLINE_PROBE_ROWS_PER_BUILD_ROW;
             let packed = if output_projection.is_some() {
-                table.right_col_map.as_ref().map_or(right, |m| m[right])
+                table
+                    .right_col_map
+                    .as_ref()
+                    .map_or(col_plan.right_col, |m| m[col_plan.right_col])
             } else {
-                right
+                col_plan.right_col
             };
-            if planned_packed.contains(&packed) {
+            if planned_packed.contains(&packed)
+                || output_schema.field(col_plan.join_slot).data_type != DataType::Utf8
+                || table.build_batch.schema.field(packed).data_type != DataType::Utf8
+            {
                 continue;
             }
             if !verified_unique {
@@ -437,8 +320,9 @@ pub fn prepare(
                 }
                 verified_unique = true;
             }
-            if !suffix_joins.is_empty() {
-                let mut suffix_tables: Vec<_> = suffix_joins
+            if !col_plan.suffix_join_offsets.is_empty() {
+                let mut suffix_tables: Vec<_> = col_plan
+                    .suffix_join_offsets
                     .iter()
                     .filter_map(|&idx| match &suffix[idx] {
                         StreamStep::HashJoinProbe { table: t, .. } => {
@@ -455,16 +339,16 @@ pub fn prepare(
                     break;
                 }
             }
-            planned_groups.insert(group_slot);
+            planned_groups.insert(col_plan.group_slot);
             planned_packed.insert(packed);
             candidates.push(EncodeCandidate {
-                join_slot,
-                input_slot,
-                group_slot,
+                join_slot: col_plan.join_slot,
+                input_slot: col_plan.input_slot,
+                group_slot: col_plan.group_slot,
                 packed,
                 max_labels,
                 allow_inline,
-                route,
+                route: &col_plan.route,
                 estimate,
             });
         }

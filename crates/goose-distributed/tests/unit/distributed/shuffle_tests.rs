@@ -289,6 +289,7 @@ fn streaming_partial_hashagg_pushes_before_reading_the_next_morsel() {
     let pool = MemoryPool::new(LIMIT);
     let ctx = ExecutionContext::local(&cfg, &catalog).with_memory_pool(Arc::clone(&pool));
     let plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::Scan {
             spec: TableScanSpec::new("t", schema.clone()),
         }),
@@ -401,6 +402,7 @@ fn high_cardinality_partial_shuffle_preserves_reproducible_bucket_digests_across
     partial_fields.extend(spec.partial_fields(0));
     let partial_schema = Schema::new(partial_fields);
     let plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::Scan {
             spec: TableScanSpec::new("t", (*schema).clone()),
         }),

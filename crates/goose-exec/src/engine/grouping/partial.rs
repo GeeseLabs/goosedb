@@ -381,6 +381,7 @@ pub(crate) fn try_execute_partial_for_shuffle(
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<Option<ExecutionProfileNode>, ExecError> {
     let PhysicalPlan::HashAgg {
+        grouping_plan,
         input,
         group_exprs,
         aggr_exprs,
@@ -398,6 +399,7 @@ pub(crate) fn try_execute_partial_for_shuffle(
     let req = GroupingRequest {
         plan: Some(plan),
         input,
+        grouping_plan: Some(grouping_plan),
         group_exprs: group_exprs.clone(),
         aggr_exprs,
         mode: HashAggMode::Partial,

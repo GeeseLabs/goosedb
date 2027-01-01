@@ -323,6 +323,7 @@ fn grouped_filter_project(schema: &Schema, project: Expr) -> PhysicalPlan {
         predicate: goose_ir::binary(col("x"), BinaryOp::GtEq, lit(0_i64)),
     };
     PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::Project {
             input: Box::new(filter),
             exprs: vec![project],

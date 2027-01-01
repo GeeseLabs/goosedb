@@ -529,6 +529,7 @@ fn dec64_batch_staging_large_batch_flush_mid_batch_growth_and_dict_lut_edge_case
     let expected_filtered = run_ordinary(&exec_grouped, &[filtered_batch]).unwrap();
 
     let phys_plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(PhysicalPlan::Filter {

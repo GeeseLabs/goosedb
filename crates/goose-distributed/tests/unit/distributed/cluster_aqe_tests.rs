@@ -1031,6 +1031,7 @@ fn find_skew_split_candidate_accepts_safe_nested_wrappers_and_rejects_barriers()
                     partial: true,
                     input: Box::new(PhysicalPlan::Window {
                         input: Box::new(PhysicalPlan::HashAgg {
+                            grouping_plan: Default::default(),
                             input: Box::new(PhysicalPlan::Limit {
                                 input: Box::new(join),
                                 skip: 0,
@@ -1161,6 +1162,7 @@ fn find_skew_split_candidate_accepts_safe_nested_wrappers_and_rejects_barriers()
         HashAggMode::RollupPrunedPartial(prune_spec),
     ] {
         let blocked = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(inner.clone()),
             group_exprs: vec![col("k")],
             aggr_exprs: vec![],
@@ -1204,6 +1206,7 @@ fn find_skew_split_candidate_accepts_safe_nested_wrappers_and_rejects_barriers()
             fetch: Some(10),
         },
         PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(inner.clone()),
             group_exprs: vec![col("k")],
             aggr_exprs: vec![],
@@ -1284,6 +1287,7 @@ fn try_plan_skew_split_handles_nested_broadcast_and_chained_hash_stages() {
     let join2 = hash_join_plan(join1, ex_src(3), JoinType::Left, None);
     let outer_bcast = hash_join_plan(join2, ex_src(4), JoinType::Inner, None);
     let stage_plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(outer_bcast),
         group_exprs: vec![col("k")],
         aggr_exprs: vec![],

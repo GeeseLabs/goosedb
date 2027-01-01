@@ -88,6 +88,7 @@ fn grouped_filter_uses_secondary_semijoin_key_only_through_safe_measures() {
         Field::new("total", agg.data_type(&raw).unwrap(), true).with_id(goose_ir::next_column_id()),
     ]);
     let group = |input: P, mode| P::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(input),
@@ -215,6 +216,7 @@ fn membership_follows_projected_build_keys_to_their_completed_source() {
     assert_eq!(key_source_exchange(&projected, 2), None);
     let raw_schema = schema(&["raw"]);
     let grouped = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: source(30, raw_schema.clone()),
         group_exprs: vec![col_ref(raw_schema.field(0))],
         aggr_exprs: vec![goose_ir::count(col_ref(raw_schema.field(0)))],

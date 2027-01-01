@@ -1375,6 +1375,7 @@ fn ordered_agg_accounts_for_wide_state_and_releases_on_denial() {
     let group = col_ref(schema.field(0));
     let width = 128;
     let plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(PhysicalPlan::Sort {
             input: Box::new(PhysicalPlan::Values {
                 schema,
@@ -1501,6 +1502,7 @@ fn ordered_agg_streaming_o1_memory_permutation_nulls_and_floats() {
     // Upstream sorted by permuted prefix `(g_b DESC, g_a ASC, extra ASC)` -> satisfies
     // `GROUP BY g_a, g_b` in O(1) memory with small `batch_size = 64`!
     let ordered_plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(PhysicalPlan::Sort {
@@ -1517,6 +1519,7 @@ fn ordered_agg_streaming_o1_memory_permutation_nulls_and_floats() {
         schema: out_schema.clone(),
     };
     let hash_plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(scan_plan("ord_agg_t", &schema)),
@@ -1658,6 +1661,7 @@ fn perfect_hash_agg_static_bounds_and_dict_pairs_plus_out_of_range_upgrade() {
         Field::new("sum_amt", DataType::Int64, true),
     ]);
     let int_plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(scan_plan("int_perf", &int_schema)),
@@ -1847,6 +1851,7 @@ fn perfect_hash_agg_static_bounds_and_dict_pairs_plus_out_of_range_upgrade() {
         Field::new("sum_qty", DataType::Decimal(38, 2), true),
     ]);
     let q1_plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(scan_plan("q1_t", &q1_schema)),
@@ -2126,6 +2131,7 @@ fn reg_p0_2_perfect_hash_dynamic_dict_under_memory_pool_no_slot_credit_panic() {
         Field::new("sum_v", DataType::Int64, true),
     ]);
     let plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(scan_plan("p02_t", &schema)),
@@ -2258,6 +2264,7 @@ fn reg_p0_3_perfect_hash_duplicate_dict_values_and_signed_zero_no_duplicate_grou
         Field::new("s", DataType::Int64, true),
     ]);
     let plan_a = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(scan_plan("p03_t", &schema)),
@@ -2292,6 +2299,7 @@ fn reg_p0_3_perfect_hash_duplicate_dict_values_and_signed_zero_no_duplicate_grou
         Field::new("cnt", DataType::Int64, false),
     ]);
     let plan_b = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(scan_plan("p03_t", &schema)),
@@ -2402,6 +2410,7 @@ fn reg_p1_1_perfect_to_row_oob_upgrade_under_tight_memory_pool_spills_without_lo
         Field::new("s", DataType::Int64, true),
     ]);
     let plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(scan_plan("p11_t", &schema)),
@@ -2585,6 +2594,7 @@ fn reg_p1_2_sort_merge_join_multicore_gating_and_delivered_ordering_propagation(
         Field::new("sum_lv", DataType::Int64, true),
     ]);
     let ordered_agg_over_smj = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(presorted_join.clone()),
@@ -2601,6 +2611,7 @@ fn reg_p1_2_sort_merge_join_multicore_gating_and_delivered_ordering_propagation(
         schema: agg_schema.clone(),
     };
     let hash_agg_over_hj = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(PhysicalPlan::HashJoin {
@@ -2789,6 +2800,7 @@ fn reg_r2_p0_1_merge_join_left_fast_path_preserves_key_order_for_sort_and_ordere
         Field::new("cnt", DataType::Int64, false),
     ]);
     let agg_over_left = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(left_smj),
@@ -2960,6 +2972,7 @@ fn reg_r2_p0_2_merge_join_inner_left_does_not_claim_trailing_sort_columns() {
             Field::new("cnt", DataType::Int64, false),
         ]);
         let agg_kx = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             default_key_positions: vec![],
             default_groups: vec![],
             input: Box::new(join_plan),
@@ -3896,6 +3909,7 @@ fn bench_d2b_release_suite() {
         Field::new("s", DataType::Int64, true),
     ]);
     let ord_agg_plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(PhysicalPlan::Sort {
@@ -3915,6 +3929,7 @@ fn bench_d2b_release_suite() {
         schema: ord_out_schema.clone(),
     };
     let hash_agg_plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(scan_plan("ord_b", &ord_schema)),
@@ -4021,6 +4036,7 @@ fn bench_d2b_release_suite() {
         Field::new("s", DataType::Int64, true),
     ]);
     let ph_plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(scan_plan("ph_t", &ph_schema)),

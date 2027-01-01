@@ -137,6 +137,7 @@ fn filter_hash_agg(bencher: Bencher, pct: i64) {
         ..ExecutionConfig::default()
     };
     let plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(PhysicalPlan::Filter {
@@ -176,6 +177,7 @@ fn filter_project_hash_agg(bencher: Bencher, pct: i64) {
         Field::new("v1", DataType::Int64, false),
     ]);
     let plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(PhysicalPlan::Project {
@@ -234,6 +236,7 @@ fn semi_join_hash_agg(bencher: Bencher, pct: i64) {
         ..ExecutionConfig::default()
     };
     let plan = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         default_key_positions: vec![],
         default_groups: vec![],
         input: Box::new(PhysicalPlan::HashJoin {

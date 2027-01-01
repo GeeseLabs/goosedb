@@ -147,6 +147,7 @@ fn partition_keys_do_not_escape_an_exchange_or_a_streaming_partial() {
         ));
     }
     let aggregate = PhysicalPlan::HashAgg {
+        grouping_plan: Default::default(),
         input: Box::new(scan),
         group_exprs: vec![key],
         aggr_exprs: vec![],
@@ -278,6 +279,7 @@ fn ordered_typed_join_subset_preserves_only_the_owner_side() {
         };
         assert_eq!(delivered_distribution(&j), expected);
         let reduced = P::HashAgg {
+            grouping_plan: Default::default(),
             schema: schema.clone(),
             input: Box::new(j),
             group_exprs: schema.fields.iter().map(col_ref).collect(),

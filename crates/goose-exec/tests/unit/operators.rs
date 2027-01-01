@@ -561,6 +561,7 @@ fn runtime_unique_join_fd_defers_and_reconstructs_and_falls_back_on_duplicates()
             Field::new("cnt", DataType::Int64, false),
         ]);
         let agg = goose_exec::PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(join),
             group_exprs: vec![col("label"), col("pk"), col("d")],
             aggr_exprs: vec![count_star()],
@@ -778,6 +779,7 @@ fn unique_final_agg_passthrough_bypasses_when_unique_and_falls_back_on_duplicate
         let avg_sum_col = goose_ir::col_ref(partial_schema.field(2));
         let avg_cnt_col = goose_ir::col_ref(partial_schema.field(3));
         let partial = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(PhysicalPlan::Scan {
                 spec: TableScanSpec::new("fact", fact_schema.clone()),
             }),
@@ -878,7 +880,8 @@ fn unique_final_agg_passthrough_bypasses_when_unique_and_falls_back_on_duplicate
             exprs: proj_exprs,
             schema: proj_schema,
         };
-        let plan = PhysicalPlan::HashAgg {
+        let mut plan = PhysicalPlan::HashAgg {
+            grouping_plan: Default::default(),
             input: Box::new(proj),
             group_exprs: final_groups,
             aggr_exprs: vec![avg_expr],
@@ -887,6 +890,7 @@ fn unique_final_agg_passthrough_bypasses_when_unique_and_falls_back_on_duplicate
             default_key_positions: vec![],
             schema: final_schema,
         };
+        goose_exec::planner::grouping::prepare(&mut plan, &catalog);
         let cfg = ExecutionConfig::default().with_num_drivers(2);
         let ctx = goose_exec::engine::ExecutionContext::local(&cfg, &catalog);
         let (batches, profile) = goose_exec::engine::execute_physical_plan(&plan, &ctx).unwrap();
