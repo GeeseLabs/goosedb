@@ -300,7 +300,7 @@ impl Reduction for FixedCapAgg<'_, '_> {
         if self
             .stream
             .as_ref()
-            .is_some_and(|s| charge > s.stats.soft_limit)
+            .is_some_and(|s| charge > s.stats.table_limit)
         {
             if !self.driver.state.active().mode.has_groups() {
                 if lanes > 1 {

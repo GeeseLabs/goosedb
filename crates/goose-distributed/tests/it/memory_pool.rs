@@ -2435,8 +2435,9 @@ fn streaming_partial_hashagg_rejects_indivisible_state_and_releases_memory() {
 
 #[test]
 fn streaming_partial_hashagg_retries_dense_and_sparse_single_key_batches() {
-    // The integer probe uses one u32 gid per active row. The complete dense
-    // batch needs 16 KiB just for gids; the single selected row fits directly.
+    // COUNT reduces into a single group in the tile frame. A Boolean MAX
+    // also exercises the batch reducer, where dense group IDs alone need
+    // 16 KiB and the consumer must retry with smaller slices.
     const LIMIT: usize = 12 * 1024;
     const ROWS: usize = 4096;
 
@@ -2444,14 +2445,19 @@ fn streaming_partial_hashagg_retries_dense_and_sparse_single_key_batches() {
         Field::new("k", DataType::Int32, false),
         Field::new("keep", DataType::Boolean, false),
     ]);
-    let output = Schema::new(vec![
-        schema.field(0).clone(),
-        Field::new("count", DataType::Int64, false),
-    ]);
     let config = ExecutionConfig::default()
         .with_num_drivers(1)
         .with_batch_size(ROWS);
-    for sparse in [false, true] {
+    for (sparse, batch_reducer) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut fields = vec![
+            schema.field(0).clone(),
+            Field::new("count", DataType::Int64, false),
+        ];
+        let mut aggr_exprs = vec![count_star()];
+        if batch_reducer {
+            fields.push(Field::new("present", DataType::Boolean, true));
+            aggr_exprs.push(goose_ir::max(goose_ir::lit(true)));
+        }
         // Project the constant key so the input itself fits below the scratch budget.
         let values = PhysicalPlan::Project {
             input: Box::new(PhysicalPlan::Values {
@@ -2475,11 +2481,11 @@ fn streaming_partial_hashagg_retries_dense_and_sparse_single_key_batches() {
             grouping_plan: Default::default(),
             input: Box::new(input),
             group_exprs: vec![col("k")],
-            aggr_exprs: vec![count_star()],
+            aggr_exprs,
             default_groups: Vec::new(),
             default_key_positions: Vec::new(),
             mode: HashAggMode::Partial,
-            schema: output.clone(),
+            schema: Schema::new(fields),
         };
 
         let catalog = HashMap::new();
@@ -2491,13 +2497,20 @@ fn streaming_partial_hashagg_retries_dense_and_sparse_single_key_batches() {
             .map(Result::unwrap)
             .flat_map(|batch| {
                 (0..batch.num_rows).map(move |row| match batch.get_row(row).as_slice() {
-                    [ScalarValue::Int32(7), ScalarValue::Int64(count)] => *count as usize,
+                    [ScalarValue::Int32(7), ScalarValue::Int64(count)] if !batch_reducer => {
+                        *count as usize
+                    }
+                    [
+                        ScalarValue::Int32(7),
+                        ScalarValue::Int64(count),
+                        ScalarValue::Boolean(true),
+                    ] if batch_reducer => *count as usize,
                     other => panic!("unexpected partial hash aggregate row: {other:?}"),
                 })
             })
             .collect();
         assert_eq!(counts.iter().sum::<usize>(), if sparse { 1 } else { ROWS });
-        assert_eq!(counts.len() > 1, !sparse, "{counts:?}");
+        assert_eq!(counts.len() > 1, batch_reducer && !sparse, "{counts:?}");
         assert!(stream.profile().unwrap().peak_memory_bytes <= LIMIT as u64);
         assert_eq!(pool.reserved_bytes(), 0);
     }

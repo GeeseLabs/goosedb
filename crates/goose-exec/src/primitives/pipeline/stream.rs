@@ -49,7 +49,10 @@ pub(crate) enum PartialBatch<'a> {
 pub(super) struct ReductionStats {
     pub rows: usize,
     pub passthrough: bool,
-    pub soft_limit: usize,
+    // The register frame remains live while a partial is emitted. Limit
+    // table growth so even the last driver can still stage one row.
+    pub table_limit: usize,
+    table_and_output_limit: usize,
     batch_size: usize,
 }
 
@@ -85,9 +88,18 @@ impl StreamOutput<'_> {
         let mut start = 0;
         while start < mode.num_groups() {
             check()?;
-            // A pull consumer can retain the previous slice. Transfer its
-            // charge and admit the next slice before unpacking more keys.
-            let remaining = (mode.num_groups() - start).min(self.stats.batch_size);
+            // All drivers may flush before the pull consumer releases
+            // a slot. Keep the table and its output in one driver budget.
+            let room = self
+                .stats
+                .table_and_output_limit
+                .saturating_sub(driver.reservation.bytes());
+            let mut remaining = (mode.num_groups() - start)
+                .min(self.stats.batch_size)
+                .min(super::PARTIAL_CHUNK_GROUPS);
+            while remaining > 1 && PartialChunks::bytes(schema, remaining) > room {
+                remaining /= 2;
+            }
             let len = PartialChunks::reserve(schema, &mut scratch, remaining, 0)?;
             let chunk = match mode {
                 PrimitiveMode::Grouped64(table) => {
@@ -128,15 +140,12 @@ impl StreamingPartial {
         batch_size: usize,
     ) -> exn::Result<Self, ExecError> {
         let mut reservation = MemoryReservation::new(pool, "HashAggStreamingPartial");
+        let table_and_output_limit =
+            soft_limit.saturating_sub(TileFrame::bytes_for_program(plan.program()));
+        let table_limit =
+            table_and_output_limit.saturating_sub(PartialChunks::bytes(&exec.output_schema, 1));
         let state = match PrimitiveDriverInner::admit(&plan, &mut reservation, None, None) {
-            Ok(inner)
-                if reservation
-                    .bytes()
-                    .saturating_add(inner.register_charge.bytes())
-                    <= soft_limit =>
-            {
-                DriverStateKind::Primitive(inner)
-            }
+            Ok(inner) if reservation.bytes() <= table_limit => DriverStateKind::Primitive(inner),
             Ok(_) => {
                 reservation.clear();
                 DriverStateKind::Ordinary(exec.new_driver_state())
@@ -159,7 +168,8 @@ impl StreamingPartial {
             stats: ReductionStats {
                 rows: 0,
                 passthrough: false,
-                soft_limit,
+                table_limit,
+                table_and_output_limit,
                 batch_size,
             },
         })
