@@ -140,7 +140,11 @@ pub fn prepare_remote_sink_in(
         ))));
     }
     let trimmed = target_loc.trim_end_matches('/');
-    let store = OpenDalObjectStore::from_uri(trimmed, config.credentials.clone())?;
+    let store = OpenDalObjectStore::from_uri_for_host(
+        Arc::clone(host),
+        trimmed,
+        config.credentials.clone(),
+    )?;
     match config.format {
         SinkFormat::Parquet | SinkFormat::Goose | SinkFormat::Jsonl | SinkFormat::Csv => {
             dataset::prepare_remote(config, schema, &store, trimmed)?
@@ -192,11 +196,12 @@ pub fn prepare_remote_sink_in(
 pub fn cleanup_aborted_remote_sink(config: &SinkConfig, run_id: &str) {
     let (host, io) = crate::object_store::ambient_host_and_io();
     let lh = crate::LakehouseGlobalContext::of(&host);
-    cleanup_aborted_remote_sink_in(&io, &lh, config, run_id);
+    cleanup_aborted_remote_sink_in(&host, &io, &lh, config, run_id);
 }
 
-/// Best-effort cleanup of remote staged objects bound explicitly to `io` and `lh`.
+/// Best-effort cleanup of remote staged objects bound explicitly to `host`, `io` and `lh`.
 pub fn cleanup_aborted_remote_sink_in(
+    host: &Arc<goose_ir::GlobalContext>,
     io: &crate::IoGlobalContext,
     lh: &crate::LakehouseGlobalContext,
     config: &SinkConfig,
@@ -219,10 +224,11 @@ pub fn cleanup_aborted_remote_sink_in(
             driver.cleanup_aborted_remote_sink(config, run_id);
         }));
     }
-    sweep_uncommitted_remote_run_objects(io, lh, config, run_id, &BTreeSet::new());
+    sweep_uncommitted_remote_run_objects(host, io, lh, config, run_id, &BTreeSet::new());
 }
 
 pub(crate) fn sweep_uncommitted_remote_run_objects(
+    host: &Arc<goose_ir::GlobalContext>,
     io: &crate::IoGlobalContext,
     lh: &crate::LakehouseGlobalContext,
     config: &SinkConfig,
@@ -269,13 +275,18 @@ pub(crate) fn sweep_uncommitted_remote_run_objects(
         }
         _ => (trimmed.to_owned(), true, format!("{trimmed}/"), true),
     };
-    let Ok(store) = OpenDalObjectStore::from_uri(trimmed, config.credentials.clone()) else {
+    let Ok(store) = OpenDalObjectStore::from_uri_for_host(
+        Arc::clone(host),
+        trimmed,
+        config.credentials.clone(),
+    ) else {
         return;
     };
     let st = store.clone();
     let scope_c = scope.clone();
     let Ok(entries) =
-        crate::object_store::run_cleanup_io(
+        lock::run_cleanup_for_store(
+            &store,
             async move { st.list_entries(&scope_c, recursive).await },
         )
     else {
@@ -350,6 +361,7 @@ pub fn commit_sink_in(
     let raw_location = config.target_location();
     let remote = is_remote_uri(&raw_location);
     let mut cleanup = SinkCommitCleanup {
+        host,
         io,
         lh: &lh,
         target_location: raw_location.clone(),
@@ -403,6 +415,7 @@ pub fn commit_sink_in(
     }
     let summary = if let Some((cas, catalog)) = &generic {
         let sink = catalog::GenericCatalogSink {
+            host,
             io,
             lh: &lh,
             config,
@@ -435,12 +448,12 @@ pub fn commit_sink_in(
         cleanup.remote_abort = None;
         summary
     } else if remote {
-        commit_sink_remote(config, &target_loc, schema, outcomes)?
+        commit_sink_remote(host, config, &target_loc, schema, outcomes)?
     } else {
         let mut local = config.clone();
         local.target_path = absolute_local_path(&target_loc)?;
         let _lock = lock::lock_dataset_target(&local, &outcomes)?;
-        commit_sink_inner(&local, &target_loc, schema, outcomes)?
+        commit_sink_inner(host, &local, &target_loc, schema, outcomes)?
     };
     if remote {
         committed_uris.extend(
@@ -451,7 +464,14 @@ pub fn commit_sink_in(
         );
         for dir in &cleanup.staging_dirs {
             if let Some(run_id) = staging_run_id(dir) {
-                sweep_uncommitted_remote_run_objects(io, &lh, config, run_id, &committed_uris);
+                sweep_uncommitted_remote_run_objects(
+                    host,
+                    io,
+                    &lh,
+                    config,
+                    run_id,
+                    &committed_uris,
+                );
             }
         }
     }
@@ -463,6 +483,7 @@ fn staging_run_id(dir: &Path) -> Option<&str> {
 }
 
 struct SinkCommitCleanup<'a> {
+    host: &'a Arc<goose_ir::GlobalContext>,
     io: &'a crate::IoGlobalContext,
     lh: &'a crate::LakehouseGlobalContext,
     target_location: String,
@@ -477,10 +498,10 @@ impl Drop for SinkCommitCleanup<'_> {
     fn drop(&mut self) {
         for location in std::iter::once(&self.target_location).chain(&self.published_location) {
             if !self.remote {
-                crate::location::invalidate_local_snapshots(location);
+                crate::location::invalidate_local_snapshots_in(self.io, location);
             }
-            crate::caching::invalidate_process_cache_version(location);
-            crate::caching::invalidate_process_cache_version_prefix(location);
+            crate::caching::invalidate_process_cache_version_in(self.io, location);
+            crate::caching::invalidate_process_cache_version_prefix_in(self.io, location);
         }
         for dir in &self.staging_dirs {
             if !self.remote {
@@ -489,7 +510,7 @@ impl Drop for SinkCommitCleanup<'_> {
             if let Some(config) = self.remote_abort
                 && let Some(run_id) = staging_run_id(dir)
             {
-                cleanup_aborted_remote_sink_in(self.io, self.lh, config, run_id);
+                cleanup_aborted_remote_sink_in(self.host, self.io, self.lh, config, run_id);
             }
         }
     }
@@ -652,6 +673,7 @@ pub(crate) fn collect_staged_layouts(
 
 /// Writes validated parts of a dataset into `target_location`.
 pub(crate) fn publish_dataset(
+    host: &Arc<goose_ir::GlobalContext>,
     config: &SinkConfig,
     target_location: &str,
     schema: &Schema,
@@ -667,13 +689,14 @@ pub(crate) fn publish_dataset(
         ));
     }
     if is_remote_uri(target_location) {
-        dataset::commit_remote(config, target_location, schema, staged_files, rules)
+        dataset::commit_remote(host, config, target_location, schema, staged_files, rules)
     } else {
         dataset::commit_local(config, schema, staged_files, rules)
     }
 }
 
 fn commit_sink_remote(
+    host: &Arc<goose_ir::GlobalContext>,
     config: &SinkConfig,
     target_location: &str,
     schema: &Schema,
@@ -686,9 +709,12 @@ fn commit_sink_remote(
     match config.format {
         SinkFormat::Custom(_) => exn::bail!(IoError::internal("Missing custom sink driver")),
         SinkFormat::Memory => exn::bail!(IoError::invalid_sql("Memory sink requires a session")),
-        SinkFormat::Iceberg => commit_iceberg_remote(config, target_location, schema, staged_files),
+        SinkFormat::Iceberg => {
+            commit_iceberg_remote(host, config, target_location, schema, staged_files)
+        }
         SinkFormat::Parquet | SinkFormat::Goose | SinkFormat::Jsonl | SinkFormat::Csv => {
             dataset::commit_remote(
+                host,
                 config,
                 target_location,
                 schema,
@@ -703,6 +729,7 @@ fn commit_sink_remote(
 }
 
 fn commit_sink_inner(
+    host: &Arc<goose_ir::GlobalContext>,
     config: &SinkConfig,
     target_location: &str,
     schema: &Schema,
@@ -716,7 +743,7 @@ fn commit_sink_inner(
     match config.format {
         SinkFormat::Custom(_) => exn::bail!(IoError::internal("Missing custom sink driver")),
         SinkFormat::Memory => exn::bail!(IoError::invalid_sql("Memory sink requires a session")),
-        SinkFormat::Iceberg => commit_iceberg(config, schema, staged_files),
+        SinkFormat::Iceberg => commit_iceberg(host, config, schema, staged_files),
         SinkFormat::Parquet | SinkFormat::Goose | SinkFormat::Jsonl | SinkFormat::Csv => {
             dataset::commit_local(
                 config,
@@ -732,12 +759,14 @@ fn commit_sink_inner(
 }
 
 fn commit_iceberg_remote(
+    host: &Arc<goose_ir::GlobalContext>,
     config: &SinkConfig,
     target_location: &str,
     schema: &Schema,
     staged_files: Vec<StagedDataFile>,
 ) -> exn::Result<SinkCommitSummary, IoError> {
-    let store = Arc::new(OpenDalObjectStore::from_uri(
+    let store = Arc::new(OpenDalObjectStore::from_uri_for_host(
+        Arc::clone(host),
         target_location,
         config.credentials.clone(),
     )?);
@@ -748,7 +777,7 @@ fn commit_iceberg_remote(
         }
     }
 
-    dataset::validate_iceberg_overwrite(config, &staged_files)?;
+    dataset::validate_iceberg_overwrite(host, config, &staged_files)?;
     let (ice_staged, encode_reports, rows_written, bytes_written) =
         staged_files_to_iceberg(&partition_columns(config, schema)?, staged_files, true)?;
 
@@ -779,6 +808,7 @@ fn commit_iceberg_remote(
 }
 
 fn commit_iceberg(
+    host: &Arc<goose_ir::GlobalContext>,
     config: &SinkConfig,
     schema: &Schema,
     staged_files: Vec<StagedDataFile>,
@@ -801,7 +831,7 @@ fn commit_iceberg(
             match crate::iceberg::writer::load_existing_metadata_version(target)? {
                 Some((_, _, existing_meta)) => crate::iceberg::writer::preflight_idempotent_replay(
                     &existing_meta,
-                    &crate::iceberg::metadata::path_to_file_uri(target)?,
+                    &crate::iceberg::metadata::path_to_file_uri_for_host(host, target)?,
                     &write_options,
                 )?,
                 None => false,
@@ -814,7 +844,7 @@ fn commit_iceberg(
         }
     }
 
-    dataset::validate_iceberg_overwrite(config, &staged_files)?;
+    dataset::validate_iceberg_overwrite(host, config, &staged_files)?;
     let (ice_staged, encode_reports, rows_written, bytes_written) =
         staged_files_to_iceberg(&partition_columns(config, schema)?, staged_files, false)?;
 

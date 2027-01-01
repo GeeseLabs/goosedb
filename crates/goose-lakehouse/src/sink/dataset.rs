@@ -63,11 +63,22 @@ pub fn validate_sample_target(
     schema: &Schema,
     expected_rows: u64,
 ) -> exn::Result<(), IoError> {
+    let host = crate::object_store::ambient_host();
+    validate_sample_target_for_host(&host, config, schema, expected_rows)
+}
+
+pub fn validate_sample_target_for_host(
+    host: &Arc<goose_ir::GlobalContext>,
+    config: &SinkConfig,
+    schema: &Schema,
+    expected_rows: u64,
+) -> exn::Result<(), IoError> {
+    let lh = crate::LakehouseGlobalContext::of(host);
     let location = config.target_location();
     config.validate_dataset_target(&location)?;
     crate::sink::validate_partition_columns(config, schema)?;
     match config.format {
-        SinkFormat::Iceberg => check_iceberg_directory(config, &[], |location| {
+        SinkFormat::Iceberg => check_iceberg_directory(host, config, &[], |location| {
             crate::iceberg::writer::preflight_existing_overwrite(
                 location,
                 &config.credentials,
@@ -78,10 +89,15 @@ pub fn validate_sample_target(
             )
         })?,
         SinkFormat::Parquet | SinkFormat::Goose | SinkFormat::Csv | SinkFormat::Jsonl
-            if config.write_mode == SinkWriteMode::Overwrite && !config.is_single_file_target() =>
+            if config.write_mode == SinkWriteMode::Overwrite
+                && !config.is_single_file_target_in(&lh) =>
         {
             if crate::is_remote_uri(&location) {
-                let store = OpenDalObjectStore::from_uri(&location, config.credentials.clone())?;
+                let store = OpenDalObjectStore::from_uri_for_host(
+                    Arc::clone(host),
+                    &location,
+                    config.credentials.clone(),
+                )?;
                 existing_keys(config, &store, &crate::canonicalize_remote_uri(&location)?)?;
             } else {
                 validate_local_dir_overwrite_target(config)?;
@@ -93,10 +109,11 @@ pub fn validate_sample_target(
 }
 
 pub(crate) fn validate_iceberg_overwrite(
+    host: &Arc<goose_ir::GlobalContext>,
     config: &SinkConfig,
     staged: &[StagedDataFile],
 ) -> exn::Result<(), IoError> {
-    check_iceberg_directory(config, staged, |location| {
+    check_iceberg_directory(host, config, staged, |location| {
         crate::iceberg::writer::resolve_existing_iceberg_write_format(
             location,
             &config.credentials,
@@ -107,6 +124,7 @@ pub(crate) fn validate_iceberg_overwrite(
 }
 
 fn check_iceberg_directory(
+    host: &Arc<goose_ir::GlobalContext>,
     config: &SinkConfig,
     staged: &[StagedDataFile],
     existing: impl FnOnce(&str) -> exn::Result<bool, IoError>,
@@ -140,8 +158,15 @@ fn check_iceberg_directory(
             .iter()
             .filter_map(|file| file.remote_uri.as_deref())
             .collect();
-        let store = OpenDalObjectStore::from_uri(&location, config.credentials.clone())?;
-        let entries = crate::run_io(async move { store.list_entries(&location, true).await })?;
+        let store = OpenDalObjectStore::from_uri_for_host(
+            Arc::clone(host),
+            &location,
+            config.credentials.clone(),
+        )?;
+        let io = crate::IoGlobalContext::of(host);
+        let entries = crate::object_store::run_io_for_host(host, &io, async move {
+            store.list_entries(&location, true).await
+        })?;
         if entries
             .iter()
             .all(|entry| entry.is_dir || uploads.contains(entry.uri.as_str()))
@@ -159,9 +184,12 @@ fn existing_keys(
     store: &OpenDalObjectStore,
     target: &str,
 ) -> exn::Result<Vec<String>, IoError> {
+    let io = crate::IoGlobalContext::of(&store.host);
     let st = store.clone();
     let target_c = target.to_owned();
-    let entries = match crate::run_io(async move { st.list_entries(&target_c, true).await }) {
+    let entries = match crate::object_store::run_io_for_host(&store.host, &io, async move {
+        st.list_entries(&target_c, true).await
+    }) {
         Ok(entries) => entries,
         Err(e) if e.code == ErrorCode::TableNotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
@@ -711,9 +739,15 @@ pub(crate) fn prepare_remote(
             )));
         }
         if config.write_mode == SinkWriteMode::ErrorIfExists && {
+            let io = crate::IoGlobalContext::of(&store.host);
             let st = store.clone();
             let t = target.to_owned();
-            crate::run_io(async move { st.file_len(&t).await }).is_ok()
+            crate::object_store::run_io_for_host(
+                &store.host,
+                &io,
+                async move { st.file_len(&t).await },
+            )
+            .is_ok()
         } {
             let label = if parquet {
                 "Parquet file"
@@ -757,6 +791,7 @@ fn empty_append(config: &SinkConfig, target_path: PathBuf) -> SinkCommitSummary 
 }
 
 pub(crate) fn commit_remote(
+    host: &Arc<goose_ir::GlobalContext>,
     config: &SinkConfig,
     target_location: &str,
     schema: &Schema,
@@ -765,7 +800,8 @@ pub(crate) fn commit_remote(
 ) -> exn::Result<SinkCommitSummary, IoError> {
     let canonical = crate::canonicalize_remote_uri(target_location)?;
     let target_location = canonical.as_str();
-    let store = Arc::new(OpenDalObjectStore::from_uri(
+    let store = Arc::new(OpenDalObjectStore::from_uri_for_host(
+        Arc::clone(host),
         target_location,
         config.credentials.clone(),
     )?);

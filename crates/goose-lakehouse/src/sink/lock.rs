@@ -452,6 +452,17 @@ fn remote_delete_concurrency(host: &goose_ir::GlobalContext) -> usize {
 }
 
 /// Deletes `keys` concurrently, in waves bounded by [`remote_delete_concurrency`], treating a
+pub(crate) fn run_cleanup_for_store<T: Send + 'static>(
+    store: &OpenDalObjectStore,
+    fut: impl std::future::Future<Output = exn::Result<T, IoError>> + Send + 'static,
+) -> exn::Result<T, IoError> {
+    let io = crate::IoGlobalContext::of(&store.host);
+    let deadline = goose_vector::QueryDeadline::after_ms_for_host(&store.host, Some(15_000));
+    crate::object_store::run_io_for_host(&store.host, &io, async move {
+        crate::object_store::before_deadline(deadline, fut).await
+    })
+}
+
 /// missing object as deleted. Best-effort `cleanup` uses the cleanup deadline for each batch and
 /// continues past failures. Otherwise the first failure is returned once its batch settles.
 pub(crate) fn delete_remote_objects(
@@ -459,6 +470,7 @@ pub(crate) fn delete_remote_objects(
     keys: &[String],
     cleanup: bool,
 ) -> exn::Result<(), IoError> {
+    let io = crate::IoGlobalContext::of(&store.host);
     for batch in keys.chunks(remote_delete_concurrency(&store.host)) {
         let st = store.clone();
         let batch = batch.to_vec();
@@ -478,9 +490,9 @@ pub(crate) fn delete_remote_objects(
             crate::object_store::JoinAllResults::new(deletes).await
         };
         let results = if cleanup {
-            crate::object_store::run_cleanup_io(deletes)
+            run_cleanup_for_store(store, deletes)
         } else {
-            crate::run_io(deletes)
+            crate::object_store::run_io_for_host(&store.host, &io, deletes)
         };
         let first_error =
             results.and_then(|results| results.into_iter().collect::<exn::Result<(), _>>());
@@ -509,18 +521,18 @@ pub(crate) fn publish_remote_single_file(
             "Invalid remote single-file staging object"
         ));
     }
+    let io = crate::IoGlobalContext::of(&store.host);
     let st = store.clone();
     let uri_c = uri.to_owned();
     let target_c = target.to_owned();
     let len = file.bytes_written;
-    crate::run_io(async move {
+    crate::object_store::run_io_for_host(&store.host, &io, async move {
         st.publish_staged(&uri_c, &target_c, len, mode == SinkWriteMode::ErrorIfExists)
             .await
     })?;
     let st = store.clone();
     let uri_c = uri.to_owned();
-    if let Err(error) =
-        crate::object_store::run_cleanup_io(async move { st.delete_object(&uri_c).await })
+    if let Err(error) = run_cleanup_for_store(store, async move { st.delete_object(&uri_c).await })
     {
         log::warn!("Failed to remove published sink staging object: {error}");
     }
@@ -1097,12 +1109,17 @@ pub(crate) fn commit_remote_single_file(
     }
     let (bytes, encode_reports) = write_empty()?;
     let bytes_written = bytes.len() as u64;
+    let io = crate::IoGlobalContext::of(&ctx.store.host);
     let st = ctx.store.clone();
     let trimmed = ctx.trimmed.to_owned();
     if config.write_mode == SinkWriteMode::ErrorIfExists {
-        crate::run_io(async move { st.write_if_not_exists(&trimmed, bytes).await })?;
+        crate::object_store::run_io_for_host(&ctx.store.host, &io, async move {
+            st.write_if_not_exists(&trimmed, bytes).await
+        })?;
     } else {
-        crate::run_io(async move { st.write_all(&trimmed, bytes).await })?;
+        crate::object_store::run_io_for_host(&ctx.store.host, &io, async move {
+            st.write_all(&trimmed, bytes).await
+        })?;
     }
     ctx.remote_artifacts.disarm();
     Ok(single_file_commit_summary(
@@ -1334,14 +1351,17 @@ pub(crate) fn commit_remote_dataset_files(
             ctx.trimmed,
             &format!(
                 "part-{}-00000.{}",
-                new_run_id(),
+                new_run_id_for_host(&ctx.store.host),
                 config.part_file_extension()
             ),
         );
         bytes_written = data.len() as u64;
+        let io = crate::IoGlobalContext::of(&ctx.store.host);
         let st = ctx.store.clone();
         let key_c = key.clone();
-        crate::run_io(async move { st.write_all(&key_c, data).await })?;
+        crate::object_store::run_io_for_host(&ctx.store.host, &io, async move {
+            st.write_all(&key_c, data).await
+        })?;
         ctx.remote_artifacts.push(key.clone());
         output_files.push(PathBuf::from(key));
         if ctx.keep_encode_reports
