@@ -123,25 +123,20 @@ pub mod test_utils {
 
     pub mod page_cursor {
         pub use crate::decoder::page_cursor::ChunkPageCursor;
-        pub use crate::decoder::page_cursor::DataPageWindow;
         pub use crate::decoder::page_cursor::DictBytes;
         pub use crate::decoder::page_cursor::DictMode;
         pub use crate::decoder::page_cursor::DictionaryValues;
         pub use crate::decoder::page_cursor::PageStep;
         pub use crate::decoder::page_cursor::PendingDict;
-        pub use crate::decoder::page_cursor::decode_plain_or_rle_page;
     }
 
     pub mod rle_bitpack {
-        pub use crate::decoder::plain::ParsedDataPage;
-        pub use crate::decoder::plain::attach_nulls_if_any;
         pub use crate::decoder::plain::decode_plain_values;
         pub use crate::decoder::plain::dense_text_page;
         pub use crate::decoder::plain::expand_plain_with_nulls;
         pub use crate::decoder::plain::gather_plain_utf8;
         pub use crate::decoder::rle_bitpack::IdBlock;
         pub use crate::decoder::rle_bitpack::append_dense_dict_ids;
-        pub use crate::decoder::rle_bitpack::check_dict_id;
         pub use crate::decoder::rle_bitpack::decode_def_levels_1;
         pub use crate::decoder::rle_bitpack::decode_dict_ids;
         pub use crate::decoder::rle_bitpack::decode_rle_bool_values;
@@ -155,18 +150,15 @@ pub mod test_utils {
     pub mod sink {
         pub use crate::decoder::sink::BufferedSink;
         pub use crate::decoder::sink::DecimalSink;
-        pub use crate::decoder::sink::FixedLe;
         pub use crate::decoder::sink::TypedSink;
     }
 
     pub mod thrift_scan {
         pub use crate::decoder::thrift_scan::FastPageError;
         pub use crate::decoder::thrift_scan::FastPageScanner;
-        pub use crate::decoder::thrift_scan::RawPage;
         pub use crate::decoder::thrift_scan::RawPageKind;
         pub use crate::decoder::thrift_scan::crc32_ieee;
         pub use crate::decoder::thrift_scan::decompress_raw_page;
-        pub use crate::decoder::thrift_scan::parse_raw_data_page;
         pub use crate::decoder::thrift_scan::read_snappy_len;
         pub use crate::decoder::thrift_scan::read_thrift_field_header;
         pub use crate::decoder::thrift_scan::read_thrift_i32;

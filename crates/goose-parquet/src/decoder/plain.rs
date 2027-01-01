@@ -43,7 +43,7 @@ use crate::schema::int96_bytes_to_micros;
 use crate::schema::micros_vector;
 use crate::schema::uuid_text;
 
-pub struct ParsedDataPage<'a> {
+pub(crate) struct ParsedDataPage<'a> {
     pub page_rows: usize,
     pub non_null_count: usize,
     pub valid_bm: Option<Bitmap>,
@@ -563,7 +563,7 @@ pub fn expand_plain_with_nulls(
     }
 }
 
-pub fn attach_nulls_if_any(vec: Vector, nulls: Option<Bitmap>) -> Vector {
+pub(crate) fn attach_nulls_if_any(vec: Vector, nulls: Option<Bitmap>) -> Vector {
     match (vec, nulls) {
         (Vector::Flat(flat), Some(nb)) => Vector::Flat(flat.with_validity(Some(nb))),
         (vec, _) => vec,

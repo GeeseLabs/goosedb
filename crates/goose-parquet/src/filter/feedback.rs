@@ -119,7 +119,7 @@ impl AtomicMorselSurvival {
 }
 
 #[derive(Debug, Default)]
-pub struct ColumnFilterFeedback {
+struct ColumnFilterFeedback {
     sample: parking_lot::Mutex<FilterSample>,
     throttled: AtomicBool,
     calls: AtomicU64,

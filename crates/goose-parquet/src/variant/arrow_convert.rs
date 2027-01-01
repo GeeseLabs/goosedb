@@ -114,15 +114,10 @@ pub fn ipc_array_to_vector(arr: &ArrayRef, dt: &DataType) -> exn::Result<Vector,
     arrow_array_to_vector(arr, dt, *dt == DataType::Variant, None)
 }
 
-fn arrow_array_to_vector(
-    arr: &ArrayRef,
-    dt: &DataType,
-    parse_json_strings: bool,
-    uuid: Option<&LogicalLayout>,
-) -> exn::Result<Vector, IoError> {
+fn arrow_primitive_to_vector(arr: &ArrayRef, dt: &DataType) -> exn::Result<Vector, IoError> {
     let len = arr.len();
+    let nulls = arrow_nulls_to_bitmap(arr.as_ref());
     match dt {
-        DataType::Variant => arrow_array_to_variant(arr.as_ref(), parse_json_strings, uuid),
         DataType::Boolean => {
             let b = arr
                 .as_boolean_opt()
@@ -133,7 +128,7 @@ fn arrow_array_to_vector(
             }
             Ok(Vector::Flat(FlatVector::Boolean {
                 values: vals.freeze(),
-                nulls: arrow_nulls_to_bitmap(arr.as_ref()),
+                nulls,
             }))
         }
         DataType::Int8 => {
@@ -142,7 +137,7 @@ fn arrow_array_to_vector(
                 .ok_or_else(|| IoError::data_corruption("Unexpected Arrow integer type"))?;
             Ok(Vector::Flat(FlatVector::Int8 {
                 values: AlignedBuffer::from_slice(source.values()),
-                nulls: arrow_nulls_to_bitmap(arr.as_ref()),
+                nulls,
             }))
         }
         DataType::Int16 => {
@@ -151,7 +146,7 @@ fn arrow_array_to_vector(
                 .ok_or_else(|| IoError::data_corruption("Unexpected Arrow integer type"))?;
             Ok(Vector::Flat(FlatVector::Int16 {
                 values: AlignedBuffer::from_slice(source.values()),
-                nulls: arrow_nulls_to_bitmap(arr.as_ref()),
+                nulls,
             }))
         }
         DataType::UInt8 => {
@@ -160,7 +155,7 @@ fn arrow_array_to_vector(
                 .ok_or_else(|| IoError::data_corruption("Unexpected Arrow integer type"))?;
             Ok(Vector::Flat(FlatVector::UInt8 {
                 values: AlignedBuffer::from_slice(source.values()),
-                nulls: arrow_nulls_to_bitmap(arr.as_ref()),
+                nulls,
             }))
         }
         DataType::UInt16 => {
@@ -169,7 +164,7 @@ fn arrow_array_to_vector(
                 .ok_or_else(|| IoError::data_corruption("Unexpected Arrow integer type"))?;
             Ok(Vector::Flat(FlatVector::UInt16 {
                 values: AlignedBuffer::from_slice(source.values()),
-                nulls: arrow_nulls_to_bitmap(arr.as_ref()),
+                nulls,
             }))
         }
         DataType::UInt32 => {
@@ -178,7 +173,7 @@ fn arrow_array_to_vector(
                 .ok_or_else(|| IoError::data_corruption("Unexpected Arrow integer type"))?;
             Ok(Vector::Flat(FlatVector::UInt32 {
                 values: AlignedBuffer::from_slice(source.values()),
-                nulls: arrow_nulls_to_bitmap(arr.as_ref()),
+                nulls,
             }))
         }
         DataType::UInt64 => {
@@ -187,26 +182,8 @@ fn arrow_array_to_vector(
                 .ok_or_else(|| IoError::data_corruption("Unexpected Arrow integer type"))?;
             Ok(Vector::Flat(FlatVector::UInt64 {
                 values: AlignedBuffer::from_slice(source.values()),
-                nulls: arrow_nulls_to_bitmap(arr.as_ref()),
+                nulls,
             }))
-        }
-        DataType::Binary => {
-            let mut out = BinaryViewBuilder::with_capacity(arr.len());
-            for row in 0..arr.len() {
-                if arr.is_null(row) {
-                    out.append_null();
-                    continue;
-                }
-                let value = match arr.data_type() {
-                    ArrowDataType::BinaryView => arr.as_binary_view().value(row),
-                    ArrowDataType::Binary => arr.as_binary::<i32>().value(row),
-                    ArrowDataType::LargeBinary => arr.as_binary::<i64>().value(row),
-                    ArrowDataType::FixedSizeBinary(_) => arr.as_fixed_size_binary().value(row),
-                    _ => exn::bail!(IoError::data_corruption("Expected Arrow binary column")),
-                };
-                out.try_append(value).map_err(crate::from_vector)?;
-            }
-            Ok(Vector::Flat(out.finish()))
         }
         DataType::Int32 => {
             let values = match arr.data_type() {
@@ -243,10 +220,7 @@ fn arrow_array_to_vector(
                     ))));
                 }
             };
-            Ok(Vector::Flat(FlatVector::Int32 {
-                values,
-                nulls: arrow_nulls_to_bitmap(arr.as_ref()),
-            }))
+            Ok(Vector::Flat(FlatVector::Int32 { values, nulls }))
         }
         DataType::Int64 => {
             let mut out = MutableBuffer::<i64>::with_capacity(len);
@@ -262,7 +236,7 @@ fn arrow_array_to_vector(
             }
             Ok(Vector::Flat(FlatVector::Int64 {
                 values: out.freeze(),
-                nulls: arrow_nulls_to_bitmap(arr.as_ref()),
+                nulls,
             }))
         }
         DataType::Float32 => {
@@ -282,7 +256,7 @@ fn arrow_array_to_vector(
             }
             Ok(Vector::Flat(FlatVector::Float32 {
                 values: out.freeze(),
-                nulls: arrow_nulls_to_bitmap(arr.as_ref()),
+                nulls,
             }))
         }
         DataType::Float64 => {
@@ -294,9 +268,20 @@ fn arrow_array_to_vector(
             })?;
             Ok(Vector::Flat(FlatVector::Float64 {
                 values: AlignedBuffer::from_slice(a.values()),
-                nulls: arrow_nulls_to_bitmap(arr.as_ref()),
+                nulls,
             }))
         }
+        _ => unreachable!("non-primitive dispatched to arrow_primitive_to_vector"),
+    }
+}
+
+fn arrow_temporal_or_decimal_to_vector(
+    arr: &ArrayRef,
+    dt: &DataType,
+) -> exn::Result<Vector, IoError> {
+    let len = arr.len();
+    let nulls = arrow_nulls_to_bitmap(arr.as_ref());
+    match dt {
         DataType::Date32 => {
             let a = arr.as_primitive_opt::<Date32Type>().ok_or_else(|| {
                 IoError::data_corruption(format!(
@@ -306,7 +291,7 @@ fn arrow_array_to_vector(
             })?;
             Ok(Vector::Flat(FlatVector::Date32 {
                 values: AlignedBuffer::from_slice(a.values()),
-                nulls: arrow_nulls_to_bitmap(arr.as_ref()),
+                nulls,
             }))
         }
         DataType::TimestampMicros => {
@@ -320,7 +305,7 @@ fn arrow_array_to_vector(
             }
             Ok(Vector::Flat(FlatVector::TimestampMicros {
                 values: out.freeze(),
-                nulls: arrow_nulls_to_bitmap(arr.as_ref()),
+                nulls,
             }))
         }
         DataType::Decimal(p, s) => {
@@ -351,15 +336,43 @@ fn arrow_array_to_vector(
                 values: out.freeze(),
                 precision: *p,
                 scale: *s,
-                nulls: arrow_nulls_to_bitmap(arr.as_ref()),
+                nulls,
             }))
+        }
+        _ => unreachable!("non-temporal/decimal dispatched to arrow_temporal_or_decimal_to_vector"),
+    }
+}
+
+fn arrow_bytes_to_vector(
+    arr: &ArrayRef,
+    dt: &DataType,
+    uuid: Option<&LogicalLayout>,
+) -> exn::Result<Vector, IoError> {
+    let len = arr.len();
+    match dt {
+        DataType::Binary => {
+            let mut out = BinaryViewBuilder::with_capacity(len);
+            for row in 0..len {
+                if arr.is_null(row) {
+                    out.append_null();
+                    continue;
+                }
+                let value = match arr.data_type() {
+                    ArrowDataType::BinaryView => arr.as_binary_view().value(row),
+                    ArrowDataType::Binary => arr.as_binary::<i32>().value(row),
+                    ArrowDataType::LargeBinary => arr.as_binary::<i64>().value(row),
+                    ArrowDataType::FixedSizeBinary(_) => arr.as_fixed_size_binary().value(row),
+                    _ => exn::bail!(IoError::data_corruption("Expected Arrow binary column")),
+                };
+                out.try_append(value).map_err(crate::from_vector)?;
+            }
+            Ok(Vector::Flat(out.finish()))
         }
         DataType::Utf8 => {
             let mut b = StringViewBuilder::with_capacity(len);
             match arr.data_type() {
                 ArrowDataType::Utf8View => {
-                    let a = arr.as_string_view();
-                    for value in a.iter() {
+                    for value in arr.as_string_view().iter() {
                         if let Some(v) = value {
                             b.try_append_str(v).map_err(crate::from_vector)?;
                         } else {
@@ -407,20 +420,38 @@ fn arrow_array_to_vector(
             }
             Ok(Vector::Flat(b.finish()))
         }
-        DataType::Null => Ok(Vector::new_null(DataType::Null, len)),
+        _ => unreachable!("non-bytes dispatched to arrow_bytes_to_vector"),
+    }
+}
+
+fn arrow_array_to_vector(
+    arr: &ArrayRef,
+    dt: &DataType,
+    parse_json_strings: bool,
+    uuid: Option<&LogicalLayout>,
+) -> exn::Result<Vector, IoError> {
+    match dt {
+        DataType::Variant => arrow_array_to_variant(arr.as_ref(), parse_json_strings, uuid),
+        DataType::Null => Ok(Vector::new_null(DataType::Null, arr.len())),
+        DataType::Boolean
+        | DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Float32
+        | DataType::Float64 => arrow_primitive_to_vector(arr, dt),
+        DataType::Date32 | DataType::TimestampMicros | DataType::Decimal(_, _) => {
+            arrow_temporal_or_decimal_to_vector(arr, dt)
+        }
+        DataType::Binary | DataType::Utf8 => arrow_bytes_to_vector(arr, dt, uuid),
         _ => exn::bail!(IoError::data_corruption(format!(
             "Unsupported Parquet target DataType: {dt:?}"
         ))),
     }
-}
-
-/// Converts any Arrow array (including nested `StructArray`, `ListArray`, `LargeListArray`,
-/// `FixedSizeListArray`, `MapArray`, and JSON strings) directly into `FlatVector::Variant`.
-pub fn arrow_array_to_variant_vector(
-    arr: &dyn Array,
-    parse_json_strings: bool,
-) -> exn::Result<Vector, IoError> {
-    arrow_array_to_variant(arr, parse_json_strings, None)
 }
 
 fn arrow_array_to_variant(
@@ -614,23 +645,14 @@ pub(crate) fn encode_arrow_row(
     encode_selected_row(arr, row, vb, uuid, None)
 }
 
-fn encode_selected_row(
+fn encode_primitive_or_temporal_row(
     arr: &dyn Array,
     row: usize,
     vb: &mut VariantBuilder,
-    uuid: Option<&LogicalLayout>,
-    layout: Option<&Layout>,
 ) -> exn::Result<(), IoError> {
-    if arr.is_null(row) {
-        vb.add_json_null();
-        return Ok(());
-    }
     match arr.data_type() {
         ArrowDataType::Null => vb.add_json_null(),
-        ArrowDataType::Boolean => {
-            let a = arr.as_boolean();
-            vb.add_bool(a.value(row));
-        }
+        ArrowDataType::Boolean => vb.add_bool(arr.as_boolean().value(row)),
         ArrowDataType::Int8 => vb.add_i64(i64::from(arr.as_primitive::<Int8Type>().value(row))),
         ArrowDataType::Int16 => vb.add_i64(i64::from(arr.as_primitive::<Int16Type>().value(row))),
         ArrowDataType::Int32 => vb.add_i64(i64::from(arr.as_primitive::<Int32Type>().value(row))),
@@ -658,6 +680,18 @@ fn encode_selected_row(
         ArrowDataType::Time32(_) | ArrowDataType::Time64(_) => {
             vb.add_i64(arrow_time_micros(arr, row)?)
         }
+        _ => unreachable!("non-primitive dispatched to encode_primitive_or_temporal_row"),
+    }
+    Ok(())
+}
+
+fn encode_bytes_row(
+    arr: &dyn Array,
+    row: usize,
+    vb: &mut VariantBuilder,
+    uuid: Option<&LogicalLayout>,
+) -> exn::Result<(), IoError> {
+    match arr.data_type() {
         ArrowDataType::Utf8View => vb
             .add_string(arr.as_string_view().value(row))
             .map_err(IoError::from)?,
@@ -691,137 +725,186 @@ fn encode_selected_row(
         ArrowDataType::FixedSizeBinary(_) => vb
             .add_binary(arr.as_fixed_size_binary().value(row))
             .map_err(IoError::from)?,
-        ArrowDataType::Struct(fields) => {
-            let sa = arr
-                .as_struct_opt()
-                .ok_or_else(|| IoError::data_corruption("Expected Arrow StructArray"))?;
-            if matches!(uuid, Some(LogicalLayout::Variant(_))) {
-                return binary_variant::decode_row(sa, row, vb, uuid);
+        _ => unreachable!("non-bytes dispatched to encode_bytes_row"),
+    }
+    Ok(())
+}
+
+fn encode_struct_row(
+    arr: &dyn Array,
+    fields: &arrow_schema::Fields,
+    row: usize,
+    vb: &mut VariantBuilder,
+    uuid: Option<&LogicalLayout>,
+    layout: Option<&Layout>,
+) -> exn::Result<(), IoError> {
+    let sa = arr
+        .as_struct_opt()
+        .ok_or_else(|| IoError::data_corruption("Expected Arrow StructArray"))?;
+    if matches!(uuid, Some(LogicalLayout::Variant(_))) {
+        return binary_variant::decode_row(sa, row, vb, uuid);
+    }
+    vb.begin_object();
+    if let Some(Layout::Struct(children)) = layout {
+        for (name, choice) in children {
+            vb.add_string(name).map_err(IoError::from)?;
+            match choice {
+                Child::Present(index, nested) => encode_selected_row(
+                    sa.column(*index).as_ref(),
+                    row,
+                    vb,
+                    LogicalLayout::child(uuid, *index),
+                    Some(nested),
+                )?,
+                Child::Missing(value) => vb.add_value(value.as_ref()).map_err(IoError::from)?,
             }
-            vb.begin_object();
-            if let Some(Layout::Struct(children)) = layout {
-                for (name, choice) in children {
-                    vb.add_string(name).map_err(IoError::from)?;
-                    match choice {
-                        Child::Present(index, nested) => encode_selected_row(
-                            sa.column(*index).as_ref(),
-                            row,
-                            vb,
-                            LogicalLayout::child(uuid, *index),
-                            Some(nested),
-                        )?,
-                        Child::Missing(value) => {
-                            vb.add_value(value.as_ref()).map_err(IoError::from)?
-                        }
-                    }
-                }
-            } else {
-                for (index, (field, col)) in fields.iter().zip(sa.columns()).enumerate() {
-                    vb.add_string(field.name()).map_err(IoError::from)?;
-                    encode_arrow_row(col.as_ref(), row, vb, LogicalLayout::child(uuid, index))?;
-                }
-            }
-            vb.end_object().map_err(IoError::from)?;
         }
+    } else {
+        for (index, (field, col)) in fields.iter().zip(sa.columns()).enumerate() {
+            vb.add_string(field.name()).map_err(IoError::from)?;
+            encode_arrow_row(col.as_ref(), row, vb, LogicalLayout::child(uuid, index))?;
+        }
+    }
+    vb.end_object().map_err(IoError::from)?;
+    Ok(())
+}
+
+fn encode_list_range(
+    values: &dyn Array,
+    range: std::ops::Range<usize>,
+    vb: &mut VariantBuilder,
+    uuid: Option<&LogicalLayout>,
+    layout: Option<&Layout>,
+) -> exn::Result<(), IoError> {
+    let child_uuid = LogicalLayout::child(uuid, 0);
+    let elem_layout = layout.and_then(Layout::element);
+    vb.begin_array();
+    for i in range {
+        encode_selected_row(values, i, vb, child_uuid, elem_layout)?;
+    }
+    vb.end_array().map_err(IoError::from)?;
+    Ok(())
+}
+
+fn encode_map_row(
+    arr: &dyn Array,
+    row: usize,
+    vb: &mut VariantBuilder,
+    uuid: Option<&LogicalLayout>,
+    layout: Option<&Layout>,
+) -> exn::Result<(), IoError> {
+    let ma = arr
+        .as_map_opt()
+        .ok_or_else(|| IoError::data_corruption("Expected Arrow MapArray"))?;
+    let keys = ma.keys();
+    let vals = ma.values();
+    let offsets = ma.value_offsets();
+    let start = offsets[row] as usize;
+    let end = offsets[row + 1] as usize;
+    let entries = LogicalLayout::child(uuid, 0);
+    let key_uuid = LogicalLayout::child(entries, 0);
+    let value_uuid = LogicalLayout::child(entries, 1);
+    vb.begin_object();
+    let mut key_scratch = EvalScratchGuard::default();
+    for i in start..end {
+        let key_str = arrow_map_key_to_string(keys.as_ref(), i, key_uuid, &mut key_scratch)?;
+        vb.add_string(&key_str).map_err(IoError::from)?;
+        drop(key_str);
+        key_scratch.try_resize(0).map_err(crate::from_vector)?;
+        encode_selected_row(
+            vals.as_ref(),
+            i,
+            vb,
+            value_uuid,
+            layout.and_then(Layout::element),
+        )?;
+    }
+    vb.end_object().map_err(IoError::from)?;
+    Ok(())
+}
+
+fn encode_selected_row(
+    arr: &dyn Array,
+    row: usize,
+    vb: &mut VariantBuilder,
+    uuid: Option<&LogicalLayout>,
+    layout: Option<&Layout>,
+) -> exn::Result<(), IoError> {
+    if arr.is_null(row) {
+        vb.add_json_null();
+        return Ok(());
+    }
+    match arr.data_type() {
+        ArrowDataType::Null
+        | ArrowDataType::Boolean
+        | ArrowDataType::Int8
+        | ArrowDataType::Int16
+        | ArrowDataType::Int32
+        | ArrowDataType::Int64
+        | ArrowDataType::UInt8
+        | ArrowDataType::UInt16
+        | ArrowDataType::UInt32
+        | ArrowDataType::UInt64
+        | ArrowDataType::Float16
+        | ArrowDataType::Float32
+        | ArrowDataType::Float64
+        | ArrowDataType::Decimal128(_, _)
+        | ArrowDataType::Date32
+        | ArrowDataType::Timestamp(_, _)
+        | ArrowDataType::Time32(_)
+        | ArrowDataType::Time64(_) => encode_primitive_or_temporal_row(arr, row, vb),
+        ArrowDataType::Utf8View
+        | ArrowDataType::BinaryView
+        | ArrowDataType::Utf8
+        | ArrowDataType::LargeUtf8
+        | ArrowDataType::Binary
+        | ArrowDataType::LargeBinary
+        | ArrowDataType::FixedSizeBinary(_) => encode_bytes_row(arr, row, vb, uuid),
+        ArrowDataType::Struct(fields) => encode_struct_row(arr, fields, row, vb, uuid, layout),
         ArrowDataType::List(_) => {
             let la = arr
                 .as_list_opt::<i32>()
                 .ok_or_else(|| IoError::data_corruption("Expected Arrow ListArray"))?;
-            let values = la.values();
             let offsets = la.value_offsets();
-            let start = offsets[row] as usize;
-            let end = offsets[row + 1] as usize;
-            let uuid = LogicalLayout::child(uuid, 0);
-            vb.begin_array();
-            for i in start..end {
-                encode_selected_row(
-                    values.as_ref(),
-                    i,
-                    vb,
-                    uuid,
-                    layout.and_then(Layout::element),
-                )?;
-            }
-            vb.end_array().map_err(IoError::from)?;
+            encode_list_range(
+                la.values().as_ref(),
+                offsets[row] as usize..offsets[row + 1] as usize,
+                vb,
+                uuid,
+                layout,
+            )
         }
         ArrowDataType::LargeList(_) => {
             let la = arr
                 .as_list_opt::<i64>()
                 .ok_or_else(|| IoError::data_corruption("Expected Arrow LargeListArray"))?;
-            let values = la.values();
             let offsets = la.value_offsets();
-            let start = offsets[row] as usize;
-            let end = offsets[row + 1] as usize;
-            let uuid = LogicalLayout::child(uuid, 0);
-            vb.begin_array();
-            for i in start..end {
-                encode_selected_row(
-                    values.as_ref(),
-                    i,
-                    vb,
-                    uuid,
-                    layout.and_then(Layout::element),
-                )?;
-            }
-            vb.end_array().map_err(IoError::from)?;
+            encode_list_range(
+                la.values().as_ref(),
+                offsets[row] as usize..offsets[row + 1] as usize,
+                vb,
+                uuid,
+                layout,
+            )
         }
         ArrowDataType::FixedSizeList(_, size) => {
             let la = arr
                 .as_fixed_size_list_opt()
                 .ok_or_else(|| IoError::data_corruption("Expected Arrow FixedSizeListArray"))?;
-            let values = la.values();
             let start = la.value_offset_at(row);
-            let end = start + (*size as usize);
-            let uuid = LogicalLayout::child(uuid, 0);
-            vb.begin_array();
-            for i in start..end {
-                encode_selected_row(
-                    values.as_ref(),
-                    i,
-                    vb,
-                    uuid,
-                    layout.and_then(Layout::element),
-                )?;
-            }
-            vb.end_array().map_err(IoError::from)?;
+            encode_list_range(
+                la.values().as_ref(),
+                start..start + (*size as usize),
+                vb,
+                uuid,
+                layout,
+            )
         }
-        ArrowDataType::Map(_, _) => {
-            let ma = arr
-                .as_map_opt()
-                .ok_or_else(|| IoError::data_corruption("Expected Arrow MapArray"))?;
-            let keys = ma.keys();
-            let vals = ma.values();
-            let offsets = ma.value_offsets();
-            let start = offsets[row] as usize;
-            let end = offsets[row + 1] as usize;
-            let entries = LogicalLayout::child(uuid, 0);
-            let key_uuid = LogicalLayout::child(entries, 0);
-            let value_uuid = LogicalLayout::child(entries, 1);
-            vb.begin_object();
-            let mut key_scratch = EvalScratchGuard::default();
-            for i in start..end {
-                let key_str =
-                    arrow_map_key_to_string(keys.as_ref(), i, key_uuid, &mut key_scratch)?;
-                vb.add_string(&key_str).map_err(IoError::from)?;
-                drop(key_str);
-                key_scratch.try_resize(0).map_err(crate::from_vector)?;
-                encode_selected_row(
-                    vals.as_ref(),
-                    i,
-                    vb,
-                    value_uuid,
-                    layout.and_then(Layout::element),
-                )?;
-            }
-            vb.end_object().map_err(IoError::from)?;
-        }
-        other => {
-            return Err(exn::Exn::new(IoError::data_corruption(format!(
-                "Unsupported Arrow type in nested Parquet Variant decoding: {other:?}"
-            ))));
-        }
+        ArrowDataType::Map(_, _) => encode_map_row(arr, row, vb, uuid, layout),
+        other => Err(exn::Exn::new(IoError::data_corruption(format!(
+            "Unsupported Arrow type in nested Parquet Variant decoding: {other:?}"
+        )))),
     }
-    Ok(())
 }
 
 /// Bare lowercase hex, the text of binary values in Variant JSON. Nested column writes decode a

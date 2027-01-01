@@ -36,8 +36,10 @@ use crate::decoder::thrift_scan::FastPageError;
 use crate::decoder::thrift_scan::FastPageScanner;
 use crate::decoder::thrift_scan::RawPage;
 use crate::decoder::thrift_scan::RawPageKind;
+use crate::decoder::thrift_scan::decompress_raw_page;
 use crate::decoder::thrift_scan::parse_raw_data_page;
 
+#[derive(Clone, Copy)]
 pub enum DictBytes<'a> {
     Chunk(&'a [u8]),
     Scratch(usize),
@@ -220,6 +222,29 @@ impl<'a> DataPageWindow<'a> {
             ov_end: self.ov_end,
             active,
         }
+    }
+
+    /// Decompresses this page into `page_buf` (or borrows uncompressed chunk bytes directly) and
+    /// slices its repetition/definition levels into a [`ParsedDataPage`].
+    pub(crate) fn decompress_and_parse<'b>(
+        &self,
+        compression: Compression,
+        max_def: i16,
+        page_buf: &'b mut Vec<u8>,
+    ) -> exn::Result<(&'b [u8], Option<ParsedDataPage<'b>>), IoError>
+    where
+        'a: 'b,
+    {
+        let page_bytes = decompress_raw_page(
+            compression,
+            self.raw.compressed,
+            self.raw.uncompressed_size,
+            self.is_comp,
+            self.v2_prefix,
+            page_buf,
+        )?;
+        let parsed = self.parse(page_bytes, max_def)?;
+        Ok((page_bytes, parsed))
     }
 
     pub(crate) fn parse<'b>(
@@ -471,7 +496,7 @@ pub(crate) fn check_plain_fixed_len(
     Ok(())
 }
 
-pub fn decode_plain_or_rle_page(
+pub(crate) fn decode_plain_or_rle_page(
     parsed: &ParsedDataPage<'_>,
     dt: &DataType,
     col_meta: &ColumnChunkMetaData,

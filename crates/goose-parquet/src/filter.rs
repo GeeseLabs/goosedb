@@ -26,7 +26,6 @@ pub mod test_utils {
 use std::collections::HashMap;
 
 pub use feedback::AdaptiveFilterFeedback;
-pub use feedback::ColumnFilterFeedback;
 pub use feedback::sparse_meets_savings_threshold;
 use goose_function::predicate::EarlyPredicate;
 use goose_function::predicate::sparse_keys_exclude_scalars;
