@@ -38,7 +38,7 @@ use crate::iceberg::encode_compaction_outcome_json;
 use crate::sink::DriverSinkOutcome;
 use crate::sink::DriverSinkWriter;
 use crate::sink::SinkConfig;
-use crate::sink::cleanup_aborted_remote_sink;
+use crate::sink::cleanup_aborted_remote_sink_in;
 use crate::sink::commit_sink;
 use crate::sink::decode_driver_outcomes_json;
 use crate::sink::encode_driver_outcomes_json;
@@ -153,8 +153,8 @@ impl IoStorageProvider {
         match (&self.host, &self.io) {
             (Some(host), Some(io)) => (Arc::clone(host), Arc::clone(io)),
             (Some(host), None) => (Arc::clone(host), crate::IoGlobalContext::of(host)),
-            (None, Some(io)) => (crate::object_store::ambient_host(), Arc::clone(io)),
-            (None, None) => crate::object_store::ambient_host_and_io(),
+            (None, Some(io)) => (Arc::clone(io.host()), Arc::clone(io)),
+            (None, None) => crate::object_store::default_host_and_io(),
         }
     }
 
@@ -182,6 +182,8 @@ impl IoStorageProvider {
         schema: &Schema,
         outcomes: Vec<DriverSinkOutcome>,
     ) -> exn::Result<SinkCommitInfo, IoError> {
+        let (host, _) = self.resolved_host_and_io();
+        let _host_guard = host.enter();
         let summary = match &self.committer {
             Some(committer) => committer.commit(config, schema, outcomes)?,
             None => commit_sink(config, schema, outcomes)?,
@@ -339,13 +341,17 @@ impl SinkRuntime for IoStorageProvider {
     }
 
     fn prepare_remote_sink(&self, spec: &SinkSpec, schema: &Schema) -> exn::Result<(), IoError> {
+        let (host, _) = self.resolved_host_and_io();
+        let _host_guard = host.enter();
         let cfg = self.sink_config(spec);
         prepare_remote_sink(&cfg, schema)
     }
 
     fn cleanup_aborted_remote_sink(&self, spec: &SinkSpec, run_id: &str) {
+        let (host, io) = self.resolved_host_and_io();
+        let lh = crate::LakehouseGlobalContext::of(&host);
         let cfg = self.sink_config(spec);
-        cleanup_aborted_remote_sink(&cfg, run_id);
+        cleanup_aborted_remote_sink_in(&host, &io, &lh, &cfg, run_id);
     }
 
     fn cleanup_worker_remote_staging(
@@ -365,6 +371,8 @@ impl SinkRuntime for IoStorageProvider {
         worker_id: usize,
         driver_id: usize,
     ) -> exn::Result<Box<dyn SinkDriverWriter>, IoError> {
+        let (host, _) = self.resolved_host_and_io();
+        let _host_guard = host.enter();
         let cfg = self.sink_config(spec);
         let writer = DriverSinkWriter::new(cfg, schema.clone(), staging_dir, worker_id, driver_id)?;
         Ok(Box::new(writer))
@@ -476,7 +484,7 @@ fn shared_provider_for_host(
 }
 
 fn shared_provider() -> Arc<IoStorageProvider> {
-    let (host, io) = crate::object_store::ambient_host_and_io();
+    let (host, io) = crate::object_store::default_host_and_io();
     shared_provider_for_host(host, io)
 }
 
@@ -537,7 +545,7 @@ pub fn io_storage_provider_with_policy(
     remote_spill_uri: Option<String>,
     policy: crate::LocationPolicy,
 ) -> Arc<dyn WorkerStorageProvider> {
-    let (host, io) = crate::object_store::ambient_host_and_io();
+    let (host, io) = crate::object_store::default_host_and_io();
     io_storage_provider_with_policy_for_host(host, io, spill_dir, remote_spill_uri, policy)
 }
 

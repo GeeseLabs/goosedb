@@ -61,7 +61,7 @@ pub struct OpenDalShuffleStore {
 
 impl OpenDalShuffleStore {
     pub fn open(shuffle_uri: &str, credentials: StorageCredentials) -> exn::Result<Self, IoError> {
-        let (host, io) = crate::object_store::ambient_host_and_io();
+        let (host, io) = crate::object_store::default_host_and_io();
         Self::open_for_host(host, io, shuffle_uri, credentials)
     }
 

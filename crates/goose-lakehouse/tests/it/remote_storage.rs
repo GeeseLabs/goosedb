@@ -765,6 +765,8 @@ async fn assert_remote_publish_retention(check: PublishCheck) {
     let staged_path = dir.path().join("rows.parquet");
     goose_io::write_parquet_file(&staged_path, &schema, std::slice::from_ref(&batch), 10).unwrap();
     let (result, worker_key) = tokio::task::spawn_blocking(move || {
+        let host = goose_ir::GlobalContext::builder_from_host().build();
+        let _host_guard = host.enter();
         let location = format!("s3://{BUCKET}/lost-response");
         let run_id = goose_io::new_run_id();
         let config = SinkConfig {
@@ -1245,6 +1247,8 @@ async fn goose_stage_workers_read_each_footer_once() {
     )])));
     let (addr, shutdown, handle) = mock_s3::start(Arc::clone(&state), BUCKET, None).await;
     tokio::task::spawn_blocking(move || {
+        let host = goose_ir::GlobalContext::builder_from_host().build();
+        let _host_guard = host.enter();
         let credentials = s3_creds(addr);
         let source = GooseTableSource::open_location(
             "t",

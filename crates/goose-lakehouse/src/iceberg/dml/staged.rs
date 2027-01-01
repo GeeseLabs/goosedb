@@ -881,7 +881,9 @@ pub(crate) fn ingest_staged_file(
                 let st = Arc::clone(store);
                 let dst = uri.clone();
                 guard.track_remote_uri(uri.clone());
-                crate::run_io(async move { st.write_all(&dst, bytes).await })?;
+                crate::object_store::run_io_on(&store.host, async move {
+                    st.write_all(&dst, bytes).await
+                })?;
                 (uri, stats, len)
             }
         }

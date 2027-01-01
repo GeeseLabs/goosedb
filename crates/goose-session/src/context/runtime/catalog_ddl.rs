@@ -153,13 +153,12 @@ impl SessionContext {
         let (mount, schema) = self.schema_target(name)?;
         let label = format!("{}.{schema}", mount.alias);
         let levels = vec![schema.to_owned()];
-        let created =
-            match self.schema_store(mount)? {
-                Store::Cas(catalog) => catalog.create_namespace(&levels, BTreeMap::new()).map(drop),
-                Store::Rest(client) => goose_io::run_io(async move {
-                    client.create_namespace(&levels, &BTreeMap::new()).await
-                }),
-            };
+        let created = match self.schema_store(mount)? {
+            Store::Cas(catalog) => catalog.create_namespace(&levels, BTreeMap::new()).map(drop),
+            Store::Rest(client) => goose_io::run_io_on(self.global_context(), async move {
+                client.create_namespace(&levels, &BTreeMap::new()).await
+            }),
+        };
         match created {
             Ok(()) => {
                 self.clear_adhoc_sources();
@@ -183,8 +182,9 @@ impl SessionContext {
     pub fn schema_objects(&self, name: &[String]) -> exn::Result<Vec<String>, DataFrameError> {
         let _context = self.enter_context();
         let (mount, schema) = self.schema_target(name)?;
-        let contents = Self::schema_contents(&self.schema_store(mount)?, schema)
-            .map_err(DataFrameError::from_io)?;
+        let contents =
+            Self::schema_contents(self.global_context(), &self.schema_store(mount)?, schema)
+                .map_err(DataFrameError::from_io)?;
         Ok(contents
             .into_iter()
             .flat_map(|contents| contents.tables.into_iter().chain(contents.views))
@@ -195,6 +195,7 @@ impl SessionContext {
     }
 
     fn schema_contents(
+        host: &std::sync::Arc<goose_ir::GlobalContext>,
         store: &Store,
         schema: &str,
     ) -> exn::Result<Option<SchemaContents>, IoError> {
@@ -221,11 +222,12 @@ impl SessionContext {
                     found.into_iter().map(|id| id.name).collect()
                 };
                 let (tables, ns) = (client.clone(), schema.to_owned());
-                let tables = match goose_io::run_io(async move { tables.list_tables(&ns).await }) {
-                    Ok(found) => names(found),
-                    Err(error) if error.code == ErrorCode::TableNotFound => return Ok(None),
-                    Err(error) => return Err(error),
-                };
+                let tables =
+                    match goose_io::run_io_on(host, async move { tables.list_tables(&ns).await }) {
+                        Ok(found) => names(found),
+                        Err(error) if error.code == ErrorCode::TableNotFound => return Ok(None),
+                        Err(error) => return Err(error),
+                    };
                 let optional = |error: exn::Exn<IoError>| {
                     if optional_endpoint(&error) {
                         Ok(Vec::new())
@@ -237,15 +239,18 @@ impl SessionContext {
                 let views = if client.is_s3_tables() {
                     Vec::new()
                 } else {
-                    goose_io::run_io(async move { views.list_views(&ns).await })
+                    goose_io::run_io_on(host, async move { views.list_views(&ns).await })
                         .map(names)
                         .or_else(optional)?
                 };
                 let (children, ns) = (client.clone(), schema.to_owned());
                 // A catalog without nesting may answer with every namespace, or reject this.
                 let children =
-                    goose_io::run_io(async move { children.list_child_namespaces(&ns).await })
-                        .unwrap_or_default();
+                    goose_io::run_io_on(
+                        host,
+                        async move { children.list_child_namespaces(&ns).await },
+                    )
+                    .unwrap_or_default();
                 let children = children
                     .iter()
                     .filter(|child| child.len() > 1 && child[0] == schema)
@@ -274,7 +279,8 @@ impl SessionContext {
             Err(DataFrameError::table_not_found(format!("Schema '{label}' not found")).into())
         };
         let store = self.schema_store(mount)?;
-        let contents = Self::schema_contents(&store, schema).map_err(DataFrameError::from_io)?;
+        let contents = Self::schema_contents(self.global_context(), &store, schema)
+            .map_err(DataFrameError::from_io)?;
         let Some(contents) = contents else {
             return missing();
         };
@@ -367,14 +373,16 @@ impl SessionContext {
                 namespace: levels.clone(),
                 name: view.clone(),
             };
-            if let Some((metadata, tag)) = store.load(&id)? {
+            if let Some((metadata, tag)) = store.load(self.global_context(), &id)? {
                 let owner = metadata.properties.get(MANAGED_BY).map(String::as_str);
                 self.check_owner(&format!("{label}.{view}"), owner)?;
                 views.push((id, tag));
             }
         }
         for (id, tag) in views {
-            store.clone().remove(id, tag, &self.write_origin)?;
+            store
+                .clone()
+                .remove(self.global_context(), id, tag, &self.write_origin)?;
         }
         for (table, location, is_iceberg) in tables {
             match store {
@@ -406,7 +414,9 @@ impl SessionContext {
             Store::Cas(catalog) => catalog.drop_namespace(&levels),
             Store::Rest(client) => {
                 let (client, schema) = (client.clone(), schema.to_owned());
-                goose_io::run_io(async move { client.drop_namespace(&schema).await })
+                goose_io::run_io_on(self.global_context(), async move {
+                    client.drop_namespace(&schema).await
+                })
             }
         }
     }

@@ -59,7 +59,7 @@ impl LocalUringDriver {
         files: impl IntoIterator<Item = &'a PreadFile>,
         num_drivers: usize,
     ) -> Vec<Self> {
-        let (host, io) = crate::object_store::ambient_host_and_io();
+        let (host, io) = crate::object_store::default_host_and_io();
         Self::acquire_for_files_for_host(host, io, files, num_drivers)
     }
 

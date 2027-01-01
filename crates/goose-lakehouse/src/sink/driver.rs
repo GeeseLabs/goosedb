@@ -152,7 +152,7 @@ impl DriverSinkWriter {
         worker_id: usize,
         driver_id: usize,
     ) -> exn::Result<Self, IoError> {
-        let (host, io) = crate::object_store::ambient_host_and_io();
+        let (host, io) = crate::object_store::default_host_and_io();
         Self::new_for_host(host, io, config, schema, staging_dir, worker_id, driver_id)
     }
 

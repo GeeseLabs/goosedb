@@ -128,7 +128,7 @@ pub struct RotatingStore {
 }
 impl RotatingStore {
     pub fn new(data: Vec<u8>) -> Self {
-        Self::for_host(&crate::caching::ambient_host(), data)
+        Self::for_host(&crate::object_store::default_host(), data)
     }
 
     pub fn for_host(host: &goose_ir::GlobalContext, data: Vec<u8>) -> Self {

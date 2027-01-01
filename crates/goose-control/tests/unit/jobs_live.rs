@@ -23,7 +23,10 @@ use goose_ir::Schema;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn encoder_failure_precedes_terminal_publication() {
-    let stream = Arc::new(LiveArrow::new(Arc::default()));
+    let stream = Arc::new(LiveArrow::new(
+        goose_ir::GlobalContext::builder_from_host().build(),
+        Arc::default(),
+    ));
     assert!(matches!(stream.attach(Format::Arrow), Attachment::Pending));
     assert!(stream.may_retry());
     let encoder = stream.clone();

@@ -191,7 +191,7 @@ async fn request_with_policy(
     policy: crate::HttpUrlPolicy,
     mode: RequestMode,
 ) -> exn::Result<HttpResponse, IoError> {
-    let host = crate::caching::ambient_host();
+    let host = crate::object_store::default_host();
     let io = crate::IoGlobalContext::of(&host);
     request_with_policy_in(
         &io,

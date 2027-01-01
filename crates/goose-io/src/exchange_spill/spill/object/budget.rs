@@ -53,7 +53,7 @@ pub struct SpillUploadPolicy {
 
 impl Default for SpillUploadPolicy {
     fn default() -> Self {
-        Self::for_host(&crate::object_store::ambient_host())
+        Self::for_host(&crate::object_store::default_host())
     }
 }
 

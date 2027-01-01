@@ -47,7 +47,7 @@ impl TextTableSource {
         scan: TextStageScan,
         credentials: StorageCredentials,
     ) -> exn::Result<Self, IoError> {
-        Self::from_stage_scan_for_host(crate::text_source::ambient_host(), name, scan, credentials)
+        Self::from_stage_scan_for_host(crate::text_source::default_host(), name, scan, credentials)
     }
 
     pub(crate) fn from_stage_scan_for_host(

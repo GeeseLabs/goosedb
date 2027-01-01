@@ -890,7 +890,7 @@ pub(crate) fn with_local_pointer_lock<T>(
 
 impl LocalFsCasStore {
     pub fn new(root: &str, credentials: StorageCredentials) -> exn::Result<Self, IoError> {
-        let (host, io) = crate::object_store::ambient_host_and_io();
+        let (host, io) = crate::object_store::default_host_and_io();
         Self::new_for_host(host, io, root, credentials)
     }
 

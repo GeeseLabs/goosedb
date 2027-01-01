@@ -355,7 +355,7 @@ impl FormatRegistry {
 
     /// Resolves a session or worker registration before consulting the host's registry.
     pub fn resolve(&self, name: &str) -> Option<Arc<dyn FormatDriver>> {
-        let host = crate::object_store::ambient_host();
+        let host = crate::object_store::default_host();
         let lh = crate::LakehouseGlobalContext::of(&host);
         self.resolve_in(&lh, name)
     }
@@ -370,7 +370,7 @@ impl FormatRegistry {
 
     /// Lists recognized extensions in session-first order for directory mount discovery.
     pub fn extensions(&self) -> Vec<String> {
-        let host = crate::object_store::ambient_host();
+        let host = crate::object_store::default_host();
         let lh = crate::LakehouseGlobalContext::of(&host);
         self.extensions_in(&lh)
     }
@@ -415,7 +415,7 @@ pub(crate) struct FormatCandidates(Vec<Arc<dyn FormatDriver>>);
 
 impl FormatCandidates {
     pub(crate) fn new(registry: &FormatRegistry) -> Self {
-        let host = crate::object_store::ambient_host();
+        let host = crate::object_store::default_host();
         let lh = crate::LakehouseGlobalContext::of(&host);
         Self::new_in(&lh, registry)
     }

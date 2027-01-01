@@ -293,7 +293,10 @@ impl ObjectStoreJobStore {
         path: String,
     ) -> exn::Result<Option<T>, ControlError> {
         let store = self.remote.clone();
-        match goose_io::run_io(async move { store.read_all(&path).await }) {
+        match goose_io::run_io_on(
+            &self.remote.host,
+            async move { store.read_all(&path).await },
+        ) {
             Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| {
                 ControlError::internal(format!("Invalid coordinator state: {e}")).into()
             }),
@@ -328,8 +331,10 @@ impl ObjectStoreJobStore {
         for _ in 0..2 {
             let store = self.remote.clone();
             let key = path.clone();
-            let previous = goose_io::run_io(async move { store.read_with_etag(&key).await })
-                .map_err(ControlError::from_io)?;
+            let previous = goose_io::run_io_on(&self.remote.host, async move {
+                store.read_with_etag(&key).await
+            })
+            .map_err(ControlError::from_io)?;
             let (expected, prior) = if let Some((etag, data)) = previous {
                 let binding: Binding = serde_json::from_slice(&data)
                     .map_err(|e| ControlError::internal(format!("Invalid job binding: {e}")))?;
@@ -385,7 +390,7 @@ impl ObjectStoreJobStore {
         self.lease.ensure_held()?;
         let path = path.to_owned();
         let store = self.remote.clone();
-        goose_io::run_io(async move {
+        goose_io::run_io_on(&self.remote.host, async move {
             match expected {
                 Some(etag) => {
                     store
@@ -404,8 +409,10 @@ impl ObjectStoreJobStore {
         let path = self.job_path(&job.job_id);
         let store = self.remote.clone();
         let key = path.clone();
-        let current = goose_io::run_io(async move { store.read_with_etag(&key).await })
-            .map_err(ControlError::from_io)?;
+        let current = goose_io::run_io_on(&self.remote.host, async move {
+            store.read_with_etag(&key).await
+        })
+        .map_err(ControlError::from_io)?;
         let expected = if let Some((etag, data)) = current {
             let saved: JobRecord =
                 serde_json::from_slice(&data).map_err(|e| ControlError::internal(e.to_string()))?;
@@ -435,7 +442,9 @@ impl ObjectStoreJobStore {
             return;
         }
         let store = self.remote.clone();
-        if let Err(e) = goose_io::run_io(async move { store.delete_object(&path).await }) {
+        if let Err(e) = goose_io::run_io_on(&self.remote.host, async move {
+            store.delete_object(&path).await
+        }) {
             log::warn!("Cannot remove unclaimed coordinator state: {e}");
         }
     }

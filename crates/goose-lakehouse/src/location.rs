@@ -206,10 +206,6 @@ fn without_text_codec<'a>(name: &'a str, extension: &str) -> &'a str {
     }
 }
 
-fn ambient_host() -> std::sync::Arc<goose_ir::GlobalContext> {
-    crate::caching::ambient_host()
-}
-
 /// Extensions of the data files of a dataset in `format`.
 fn dataset_extensions_in(lh: &crate::LakehouseGlobalContext, format: &str) -> Vec<String> {
     let format = format.trim().to_ascii_lowercase();
@@ -231,7 +227,10 @@ fn builtin_dataset_extensions(format: &str) -> Option<Vec<String>> {
 
 fn dataset_extensions(format: &str) -> Vec<String> {
     builtin_dataset_extensions(format).unwrap_or_else(|| {
-        dataset_extensions_in(&crate::LakehouseGlobalContext::of(&ambient_host()), format)
+        dataset_extensions_in(
+            &crate::LakehouseGlobalContext::of(&crate::object_store::default_host()),
+            format,
+        )
     })
 }
 
@@ -297,7 +296,12 @@ impl DatasetInventory {
         format: &str,
         credentials: &StorageCredentials,
     ) -> exn::Result<Self, IoError> {
-        Self::validate_for_host(&ambient_host(), location, format, credentials)
+        Self::validate_for_host(
+            &crate::object_store::default_host(),
+            location,
+            format,
+            credentials,
+        )
     }
 
     pub(crate) fn validate_for_host(
@@ -339,11 +343,15 @@ impl DatasetInventory {
             ..Self::default()
         };
         let (st, uri) = (store.clone(), root.clone());
-        let entries = match crate::run_io(async move { st.list_entries(&uri, true).await }) {
-            Ok(entries) => entries,
-            Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => Vec::new(),
-            Err(e) => return Err(e),
-        };
+        let entries =
+            match crate::object_store::run_io_on(
+                host,
+                async move { st.list_entries(&uri, true).await },
+            ) {
+                Ok(entries) => entries,
+                Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => Vec::new(),
+                Err(e) => return Err(e),
+            };
         for entry in entries {
             let relative = entry.uri.strip_prefix(&prefix).ok_or_else(|| {
                 IoError::cas_conflict("Listed object is outside the table directory")
@@ -361,7 +369,7 @@ impl DatasetInventory {
         // object regardless of extension so an extensionless object sharing a prefix with child
         // files is rejected as ambiguous rather than partially purged.
         let uri = root.clone();
-        if crate::run_io(async move { store.object_exists(&uri).await })? {
+        if crate::object_store::run_io_on(host, async move { store.object_exists(&uri).await })? {
             if !inventory.files.is_empty()
                 || !inventory.dirs.is_empty()
                 || !has_extension(&root, extensions)
@@ -483,7 +491,10 @@ impl DatasetInventory {
         mut self,
         credentials: &StorageCredentials,
     ) -> exn::Result<usize, IoError> {
-        let host = self.host.take().unwrap_or_else(ambient_host);
+        let host = self
+            .host
+            .take()
+            .unwrap_or_else(crate::object_store::default_host);
         let io = crate::IoGlobalContext::of(&host);
         if crate::is_remote_uri(&self.root) {
             let store = crate::OpenDalObjectStore::from_uri_for_host(
@@ -598,7 +609,10 @@ pub(crate) fn visit_directory(
     if crate::is_remote_uri(location) {
         let store = crate::OpenDalObjectStore::from_uri(location, credentials.clone())?;
         let uri = location.to_owned();
-        let entries = match crate::run_io(async move { store.list_entries(&uri, false).await }) {
+        let host = std::sync::Arc::clone(&store.host);
+        let entries = match crate::object_store::run_io_on(&host, async move {
+            store.list_entries(&uri, false).await
+        }) {
             Ok(entries) => entries,
             Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => return Ok(()),
             Err(e) => return Err(e),
@@ -761,11 +775,16 @@ fn remote_dir_has_existing_dataset(
     credentials.location_policy().check_read_path(dir)?;
     let store = crate::OpenDalObjectStore::from_uri(dir, credentials.clone())?;
     let uri = dir.to_owned();
-    let entries = match crate::run_io(async move { store.list_entries(&uri, true).await }) {
-        Ok(entries) => entries,
-        Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => return Ok(false),
-        Err(e) => return Err(e),
-    };
+    let host = std::sync::Arc::clone(&store.host);
+    let entries =
+        match crate::object_store::run_io_on(
+            &host,
+            async move { store.list_entries(&uri, true).await },
+        ) {
+            Ok(entries) => entries,
+            Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
     let canonical = crate::canonicalize_remote_uri(dir)?;
     let prefix = format!("{}/", canonical.trim_end_matches('/'));
     let mut has_iceberg_metadata = false;
@@ -949,7 +968,12 @@ pub fn purge_dataset_directory_with_outcome(
     source: &dyn TableSource,
     credentials: &StorageCredentials,
 ) -> exn::Result<PurgeOutcome, IoError> {
-    purge_dataset_directory_with_outcome_for_host(&ambient_host(), location, source, credentials)
+    purge_dataset_directory_with_outcome_for_host(
+        &crate::object_store::default_host(),
+        location,
+        source,
+        credentials,
+    )
 }
 
 fn purge_dataset_directory_with_outcome_for_host(
@@ -1058,7 +1082,12 @@ fn purge_dataset_directory_with_outcome_for_host(
             credentials.clone(),
         )?;
         let uri = root.clone();
-        for entry in crate::run_io(async move { store.list_entries(&uri, true).await })? {
+        for entry in
+            crate::object_store::run_io_on(
+                host,
+                async move { store.list_entries(&uri, true).await },
+            )?
+        {
             check(entry.uri, entry.is_dir, entry.content_length)?;
         }
     } else {
@@ -1164,7 +1193,7 @@ pub fn delete_location_directory(
     location: &str,
     credentials: &crate::credentials::StorageCredentials,
 ) -> exn::Result<(), crate::IoError> {
-    delete_location_directory_for_host(&ambient_host(), location, credentials)
+    delete_location_directory_for_host(&crate::object_store::default_host(), location, credentials)
 }
 
 pub fn delete_location_directory_for_host(
@@ -1194,7 +1223,7 @@ fn delete_location_directory_with(
             credentials.clone(),
         )?;
         let loc = location.to_owned();
-        crate::run_io(async move { store.delete_prefix(&loc).await })?;
+        crate::object_store::run_io_on(host, async move { store.delete_prefix(&loc).await })?;
         return Ok(());
     }
     let path = crate::local_path_from_location(location)?;
@@ -1214,7 +1243,7 @@ pub fn delete_location_files(
     paths: &[String],
     credentials: &crate::credentials::StorageCredentials,
 ) -> exn::Result<(), crate::IoError> {
-    delete_location_files_for_host(&ambient_host(), paths, credentials)
+    delete_location_files_for_host(&crate::object_store::default_host(), paths, credentials)
 }
 
 pub fn delete_location_files_for_host(
@@ -1250,7 +1279,9 @@ fn delete_location_files_with(
             if let Some(ref st) = remote_store {
                 let st = st.clone();
                 let loc_owned = loc.clone();
-                match crate::run_io(async move { st.delete_object(&loc_owned).await }) {
+                match crate::object_store::run_io_on(host, async move {
+                    st.delete_object(&loc_owned).await
+                }) {
                     Ok(()) => {}
                     Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => {}
                     Err(e) => return Err(e),

@@ -63,7 +63,7 @@ pub fn validate_sample_target(
     schema: &Schema,
     expected_rows: u64,
 ) -> exn::Result<(), IoError> {
-    let host = crate::object_store::ambient_host();
+    let host = crate::object_store::default_host();
     validate_sample_target_for_host(&host, config, schema, expected_rows)
 }
 

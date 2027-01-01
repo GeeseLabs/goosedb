@@ -357,6 +357,8 @@ async fn conditional_replay_keeps_committed_worker_object() {
     let store = Arc::new(mock_s3::MockS3Server::default());
     let (addr, shutdown, task) = mock_s3::start(store.clone(), "audit", None).await;
     tokio::task::spawn_blocking(move || {
+        let host = goose_ir::GlobalContext::builder_from_host().build();
+        let _host_guard = host.enter();
         let credentials = s3_credentials(addr);
         let dir = tempfile::tempdir().unwrap();
         let rows = batch();
@@ -399,6 +401,8 @@ async fn compaction_cleanup_preserves_only_uncertain_uploads() {
     let store = Arc::new(mock_s3::MockS3Server::default());
     let (addr, shutdown, task) = mock_s3::start(store.clone(), "audit", None).await;
     tokio::task::spawn_blocking(move || {
+        let host = goose_ir::GlobalContext::builder_from_host().build();
+        let _host_guard = host.enter();
         let credentials = s3_credentials(addr);
         let target = S3CasTableTarget {
             warehouse: "s3://audit/warehouse".into(),
@@ -479,10 +483,7 @@ async fn compaction_cleanup_preserves_only_uncertain_uploads() {
             } else {
                 assert!(store.keys_with_prefix(key).is_empty());
             }
-            assert!(
-                !IoGlobalContext::of(&goose_ir::GlobalContext::current())
-                    .take_uncertain_uploads(&prefix)
-            );
+            assert!(!IoGlobalContext::of(&host).take_uncertain_uploads(&prefix));
         }
     })
     .await

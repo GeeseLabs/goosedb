@@ -984,7 +984,7 @@ impl GooseTableSource {
         }
         let col_count = schema.len();
         Ok(Self {
-            host: crate::object_store::ambient_host(),
+            host: crate::object_store::default_host(),
             name: name.to_owned(),
             keys,
             files,

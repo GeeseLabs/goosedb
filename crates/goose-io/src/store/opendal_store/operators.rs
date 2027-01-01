@@ -307,19 +307,24 @@ impl OpenDalObjectStore {
             .with_max_times(3)
     }
 
-    fn wrap_operators(op: Operator, client: &Client, local: bool) -> (Operator, Operator) {
-        Self::wrap_operators_with_tail_cut(op, client, local, build_default_tail_cut_layer())
+    fn wrap_operators(&self, op: Operator, client: &Client, local: bool) -> (Operator, Operator) {
+        self.wrap_operators_with_tail_cut(op, client, local, build_default_tail_cut_layer())
     }
 
     fn wrap_operators_with_tail_cut(
+        &self,
         op: Operator,
         client: &Client,
         local: bool,
         tail_cut: TailCutLayer,
     ) -> (Operator, Operator) {
+        let executor = GooseOpendalExecutor(Arc::new(IoRequestContext::for_host(
+            Arc::clone(&self.host),
+            Arc::clone(&self.io),
+        )));
         let context = OperationContext::default()
             .with_http_transport(HttpTransporter::new(ReqwestTransport::new(client.clone())))
-            .with_executor(Executor::with(GooseOpendalExecutor(Arc::default())));
+            .with_executor(Executor::with(executor));
         let base = op.with_context(context);
         if local {
             let local_op = base
@@ -476,11 +481,7 @@ impl OpenDalObjectStore {
         } else {
             self.io.http_client(endpoint_policy, false)
         };
-        Ok(Self::wrap_operators(
-            op,
-            &client,
-            matches!(scheme, ParsedScheme::Fs { .. }),
-        ))
+        Ok(self.wrap_operators(op, &client, matches!(scheme, ParsedScheme::Fs { .. })))
     }
 
     pub(crate) fn resolve_target(&self, key: &str) -> exn::Result<ResolvedTarget, IoError> {
@@ -776,7 +777,7 @@ pub fn open_store_for_location(
     location: &str,
     credentials: StorageCredentials,
 ) -> exn::Result<Arc<dyn ObjectStore>, IoError> {
-    open_store_for_location_for_host(crate::opendal_store::ambient_host(), location, credentials)
+    open_store_for_location_for_host(crate::opendal_store::default_host(), location, credentials)
 }
 
 pub fn open_store_for_location_for_host(
@@ -827,7 +828,7 @@ pub fn open_reader_store(
     location: &str,
     credentials: StorageCredentials,
 ) -> exn::Result<Arc<dyn ObjectStore>, IoError> {
-    open_reader_store_for_host(crate::opendal_store::ambient_host(), location, credentials)
+    open_reader_store_for_host(crate::opendal_store::default_host(), location, credentials)
 }
 
 pub(crate) fn open_reader_store_for_host(
@@ -854,7 +855,7 @@ pub(crate) fn open_reader_store_in(
         )));
     }
     open_store_for_location_with_host_and_io(
-        crate::opendal_store::ambient_host(),
+        crate::opendal_store::default_host(),
         io,
         location,
         credentials,

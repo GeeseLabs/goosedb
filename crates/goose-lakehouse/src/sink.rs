@@ -524,7 +524,7 @@ impl SinkConfig {
     pub(crate) fn resolve_custom_driver(
         &self,
     ) -> exn::Result<Option<Arc<dyn crate::FormatDriver>>, IoError> {
-        let lh = crate::LakehouseGlobalContext::of(&crate::object_store::ambient_host());
+        let lh = crate::LakehouseGlobalContext::of(&crate::object_store::default_host());
         self.resolve_custom_driver_in(&lh)
     }
 
@@ -558,7 +558,7 @@ impl SinkConfig {
     }
 
     pub fn is_single_file_target(&self) -> bool {
-        let lh = crate::LakehouseGlobalContext::of(&crate::object_store::ambient_host());
+        let lh = crate::LakehouseGlobalContext::of(&crate::object_store::default_host());
         self.is_single_file_target_in(&lh)
     }
 

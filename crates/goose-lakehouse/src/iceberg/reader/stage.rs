@@ -54,7 +54,7 @@ impl IcebergTableSource {
         scan: crate::stage_scan::IcebergStageScan,
         credentials: crate::credentials::StorageCredentials,
     ) -> exn::Result<Self, IoError> {
-        let (host, io) = crate::object_store::ambient_host_and_io();
+        let (host, io) = crate::object_store::default_host_and_io();
         Self::from_stage_scan_for_host(host, io, name, schema, scan, credentials)
     }
 

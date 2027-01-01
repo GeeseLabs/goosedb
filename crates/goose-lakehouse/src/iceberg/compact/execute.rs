@@ -228,7 +228,7 @@ fn execute_local(
         .map(|fp| data_file_key(&task.table_dir, Some(&meta.location), fp))
         .collect();
 
-    let lh = crate::LakehouseGlobalContext::of(&crate::object_store::ambient_host());
+    let lh = crate::LakehouseGlobalContext::of(&crate::object_store::default_host());
     let src = if let Some(pin) = SnapshotPin::find(&lh, &meta, task.base_snapshot_id, credentials) {
         let keys: Vec<_> = allowed_keys
             .iter()
@@ -347,7 +347,7 @@ pub fn execute_compaction_group_location<'a>(
         })
         .collect::<exn::Result<HashSet<String>, IoError>>()?;
 
-    let lh = crate::LakehouseGlobalContext::of(&crate::object_store::ambient_host());
+    let lh = crate::LakehouseGlobalContext::of(&crate::object_store::default_host());
     let src =
         if let Some(pin) = SnapshotPin::find(&lh, &meta, task.base_snapshot_id, &effective_creds) {
             let keys: Vec<_> = allowed_keys

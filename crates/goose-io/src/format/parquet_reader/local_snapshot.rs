@@ -80,7 +80,7 @@ impl ParquetTableSource {
         tenant: TenantTag,
     ) -> exn::Result<Arc<Self>, IoError> {
         Self::open_shared_for_tenant_for_host(
-            crate::parquet_reader::ambient_host(),
+            crate::parquet_reader::default_host(),
             name,
             locations,
             credentials,
@@ -131,7 +131,7 @@ impl ParquetListing {
         filename: bool,
     ) -> exn::Result<Arc<ParquetTableSource>, IoError> {
         self.open_shared_for_host(
-            crate::parquet_reader::ambient_host(),
+            crate::parquet_reader::default_host(),
             name,
             credentials,
             filename,

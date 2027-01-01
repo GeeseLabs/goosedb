@@ -44,7 +44,7 @@ const MAX_SEMAPHORE_PERMITS: usize = 1_048_576;
 /// multiplying in-flight object-store requests unboundedly.
 #[cfg(feature = "test-utils")]
 pub fn global_io_semaphore() -> Arc<Semaphore> {
-    global_io_semaphore_in(&crate::parquet_reader::ambient_io())
+    global_io_semaphore_in(&crate::parquet_reader::default_io())
 }
 
 pub fn global_io_semaphore_in(io: &crate::IoGlobalContext) -> Arc<Semaphore> {
@@ -179,7 +179,7 @@ impl ObjectStoreScanOptions {
 
 impl Default for ObjectStoreScanOptions {
     fn default() -> Self {
-        Self::default_for_host(&crate::parquet_reader::ambient_host())
+        Self::default_for_host(&crate::parquet_reader::default_host())
     }
 }
 
@@ -997,7 +997,7 @@ impl MorselPrefetchHub {
         plans: Vec<RgPrefetchPlan>,
         sparse_pages: HashMap<usize, HashMap<usize, SparsePrefetchColumn>>,
     ) -> Arc<Self> {
-        let host = crate::parquet_reader::ambient_host();
+        let host = crate::parquet_reader::default_host();
         let io = crate::IoGlobalContext::of(&host);
         Self::new_deferred_with_sparse_in(&host, io, store, opts, plans, sparse_pages)
     }
@@ -1029,7 +1029,7 @@ impl MorselPrefetchHub {
         plans: Vec<RgPrefetchPlan>,
         global_io_sem: Arc<Semaphore>,
     ) -> Arc<Self> {
-        let host = crate::parquet_reader::ambient_host();
+        let host = crate::parquet_reader::default_host();
         let io = crate::IoGlobalContext::of(&host);
         Self::with_global_io_sem_and_sparse_in(
             &host,

@@ -308,8 +308,11 @@ impl ControlCatalog {
             )
             .map_err(ControlError::from_io)?,
         );
+        let host = Arc::clone(self.read_session().global_context());
         let metadata = match src.metadata_location() {
-            Some(path) => metadata_stamp_location(probes, path, src.object_store(), &credentials)?,
+            Some(path) => {
+                metadata_stamp_location(&host, probes, path, src.object_store(), &credentials)?
+            }
             None => None,
         };
         self.commit_iceberg_source(

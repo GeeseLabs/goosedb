@@ -212,7 +212,7 @@ pub(crate) fn open_planned_parquet_cursor_in(
                 .and_then(|ctx| ctx.prefetch_ticket.as_ref())
                 .map(|ticket| Arc::clone(ticket.io()))
         })
-        .unwrap_or_else(crate::parquet_reader::ambient_io);
+        .unwrap_or_else(crate::parquet_reader::default_io);
 
     let (meta, local_state) = if let Some(os_ctx) = morsel.object_store.as_deref() {
         (Arc::clone(&os_ctx.file_metadata), None)

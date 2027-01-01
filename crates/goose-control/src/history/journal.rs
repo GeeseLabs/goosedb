@@ -156,7 +156,7 @@ impl Writer {
         let global = Arc::clone(&self.global.read());
         let writer = self.clone();
         let entries = entries.clone();
-        let runtime = goose_io::io_runtime();
+        let runtime = goose_io::io_runtime_for_host(&global);
         let _guard = runtime.enter();
         drop(crate::spawn_blocking(&global, move || {
             let mut guard = writer.log.lock();

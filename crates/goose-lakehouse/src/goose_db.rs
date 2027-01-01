@@ -171,7 +171,7 @@ impl GooseFile {
         let path = std::fs::canonicalize(local_path_from_location(location)?).map_err(io_error)?;
         let resolved = path.to_string_lossy().into_owned();
         let cache = Arc::clone(
-            &crate::LakehouseGlobalContext::of(&crate::object_store::ambient_host()).goose_views,
+            &crate::LakehouseGlobalContext::of(&crate::object_store::default_host()).goose_views,
         );
         let state = LocalFileState::read(&reader, len);
         let key = state
@@ -320,7 +320,7 @@ impl GooseFile {
             reader: self.reader.clone(),
         };
         GooseTableSource {
-            host: crate::object_store::ambient_host(),
+            host: crate::object_store::default_host(),
             name: name.into(),
             keys: vec![self.location.clone()],
             files: vec![opened],

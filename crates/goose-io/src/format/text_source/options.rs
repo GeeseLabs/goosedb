@@ -400,7 +400,7 @@ pub(crate) fn open_text_file(
     store: Option<&Arc<dyn ObjectStore>>,
     len: u64,
 ) -> exn::Result<Box<dyn Read + Send>, IoError> {
-    open_text_file_in(&crate::text_source::ambient_io(), key, store, len)
+    open_text_file_in(&crate::text_source::default_io(), key, store, len)
 }
 
 pub(crate) fn open_text_file_in(
@@ -440,7 +440,7 @@ pub(crate) fn read_byte_range(
     start: u64,
     len: usize,
 ) -> exn::Result<Vec<u8>, IoError> {
-    read_byte_range_in(&crate::text_source::ambient_io(), key, store, start, len)
+    read_byte_range_in(&crate::text_source::default_io(), key, store, start, len)
 }
 
 pub(crate) fn read_byte_range_in(

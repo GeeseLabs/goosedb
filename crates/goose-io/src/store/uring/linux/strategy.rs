@@ -172,7 +172,7 @@ pub(crate) fn probe_file_strategy(
 
 impl ScanStrategyCache {
     pub fn new() -> Self {
-        let (host, io) = crate::object_store::ambient_host_and_io();
+        let (host, io) = crate::object_store::default_host_and_io();
         Self::for_host(host, io)
     }
 

@@ -461,19 +461,20 @@ pub(crate) fn set_private_result_permissions(path: &Path) -> std::io::Result<()>
 }
 
 pub(crate) async fn open_cache(
-    ctx: &goose_ir::GlobalContext,
+    ctx: &std::sync::Arc<goose_ir::GlobalContext>,
     c: &goose_io::caching::CacheSettings,
     scope: &str,
     console: ConsoleLog,
 ) -> exn::Result<(), CliError> {
     use goose_io::LocalFileStore;
     use goose_io::caching::CachingObjectStore;
-    use goose_io::caching::install_process_cache;
+    use goose_io::caching::install_process_cache_in;
     if c.disabled() {
         return Ok(());
     }
     if let Some(dir) = &c.cache_dir {
-        let opened = CachingObjectStore::open(
+        let opened = CachingObjectStore::open_for_host(
+            std::sync::Arc::clone(ctx),
             &dir.join(scope),
             c,
             std::sync::Arc::new(LocalFileStore::default()),
@@ -507,7 +508,8 @@ pub(crate) async fn open_cache(
                 ),
             );
         }
-        install_process_cache(std::sync::Arc::new(store)).map_err(CliError::from_io)?;
+        let io = goose_io::IoGlobalContext::of(ctx);
+        install_process_cache_in(&io, std::sync::Arc::new(store)).map_err(CliError::from_io)?;
     }
     Ok(())
 }
@@ -516,8 +518,9 @@ pub(crate) async fn close_cache(
     ctx: &goose_ir::GlobalContext,
     console: ConsoleLog,
 ) -> exn::Result<(), CliError> {
-    if goose_io::caching::process_cache().is_some() {
-        goose_io::caching::close_process_cache()
+    let io = goose_io::IoGlobalContext::of(ctx);
+    if goose_io::caching::process_cache_in(&io).is_some() {
+        goose_io::caching::close_process_cache_in(&io)
             .await
             .map_err(CliError::from_io)?;
         console.notice(

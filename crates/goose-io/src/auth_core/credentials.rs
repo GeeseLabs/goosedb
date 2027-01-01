@@ -263,7 +263,7 @@ pub(crate) fn epoch_ms_for(host: &goose_ir::GlobalContext) -> i64 {
 }
 
 pub(crate) fn current_epoch_ms() -> i64 {
-    epoch_ms_for(&crate::caching::ambient_host())
+    epoch_ms_for(&crate::object_store::default_host())
 }
 
 /// Serde-free wire representation of a single scoped grant for coordinator-to-worker RPCs.

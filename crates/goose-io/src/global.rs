@@ -392,7 +392,11 @@ impl IoGlobalContext {
         bytes: u64,
         read: impl std::future::Future<Output = exn::Result<T, crate::IoError>>,
     ) -> exn::Result<T, crate::IoError> {
-        let request = IoRequestContext::for_poll().await;
+        let request = IoRequestContext::for_poll_or_host(
+            self.scheduler.host(),
+            &crate::IoGlobalContext::of(self.scheduler.host()),
+        )
+        .await;
         let mut permit = self.admit_read(&request, store, bytes).await?;
         crate::io_scheduler::scope_read(request, permit.as_mut(), &self.weighted_io, read).await
     }
@@ -403,7 +407,11 @@ impl IoGlobalContext {
         read: impl std::future::Future<Output = exn::Result<T, crate::IoError>>,
         transferred: impl FnOnce(&T) -> u64,
     ) -> exn::Result<T, crate::IoError> {
-        let request = IoRequestContext::for_poll().await;
+        let request = IoRequestContext::for_poll_or_host(
+            self.scheduler.host(),
+            &crate::IoGlobalContext::of(self.scheduler.host()),
+        )
+        .await;
         let mut lease = self.admit_read(&request, store, bytes).await?;
         let value =
             crate::io_scheduler::scope_read(request, lease.as_mut(), &self.weighted_io, read)
@@ -613,7 +621,8 @@ impl IoGlobalContext {
         let mut aborted = 0usize;
         let mut still_pending = Vec::new();
         for mut item in due {
-            let (ok, mut item) = crate::object_store::run_cleanup_io(async move {
+            let host = Arc::clone(self.scheduler.host());
+            let (ok, mut item) = crate::object_store::run_cleanup_io_on(&host, async move {
                 let ok = crate::shuffle_store::abort_segment_writer_once(
                     &mut item.writer,
                     item.observer.as_ref(),

@@ -41,8 +41,8 @@ use crate::ObjectStore;
 use crate::credentials::StorageCredentials;
 use crate::object_store::before_deadline;
 use crate::object_store::io_deadline;
-use crate::object_store::run_io;
-use crate::object_store::scope_io;
+use crate::object_store::run_io_for_host;
+use crate::object_store::scope_io_for_host;
 use crate::object_store::validate_range_batch;
 use crate::object_store::verify_pinned_ranges;
 
@@ -104,7 +104,7 @@ impl fmt::Debug for CachedObjectReader {
 impl CachedObjectReader {
     /// Constructs a reader without issuing object requests.
     pub fn new(store: Arc<dyn ObjectStore>, location: impl Into<Arc<str>>) -> Self {
-        Self::new_in(crate::caching::ambient_io(), store, location)
+        Self::new_in(crate::object_store::default_io(), store, location)
     }
 
     pub fn new_in(
@@ -130,7 +130,7 @@ impl CachedObjectReader {
         location: impl Into<Arc<str>>,
         credentials: StorageCredentials,
     ) -> exn::Result<Self, IoError> {
-        Self::open_for_host(crate::opendal_store::ambient_host(), location, credentials)
+        Self::open_for_host(crate::object_store::default_host(), location, credentials)
     }
 
     pub fn open_for_host(
@@ -194,6 +194,16 @@ impl CachedObjectReader {
         self.bytes_read.load(Ordering::Relaxed)
     }
 
+    fn resolve_host_and_io(&self) -> (Arc<goose_ir::GlobalContext>, Arc<crate::IoGlobalContext>) {
+        if let Some(entered) = goose_ir::GlobalContext::entered()
+            && !Arc::ptr_eq(&entered, self.io.host())
+        {
+            let io = crate::IoGlobalContext::of(&entered);
+            return (entered, io);
+        }
+        (Arc::clone(self.io.host()), Arc::clone(&self.io))
+    }
+
     fn pinned_or_fetch<'a, T: 'a, F>(
         &'a self,
         from_pinned: impl FnOnce(ObjectReadMetadata) -> T + Send + 'a,
@@ -203,7 +213,10 @@ impl CachedObjectReader {
         F: Future<Output = exn::Result<T, IoError>> + Send + 'a,
     {
         let deadline = io_deadline();
-        scope_io(
+        let (host, io) = self.resolve_host_and_io();
+        scope_io_for_host(
+            host,
+            io,
             deadline,
             before_deadline(deadline, async move {
                 if let Some(metadata) = self.pinned {
@@ -221,7 +234,8 @@ impl CachedObjectReader {
 
     pub fn file_len_sync(&self) -> exn::Result<u64, IoError> {
         let reader = self.clone();
-        run_io(async move { reader.file_len().await })
+        let (host, io) = self.resolve_host_and_io();
+        run_io_for_host(&host, &io, async move { reader.file_len().await })
     }
 
     /// Returns the object length and stable version together when the store exposes them.
@@ -236,7 +250,8 @@ impl CachedObjectReader {
 
     pub fn version_sync(&self) -> exn::Result<Option<(u64, u64)>, IoError> {
         let reader = self.clone();
-        run_io(async move { reader.version().await })
+        let (host, io) = self.resolve_host_and_io();
+        run_io_for_host(&host, &io, async move { reader.version().await })
     }
 
     pub fn file_metadata(
@@ -247,7 +262,8 @@ impl CachedObjectReader {
 
     pub fn file_metadata_sync(&self) -> exn::Result<ObjectReadMetadata, IoError> {
         let reader = self.clone();
-        run_io(async move { reader.file_metadata().await })
+        let (host, io) = self.resolve_host_and_io();
+        run_io_for_host(&host, &io, async move { reader.file_metadata().await })
     }
 
     async fn file_metadata_inner(
@@ -284,7 +300,10 @@ impl CachedObjectReader {
     ) -> impl Future<Output = exn::Result<Bytes, IoError>> + Send + '_ {
         let deadline = io_deadline();
         let budget = self.budget();
-        scope_io(
+        let (host, io) = self.resolve_host_and_io();
+        scope_io_for_host(
+            host,
+            io,
             deadline,
             self.read_range_inner(ByteRange::new(start, len), hint, deadline, budget),
         )
@@ -299,8 +318,9 @@ impl CachedObjectReader {
         let deadline = io_deadline();
         let budget = self.budget();
         let reader = self.clone();
+        let (host, io) = self.resolve_host_and_io();
         let _io = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::ScanIo);
-        run_io(async move {
+        run_io_for_host(&host, &io, async move {
             reader
                 .read_range_inner(ByteRange::new(start, len), hint, deadline, budget)
                 .await
@@ -325,7 +345,10 @@ impl CachedObjectReader {
     ) -> impl Future<Output = exn::Result<Vec<Bytes>, IoError>> + Send + 'a {
         let deadline = io_deadline();
         let budget = self.budget();
-        scope_io(
+        let (host, io) = self.resolve_host_and_io();
+        scope_io_for_host(
+            host,
+            io,
             deadline,
             self.read_ranges_inner(ranges, hint, deadline, budget),
         )
@@ -340,8 +363,9 @@ impl CachedObjectReader {
         let budget = self.budget();
         let reader = self.clone();
         let ranges = ranges.to_vec();
+        let (host, io) = self.resolve_host_and_io();
         let _io = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::ScanIo);
-        run_io(async move {
+        run_io_for_host(&host, &io, async move {
             reader
                 .read_ranges_inner(&ranges, hint, deadline, budget)
                 .await
@@ -362,14 +386,23 @@ impl CachedObjectReader {
     ) -> impl Future<Output = exn::Result<Bytes, IoError>> + Send + '_ {
         let deadline = io_deadline();
         let budget = self.budget();
-        scope_io(deadline, self.read_all_inner(hint, deadline, budget))
+        let (host, io) = self.resolve_host_and_io();
+        scope_io_for_host(
+            host,
+            io,
+            deadline,
+            self.read_all_inner(hint, deadline, budget),
+        )
     }
 
     fn read_all_with_hint_sync(&self, hint: CacheHint) -> exn::Result<Bytes, IoError> {
         let deadline = io_deadline();
         let budget = self.budget();
         let reader = self.clone();
-        run_io(async move { reader.read_all_inner(hint, deadline, budget).await })
+        let (host, io) = self.resolve_host_and_io();
+        run_io_for_host(&host, &io, async move {
+            reader.read_all_inner(hint, deadline, budget).await
+        })
     }
 
     /// Opens a buffered stream at the beginning of the object.
@@ -669,7 +702,8 @@ fn load_range_with_small_chunks(
     let deadline = io_deadline();
     let cloned = reader.clone();
     let hint = reader.default_hint;
-    let bytes = run_io(async move {
+    let (host, io) = reader.resolve_host_and_io();
+    let bytes = run_io_for_host(&host, &io, async move {
         cloned
             .read_range_inner(ByteRange::new(start, len), hint, deadline, budget)
             .await

@@ -614,6 +614,8 @@ mod iceberg_layout_tests {
     #[test]
     fn drivers_of_one_run_resolve_the_iceberg_layout_once() {
         const DRIVERS: usize = 16;
+        let host = goose_ir::GlobalContext::builder_from_host().build();
+        let _main_host_guard = host.enter();
         let run_id = new_run_id();
         let resolutions = AtomicUsize::new(0);
         let start = Barrier::new(DRIVERS);
@@ -630,6 +632,7 @@ mod iceberg_layout_tests {
         std::thread::scope(|scope| {
             for _ in 0..DRIVERS {
                 scope.spawn(|| {
+                    let _host_guard = host.enter();
                     start.wait();
                     let layout = shared_iceberg_write_layout(key(&run_id), resolve).unwrap();
                     assert_eq!(layout.0.fields[0].id, 1);

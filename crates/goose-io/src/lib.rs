@@ -122,7 +122,12 @@ pub use object_store::SimulatedObjectStore;
 #[cfg(feature = "test-utils")]
 pub use object_store::SimulatedObjectStoreConfig;
 pub use object_store::io_runtime;
+pub use object_store::io_runtime_for;
+pub use object_store::io_runtime_for_host;
+pub use object_store::run_cleanup_io_on;
 pub use object_store::run_io;
+pub use object_store::run_io_for_host;
+pub use object_store::run_io_on;
 pub use opendal_store::OpenDalObjectStore;
 pub use opendal_store::canonicalize_remote_uri;
 pub use opendal_store::child_uri;
@@ -130,6 +135,7 @@ pub use opendal_store::expand_parquet_locations;
 pub use opendal_store::is_remote_uri;
 pub use opendal_store::local_path_from_location;
 pub use opendal_store::open_store_for_location;
+pub use opendal_store::open_store_for_location_for_host;
 pub use opendal_store::redact_uri;
 pub use opendal_store::redact_uri_in_text;
 pub use parquet_decoder::EarlyPredicate;
@@ -240,7 +246,7 @@ pub fn new_table_uuid() -> String {
 
 /// Generates a unique run ID for staging directories, spill prefixes, and append-safe shards.
 pub fn new_run_id() -> String {
-    new_run_id_for_host(&object_store::ambient_host())
+    new_run_id_for_host(&object_store::default_host())
 }
 
 /// Generates a unique run ID using `host`'s clock and monotonic sequence counter.

@@ -404,7 +404,7 @@ fn commit(
     positions: DmlPositions,
     execution: Execution<'_>,
 ) -> exn::Result<IcebergDmlReport, IoError> {
-    let io = crate::object_store::ambient_io();
+    let io = crate::object_store::default_io();
     if let Some(target) = catalog {
         let backend =
             CompactBackend::from_catalog_in(Arc::clone(&io), location, target, credentials)?;
@@ -1166,7 +1166,7 @@ fn existing_dv_from<'a>(
                 offset,
                 size,
                 &goose_vector::eval_memory::ReadBudget::current_for_host(
-                    &crate::object_store::ambient_host(),
+                    &crate::object_store::default_host(),
                 ),
             )?,
         };
@@ -1303,7 +1303,10 @@ fn write_pending_dvs(
             let st = Arc::clone(store);
             let dst = uri.clone();
             guard.track_remote_uri(uri.clone());
-            crate::run_io(async move { st.write_all(&dst, bytes).await })?;
+            crate::object_store::run_io_on(
+                &store.host,
+                async move { st.write_all(&dst, bytes).await },
+            )?;
         }
     }
     let count = written.len();

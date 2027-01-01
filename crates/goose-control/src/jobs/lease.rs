@@ -99,10 +99,11 @@ impl StateLease {
         for _ in 0..ACQUIRE_ATTEMPTS {
             let store = remote.clone();
             let key = path.clone();
-            let current = goose_io::run_io(async move { store.read_with_etag(&key).await })
-                .map_err(ControlError::from_io)?;
+            let current =
+                goose_io::run_io_on(&global, async move { store.read_with_etag(&key).await })
+                    .map_err(ControlError::from_io)?;
             let (state_id, epoch, expected) = match current {
-                None => (goose_io::new_run_id(), 1, None),
+                None => (goose_io::new_run_id_for_host(&global), 1, None),
                 Some((etag, bytes)) => {
                     let doc: LeaseDocument = serde_json::from_slice(&bytes).map_err(|e| {
                         ControlError::internal(format!("Invalid coordinator lease: {e}"))
@@ -124,7 +125,7 @@ impl StateLease {
             })?;
             let store = remote.clone();
             let key = path.clone();
-            let written = goose_io::run_io(async move {
+            let written = goose_io::run_io_on(&global, async move {
                 match expected {
                     None => store.write_if_not_exists_returning_etag(&key, bytes).await,
                     Some(etag) => {
@@ -223,7 +224,7 @@ impl StateLease {
         let store = self.remote.clone();
         let key = self.path.clone();
         let expected = held.etag.clone();
-        let written = goose_io::run_io(async move {
+        let written = goose_io::run_io_on(&self.global, async move {
             store
                 .write_if_match_returning_etag(&key, &expected, bytes)
                 .await
@@ -255,8 +256,9 @@ impl StateLease {
         }
         let store = self.remote.clone();
         let key = self.path.clone();
-        let current = goose_io::run_io(async move { store.write_etag(&key).await })
-            .map_err(ControlError::from_io)?;
+        let current =
+            goose_io::run_io_on(&self.global, async move { store.write_etag(&key).await })
+                .map_err(ControlError::from_io)?;
         if !self.matches(current.as_deref()) {
             self.mark_lost();
             exn::bail!(lost_error());
@@ -269,7 +271,7 @@ impl StateLease {
         let lease = Arc::downgrade(self);
         // A timer-driven probe that issues one HEAD per interval and holds only a
         // weak reference, so it never runs query work and ends with the lease.
-        crate::jobs::runtime().spawn(async move {
+        crate::jobs::runtime(&self.global).spawn(async move {
             loop {
                 tokio::time::sleep(every).await;
                 let Some(lease) = lease.upgrade() else {

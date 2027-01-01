@@ -71,16 +71,20 @@ pub use wire_reads::WireReads;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-pub fn ambient_host() -> Arc<GlobalContext> {
-    GlobalContext::current()
+/// Resolves the lexically entered [`GlobalContext`] on this thread, or probes host
+/// capabilities via [`GlobalContext::builder_from_host`] when no scope is active.
+///
+/// Never consults a process-wide ambient singleton (`GlobalContext::current`).
+pub fn default_host() -> Arc<GlobalContext> {
+    GlobalContext::entered().unwrap_or_else(|| GlobalContext::builder_from_host().build())
 }
 
-pub fn ambient_io() -> Arc<crate::IoGlobalContext> {
-    crate::IoGlobalContext::of(&ambient_host())
+pub fn default_io() -> Arc<crate::IoGlobalContext> {
+    crate::IoGlobalContext::of(&default_host())
 }
 
-pub fn ambient_host_and_io() -> (Arc<GlobalContext>, Arc<crate::IoGlobalContext>) {
-    let host = ambient_host();
+pub fn default_host_and_io() -> (Arc<GlobalContext>, Arc<crate::IoGlobalContext>) {
+    let host = default_host();
     let io = crate::IoGlobalContext::of(&host);
     (host, io)
 }
@@ -89,7 +93,7 @@ pub fn ambient_host_and_io() -> (Arc<GlobalContext>, Arc<crate::IoGlobalContext>
 /// Compute threads on `MorselThreadPool` remain 100% synchronous and never embed `.await`
 /// inside vectorized decode/filter/join/aggregate loops.
 pub fn io_runtime() -> Arc<crate::IoRuntime> {
-    let (_, io) = ambient_host_and_io();
+    let (_, io) = default_host_and_io();
     io_runtime_for(&io)
 }
 
@@ -98,10 +102,15 @@ pub fn io_runtime_for(io: &crate::IoGlobalContext) -> Arc<crate::IoRuntime> {
     io.runtime()
 }
 
+/// Returns the async I/O runtime owned by `host`'s [`crate::IoGlobalContext`].
+pub fn io_runtime_for_host(host: &GlobalContext) -> Arc<crate::IoRuntime> {
+    crate::IoGlobalContext::of(host).runtime()
+}
+
 pub(crate) fn spawn_blocking_io<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> tokio::task::JoinHandle<T> {
-    let (host, io) = ambient_host_and_io();
+    let (host, io) = default_host_and_io();
     spawn_blocking_io_for_host(&io, host, io_deadline(), work)
 }
 
@@ -127,10 +136,10 @@ where
 }
 
 /// Owned by the operation. Sibling futures can use distinct requests on one executor task.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct IoRequestContext {
-    pub(crate) host: Option<Arc<GlobalContext>>,
-    pub(crate) io: Option<Arc<crate::IoGlobalContext>>,
+    pub(crate) host: Arc<GlobalContext>,
+    pub(crate) io: Arc<crate::IoGlobalContext>,
     pub(crate) tenant: TenantTag,
     pub(crate) budget: ScanByteBudget,
     pub(crate) deadline: QueryDeadline,
@@ -220,21 +229,26 @@ impl IoRequestContext {
     /// Captures the caller's scan budget and deadline bound explicitly to `host` and `io`.
     pub fn for_host(host: Arc<GlobalContext>, io: Arc<crate::IoGlobalContext>) -> Self {
         Self {
-            host: Some(host),
-            io: Some(io),
+            host,
+            io,
+            tenant: TenantTag::default(),
             budget: query_scan(),
             deadline: io_deadline(),
-            ..Self::default()
+            read: None,
+            observer: None,
+            upload: None,
+            abort: false,
         }
     }
 
+    /// Captures the caller's scan budget and deadline bound explicitly to `io` and its host.
+    pub fn for_io(io: Arc<crate::IoGlobalContext>) -> Self {
+        let host = Arc::clone(io.host());
+        Self::for_host(host, io)
+    }
+
     pub fn resolved_host_and_io(&self) -> (Arc<GlobalContext>, Arc<crate::IoGlobalContext>) {
-        match (&self.host, &self.io) {
-            (Some(host), Some(io)) => (Arc::clone(host), Arc::clone(io)),
-            (Some(host), None) => (Arc::clone(host), crate::IoGlobalContext::of(host)),
-            (None, Some(io)) => (ambient_host_and_io().0, Arc::clone(io)),
-            (None, None) => ambient_host_and_io(),
-        }
+        (Arc::clone(&self.host), Arc::clone(&self.io))
     }
 
     /// Set the scheduling identity for this operation and its child requests.
@@ -252,7 +266,7 @@ impl IoRequestContext {
 
     /// Capture the caller's scan budget and deadline with the default tenant.
     pub fn capture() -> Self {
-        let (host, io) = ambient_host_and_io();
+        let (host, io) = default_host_and_io();
         Self::for_host(host, io)
     }
 
@@ -267,8 +281,27 @@ impl IoRequestContext {
         }
     }
 
+    pub async fn try_for_poll() -> Option<Arc<Self>> {
+        std::future::poll_fn(|cx| Poll::Ready(Self::from_poll(cx))).await
+    }
+
+    pub async fn for_poll_or_host(
+        host: &Arc<GlobalContext>,
+        io: &Arc<crate::IoGlobalContext>,
+    ) -> Arc<Self> {
+        Self::try_for_poll()
+            .await
+            .unwrap_or_else(|| Arc::new(Self::for_host(Arc::clone(host), Arc::clone(io))))
+    }
+
+    pub async fn for_poll_or_io(io: &Arc<crate::IoGlobalContext>) -> Arc<Self> {
+        Self::try_for_poll()
+            .await
+            .unwrap_or_else(|| Arc::new(Self::for_io(Arc::clone(io))))
+    }
+
     pub async fn for_poll() -> Arc<Self> {
-        std::future::poll_fn(|cx| Poll::Ready(Self::from_poll(cx)))
+        Self::try_for_poll()
             .await
             .unwrap_or_else(|| Arc::new(Self::capture()))
     }
@@ -286,17 +319,13 @@ impl IoRequestContext {
         }
     }
 
-    pub fn spawn_io<F>(mut self: Arc<Self>, future: F) -> tokio::task::JoinHandle<F::Output>
+    pub fn spawn_io<F>(self: Arc<Self>, future: F) -> tokio::task::JoinHandle<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let (host, io) = self.resolved_host_and_io();
-        if self.host.is_none() || self.io.is_none() {
-            let slot = Arc::make_mut(&mut self);
-            slot.host = Some(Arc::clone(&host));
-            slot.io = Some(Arc::clone(&io));
-        }
+        let host = Arc::clone(&self.host);
+        let io = Arc::clone(&self.io);
         io.runtime().spawn(host.scope(self.bind(future)))
     }
 
@@ -304,7 +333,7 @@ impl IoRequestContext {
         Arc::new(self).bind(future)
     }
 
-    pub async fn bind<F: Future>(mut self: Arc<Self>, future: F) -> F::Output {
+    pub async fn bind<F: Future>(self: Arc<Self>, future: F) -> F::Output {
         let mut future = std::pin::pin!(future);
         let mut binding: Option<RequestBinding> = None;
         std::future::poll_fn(move |cx| {
@@ -312,19 +341,7 @@ impl IoRequestContext {
                 .as_ref()
                 .is_none_or(|b| !b.parent.will_wake(cx.waker()))
             {
-                if self.host.is_none() || self.io.is_none() {
-                    let (host, io) = Self::from_poll(cx)
-                        .map(|parent| parent.resolved_host_and_io())
-                        .unwrap_or_else(ambient_host_and_io);
-                    let slot = Arc::make_mut(&mut self);
-                    if slot.host.is_none() {
-                        slot.host = Some(host);
-                    }
-                    if slot.io.is_none() {
-                        slot.io = Some(io);
-                    }
-                }
-                let (_, io) = self.resolved_host_and_io();
+                let io = Arc::clone(&self.io);
                 let weak = Arc::downgrade(&self);
                 let waker = forward_waker(cx.waker().clone(), Weak::clone(&weak));
                 io.requests
@@ -351,17 +368,6 @@ pub fn io_deadline() -> QueryDeadline {
     QueryDeadline::current()
 }
 
-pub(crate) fn scope_io<F: Future>(
-    deadline: QueryDeadline,
-    future: F,
-) -> impl Future<Output = F::Output> {
-    let captured = IoRequestContext {
-        deadline,
-        ..IoRequestContext::capture()
-    };
-    scope_io_with_captured(captured, deadline, future)
-}
-
 pub(crate) fn scope_io_for_host<F: Future>(
     host: Arc<GlobalContext>,
     io: Arc<crate::IoGlobalContext>,
@@ -372,15 +378,7 @@ pub(crate) fn scope_io_for_host<F: Future>(
         deadline,
         ..IoRequestContext::for_host(host, io)
     };
-    scope_io_with_captured(captured, deadline, future)
-}
-
-fn scope_io_with_captured<F: Future>(
-    captured: IoRequestContext,
-    deadline: QueryDeadline,
-    future: F,
-) -> impl Future<Output = F::Output> {
-    let (host, _) = captured.resolved_host_and_io();
+    let host = Arc::clone(&captured.host);
     // A reader built inside run_io inherits its caller's admission and deadline.
     // A deferred reader constructed on a compute thread owns the captured snapshot.
     host.scope(async move {
@@ -433,10 +431,13 @@ pub async fn before_deadline<T>(
     deadline: goose_vector::QueryDeadline,
     future: impl Future<Output = exn::Result<T, IoError>>,
 ) -> exn::Result<T, IoError> {
-    let request = IoRequestContext::for_poll().await;
-    let deadline = deadline.earliest(request.deadline);
-    let (host, _) = request.resolved_host_and_io();
-    match deadline.remaining_ms_for_host(&host) {
+    let remaining_ms = match IoRequestContext::try_for_poll().await {
+        Some(request) => deadline
+            .earliest(request.deadline)
+            .remaining_ms_for_host(&request.host),
+        None => deadline.remaining_ms(),
+    };
+    match remaining_ms {
         Some(0) => exn::bail!(IoError::new(
             goose_ir::ErrorCode::Cancelled,
             "Storage deadline expired"
@@ -490,6 +491,26 @@ where
     )
 }
 
+/// Submits a `'static` async I/O future onto `host`'s [`crate::IoGlobalContext`] runtime.
+pub fn run_io_on<F>(host: &Arc<GlobalContext>, fut: F) -> F::Output
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let io = crate::IoGlobalContext::of(host);
+    run_io_for_host(host, &io, fut)
+}
+
+/// Submits a cleanup `'static` async I/O future with a 15s deadline onto `host`'s I/O runtime.
+pub fn run_cleanup_io_on<F>(host: &Arc<GlobalContext>, fut: F) -> F::Output
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let io = crate::IoGlobalContext::of(host);
+    run_cleanup_io_for_host(host, &io, TenantTag::default(), fut)
+}
+
 pub fn run_cleanup_io<F>(fut: F) -> F::Output
 where
     F: Future + Send + 'static,
@@ -531,18 +552,17 @@ where
 }
 
 /// Run one operation on the I/O runtime with explicit scheduling and scan state.
-pub fn run_io_with_request<F>(mut request: IoRequestContext, fut: F) -> F::Output
+pub fn run_io_with_request<F>(request: IoRequestContext, fut: F) -> F::Output
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    let (host, io) = request.resolved_host_and_io();
+    let host = Arc::clone(&request.host);
+    let io = Arc::clone(&request.io);
     assert!(
         !io.is_io_runtime_thread_in(),
         "run_io must never be called from an async goose-io runtime thread"
     );
-    request.host = Some(Arc::clone(&host));
-    request.io = Some(Arc::clone(&io));
     let (tx, rx) = crate::io_channel::io_oneshot();
     let scoped = host.scope(request.run(fut));
     let task = io.runtime().spawn(async move {

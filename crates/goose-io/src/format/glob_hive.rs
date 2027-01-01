@@ -703,7 +703,7 @@ where
 
 /// Resolves a local path against the coordinator context directory for worker handoff.
 pub fn absolute_local_path(location: &str) -> exn::Result<PathBuf, IoError> {
-    absolute_local_path_for_host(&crate::object_store::ambient_host(), location)
+    absolute_local_path_for_host(&crate::object_store::default_host(), location)
 }
 
 pub fn absolute_local_path_for_host(

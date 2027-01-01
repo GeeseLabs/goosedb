@@ -381,10 +381,19 @@ fn expire_snapshots_once(
             for key in delete_keys {
                 let obj = Arc::clone(obj_store);
                 let k1 = key.clone();
-                let sz = crate::run_io(async move { obj.file_len(&k1).await }).unwrap_or(0);
+                let sz =
+                    crate::object_store::run_io_on(
+                        &store.host,
+                        async move { obj.file_len(&k1).await },
+                    )
+                    .unwrap_or(0);
                 let st = Arc::clone(store);
                 let k2 = key.clone();
-                if crate::run_io(async move { st.delete_object(&k2).await }).is_ok() {
+                if crate::object_store::run_io_on(&store.host, async move {
+                    st.delete_object(&k2).await
+                })
+                .is_ok()
+                {
                     files_deleted += 1;
                     bytes_freed = bytes_freed.saturating_add(sz);
                 }
@@ -627,7 +636,9 @@ fn remove_orphan_files_remote_inner(
     for sub in ["data", "metadata"] {
         let sub_uri = child_uri(&head.metadata.location, sub);
         let st = Arc::clone(store);
-        match crate::run_io(async move { st.list_entries(&sub_uri, true).await }) {
+        match crate::object_store::run_io_on(&store.host, async move {
+            st.list_entries(&sub_uri, true).await
+        }) {
             Ok(entries) => all_entries.extend(entries),
             Err(error) if sub == "data" && error.code == goose_ir::ErrorCode::TableNotFound => {}
             Err(error) => return Err(error),
@@ -685,7 +696,12 @@ fn remove_orphan_files_remote_inner(
         } else {
             let st = Arc::clone(store);
             let uri = entry.uri;
-            if crate::run_io(async move { st.delete_object(&uri).await }).is_ok() {
+            if crate::object_store::run_io_on(
+                &store.host,
+                async move { st.delete_object(&uri).await },
+            )
+            .is_ok()
+            {
                 orphan_files_deleted += 1;
                 bytes_reclaimed = bytes_reclaimed.saturating_add(entry.content_length);
             }

@@ -267,7 +267,7 @@ pub fn decode_stage_source(
     payload: &[u8],
     credentials: Vec<WireGrantEntry>,
 ) -> exn::Result<Arc<dyn TableSource>, IoError> {
-    let host = goose_io::object_store::ambient_host();
+    let host = goose_io::object_store::default_host();
     let lh = LakehouseGlobalContext::of(&host);
     decode_stage_source_with_registry(
         &lh,

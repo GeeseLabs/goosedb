@@ -376,10 +376,13 @@ async fn conditional_failures_evict_the_cached_version() {
             socket.write_all(body).unwrap();
         }
     });
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let _host = host.enter();
     let origin = std::sync::Arc::new(fixture_s3(endpoint));
     let cache_dir = std::env::temp_dir().join(goose_io::new_run_id());
     let cache = std::sync::Arc::new(
-        goose_io::caching::CachingObjectStore::open(
+        goose_io::caching::CachingObjectStore::open_for_host(
+            std::sync::Arc::clone(&host),
             &cache_dir,
             &goose_io::caching::CacheSettings {
                 cache_disk_bytes: 32 << 20,
@@ -392,7 +395,8 @@ async fn conditional_failures_evict_the_cached_version() {
         .await
         .unwrap(),
     );
-    goose_io::caching::install_process_cache(cache.clone()).unwrap();
+    let io = goose_io::IoGlobalContext::of(&host);
+    goose_io::caching::install_process_cache_in(&io, cache.clone()).unwrap();
 
     let key = "s3://fixture-bucket/object";
     assert_eq!(cache.file_len(key).await.unwrap(), 8);
@@ -416,7 +420,9 @@ async fn conditional_failures_evict_the_cached_version() {
     );
     assert_eq!(cache.file_len(key).await.unwrap(), 21);
     assert_eq!(cache.file_len(key).await.unwrap(), 24);
-    goose_io::caching::close_process_cache().await.unwrap();
+    goose_io::caching::close_process_cache_in(&io)
+        .await
+        .unwrap();
     assert!(!cache_dir.exists());
     peer.join().unwrap();
 }

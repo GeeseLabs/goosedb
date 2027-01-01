@@ -24,7 +24,7 @@ use crate::opendal_store::percent_encode_uri_path;
 /// Converts a local filesystem path into a canonical `file:///...` URI suitable for
 /// cross-engine Apache Iceberg metadata, manifest lists, manifests, and Puffin files.
 pub fn path_to_file_uri(path: &Path) -> exn::Result<String, IoError> {
-    path_to_file_uri_for_host(&crate::object_store::ambient_host(), path)
+    path_to_file_uri_for_host(&crate::object_store::default_host(), path)
 }
 
 /// Converts a local filesystem path into a canonical `file:///...` URI resolved against `host`.

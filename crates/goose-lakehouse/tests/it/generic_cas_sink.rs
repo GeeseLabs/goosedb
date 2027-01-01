@@ -471,6 +471,8 @@ async fn with_s3(test: impl FnOnce(Arc<MockS3Server>, Warehouse) + Send + 'stati
             ]),
         )
         .unwrap();
+        let host = goose_ir::GlobalContext::builder_from_host().build();
+        let _host_guard = host.enter();
         let warehouse = Warehouse::open(&format!("s3://{BUCKET}/wh"), credentials);
         test(state, warehouse);
     })
@@ -509,8 +511,12 @@ async fn remote_overwrites_settle_every_pointer_outcome() {
             let bystander_key = format!("{rej_prefix}/part-other-run-w0-d0-00000.csv");
             let gate = state.pause_next("PUT", POINTER);
             *state.put_errors.lock() = vec![(POINTER, Some("412 Precondition Failed"))];
+            let host = goose_ir::GlobalContext::entered();
             let error = std::thread::scope(|scope| {
-                let writer = scope.spawn(|| commit_sink(&config, &schema(), vec![staged]));
+                let writer = scope.spawn(|| {
+                    let _host_guard = host.as_ref().map(|h| h.enter());
+                    commit_sink(&config, &schema(), vec![staged])
+                });
                 runtime.block_on(gate.wait());
                 state.insert(&bystander_key, b"id\n99\n".to_vec());
                 gate.release.set();
@@ -569,8 +575,12 @@ async fn remote_overwrites_settle_every_pointer_outcome() {
             altered
                 .properties
                 .insert("altered_by".to_owned(), format!("concurrent_alter_{dml}"));
+            let host = goose_ir::GlobalContext::entered();
             let error = std::thread::scope(|scope| {
-                let writer = scope.spawn(|| commit_sink(&config, &schema(), vec![staged]));
+                let writer = scope.spawn(|| {
+                    let _host_guard = host.as_ref().map(|h| h.enter());
+                    commit_sink(&config, &schema(), vec![staged])
+                });
                 runtime.block_on(gate.wait());
                 state.insert(POINTER, serde_json::to_vec(&altered).unwrap());
                 gate.release.set();
@@ -603,8 +613,12 @@ async fn remote_overwrites_settle_every_pointer_outcome() {
             let gate = state.pause_next("PUT", POINTER);
             let mut pointer = wh.pointer();
             pointer.location.clone_from(&next);
+            let host = goose_ir::GlobalContext::entered();
             std::thread::scope(|scope| {
-                let writer = scope.spawn(|| commit_sink(&config, &schema(), vec![staged]));
+                let writer = scope.spawn(|| {
+                    let _host_guard = host.as_ref().map(|h| h.enter());
+                    commit_sink(&config, &schema(), vec![staged])
+                });
                 runtime.block_on(gate.wait());
                 state.insert(POINTER, serde_json::to_vec(&pointer).unwrap());
                 gate.release.set();
@@ -1028,8 +1042,12 @@ async fn remote_in_place_rename_retains_outputs_and_remove_strays_guards_complet
         // data directory) right as `commit_sink` publishes in place and re-checks the pointer.
         let gate = state.pause_next("DELETE", &before_keys[0]);
         let renamed_ptr = wh.pointer();
+        let host = goose_ir::GlobalContext::entered();
         let error = std::thread::scope(|scope| {
-            let writer = scope.spawn(|| commit_sink(&overwrite, &schema(), vec![staged]));
+            let writer = scope.spawn(|| {
+                let _host_guard = host.as_ref().map(|h| h.enter());
+                commit_sink(&overwrite, &schema(), vec![staged])
+            });
             tokio::runtime::Handle::current().block_on(gate.wait());
             wh.catalog
                 .create_generic_table_with_origin(
