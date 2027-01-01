@@ -71,6 +71,7 @@ use parquet::file::reader::SerializedFileReader;
 use parquet::schema::types::Type as ParquetType;
 
 use self::arrow_convert::LogicalLayout;
+pub use self::arrow_convert::ffi_array_to_vector;
 pub use self::arrow_convert::ipc_array_to_vector;
 use self::arrow_convert::record_batch_to_row_vector;
 pub use self::binary_variant::encode_variant;

@@ -12,38 +12,38 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::any::Any;
 use std::collections::VecDeque;
-use std::ffi::CString;
 use std::os::raw::c_int;
-use std::os::raw::c_void;
-use std::ptr;
+use std::sync::Arc;
 
+use arrow_array::Array;
+use arrow_array::StructArray;
+use arrow_array::ffi::FFI_ArrowSchema;
+use arrow_array::ffi::to_ffi;
 use goose_ir::DataType;
 use goose_ir::Schema;
-use goose_vector::AlignedBuffer;
-use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 
 use crate::IoError;
-use crate::arrow_ffi::ARROW_EXTENSION_NAME_KEY;
-use crate::arrow_ffi::ARROW_FLAG_NULLABLE;
+use crate::arrow_batch::arrow_schema_for_exchange;
+use crate::arrow_batch::to_record_batch;
 use crate::arrow_ffi::ArrowArray;
 use crate::arrow_ffi::ArrowArrayStream;
 use crate::arrow_ffi::ArrowSchema;
-use crate::arrow_ffi::VARIANT_EXTENSION_NAME;
 #[cfg(feature = "test-utils")]
 pub use crate::arrow_ffi::raw::ArrayPrivateData;
 use crate::arrow_ffi::raw::ExportedStreamSource;
 use crate::arrow_ffi::raw::exported_stream_get_next;
-use crate::arrow_ffi::raw::into_exported_array;
-use crate::arrow_ffi::raw::into_exported_schema;
+use crate::arrow_ffi::raw::ffi_array_into_arrow;
+use crate::arrow_ffi::raw::ffi_schema_into_arrow;
 use crate::arrow_ffi::raw::into_exported_stream;
+#[cfg(feature = "test-utils")]
 use crate::arrow_ffi::raw::release_exported_array;
 
 /// # Safety
-/// `array` must be null or point to a valid `ArrowArray` produced by Goose's Arrow C Data exporter.
+/// `array` must be null or point to a valid `ArrowArray` produced with [`ArrayPrivateData`].
+#[cfg(feature = "test-utils")]
 pub unsafe extern "C" fn release_arrow_array(array: *mut ArrowArray) {
     // SAFETY: Caller upholds the Arrow C Data `release` pointer contract for an exported array.
     unsafe { release_exported_array(array) }
@@ -96,181 +96,11 @@ pub unsafe extern "C" fn stream_get_next(
     unsafe { exported_stream_get_next(stream, out) }
 }
 
-fn encode_arrow_metadata(pairs: &[(&str, &str)]) -> Vec<u8> {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&(pairs.len() as i32).to_ne_bytes());
-    for &(k, v) in pairs {
-        buf.extend_from_slice(&(k.len() as i32).to_ne_bytes());
-        buf.extend_from_slice(k.as_bytes());
-        buf.extend_from_slice(&(v.len() as i32).to_ne_bytes());
-        buf.extend_from_slice(v.as_bytes());
-    }
-    buf
-}
-
-fn datatype_to_arrow_format(dt: &DataType, large_utf8: bool) -> (String, Option<Vec<u8>>) {
-    let utf8_fmt = || if large_utf8 { "U" } else { "u" }.to_owned();
-    match dt {
-        DataType::Boolean => ("b".to_owned(), None),
-        DataType::Int32 => ("i".to_owned(), None),
-        DataType::Int8 => ("c".to_owned(), None),
-        DataType::Int16 => ("s".to_owned(), None),
-        DataType::UInt8 => ("C".to_owned(), None),
-        DataType::UInt16 => ("S".to_owned(), None),
-        DataType::UInt32 => ("I".to_owned(), None),
-        DataType::UInt64 => ("L".to_owned(), None),
-        DataType::Binary => (if large_utf8 { "Z" } else { "z" }.to_owned(), None),
-        DataType::Int64 => ("l".to_owned(), None),
-        DataType::Float32 => ("f".to_owned(), None),
-        DataType::Float64 => ("g".to_owned(), None),
-        DataType::Date32 => ("tdD".to_owned(), None),
-        DataType::TimestampMicros => ("tsu:UTC".to_owned(), None),
-        DataType::Decimal(p, s) => (format!("d:{p},{s}"), None),
-        DataType::Utf8 => (utf8_fmt(), None),
-        DataType::Null => ("n".to_owned(), None),
-        DataType::Variant => (
-            utf8_fmt(),
-            Some(encode_arrow_metadata(&[(
-                ARROW_EXTENSION_NAME_KEY,
-                VARIANT_EXTENSION_NAME,
-            )])),
-        ),
-        _ => unreachable!("unsupported DataType: {dt:?}"),
-    }
-}
-
-fn build_arrow_schema(
-    format: String,
-    name: String,
-    metadata: Option<Vec<u8>>,
-    flags: i64,
-    children: Vec<ArrowSchema>,
-) -> exn::Result<ArrowSchema, IoError> {
-    let c_format = CString::new(format)
-        .map_err(|_| IoError::data_corruption("Arrow schema format contains interior NUL"))?;
-    let c_name = CString::new(name)
-        .map_err(|_| IoError::data_corruption("Arrow schema field name contains interior NUL"))?;
-    Ok(into_exported_schema(
-        c_format, c_name, metadata, flags, children,
-    ))
-}
-
-/// Exports a Goose [`Schema`] as an Arrow C Data Interface struct schema (`+s`).
-pub fn export_arrow_schema(schema: &Schema) -> exn::Result<ArrowSchema, IoError> {
-    export_arrow_schema_with_large_flags(schema, &[])
-}
-
-fn export_arrow_schema_with_large_flags(
-    schema: &Schema,
-    large_utf8: &[bool],
-) -> exn::Result<ArrowSchema, IoError> {
-    let mut children = Vec::with_capacity(schema.len());
-    for (idx, field) in schema.fields.iter().enumerate() {
-        let is_large = large_utf8.get(idx).copied().unwrap_or(false);
-        let (fmt, meta) = datatype_to_arrow_format(&field.data_type, is_large);
-        let flags = if field.nullable {
-            ARROW_FLAG_NULLABLE
-        } else {
-            0
-        };
-        children.push(build_arrow_schema(
-            fmt,
-            field.name.clone(),
-            meta,
-            flags,
-            Vec::new(),
-        )?);
-    }
-    build_arrow_schema("+s".to_owned(), String::new(), None, 0, children)
-}
-
-fn bitmap_to_arrow_bytes(bm: &Bitmap, len: usize) -> Vec<u8> {
-    let num_bytes = len.div_ceil(8);
-    let mut bytes = vec![0u8; num_bytes];
-    let num_words = len.div_ceil(64);
-    for w_idx in 0..num_words {
-        let word = bm.get_word(w_idx).to_le_bytes();
-        let base = w_idx * 8;
-        let copy_len = (num_bytes - base).min(8);
-        bytes[base..base + copy_len].copy_from_slice(&word[..copy_len]);
-    }
-    bytes
-}
-
-fn build_validity_buffer(
-    nulls: Option<&Bitmap>,
-    len: usize,
-    kept_alive: &mut Vec<Box<dyn Any>>,
-) -> (*const c_void, i64) {
-    let Some(bm) = nulls else {
-        return (ptr::null(), 0);
-    };
-    let valid_count = bm.count_ones();
-    if valid_count == len {
-        return (ptr::null(), 0);
-    }
-    let null_count = (len - valid_count) as i64;
-    let bytes = bitmap_to_arrow_bytes(bm, len);
-    let ptr = bytes.as_ptr() as *const c_void;
-    kept_alive.push(Box::new(bytes));
-    (ptr, null_count)
-}
-
-fn build_arrow_array(
-    length: i64,
-    null_count: i64,
-    buffer_ptrs: Vec<*const c_void>,
-    kept_alive: Vec<Box<dyn Any>>,
-    children: Vec<ArrowArray>,
-) -> ArrowArray {
-    into_exported_array(length, null_count, buffer_ptrs, kept_alive, children)
-}
-
-fn is_null_field(schema: &Schema, idx: usize) -> bool {
-    schema
-        .fields
-        .get(idx)
-        .is_some_and(|f| f.data_type == DataType::Null)
-}
-
-fn empty_null_array(len: usize) -> ArrowArray {
-    build_arrow_array(len as i64, len as i64, Vec::new(), Vec::new(), Vec::new())
-}
-
-fn export_primitive_column<T: Copy + Default + Send + Sync + 'static>(
-    values: &AlignedBuffer<T>,
-    nulls: Option<&Bitmap>,
-    len: usize,
-) -> ArrowArray {
-    let mut kept_alive: Vec<Box<dyn Any>> = Vec::with_capacity(2);
-    let (val_ptr, null_count) = build_validity_buffer(nulls, len, &mut kept_alive);
-    // Zero-copy O(1) refcount bump on AlignedBuffer<T> (64-byte aligned).
-    let cloned = values.clone();
-    let data_ptr = cloned.as_slice().as_ptr() as *const c_void;
-    kept_alive.push(Box::new(cloned));
-    build_arrow_array(
-        len as i64,
-        null_count,
-        vec![val_ptr, data_ptr],
-        kept_alive,
-        Vec::new(),
-    )
-}
-
 struct JsonByteCount(usize);
 
 impl std::fmt::Write for JsonByteCount {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
         self.0 = self.0.checked_add(s.len()).ok_or(std::fmt::Error)?;
-        Ok(())
-    }
-}
-
-struct JsonByteBuffer<'a>(&'a mut Vec<u8>);
-
-impl std::fmt::Write for JsonByteBuffer<'_> {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        self.0.extend_from_slice(s.as_bytes());
         Ok(())
     }
 }
@@ -359,172 +189,6 @@ pub fn split_arrow_batch(
     Ok(chunks)
 }
 
-fn build_utf8_offsets<O: TryFrom<usize> + 'static>(
-    len: usize,
-    nulls: Option<&Bitmap>,
-    data: &mut Vec<u8>,
-    fill_bytes: &mut impl FnMut(usize, &mut Vec<u8>) -> exn::Result<(), IoError>,
-    overflow_msg: &'static str,
-) -> exn::Result<Vec<O>, IoError> {
-    let mut offsets = Vec::with_capacity(len + 1);
-    offsets.push(O::try_from(0).map_err(|_| IoError::overflow(overflow_msg))?);
-    for i in 0..len {
-        if nulls.is_none_or(|b| b.is_set(i)) {
-            fill_bytes(i, data)?;
-        }
-        offsets.push(O::try_from(data.len()).map_err(|_| IoError::overflow(overflow_msg))?);
-    }
-    Ok(offsets)
-}
-
-fn export_utf8_buffers(
-    total_bytes: usize,
-    nulls: Option<&Bitmap>,
-    len: usize,
-    use_large: bool,
-    mut fill_bytes: impl FnMut(usize, &mut Vec<u8>) -> exn::Result<(), IoError>,
-) -> exn::Result<ArrowArray, IoError> {
-    if !use_large && total_bytes > i32::MAX as usize {
-        exn::bail!(IoError::overflow(
-            "Arrow UTF-8 offsets exceed 32-bit capacity"
-        ));
-    }
-    let mut kept_alive: Vec<Box<dyn Any>> = Vec::with_capacity(3);
-    let (val_ptr, null_count) = build_validity_buffer(nulls, len, &mut kept_alive);
-    let mut data = Vec::new();
-    data.try_reserve_exact(total_bytes)
-        .map_err(|_| IoError::overflow("Could not reserve Arrow UTF-8 data"))?;
-
-    let off_ptr = if use_large {
-        let offsets = build_utf8_offsets::<i64>(
-            len,
-            nulls,
-            &mut data,
-            &mut fill_bytes,
-            "Arrow offset exceeds 64-bit capacity",
-        )?;
-        let ptr = offsets.as_ptr() as *const c_void;
-        kept_alive.push(Box::new(offsets));
-        ptr
-    } else {
-        let offsets = build_utf8_offsets::<i32>(
-            len,
-            nulls,
-            &mut data,
-            &mut fill_bytes,
-            "Arrow offset exceeds 32-bit capacity",
-        )?;
-        let ptr = offsets.as_ptr() as *const c_void;
-        kept_alive.push(Box::new(offsets));
-        ptr
-    };
-    let data_ptr = data.as_ptr() as *const c_void;
-    kept_alive.push(Box::new(data));
-    Ok(build_arrow_array(
-        len as i64,
-        null_count,
-        vec![val_ptr, off_ptr, data_ptr],
-        kept_alive,
-        Vec::new(),
-    ))
-}
-
-fn export_flat_column(
-    flat: &FlatVector,
-    len: usize,
-    total_bytes: usize,
-    force_large_utf8: bool,
-) -> exn::Result<ArrowArray, IoError> {
-    macro_rules! export_prim {
-        ($values:expr, $nulls:expr) => {
-            export_primitive_column($values, $nulls.as_ref(), len)
-        };
-    }
-    Ok(match flat {
-        FlatVector::Boolean { values, nulls, .. } => {
-            let mut kept_alive: Vec<Box<dyn Any>> = Vec::with_capacity(2);
-            let (val_ptr, null_count) = build_validity_buffer(nulls.as_ref(), len, &mut kept_alive);
-            let bool_bytes = bitmap_to_arrow_bytes(values, len);
-            let data_ptr = bool_bytes.as_ptr() as *const c_void;
-            kept_alive.push(Box::new(bool_bytes));
-            build_arrow_array(
-                len as i64,
-                null_count,
-                vec![val_ptr, data_ptr],
-                kept_alive,
-                Vec::new(),
-            )
-        }
-        FlatVector::Int32 { values, nulls } | FlatVector::Date32 { values, nulls } => {
-            export_prim!(values, nulls)
-        }
-        FlatVector::Int64 { values, nulls } | FlatVector::TimestampMicros { values, nulls } => {
-            export_prim!(values, nulls)
-        }
-        FlatVector::Int8 { values, nulls } => export_prim!(values, nulls),
-        FlatVector::Int16 { values, nulls } => export_prim!(values, nulls),
-        FlatVector::UInt8 { values, nulls } => export_prim!(values, nulls),
-        FlatVector::UInt16 { values, nulls } => export_prim!(values, nulls),
-        FlatVector::UInt32 { values, nulls } => export_prim!(values, nulls),
-        FlatVector::UInt64 { values, nulls } => export_prim!(values, nulls),
-        FlatVector::Float32 { values, nulls } => export_prim!(values, nulls),
-        FlatVector::Float64 { values, nulls } => export_prim!(values, nulls),
-        FlatVector::Decimal128 { values, nulls, .. } => export_prim!(values, nulls),
-        FlatVector::Utf8 {
-            views,
-            buffers,
-            nulls,
-            ..
-        } => {
-            return export_utf8_buffers(
-                total_bytes,
-                nulls.as_ref(),
-                len,
-                force_large_utf8,
-                |i, out| {
-                    out.extend_from_slice(views[i].as_bytes(buffers));
-                    Ok(())
-                },
-            );
-        }
-        FlatVector::Binary {
-            views,
-            buffers,
-            nulls,
-        } => {
-            return export_utf8_buffers(
-                total_bytes,
-                nulls.as_ref(),
-                len,
-                force_large_utf8,
-                |i, out| {
-                    out.extend_from_slice(views[i].0.as_bytes(buffers));
-                    Ok(())
-                },
-            );
-        }
-        FlatVector::Variant {
-            slices,
-            arena,
-            nulls,
-        } => {
-            return export_utf8_buffers(
-                total_bytes,
-                nulls.as_ref(),
-                len,
-                force_large_utf8,
-                |i, out| {
-                    goose_ir::variant::json::write_variant_json_to(
-                        slices[i].as_variant(arena.as_slice()),
-                        &mut JsonByteBuffer(out),
-                    )
-                    .map_err(|_| IoError::overflow("Could not write Arrow Variant JSON").into())
-                },
-            );
-        }
-    })
-}
-
 fn validate_export(batch: &RowVector, schema: &Schema) -> exn::Result<(), IoError> {
     batch
         .validate_schema(schema)
@@ -543,29 +207,39 @@ fn validate_export(batch: &RowVector, schema: &Schema) -> exn::Result<(), IoErro
     Ok(())
 }
 
+fn export_struct_data(
+    batch: &RowVector,
+    large_flags: &[bool],
+) -> exn::Result<(ArrowSchema, ArrowArray), IoError> {
+    let arrow_schema = Arc::new(arrow_schema_for_exchange(&batch.schema, large_flags));
+    let record_batch = to_record_batch(&arrow_schema, batch)?;
+    let struct_array = if record_batch.num_columns() == 0 {
+        StructArray::new_empty_fields(record_batch.num_rows(), None)
+    } else {
+        StructArray::from(record_batch)
+    };
+    let (ffi_array, ffi_schema) = to_ffi(&struct_array.into_data())
+        .map_err(|e| IoError::data_corruption(format!("Arrow C Data export failed: {e}")))?;
+    Ok((
+        ffi_schema_into_arrow(ffi_schema),
+        ffi_array_into_arrow(ffi_array),
+    ))
+}
+
+/// Exports a Goose [`Schema`] as an Arrow C Data Interface struct schema (`+s`).
+pub fn export_arrow_schema(schema: &Schema) -> exn::Result<ArrowSchema, IoError> {
+    let arrow_schema = arrow_schema_for_exchange(schema, &[]);
+    let ffi_schema = FFI_ArrowSchema::try_from(&arrow_schema)
+        .map_err(|e| IoError::data_corruption(format!("Arrow C Schema export failed: {e}")))?;
+    Ok(ffi_schema_into_arrow(ffi_schema))
+}
+
 /// Exports a Goose [`RowVector`] as an Apache Arrow C Data Interface struct [`ArrowArray`].
 pub fn export_arrow_array(batch: &RowVector) -> exn::Result<ArrowArray, IoError> {
     validate_export(batch, &batch.schema)?;
     let compact = batch.compact();
-    let len = compact.num_rows;
-    let mut children = Vec::with_capacity(compact.columns.len());
-    for (idx, col) in compact.columns.iter().enumerate() {
-        if is_null_field(&compact.schema, idx) {
-            children.push(empty_null_array(len));
-        } else {
-            let flat = col.to_flat();
-            let total = arrow_utf8_column_bytes(&flat, len)?;
-            children.push(export_flat_column(&flat, len, total, false)?);
-        }
-    }
-    // Struct array has 1 buffer (null validity bitmap, null when no struct-level nulls).
-    Ok(build_arrow_array(
-        len as i64,
-        0,
-        vec![ptr::null()],
-        Vec::new(),
-        children,
-    ))
+    let (_, array) = export_struct_data(&compact, &[])?;
+    Ok(array)
 }
 
 /// Exports both schema and batch into a paired `(ArrowSchema, ArrowArray)`.
@@ -574,29 +248,22 @@ pub fn export_arrow_batch(batch: &RowVector) -> exn::Result<(ArrowSchema, ArrowA
     let compact = batch.compact();
     let len = compact.num_rows;
     let mut large_flags = vec![false; compact.columns.len()];
-    let mut flats = Vec::with_capacity(compact.columns.len());
     for (idx, col) in compact.columns.iter().enumerate() {
-        if is_null_field(&compact.schema, idx) {
-            flats.push(None);
+        if compact
+            .schema
+            .fields
+            .get(idx)
+            .is_some_and(|f| f.data_type == DataType::Null)
+        {
             continue;
         }
-        let flat = col.to_flat();
-        let total = arrow_utf8_column_bytes(&flat, len)?;
-        large_flags[idx] = total > i32::MAX as usize;
-        flats.push(Some((flat, total)));
-    }
-    let schema = export_arrow_schema_with_large_flags(&compact.schema, &large_flags)?;
-    let mut children = Vec::with_capacity(flats.len());
-    for (idx, flat_opt) in flats.iter().enumerate() {
-        match flat_opt {
-            Some((flat, total)) => {
-                children.push(export_flat_column(flat, len, *total, large_flags[idx])?)
-            }
-            None => children.push(empty_null_array(len)),
+        if col.data_type().is_variable_width() {
+            let flat = col.to_flat();
+            let total = arrow_utf8_column_bytes(&flat, len)?;
+            large_flags[idx] = total > i32::MAX as usize;
         }
     }
-    let array = build_arrow_array(len as i64, 0, vec![ptr::null()], Vec::new(), children);
-    Ok((schema, array))
+    export_struct_data(&compact, &large_flags)
 }
 
 /// Exports a Goose [`Schema`] and sequence of [`RowVector`] batches as an [`ArrowArrayStream`].

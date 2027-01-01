@@ -236,9 +236,9 @@ impl<'a> ByteCursor<'a> {
         self.read_exact(len)
     }
 
-    pub(crate) fn read_string(&mut self) -> exn::Result<String, IoError> {
+    pub(crate) fn read_str(&mut self) -> exn::Result<&'a str, IoError> {
         let bytes = self.read_bytes()?;
-        std::str::from_utf8(bytes).map(str::to_owned).map_err(|e| {
+        std::str::from_utf8(bytes).map_err(|e| {
             IoError::data_corruption(format!("Invalid UTF-8 in Avro string: {e}")).into()
         })
     }

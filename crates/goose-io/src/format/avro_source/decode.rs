@@ -20,7 +20,14 @@ use std::io::Read;
 
 use bytes::Bytes;
 use goose_ir::DataType;
-use goose_ir::ScalarValue;
+use goose_ir::VariantBuilder;
+use goose_vector::BinaryViewBuilder;
+use goose_vector::FlatVector;
+use goose_vector::MutableBitmap;
+use goose_vector::MutableBuffer;
+use goose_vector::StringViewBuilder;
+use goose_vector::VariantVectorBuilder;
+use goose_vector::Vector;
 
 use crate::CachedObjectReader;
 use crate::IoError;
@@ -278,44 +285,181 @@ fn decode_decimal(bytes: &[u8], precision: u8, scale: i8) -> exn::Result<i128, I
         .map_err(|err| IoError::data_corruption(format!("Invalid Avro decimal: {err}")).into())
 }
 
-fn decode_json_value(
+fn read_avro_block_count(
+    cur: &mut ByteCursor<'_>,
+    kind: &str,
+) -> exn::Result<Option<(u64, Option<usize>)>, IoError> {
+    let count = cur.read_long()?;
+    if count == 0 {
+        return Ok(None);
+    }
+    if count < 0 {
+        let byte_size = cur.read_long()?;
+        let byte_size = usize::try_from(byte_size).map_err(|_| {
+            IoError::data_corruption(format!("Negative Avro {kind} block byte size: {byte_size}"))
+        })?;
+        Ok(Some((count.unsigned_abs(), Some(byte_size))))
+    } else {
+        Ok(Some((count as u64, None)))
+    }
+}
+
+fn check_zero_width_items(n: u64, zero_width_budget: &mut usize) -> exn::Result<(), IoError> {
+    let Some(c) = usize::try_from(n).ok().filter(|&c| c <= *zero_width_budget) else {
+        exn::bail!(IoError::data_corruption(format!(
+            "Avro zero-width array elements exceed block budget ({MAX_JSON_ZERO_WIDTH_ITEMS_PER_BLOCK})"
+        )));
+    };
+    *zero_width_budget -= c;
+    Ok(())
+}
+
+/// Advances `cur` past one Avro value without allocating heap storage.
+pub(crate) fn skip_value(
     cur: &mut ByteCursor<'_>,
     ty: &AvroType,
     zero_width_budget: &mut usize,
-) -> exn::Result<serde_json::Value, IoError> {
-    Ok(match ty {
-        AvroType::Null => serde_json::Value::Null,
-        AvroType::Boolean => serde_json::Value::Bool(cur.read_byte()? != 0),
-        AvroType::Int | AvroType::Date => serde_json::Value::Number(cur.read_int()?.into()),
+) -> exn::Result<(), IoError> {
+    match ty {
+        AvroType::Null => Ok(()),
+        AvroType::Boolean => {
+            cur.read_byte()?;
+            Ok(())
+        }
+        AvroType::Int | AvroType::Date => {
+            cur.read_int()?;
+            Ok(())
+        }
         AvroType::Long | AvroType::TimestampMillis | AvroType::TimestampMicros => {
-            serde_json::Value::Number(cur.read_long()?.into())
+            cur.read_long()?;
+            Ok(())
+        }
+        AvroType::Float => {
+            cur.read_exact(4)?;
+            Ok(())
+        }
+        AvroType::Double => {
+            cur.read_exact(8)?;
+            Ok(())
+        }
+        AvroType::Bytes | AvroType::DecimalBytes { .. } => {
+            cur.read_bytes()?;
+            Ok(())
+        }
+        AvroType::String => {
+            cur.read_str()?;
+            Ok(())
+        }
+        AvroType::Fixed { size } | AvroType::DecimalFixed { size, .. } => {
+            cur.read_exact(*size)?;
+            Ok(())
+        }
+        AvroType::Enum { symbols } => {
+            let idx = cur.read_len()?;
+            if idx >= symbols.len() {
+                exn::bail!(IoError::data_corruption(format!(
+                    "Avro enum index {idx} out of range"
+                )));
+            }
+            Ok(())
+        }
+        AvroType::Array(elem) => {
+            let zero_width_elem = elem.has_zero_byte_encoding();
+            while let Some((n, block_bytes)) = read_avro_block_count(cur, "array")? {
+                if zero_width_elem {
+                    check_zero_width_items(n, zero_width_budget)?;
+                } else if let Some(bytes) = block_bytes {
+                    cur.read_exact(bytes)?;
+                    continue;
+                } else if n > cur.remaining() as u64 {
+                    exn::bail!(IoError::data_corruption(
+                        "Avro array item count exceeds remaining input bytes"
+                    ));
+                }
+                for _ in 0..n {
+                    skip_value(cur, elem, zero_width_budget)?;
+                }
+            }
+            Ok(())
+        }
+        AvroType::Map(val_ty) => {
+            while let Some((n, block_bytes)) = read_avro_block_count(cur, "map")? {
+                if let Some(bytes) = block_bytes {
+                    cur.read_exact(bytes)?;
+                    continue;
+                }
+                if n > cur.remaining() as u64 {
+                    exn::bail!(IoError::data_corruption(
+                        "Avro map entry count exceeds remaining input bytes"
+                    ));
+                }
+                for _ in 0..n {
+                    cur.read_str()?;
+                    skip_value(cur, val_ty, zero_width_budget)?;
+                }
+            }
+            Ok(())
+        }
+        AvroType::Record { fields } => {
+            for field in fields.iter() {
+                skip_value(cur, &field.ty, zero_width_budget)?;
+            }
+            Ok(())
+        }
+        AvroType::Union(branches) => {
+            let idx = cur.read_len()?;
+            let branch = branches.get(idx).ok_or_else(|| {
+                IoError::data_corruption(format!("Avro union branch index {idx} out of range"))
+            })?;
+            skip_value(cur, branch, zero_width_budget)
+        }
+    }
+}
+
+fn decode_into_variant(
+    cur: &mut ByteCursor<'_>,
+    ty: &AvroType,
+    vb: &mut VariantBuilder,
+    zero_width_budget: &mut usize,
+) -> exn::Result<(), IoError> {
+    match ty {
+        AvroType::Null => vb.add_json_null(),
+        AvroType::Boolean => vb.add_bool(cur.read_byte()? != 0),
+        AvroType::Int | AvroType::Date => vb.add_i64(i64::from(cur.read_int()?)),
+        AvroType::Long | AvroType::TimestampMillis | AvroType::TimestampMicros => {
+            vb.add_i64(cur.read_long()?)
         }
         AvroType::Float => {
             let bits = u32::from_le_bytes(cur.read_exact(4)?.try_into().unwrap());
-            let f = f32::from_bits(bits);
-            serde_json::Number::from_f64(f64::from(f))
-                .map(serde_json::Value::Number)
-                .unwrap_or(serde_json::Value::Null)
+            let f = f64::from(f32::from_bits(bits));
+            if f.is_finite() {
+                vb.add_f64(f);
+            } else {
+                vb.add_json_null();
+            }
         }
         AvroType::Double => {
             let bits = u64::from_le_bytes(cur.read_exact(8)?.try_into().unwrap());
             let f = f64::from_bits(bits);
-            serde_json::Number::from_f64(f)
-                .map(serde_json::Value::Number)
-                .unwrap_or(serde_json::Value::Null)
+            if f.is_finite() {
+                vb.add_f64(f);
+            } else {
+                vb.add_json_null();
+            }
         }
         AvroType::Bytes => {
-            let bytes = cur.read_bytes()?;
-            serde_json::Value::String(String::from_utf8_lossy(bytes).into_owned())
+            let s = String::from_utf8_lossy(cur.read_bytes()?);
+            vb.add_string(&s).map_err(IoError::from)?;
         }
         AvroType::DecimalBytes { scale, precision } => {
             let bytes = cur.read_bytes()?;
             let unscaled = decode_decimal(bytes, *precision, *scale)?;
-            serde_json::Value::String(goose_ir::decimal::format(unscaled, *scale))
+            vb.add_string(&goose_ir::decimal::format(unscaled, *scale))
+                .map_err(IoError::from)?;
         }
         AvroType::Fixed { size } => {
-            let bytes = cur.read_exact(*size)?;
-            serde_json::Value::String(String::from_utf8_lossy(bytes).into_owned())
+            let s = String::from_utf8_lossy(cur.read_exact(*size)?);
+            vb.add_string(&s).map_err(IoError::from)?;
         }
         AvroType::DecimalFixed {
             size,
@@ -324,109 +468,346 @@ fn decode_json_value(
         } => {
             let bytes = cur.read_exact(*size)?;
             let unscaled = decode_decimal(bytes, *precision, *scale)?;
-            serde_json::Value::String(goose_ir::decimal::format(unscaled, *scale))
+            vb.add_string(&goose_ir::decimal::format(unscaled, *scale))
+                .map_err(IoError::from)?;
         }
-        AvroType::String => serde_json::Value::String(cur.read_string()?),
+        AvroType::String => {
+            vb.add_string(cur.read_str()?).map_err(IoError::from)?;
+        }
         AvroType::Enum { symbols } => {
             let idx = cur.read_len()?;
             let sym = symbols.get(idx).ok_or_else(|| {
                 IoError::data_corruption(format!("Avro enum index {idx} out of range"))
             })?;
-            serde_json::Value::String(sym.clone())
+            vb.add_string(sym).map_err(IoError::from)?;
         }
         AvroType::Array(elem) => {
-            let mut items = Vec::new();
+            vb.begin_array();
             let zero_width_elem = elem.has_zero_byte_encoding();
-            loop {
-                let count = cur.read_long()?;
-                if count == 0 {
-                    break;
-                }
-                let n = if count < 0 {
-                    let byte_size = cur.read_long()?;
-                    if byte_size < 0 {
-                        exn::bail!(IoError::data_corruption(format!(
-                            "Negative Avro array block byte size: {byte_size}"
-                        )));
-                    }
-                    count.unsigned_abs()
-                } else {
-                    count as u64
-                };
+            while let Some((n, _)) = read_avro_block_count(cur, "array")? {
                 if zero_width_elem {
-                    let Some(c) = usize::try_from(n).ok().filter(|&c| c <= *zero_width_budget)
-                    else {
-                        exn::bail!(IoError::data_corruption(format!(
-                            "Avro zero-width array elements exceed block budget ({MAX_JSON_ZERO_WIDTH_ITEMS_PER_BLOCK})"
-                        )));
-                    };
-                    *zero_width_budget -= c;
+                    check_zero_width_items(n, zero_width_budget)?;
                 } else if n > cur.remaining() as u64 {
                     exn::bail!(IoError::data_corruption(
                         "Avro array item count exceeds remaining input bytes"
                     ));
                 }
                 for _ in 0..n {
-                    items.push(decode_json_value(cur, elem, zero_width_budget)?);
+                    decode_into_variant(cur, elem, vb, zero_width_budget)?;
                 }
             }
-            serde_json::Value::Array(items)
+            vb.end_array().map_err(IoError::from)?;
         }
         AvroType::Map(val_ty) => {
-            let mut map = serde_json::Map::new();
-            loop {
-                let count = cur.read_long()?;
-                if count == 0 {
-                    break;
-                }
-                let n = if count < 0 {
-                    let byte_size = cur.read_long()?;
-                    if byte_size < 0 {
-                        exn::bail!(IoError::data_corruption(format!(
-                            "Negative Avro map block byte size: {byte_size}"
-                        )));
-                    }
-                    count.unsigned_abs()
-                } else {
-                    count as u64
-                };
+            vb.begin_object();
+            while let Some((n, _)) = read_avro_block_count(cur, "map")? {
                 if n > cur.remaining() as u64 {
                     exn::bail!(IoError::data_corruption(
                         "Avro map entry count exceeds remaining input bytes"
                     ));
                 }
                 for _ in 0..n {
-                    let k = cur.read_string()?;
-                    let v = decode_json_value(cur, val_ty, zero_width_budget)?;
-                    map.insert(k, v);
+                    let key = cur.read_str()?;
+                    vb.add_string(key).map_err(IoError::from)?;
+                    decode_into_variant(cur, val_ty, vb, zero_width_budget)?;
                 }
             }
-            serde_json::Value::Object(map)
+            vb.end_object().map_err(IoError::from)?;
         }
         AvroType::Record { fields } => {
-            let mut map = serde_json::Map::new();
+            vb.begin_object();
             for field in fields.iter() {
-                let v = decode_json_value(cur, &field.ty, zero_width_budget)?;
-                map.insert(field.name.clone(), v);
+                vb.add_string(&field.name).map_err(IoError::from)?;
+                decode_into_variant(cur, &field.ty, vb, zero_width_budget)?;
             }
-            serde_json::Value::Object(map)
+            vb.end_object().map_err(IoError::from)?;
         }
         AvroType::Union(branches) => {
             let idx = cur.read_len()?;
             let branch = branches.get(idx).ok_or_else(|| {
                 IoError::data_corruption(format!("Avro union branch index {idx} out of range"))
             })?;
-            decode_json_value(cur, branch, zero_width_budget)?
+            decode_into_variant(cur, branch, vb, zero_width_budget)?;
         }
-    })
+    }
+    Ok(())
 }
 
-pub(crate) fn decode_scalar(
+pub(crate) enum ColumnBuilder {
+    Null {
+        len: usize,
+    },
+    Boolean {
+        values: MutableBitmap,
+        nulls: Option<MutableBitmap>,
+        len: usize,
+        cap: usize,
+    },
+    Int32 {
+        values: MutableBuffer<i32>,
+        nulls: Option<MutableBitmap>,
+        cap: usize,
+    },
+    Date32 {
+        values: MutableBuffer<i32>,
+        nulls: Option<MutableBitmap>,
+        cap: usize,
+    },
+    Int64 {
+        values: MutableBuffer<i64>,
+        nulls: Option<MutableBitmap>,
+        cap: usize,
+    },
+    TimestampMicros {
+        values: MutableBuffer<i64>,
+        nulls: Option<MutableBitmap>,
+        cap: usize,
+    },
+    Float32 {
+        values: MutableBuffer<f32>,
+        nulls: Option<MutableBitmap>,
+        cap: usize,
+    },
+    Float64 {
+        values: MutableBuffer<f64>,
+        nulls: Option<MutableBitmap>,
+        cap: usize,
+    },
+    Decimal128 {
+        values: MutableBuffer<i128>,
+        precision: u8,
+        scale: i8,
+        nulls: Option<MutableBitmap>,
+        cap: usize,
+    },
+    Utf8 {
+        builder: StringViewBuilder,
+        cap: usize,
+    },
+    Binary {
+        builder: BinaryViewBuilder,
+        cap: usize,
+    },
+    Variant {
+        builder: VariantVectorBuilder,
+        scratch: VariantBuilder,
+        cap: usize,
+    },
+}
+
+fn push_validity(nulls: &mut Option<MutableBitmap>, len_before: usize, valid: bool) {
+    if let Some(bm) = nulls {
+        bm.push(valid);
+    } else if !valid {
+        let mut bm = MutableBitmap::new_all_set(len_before);
+        bm.push(false);
+        *nulls = Some(bm);
+    }
+}
+
+impl ColumnBuilder {
+    pub(crate) fn new(dt: &DataType, cap: usize) -> exn::Result<Self, IoError> {
+        Ok(match *dt {
+            DataType::Null => Self::Null { len: 0 },
+            DataType::Boolean => Self::Boolean {
+                values: MutableBitmap::with_capacity(cap),
+                nulls: None,
+                len: 0,
+                cap,
+            },
+            DataType::Int32 => Self::Int32 {
+                values: MutableBuffer::with_capacity(cap),
+                nulls: None,
+                cap,
+            },
+            DataType::Date32 => Self::Date32 {
+                values: MutableBuffer::with_capacity(cap),
+                nulls: None,
+                cap,
+            },
+            DataType::Int64 => Self::Int64 {
+                values: MutableBuffer::with_capacity(cap),
+                nulls: None,
+                cap,
+            },
+            DataType::TimestampMicros => Self::TimestampMicros {
+                values: MutableBuffer::with_capacity(cap),
+                nulls: None,
+                cap,
+            },
+            DataType::Float32 => Self::Float32 {
+                values: MutableBuffer::with_capacity(cap),
+                nulls: None,
+                cap,
+            },
+            DataType::Float64 => Self::Float64 {
+                values: MutableBuffer::with_capacity(cap),
+                nulls: None,
+                cap,
+            },
+            DataType::Decimal(precision, scale) => Self::Decimal128 {
+                values: MutableBuffer::with_capacity(cap),
+                precision,
+                scale,
+                nulls: None,
+                cap,
+            },
+            DataType::Utf8 => Self::Utf8 {
+                builder: StringViewBuilder::with_capacity(cap),
+                cap,
+            },
+            DataType::Binary => Self::Binary {
+                builder: BinaryViewBuilder::with_capacity(cap),
+                cap,
+            },
+            DataType::Variant => Self::Variant {
+                builder: VariantVectorBuilder::with_capacity(cap),
+                scratch: VariantBuilder::new(),
+                cap,
+            },
+            _ => exn::bail!(IoError::data_corruption(format!(
+                "Unsupported Avro target DataType: {dt:?}"
+            ))),
+        })
+    }
+
+    pub(crate) fn push_null(&mut self) {
+        match self {
+            Self::Null { len } => *len += 1,
+            Self::Boolean {
+                values, nulls, len, ..
+            } => {
+                push_validity(nulls, *len, false);
+                values.push(false);
+                *len += 1;
+            }
+            Self::Int32 { values, nulls, .. } | Self::Date32 { values, nulls, .. } => {
+                push_validity(nulls, values.len(), false);
+                values.push(0);
+            }
+            Self::Int64 { values, nulls, .. } | Self::TimestampMicros { values, nulls, .. } => {
+                push_validity(nulls, values.len(), false);
+                values.push(0);
+            }
+            Self::Float32 { values, nulls, .. } => {
+                push_validity(nulls, values.len(), false);
+                values.push(0.0);
+            }
+            Self::Float64 { values, nulls, .. } => {
+                push_validity(nulls, values.len(), false);
+                values.push(0.0);
+            }
+            Self::Decimal128 { values, nulls, .. } => {
+                push_validity(nulls, values.len(), false);
+                values.push(0);
+            }
+            Self::Utf8 { builder, .. } => builder.append_null(),
+            Self::Binary { builder, .. } => builder.append_null(),
+            Self::Variant { builder, .. } => builder.append_null(),
+        }
+    }
+
+    pub(crate) fn finish_and_reset(&mut self) -> Vector {
+        match self {
+            Self::Null { len } => {
+                let n = std::mem::take(len);
+                Vector::new_null(DataType::Null, n)
+            }
+            Self::Boolean {
+                values,
+                nulls,
+                len,
+                cap,
+            } => {
+                let v = std::mem::replace(values, MutableBitmap::with_capacity(*cap)).freeze();
+                let n = nulls.take().map(MutableBitmap::freeze);
+                *len = 0;
+                Vector::Flat(FlatVector::Boolean {
+                    values: v,
+                    nulls: n,
+                })
+            }
+            Self::Int32 { values, nulls, cap } => {
+                let v = std::mem::replace(values, MutableBuffer::with_capacity(*cap)).freeze();
+                Vector::Flat(FlatVector::Int32 {
+                    values: v,
+                    nulls: nulls.take().map(MutableBitmap::freeze),
+                })
+            }
+            Self::Date32 { values, nulls, cap } => {
+                let v = std::mem::replace(values, MutableBuffer::with_capacity(*cap)).freeze();
+                Vector::Flat(FlatVector::Date32 {
+                    values: v,
+                    nulls: nulls.take().map(MutableBitmap::freeze),
+                })
+            }
+            Self::Int64 { values, nulls, cap } => {
+                let v = std::mem::replace(values, MutableBuffer::with_capacity(*cap)).freeze();
+                Vector::Flat(FlatVector::Int64 {
+                    values: v,
+                    nulls: nulls.take().map(MutableBitmap::freeze),
+                })
+            }
+            Self::TimestampMicros { values, nulls, cap } => {
+                let v = std::mem::replace(values, MutableBuffer::with_capacity(*cap)).freeze();
+                Vector::Flat(FlatVector::TimestampMicros {
+                    values: v,
+                    nulls: nulls.take().map(MutableBitmap::freeze),
+                })
+            }
+            Self::Float32 { values, nulls, cap } => {
+                let v = std::mem::replace(values, MutableBuffer::with_capacity(*cap)).freeze();
+                Vector::Flat(FlatVector::Float32 {
+                    values: v,
+                    nulls: nulls.take().map(MutableBitmap::freeze),
+                })
+            }
+            Self::Float64 { values, nulls, cap } => {
+                let v = std::mem::replace(values, MutableBuffer::with_capacity(*cap)).freeze();
+                Vector::Flat(FlatVector::Float64 {
+                    values: v,
+                    nulls: nulls.take().map(MutableBitmap::freeze),
+                })
+            }
+            Self::Decimal128 {
+                values,
+                precision,
+                scale,
+                nulls,
+                cap,
+            } => {
+                let v = std::mem::replace(values, MutableBuffer::with_capacity(*cap)).freeze();
+                Vector::Flat(FlatVector::Decimal128 {
+                    values: v,
+                    precision: *precision,
+                    scale: *scale,
+                    nulls: nulls.take().map(MutableBitmap::freeze),
+                })
+            }
+            Self::Utf8 { builder, cap } => {
+                let b = std::mem::replace(builder, StringViewBuilder::with_capacity(*cap));
+                Vector::Flat(b.finish())
+            }
+            Self::Binary { builder, cap } => {
+                let b = std::mem::replace(builder, BinaryViewBuilder::with_capacity(*cap));
+                Vector::Flat(b.finish())
+            }
+            Self::Variant { builder, cap, .. } => {
+                let b = std::mem::replace(builder, VariantVectorBuilder::with_capacity(*cap));
+                Vector::Flat(b.finish())
+            }
+        }
+    }
+}
+
+/// Decodes one Avro value directly into `builder`, returning any variable-width payload bytes
+/// appended for batch-size accounting.
+pub(crate) fn decode_into_builder(
     cur: &mut ByteCursor<'_>,
     ty: &AvroType,
-    target_dt: &DataType,
+    builder: &mut ColumnBuilder,
     zero_width_budget: &mut usize,
-) -> exn::Result<ScalarValue, IoError> {
+) -> exn::Result<usize, IoError> {
     if let AvroType::Union(branches) = ty
         && branches.len() == 2
         && (matches!(branches[0], AvroType::Null) ^ matches!(branches[1], AvroType::Null))
@@ -436,64 +817,139 @@ pub(crate) fn decode_scalar(
             IoError::data_corruption(format!("Avro union branch index {idx} out of range"))
         })?;
         if matches!(branch, AvroType::Null) {
-            return Ok(ScalarValue::Null(target_dt.clone()));
+            builder.push_null();
+            return Ok(0);
         }
-        return decode_scalar(cur, branch, target_dt, zero_width_budget);
+        return decode_into_builder(cur, branch, builder, zero_width_budget);
     }
 
-    Ok(match ty {
-        AvroType::Null => ScalarValue::Null(target_dt.clone()),
-        AvroType::Boolean => ScalarValue::Boolean(cur.read_byte()? != 0),
-        AvroType::Int => ScalarValue::Int32(cur.read_int()?),
-        AvroType::Date => ScalarValue::Date32(cur.read_int()?),
-        AvroType::Long => ScalarValue::Int64(cur.read_long()?),
-        AvroType::TimestampMillis => {
+    match (ty, builder) {
+        (AvroType::Null, builder) => {
+            builder.push_null();
+            Ok(0)
+        }
+        (
+            AvroType::Boolean,
+            ColumnBuilder::Boolean {
+                values, nulls, len, ..
+            },
+        ) => {
+            push_validity(nulls, *len, true);
+            values.push(cur.read_byte()? != 0);
+            *len += 1;
+            Ok(0)
+        }
+        (AvroType::Int, ColumnBuilder::Int32 { values, nulls, .. })
+        | (AvroType::Date, ColumnBuilder::Date32 { values, nulls, .. }) => {
+            let v = cur.read_int()?;
+            push_validity(nulls, values.len(), true);
+            values.push(v);
+            Ok(0)
+        }
+        (AvroType::Long, ColumnBuilder::Int64 { values, nulls, .. })
+        | (AvroType::TimestampMicros, ColumnBuilder::TimestampMicros { values, nulls, .. }) => {
+            let v = cur.read_long()?;
+            push_validity(nulls, values.len(), true);
+            values.push(v);
+            Ok(0)
+        }
+        (AvroType::TimestampMillis, ColumnBuilder::TimestampMicros { values, nulls, .. }) => {
             let ms = cur.read_long()?;
             let us = ms.checked_mul(1000).ok_or_else(|| {
                 IoError::data_corruption("Avro timestamp-millis overflows microseconds")
             })?;
-            ScalarValue::TimestampMicros(us)
+            push_validity(nulls, values.len(), true);
+            values.push(us);
+            Ok(0)
         }
-        AvroType::TimestampMicros => ScalarValue::TimestampMicros(cur.read_long()?),
-        AvroType::Float => {
+        (AvroType::Float, ColumnBuilder::Float32 { values, nulls, .. }) => {
             let bits = u32::from_le_bytes(cur.read_exact(4)?.try_into().unwrap());
-            ScalarValue::Float32(f32::from_bits(bits))
+            push_validity(nulls, values.len(), true);
+            values.push(f32::from_bits(bits));
+            Ok(0)
         }
-        AvroType::Double => {
+        (AvroType::Double, ColumnBuilder::Float64 { values, nulls, .. }) => {
             let bits = u64::from_le_bytes(cur.read_exact(8)?.try_into().unwrap());
-            ScalarValue::Float64(f64::from_bits(bits))
+            push_validity(nulls, values.len(), true);
+            values.push(f64::from_bits(bits));
+            Ok(0)
         }
-        AvroType::Bytes => ScalarValue::Binary(cur.read_bytes()?.to_vec()),
-        AvroType::DecimalBytes { precision, scale } => {
+        (AvroType::Bytes, ColumnBuilder::Binary { builder, .. }) => {
             let raw = cur.read_bytes()?;
-            ScalarValue::Decimal128(decode_decimal(raw, *precision, *scale)?, *precision, *scale)
+            builder.try_append(raw).map_err(IoError::from_vector)?;
+            Ok(raw.len())
         }
-        AvroType::Fixed { size } => ScalarValue::Binary(cur.read_exact(*size)?.to_vec()),
-        AvroType::DecimalFixed {
-            size,
-            precision,
-            scale,
-        } => {
+        (AvroType::Fixed { size }, ColumnBuilder::Binary { builder, .. }) => {
             let raw = cur.read_exact(*size)?;
-            ScalarValue::Decimal128(decode_decimal(raw, *precision, *scale)?, *precision, *scale)
+            builder.try_append(raw).map_err(IoError::from_vector)?;
+            Ok(raw.len())
         }
-        AvroType::String => ScalarValue::Utf8(cur.read_string()?),
-        AvroType::Enum { symbols } => {
+        (
+            AvroType::DecimalBytes { precision, scale },
+            ColumnBuilder::Decimal128 {
+                values,
+                precision: target_p,
+                scale: target_s,
+                nulls,
+                ..
+            },
+        ) if *precision == *target_p && *scale == *target_s => {
+            let raw = cur.read_bytes()?;
+            let v = decode_decimal(raw, *precision, *scale)?;
+            push_validity(nulls, values.len(), true);
+            values.push(v);
+            Ok(0)
+        }
+        (
+            AvroType::DecimalFixed {
+                size,
+                precision,
+                scale,
+            },
+            ColumnBuilder::Decimal128 {
+                values,
+                precision: target_p,
+                scale: target_s,
+                nulls,
+                ..
+            },
+        ) if *precision == *target_p && *scale == *target_s => {
+            let raw = cur.read_exact(*size)?;
+            let v = decode_decimal(raw, *precision, *scale)?;
+            push_validity(nulls, values.len(), true);
+            values.push(v);
+            Ok(0)
+        }
+        (AvroType::String, ColumnBuilder::Utf8 { builder, .. }) => {
+            let text = cur.read_str()?;
+            builder.try_append_str(text).map_err(IoError::from_vector)?;
+            Ok(text.len())
+        }
+        (AvroType::Enum { symbols }, ColumnBuilder::Utf8 { builder, .. }) => {
             let idx = cur.read_len()?;
             let sym = symbols.get(idx).ok_or_else(|| {
                 IoError::data_corruption(format!("Avro enum index {idx} out of range"))
             })?;
-            ScalarValue::Utf8(sym.clone())
+            builder.try_append_str(sym).map_err(IoError::from_vector)?;
+            Ok(sym.len())
         }
-        AvroType::Array(_) | AvroType::Map(_) | AvroType::Record { .. } | AvroType::Union(_) => {
-            let json = decode_json_value(cur, ty, zero_width_budget)?;
-            let raw = serde_json::to_string(&json).map_err(|e| {
-                IoError::data_corruption(format!("Failed to serialize Avro complex value: {e}"))
-            })?;
-            let variant = goose_ir::variant::parse_json(&raw).map_err(|e| {
-                IoError::data_corruption(format!("Failed to encode Avro Variant value: {e}"))
-            })?;
-            ScalarValue::Variant(variant)
+        (
+            AvroType::Array(_) | AvroType::Map(_) | AvroType::Record { .. } | AvroType::Union(_),
+            ColumnBuilder::Variant {
+                builder, scratch, ..
+            },
+        ) => {
+            scratch.clear();
+            let start_pos = cur.pos;
+            decode_into_variant(cur, ty, scratch, zero_width_budget)?;
+            let bytes = cur.pos.saturating_sub(start_pos);
+            builder
+                .try_append_builder(scratch)
+                .map_err(IoError::from_vector)?;
+            Ok(bytes)
         }
-    })
+        _ => exn::bail!(IoError::data_corruption(
+            "Avro column type mismatch against target schema"
+        )),
+    }
 }

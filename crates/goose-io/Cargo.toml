@@ -79,7 +79,7 @@ snap = { workspace = true }
 tokio = { workspace = true }
 zstd = { workspace = true }
 # File encoding and format interoperability.
-arrow-array = { workspace = true }
+arrow-array = { workspace = true, features = ["ffi"] }
 arrow-buffer = { workspace = true }
 arrow-ipc = { workspace = true }
 arrow-schema = { workspace = true }

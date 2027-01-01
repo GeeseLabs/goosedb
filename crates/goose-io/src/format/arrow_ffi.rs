@@ -15,11 +15,15 @@
 //! Apache Arrow C Data Interface (`ArrowSchema`, `ArrowArray`) and
 //! C Stream Interface (`ArrowArrayStream`) export and import.
 //!
+//! Routes C Data Interface serialization through `arrow_array::ffi::{from_ffi, to_ffi}` and the
+//! shared `RecordBatch <-> RowVector` converters in [`crate::arrow_batch`] and
+//! `goose_parquet::variant::arrow_convert`.
+//!
 //! - Zero-copy buffer export for flat primitive Goose vectors (`AlignedBuffer<T>` kept alive until
 //!   the consumer invokes `ArrowArray::release`).
 //! - Encodes `DataType::Variant` as UTF-8 JSON (`u`/`U`) carrying Arrow schema extension metadata
 //!   `ARROW:extension:name = goose.variant_json` for Arrow C host applications, and decodes
-//!   `goose.variant_json` columns back into `FlatVector::Variant` on import.
+//!   `goose.variant_json` / `arrow.json` and nested Arrow columns into `FlatVector::Variant`.
 //! - Deterministic, leak-free `release` callbacks marking `release = None` after freeing resources.
 
 use std::os::raw::c_char;
@@ -29,9 +33,6 @@ use std::ptr;
 
 pub(crate) mod export;
 mod import;
-mod import_bytes;
-mod import_nested;
-mod import_schema;
 mod raw;
 
 pub use export::export_arrow_array;

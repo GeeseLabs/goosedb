@@ -14,297 +14,299 @@
 
 use std::sync::Arc;
 
+use arrow_array::Array;
+use arrow_array::StructArray;
+use arrow_schema::DataType as ArrowDataType;
+use arrow_schema::Field as ArrowField;
 use goose_ir::DataType;
+use goose_ir::Field;
 use goose_ir::Schema;
-use goose_ir::VariantBuilder;
-use goose_vector::AlignedBuffer;
-use goose_vector::BinaryView;
-use goose_vector::BinaryViewBuilder;
+use goose_parquet::variant::ffi_array_to_vector;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
-use goose_vector::MutableBuffer;
+use goose_vector::MutableBitmap;
 use goose_vector::RowVector;
-use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
 use crate::IoError;
+use crate::arrow_ffi::ARROW_FLAG_NULLABLE;
 use crate::arrow_ffi::ArrowArray;
 use crate::arrow_ffi::ArrowArrayStream;
 use crate::arrow_ffi::ArrowSchema;
-use crate::arrow_ffi::import_bytes::ByteColumnSink;
-use crate::arrow_ffi::import_bytes::VariantJsonSink;
-use crate::arrow_ffi::import_bytes::import_arrow_bytes;
-use crate::arrow_ffi::import_bytes::import_views;
-use crate::arrow_ffi::import_schema::ImportedColKind;
-pub use crate::arrow_ffi::import_schema::import_arrow_schema;
-use crate::arrow_ffi::import_schema::import_arrow_schema_internal;
-use crate::arrow_ffi::raw::ArrowArrayView;
-use crate::arrow_ffi::raw::ArrowSchemaView;
 use crate::arrow_ffi::raw::ArrowStreamReader;
-use crate::arrow_ffi::raw::FfiScalar;
-use crate::arrow_ffi::raw::borrow_schema_and_array;
+use crate::arrow_ffi::raw::ValidatedSchema;
+use crate::arrow_ffi::raw::import_borrowed_struct_array;
+use crate::arrow_ffi::raw::validate_and_parse_schema;
+use crate::arrow_ffi::raw::validate_parameter_row_array;
+use crate::arrow_ipc::goose_data_type_from_arrow;
+use crate::arrow_ipc::is_json_extension;
 
-fn decode_dictionary_indices<T: FfiScalar + TryInto<u32>>(
-    array: ArrowArrayView<'_>,
-    nulls: Option<&Bitmap>,
-    count: usize,
-) -> exn::Result<AlignedBuffer<u32>, IoError> {
-    let indices = array.values::<T>()?;
-    let mut result = MutableBuffer::with_capacity(indices.len());
-    for (i, &index) in indices.iter().enumerate() {
-        if nulls.is_some_and(|b| !b.is_set(i)) {
-            result.push(0);
-            continue;
-        }
-        let index = index
-            .try_into()
-            .ok()
-            .filter(|index| (*index as usize) < count)
-            .ok_or_else(|| IoError::data_corruption("Arrow dictionary index out of bounds"))?;
-        result.push(index);
-    }
-    Ok(result.freeze())
+/// One statement-local Arrow table with its independently owned batches.
+pub struct ArrowTableArgument {
+    pub name: String,
+    pub schema: Schema,
+    pub batches: Vec<RowVector>,
 }
 
-pub(crate) fn import_arrow_column(
-    array: ArrowArrayView<'_>,
-    kind: &ImportedColKind,
-    start: usize,
-    len: usize,
-    parent_valid: Option<&Bitmap>,
-) -> exn::Result<Vector, IoError> {
-    let array = array.slice(start, len)?;
-    if matches!(kind, ImportedColKind::Null) {
-        return Ok(Vector::new_null(DataType::Null, len));
-    }
-    let child_valid = array.validity()?;
-    let nulls = match (child_valid, parent_valid) {
-        (Some(child), Some(parent)) => Some(child.bitwise_and(parent)),
-        (None, Some(parent)) => Some(parent.clone()),
-        (child, None) => child,
-    };
+struct ParsedStructSchema {
+    goose: Schema,
+    arrow_type: ArrowDataType,
+}
 
-    macro_rules! direct_prim {
-        ($T:ty, $Variant:ident) => {
-            FlatVector::$Variant {
-                values: AlignedBuffer::from_slice(&array.values::<$T>()?),
-                nulls,
-            }
-        };
+fn validate_map_key_type(dt: &ArrowDataType) -> exn::Result<(), IoError> {
+    match dt {
+        ArrowDataType::Dictionary(_, value_dt) => validate_map_key_type(value_dt),
+        ArrowDataType::Null
+        | ArrowDataType::Struct(_)
+        | ArrowDataType::List(_)
+        | ArrowDataType::LargeList(_)
+        | ArrowDataType::FixedSizeList(_, _)
+        | ArrowDataType::Map(_, _)
+        | ArrowDataType::Duration(_) => exn::bail!(IoError::data_corruption(format!(
+            "Unsupported Arrow map key type {dt}"
+        ))),
+        _ => Ok(()),
     }
+}
 
-    let flat = match kind {
-        ImportedColKind::Nested(layout) => layout.import(array, nulls.as_ref())?,
-        ImportedColKind::Dictionary { index, values } => {
-            let dictionary = array.dictionary()?;
-            let count = dictionary.len();
-            let values = import_arrow_column(dictionary, values, 0, count, None)?;
-            macro_rules! decode {
-                ($ty:ty) => {
-                    decode_dictionary_indices::<$ty>(array, nulls.as_ref(), count)?
-                };
+fn validate_nested_map_keys(dt: &ArrowDataType) -> exn::Result<(), IoError> {
+    match dt {
+        ArrowDataType::Struct(fields) => {
+            for f in fields {
+                validate_nested_map_keys(f.data_type())?;
             }
-            let codes = match index.as_ref() {
-                ImportedColKind::Int8 => decode!(i8),
-                ImportedColKind::Int16 => decode!(i16),
-                ImportedColKind::Int32 => decode!(i32),
-                ImportedColKind::Int64 => decode!(i64),
-                ImportedColKind::UInt8 => decode!(u8),
-                ImportedColKind::UInt16 => decode!(u16),
-                ImportedColKind::UInt32 => decode!(u32),
-                ImportedColKind::UInt64 => decode!(u64),
-                _ => unreachable!("validated Arrow index type"),
+        }
+        ArrowDataType::List(item)
+        | ArrowDataType::LargeList(item)
+        | ArrowDataType::FixedSizeList(item, _) => {
+            validate_nested_map_keys(item.data_type())?;
+        }
+        ArrowDataType::Map(entries, _) => {
+            let ArrowDataType::Struct(entry_fields) = entries.data_type() else {
+                exn::bail!(IoError::data_corruption(
+                    "Arrow map entries must be a 2-field struct"
+                ));
             };
-            if count == 0 {
-                return Ok(Vector::new_null(values.data_type(), len));
-            }
-            return Vector::from_dictionary(codes, values, nulls).map_err(IoError::from_vector);
-        }
-        ImportedColKind::Boolean => FlatVector::Boolean {
-            values: array.bitmap(1)?.ok_or_else(|| {
-                IoError::data_corruption("ArrowArray boolean data buffer is null")
-            })?,
-            nulls,
-        },
-        ImportedColKind::View { binary, variant } => {
-            let imported = if *binary {
-                let (views, buffers) = import_views(array, nulls.as_ref(), false, BinaryView)?;
-                FlatVector::Binary {
-                    views,
-                    buffers,
-                    nulls,
-                }
-            } else {
-                let (views, buffers) =
-                    import_views(array, nulls.as_ref(), true, std::convert::identity)?;
-                if *variant {
-                    let mut sink = VariantJsonSink {
-                        builder: VariantVectorBuilder::with_capacity(len),
-                        scratch: VariantBuilder::new(),
-                    };
-                    for (i, view) in views.iter().enumerate() {
-                        if nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
-                            sink.append_null();
-                        } else {
-                            sink.append_bytes(view.as_bytes(&buffers), "Variant")?;
-                        }
-                    }
-                    return Ok(Vector::Flat(sink.finish()));
-                }
-                FlatVector::Utf8 {
-                    views,
-                    buffers,
-                    nulls,
-                    is_ascii: false,
-                }
-            };
-            imported.repack_sparse_slabs_opt().unwrap_or(imported)
-        }
-        ImportedColKind::FixedBinary(width) => {
-            let data = array.fixed_bytes(*width)?;
-            let mut out = BinaryViewBuilder::with_capacity(len);
-            for i in 0..len {
-                if nulls.as_ref().is_some_and(|v| !v.is_set(i)) {
-                    out.append_null();
-                } else {
-                    let start = i * width;
-                    let bytes = &data[start..start + width];
-                    out.try_append(bytes).map_err(IoError::from_vector)?;
-                }
-            }
-            out.finish()
-        }
-        ImportedColKind::Float16 => {
-            let raw = array.values::<u16>()?;
-            let values = raw
-                .iter()
-                .map(|&bits| {
-                    let sign = if bits & 0x8000 == 0 { 1.0 } else { -1.0 };
-                    let exponent = (bits >> 10) & 31;
-                    let fraction = f32::from(bits & 1023);
-                    sign * match exponent {
-                        0 => fraction * 2f32.powi(-24),
-                        31 if fraction == 0.0 => f32::INFINITY,
-                        31 => f32::NAN,
-                        e => (1.0 + fraction / 1024.0) * 2f32.powi(i32::from(e) - 15),
-                    }
-                })
-                .collect::<Vec<_>>();
-            FlatVector::Float32 {
-                values: AlignedBuffer::from_slice(&values),
-                nulls,
-            }
-        }
-        ImportedColKind::Date64 => {
-            let raw = array.values::<i64>()?;
-            let values = raw
-                .iter()
-                .enumerate()
-                .map(|(i, v)| {
-                    if nulls.as_ref().is_some_and(|b| !b.is_set(i)) {
-                        Ok(0)
-                    } else {
-                        i32::try_from(v.div_euclid(86_400_000))
-                            .map_err(|_| IoError::overflow("Arrow date exceeds date range"))
-                    }
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            FlatVector::Date32 {
-                values: AlignedBuffer::from_slice(&values),
-                nulls,
-            }
-        }
-        ImportedColKind::Ticks { narrow, scale, div } => {
-            let raw = if *narrow {
-                let ticks = array.values::<i32>()?;
-                std::borrow::Cow::Owned(ticks.iter().map(|&n| i64::from(n)).collect::<Vec<_>>())
-            } else {
-                array.values::<i64>()?
-            };
-            let scaled = raw
-                .iter()
-                .enumerate()
-                .map(|(i, v)| {
-                    if nulls.as_ref().is_some_and(|b| !b.is_set(i)) {
-                        Ok(0)
-                    } else {
-                        v.checked_mul(*scale)
-                            .map(|n| n.div_euclid(*div))
-                            .ok_or_else(|| {
-                                IoError::overflow("Arrow time exceeds microsecond range")
-                            })
-                    }
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            FlatVector::Int64 {
-                values: AlignedBuffer::from_slice(&scaled),
-                nulls,
-            }
-        }
-        ImportedColKind::Int32 => direct_prim!(i32, Int32),
-        ImportedColKind::Int8 => direct_prim!(i8, Int8),
-        ImportedColKind::Int16 => direct_prim!(i16, Int16),
-        ImportedColKind::UInt8 => direct_prim!(u8, UInt8),
-        ImportedColKind::UInt16 => direct_prim!(u16, UInt16),
-        ImportedColKind::UInt32 => direct_prim!(u32, UInt32),
-        ImportedColKind::UInt64 => direct_prim!(u64, UInt64),
-        ImportedColKind::Int64 => direct_prim!(i64, Int64),
-        ImportedColKind::Float32 => direct_prim!(f32, Float32),
-        ImportedColKind::Float64 => direct_prim!(f64, Float64),
-        ImportedColKind::Date32 => direct_prim!(i32, Date32),
-        ImportedColKind::Timestamp {
-            unit_scale_to_micros,
-            div,
-        } => {
-            let raw = array.values::<i64>()?;
-            let values = if *unit_scale_to_micros == 1 && *div == 1 {
-                AlignedBuffer::from_slice(&raw)
-            } else {
-                let scaled: Vec<i64> = raw
-                    .iter()
-                    .enumerate()
-                    .map(|(row, &v)| {
-                        if nulls.as_ref().is_some_and(|valid| !valid.is_set(row)) {
-                            return Ok(0);
-                        }
-                        v.checked_mul(*unit_scale_to_micros)
-                            .map(|ticks| ticks.div_euclid(*div))
-                            .ok_or_else(|| {
-                                IoError::overflow("Arrow timestamp exceeds microsecond range")
-                            })
-                    })
-                    .collect::<Result<_, _>>()?;
-                AlignedBuffer::from_slice(&scaled)
-            };
-            FlatVector::TimestampMicros { values, nulls }
-        }
-        ImportedColKind::Decimal128 { precision, scale } => {
-            let values = array.values::<i128>()?;
-            let limit = 10i128.pow(u32::from(*precision));
-            if values.iter().enumerate().any(|(row, &value)| {
-                nulls.as_ref().is_none_or(|valid| valid.is_set(row))
-                    && (value <= -limit || value >= limit)
-            }) {
-                exn::bail!(IoError::overflow(
-                    "Arrow Decimal128 value exceeds its declared precision"
+            if entry_fields.len() != 2 {
+                exn::bail!(IoError::data_corruption(
+                    "Arrow map entries must have key and value fields"
                 ));
             }
-            FlatVector::Decimal128 {
-                values: AlignedBuffer::from_slice(&values),
-                precision: *precision,
-                scale: *scale,
-                nulls,
+            validate_map_key_type(entry_fields[0].data_type())?;
+            validate_nested_map_keys(entry_fields[1].data_type())?;
+        }
+        ArrowDataType::Dictionary(_, value_dt) => validate_nested_map_keys(value_dt)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn normalize_arrow_type_for_ffi(dt: &ArrowDataType) -> ArrowDataType {
+    match dt {
+        ArrowDataType::Struct(fields) => ArrowDataType::Struct(
+            fields
+                .iter()
+                .map(|f| {
+                    Arc::new(
+                        ArrowField::clone(f.as_ref())
+                            .with_data_type(normalize_arrow_type_for_ffi(f.data_type())),
+                    )
+                })
+                .collect(),
+        ),
+        ArrowDataType::List(item) => ArrowDataType::List(Arc::new(
+            ArrowField::clone(item.as_ref())
+                .with_data_type(normalize_arrow_type_for_ffi(item.data_type())),
+        )),
+        ArrowDataType::LargeList(item) => ArrowDataType::LargeList(Arc::new(
+            ArrowField::clone(item.as_ref())
+                .with_data_type(normalize_arrow_type_for_ffi(item.data_type())),
+        )),
+        ArrowDataType::FixedSizeList(item, size) => ArrowDataType::FixedSizeList(
+            Arc::new(
+                ArrowField::clone(item.as_ref())
+                    .with_data_type(normalize_arrow_type_for_ffi(item.data_type())),
+            ),
+            *size,
+        ),
+        ArrowDataType::Map(entries, sorted) => {
+            if let ArrowDataType::Struct(entry_fields) = entries.data_type()
+                && entry_fields.len() == 2
+            {
+                let key = Arc::new(
+                    ArrowField::clone(entry_fields[0].as_ref())
+                        .with_data_type(normalize_arrow_type_for_ffi(entry_fields[0].data_type()))
+                        .with_nullable(false),
+                );
+                let val = Arc::new(
+                    ArrowField::clone(entry_fields[1].as_ref())
+                        .with_data_type(normalize_arrow_type_for_ffi(entry_fields[1].data_type())),
+                );
+                let norm_entries = Arc::new(
+                    ArrowField::clone(entries.as_ref())
+                        .with_data_type(ArrowDataType::Struct(vec![key, val].into()))
+                        .with_nullable(false),
+                );
+                ArrowDataType::Map(norm_entries, *sorted)
+            } else {
+                dt.clone()
             }
         }
-        ImportedColKind::Utf8 | ImportedColKind::VariantJsonUtf8 | ImportedColKind::Binary => {
-            import_arrow_bytes::<i32>(array, nulls.as_ref(), kind)?
+        ArrowDataType::Dictionary(k, v) => {
+            ArrowDataType::Dictionary(k.clone(), Box::new(normalize_arrow_type_for_ffi(v)))
         }
-        ImportedColKind::LargeUtf8
-        | ImportedColKind::VariantJsonLargeUtf8
-        | ImportedColKind::LargeBinary => import_arrow_bytes::<i64>(array, nulls.as_ref(), kind)?,
-        ImportedColKind::Null => unreachable!("handled above"),
+        _ => dt.clone(),
+    }
+}
+
+fn parse_struct_schema(
+    validated: ValidatedSchema,
+    named_parameters: bool,
+) -> exn::Result<ParsedStructSchema, IoError> {
+    let ArrowDataType::Struct(arrow_fields) = validated.root_field.data_type().clone() else {
+        exn::bail!(IoError::data_corruption(
+            "Expected Arrow struct schema '+s'"
+        ));
     };
-    Ok(Vector::Flat(flat))
+    let root_nullable = (validated.root_flags & ARROW_FLAG_NULLABLE) != 0;
+    let mut goose_fields = Vec::with_capacity(arrow_fields.len());
+    for (i, (af, meta)) in arrow_fields
+        .iter()
+        .zip(validated.child_meta.iter())
+        .enumerate()
+    {
+        let is_dict = matches!(af.data_type(), ArrowDataType::Dictionary(_, _));
+        if named_parameters && (is_dict || meta.n_children != 0 || !meta.has_name) {
+            exn::bail!(IoError::invalid_sql(
+                "Arrow parameters require named scalar fields without dictionaries"
+            ));
+        }
+        let name = if meta.has_name {
+            af.name().clone()
+        } else {
+            format!("col_{i}")
+        };
+        if named_parameters && name.is_empty() {
+            exn::bail!(IoError::invalid_sql(
+                "Arrow parameter field names must not be empty"
+            ));
+        }
+        let dt = goose_data_type_from_arrow(af.data_type(), is_json_extension(af), 0)?;
+        validate_nested_map_keys(af.data_type())?;
+        let nullable = root_nullable || af.is_nullable() || is_dict;
+        goose_fields.push(Field::new(name, dt, nullable));
+    }
+    let arrow_type = ArrowDataType::Struct(
+        arrow_fields
+            .iter()
+            .map(|f| {
+                let norm_dt = normalize_arrow_type_for_ffi(f.data_type());
+                let mut field = ArrowField::clone(f.as_ref()).with_data_type(norm_dt);
+                if root_nullable {
+                    field = field.with_nullable(true);
+                }
+                Arc::new(field)
+            })
+            .collect(),
+    );
+    Ok(ParsedStructSchema {
+        goose: Schema::new(goose_fields),
+        arrow_type,
+    })
+}
+
+/// Imports an Apache Arrow C [`ArrowSchema`] (`+s` struct) into a Goose [`Schema`].
+///
+/// # Safety
+/// Throughout the call, each non-null child or dictionary must point to a live schema
+/// satisfying this same contract. Non-null child arrays must cover `n_children` pointers,
+/// names and formats must be NUL-terminated, and metadata must be readable through its
+/// declared key/value pairs or the first negative length.
+pub unsafe fn import_arrow_schema(schema: &ArrowSchema) -> exn::Result<Schema, IoError> {
+    // SAFETY: Caller guarantees the schema tree remains live and readable for this call.
+    let validated = unsafe { validate_and_parse_schema(schema)? };
+    Ok(parse_struct_schema(validated, false)?.goose)
+}
+
+fn intersect_nulls(existing: Option<Bitmap>, parent: &Bitmap) -> Option<Bitmap> {
+    Some(match existing {
+        Some(child) => child.bitwise_and(parent),
+        None => parent.clone(),
+    })
+}
+
+fn apply_parent_validity(vector: Vector, parent: &Bitmap) -> exn::Result<Vector, IoError> {
+    if vector.data_type() == DataType::Null {
+        return Ok(vector);
+    }
+    match vector {
+        Vector::Flat(mut flat) => {
+            match &mut flat {
+                FlatVector::Boolean { nulls, .. }
+                | FlatVector::Int8 { nulls, .. }
+                | FlatVector::Int16 { nulls, .. }
+                | FlatVector::Int32 { nulls, .. }
+                | FlatVector::Int64 { nulls, .. }
+                | FlatVector::UInt8 { nulls, .. }
+                | FlatVector::UInt16 { nulls, .. }
+                | FlatVector::UInt32 { nulls, .. }
+                | FlatVector::UInt64 { nulls, .. }
+                | FlatVector::Float32 { nulls, .. }
+                | FlatVector::Float64 { nulls, .. }
+                | FlatVector::Date32 { nulls, .. }
+                | FlatVector::TimestampMicros { nulls, .. }
+                | FlatVector::Decimal128 { nulls, .. }
+                | FlatVector::Utf8 { nulls, .. }
+                | FlatVector::Binary { nulls, .. }
+                | FlatVector::Variant { nulls, .. } => {
+                    *nulls = intersect_nulls(nulls.take(), parent);
+                }
+            }
+            Ok(Vector::Flat(flat))
+        }
+        Vector::Dictionary(mut dict) => {
+            dict.nulls = intersect_nulls(dict.nulls.take(), parent);
+            Ok(Vector::Dictionary(dict))
+        }
+        other => {
+            let flat = other.to_flat();
+            apply_parent_validity(Vector::Flat(flat), parent)
+        }
+    }
+}
+
+fn struct_parent_validity(struct_array: &StructArray) -> Option<Bitmap> {
+    if struct_array.null_count() == 0 {
+        return None;
+    }
+    let mut bm = MutableBitmap::with_capacity(struct_array.len());
+    for i in 0..struct_array.len() {
+        bm.push(struct_array.is_valid(i));
+    }
+    Some(bm.freeze())
+}
+
+fn convert_struct_array(
+    parsed: &ParsedStructSchema,
+    struct_array: &StructArray,
+) -> exn::Result<RowVector, IoError> {
+    let num_rows = struct_array.len();
+    let parent_valid = struct_parent_validity(struct_array);
+    let mut columns = Vec::with_capacity(parsed.goose.fields.len());
+    for (col, field) in struct_array.columns().iter().zip(&parsed.goose.fields) {
+        let mut vec = ffi_array_to_vector(col, &field.data_type)?;
+        if let Some(parent) = &parent_valid {
+            vec = apply_parent_validity(vec, parent)?;
+        }
+        columns.push(vec);
+    }
+    let mut schema = parsed.goose.clone();
+    if parent_valid.is_some() {
+        for field in &mut schema.fields {
+            field.nullable = true;
+        }
+    }
+    RowVector::new_with_rows(Arc::new(schema), columns, num_rows).map_err(IoError::from_vector)
 }
 
 /// Imports a single Apache Arrow C `(ArrowSchema, ArrowArray)` struct pair into a Goose
@@ -322,32 +324,19 @@ pub(crate) fn import_arrow_column(
 ///   for variable-width and list layouts, and 16-byte views;
 /// - variable-width offsets do not exceed their data buffer, and each declared byte view buffer
 ///   size does not exceed that buffer.
-///
-/// Everything else is validated, and a violation returns an error before any out-of-bounds read:
-/// - negative or overflowing lengths, offsets, and counts, and `null_count` outside `-1..=length`;
-/// - fewer buffers or children than the layout needs, and null required buffers, children, or
-///   dictionaries;
-/// - negative or decreasing offsets, and nested offsets beyond a child's length;
-/// - view lengths, buffer indexes, and extents outside the declared buffers, and dictionary indexes
-///   outside the dictionary;
-/// - unknown or malformed format strings, invalid UTF-8 names and text, and negative metadata
-///   lengths.
 pub unsafe fn import_arrow_batch(
     schema: &ArrowSchema,
     array: &ArrowArray,
 ) -> exn::Result<RowVector, IoError> {
     // SAFETY: Caller guarantees both descriptor trees and backing buffers remain live for this
     // call.
-    let (schema_view, array_view) = unsafe { borrow_schema_and_array(schema, array)? };
-    let (goose_schema, kinds) = import_arrow_schema_internal(schema_view, false)?;
-    import_arrow_array_with_schema(&goose_schema, &kinds, array_view)
-}
-
-/// One statement-local Arrow table with its independently owned batches.
-pub struct ArrowTableArgument {
-    pub name: String,
-    pub schema: Schema,
-    pub batches: Vec<RowVector>,
+    let validated = unsafe { validate_and_parse_schema(schema)? };
+    let parsed = parse_struct_schema(validated, false)?;
+    // SAFETY: `array` and its backing buffers remain live until `struct_array` is dropped below.
+    let struct_array = unsafe { import_borrowed_struct_array(array, &parsed.arrow_type)? };
+    let batch = convert_struct_array(&parsed, &struct_array)?;
+    drop(struct_array);
+    Ok(batch)
 }
 
 /// Borrows a single valid struct row of named scalar SQL parameters.
@@ -372,89 +361,15 @@ pub unsafe fn import_arrow_parameter_row(
         exn::bail!(IoError::invalid_sql("Invalid Arrow parameter offset"));
     }
     // SAFETY: Caller supplies live borrowed parameter schema and 1-row struct array descriptors.
-    let (schema_view, row_res) =
-        unsafe { (ArrowSchemaView::new(schema)?, ArrowArrayView::new(row)) };
-    let (schema, kinds) = import_arrow_schema_internal(schema_view, true)?;
-    if usize::try_from(row.n_children).ok() != Some(kinds.len())
-        || (!kinds.is_empty() && row.children.is_null())
-    {
-        exn::bail!(IoError::invalid_sql("Arrow parameter field count mismatch"));
-    }
-    let row = row_res?;
-    let validity = row.bitmap(0)?;
-    if validity.is_none() && row.null_count() == -1 {
-        exn::bail!(IoError::invalid_sql(
-            "Missing Arrow parameter validity bitmap"
-        ));
-    }
-    if validity.is_some_and(|bits| !bits.is_set(0)) {
-        exn::bail!(IoError::invalid_sql("Arrow parameter struct row is null"));
-    }
-    for (child, kind) in row.children().zip(kinds.iter()) {
-        let child =
-            child.map_err(|_| IoError::invalid_sql("Invalid Arrow parameter field layout"))?;
-        let buffers = match kind {
-            ImportedColKind::Null => 0,
-            ImportedColKind::Utf8
-            | ImportedColKind::LargeUtf8
-            | ImportedColKind::Binary
-            | ImportedColKind::LargeBinary
-            | ImportedColKind::VariantJsonUtf8
-            | ImportedColKind::VariantJsonLargeUtf8 => 3,
-            _ => 2,
-        };
-        if child.has_dictionary()
-            || child.children().len() != 0
-            || if matches!(kind, ImportedColKind::View { .. }) {
-                child.n_buffers() < 2
-            } else {
-                child.n_buffers() != buffers
-            }
-        {
-            exn::bail!(IoError::invalid_sql("Invalid Arrow parameter field layout"));
-        }
-        if buffers > 0 && child.null_count() > 0 && !child.has_validity()? {
-            exn::bail!(IoError::invalid_sql(
-                "Missing Arrow parameter validity bitmap"
-            ));
-        }
-    }
-    import_arrow_array_with_schema(&schema, &kinds, row)
-}
-
-fn import_arrow_array_with_schema(
-    schema: &Schema,
-    kinds: &[ImportedColKind],
-    array: ArrowArrayView<'_>,
-) -> exn::Result<RowVector, IoError> {
-    let num_rows = array.len();
-    let start = array.offset();
-    let parent_valid = array.validity()?;
-    let children = array.children();
-    if children.len() != kinds.len() {
-        exn::bail!(IoError::data_corruption(format!(
-            "ArrowArray child count {} does not match schema field count {}",
-            children.len(),
-            kinds.len()
-        )));
-    }
-    let mut columns = Vec::with_capacity(kinds.len());
-    for (child, kind) in children.zip(kinds) {
-        columns.push(import_arrow_column(
-            child?,
-            kind,
-            start,
-            num_rows,
-            parent_valid.as_ref(),
-        )?);
-    }
-    let mut schema = schema.clone();
-    if parent_valid.is_some() {
-        for field in &mut schema.fields {
-            field.nullable = true;
-        }
-    }
-    RowVector::new_with_rows(Arc::new(schema), columns, num_rows).map_err(IoError::from_vector)
+    let validated = unsafe { validate_and_parse_schema(schema)? };
+    let parsed = parse_struct_schema(validated, true)?;
+    // SAFETY: Caller supplies a live 1-row struct descriptor and backing buffers.
+    unsafe { validate_parameter_row_array(row, &parsed.arrow_type)? };
+    // SAFETY: Validated parameter row array remains live until `struct_array` is dropped below.
+    let struct_array = unsafe { import_borrowed_struct_array(row, &parsed.arrow_type)? };
+    let batch = convert_struct_array(&parsed, &struct_array)?;
+    drop(struct_array);
+    Ok(batch)
 }
 
 /// Consumes an external Apache Arrow C [`ArrowArrayStream`], returning the decoded Goose
@@ -483,20 +398,21 @@ pub unsafe fn import_arrow_stream_checked(
     // SAFETY: The caller transfers exclusive ownership of `stream` under the C Stream contract.
     let mut reader = unsafe { ArrowStreamReader::take(stream)? };
 
-    let (mut schema, kinds) = {
+    let parsed = {
         let mut c_schema = ArrowSchema::empty();
-        let schema_view = reader.schema(&mut c_schema)?;
-        import_arrow_schema_internal(schema_view, false)?
+        let validated = reader.schema(&mut c_schema)?;
+        parse_struct_schema(validated, false)?
     };
+    let mut schema = parsed.goose.clone();
 
     let mut batches: Vec<RowVector> = Vec::new();
     loop {
         let batch = {
             let mut c_array = ArrowArray::empty();
-            let Some(array) = reader.next_batch(&mut c_array)? else {
+            let Some(struct_array) = reader.next_batch(&mut c_array, &parsed.arrow_type)? else {
                 break;
             };
-            import_arrow_array_with_schema(&schema, &kinds, array)?
+            convert_struct_array(&parsed, &struct_array)?
         };
         if batch.schema.as_ref() != &schema {
             // A producer may supply a parent validity bitmap only in a later batch.
