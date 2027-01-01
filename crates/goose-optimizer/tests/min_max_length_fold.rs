@@ -1303,4 +1303,56 @@ fn b3_filtered_numeric_and_count_partition_bound_voting() {
         binary(id_col(), BinaryOp::Eq, lit(5i64)),
     );
     assert!(matches!(out_bound_only, LogicalPlan::Aggregate { .. }));
+
+    // 6. Unified `eval_expr_range_with` handles `NOT`, `BETWEEN`, and `IN` seamlessly: `NOT (id <
+    //    200)` prunes P0/P1 and is Tautology on P2 -> COUNT(*) = 20.
+    let out_not = run(
+        vec![("cnt", count_star())],
+        Expr::UnaryExpr {
+            op: goose_ir::UnaryOp::Not,
+            expr: Box::new(binary(id_col(), BinaryOp::Lt, lit(200i64))),
+            data_type: DataType::Boolean,
+        },
+    );
+    assert!(matches!(
+        &out_not,
+        LogicalPlan::Values { rows, .. } if rows == &vec![vec![ScalarValue::Int64(20)]]
+    ));
+
+    //    `id BETWEEN 40 AND 49` prunes P2, keeps P1 Tautology (val [500, 600]) and P0 Partial
+    //    (val [10, 200]) -> MAX(val) ExactValue(600) >= Bound(200) -> folds to 600!
+    let out_between = run(
+        vec![(
+            "max_val",
+            agg_expr(AggFunc::Max, val_col(), DataType::Int64),
+        )],
+        Expr::Between {
+            expr: Box::new(id_col()),
+            negated: false,
+            low: Box::new(lit(40i64)),
+            high: Box::new(lit(49i64)),
+        },
+    );
+    assert!(matches!(
+        &out_between,
+        LogicalPlan::Values { rows, .. } if rows == &vec![vec![ScalarValue::Int64(600)]]
+    ));
+
+    //    `id IN (40, 41, ..., 49)` covers P1's entire integer interval -> P1 Tautology (val 600),
+    //    P2 Disjoint, P0 Partial (val 200) -> MAX(val) folds to 600!
+    let out_in = run(
+        vec![(
+            "max_val",
+            agg_expr(AggFunc::Max, val_col(), DataType::Int64),
+        )],
+        Expr::InList {
+            expr: Box::new(id_col()),
+            list: (40..=49).map(lit).collect(),
+            negated: false,
+        },
+    );
+    assert!(matches!(
+        &out_in,
+        LogicalPlan::Values { rows, .. } if rows == &vec![vec![ScalarValue::Int64(600)]]
+    ));
 }

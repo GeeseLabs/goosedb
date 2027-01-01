@@ -12,38 +12,39 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Partition-level filter truth evaluation and length bound tightening for
-//! [`crate::rules::MinMaxLengthFold`].
+//! Partition-level filter truth evaluation (backed by [`goose_function::eval_expr_range_with`]
+//! and [`goose_function::stats::ColumnStats::to_data_range`]) and length/value bound tightening
+//! for [`crate::rules::MinMaxLengthFold`].
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
+use goose_function::eval_expr_range_with;
+use goose_function::stats::ColumnStats;
+use goose_function::stats::DataRange;
+use goose_function::stats::column_length_to_range;
+use goose_function::stats::nullability_range;
+use goose_function::stats::range_is_always_true;
+use goose_function::stats::range_without_nulls;
 use goose_ir::BinaryOp;
+use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
+use goose_ir::Field;
 use goose_ir::PartitionLengthSummary;
 use goose_ir::ScalarValue;
+use goose_ir::Schema;
 use goose_ir::TableScanSpec;
+use goose_ir::Transformed;
+use goose_ir::col_ref;
+use goose_ir::next_column_id;
+use goose_ir::transform_expr_up_infallible;
 use stacksafe::stacksafe;
 
 use crate::rules::min_max_length_fold::LenMetric;
 use crate::rules::min_max_length_fold::extract_length_call;
 use crate::rules::min_max_length_fold::resolve_scan_col;
 use crate::rules::min_max_length_fold::resolve_scan_col_with_index;
-
-/// Partition-level evaluation of a predicate over surviving rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PartitionTruth {
-    /// Zero rows in this partition can satisfy the predicate.
-    Disjoint,
-    /// Every row in this partition satisfies the predicate.
-    Tautology,
-    /// Every non-NULL row of base scan column `spec.schema[base_col]` satisfies the predicate
-    /// (NULL rows of that column may be dropped, which leaves `MIN`/`MAX`/`COUNT` over that
-    /// column unchanged but does not preserve `COUNT(*)` or aggregates over other columns).
-    TautologyOnNonNull(usize),
-    /// Some subset of rows may satisfy the predicate.
-    Partial,
-}
 
 pub(crate) struct PartitionFilterOutcome {
     pub(crate) disjoint: bool,
@@ -123,13 +124,125 @@ impl PartitionFilterOutcome {
     }
 }
 
+#[derive(Clone, Copy)]
+enum EvalSlot {
+    Base {
+        base_idx: usize,
+        flt_idx: Option<usize>,
+    },
+    Length {
+        base_idx: Option<usize>,
+        len_idx: usize,
+        metric: LenMetric,
+    },
+    Nullability {
+        base_idx: usize,
+        len_idx: Option<usize>,
+        flt_idx: Option<usize>,
+    },
+}
+
+impl EvalSlot {
+    fn base_idx(self) -> Option<usize> {
+        match self {
+            Self::Base { base_idx, .. } | Self::Nullability { base_idx, .. } => Some(base_idx),
+            Self::Length { base_idx, .. } => base_idx,
+        }
+    }
+}
+
 pub(crate) struct PartitionEvalCtx<'a> {
-    pub(crate) spec: &'a TableScanSpec,
-    pub(crate) len_cols: &'a [String],
-    pub(crate) flt_cols: &'a [String],
+    spec: &'a TableScanSpec,
+    len_cols: &'a [String],
+    flt_cols: &'a [String],
+    len_base_indices: Vec<Option<usize>>,
+    flt_base_indices: Vec<Option<usize>>,
+    eval_schema: Schema,
+    slots: Vec<EvalSlot>,
+    byte_len_fields: Vec<Field>,
+    char_len_fields: Vec<Field>,
+    null_fields: Vec<Option<Field>>,
 }
 
 impl<'a> PartitionEvalCtx<'a> {
+    pub(crate) fn new(
+        spec: &'a TableScanSpec,
+        len_cols: &'a [String],
+        flt_cols: &'a [String],
+    ) -> Self {
+        let len_base_indices: Vec<Option<usize>> =
+            len_cols.iter().map(|c| spec.schema.index_of(c)).collect();
+        let flt_base_indices: Vec<Option<usize>> =
+            flt_cols.iter().map(|c| spec.schema.index_of(c)).collect();
+
+        let base_len = spec.schema.len();
+        let mut fields = spec.schema.fields.to_vec();
+        let mut slots: Vec<EvalSlot> = (0..base_len)
+            .map(|base_idx| {
+                let name = &spec.schema.fields[base_idx].name;
+                EvalSlot::Base {
+                    base_idx,
+                    flt_idx: flt_cols.iter().position(|c| c == name),
+                }
+            })
+            .collect();
+
+        let mut byte_len_fields = Vec::with_capacity(len_cols.len());
+        let mut char_len_fields = Vec::with_capacity(len_cols.len());
+        for (len_idx, &base_idx) in len_base_indices.iter().enumerate() {
+            let byte_f = Field::new(format!("__goose_byte_len_{len_idx}"), DataType::Int32, true)
+                .with_id(next_column_id());
+            fields.push(byte_f.clone());
+            slots.push(EvalSlot::Length {
+                base_idx,
+                len_idx,
+                metric: LenMetric::Byte,
+            });
+            byte_len_fields.push(byte_f);
+
+            let char_f = Field::new(format!("__goose_char_len_{len_idx}"), DataType::Int32, true)
+                .with_id(next_column_id());
+            fields.push(char_f.clone());
+            slots.push(EvalSlot::Length {
+                base_idx,
+                len_idx,
+                metric: LenMetric::Char,
+            });
+            char_len_fields.push(char_f);
+        }
+
+        let mut null_fields = vec![None; base_len];
+        for (base_idx, slot) in null_fields.iter_mut().enumerate() {
+            let name = &spec.schema.fields[base_idx].name;
+            let len_idx = len_cols.iter().position(|c| c == name);
+            let flt_idx = flt_cols.iter().position(|c| c == name);
+            if len_idx.is_some() || flt_idx.is_some() {
+                let f = Field::new(format!("__goose_null_{base_idx}"), DataType::Boolean, true)
+                    .with_id(next_column_id());
+                fields.push(f.clone());
+                slots.push(EvalSlot::Nullability {
+                    base_idx,
+                    len_idx,
+                    flt_idx,
+                });
+                *slot = Some(f);
+            }
+        }
+
+        Self {
+            spec,
+            len_cols,
+            flt_cols,
+            len_base_indices,
+            flt_base_indices,
+            eval_schema: Schema::new(fields),
+            slots,
+            byte_len_fields,
+            char_len_fields,
+            null_fields,
+        }
+    }
+
     fn len_col_index(&self, name: &str) -> Option<usize> {
         self.len_cols.iter().position(|c| c == name)
     }
@@ -138,8 +251,110 @@ impl<'a> PartitionEvalCtx<'a> {
         self.flt_cols.iter().position(|c| c == name)
     }
 
-    fn base_col_index(&self, name: &str) -> Option<usize> {
-        self.spec.schema.index_of(name)
+    fn slot_range(
+        &self,
+        slot_idx: usize,
+        part: &PartitionLengthSummary,
+        assume_non_null: Option<usize>,
+    ) -> Option<DataRange> {
+        let slot = *self.slots.get(slot_idx)?;
+        let raw = match slot {
+            EvalSlot::Base { base_idx, flt_idx } => {
+                let cs = part.filter_stats.get(flt_idx?)?.as_ref()?;
+                let dt = &self.spec.schema.fields.get(base_idx)?.data_type;
+                ColumnStats::from_ir(cs).to_partition_range(dt, part.num_rows)?
+            }
+            EvalSlot::Length {
+                len_idx, metric, ..
+            } => {
+                let ls = part.length_stats.get(len_idx).copied().flatten()?;
+                column_length_to_range(&ls, metric == LenMetric::Byte, part.num_rows)?
+            }
+            EvalSlot::Nullability {
+                len_idx, flt_idx, ..
+            } => {
+                if let Some(ls) = len_idx
+                    .and_then(|i| part.length_stats.get(i).copied().flatten())
+                    .filter(|s| s.exact)
+                {
+                    let has_non_null = ls.has_non_null && ls.null_count < part.num_rows;
+                    nullability_range(has_non_null, ls.null_count > 0)
+                } else {
+                    let nc = flt_idx
+                        .and_then(|i| part.filter_stats.get(i)?.as_ref())
+                        .and_then(|cs| cs.null_count)
+                        .filter(|&nc| nc <= part.num_rows)?;
+                    nullability_range(nc < part.num_rows, nc > 0)
+                }
+            }
+        };
+        if assume_non_null.is_some() && slot.base_idx() == assume_non_null {
+            range_without_nulls(&raw)
+        } else {
+            Some(raw)
+        }
+    }
+
+    /// Rewrites `LENGTH`/`OCTET_LENGTH`, exact empty-string comparisons, and direct scan-column
+    /// `IS [NOT] NULL` tests onto virtual fields in `self.eval_schema` so a single
+    /// [`eval_expr_range_with`] pass handles value, length, and nullability statistics uniformly.
+    fn lower_for_range_eval(&self, expr: &Expr, part: &PartitionLengthSummary) -> Expr {
+        transform_expr_up_infallible(expr.clone(), &mut |e| {
+            if let Some((name, metric)) = extract_length_call(&e, self.spec)
+                && let Some(len_idx) = self.len_col_index(name)
+            {
+                let field = match metric {
+                    LenMetric::Byte => &self.byte_len_fields[len_idx],
+                    LenMetric::Char => &self.char_len_fields[len_idx],
+                };
+                return Transformed::yes(col_ref(field));
+            }
+            match &e {
+                Expr::IsNull(inner) => {
+                    if let Some((base_idx, _, _)) = resolve_scan_col_with_index(inner, self.spec)
+                        && let Some(field) = &self.null_fields[base_idx]
+                    {
+                        return Transformed::yes(Expr::IsNull(Box::new(col_ref(field))));
+                    }
+                }
+                Expr::IsNotNull(inner) => {
+                    if let Some((base_idx, _, _)) = resolve_scan_col_with_index(inner, self.spec)
+                        && let Some(field) = &self.null_fields[base_idx]
+                    {
+                        return Transformed::yes(Expr::IsNotNull(Box::new(col_ref(field))));
+                    }
+                }
+                Expr::BinaryExpr {
+                    left, op, right, ..
+                } => {
+                    if let Some((len_idx, cmp_op)) = self.match_empty_string_cmp(left, *op, right)
+                        && part
+                            .length_stats
+                            .get(len_idx)
+                            .copied()
+                            .flatten()
+                            .is_some_and(|ls| ls.exact)
+                    {
+                        let mapped_op = match cmp_op {
+                            BinaryOp::Eq | BinaryOp::LtEq => BinaryOp::Eq,
+                            BinaryOp::NotEq | BinaryOp::Gt => BinaryOp::Gt,
+                            BinaryOp::GtEq => BinaryOp::GtEq,
+                            BinaryOp::Lt => BinaryOp::Lt,
+                            _ => return Transformed::no(e),
+                        };
+                        return Transformed::yes(Expr::BinaryExpr {
+                            left: Box::new(col_ref(&self.byte_len_fields[len_idx])),
+                            op: mapped_op,
+                            right: Box::new(Expr::Literal(ScalarValue::Int32(0))),
+                            data_type: DataType::Boolean,
+                        });
+                    }
+                }
+                _ => {}
+            }
+            Transformed::no(e)
+        })
+        .data
     }
 
     pub(crate) fn eval_partition_filters(
@@ -149,16 +364,6 @@ impl<'a> PartitionEvalCtx<'a> {
     ) -> PartitionFilterOutcome {
         let n_len = self.len_cols.len();
         let n_flt = self.flt_cols.len();
-        let len_base_indices: Vec<Option<usize>> = self
-            .len_cols
-            .iter()
-            .map(|c| self.base_col_index(c))
-            .collect();
-        let flt_base_indices: Vec<Option<usize>> = self
-            .flt_cols
-            .iter()
-            .map(|c| self.base_col_index(c))
-            .collect();
         let mut all_taut = true;
         let mut non_null_len_taut = vec![true; n_len];
         let mut non_null_flt_taut = vec![true; n_flt];
@@ -169,36 +374,67 @@ impl<'a> PartitionEvalCtx<'a> {
 
         for atom in filters {
             self.tighten_from_atom(atom, &mut byte_bounds, &mut char_bounds, &mut val_bounds);
-            match self.eval_expr(part, atom) {
-                PartitionTruth::Disjoint => {
-                    return PartitionFilterOutcome {
-                        disjoint: true,
-                        all_rows_tautology: false,
-                        non_null_len_tautology: vec![false; n_len],
-                        non_null_flt_tautology: vec![false; n_flt],
-                        byte_bounds,
-                        char_bounds,
-                        val_bounds,
-                    };
+            let lowered = self.lower_for_range_eval(atom, part);
+            let range = eval_expr_range_with(&lowered, &self.eval_schema, &|slot| {
+                self.slot_range(slot, part, None)
+            });
+            if range
+                .as_ref()
+                .is_some_and(DataRange::is_always_false_or_null)
+            {
+                return PartitionFilterOutcome {
+                    disjoint: true,
+                    all_rows_tautology: false,
+                    non_null_len_tautology: vec![false; n_len],
+                    non_null_flt_tautology: vec![false; n_flt],
+                    byte_bounds,
+                    char_bounds,
+                    val_bounds,
+                };
+            }
+            if range.as_ref().is_some_and(range_is_always_true) {
+                continue;
+            }
+            all_taut = false;
+
+            // Collect base columns referenced by `lowered` so only candidate targets whose
+            // non-null assumption can actually affect `lowered` are re-evaluated.
+            let mut ref_ids = HashSet::<ColumnId>::new();
+            lowered.referenced_column_ids(&mut ref_ids);
+            let ref_bases: Vec<usize> = ref_ids
+                .into_iter()
+                .filter_map(|id| self.eval_schema.index_of_id(id))
+                .filter_map(|slot| self.slots.get(slot)?.base_idx())
+                .collect();
+
+            let mut checked: Vec<(usize, bool)> = Vec::new();
+            let mut check_target = |base_idx: Option<usize>| -> bool {
+                let Some(base_idx) = base_idx else {
+                    return false;
+                };
+                if !ref_bases.contains(&base_idx) {
+                    return false;
                 }
-                PartitionTruth::Tautology => {}
-                PartitionTruth::TautologyOnNonNull(target_base) => {
-                    all_taut = false;
-                    for (flag, base) in non_null_len_taut.iter_mut().zip(&len_base_indices) {
-                        if *base != Some(target_base) {
-                            *flag = false;
-                        }
-                    }
-                    for (flag, base) in non_null_flt_taut.iter_mut().zip(&flt_base_indices) {
-                        if *base != Some(target_base) {
-                            *flag = false;
-                        }
-                    }
+                if let Some(&(_, ok)) = checked.iter().find(|&&(b, _)| b == base_idx) {
+                    return ok;
                 }
-                PartitionTruth::Partial => {
-                    all_taut = false;
-                    non_null_len_taut.fill(false);
-                    non_null_flt_taut.fill(false);
+                let ok = eval_expr_range_with(&lowered, &self.eval_schema, &|slot| {
+                    self.slot_range(slot, part, Some(base_idx))
+                })
+                .as_ref()
+                .is_some_and(range_is_always_true);
+                checked.push((base_idx, ok));
+                ok
+            };
+
+            for (flag, &base) in non_null_len_taut.iter_mut().zip(&self.len_base_indices) {
+                if *flag && !check_target(base) {
+                    *flag = false;
+                }
+            }
+            for (flag, &base) in non_null_flt_taut.iter_mut().zip(&self.flt_base_indices) {
+                if *flag && !check_target(base) {
+                    *flag = false;
                 }
             }
         }
@@ -245,9 +481,7 @@ impl<'a> PartitionEvalCtx<'a> {
                 {
                     apply_len(col_idx, LenMetric::Byte, lo, hi);
                     apply_len(col_idx, LenMetric::Char, lo, hi);
-                } else if let Some((flt_idx, _base_idx, cmp_op, lit)) =
-                    self.match_col_cmp(left, *op, right)
-                {
+                } else if let Some((flt_idx, cmp_op, lit)) = self.match_col_cmp(left, *op, right) {
                     tighten_val_bound(&mut val_bounds[flt_idx], cmp_op, lit);
                 }
             }
@@ -289,178 +523,6 @@ impl<'a> PartitionEvalCtx<'a> {
             }
             _ => {}
         }
-    }
-
-    #[stacksafe]
-    fn eval_expr(&self, part: &PartitionLengthSummary, expr: &Expr) -> PartitionTruth {
-        match expr {
-            Expr::Literal(ScalarValue::Boolean(true)) => PartitionTruth::Tautology,
-            Expr::Literal(ScalarValue::Boolean(false)) | Expr::Literal(ScalarValue::Null(_)) => {
-                PartitionTruth::Disjoint
-            }
-            Expr::BinaryExpr {
-                left,
-                op: BinaryOp::And,
-                right,
-                ..
-            } => combine_and(self.eval_expr(part, left), self.eval_expr(part, right)),
-            Expr::BinaryExpr {
-                left,
-                op: BinaryOp::Or,
-                right,
-                ..
-            } => combine_or(self.eval_expr(part, left), self.eval_expr(part, right)),
-            Expr::IsNull(inner) => self.eval_is_null(part, inner, false),
-            Expr::IsNotNull(inner) => self.eval_is_null(part, inner, true),
-            Expr::BinaryExpr {
-                left, op, right, ..
-            } => {
-                if let Some((col_idx, metric, cmp_op, v)) = self.match_len_cmp(left, *op, right) {
-                    return self.eval_len_cmp(part, col_idx, metric, cmp_op, v);
-                }
-                if let Some((col_idx, cmp_op)) = self.match_empty_string_cmp(left, *op, right) {
-                    return self.eval_empty_string_cmp(part, col_idx, cmp_op);
-                }
-                if let Some((flt_idx, base_idx, cmp_op, lit)) = self.match_col_cmp(left, *op, right)
-                {
-                    return self.eval_col_cmp(part, flt_idx, base_idx, cmp_op, lit);
-                }
-                PartitionTruth::Partial
-            }
-            Expr::Between {
-                expr: inner,
-                negated,
-                low,
-                high,
-            } => {
-                if *negated {
-                    let lt = Expr::BinaryExpr {
-                        left: inner.clone(),
-                        op: BinaryOp::Lt,
-                        right: low.clone(),
-                        data_type: DataType::Boolean,
-                    };
-                    let gt = Expr::BinaryExpr {
-                        left: inner.clone(),
-                        op: BinaryOp::Gt,
-                        right: high.clone(),
-                        data_type: DataType::Boolean,
-                    };
-                    combine_or(self.eval_expr(part, &lt), self.eval_expr(part, &gt))
-                } else {
-                    let gte = Expr::BinaryExpr {
-                        left: inner.clone(),
-                        op: BinaryOp::GtEq,
-                        right: low.clone(),
-                        data_type: DataType::Boolean,
-                    };
-                    let lte = Expr::BinaryExpr {
-                        left: inner.clone(),
-                        op: BinaryOp::LtEq,
-                        right: high.clone(),
-                        data_type: DataType::Boolean,
-                    };
-                    combine_and(self.eval_expr(part, &gte), self.eval_expr(part, &lte))
-                }
-            }
-            Expr::InList {
-                expr: inner,
-                list,
-                negated,
-            } => {
-                if list.is_empty() {
-                    return if *negated {
-                        PartitionTruth::Tautology
-                    } else {
-                        PartitionTruth::Disjoint
-                    };
-                }
-                if *negated {
-                    let mut acc = PartitionTruth::Tautology;
-                    for item in list {
-                        let ne = Expr::BinaryExpr {
-                            left: inner.clone(),
-                            op: BinaryOp::NotEq,
-                            right: Box::new(item.clone()),
-                            data_type: DataType::Boolean,
-                        };
-                        acc = combine_and(acc, self.eval_expr(part, &ne));
-                        if acc == PartitionTruth::Disjoint {
-                            return PartitionTruth::Disjoint;
-                        }
-                    }
-                    acc
-                } else {
-                    let mut acc = PartitionTruth::Disjoint;
-                    for item in list {
-                        let eq = Expr::BinaryExpr {
-                            left: inner.clone(),
-                            op: BinaryOp::Eq,
-                            right: Box::new(item.clone()),
-                            data_type: DataType::Boolean,
-                        };
-                        acc = combine_or(acc, self.eval_expr(part, &eq));
-                        if acc == PartitionTruth::Tautology {
-                            return PartitionTruth::Tautology;
-                        }
-                    }
-                    acc
-                }
-            }
-            _ => PartitionTruth::Partial,
-        }
-    }
-
-    fn eval_is_null(
-        &self,
-        part: &PartitionLengthSummary,
-        inner: &Expr,
-        is_not_null: bool,
-    ) -> PartitionTruth {
-        if let Some((name, _)) = extract_length_call(inner, self.spec)
-            && let Some(col_idx) = self.len_col_index(name)
-            && let Some(base_col) = self.base_col_index(name)
-            && let Some(Some(ls)) = part.length_stats.get(col_idx)
-            && ls.exact
-        {
-            let all_null = !ls.has_non_null || ls.null_count == part.num_rows;
-            let no_null = ls.null_count == 0;
-            return match (is_not_null, all_null, no_null) {
-                (false, true, _) | (true, _, true) => PartitionTruth::Tautology,
-                (false, _, true) | (true, true, _) => PartitionTruth::Disjoint,
-                (true, false, false) => PartitionTruth::TautologyOnNonNull(base_col),
-                (false, false, false) => PartitionTruth::Partial,
-            };
-        }
-        if let Some((base_col, name, _)) = resolve_scan_col_with_index(inner, self.spec) {
-            if let Some(col_idx) = self.len_col_index(name)
-                && let Some(Some(ls)) = part.length_stats.get(col_idx)
-                && ls.exact
-            {
-                let all_null = !ls.has_non_null || ls.null_count == part.num_rows;
-                let no_null = ls.null_count == 0;
-                return match (is_not_null, all_null, no_null) {
-                    (false, true, _) | (true, _, true) => PartitionTruth::Tautology,
-                    (false, _, true) | (true, true, _) => PartitionTruth::Disjoint,
-                    (true, false, false) => PartitionTruth::TautologyOnNonNull(base_col),
-                    (false, false, false) => PartitionTruth::Partial,
-                };
-            }
-            if let Some(flt_idx) = self.flt_col_index(name)
-                && let Some(Some(cs)) = part.filter_stats.get(flt_idx)
-                && let Some(nc) = cs.null_count
-            {
-                let all_null = nc == part.num_rows;
-                let no_null = nc == 0;
-                return match (is_not_null, all_null, no_null) {
-                    (false, true, _) | (true, _, true) => PartitionTruth::Tautology,
-                    (false, _, true) | (true, true, _) => PartitionTruth::Disjoint,
-                    (true, false, false) => PartitionTruth::TautologyOnNonNull(base_col),
-                    (false, false, false) => PartitionTruth::Partial,
-                };
-            }
-        }
-        PartitionTruth::Partial
     }
 
     fn match_len_cmp(
@@ -514,150 +576,21 @@ impl<'a> PartitionEvalCtx<'a> {
         left: &'b Expr,
         op: BinaryOp,
         right: &'b Expr,
-    ) -> Option<(usize, usize, BinaryOp, &'b ScalarValue)> {
+    ) -> Option<(usize, BinaryOp, &'b ScalarValue)> {
         if !is_ordering_cmp(op) {
             return None;
         }
-        if let Some((base_idx, name, _)) = resolve_scan_col_with_index(left, self.spec)
+        if let Some((_, name, _)) = resolve_scan_col_with_index(left, self.spec)
             && let Expr::Literal(v) = right
         {
-            return Some((self.flt_col_index(name)?, base_idx, op, v));
+            return Some((self.flt_col_index(name)?, op, v));
         }
-        if let Some((base_idx, name, _)) = resolve_scan_col_with_index(right, self.spec)
+        if let Some((_, name, _)) = resolve_scan_col_with_index(right, self.spec)
             && let Expr::Literal(v) = left
         {
-            return Some((self.flt_col_index(name)?, base_idx, flip_cmp(op)?, v));
+            return Some((self.flt_col_index(name)?, flip_cmp(op)?, v));
         }
         None
-    }
-
-    fn eval_len_cmp(
-        &self,
-        part: &PartitionLengthSummary,
-        col_idx: usize,
-        metric: LenMetric,
-        op: BinaryOp,
-        v: i128,
-    ) -> PartitionTruth {
-        let Some(Some(ls)) = part.length_stats.get(col_idx) else {
-            return PartitionTruth::Partial;
-        };
-        if !ls.exact {
-            return PartitionTruth::Partial;
-        }
-        if !ls.has_non_null || ls.null_count == part.num_rows {
-            return PartitionTruth::Disjoint;
-        }
-        let (lo, hi) = match metric {
-            LenMetric::Byte => (i128::from(ls.min_byte_len), i128::from(ls.max_byte_len)),
-            LenMetric::Char => (i128::from(ls.min_char_len), i128::from(ls.max_char_len)),
-        };
-        if cmp_i128_disjoint(lo, hi, op, v) {
-            PartitionTruth::Disjoint
-        } else if cmp_i128_tautology(lo, hi, op, v) {
-            if ls.null_count == 0 {
-                PartitionTruth::Tautology
-            } else if let Some(base_col) = self
-                .len_cols
-                .get(col_idx)
-                .and_then(|name| self.base_col_index(name))
-            {
-                PartitionTruth::TautologyOnNonNull(base_col)
-            } else {
-                PartitionTruth::Partial
-            }
-        } else {
-            PartitionTruth::Partial
-        }
-    }
-
-    fn eval_empty_string_cmp(
-        &self,
-        part: &PartitionLengthSummary,
-        col_idx: usize,
-        op: BinaryOp,
-    ) -> PartitionTruth {
-        match op {
-            BinaryOp::Lt => PartitionTruth::Disjoint,
-            BinaryOp::Eq | BinaryOp::LtEq => {
-                self.eval_len_cmp(part, col_idx, LenMetric::Byte, BinaryOp::Eq, 0)
-            }
-            BinaryOp::NotEq | BinaryOp::Gt => {
-                self.eval_len_cmp(part, col_idx, LenMetric::Byte, BinaryOp::Gt, 0)
-            }
-            BinaryOp::GtEq => self.eval_len_cmp(part, col_idx, LenMetric::Byte, BinaryOp::GtEq, 0),
-            _ => PartitionTruth::Partial,
-        }
-    }
-
-    fn eval_col_cmp(
-        &self,
-        part: &PartitionLengthSummary,
-        flt_idx: usize,
-        base_idx: usize,
-        op: BinaryOp,
-        lit: &ScalarValue,
-    ) -> PartitionTruth {
-        if lit.is_null() {
-            return PartitionTruth::Disjoint;
-        }
-        let Some(Some(cs)) = part.filter_stats.get(flt_idx) else {
-            return PartitionTruth::Partial;
-        };
-        if cs.null_count == Some(part.num_rows) {
-            return PartitionTruth::Disjoint;
-        }
-        let (Some(lo), Some(hi)) = (&cs.min_value, &cs.max_value) else {
-            return PartitionTruth::Partial;
-        };
-        if lo.data_type() != lit.data_type() || hi.data_type() != lit.data_type() {
-            return PartitionTruth::Partial;
-        }
-        if lo.data_type().is_float()
-            && (cs.nan_count != Some(0)
-                || scalar_is_nan(lo)
-                || scalar_is_nan(hi)
-                || scalar_is_nan(lit))
-        {
-            return PartitionTruth::Partial;
-        }
-        let (Some(cmp_lo), Some(cmp_hi)) = (lit.sql_partial_cmp(lo), lit.sql_partial_cmp(hi))
-        else {
-            return PartitionTruth::Partial;
-        };
-        let disjoint = match op {
-            BinaryOp::Eq => cmp_lo == Ordering::Less || cmp_hi == Ordering::Greater,
-            BinaryOp::NotEq => cmp_lo == Ordering::Equal && cmp_hi == Ordering::Equal,
-            BinaryOp::Lt => cmp_lo != Ordering::Greater,
-            BinaryOp::LtEq => cmp_lo == Ordering::Less,
-            BinaryOp::Gt => cmp_hi != Ordering::Less,
-            BinaryOp::GtEq => cmp_hi == Ordering::Greater,
-            _ => false,
-        };
-        if disjoint {
-            return PartitionTruth::Disjoint;
-        }
-        let Some(nc) = cs.null_count else {
-            return PartitionTruth::Partial;
-        };
-        let tautology = match op {
-            BinaryOp::Eq => cmp_lo == Ordering::Equal && cmp_hi == Ordering::Equal,
-            BinaryOp::NotEq => cmp_lo == Ordering::Less || cmp_hi == Ordering::Greater,
-            BinaryOp::Lt => cmp_hi == Ordering::Greater,
-            BinaryOp::LtEq => cmp_hi != Ordering::Less,
-            BinaryOp::Gt => cmp_lo == Ordering::Less,
-            BinaryOp::GtEq => cmp_lo != Ordering::Greater,
-            _ => false,
-        };
-        if tautology {
-            if nc == 0 {
-                PartitionTruth::Tautology
-            } else {
-                PartitionTruth::TautologyOnNonNull(base_idx)
-            }
-        } else {
-            PartitionTruth::Partial
-        }
     }
 }
 
@@ -684,7 +617,11 @@ pub(crate) fn collect_filter_columns(
             collect_filter_columns(left, spec, intern_len, intern_flt);
             collect_filter_columns(right, spec, intern_len, intern_flt);
         }
-        Expr::IsNull(inner) | Expr::IsNotNull(inner) | Expr::UnaryExpr { expr: inner, .. } => {
+        Expr::IsNull(inner)
+        | Expr::IsNotNull(inner)
+        | Expr::UnaryExpr { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::TryCast { expr: inner, .. } => {
             collect_filter_columns(inner, spec, intern_len, intern_flt);
         }
         Expr::Between {
@@ -700,35 +637,12 @@ pub(crate) fn collect_filter_columns(
                 collect_filter_columns(item, spec, intern_len, intern_flt);
             }
         }
+        Expr::ScalarFunction { args, .. } => {
+            for arg in args {
+                collect_filter_columns(arg, spec, intern_len, intern_flt);
+            }
+        }
         _ => {}
-    }
-}
-
-#[inline]
-fn combine_and(a: PartitionTruth, b: PartitionTruth) -> PartitionTruth {
-    match (a, b) {
-        (PartitionTruth::Disjoint, _) | (_, PartitionTruth::Disjoint) => PartitionTruth::Disjoint,
-        (PartitionTruth::Tautology, other) | (other, PartitionTruth::Tautology) => other,
-        (PartitionTruth::TautologyOnNonNull(x), PartitionTruth::TautologyOnNonNull(y))
-            if x == y =>
-        {
-            PartitionTruth::TautologyOnNonNull(x)
-        }
-        _ => PartitionTruth::Partial,
-    }
-}
-
-#[inline]
-fn combine_or(a: PartitionTruth, b: PartitionTruth) -> PartitionTruth {
-    match (a, b) {
-        (PartitionTruth::Tautology, _) | (_, PartitionTruth::Tautology) => {
-            PartitionTruth::Tautology
-        }
-        (PartitionTruth::Disjoint, other) | (other, PartitionTruth::Disjoint) => other,
-        (PartitionTruth::TautologyOnNonNull(x), _) | (_, PartitionTruth::TautologyOnNonNull(x)) => {
-            PartitionTruth::TautologyOnNonNull(x)
-        }
-        _ => PartitionTruth::Partial,
     }
 }
 
@@ -872,32 +786,6 @@ fn next_down_discrete_or_self(v: &ScalarValue) -> ScalarValue {
             ScalarValue::TimestampMicros(n.checked_sub(1).unwrap_or(n))
         }
         _ => v.clone(),
-    }
-}
-
-#[inline]
-fn cmp_i128_disjoint(lo: i128, hi: i128, op: BinaryOp, lit: i128) -> bool {
-    match op {
-        BinaryOp::Eq => lit < lo || lit > hi,
-        BinaryOp::NotEq => lo == hi && lo == lit,
-        BinaryOp::Lt => lit <= lo,
-        BinaryOp::LtEq => lit < lo,
-        BinaryOp::Gt => lit >= hi,
-        BinaryOp::GtEq => lit > hi,
-        _ => false,
-    }
-}
-
-#[inline]
-fn cmp_i128_tautology(lo: i128, hi: i128, op: BinaryOp, lit: i128) -> bool {
-    match op {
-        BinaryOp::Eq => lo == hi && lo == lit,
-        BinaryOp::NotEq => lit < lo || lit > hi,
-        BinaryOp::Lt => hi < lit,
-        BinaryOp::LtEq => hi <= lit,
-        BinaryOp::Gt => lo > lit,
-        BinaryOp::GtEq => lo >= lit,
-        _ => false,
     }
 }
 

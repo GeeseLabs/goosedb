@@ -113,11 +113,7 @@ pub(crate) fn fold_with_partitions(
         }
     }
 
-    let ctx = PartitionEvalCtx {
-        spec: extracted.spec,
-        len_cols: &len_cols,
-        flt_cols: &flt_cols,
-    };
+    let ctx = PartitionEvalCtx::new(extracted.spec, &len_cols, &flt_cols);
     let evals: Vec<PartitionFilterOutcome> = partitions
         .iter()
         .map(|part| ctx.eval_partition_filters(part, &extracted.filters))

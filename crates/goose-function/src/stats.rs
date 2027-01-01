@@ -16,11 +16,14 @@
 
 use std::cmp::Ordering;
 
+use goose_ir::ColumnLengthStats;
+use goose_ir::ColumnStatistics;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_vector::DataRange;
+pub use goose_vector::DataRange;
+use goose_vector::NullRange;
 
 use crate::eval_expr_range_with;
 
@@ -33,6 +36,15 @@ pub struct ColumnStats {
 }
 
 impl ColumnStats {
+    pub fn from_ir(stats: &ColumnStatistics) -> Self {
+        Self {
+            min: stats.min_value.clone(),
+            max: stats.max_value.clone(),
+            null_count: stats.null_count,
+            nan_count: stats.nan_count,
+        }
+    }
+
     pub fn exact(val: ScalarValue) -> Self {
         if val.is_null() {
             return Self {
@@ -112,6 +124,80 @@ impl ColumnStats {
             .unwrap_or(&highest);
         DataRange::from_min_max(data_type, Some(min), Some(max), contains_null)
     }
+
+    /// Converts partition-level column statistics (with exact partition row count) into a
+    /// [`DataRange`], preserving all-NULL partitions as `DataRange::all_null` and rejecting
+    /// inverted non-NaN bounds.
+    pub fn to_partition_range(&self, data_type: &DataType, num_rows: u64) -> Option<DataRange> {
+        if self.null_count == Some(num_rows) {
+            return Some(DataRange::all_null(data_type));
+        }
+        if let (Some(lo), Some(hi)) = (
+            finite_bound(self.min.as_ref()),
+            finite_bound(self.max.as_ref()),
+        ) && lo.sql_partial_cmp(hi).is_none_or(Ordering::is_gt)
+        {
+            return None;
+        }
+        self.to_data_range(data_type)
+    }
+}
+
+/// Converts exact persisted [`ColumnLengthStats`] for one partition into an `Int32` [`DataRange`]
+/// suitable for `eval_expr_range_with` over `LENGTH` / `OCTET_LENGTH`.
+pub fn column_length_to_range(
+    ls: &ColumnLengthStats,
+    use_byte_len: bool,
+    num_rows: u64,
+) -> Option<DataRange> {
+    if !ls.exact {
+        return None;
+    }
+    if !ls.has_non_null || ls.null_count == num_rows {
+        return Some(DataRange::all_null(&DataType::Int32));
+    }
+    let (lo, hi) = if use_byte_len {
+        (ls.min_byte_len, ls.max_byte_len)
+    } else {
+        (ls.min_char_len, ls.max_char_len)
+    };
+    let (Ok(lo), Ok(hi)) = (i32::try_from(lo), i32::try_from(hi)) else {
+        return None;
+    };
+    if lo > hi {
+        return None;
+    }
+    Some(DataRange::Int32(NullRange::new(
+        (lo, hi),
+        ls.null_count > 0,
+    )))
+}
+
+/// Builds a boolean [`DataRange`] carrying only exact nullability (`has_non_null`,
+/// `contains_null`) for `IS NULL` / `IS NOT NULL` evaluation when min/max value bounds are absent.
+pub fn nullability_range(has_non_null: bool, contains_null: bool) -> DataRange {
+    if !has_non_null {
+        DataRange::all_null(&DataType::Boolean)
+    } else {
+        DataRange::Boolean(NullRange::new((false, true), contains_null))
+    }
+}
+
+/// Returns `true` when this boolean range evaluates strictly to `true` (never `false` or `NULL`).
+pub fn range_is_always_true(range: &DataRange) -> bool {
+    matches!(
+        range,
+        DataRange::Boolean(NullRange::Range {
+            range: (true, true),
+            contains_null: false,
+        })
+    )
+}
+
+/// Drops the `NULL` possibility from `range`, returning `None` if the range is strictly all-NULL.
+pub fn range_without_nulls(range: &DataRange) -> Option<DataRange> {
+    let (lo, hi, _) = range.to_min_max();
+    DataRange::from_min_max(&range.data_type(), lo.as_ref(), hi.as_ref(), false)
 }
 
 pub(crate) fn is_nan(value: &ScalarValue) -> bool {
