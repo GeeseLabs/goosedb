@@ -270,3 +270,120 @@ fn probe_visits_are_after_the_residual_and_before_downstream_filters() {
         }
     }
 }
+
+#[test]
+fn chained_probe_reads_build_keys_and_payloads_only_on_surviving_lanes() {
+    use goose_ir::JoinType;
+    let probe = Schema::from_fields([Field::new("fk", DataType::Int64, false)]).with_global_ids();
+    let dim = Schema::from_fields([
+        Field::new("id", DataType::Int64, false),
+        Field::new("link", DataType::Int64, false),
+        Field::new("tag", DataType::Utf8, false),
+    ])
+    .with_global_ids();
+    let payload = Schema::from_fields([
+        Field::new("sk", DataType::Int64, false),
+        Field::new("divisor", DataType::Int64, false),
+        Field::new("amount", DataType::Decimal(30, 2), false),
+    ])
+    .with_global_ids();
+    let link = |i: i64| i * 7_000_000_000;
+    let tag = |i| if i == 2 { "exclude this row" } else { "ok" };
+    let amount = |i: i64| ScalarValue::Decimal128(i128::from(i) * 10_i128.pow(23), 30, 2);
+    let first = probe.merge(&dim);
+    let step = PhysicalPlan::HashJoin {
+        left: Box::new(PhysicalPlan::Values {
+            schema: probe.clone(),
+            rows: (0..521).map(|i| vec![Int64(i % 13)]).collect(),
+        }),
+        right: Box::new(PhysicalPlan::Values {
+            schema: dim.clone(),
+            rows: (1..=9)
+                .map(|i| vec![Int64(i), Int64(link(i)), ScalarValue::Utf8(tag(i).into())])
+                .collect(),
+        }),
+        build_side: Default::default(),
+        join_type: JoinType::Inner,
+        on: vec![(col_ref(probe.field(0)), col_ref(dim.field(0)))],
+        null_equals_null: vec![false],
+        filter: None,
+        schema: first.clone(),
+        output_projection: None,
+    };
+    let step = PhysicalPlan::HashJoin {
+        left: Box::new(step),
+        right: Box::new(PhysicalPlan::Values {
+            schema: payload.clone(),
+            rows: (1..=8)
+                .map(|i| vec![Int64(link(i)), Int64(i - 2), amount(i)])
+                .collect(),
+        }),
+        build_side: Default::default(),
+        join_type: JoinType::Left,
+        on: vec![(col_ref(dim.field(1)), col_ref(payload.field(0)))],
+        null_equals_null: vec![false],
+        filter: Some(col_ref(payload.field(2)).gt(lit(amount(1)))),
+        schema: Schema::new(JoinType::Left.output_columns(
+            first.fields.to_vec(),
+            payload.fields.iter().cloned(),
+            |f| f.nullable = true,
+        )),
+        output_projection: None,
+    };
+    let project = |input| PhysicalPlan::Project {
+        input: Box::new(input),
+        exprs: vec![
+            col_ref(probe.field(0)),
+            col_ref(dim.field(2)),
+            col_ref(payload.field(2)),
+            binary(lit(37_i64), BinaryOp::IntDiv, col_ref(payload.field(1))),
+        ],
+        schema: Schema::from_fields([
+            probe.field(0).clone(),
+            dim.field(2).clone(),
+            Field::nullable("amount", DataType::Decimal(30, 2)),
+            Field::nullable("quotient", DataType::Int64),
+        ])
+        .with_global_ids(),
+    };
+    let filtered = project(PhysicalPlan::Filter {
+        input: Box::new(step.clone()),
+        predicate: col_ref(dim.field(2)).eq(lit("ok")),
+    });
+    let expected: Vec<_> = (0..521)
+        .map(|i| i % 13)
+        .filter(|&i| (1..=9).contains(&i) && i != 2)
+        .map(|i| {
+            let missing = i == 1 || i == 9;
+            vec![
+                Int64(i),
+                ScalarValue::Utf8("ok".into()),
+                if missing {
+                    ScalarValue::Null(DataType::Decimal(30, 2))
+                } else {
+                    amount(i)
+                },
+                if missing {
+                    ScalarValue::Null(DataType::Int64)
+                } else {
+                    Int64(37 / (i - 2))
+                },
+            ]
+        })
+        .collect();
+    let tables = Default::default();
+    for max in [1, 2, usize::MAX] {
+        let mut cfg = ExecutionConfig::default()
+            .with_num_drivers(1)
+            .with_batch_size(67);
+        cfg.max_fused_steps = max;
+        let pool = MemoryPool::new(16 << 20);
+        let ctx = ExecutionContext::local(&cfg, &tables).with_memory_pool(pool.clone());
+        let (out, _) = execute_physical_plan(&filtered, &ctx).unwrap();
+        assert_eq!(batches_to_rows(&out), expected, "max={max}");
+        drop(out);
+        let err = execute_physical_plan(&project(step.clone()), &ctx).unwrap_err();
+        assert_eq!(err.code, ErrorCode::DivisionByZero);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+}

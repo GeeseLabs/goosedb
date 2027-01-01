@@ -21,7 +21,6 @@ mod hash_agg;
 mod hash_join;
 mod ordering;
 mod project;
-mod semi_filter;
 mod sort;
 mod subquery_join;
 mod unnest;

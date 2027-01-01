@@ -23,6 +23,7 @@
 pub(crate) mod allocation;
 pub(crate) mod dictionary;
 pub(crate) mod eval;
+mod gather;
 pub(crate) mod host_call;
 pub(crate) mod load;
 pub(crate) mod lower;
@@ -164,6 +165,16 @@ pub const MAX_MASK_STACK: usize = 16;
 /// Typed lane-level SSA instructions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LaneInst {
+    /// Read only the referenced field of live build handles. String grouping
+    /// keys can request an inline packed word instead of a vector.
+    GatherTuple {
+        dst: Reg,
+        table_id: u16,
+        slot: Reg,
+        field: u16,
+        ty: LaneType,
+        pack: Option<u8>,
+    },
     /// Load fixed-width column `col_idx` into register `dst` (widening sub-64b scalars).
     LoadCol {
         dst: Reg,
@@ -687,7 +698,7 @@ pub struct TileOutcome {
     // A physical slot may have several definitions. Only the instruction
     // that stopped the tile can read its still-live input operands.
     fault_witness: Option<(Reg, u8)>,
-    fault_pc: Option<u32>,
+    pub(in crate::primitives) fault_pc: Option<u32>,
 }
 
 impl TileOutcome {

@@ -46,7 +46,8 @@ impl LaneInst {
             | Self::Const64 { dst, .. }
             | Self::Const128 { dst, .. } => visit(dst),
 
-            Self::Neg64 { dst, src, .. }
+            Self::GatherTuple { dst, slot: src, .. }
+            | Self::Neg64 { dst, src, .. }
             | Self::Neg128 { dst, src }
             | Self::BoolNot { dst, src }
             | Self::Scale128 { dst, src, .. }

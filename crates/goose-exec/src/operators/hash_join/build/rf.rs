@@ -265,6 +265,7 @@ pub(crate) fn try_build_existence_int_bitset(
             build_batch: empty_batch,
             tuple_store: None,
             right_col_map: None,
+            has_duplicate_keys: null_matches && total_active > 1,
             index: Some(index),
             composite_bloom: None,
             range: None,
@@ -320,6 +321,8 @@ pub(crate) fn try_build_existence_int_bitset(
         build_batch: empty_batch,
         tuple_store: None,
         right_col_map: None,
+        has_duplicate_keys: (null_matches && total_active - valid_cnt > 1)
+            || valid_cnt > words.iter().map(|w| w.count_ones() as usize).sum::<usize>(),
         index: Some(Lookup::from_int_bitset(
             min_k,
             max_k,

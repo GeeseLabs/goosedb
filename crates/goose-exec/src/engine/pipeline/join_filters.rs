@@ -343,9 +343,9 @@ pub(crate) fn build_semi_probe_filter(
     let left_schema = left.schema();
     let right_schema = right.schema();
     let check_cancelled = || ctx.check_cancelled();
-    let filters = crate::operators::semi_filter::build_probe_filters(
+    let filters = crate::operators::hash_join::filter::advisory::build_probe_filters(
         &probe,
-        &crate::operators::semi_filter::ProbeFilterSpec {
+        &crate::operators::hash_join::filter::advisory::ProbeFilterSpec {
             keys,
             on,
             left_schema: &left_schema,
@@ -353,7 +353,7 @@ pub(crate) fn build_semi_probe_filter(
             base,
             is_inner: *join_type == JoinType::Inner,
         },
-        &crate::operators::semi_filter::RfBuildContext {
+        &crate::operators::hash_join::filter::advisory::RfBuildContext {
             num_drivers: ctx.config.num_drivers,
             memory_pool: ctx.memory_pool.as_ref(),
             check_cancelled: &check_cancelled,

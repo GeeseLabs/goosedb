@@ -459,6 +459,9 @@ impl LaneLowerer {
                     EnvSlot::BaseCol { .. } | EnvSlot::Constant { .. } => {
                         child.env.push(bound.clone());
                     }
+                    // A nested TRY owns a separate frame. Keep the operator
+                    // boundary if it would capture a join handle.
+                    EnvSlot::Build { .. } => return None,
                     EnvSlot::Value(val) => {
                         let (child_reg, child_lane_ty) = child.alloc_typed_reg(&val.data_type)?;
                         captured.push((val.reg, val.lane_ty, val.data_type.clone()));

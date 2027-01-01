@@ -278,6 +278,7 @@ enum ProjectSource {
 #[derive(Clone, Debug)]
 pub(in crate::primitives::lane_ir) enum ProjectSlot {
     PassThrough(usize),
+    Build(u16, u16),
     Constant(ScalarValue),
     LaneOut,
     Reuse(usize),
@@ -483,6 +484,17 @@ impl LaneProjection {
         for (i, binding) in lowerer.env.iter().enumerate() {
             let out_dt = &output_schema.field(i).data_type;
             match binding {
+                EnvSlot::Build {
+                    table_id,
+                    field,
+                    data_type,
+                    ..
+                } => {
+                    if data_type != out_dt {
+                        return None;
+                    }
+                    slots.push(ProjectSlot::Build(*table_id, *field));
+                }
                 EnvSlot::Constant { value, data_type } => {
                     if data_type != out_dt {
                         return None;
@@ -600,6 +612,9 @@ impl LaneProjection {
     pub(in crate::primitives) fn can_borrow_outputs(&self, batch: &RowVector) -> bool {
         self.lane_outputs.is_empty()
             && self.slots.iter().all(|slot| {
+                if matches!(slot, ProjectSlot::Build(..)) {
+                    return false;
+                }
                 let ProjectSlot::PassThrough(idx) = slot else {
                     return true;
                 };
@@ -646,6 +661,20 @@ impl LaneProjection {
         inactive_mask: Option<&Bitmap>,
         lanes: Vec<LaneMaterializer>,
     ) -> exn::Result<Vec<Vector>, ExecError> {
+        self.assemble_with_build(rows, batch, selected, inactive_mask, lanes, |_, _| {
+            unreachable!("no join payload")
+        })
+    }
+
+    pub(in crate::primitives) fn assemble_with_build(
+        &self,
+        rows: usize,
+        batch: &RowVector,
+        selected: Option<&[u32]>,
+        inactive_mask: Option<&Bitmap>,
+        lanes: Vec<LaneMaterializer>,
+        mut build: impl FnMut(u16, u16) -> exn::Result<Vector, ExecError>,
+    ) -> exn::Result<Vec<Vector>, ExecError> {
         debug_assert!(selected.is_none_or(|indices| indices.len() == rows));
         let mut gathered = EvalScratchGuard::default();
         let mut widened = EvalScratchGuard::default();
@@ -668,6 +697,7 @@ impl LaneProjection {
                         Vector::new_constant(sv.clone(), rows)
                     }
                 }
+                ProjectSlot::Build(table_id, field) => build(*table_id, *field)?,
                 ProjectSlot::LaneOut => {
                     let spec = &self.lane_outputs[lane_idx];
                     let inactive_val = self.nullif_validity_inactive[lane_idx];
@@ -714,6 +744,7 @@ impl LaneProjection {
                         Vector::new_constant(sv.clone(), rows)
                     }
                 }
+                ProjectSlot::Build(..) => unreachable!("no join payload"),
                 ProjectSlot::LaneOut => lane_vecs.next().expect("lane output vector"),
                 ProjectSlot::Reuse(first) => cols[*first].clone(),
             };

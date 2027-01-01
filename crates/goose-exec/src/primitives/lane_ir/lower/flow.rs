@@ -23,6 +23,36 @@ use super::LoweredVal;
 use super::Reg;
 
 impl LaneLowerer {
+    pub(in crate::primitives) fn rebind(&mut self, env: Vec<EnvSlot>) {
+        self.env = env;
+        self.projected = true;
+    }
+
+    pub(in crate::primitives) fn build_slot(&mut self) -> Option<Reg> {
+        self.alloc_reg(LaneType::U64)
+    }
+
+    pub(in crate::primitives) fn probe_column(&mut self, index: usize) -> Option<LoweredVal> {
+        let dt = match self.env.get(index)? {
+            EnvSlot::Build { data_type, .. }
+            | EnvSlot::Constant { data_type, .. }
+            | EnvSlot::BaseCol { data_type, .. } => data_type,
+            EnvSlot::Value(v) => &v.data_type,
+        }
+        .clone();
+        self.lower_column(index, &dt)
+    }
+
+    pub(in crate::primitives) fn probe_key(
+        &mut self,
+        key: &goose_ir::Expr,
+        schema: &goose_ir::Schema,
+    ) -> Option<LoweredVal> {
+        let bound = crate::expr_compile::ExprCompiler::compile_one(key, schema, None).ok()?;
+        let block = self.bound_block(&bound, schema)?;
+        self.lower_root(|this| this.lower_single(block))
+    }
+
     /// Begin a new row domain. Symbolic columns and literals may cross this
     /// boundary, but their lane positions and cached loads may not.
     pub(in crate::primitives) fn reset_loads(&mut self, keep_fixed: bool) {

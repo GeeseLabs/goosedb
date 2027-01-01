@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use goose_exec::error::ExecError;
 use goose_exec::memory_pool::MemoryReservation;
-use goose_exec::test_utils::operators::semi_filter::*;
+use goose_exec::test_utils::operators::hash_join::filter::*;
 use goose_exec::test_utils::spill_buffer::BatchStream;
 use goose_ir::DataType;
 use goose_ir::Field;

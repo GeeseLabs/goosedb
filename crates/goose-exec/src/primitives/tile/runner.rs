@@ -18,19 +18,20 @@
 
 use std::sync::atomic::Ordering;
 
-use goose_ir::ScalarValue;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
 use super::Compress;
+use super::TileCompiler;
 use super::TileInst;
 use super::TileProgram;
 use super::materialize::BatchMaterialize;
+use super::probe::BoundProbe;
+use super::probe::ProbeInput;
 use super::source::sparse_selection;
 use crate::engine::steps::StreamStep;
 use crate::error::ExecError;
-use crate::expr_compile::ExprCompiler;
 use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::lane_ir::TileFrame;
 use crate::primitives::lane_ir::TileHostEnv;
@@ -91,10 +92,11 @@ enum TileTrap {
 
 struct Morsel<'a> {
     plan: &'a TileProgram,
+    bindings: Vec<Option<BoundProbe<'a>>>,
     input: &'a RowVector,
     view: &'a HostBatchView,
     frame: &'a mut TileFrame,
-    state: TileState,
+    state: TileState<'a>,
     vecs: Option<TileVecFile>,
     dict: Option<TestDictBitset<'a>>,
     runtime: Vec<Option<SelectivityVector>>,
@@ -149,8 +151,28 @@ impl Morsel<'_> {
     }
 
     #[inline]
+    fn expressions(&mut self, range: std::ops::Range<usize>, tile: TileSlice<'_>) -> TileOutcome {
+        let mut host = self.vecs.as_mut().map(|vecs| TileHostEnv {
+            batch: self.input,
+            vecs,
+        });
+        // SAFETY: The view owns the checked spans. The ring stores
+        // only indices from this same view, in survivor order.
+        unsafe {
+            eval_range(
+                &self.plan.projection.program,
+                self.view,
+                &mut self.state,
+                range,
+                tile,
+                self.frame,
+                host.as_mut(),
+            )
+        }
+    }
+
+    #[inline]
     fn eval(&mut self, block: &[TileInst], mut tile: TileSlice<'_>) -> TileTrap {
-        let program = &self.plan.projection.program;
         for inst in block {
             if tile.active_mask == 0 {
                 break;
@@ -162,27 +184,31 @@ impl Morsel<'_> {
                     self.state.counts[0] += u64::from(tile.active_mask.count_ones());
                 }
                 TileInst::Evaluate { start, end } => {
-                    let mut host = self.vecs.as_mut().map(|vecs| TileHostEnv {
-                        batch: self.input,
-                        vecs,
-                    });
-                    // SAFETY: The view owns the checked spans. The ring stores
-                    // only indices from this same view, in survivor order.
-                    let out = unsafe {
-                        eval_range(
-                            program,
-                            self.view,
-                            &mut self.state,
-                            start..end,
-                            tile,
-                            self.frame,
-                            host.as_mut(),
-                        )
-                    };
+                    let out = self.expressions(start..end, tile);
                     if out.error_mask != 0 {
                         return TileTrap::SqlFault(out);
                     }
                     tile.active_mask = out.active_mask;
+                }
+                TileInst::Probe { index } => {
+                    let plan = &self.plan.probes[index];
+                    let binding = self.bindings.get(index).and_then(Option::as_ref);
+                    let mut mask = plan.candidates(self.plan.steps(), binding, self.frame, tile);
+                    if mask != 0 && !plan.residual.is_empty() {
+                        let out = self.expressions(
+                            plan.residual.clone(),
+                            TileSlice {
+                                active_mask: mask,
+                                ..tile
+                            },
+                        );
+                        if out.error_mask != 0 {
+                            return TileTrap::SqlFault(out);
+                        }
+                        mask = out.active_mask;
+                    }
+                    tile.active_mask =
+                        plan.confirm(self.plan.steps(), self.frame, tile.active_mask, mask);
                 }
                 TileInst::EvalRuntimeFilter { step, .. } => {
                     if let Some(sel) = &self.runtime[step] {
@@ -197,7 +223,7 @@ impl Morsel<'_> {
                     }
                 }
                 TileInst::AssignRowNumber { step, dst } => {
-                    let StreamStep::RowNumbers { next, .. } = &self.plan.steps[step] else {
+                    let StreamStep::RowNumbers { next, .. } = &self.plan.steps()[step] else {
                         unreachable!()
                     };
                     let n = u64::from(tile.active_mask.count_ones());
@@ -219,7 +245,7 @@ impl Morsel<'_> {
                     }
                 }
                 TileInst::TruncateActivePrefix { step } => {
-                    let StreamStep::Limit { op, .. } = &self.plan.steps[step] else {
+                    let StreamStep::Limit { op, .. } = &self.plan.steps()[step] else {
                         unreachable!()
                     };
                     let range = op.claim(tile.active_mask.count_ones() as usize);
@@ -234,8 +260,6 @@ impl Morsel<'_> {
         TileTrap::Completed(tile.active_mask)
     }
 
-    /// Reconstruct one live tuple using the entry handle, including after
-    /// compaction. No LIMIT or row counter is claimed a second time.
     #[cold]
     fn diagnose(&mut self, tile: TileSlice<'_>, fault: TileOutcome) -> exn::Result<(), ExecError> {
         if let Some(err) = fault.sql_error_with_host(
@@ -245,38 +269,17 @@ impl Morsel<'_> {
         ) {
             return Err(err);
         }
+        let Some(pc) = fault.fault_pc else {
+            exn::bail!(ExecError::overflow("Row number exceeds BIGINT"));
+        };
         let lane = fault.error_mask.trailing_zeros() as usize;
-        let mut one = self.input.slice(tile.row_id(lane) as usize, 1);
-        for (idx, step) in self.plan.steps.iter().enumerate() {
-            match step {
-                StreamStep::Project { op, .. } => {
-                    let cols = ExprCompiler::compile(&op.exprs, &one.schema, None)?.eval(&one)?;
-                    one = RowVector::new_with_rows(op.output_schema.clone(), cols, 1)
-                        .map_err(ExecError::from_vector)?;
-                }
-                StreamStep::Filter { op, .. } => {
-                    if ExprCompiler::compile_filter(&op.predicate, &one.schema, None)?
-                        .eval_filter(&one)?
-                        .is_empty_selection()
-                    {
-                        break;
-                    }
-                }
-                StreamStep::RowNumbers { schema, .. } => {
-                    let (first, mask) = self.numbers[idx];
-                    if mask & (1 << lane) == 0 {
-                        exn::bail!(ExecError::overflow("Row number exceeds BIGINT"));
-                    }
-                    let before = (mask & tile_mask_for_len(lane)).count_ones();
-                    one.columns.push(Vector::new_constant(
-                        ScalarValue::Int64((first + u64::from(before)) as i64),
-                        1,
-                    ));
-                    one.schema = schema.clone();
-                }
-                _ => {}
-            }
-        }
+        self.plan.replay(
+            self.input.slice(tile.row_id(lane) as usize, 1),
+            self.frame,
+            &self.numbers,
+            lane,
+            pc as usize,
+        )?;
         exn::bail!(fault.error_kind.into_exec_error())
     }
 
@@ -327,7 +330,7 @@ impl Morsel<'_> {
             len: 0,
         };
         let min_fill = plan.compress.as_ref().map_or(0, |c| {
-            plan.steps.iter().fold(c.min_fill, |n, s| match s {
+            plan.steps().iter().fold(c.min_fill, |n, s| match s {
                 StreamStep::Limit {
                     ordered_input: true,
                     op,
@@ -406,10 +409,19 @@ impl TileProgram {
         batch: RowVector,
         check: &dyn Fn() -> exn::Result<(), ExecError>,
     ) -> exn::Result<Option<RowVector>, ExecError> {
+        self.process_bound(batch, check, true)
+    }
+
+    fn process_bound(
+        &self,
+        batch: RowVector,
+        check: &dyn Fn() -> exn::Result<(), ExecError>,
+        may_rebind: bool,
+    ) -> exn::Result<Option<RowVector>, ExecError> {
         let program = &self.projection.program;
         let input = batch.active_rows();
         let start = crate::pool::monotonic_ns(self.host.as_deref());
-        let mut counts = vec![0; self.steps.len()];
+        let mut counts = vec![0; self.steps().len()];
         let avg_bytes =
             crate::flow::is_active().then(|| (batch.decoded_bytes() / input.max(1)) as u64);
         if input == 0 {
@@ -419,11 +431,11 @@ impl TileProgram {
         let simple =
             program.insts.is_empty() && !self.changes_cardinality() && !self.has_row_numbers();
         if simple
-            || (matches!(self.steps.as_ref(), [StreamStep::Project { .. }])
+            || (matches!(self.steps(), [StreamStep::Project { .. }])
                 && self.projection.encoded_domain(&batch))
         {
             if !program.matches_input(&batch) {
-                return self.unbound(batch);
+                return self.unbound(batch, check, may_rebind);
             }
             let cols = if simple {
                 self.projection
@@ -447,13 +459,13 @@ impl TileProgram {
         let selection = sparse_selection(batch.selection.as_ref(), batch.num_rows);
         let Some(view) = HostBatchView::for_program_with_selection(&batch, program, selection)
         else {
-            return self.unbound(batch);
+            return self.unbound(batch, check, may_rebind);
         };
         let dict = if let Some(col) = self.dict_prefix
             && let Vector::Dictionary(dict) = &batch.columns[col]
             && !dict.values.is_empty()
             && dict.values.len() <= batch.num_rows / 4
-            && let StreamStep::Filter { op, .. } = &self.steps[0]
+            && let StreamStep::Filter { op, .. } = &self.steps()[0]
             && let Some(bound) = op.compiled_program(&batch.schema)
         {
             bound
@@ -467,7 +479,7 @@ impl TileProgram {
         for block in std::iter::once(&self.entry).chain(self.compress.iter().map(|c| &c.consumer)) {
             for inst in &block.insts {
                 if let TileInst::EvalRuntimeFilter { step, slots } = inst {
-                    let StreamStep::RuntimeFilter { filters, .. } = &self.steps[*step] else {
+                    let StreamStep::RuntimeFilter { filters, .. } = &self.steps()[*step] else {
                         unreachable!()
                     };
                     runtime.resize(*step + 1, None);
@@ -482,6 +494,8 @@ impl TileProgram {
                 }
             }
         }
+        let mut inputs = ProbeInput::bind(self, &batch)?;
+        let bindings = ProbeInput::prepare(&mut inputs, self, batch.num_rows);
         let output = BatchMaterialize::new(self, &batch)?;
         let result = with_tile_frame(program.num_regs(), self.wide, |frame| {
             let mut run = Morsel {
@@ -489,14 +503,18 @@ impl TileProgram {
                 input: &batch,
                 view: &view,
                 frame,
-                state: TileState::new(self.extra_masks, std::mem::take(&mut counts)),
+                bindings,
+                state: TileState {
+                    tables: &self.tables,
+                    ..TileState::new(self.extra_masks, std::mem::take(&mut counts))
+                },
                 vecs: program
                     .has_host_ops()
                     .then(|| TileVecFile::for_program(program)),
                 dict,
                 runtime,
                 numbers: if self.has_row_numbers() {
-                    vec![(0, 0); self.steps.len()]
+                    vec![(0, 0); self.steps().len()]
                 } else {
                     Vec::new()
                 },
@@ -517,8 +535,26 @@ impl TileProgram {
 
     /// Rebind expressions against an unexpected input layout before taking
     /// any stateful action. No typed span has been consumed at this point.
-    fn unbound(&self, mut batch: RowVector) -> exn::Result<Option<RowVector>, ExecError> {
-        for step in &self.steps {
+    fn unbound(
+        &self,
+        mut batch: RowVector,
+        check: &dyn Fn() -> exn::Result<(), ExecError>,
+        may_rebind: bool,
+    ) -> exn::Result<Option<RowVector>, ExecError> {
+        if !self.probes.is_empty()
+            || self
+                .steps()
+                .iter()
+                .any(|s| matches!(s, StreamStep::ElidedJoinProject { .. }))
+        {
+            if may_rebind && let Some(bound) = TileCompiler::rebind(self, batch.schema.clone()) {
+                return bound.process_bound(batch, check, false);
+            }
+            exn::bail!(ExecError::type_mismatch(
+                "Input does not match the join's probe schema"
+            ));
+        }
+        for step in self.steps() {
             let Some(out) = step.apply_single(batch)? else {
                 return Ok(None);
             };

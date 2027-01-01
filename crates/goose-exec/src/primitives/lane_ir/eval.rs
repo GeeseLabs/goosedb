@@ -217,7 +217,8 @@ pub(crate) unsafe fn eval_tile_masked(
 /// Scratch is sized once per morsel. At a compressible mask the dense
 /// path continues in the same interpreter invocation. Only sparse tiles
 /// need to yield row handles to the connector.
-pub(in crate::primitives) struct TileState {
+pub(in crate::primitives) struct TileState<'a> {
+    pub tables: &'a [std::sync::Arc<crate::operators::hash_join::HashJoinTable>],
     pub counts: Vec<u64>,
     pub extra_masks: Vec<u64>,
     pub cut: usize,
@@ -225,10 +226,11 @@ pub(in crate::primitives) struct TileState {
     pub suspended: bool,
 }
 
-impl TileState {
+impl TileState<'_> {
     pub(in crate::primitives) fn new(extra_masks: usize, counts: Vec<u64>) -> Self {
         Self {
             counts,
+            tables: &[],
             extra_masks: Vec::with_capacity(extra_masks),
             cut: 0,
             min_fill: 0,
@@ -237,8 +239,8 @@ impl TileState {
     }
 }
 
-struct TileEvalInput<'a> {
-    state: Option<&'a mut TileState>,
+struct TileEvalInput<'a, 't> {
+    state: Option<&'a mut TileState<'t>>,
     program: &'a LaneProgram,
     cols: &'a [ColumnSpan],
     col_bounds: Option<&'a [u64]>,
@@ -323,7 +325,7 @@ pub(crate) unsafe fn eval_tile_masked_with_host(
 pub(in crate::primitives) unsafe fn eval_range(
     program: &LaneProgram,
     view: &HostBatchView,
-    state: &mut TileState,
+    state: &mut TileState<'_>,
     range: std::ops::Range<usize>,
     slice: TileSlice<'_>,
     regs: &mut TileRegisterFile,
@@ -350,7 +352,7 @@ pub(in crate::primitives) unsafe fn eval_range(
 
 #[inline(always)]
 unsafe fn eval_tile_inner<const PIPELINE: bool>(
-    input: TileEvalInput<'_>,
+    input: TileEvalInput<'_, '_>,
     outs: &mut [MutColumnSpan],
     slice: TileSlice<'_>,
     regs: &mut TileRegisterFile,
@@ -373,6 +375,7 @@ unsafe fn eval_tile_inner<const PIPELINE: bool>(
     let _ = outs;
     let mut mask_stack = [0u64; MAX_MASK_STACK];
     let mut extra_masks = Vec::new();
+    let tables = state.as_deref().map_or(&[][..], |s| s.tables);
     let (overflow_stack, mut flow) = if let Some(state) = state {
         (
             &mut state.extra_masks,
@@ -411,6 +414,24 @@ unsafe fn eval_tile_inner<const PIPELINE: bool>(
     for (offset, inst) in insts.iter().enumerate() {
         let pc = start + offset;
         match *inst {
+            LaneInst::GatherTuple {
+                dst,
+                table_id,
+                slot,
+                field,
+                ty,
+                pack,
+            } => {
+                let table = &tables[usize::from(table_id)];
+                super::gather::TupleRead {
+                    dst,
+                    slot,
+                    field: usize::from(field),
+                    ty,
+                    pack,
+                }
+                .eval(program, &mut ctx, host.as_deref_mut(), table);
+            }
             LaneInst::LoadCol { dst, col_idx, ty } => {
                 let d = dst.0 as usize;
                 let ci = col_idx as usize;

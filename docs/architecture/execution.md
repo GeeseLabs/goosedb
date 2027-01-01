@@ -56,6 +56,10 @@ At stage launch, `TileCompiler` groups compatible filters, projections, row numb
 
 Dense tiles keep their original row positions. When few rows survive a filter, a driver can collect their row numbers and read the next columns only for those rows. It drains the remaining rows before releasing the input batch. A pass-through column can share the input selection or dictionary values.
 
+Once the build side is ready, a hash join can tell whether a key has more than one match. If each key has at most one match, a probe writes a build row number into the tile. A later filter or join reads only the fields it needs from that row. A missing left-join match yields NULL for every build field. Empty lookups and single-row cross joins can supply constants directly.
+
+A residual predicate is part of the join. A right or full join marks a build row as matched after the predicate accepts it, before any later filter runs. If a later filter drops that result, the final scan of unmatched build rows must still skip it. For a right semi join, only the driver that claims the first visit emits the build row.
+
 A limit upstream of a projection removes excess rows before a fallible expression runs. If a calculation fails, the driver uses the operands in the current tile or the failing row's original position to recover the SQL error. To check an operator boundary, set `ExecutionConfig::max_fused_steps` to `1`. Each step then produces a separate batch using the same expression kernels.
 
 In `SELECT (x + y) * 2, (x + y) + 3`, the sum can stay in one register. Adding `x + y` to the output requires a full column for the sum. The `lane_ir` benchmarks exercise both projections with identical input data so you can measure the cost of that column.
