@@ -20,6 +20,7 @@ use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::LogicalPlan;
+use goose_ir::PlanId;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
@@ -43,6 +44,24 @@ fn filter_lit(input: LogicalPlan, val: ScalarValue) -> LogicalPlan {
     LogicalPlan::Filter {
         input: Box::new(input),
         predicate: Expr::Literal(val),
+    }
+}
+
+#[test]
+fn plan_ids_round_trip_across_the_memo_and_archive() {
+    let mut memo = PlanMemo::new();
+    let scan = scan_t("t", vec![Field::non_null("v", DataType::Int64)]);
+    let parent = memo.intern(&filter_lit(scan.clone(), ScalarValue::Boolean(true)));
+    let child: goose_ir::memo::PlanId = memo.intern(&scan);
+    assert_eq!(memo.child_ids_of(parent), &[child]);
+    assert_ne!(child, parent);
+
+    for id in [child, parent, PlanId::new(0), PlanId::new(u32::MAX)] {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&id).unwrap();
+        let restored = rkyv::from_bytes::<PlanId, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(id, restored);
+        assert_eq!(id.as_usize(), id.as_u32() as usize);
+        assert_eq!(id.to_string(), id.as_u32().to_string());
     }
 }
 

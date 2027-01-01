@@ -139,6 +139,7 @@ pub use expr::split_conjunction_ref;
 pub use expr::sum;
 pub use expr::try_cast;
 pub use expr::unary;
+pub use memo::PlanId;
 pub use plan::AsofJoinSpec;
 pub use plan::AsofJoinType;
 pub use plan::AsofMatchOp;

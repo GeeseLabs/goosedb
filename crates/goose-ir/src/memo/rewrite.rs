@@ -52,7 +52,7 @@ where
         env: &CteEnv<'_>,
     ) -> Result<(bool, PlanId, bool), IrError> {
         if !self.required_features.is_empty()
-            && !memo.entries[orig_id.0 as usize]
+            && !memo.entries[orig_id.as_usize()]
                 .features
                 .intersects(self.required_features)
         {
@@ -65,7 +65,7 @@ where
             return Ok((false, orig_id, true));
         }
 
-        let orig_children = memo.entries[orig_id.0 as usize].children.clone();
+        let orig_children = memo.entries[orig_id.as_usize()].children.clone();
         let orig_slice = orig_children.as_slice();
         let mut any_child_changed = false;
         let mut all_children_fixed = true;
