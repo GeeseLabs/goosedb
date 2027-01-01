@@ -30,7 +30,7 @@ use crate::metrics::OperatorMetrics;
 /// downstream aggregation can consume it before the next alternative is built.
 pub struct ExpandOp {
     projections: Vec<Vec<Expr>>,
-    schema: Arc<Schema>,
+    pub(crate) schema: Arc<Schema>,
     pub metrics: Arc<OperatorMetrics>,
     pub compiled: OnceLock<Option<Vec<CompiledProgram>>>,
 }

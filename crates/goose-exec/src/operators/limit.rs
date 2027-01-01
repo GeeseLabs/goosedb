@@ -47,6 +47,27 @@ impl LimitOp {
         }
     }
 
+    pub(crate) fn remaining(&self) -> usize {
+        self.fetch.map_or(usize::MAX, |fetch| {
+            self.skip
+                .saturating_add(fetch)
+                .saturating_sub(self.seen.load(Ordering::Relaxed))
+        })
+    }
+
+    /// Claim a half-open interval in survivor order, including the OFFSET.
+    pub(crate) fn claim(&self, rows: usize) -> std::ops::Range<usize> {
+        let start = self
+            .seen
+            .update(Ordering::Relaxed, Ordering::Relaxed, |seen| {
+                seen.saturating_add(rows)
+            });
+        let end = self
+            .fetch
+            .map_or(usize::MAX, |n| self.skip.saturating_add(n));
+        self.skip.saturating_sub(start).min(rows)..end.saturating_sub(start).min(rows)
+    }
+
     pub fn process(&self, batch: RowVector) -> Option<RowVector> {
         let t0 = Instant::now();
         let compact = batch.compact();
@@ -58,23 +79,13 @@ impl LimitOp {
             return None;
         }
 
-        let start_pos = self.seen.fetch_add(n, Ordering::SeqCst);
-        let end_pos = start_pos + n;
-
-        let window_start = self.skip;
-        let window_end = self
-            .fetch
-            .map(|f| self.skip.saturating_add(f))
-            .unwrap_or(usize::MAX);
-
-        if end_pos <= window_start || start_pos >= window_end {
+        let range = self.claim(n);
+        if range.is_empty() {
             self.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
             return None;
         }
-
-        let slice_start = window_start.saturating_sub(start_pos);
-        let slice_end = (window_end.min(end_pos)) - start_pos;
-        let len = slice_end - slice_start;
+        let slice_start = range.start;
+        let len = range.len();
         let out = if slice_start == 0 && len == n {
             compact
         } else {

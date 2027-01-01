@@ -40,6 +40,79 @@ fn pack_bool64(flags: &[u8; TILE_LANES]) -> u64 {
     b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) | (b4 << 32) | (b5 << 40) | (b6 << 48) | (b7 << 56)
 }
 
+/// Compute an integer mask against an immediate. Normalize ordered
+/// comparisons once per tile and let the caller intersect NULL validity.
+#[inline]
+pub(super) fn compare_literal(a: &[u64; TILE_LANES], op: CmpOp, bits: u64, ty: LaneType) -> u64 {
+    let mut flags = [0u8; TILE_LANES];
+    let sign = if ty == LaneType::U64 { 1 << 63 } else { 0 };
+    let value = (bits ^ sign) as i64;
+    match op {
+        CmpOp::Eq | CmpOp::NotEq => {
+            for i in 0..TILE_LANES {
+                flags[i] = u8::from(a[i] == bits);
+            }
+        }
+        CmpOp::Lt | CmpOp::GtEq => {
+            for i in 0..TILE_LANES {
+                flags[i] = u8::from(((a[i] ^ sign) as i64) < value);
+            }
+        }
+        CmpOp::Gt | CmpOp::LtEq => {
+            for i in 0..TILE_LANES {
+                flags[i] = u8::from(((a[i] ^ sign) as i64) > value);
+            }
+        }
+    }
+    let mask = pack_bool64(&flags);
+    if matches!(op, CmpOp::NotEq | CmpOp::LtEq | CmpOp::GtEq) {
+        !mask
+    } else {
+        mask
+    }
+}
+
+/// Normalize integer comparisons to equality or signed greater-than.
+/// Flipping the sign bit preserves the order of unsigned operands. Apply
+/// validity after inversion, so a NULL comparison cannot become true.
+#[inline]
+fn integer_mask(
+    lhs: &[u64; TILE_LANES],
+    rhs: &[u64; TILE_LANES],
+    op: CmpOp,
+    unsigned: bool,
+) -> u64 {
+    let (a, b) = if matches!(op, CmpOp::Lt | CmpOp::GtEq) {
+        (rhs, lhs)
+    } else {
+        (lhs, rhs)
+    };
+    let sign = if unsigned { 1 << 63 } else { 0 };
+    let bits = if matches!(op, CmpOp::Eq | CmpOp::NotEq) {
+        compare_words::<true>(a, b, sign)
+    } else {
+        compare_words::<false>(a, b, sign)
+    };
+    if matches!(op, CmpOp::NotEq | CmpOp::LtEq | CmpOp::GtEq) {
+        !bits
+    } else {
+        bits
+    }
+}
+
+#[inline]
+fn compare_words<const EQ: bool>(a: &[u64; TILE_LANES], b: &[u64; TILE_LANES], sign: u64) -> u64 {
+    let mut flags = [0u8; TILE_LANES];
+    for i in 0..TILE_LANES {
+        flags[i] = u8::from(if EQ {
+            a[i] == b[i]
+        } else {
+            ((a[i] ^ sign) as i64) > ((b[i] ^ sign) as i64)
+        });
+    }
+    pack_bool64(&flags)
+}
+
 #[inline(always)]
 pub(crate) fn eval_cmp64(
     ctx: &mut TileStepCtx<'_>,
@@ -66,81 +139,8 @@ pub(crate) fn eval_cmp64(
                 CmpOp::GtEq => a | (!b),
             } & tile_mask_for_len(ctx.tile_len);
         }
-        LaneType::I64 => {
-            let al = &ctx.regs.lo[l];
-            let ar = &ctx.regs.lo[r];
-            let mut flags = [0u8; TILE_LANES];
-            match op {
-                CmpOp::Eq => {
-                    for i in 0..TILE_LANES {
-                        flags[i] = u8::from((al[i] as i64) == (ar[i] as i64));
-                    }
-                }
-                CmpOp::NotEq => {
-                    for i in 0..TILE_LANES {
-                        flags[i] = u8::from((al[i] as i64) != (ar[i] as i64));
-                    }
-                }
-                CmpOp::Lt => {
-                    for i in 0..TILE_LANES {
-                        flags[i] = u8::from((al[i] as i64) < (ar[i] as i64));
-                    }
-                }
-                CmpOp::LtEq => {
-                    for i in 0..TILE_LANES {
-                        flags[i] = u8::from((al[i] as i64) <= (ar[i] as i64));
-                    }
-                }
-                CmpOp::Gt => {
-                    for i in 0..TILE_LANES {
-                        flags[i] = u8::from((al[i] as i64) > (ar[i] as i64));
-                    }
-                }
-                CmpOp::GtEq => {
-                    for i in 0..TILE_LANES {
-                        flags[i] = u8::from((al[i] as i64) >= (ar[i] as i64));
-                    }
-                }
-            }
-            bits = pack_bool64(&flags);
-        }
-        LaneType::U64 => {
-            let al = &ctx.regs.lo[l];
-            let ar = &ctx.regs.lo[r];
-            let mut flags = [0u8; TILE_LANES];
-            match op {
-                CmpOp::Eq => {
-                    for i in 0..TILE_LANES {
-                        flags[i] = u8::from(al[i] == ar[i]);
-                    }
-                }
-                CmpOp::NotEq => {
-                    for i in 0..TILE_LANES {
-                        flags[i] = u8::from(al[i] != ar[i]);
-                    }
-                }
-                CmpOp::Lt => {
-                    for i in 0..TILE_LANES {
-                        flags[i] = u8::from(al[i] < ar[i]);
-                    }
-                }
-                CmpOp::LtEq => {
-                    for i in 0..TILE_LANES {
-                        flags[i] = u8::from(al[i] <= ar[i]);
-                    }
-                }
-                CmpOp::Gt => {
-                    for i in 0..TILE_LANES {
-                        flags[i] = u8::from(al[i] > ar[i]);
-                    }
-                }
-                CmpOp::GtEq => {
-                    for i in 0..TILE_LANES {
-                        flags[i] = u8::from(al[i] >= ar[i]);
-                    }
-                }
-            }
-            bits = pack_bool64(&flags);
+        LaneType::I64 | LaneType::U64 => {
+            bits = integer_mask(&ctx.regs.lo[l], &ctx.regs.lo[r], op, ty == LaneType::U64);
         }
         LaneType::F64 => {
             let al = &ctx.regs.lo[l];

@@ -129,9 +129,10 @@ impl<'a, 'b, 'ctx> CrossJoinFanout<'a, 'b, 'ctx> {
             || sink_kind.branch_ordered()
             || crate::pool::credit::in_continuation()
             || !sink_supports_cross_fanout(sink_kind)
-            || steps
-                .iter()
-                .any(|s| matches!(s, StreamStep::RowNumbers { .. }))
+            || steps.iter().any(|s| {
+                matches!(s, StreamStep::RowNumbers { .. })
+                    || matches!(s, StreamStep::Tile(p) if p.has_row_numbers())
+            })
             || !steps.iter().any(is_keyless_cross_step)
         {
             return None;

@@ -290,11 +290,6 @@ pub(crate) fn run_decomposed_pipeline_in_stage(
     crate::engine::variant_projection::apply(&mut source, &mut steps, &mut sink_kind);
     enable_right_semi_early_stop(&source, &mut steps, &ctx.config.fast_paths);
     let stage_host = ctx.host();
-    crate::primitives::fused_filter_project::fuse_filter_project_steps(
-        &source,
-        &mut steps,
-        stage_host.as_ref(),
-    );
     let num_drivers = if matches!(sink_kind, PipelineSinkKind::Branch { ordered: true, .. })
         || needs_ordered_numbering(&steps, &sink_kind)
     {
@@ -332,6 +327,12 @@ pub(crate) fn run_decomposed_pipeline_in_stage(
                 }
             )
         });
+    crate::primitives::tile::TileCompiler::install(
+        &source,
+        &mut steps,
+        stage_host.as_ref(),
+        ctx.config.max_fused_steps,
+    );
     let (driver_plan, source_metrics, preserved_source_metrics, mut source_profile) =
         prepare_driver_source(source)?;
 

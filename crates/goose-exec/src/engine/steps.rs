@@ -136,7 +136,7 @@ pub enum StreamStep {
         name: String,
     },
     AggregateInputs(Box<AggregateInputs>),
-    FusedFilterProject(Box<crate::primitives::fused_filter_project::FusedFilterProjectOp>),
+    Tile(Box<crate::primitives::tile::TileProgram>),
 
     Expand(ExpandOp),
     Unnest(Box<UnnestOp>),
@@ -188,13 +188,100 @@ pub enum StreamStep {
 }
 
 impl StreamStep {
-    fn profile_label(&self) -> (&'static str, &OperatorMetrics) {
+    pub(crate) fn apply_single(
+        &self,
+        mut batch: RowVector,
+    ) -> exn::Result<Option<RowVector>, ExecError> {
+        match self {
+            StreamStep::RuntimeFilter {
+                filters,
+                col_slots,
+                metrics,
+                ..
+            } => {
+                let t0 = Instant::now();
+                let in_rows = batch.active_rows() as u64;
+                metrics.add_rows_in(in_rows);
+                metrics.add_batches_in(1);
+                let mut sel = batch.selection.clone();
+                for (rf, &col_slot) in filters.iter().zip(col_slots) {
+                    if let Some(col_idx) = col_slot {
+                        let next_sel = rf.eval_on_vector(&batch.columns[col_idx], sel.as_ref());
+                        if next_sel.is_empty_selection() {
+                            metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
+                            return Ok(None);
+                        }
+                        sel = Some(next_sel);
+                    }
+                }
+                if let Some(s) = sel {
+                    let active = s.active_count();
+                    batch = batch.with_selection(s);
+                    metrics.add_rows_out(active as u64);
+                } else {
+                    metrics.add_rows_out(in_rows);
+                }
+                metrics.add_batches_out(1);
+                metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
+            }
+            StreamStep::Filter { op, .. } => match op.process(batch)? {
+                Some(b) => batch = b,
+                None => return Ok(None),
+            },
+            StreamStep::Project { op, .. } => {
+                batch = op.process(batch)?;
+            }
+            StreamStep::RowNumbers {
+                next,
+                schema,
+                metrics,
+            } => {
+                let dense = batch.compact();
+                let len = dense.num_rows;
+                let first = next
+                    .try_update(
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                        |n| {
+                            n.checked_add(len as u64)
+                                .filter(|end| *end <= i64::MAX as u64 + 1)
+                        },
+                    )
+                    .map_err(|_| ExecError::overflow("Row number exceeds BIGINT"))?;
+                let mut values = goose_vector::MutableBuffer::with_capacity(len);
+                for i in 0..len {
+                    values.push((first + i as u64) as i64);
+                }
+                let mut columns = dense.columns;
+                columns.push(goose_vector::Vector::Flat(
+                    goose_vector::FlatVector::Int64 {
+                        values: values.freeze(),
+                        nulls: None,
+                    },
+                ));
+                batch = RowVector::new_with_rows(schema.clone(), columns, len)
+                    .map_err(ExecError::from_vector)?;
+                metrics.add_rows_in(len as u64);
+                metrics.add_rows_out(len as u64);
+                metrics.add_batches_in(1);
+                metrics.add_batches_out(1);
+            }
+            StreamStep::Limit { op, .. } => match op.process(batch) {
+                Some(b) => batch = b,
+                None => return Ok(None),
+            },
+            _ => unreachable!("expected a single input step"),
+        }
+        Ok(Some(batch))
+    }
+
+    pub(crate) fn profile_label(&self) -> (&'static str, &OperatorMetrics) {
         match self {
             Self::RuntimeFilter { metrics, .. } => ("RuntimeFilter", metrics),
             Self::Filter { op, .. } => ("Filter", &op.metrics),
             Self::Project { op, .. } => ("Project", &op.metrics),
             Self::AggregateInputs(op) => ("AggregateInputs", &op.metrics),
-            Self::FusedFilterProject(op) => ("FusedFilterProject", op.metrics()),
+            Self::Tile(op) => ("TileProgram", op.metrics()),
 
             Self::Expand(op) => ("Expand", &op.metrics),
             Self::Unnest(op) => ("Unnest", &op.metrics),
@@ -463,6 +550,7 @@ fn coerce_join_key(
 pub(crate) fn pipeline_has_early_stop(steps: &[StreamStep]) -> bool {
     steps.iter().any(|s| match s {
         StreamStep::Limit { .. } => true,
+        StreamStep::Tile(program) => program.has_limit(),
         StreamStep::HashJoinProbe { early_stop, .. } => *early_stop,
         _ => false,
     })
@@ -471,6 +559,7 @@ pub(crate) fn pipeline_has_early_stop(steps: &[StreamStep]) -> bool {
 pub(crate) fn pipeline_limit_exhausted(steps: &[StreamStep]) -> bool {
     steps.iter().any(|s| match s {
         StreamStep::Limit { op, .. } => op.is_exhausted(),
+        StreamStep::Tile(program) => program.exhausted(),
         StreamStep::HashJoinProbe {
             table, early_stop, ..
         } => *early_stop && table.is_right_semi_exhausted(),
@@ -518,7 +607,11 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
         let step_in_bytes = in_bytes.take();
         if track_flow_bytes {
             let bytes = step_in_bytes.unwrap_or_else(|| batch.decoded_bytes() as u64);
-            step.profile_label().1.add_bytes_in(bytes);
+            match step {
+                StreamStep::Tile(program) => program.input_metrics(),
+                _ => step.profile_label().1,
+            }
+            .add_bytes_in(bytes);
         }
         let tail = &steps[idx + 1..];
         let branch_done = match sink {
@@ -571,46 +664,16 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
             }
             StreamStep::Unnest(op) => return op.process_until(batch, emit),
             StreamStep::Expand(op) => return op.process_until(batch, emit),
-            StreamStep::RuntimeFilter {
-                filters,
-                col_slots,
-                metrics,
-                ..
-            } => {
-                let t0 = Instant::now();
-                let in_rows = batch.active_rows() as u64;
-                metrics.add_rows_in(in_rows);
-                metrics.add_batches_in(1);
-                let mut sel = batch.selection.clone();
-                for (rf, &col_slot) in filters.iter().zip(col_slots) {
-                    if let Some(col_idx) = col_slot {
-                        let next_sel = rf.eval_on_vector(&batch.columns[col_idx], sel.as_ref());
-                        if next_sel.is_empty_selection() {
-                            metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
-                            return Ok(());
-                        }
-                        sel = Some(next_sel);
-                    }
-                }
-                if let Some(s) = sel {
-                    let active = s.active_count();
-                    batch = batch.with_selection(s);
-                    metrics.add_rows_out(active as u64);
-                } else {
-                    metrics.add_rows_out(in_rows);
-                }
-                metrics.add_batches_out(1);
-                metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
-            }
-            StreamStep::Filter { op, .. } => match op.process(batch)? {
+            StreamStep::RuntimeFilter { .. }
+            | StreamStep::Filter { .. }
+            | StreamStep::Project { .. }
+            | StreamStep::RowNumbers { .. }
+            | StreamStep::Limit { .. } => match step.apply_single(batch)? {
                 Some(b) => batch = b,
                 None => return Ok(()),
             },
-            StreamStep::Project { op, .. } => {
-                batch = op.process(batch)?;
-            }
             StreamStep::AggregateInputs(op) => batch = op.process(batch)?,
-            StreamStep::FusedFilterProject(op) => match op.process(batch)? {
+            StreamStep::Tile(op) => match op.process(batch, &|| ctx.check_cancelled())? {
                 Some(b) => batch = b,
                 None => return Ok(()),
             },
@@ -751,45 +814,6 @@ pub(crate) fn apply_steps_and_feed_with_fanout(
                 metrics.add_rows_out(rows);
                 metrics.add_batches_out(1);
             }
-            StreamStep::RowNumbers {
-                next,
-                schema,
-                metrics,
-            } => {
-                let dense = batch.compact();
-                let len = dense.num_rows;
-                let first = next
-                    .try_update(
-                        std::sync::atomic::Ordering::Relaxed,
-                        std::sync::atomic::Ordering::Relaxed,
-                        |n| {
-                            n.checked_add(len as u64)
-                                .filter(|end| *end <= i64::MAX as u64 + 1)
-                        },
-                    )
-                    .map_err(|_| ExecError::overflow("Row number exceeds BIGINT"))?;
-                let mut values = goose_vector::MutableBuffer::with_capacity(len);
-                for i in 0..len {
-                    values.push((first + i as u64) as i64);
-                }
-                let mut columns = dense.columns;
-                columns.push(goose_vector::Vector::Flat(
-                    goose_vector::FlatVector::Int64 {
-                        values: values.freeze(),
-                        nulls: None,
-                    },
-                ));
-                batch = RowVector::new_with_rows(schema.clone(), columns, len)
-                    .map_err(ExecError::from_vector)?;
-                metrics.add_rows_in(len as u64);
-                metrics.add_rows_out(len as u64);
-                metrics.add_batches_in(1);
-                metrics.add_batches_out(1);
-            }
-            StreamStep::Limit { op, .. } => match op.process(batch) {
-                Some(b) => batch = b,
-                None => return Ok(()),
-            },
         }
         if track_flow_bytes && !matches!(step, StreamStep::Filter { .. }) {
             let bytes = batch.decoded_bytes() as u64;
@@ -1036,7 +1060,7 @@ pub(crate) fn step_profile_node(
             metrics: op.metrics.snapshot(),
             children: vec![child],
         },
-        StreamStep::FusedFilterProject(op) => op.profile_node(child),
+        StreamStep::Tile(op) => op.profile_node(child),
         StreamStep::RowNumbers { metrics, .. } => ExecutionProfileNode {
             kind: Kind::Window,
             rf_meta: Default::default(),

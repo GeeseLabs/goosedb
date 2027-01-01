@@ -50,9 +50,13 @@ GooseDB eliminates scan long tails via cooperative **tail work stealing**: when 
 
 ### Vector expressions and the 64-row CPU tile
 
-`ExprCompiler` binds each input column to a slot and assigns a type to each node in an expression DAG. For supported filters, projections and single-stage hash aggregates, `LaneLowerer` translates the demanded nodes into a `LaneProgram`. Each register has a single definition within its block. A guarded branch has its own block, so a division inside a `CASE` can report an error only on the rows that selected that branch.
+At stage launch, `TileCompiler` groups compatible filters, projections, row numbering and limits into a `TileProgram`. Drivers process a tile of up to 64 rows at a time so a single machine word can represent the active rows. Each operator retains its own input and output counts.
 
-The CPU backend evaluates up to 64 rows at a time. Each register carries a validity mask. A separate active mask tracks the rows that still participate. For `SELECT x + 1 AS a, x + 1 AS b`, the two outputs share one computed column and its validity bitmap. Standalone projection retains the input row positions. A fused filter and projection can pack surviving rows directly into the output. Unsupported projection expressions use their original bound nodes on those same rows.
+`ExprCompiler` binds expressions to input columns. `LaneLowerer` gives each intermediate value a single definition. Once the last instruction that needs that value finishes, another value can reuse its physical register. Each register has a validity mask, separate from the active rows.
+
+Dense tiles keep their original row positions. When few rows survive a filter, a driver can collect their row numbers and read the next columns only for those rows. It drains the remaining rows before releasing the input batch. A pass-through column can share the input selection or dictionary values.
+
+A limit upstream of a projection removes excess rows before a fallible expression runs. If a calculation fails, the driver uses the operands in the current tile or the failing row's original position to recover the SQL error. To check an operator boundary, set `ExecutionConfig::max_fused_steps` to `1`. Each step then produces a separate batch using the same expression kernels.
 
 In `SELECT (x + y) * 2, (x + y) + 3`, the sum can stay in one register. Adding `x + y` to the output requires a full column for the sum. The `lane_ir` benchmarks exercise both projections with identical input data so you can measure the cost of that column.
 
@@ -114,6 +118,7 @@ Local queries and worker stages share `execute_node_stream` in `crates/goose-exe
 | --- | --- |
 | `engine/pipeline/decompose.rs` | Which operators run together and where a pipeline ends. |
 | `engine/steps.rs`, `engine/pipeline.rs` | The source, streaming transformations and each driver's sink. |
+| `primitives/tile/`, `primitives/lane_ir/allocation.rs` | How a stage binds row handles, assigns physical registers and writes output batches. |
 | `engine/pipeline/stage.rs`, `pool.rs`, `pool/morsel.rs` | How a stage starts drivers, assigns scan work and schedules 2.5 ms WFQ quanta. |
 | `operators/`, `primitives/` | How operators maintain state and vector kernels process batches. |
 

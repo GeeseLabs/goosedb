@@ -18,6 +18,7 @@ use std::sync::Arc;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::hash::TableMap;
 
 use crate::bitmap::SelectedIter;
 use crate::bitmap::SelectivityVector;
@@ -247,7 +248,33 @@ impl RowVector {
     }
 
     fn gather(&self, indices: &[u32], take: fn(&Vector, &[u32]) -> Vector) -> Self {
-        let columns = self.columns.iter().map(|col| take(col, indices)).collect();
+        // A lazy projection can pass the same column through more than
+        // once. Gather its values and validity once when the selection is
+        // consumed. Comparing slab owners alone would alias distinct slices.
+        let mut columns: Vec<Vector> = Vec::with_capacity(self.columns.len());
+        let mut seen = TableMap::default();
+        for (i, col) in self.columns.iter().enumerate() {
+            let alias = if self.columns.len() == 1 {
+                None
+            } else if let Some(id) = col.storage_identity() {
+                if self.columns.len() <= 8 {
+                    // Avoid allocating a map on the common narrow path.
+                    self.columns[..i]
+                        .iter()
+                        .position(|prev| prev.storage_identity() == Some(id))
+                } else {
+                    let first = *seen.entry(id).or_insert(i);
+                    (first != i).then_some(first)
+                }
+            } else {
+                None
+            };
+            let gathered = match alias {
+                Some(first) => columns[first].clone(),
+                None => take(col, indices),
+            };
+            columns.push(gathered);
+        }
         Self {
             schema: Arc::clone(&self.schema),
             columns,

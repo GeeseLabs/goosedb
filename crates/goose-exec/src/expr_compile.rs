@@ -44,7 +44,7 @@ use prepare::prepare_scalar_expr;
 pub(crate) use prepare::simple_predicate;
 
 use crate::ExecError;
-use crate::primitives::lane_ir::LaneFilterEval;
+use crate::primitives::lane_ir::TilePredicate;
 pub(crate) use crate::primitives::lane_ir::materializer::widen_column;
 use crate::primitives::lane_ir::operators::LaneProjection;
 
@@ -110,7 +110,7 @@ pub struct CompiledProgram {
     output_infallible: Vec<bool>,
     all_infallible: bool,
     lane_project: OnceLock<Arc<LaneProjection>>,
-    lane_filter: OnceLock<Option<Arc<LaneFilterEval>>>,
+    lane_filter: OnceLock<Option<Arc<TilePredicate>>>,
 }
 
 impl CompiledProgram {
@@ -153,7 +153,7 @@ impl CompiledProgram {
             .as_ref()
     }
 
-    fn checked_filter(&self) -> exn::Result<&LaneFilterEval, ExecError> {
+    pub(crate) fn checked_filter(&self) -> exn::Result<&TilePredicate, ExecError> {
         self.check_single()?;
         if !self.is_filter_typed {
             exn::bail!(ExecError::type_mismatch(
@@ -162,7 +162,7 @@ impl CompiledProgram {
         }
         self.lane_filter
             .get_or_init(|| {
-                LaneFilterEval::try_compile(self, Arc::clone(&self.input_schema)).map(Arc::new)
+                TilePredicate::try_compile(self, Arc::clone(&self.input_schema)).map(Arc::new)
             })
             .as_deref()
             .ok_or_else(|| {

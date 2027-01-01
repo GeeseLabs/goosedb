@@ -294,9 +294,10 @@ pub(crate) fn emit_unmatched_right_rows<'a>(
         let parallel_reduction = kind.supports_parallel_unmatched()
             && !ordered
             && !kind.branch_ordered()
-            && !tail
-                .iter()
-                .any(|s| matches!(s, StreamStep::Limit { .. } | StreamStep::RowNumbers { .. }));
+            && !tail.iter().any(|s| {
+                matches!(s, StreamStep::Limit { .. } | StreamStep::RowNumbers { .. })
+                    || matches!(s, StreamStep::Tile(p) if p.has_limit() || p.has_row_numbers())
+            });
         // A tiny probe can finish with a single driver sink even when the
         // unmatched build side spans many morsels. Extra local group tables can
         // duplicate every group, so reuse the admitted states under a hard cap.

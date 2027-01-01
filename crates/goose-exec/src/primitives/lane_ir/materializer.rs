@@ -91,7 +91,8 @@ fn write_lanes<T: Copy + Default + Send + Sync + 'static>(
     let old_len = vals.len();
     let spare = &mut vals.spare_capacity_mut()[..cnt];
     for (dst, &lane) in spare.iter_mut().zip(lanes.iter()) {
-        dst.write(f(lane as usize));
+        debug_assert!(usize::from(lane) < TILE_LANES);
+        dst.write(f(usize::from(lane) & (TILE_LANES - 1)));
     }
     // SAFETY: `cnt` elements starting at `old_len` were just initialized above.
     unsafe { vals.set_len(old_len + cnt) };
@@ -412,7 +413,6 @@ impl LaneMaterializer {
         let reg = reg.0 as usize;
         let regs = tile.regs;
         let src_lo = &regs.lo[reg];
-        let src_hi = &regs.hi[reg];
         let vmask = regs.valid[reg] & mask;
         let full_64 = lanes.is_none();
         let all_appended_valid =
@@ -519,13 +519,13 @@ impl LaneMaterializer {
                         None => values.extend_exact(
                             src_lo
                                 .iter()
-                                .zip(src_hi.iter())
+                                .zip(regs.hi[reg].iter())
                                 .map(|(&lo, &hi)| Wide128 { lo, hi }.to_i128()),
                         ),
                         Some(ls) => write_lanes(values, ls, |i| {
                             Wide128 {
                                 lo: src_lo[i],
-                                hi: src_hi[i],
+                                hi: regs.hi[reg][i],
                             }
                             .to_i128()
                         }),
@@ -553,7 +553,6 @@ impl LaneMaterializer {
         let reg = reg.0 as usize;
         let regs = tile.regs;
         let src_lo = &regs.lo[reg];
-        let src_hi = &regs.hi[reg];
         let masked_valid = regs.valid[reg] & full_mask;
         if self.valid.is_some() || masked_valid != full_mask {
             let valid = self.valid.get_or_insert_with(|| {
@@ -655,7 +654,7 @@ impl LaneMaterializer {
                     for i in 0..tile_len {
                         dst[sel_indices[base + i] as usize] = Wide128 {
                             lo: src_lo[i],
-                            hi: src_hi[i],
+                            hi: regs.hi[reg][i],
                         }
                         .to_i128();
                     }

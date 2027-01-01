@@ -686,11 +686,19 @@ impl HostBatchView {
         batch: &RowVector,
         program: &crate::primitives::lane_ir::LaneProgram,
     ) -> Option<Self> {
+        Self::for_program_with_selection(batch, program, batch.selection.as_ref())
+    }
+
+    pub(in crate::primitives) fn for_program_with_selection(
+        batch: &RowVector,
+        program: &crate::primitives::lane_ir::LaneProgram,
+        selection: Option<&SelectivityVector>,
+    ) -> Option<Self> {
         let mut view = Self::take_scratch(batch.columns.len(), u32::try_from(batch.num_rows).ok()?);
         if !program.matches_input_with_bounds(batch, &mut view.dec64_bounds) {
             return None;
         }
-        view.populate(batch, Some(&program.used_cols), batch.selection.as_ref())?;
+        view.populate(batch, Some(&program.used_cols), selection)?;
         Some(view)
     }
 

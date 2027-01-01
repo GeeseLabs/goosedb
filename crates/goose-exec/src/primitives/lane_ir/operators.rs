@@ -15,7 +15,7 @@
 //! Unified 64-lane register-tile projection evaluators (`LaneProjection`, `LaneProjectEval`)
 //! and shared tile-scratch helpers for [`crate::expr_compile::CompiledProgram`],
 //! [`crate::operators::project::ProjectOp`], and
-//! [`crate::primitives::fused_filter_project::FusedFilterProjectOp`].
+//! [`crate::primitives::tile::TileProgram`].
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -47,7 +47,7 @@ use crate::primitives::lane_ir::TileRegisterFile;
 use crate::primitives::lane_ir::TileSlice;
 use crate::primitives::lane_ir::TileVecFile;
 use crate::primitives::lane_ir::WIDE_DEC64_BOUND;
-use crate::primitives::lane_ir::dict_project::DictOutputSplit;
+use crate::primitives::lane_ir::dictionary::DictionaryOutputs;
 use crate::primitives::lane_ir::eval_tile_masked_with_host;
 use crate::primitives::lane_ir::host_call::TileVecValue;
 use crate::primitives::lane_ir::lower::EnvSlot;
@@ -96,10 +96,18 @@ thread_local! {
 
 #[inline]
 pub(crate) fn with_lane_regs<R>(num_regs: usize, f: impl FnOnce(&mut TileRegisterFile) -> R) -> R {
+    with_tile_frame(num_regs, num_regs, f)
+}
+
+pub(in crate::primitives) fn with_tile_frame<R>(
+    num_regs: usize,
+    wide: usize,
+    f: impl FnOnce(&mut TileRegisterFile) -> R,
+) -> R {
     let mut f = Some(f);
     let reused = LANE_REGS_SCRATCH.try_with(|cell| {
         cell.try_borrow_mut().ok().map(|mut regs| {
-            regs.ensure_regs(num_regs);
+            regs.ensure_layout(num_regs, wide);
             (f.take().unwrap())(&mut regs)
         })
     });
@@ -108,7 +116,7 @@ pub(crate) fn with_lane_regs<R>(num_regs: usize, f: impl FnOnce(&mut TileRegiste
     }
     let mut fallback = TileRegisterFile {
         lo: vec![[0u64; TILE_LANES]; num_regs.max(1)],
-        hi: vec![[0i64; TILE_LANES]; num_regs.max(1)],
+        hi: vec![[0i64; TILE_LANES]; wide],
         valid: vec![0u64; num_regs.max(1)],
         dec64_bound: vec![WIDE_DEC64_BOUND; num_regs.max(1)],
     };
@@ -216,19 +224,7 @@ pub(in crate::primitives::lane_ir) fn constant_one_row_batch(
 }
 
 #[inline]
-pub(in crate::primitives::lane_ir) fn all_loaded_cols_constant(
-    program: &LaneProgram,
-    batch: &RowVector,
-) -> bool {
-    let loaded = program.all_loaded_cols();
-    !loaded.is_empty()
-        && loaded
-            .iter()
-            .all(|&c| matches!(batch.columns.get(c), Some(Vector::Constant(_))))
-}
-
-#[inline]
-pub(in crate::primitives::lane_ir) fn check_deadline() -> exn::Result<(), ExecError> {
+pub(in crate::primitives) fn check_deadline() -> exn::Result<(), ExecError> {
     if QueryDeadline::current().remaining_ms() == Some(0) {
         exn::bail!(ExecError::cancelled("Query deadline exceeded"));
     }
@@ -309,7 +305,7 @@ pub(crate) struct LaneProjection {
     /// Per `lane_outputs` entry: `Some(inactive_value)` for `Op::NullIfValidity` outputs that
     /// produce a non-null Boolean vector with `inactive_value` on masked-out rows.
     nullif_validity_inactive: Vec<Option<bool>>,
-    dict_split: Option<Box<DictOutputSplit>>,
+    dict_split: Option<Box<DictionaryOutputs>>,
     pub(in crate::primitives) program: LaneProgram,
     pub(in crate::primitives) lane_outputs: Vec<LaneOutSpec>,
     slots: Vec<ProjectSlot>,
@@ -347,19 +343,15 @@ impl LaneProjection {
             .map(|(i, dt)| Field::nullable(format!("c{i}"), dt.clone()))
             .collect();
         let output_schema = Schema::new(fields);
-        Self::try_compile(bound, input_schema, &output_schema, None)
+        Self::try_compile(bound, input_schema, &output_schema)
     }
 
     pub(in crate::primitives) fn try_compile(
         bound: &CompiledProgram,
         input_schema: Arc<Schema>,
         output_schema: &Schema,
-        filters: Option<LaneLowerer>,
     ) -> Option<Self> {
-        let has_filters = filters.is_some();
-        let mut lowerer = filters.unwrap_or_else(|| {
-            LaneLowerer::from_schema(Arc::clone(&input_schema)).with_host_calls()
-        });
+        let mut lowerer = LaneLowerer::from_schema(Arc::clone(&input_schema)).with_host_calls();
         let block = lowerer.bound_block(bound, &input_schema)?;
         if block.outputs.len() != output_schema.len() {
             return None;
@@ -452,8 +444,8 @@ impl LaneProjection {
                 }
             }
         }
-        let dict_split = if !has_filters && !has_volatile && lane_outputs.len() > 1 {
-            DictOutputSplit::try_compile(bound, block, &input_schema, &lane_node_specs)
+        let dict_split = if !has_volatile && lane_outputs.len() > 1 {
+            DictionaryOutputs::try_compile(bound, block, &input_schema, &lane_node_specs)
         } else {
             None
         };
@@ -603,6 +595,37 @@ impl LaneProjection {
                 .any(|s| matches!(s, ProjectSlot::PassThrough(_)))
     }
 
+    /// A physical i64 decimal needs a new wider buffer at output. Gather
+    /// sparse rows into it directly instead of widening discarded rows.
+    pub(in crate::primitives) fn can_borrow_outputs(&self, batch: &RowVector) -> bool {
+        self.lane_outputs.is_empty()
+            && self.slots.iter().all(|slot| {
+                let ProjectSlot::PassThrough(idx) = slot else {
+                    return true;
+                };
+                !matches!(
+                    self.program.input_schema.field(*idx).data_type,
+                    DataType::Decimal(..)
+                ) || !matches!(batch.column(*idx).data_type(), DataType::Int64)
+            })
+    }
+
+    /// Evaluate on the encoded input domain only when this projection is
+    /// the whole program. Volatile expressions must still run for each row.
+    pub(in crate::primitives) fn encoded_domain(&self, batch: &RowVector) -> bool {
+        self.program.input_schema.len() == batch.columns.len()
+            && !self.has_volatile
+            && (self.reinterpret_cast.is_some()
+                || self.program.constant_inputs(batch)
+                || self
+                    .single_col
+                    .is_some_and(|idx| matches!(batch.column(idx), Vector::Dictionary(_)))
+                || self
+                    .dict_split
+                    .as_ref()
+                    .is_some_and(|d| d.has_active_dictionary(batch, false)))
+    }
+
     /// Consume materialized vectors in projection order. Repeated outputs share
     /// the completed column and its validity bitmap with the first use.
     pub(in crate::primitives) fn assemble(
@@ -701,16 +724,6 @@ impl LaneProjection {
         Ok(cols)
     }
 
-    #[inline]
-    pub(in crate::primitives) fn prefers_dictionary(&self, batch: &RowVector) -> bool {
-        self.single_col.is_some_and(|c| {
-            matches!(
-                batch.columns.get(c),
-                Some(Vector::Dictionary(d)) if d.values.len().saturating_mul(2) < batch.num_rows
-            )
-        })
-    }
-
     /// Evaluates all projection outputs against `batch` and optional `active` mask (intersected
     /// with `batch.selection`), preserving row positions.
     pub(crate) fn eval(
@@ -790,8 +803,7 @@ impl LaneProjection {
         // All-constant inputs (or 0-column constant expressions): evaluate once in O(1).
         if !self.has_volatile
             && !self.lane_outputs.is_empty()
-            && (self.program.all_loaded_cols().is_empty()
-                || all_loaded_cols_constant(&self.program, batch))
+            && self.program.constant_inputs(batch)
         {
             let one_row = constant_one_row_batch(batch)?;
             let one_scalars = self.eval_temp_scalars(&one_row)?;
@@ -1395,7 +1407,7 @@ impl LaneProjectEval {
         input_schema: Arc<Schema>,
         output_schema: &Schema,
     ) -> Option<Self> {
-        LaneProjection::try_compile(bound, input_schema, output_schema, None).map(Self)
+        LaneProjection::try_compile(bound, input_schema, output_schema).map(Self)
     }
 
     pub(crate) fn try_eval(

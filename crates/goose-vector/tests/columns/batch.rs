@@ -302,3 +302,39 @@ fn compact_materializes_sparse_shared_dictionary_and_releases_dict_slab() {
         );
     }
 }
+
+#[test]
+fn lazy_projection_gathers_exact_aliases_once_and_keeps_offset_slices_distinct() {
+    let values = Vector::Flat(FlatVector::Int64 {
+        values: AlignedBuffer::from_fn(11, |i| i as i64),
+        nulls: Some(Bitmap::from_bools(
+            &(0..11).map(|i| i != 4).collect::<Vec<_>>(),
+        )),
+    });
+    for width in [3, 9] {
+        let schema = Schema::new(
+            (0..width)
+                .map(|i| Field::nullable(format!("c{i}"), DataType::Int64))
+                .collect(),
+        );
+        let mut cols = vec![values.slice(0, 10); width];
+        cols[1] = values.slice(1, 10);
+        let batch = RowVector::new(Arc::new(schema), cols).unwrap();
+        let rows = [1, 3, 4, 9];
+        for out in [
+            batch.take(&rows),
+            batch.take_shared(&rows),
+            batch
+                .clone()
+                .with_selection(SelectivityVector::from_sorted_u32_indices(10, &rows))
+                .compact(),
+        ] {
+            let id = out.column(0).storage_identity().unwrap();
+            assert_eq!(out.column(width - 1).storage_identity(), Some(id));
+            assert_ne!(out.column(1).storage_identity(), Some(id));
+            for (i, row) in rows.into_iter().enumerate() {
+                assert_eq!(out.get_row(i), batch.get_row(row as usize));
+            }
+        }
+    }
+}

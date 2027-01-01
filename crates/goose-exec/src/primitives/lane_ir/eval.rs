@@ -72,6 +72,7 @@ use crate::primitives::lane_ir::load::load_str_pack64_tile;
 use crate::primitives::lane_ir::load::store_col_tile;
 use crate::primitives::lane_ir::tile_mask_for_len;
 use crate::primitives::span::ColumnSpan;
+use crate::primitives::span::HostBatchView;
 use crate::primitives::span::MutColumnSpan;
 
 pub(crate) struct TileStepCtx<'a> {
@@ -213,10 +214,35 @@ pub(crate) unsafe fn eval_tile_masked(
     unsafe { eval_tile_masked_with_host(program, cols, outs, slice, regs, None) }
 }
 
+/// Scratch is sized once per morsel. At a compressible mask the dense
+/// path continues in the same interpreter invocation. Only sparse tiles
+/// need to yield row handles to the connector.
+pub(in crate::primitives) struct TileState {
+    pub counts: Vec<u64>,
+    pub extra_masks: Vec<u64>,
+    pub cut: usize,
+    pub min_fill: usize,
+    pub suspended: bool,
+}
+
+impl TileState {
+    pub(in crate::primitives) fn new(extra_masks: usize, counts: Vec<u64>) -> Self {
+        Self {
+            counts,
+            extra_masks: Vec::with_capacity(extra_masks),
+            cut: 0,
+            min_fill: 0,
+            suspended: false,
+        }
+    }
+}
+
 struct TileEvalInput<'a> {
+    state: Option<&'a mut TileState>,
     program: &'a LaneProgram,
     cols: &'a [ColumnSpan],
     col_bounds: Option<&'a [u64]>,
+    start: usize,
     inst_limit: usize,
 }
 
@@ -238,11 +264,13 @@ pub(crate) unsafe fn eval_tile_masked_with_bounds(
 ) -> TileOutcome {
     // SAFETY: Caller guarantees `cols` and `outs` cover `slice`.
     unsafe {
-        eval_tile_inner(
+        eval_tile_inner::<false>(
             TileEvalInput {
+                state: None,
                 program,
                 cols,
                 col_bounds,
+                start: 0,
                 inst_limit,
             },
             outs,
@@ -270,11 +298,13 @@ pub(crate) unsafe fn eval_tile_masked_with_host(
 ) -> TileOutcome {
     // SAFETY: Caller guarantees `cols` and `outs` cover `slice`.
     unsafe {
-        eval_tile_inner(
+        eval_tile_inner::<false>(
             TileEvalInput {
+                state: None,
                 program,
                 cols,
                 col_bounds: None,
+                start: 0,
                 inst_limit: program.insts.len(),
             },
             outs,
@@ -285,8 +315,41 @@ pub(crate) unsafe fn eval_tile_masked_with_host(
     }
 }
 
+/// Run one straight-line expression range between pipeline instructions.
+/// The compiler splits only at a balanced mask stack.
+///
+/// # Safety
+/// The borrowed spans must cover every row selected by the slice.
+pub(in crate::primitives) unsafe fn eval_range(
+    program: &LaneProgram,
+    view: &HostBatchView,
+    state: &mut TileState,
+    range: std::ops::Range<usize>,
+    slice: TileSlice<'_>,
+    regs: &mut TileRegisterFile,
+    host: Option<&mut TileHostEnv<'_>>,
+) -> TileOutcome {
+    // SAFETY: No StoreCol is emitted by a pipeline. The caller owns the spans.
+    unsafe {
+        eval_tile_inner::<true>(
+            TileEvalInput {
+                state: Some(state),
+                program,
+                cols: view.cols_slice(),
+                col_bounds: view.dec64_bounds_opt(),
+                start: range.start,
+                inst_limit: range.end,
+            },
+            &mut [],
+            slice,
+            regs,
+            host,
+        )
+    }
+}
+
 #[inline(always)]
-unsafe fn eval_tile_inner(
+unsafe fn eval_tile_inner<const PIPELINE: bool>(
     input: TileEvalInput<'_>,
     outs: &mut [MutColumnSpan],
     slice: TileSlice<'_>,
@@ -294,9 +357,11 @@ unsafe fn eval_tile_inner(
     mut host: Option<&mut TileHostEnv<'_>>,
 ) -> TileOutcome {
     let TileEvalInput {
+        state,
         program,
         cols,
         col_bounds,
+        start,
         inst_limit,
     } = input;
     debug_assert!(slice.tile_len <= TILE_LANES);
@@ -307,7 +372,21 @@ unsafe fn eval_tile_inner(
     #[cfg(not(feature = "test-utils"))]
     let _ = outs;
     let mut mask_stack = [0u64; MAX_MASK_STACK];
-    let mut overflow_stack: Vec<u64> = Vec::new();
+    let mut extra_masks = Vec::new();
+    let (overflow_stack, mut flow) = if let Some(state) = state {
+        (
+            &mut state.extra_masks,
+            Some((
+                &mut state.counts,
+                state.cut,
+                state.min_fill,
+                &mut state.suspended,
+            )),
+        )
+    } else {
+        (&mut extra_masks, None)
+    };
+    overflow_stack.clear();
     let mut mask_sp = 0usize;
 
     if tile_len == 0 || active_mask == 0 {
@@ -316,6 +395,7 @@ unsafe fn eval_tile_inner(
             error_mask: 0,
             error_kind: KernelErrorKind::None,
             fault_witness: None,
+            fault_pc: None,
         };
     }
 
@@ -326,8 +406,10 @@ unsafe fn eval_tile_inner(
         errors: TileErrors::default(),
     };
 
-    let insts = &program.insts[..inst_limit.min(program.insts.len())];
-    for (pc, inst) in insts.iter().enumerate() {
+    let mut fault_pc = None;
+    let insts = &program.insts[start..inst_limit.min(program.insts.len())];
+    for (offset, inst) in insts.iter().enumerate() {
+        let pc = start + offset;
         match *inst {
             LaneInst::LoadCol { dst, col_idx, ty } => {
                 let d = dst.0 as usize;
@@ -577,10 +659,30 @@ unsafe fn eval_tile_inner(
                     store_col_tile(out, ty, base_idx, ctx.tile_len, ctx.regs, s, vmask);
                 }
             }
-            LaneInst::EmitMask { src } => {
-                ctx.active_mask &= ctx.regs.true_mask(src);
+            LaneInst::EmitMask {
+                src,
+                compare,
+                metric_slot,
+            } => {
+                ctx.active_mask &= if let Some((op, bits, ty)) = compare {
+                    let i = src.0 as usize;
+                    ctx.regs.valid[i] & cmp_logic::compare_literal(&ctx.regs.lo[i], op, bits, ty)
+                } else {
+                    ctx.regs.true_mask(src)
+                };
                 if ctx.active_mask == 0 && mask_sp == 0 {
                     break;
+                }
+                if PIPELINE
+                    && let Some(step) = metric_slot
+                    && let Some((counts, cut, min_fill, suspended)) = &mut flow
+                {
+                    let n = ctx.active_mask.count_ones();
+                    counts[usize::from(step)] += u64::from(n);
+                    if pc + 1 == *cut && (n as usize) < *min_fill {
+                        **suspended = true;
+                        break;
+                    }
                 }
             }
             LaneInst::PushMask { src, mode } => {
@@ -687,6 +789,15 @@ unsafe fn eval_tile_inner(
                 }
             }
         }
+        // Once a physical slot is reused the next instruction can no longer
+        // provide a witness for this fault. Stop before a later instruction
+        // reports another kind on an earlier lane.
+        // A constant or dictionary projection can run an allocated
+        // program outside the pipeline interpreter too.
+        if ctx.errors.mask != 0 && (PIPELINE || program.direct_fault_regs.is_none()) {
+            fault_pc = u32::try_from(pc).ok();
+            break;
+        }
     }
 
     TileOutcome {
@@ -694,6 +805,7 @@ unsafe fn eval_tile_inner(
         error_mask: ctx.errors.mask,
         error_kind: ctx.errors.kind,
         fault_witness: ctx.errors.fault_witness,
+        fault_pc,
     }
 }
 
@@ -713,7 +825,7 @@ pub unsafe fn run_program_batch(
     err_bits: *mut u64,
     regs: &mut TileRegisterFile,
 ) -> (u32, KernelErrorKind) {
-    regs.ensure_regs(program.num_regs());
+    regs.ensure_layout(program.num_regs(), program.num_regs());
     let total = n as usize;
     let mut surviving = 0u32;
     let mut first_err = KernelErrorKind::None;
