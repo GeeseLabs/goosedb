@@ -444,6 +444,51 @@ impl SqlBinder<'_> {
                 )?;
                 (grouping, projs)
             }
+            ScopeGroupBy::Items(items)
+                if items.iter().any(ast::GroupByItem::is_extended_grouping) =>
+            {
+                let keys: Vec<SqlExpr> = items.iter().map(|item| item.expr.clone()).collect();
+                let (mut agg_projs, mut aliases) = if rewritten_aggs.is_empty() {
+                    (Vec::new(), SelectAliases::new())
+                } else {
+                    self.bind_select_projection(&rewritten_aggs, &scope, None)?
+                };
+                plan = self.lift_unnests(plan, &mut scope, &mut agg_projs, &mut aliases)?;
+                let grouping = Grouping::bind(
+                    self,
+                    &ast::GroupByExpr::Expressions(keys),
+                    &scope,
+                    &plan.schema(),
+                    &agg_projs,
+                    &aliases,
+                )?;
+                let mut group_projs: Vec<NamedExpr> = grouping
+                    .exprs
+                    .iter()
+                    .map(|expr| {
+                        let name = match expr {
+                            Expr::Column { id, .. } => scope
+                                .cols
+                                .iter()
+                                .find(|col| col.id == *id)
+                                .map(|col| col.orig_name.clone())
+                                .unwrap_or_else(|| expr.output_name().to_owned()),
+                            _ => expr.output_name().to_owned(),
+                        };
+                        NamedExpr::with_name(expr.clone(), name)
+                    })
+                    .collect();
+                group_projs.extend(agg_projs);
+                if group_projs.is_empty() {
+                    exn::bail!(
+                        SqlError::invalid_sql(
+                            "GROUP BY without grouping keys requires a SELECT or AGGREGATE clause"
+                        )
+                        .with_span(Some(span))
+                    );
+                }
+                (grouping, group_projs)
+            }
             ScopeGroupBy::Items(items) => {
                 let mut group_exprs = Vec::with_capacity(items.len());
                 let mut group_projs = Vec::with_capacity(items.len());
@@ -484,48 +529,6 @@ impl SqlBinder<'_> {
                 plan = self.lift_unnests(plan, &mut scope, &mut agg_projs, &mut group_aliases)?;
                 group_projs.extend(agg_projs);
                 (Grouping::simple(group_exprs), group_projs)
-            }
-            ScopeGroupBy::LegacyExprs(keys) => {
-                let (mut agg_projs, mut aliases) = if rewritten_aggs.is_empty() {
-                    (Vec::new(), SelectAliases::new())
-                } else {
-                    self.bind_select_projection(&rewritten_aggs, &scope, None)?
-                };
-                plan = self.lift_unnests(plan, &mut scope, &mut agg_projs, &mut aliases)?;
-                let grouping = Grouping::bind(
-                    self,
-                    &ast::GroupByExpr::Expressions(keys.clone()),
-                    &scope,
-                    &plan.schema(),
-                    &agg_projs,
-                    &aliases,
-                )?;
-                let mut group_projs: Vec<NamedExpr> = grouping
-                    .exprs
-                    .iter()
-                    .map(|expr| {
-                        let name = match expr {
-                            Expr::Column { id, .. } => scope
-                                .cols
-                                .iter()
-                                .find(|col| col.id == *id)
-                                .map(|col| col.orig_name.clone())
-                                .unwrap_or_else(|| expr.output_name().to_owned()),
-                            _ => expr.output_name().to_owned(),
-                        };
-                        NamedExpr::with_name(expr.clone(), name)
-                    })
-                    .collect();
-                group_projs.extend(agg_projs);
-                if group_projs.is_empty() {
-                    exn::bail!(
-                        SqlError::invalid_sql(
-                            "GROUP BY without grouping keys requires a SELECT or AGGREGATE clause"
-                        )
-                        .with_span(Some(span))
-                    );
-                }
-                (grouping, group_projs)
             }
         };
 
@@ -934,212 +937,66 @@ fn inject_within_group_item(item: &SelectItem, within_group: &[ast::OrderByExpr]
 
 #[stacksafe::stacksafe]
 fn inject_within_group_expr(expr: &mut SqlExpr, within_group: &[ast::OrderByExpr]) {
-    match &mut expr.kind {
-        ExprKind::Function(func) => {
-            if func.over.is_none() {
-                let fname = object_name_str(&func.name).to_ascii_uppercase();
-                if matches!(
-                    fname.as_str(),
-                    "ARRAY_AGG" | "JSON_ARRAYAGG" | "STRING_AGG" | "LISTAGG"
-                ) && let FunctionArguments::List(list) = &mut func.args
-                    && !list
-                        .clauses
-                        .iter()
-                        .any(|c| matches!(c, FunctionArgumentClause::OrderBy(_)))
-                {
-                    list.clauses
-                        .push(FunctionArgumentClause::OrderBy(within_group.to_vec()));
-                } else if matches!(
-                    fname.as_str(),
-                    "PERCENTILE_CONT" | "PERCENTILE_DISC" | "MODE"
-                ) && func.within_group.is_empty()
-                {
-                    func.within_group = within_group.to_vec();
-                }
+    if let ExprKind::Function(func) = &mut expr.kind {
+        if func.over.is_none() {
+            let fname = object_name_str(&func.name).to_ascii_uppercase();
+            if matches!(
+                fname.as_str(),
+                "ARRAY_AGG" | "JSON_ARRAYAGG" | "STRING_AGG" | "LISTAGG"
+            ) && let FunctionArguments::List(list) = &mut func.args
+                && !list
+                    .clauses
+                    .iter()
+                    .any(|c| matches!(c, FunctionArgumentClause::OrderBy(_)))
+            {
+                list.clauses
+                    .push(FunctionArgumentClause::OrderBy(within_group.to_vec()));
+            } else if matches!(
+                fname.as_str(),
+                "PERCENTILE_CONT" | "PERCENTILE_DISC" | "MODE"
+            ) && func.within_group.is_empty()
+            {
+                func.within_group = within_group.to_vec();
             }
-            if let FunctionArguments::List(list) = &mut func.args {
-                for arg in &mut list.args {
-                    let (ast::FunctionArg::Named { arg, .. } | ast::FunctionArg::Unnamed(arg)) =
-                        arg;
-                    if let ast::FunctionArgExpr::Expr(e) = arg {
-                        inject_within_group_expr(e, within_group);
-                    }
+        }
+        if let FunctionArguments::List(list) = &mut func.args {
+            for arg in &mut list.args {
+                let (ast::FunctionArg::Named { arg, .. } | ast::FunctionArg::Unnamed(arg)) = arg;
+                if let ast::FunctionArgExpr::Expr(e) = arg {
+                    inject_within_group_expr(e, within_group);
                 }
             }
         }
-        other => map_child_exprs_mut(other, &mut |child| {
-            inject_within_group_expr(child, within_group)
-        }),
+        return;
     }
+    let Ok(()) = expr.try_for_each_child_mut::<std::convert::Infallible>(|child| {
+        inject_within_group_expr(child, within_group);
+        Ok(())
+    });
 }
 
 #[stacksafe::stacksafe]
 fn inject_window_spec(expr: &mut SqlExpr, spec: &ast::WindowSpec) {
-    match &mut expr.kind {
-        ExprKind::Function(func) => {
-            if func.over.is_none() {
-                let fname = object_name_str(&func.name).to_ascii_uppercase();
-                if fname == "COUNT_IF" || FuncRegistry::get().lookup_sql_window(&fname).is_some() {
-                    func.over = Some(ast::WindowType::WindowSpec(spec.clone()));
-                    return;
-                }
+    if let ExprKind::Function(func) = &mut expr.kind {
+        if func.over.is_none() {
+            let fname = object_name_str(&func.name).to_ascii_uppercase();
+            if fname == "COUNT_IF" || FuncRegistry::get().lookup_sql_window(&fname).is_some() {
+                func.over = Some(ast::WindowType::WindowSpec(spec.clone()));
+                return;
             }
-            if let FunctionArguments::List(list) = &mut func.args {
-                for arg in &mut list.args {
-                    let (ast::FunctionArg::Named { arg, .. } | ast::FunctionArg::Unnamed(arg)) =
-                        arg;
-                    if let ast::FunctionArgExpr::Expr(e) = arg {
-                        inject_window_spec(e, spec);
-                    }
+        }
+        if let FunctionArguments::List(list) = &mut func.args {
+            for arg in &mut list.args {
+                let (ast::FunctionArg::Named { arg, .. } | ast::FunctionArg::Unnamed(arg)) = arg;
+                if let ast::FunctionArgExpr::Expr(e) = arg {
+                    inject_window_spec(e, spec);
                 }
             }
         }
-        other => map_child_exprs_mut(other, &mut |child| inject_window_spec(child, spec)),
+        return;
     }
-}
-
-fn map_child_exprs_mut(kind: &mut ExprKind, f: &mut impl FnMut(&mut SqlExpr)) {
-    match kind {
-        ExprKind::UnaryOp { expr, .. }
-        | ExprKind::Nested(expr)
-        | ExprKind::Cast { expr, .. }
-        | ExprKind::IsNull(expr)
-        | ExprKind::IsNotNull(expr)
-        | ExprKind::Extract { expr, .. }
-        | ExprKind::Floor { expr, .. }
-        | ExprKind::Ceil { expr, .. } => f(expr),
-        ExprKind::BinaryOp { left, right, .. }
-        | ExprKind::IsDistinctFrom(left, right)
-        | ExprKind::IsNotDistinctFrom(left, right)
-        | ExprKind::AtTimeZone {
-            timestamp: left,
-            time_zone: right,
-        }
-        | ExprKind::Position {
-            expr: left,
-            r#in: right,
-        } => {
-            f(left);
-            f(right);
-        }
-        ExprKind::Like {
-            expr,
-            pattern,
-            escape_char,
-            ..
-        }
-        | ExprKind::ILike {
-            expr,
-            pattern,
-            escape_char,
-            ..
-        } => {
-            f(expr);
-            f(pattern);
-            if let Some(esc) = escape_char {
-                f(esc);
-            }
-        }
-        ExprKind::Between {
-            expr, low, high, ..
-        } => {
-            f(expr);
-            f(low);
-            f(high);
-        }
-        ExprKind::In { expr, target, .. } => {
-            f(expr);
-            match target {
-                ast::InTarget::List(list) => {
-                    for item in list {
-                        f(item);
-                    }
-                }
-                ast::InTarget::QuantifiedArray(_, arr) => f(arr),
-                ast::InTarget::Subquery(_) | ast::InTarget::Quantified(..) => {}
-            }
-        }
-        ExprKind::CompoundFieldAccess { root, access_chain } => {
-            f(root);
-            for sub in access_chain {
-                match sub {
-                    ast::Subscript::Index { index } => f(index),
-                    ast::Subscript::Slice {
-                        lower_bound,
-                        upper_bound,
-                        stride,
-                    } => {
-                        if let Some(e) = lower_bound {
-                            f(e);
-                        }
-                        if let Some(e) = upper_bound {
-                            f(e);
-                        }
-                        if let Some(e) = stride {
-                            f(e);
-                        }
-                    }
-                }
-            }
-        }
-        ExprKind::Case {
-            operand,
-            conditions,
-            else_result,
-        } => {
-            if let Some(op) = operand {
-                f(op);
-            }
-            for when in conditions {
-                f(&mut when.condition);
-                f(&mut when.result);
-            }
-            if let Some(el) = else_result {
-                f(el);
-            }
-        }
-        ExprKind::Trim {
-            expr, characters, ..
-        } => {
-            f(expr);
-            if let Some(c) = characters {
-                f(c);
-            }
-        }
-        ExprKind::Substring {
-            expr,
-            substring_from,
-            substring_for,
-        } => {
-            f(expr);
-            if let Some(from) = substring_from {
-                f(from);
-            }
-            if let Some(for_expr) = substring_for {
-                f(for_expr);
-            }
-        }
-        ExprKind::Tuple(items) | ExprKind::Array(items) => {
-            for item in items {
-                f(item);
-            }
-        }
-        ExprKind::Map(entries) => {
-            for (k, v) in entries {
-                f(k);
-                f(v);
-            }
-        }
-        ExprKind::Identifier(_)
-        | ExprKind::CompoundIdentifier(_)
-        | ExprKind::Value(_)
-        | ExprKind::TypedString(_)
-        | ExprKind::Interval(_)
-        | ExprKind::Subquery(_)
-        | ExprKind::Exists { .. }
-        | ExprKind::Function(_)
-        | ExprKind::GroupingSets(_)
-        | ExprKind::Cube(_)
-        | ExprKind::Rollup(_) => {}
-    }
+    let Ok(()) = expr.try_for_each_child_mut::<std::convert::Infallible>(|child| {
+        inject_window_spec(child, spec);
+        Ok(())
+    });
 }

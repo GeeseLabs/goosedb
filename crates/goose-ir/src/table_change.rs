@@ -16,29 +16,13 @@
 
 use std::collections::BTreeMap;
 
+pub use goose_common::ColumnName;
+
 use crate::DataType;
 use crate::Field;
 use crate::PartitionTransform;
 use crate::Schema;
 use crate::plan::IcebergTemporalType;
-
-/// A column name as written. An unquoted name is folded to lowercase and matches columns
-/// regardless of ASCII case.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ColumnName {
-    pub name: String,
-    pub quoted: bool,
-}
-
-impl ColumnName {
-    pub fn matches(&self, column: &str) -> bool {
-        if self.quoted {
-            self.name == column
-        } else {
-            self.name.eq_ignore_ascii_case(column)
-        }
-    }
-}
 
 /// The declared type of a column. `temporal` separates types that share an execution type.
 #[derive(Debug, Clone, PartialEq, Eq)]

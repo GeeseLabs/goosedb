@@ -295,7 +295,7 @@ impl SqlBinder<'_> {
             | UntypedExpr::OuterColumn { .. } => inner,
             _ => UntypedExpr::Located {
                 expr: Box::new(inner),
-                span: crate::syntax::from_parser_span(span),
+                span,
             },
         })
     }
@@ -314,7 +314,7 @@ impl SqlBinder<'_> {
         match expr.span {
             Some(span) if !matches!(inner, UntypedExpr::Located { .. }) => UntypedExpr::Located {
                 expr: Box::new(inner),
-                span: crate::syntax::from_parser_span(span),
+                span,
             },
             _ => inner,
         }

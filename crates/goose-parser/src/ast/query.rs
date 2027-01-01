@@ -14,6 +14,7 @@
 
 use crate::SourceSpan;
 use crate::ast::expr::Expr;
+use crate::ast::expr::ExprKind;
 use crate::ast::expr::ExprWithAlias;
 use crate::ast::expr::FunctionArg;
 use crate::ast::expr::Ident;
@@ -72,12 +73,28 @@ pub struct GroupByItem {
     pub expr: Expr,
     pub alias: Option<Ident>,
 }
+
+impl GroupByItem {
+    /// Returns true for `ROLLUP(...)`, `CUBE(...)`, `GROUPING SETS(...)`, or empty `()`.
+    pub fn is_extended_grouping(&self) -> bool {
+        matches!(
+            &self.expr.kind,
+            ExprKind::GroupingSets(_) | ExprKind::Rollup(_) | ExprKind::Cube(_)
+        ) || matches!(&self.expr.kind, ExprKind::Tuple(v) if v.is_empty())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScopeGroupBy {
     None,
     All,
     Items(Vec<GroupByItem>),
-    LegacyExprs(Vec<Expr>),
+}
+
+impl ScopeGroupBy {
+    pub fn has_extended_grouping(&self) -> bool {
+        matches!(self, Self::Items(items) if items.iter().any(GroupByItem::is_extended_grouping))
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScopeClause {

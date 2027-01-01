@@ -14,18 +14,12 @@
 
 use std::fmt::Write;
 
+pub use goose_common::ExplainFormat;
 use stacksafe::stacksafe;
 
 use crate::display::TreePrefix;
 use crate::display::profile;
 use crate::variant::json::write_json_str;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ExplainFormat {
-    #[default]
-    Text,
-    Json,
-}
 
 /// One operator or section in an explanation. Field order is significant in both formats.
 #[derive(Debug)]

@@ -264,10 +264,171 @@ fn check_unexpected_pipe_delimiter(
 #[inline(never)]
 #[stacksafe::stacksafe]
 fn from_pipeline(i: Grammar<'_>) -> Parsed<'_, Query> {
-    let (rest, (_, from)) = rule! { "FROM" ~ ^#scope_relations }.parse(i)?;
-    if let Some((after_legacy, select)) = try_legacy_from_select(rest, from.clone()) {
-        return finish_scope_source(after_legacy, SetExpr::Select(Box::new(select)));
+    let (mut rest, (_, from)) = rule! { "FROM" ~ ^#scope_relations }.parse(i)?;
+
+    // Optional leading SELECT, bare ALL, or bare DISTINCT (not DISTINCT ON).
+    let mut has_select = false;
+    let mut select_span = None;
+    let mut select_distinct = None;
+    let mut projection = Vec::new();
+    if rest.at("SELECT") {
+        let (r, ((_, d, p), span)) =
+            spanned(rule! { "SELECT" ~ #distinct? ~ ^#clause_list(item) }).parse(rest)?;
+        rest = r;
+        has_select = true;
+        select_span = Some(span);
+        select_distinct = d;
+        projection = p;
+    } else if rest.at("ALL") {
+        let (r, _) = match_text("ALL")(rest)?;
+        rest = r;
+        select_distinct = Some(Distinct::All);
+    } else if rest.at("DISTINCT") && !rest.tokens.get(rest.pos + 1).is_some_and(|t| t.word("ON")) {
+        let (r, (_, span)) = spanned(match_text("DISTINCT"))(rest)?;
+        rest = r;
+        select_distinct = Some(Distinct::Rows);
+        select_span = Some(span);
     }
+
+    // Optional leading WHERE.
+    let mut selection: Option<(Expr, SourceSpan)> = None;
+    if rest.at("WHERE") {
+        let (r, ((_, pred), span)) = spanned(rule! { "WHERE" ~ ^#expr }).parse(rest)?;
+        rest = r;
+        selection = Some((pred, span));
+    }
+
+    // Optional leading GROUP BY: check deterministically whether it feeds a pipeline stage
+    // (WITHIN / AGGREGATE / pipeline WINDOW) or stands alone / feeds SQL clauses.
+    let mut trailing_group_stage: Option<ScopeClause> = None;
+    let mut pending_group_by: Option<(ScopeGroupBy, SourceSpan)> = None;
+    if rest.at("GROUP") {
+        let gb_start_pos = rest.pos;
+        let gb_start_byte = rest.peek().map_or(0, |t| t.span.start);
+        let (after_gb, gb) = scope_group_by(rest)?;
+        if after_gb.at("WITHIN")
+            || after_gb.at("AGGREGATE")
+            || (after_gb.at("WINDOW") && !is_sql_named_window_ahead(after_gb))
+        {
+            let (after_stage, stage) =
+                finish_scope_group_by(gb_start_pos, gb_start_byte, after_gb, gb)?;
+            rest = after_stage;
+            trailing_group_stage = Some(stage);
+        } else {
+            let span = SourceSpan {
+                start: gb_start_byte,
+                end: if after_gb.pos > gb_start_pos {
+                    after_gb.tokens[after_gb.pos - 1].span.end
+                } else {
+                    gb_start_byte
+                },
+            };
+            rest = after_gb;
+            pending_group_by = Some((gb, span));
+        }
+    }
+
+    // SQL-only trailing clauses (only when not already in a pipeline GROUP BY stage).
+    let mut having = None;
+    let mut named_window = Vec::new();
+    let mut qualify_expr = None;
+    if trailing_group_stage.is_none() {
+        if rest.at("HAVING") {
+            let (r, (_, e)) = rule! { "HAVING" ~ ^#expr }.parse(rest)?;
+            rest = r;
+            having = Some(e);
+        }
+        for _ in 0..2 {
+            if rest.at("QUALIFY") && qualify_expr.is_none() {
+                let (r, q) = qualify(rest)?;
+                rest = r;
+                qualify_expr = Some(q);
+            } else if is_sql_named_window_ahead(rest) && named_window.is_empty() {
+                let (r, w) = window_clause(rest)?;
+                rest = r;
+                named_window = w;
+            }
+        }
+    }
+
+    let has_group_alias = pending_group_by.as_ref().is_some_and(|(gb, _)| {
+        matches!(gb, ScopeGroupBy::Items(items) if items.iter().any(|it| it.alias.is_some()))
+    });
+    let has_sql_only_clause = having.is_some()
+        || qualify_expr.is_some()
+        || !named_window.is_empty()
+        || (!has_select && matches!(select_distinct, Some(Distinct::All)));
+
+    // Legacy FROM-first SQL SELECT is selected strictly by clause structure:
+    // SQL-only clauses (`HAVING`, `QUALIFY`, named `WINDOW`, bare `ALL`), or
+    // `FROM ... SELECT ... [WHERE ...] GROUP BY ...` without a pipeline stage or GROUP BY alias.
+    if has_sql_only_clause || (has_select && pending_group_by.is_some() && !has_group_alias) {
+        if has_group_alias
+            && let Some((ScopeGroupBy::Items(items), _)) = &pending_group_by
+            && let Some(item) = items.iter().find(|it| it.alias.is_some())
+        {
+            let span = item
+                .alias
+                .as_ref()
+                .and_then(|id| id.span)
+                .or(item.expr.span);
+            let err = match span {
+                Some(span) => SyntaxError::at_span(
+                    span,
+                    "GROUP BY alias is not supported with HAVING, QUALIFY, or named WINDOW",
+                ),
+                None => rest
+                    .error("GROUP BY alias is not supported with HAVING, QUALIFY, or named WINDOW"),
+            };
+            return Err(nom::Err::Failure(err));
+        }
+        let group_by = match pending_group_by {
+            Some((ScopeGroupBy::All, _)) => GroupByExpr::All,
+            Some((ScopeGroupBy::Items(items), _)) => {
+                GroupByExpr::Expressions(items.into_iter().map(|it| it.expr).collect())
+            }
+            Some((ScopeGroupBy::None, _)) | None => GroupByExpr::Expressions(Vec::new()),
+        };
+        let select = Select {
+            projection,
+            from,
+            selection: selection.map(|(pred, _)| pred),
+            distinct: select_distinct,
+            group_by,
+            having,
+            qualify: qualify_expr,
+            named_window,
+        };
+        return finish_scope_source(rest, SetExpr::Select(Box::new(select)));
+    }
+
+    let mut initial_clauses = Vec::new();
+    if has_select {
+        initial_clauses.push(ScopeClause::Select {
+            distinct: select_distinct,
+            projection,
+            span: select_span.expect("SELECT span"),
+        });
+    } else if matches!(select_distinct, Some(Distinct::Rows)) {
+        initial_clauses.push(ScopeClause::Distinct {
+            span: select_span.expect("DISTINCT span"),
+        });
+    }
+    if let Some((predicate, span)) = selection {
+        initial_clauses.push(ScopeClause::Where { predicate, span });
+    }
+    if let Some((group_by, span)) = pending_group_by {
+        initial_clauses.push(ScopeClause::Aggregate {
+            group_by,
+            within_group: Vec::new(),
+            aggregates: Vec::new(),
+            span,
+        });
+    }
+    if let Some(stage) = trailing_group_stage {
+        initial_clauses.push(stage);
+    }
+
     let source = SetExpr::Select(Box::new(Select {
         projection: Vec::new(),
         from,
@@ -278,7 +439,7 @@ fn from_pipeline(i: Grammar<'_>) -> Parsed<'_, Query> {
         qualify: None,
         named_window: Vec::new(),
     }));
-    finish_scope_source(rest, source)
+    finish_scope_source_with_prefix(rest, source, initial_clauses)
 }
 
 #[inline(never)]
@@ -293,7 +454,16 @@ fn values_or_group_pipeline(i: Grammar<'_>) -> Parsed<'_, Query> {
 
 #[inline(never)]
 fn finish_scope_source(i: Grammar<'_>, source: SetExpr) -> Parsed<'_, Query> {
-    if i.at("UNION") || i.at("INTERSECT") || i.at("EXCEPT") {
+    finish_scope_source_with_prefix(i, source, Vec::new())
+}
+
+#[inline(never)]
+fn finish_scope_source_with_prefix(
+    i: Grammar<'_>,
+    source: SetExpr,
+    mut initial_clauses: Vec<ScopeClause>,
+) -> Parsed<'_, Query> {
+    if initial_clauses.is_empty() && (i.at("UNION") || i.at("INTERSECT") || i.at("EXCEPT")) {
         let (after_set, combined) = set_tail(i, source)?;
         if let Ok((after_mods, mods)) = modifiers(after_set)
             && !starts_scope_clause(after_mods)
@@ -331,9 +501,10 @@ fn finish_scope_source(i: Grammar<'_>, source: SetExpr) -> Parsed<'_, Query> {
             },
         ));
     }
-    let (rest, clauses) = rule! { #scope_clause* }.parse(i)?;
+    let (rest, tail_clauses) = rule! { #scope_clause* }.parse(i)?;
     check_unexpected_pipe_delimiter(rest)?;
-    if clauses.is_empty() {
+    initial_clauses.extend(tail_clauses);
+    if initial_clauses.is_empty() {
         return Ok((
             rest,
             Query {
@@ -349,7 +520,7 @@ fn finish_scope_source(i: Grammar<'_>, source: SetExpr) -> Parsed<'_, Query> {
             with: None,
             body: Box::new(SetExpr::ScopePipeline {
                 source: Box::new(source),
-                clauses,
+                clauses: initial_clauses,
             }),
             modifiers: QueryModifiers::default(),
         },
@@ -370,238 +541,10 @@ pub(crate) fn starts_scope_clause(i: Grammar<'_>) -> bool {
     if i.at("SAMPLE") {
         return is_scope_sample_ahead(i);
     }
-    [
-        "WHERE",
-        "SELECT",
-        "GROUP",
-        "WITHIN",
-        "AGGREGATE",
-        "DISTINCT",
-        "ORDER",
-        "LIMIT",
-        "OFFSET",
-        "FETCH",
-        "TABLESAMPLE",
-        "UNION",
-        "INTERSECT",
-        "EXCEPT",
-        "SUMMARIZE",
-        "JOIN",
-        "INNER",
-        "LEFT",
-        "RIGHT",
-        "FULL",
-        "CROSS",
-        "SEMI",
-        "ANTI",
-        "ASOF",
-        "NATURAL",
-    ]
-    .iter()
-    .any(|kw| i.at(kw))
-}
-
-#[stacksafe::stacksafe]
-fn expr_has_function(expr: &Expr) -> bool {
-    match &expr.kind {
-        ExprKind::Function(_) => true,
-        ExprKind::UnaryOp { expr, .. }
-        | ExprKind::Nested(expr)
-        | ExprKind::Cast { expr, .. }
-        | ExprKind::IsNull(expr)
-        | ExprKind::IsNotNull(expr)
-        | ExprKind::Extract { expr, .. }
-        | ExprKind::Floor { expr, .. }
-        | ExprKind::Ceil { expr, .. } => expr_has_function(expr),
-        ExprKind::BinaryOp { left, right, .. }
-        | ExprKind::IsDistinctFrom(left, right)
-        | ExprKind::IsNotDistinctFrom(left, right)
-        | ExprKind::AtTimeZone {
-            timestamp: left,
-            time_zone: right,
-        }
-        | ExprKind::Position {
-            expr: left,
-            r#in: right,
-        } => expr_has_function(left) || expr_has_function(right),
-        ExprKind::Like {
-            expr,
-            pattern,
-            escape_char,
-            ..
-        }
-        | ExprKind::ILike {
-            expr,
-            pattern,
-            escape_char,
-            ..
-        } => {
-            expr_has_function(expr)
-                || expr_has_function(pattern)
-                || escape_char.as_deref().is_some_and(expr_has_function)
-        }
-        ExprKind::Between {
-            expr, low, high, ..
-        } => expr_has_function(expr) || expr_has_function(low) || expr_has_function(high),
-        ExprKind::In { expr, target, .. } => {
-            expr_has_function(expr)
-                || match target {
-                    crate::ast::InTarget::List(list) => list.iter().any(expr_has_function),
-                    crate::ast::InTarget::QuantifiedArray(_, arr) => expr_has_function(arr),
-                    crate::ast::InTarget::Subquery(_) | crate::ast::InTarget::Quantified(..) => {
-                        false
-                    }
-                }
-        }
-        ExprKind::CompoundFieldAccess { root, access_chain } => {
-            expr_has_function(root)
-                || access_chain.iter().any(|sub| match sub {
-                    crate::ast::Subscript::Index { index } => expr_has_function(index),
-                    crate::ast::Subscript::Slice {
-                        lower_bound,
-                        upper_bound,
-                        stride,
-                    } => {
-                        lower_bound.as_deref().is_some_and(expr_has_function)
-                            || upper_bound.as_deref().is_some_and(expr_has_function)
-                            || stride.as_deref().is_some_and(expr_has_function)
-                    }
-                })
-        }
-        ExprKind::Case {
-            operand,
-            conditions,
-            else_result,
-        } => {
-            operand.as_deref().is_some_and(expr_has_function)
-                || conditions
-                    .iter()
-                    .any(|w| expr_has_function(&w.condition) || expr_has_function(&w.result))
-                || else_result.as_deref().is_some_and(expr_has_function)
-        }
-        ExprKind::Trim {
-            expr, characters, ..
-        } => expr_has_function(expr) || characters.as_deref().is_some_and(expr_has_function),
-        ExprKind::Substring {
-            expr,
-            substring_from,
-            substring_for,
-        } => {
-            expr_has_function(expr)
-                || substring_from.as_deref().is_some_and(expr_has_function)
-                || substring_for.as_deref().is_some_and(expr_has_function)
-        }
-        ExprKind::Tuple(items) | ExprKind::Array(items) => items.iter().any(expr_has_function),
-        ExprKind::Map(entries) => entries
-            .iter()
-            .any(|(k, v)| expr_has_function(k) || expr_has_function(v)),
-        ExprKind::GroupingSets(groups) | ExprKind::Rollup(groups) | ExprKind::Cube(groups) => {
-            groups.iter().any(|g| g.iter().any(expr_has_function))
-        }
-        ExprKind::Identifier(_)
-        | ExprKind::CompoundIdentifier(_)
-        | ExprKind::Value(_)
-        | ExprKind::TypedString(_)
-        | ExprKind::Interval(_)
-        | ExprKind::Subquery(_)
-        | ExprKind::Exists { .. } => false,
-    }
-}
-
-fn projection_has_function(projection: &[SelectItem]) -> bool {
-    projection.iter().any(|item| match item {
-        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-            expr_has_function(e)
-        }
-        SelectItem::Wildcard(w) | SelectItem::QualifiedWildcard(_, w) => {
-            w.opt_replace.iter().any(|r| expr_has_function(&r.expr))
-        }
+    i.peek().is_some_and(|t| {
+        t.kind == Kind::Word
+            && crate::keywords::has_flag(t.text, crate::keywords::SCOPE_CLAUSE_START)
     })
-}
-
-/// Preserves legacy `FROM`-first SQL queries that use SQL-only `HAVING`, `QUALIFY`,
-/// `WINDOW <ident> AS (...)`, or grouped `FROM t SELECT ..., agg(...) GROUP BY ...`
-/// without `AGGREGATE`/`WINDOW` pipeline stages.
-#[inline(never)]
-fn try_legacy_from_select<'a>(
-    i: Grammar<'a>,
-    from: Vec<TableWithJoins>,
-) -> Option<(Grammar<'a>, Select)> {
-    let mut project = rule! {"SELECT" ~ #distinct? ~ ^#clause_list(item)}.map(|(_, d, p)| (d, p));
-    let (mut rest, (distinct, projection)) = if i.at("SELECT") {
-        project.parse(i).ok()?
-    } else if i.at("ALL")
-        || (i.at("DISTINCT") && !i.tokens.get(i.pos + 1).is_some_and(|t| t.word("ON")))
-    {
-        let (r, d) = distinct(i).ok()?;
-        (r, (Some(d), Vec::new()))
-    } else {
-        (i, (None, Vec::new()))
-    };
-    let selection = if rest.at("WHERE") {
-        let (r, (_, e)) = rule! { "WHERE" ~ ^#expr }.parse(rest).ok()?;
-        rest = r;
-        Some(e)
-    } else {
-        None
-    };
-    let mut has_group_by = false;
-    let group_by_clause = if rest.at("GROUP") {
-        let (after_gb, gb) = group_by(rest).ok()?;
-        if after_gb.at("WITHIN")
-            || after_gb.at("AGGREGATE")
-            || (after_gb.at("WINDOW") && !is_sql_named_window_ahead(after_gb))
-        {
-            GroupByExpr::Expressions(Vec::new())
-        } else {
-            rest = after_gb;
-            has_group_by = true;
-            gb
-        }
-    } else {
-        GroupByExpr::Expressions(Vec::new())
-    };
-    let having = if rest.at("HAVING") {
-        let (r, (_, e)) = rule! { "HAVING" ~ ^#expr }.parse(rest).ok()?;
-        rest = r;
-        Some(e)
-    } else {
-        None
-    };
-    let mut named_window = Vec::new();
-    let mut qualify_expr = None;
-    for _ in 0..2 {
-        if rest.at("QUALIFY") && qualify_expr.is_none() {
-            let (r, q) = qualify(rest).ok()?;
-            rest = r;
-            qualify_expr = Some(q);
-        } else if is_sql_named_window_ahead(rest) && named_window.is_empty() {
-            let (r, w) = window_clause(rest).ok()?;
-            rest = r;
-            named_window = w;
-        }
-    }
-    let is_legacy = having.is_some()
-        || qualify_expr.is_some()
-        || !named_window.is_empty()
-        || (projection.is_empty() && matches!(distinct, Some(Distinct::All)))
-        || (!projection.is_empty() && has_group_by && projection_has_function(&projection));
-    if !is_legacy {
-        return None;
-    }
-    Some((
-        rest,
-        Select {
-            projection,
-            from,
-            selection,
-            distinct,
-            group_by: group_by_clause,
-            having,
-            qualify: qualify_expr,
-            named_window,
-        },
-    ))
 }
 
 fn scope_sample(i: Grammar<'_>) -> Parsed<'_, TableSample> {
@@ -630,15 +573,10 @@ pub(crate) fn is_scope_sample_ahead(i: Grammar<'_>) -> bool {
     scope_sample(i).is_ok()
 }
 
-fn scope_group_item(i: Grammar<'_>) -> Parsed<'_, (GroupByItem, bool)> {
-    let empty = rule! {"(" ~ ")"}.map(|_| {
-        (
-            GroupByItem {
-                expr: ExprKind::Tuple(vec![]).into(),
-                alias: None,
-            },
-            true,
-        )
+fn scope_group_item(i: Grammar<'_>) -> Parsed<'_, GroupByItem> {
+    let empty = rule! {"(" ~ ")"}.map(|_| GroupByItem {
+        expr: ExprKind::Tuple(vec![]).into(),
+        alias: None,
     });
     let sets = rule! {"GROUPING" ~ "SETS"}.map(|_| ExprKind::GroupingSets as fn(_) -> _);
     let rollup = rule! {"ROLLUP"}.map(|_| ExprKind::Rollup as fn(_) -> _);
@@ -648,79 +586,152 @@ fn scope_group_item(i: Grammar<'_>) -> Parsed<'_, (GroupByItem, bool)> {
     let group = rule! {#tuple | #singleton};
     let grouping =
         rule! {(#sets | #rollup | #cube) ~ ^"(" ~ ^#comma1(group,true) ~ ^")" ~ ("AS" ~ ^#ident)?}
-            .map(|(op, _, v, _, alias)| {
-                (
-                    GroupByItem {
-                        expr: Expr::from(op(v)),
-                        alias: alias.map(|(_, id)| id),
-                    },
-                    true,
-                )
-            });
-    let aliased = rule! { #expr ~ ("AS" ~ ^#ident)? }.map(|(expr, alias)| {
-        (
-            GroupByItem {
-                expr,
+            .map(|(op, _, v, _, alias)| GroupByItem {
+                expr: Expr::from(op(v)),
                 alias: alias.map(|(_, id)| id),
-            },
-            false,
-        )
+            });
+    let aliased = rule! { #expr ~ ("AS" ~ ^#ident)? }.map(|(expr, alias)| GroupByItem {
+        expr,
+        alias: alias.map(|(_, id)| id),
     });
     rule! { #empty | #grouping | #aliased }.parse(i)
 }
 
 fn scope_group_by(i: Grammar<'_>) -> Parsed<'_, ScopeGroupBy> {
-    let (rest, (_, _, raw_items)) =
+    let (rest, (_, _, items)) =
         rule! { "GROUP" ~ ^"BY" ~ ^#clause_list(scope_group_item) }.parse(i)?;
-    let all_count = raw_items
+    let all_count = items
         .iter()
-        .filter(|(item, ext)| !*ext && item.alias.is_none() && is_all_keyword(&item.expr))
+        .filter(|item| {
+            !item.is_extended_grouping() && item.alias.is_none() && is_all_keyword(&item.expr)
+        })
         .count();
     if all_count > 0 {
-        if all_count == 1 && raw_items.len() == 1 {
+        if all_count == 1 && items.len() == 1 {
             return Ok((rest, ScopeGroupBy::All));
         }
         return Err(mixed_all(
             i,
-            raw_items.iter().map(|(item, _)| &item.expr),
+            items.iter().map(|item| &item.expr),
             "GROUP BY ALL cannot be combined with other grouping keys",
         ));
     }
-    let has_extended = raw_items.iter().any(|(_, ext)| *ext);
-    if has_extended {
-        if let Some((item, _)) = raw_items.iter().find(|(item, _)| item.alias.is_some()) {
-            let span = item
-                .alias
-                .as_ref()
-                .and_then(|id| id.span)
-                .or(item.expr.span);
-            let err = match span {
-                Some(span) => SyntaxError::at_span(
-                    span,
-                    "GROUP BY alias is not supported with ROLLUP, CUBE, or GROUPING SETS",
-                ),
-                None => SyntaxError::message(
-                    i,
-                    "GROUP BY alias is not supported with ROLLUP, CUBE, or GROUPING SETS",
-                ),
-            };
-            return Err(nom::Err::Failure(err));
-        }
-        return Ok((
-            rest,
-            ScopeGroupBy::LegacyExprs(raw_items.into_iter().map(|(item, _)| item.expr).collect()),
-        ));
+    let has_extended = items.iter().any(GroupByItem::is_extended_grouping);
+    if has_extended && let Some(item) = items.iter().find(|item| item.alias.is_some()) {
+        let span = item
+            .alias
+            .as_ref()
+            .and_then(|id| id.span)
+            .or(item.expr.span);
+        let err = match span {
+            Some(span) => SyntaxError::at_span(
+                span,
+                "GROUP BY alias is not supported with ROLLUP, CUBE, or GROUPING SETS",
+            ),
+            None => SyntaxError::message(
+                i,
+                "GROUP BY alias is not supported with ROLLUP, CUBE, or GROUPING SETS",
+            ),
+        };
+        return Err(nom::Err::Failure(err));
     }
-    Ok((
-        rest,
-        ScopeGroupBy::Items(raw_items.into_iter().map(|(item, _)| item).collect()),
-    ))
+    Ok((rest, ScopeGroupBy::Items(items)))
 }
 
 fn within_group_order_by(i: Grammar<'_>) -> Parsed<'_, Vec<OrderByExpr>> {
     rule! { "WITHIN" ~ ^"GROUP" ~ ^"ORDER" ~ ^"BY" ~ ^#clause_list(order) }
         .map(|(_, _, _, _, keys)| keys)
         .parse(i)
+}
+
+fn finish_scope_group_by<'a>(
+    start_pos: usize,
+    start_span_pos: usize,
+    rest: Grammar<'a>,
+    group_by: ScopeGroupBy,
+) -> Parsed<'a, ScopeClause> {
+    let make_span = |end_grammar: Grammar<'_>| SourceSpan {
+        start: start_span_pos,
+        end: if end_grammar.pos > start_pos {
+            end_grammar.tokens[end_grammar.pos - 1].span.end
+        } else {
+            start_span_pos
+        },
+    };
+    let (rest, within_group) = if rest.at("WITHIN") {
+        let (r, wg) = within_group_order_by(rest)?;
+        (r, Some(wg))
+    } else {
+        (rest, None)
+    };
+    if rest.at("AGGREGATE") {
+        let (rest, (_, aggregates)) = rule! { "AGGREGATE" ~ ^#clause_list(item) }.parse(rest)?;
+        return Ok((
+            rest,
+            ScopeClause::Aggregate {
+                group_by,
+                within_group: within_group.unwrap_or_default(),
+                aggregates,
+                span: make_span(rest),
+            },
+        ));
+    }
+    if rest.at("WINDOW") && !is_sql_named_window_ahead(rest) {
+        if group_by.has_extended_grouping() {
+            return Err(nom::Err::Failure(rest.error(
+                "ROLLUP, CUBE, and GROUPING SETS cannot be combined with WINDOW",
+            )));
+        }
+        let partition_by = match group_by {
+            ScopeGroupBy::None => Vec::new(),
+            ScopeGroupBy::All => {
+                return Err(nom::Err::Failure(
+                    rest.error("GROUP BY ALL cannot be combined with WINDOW"),
+                ));
+            }
+            ScopeGroupBy::Items(items) => {
+                let mut exprs = Vec::with_capacity(items.len());
+                for item in items {
+                    if let Some(alias) = item.alias {
+                        let err = match alias.span {
+                            Some(span) => SyntaxError::at_span(
+                                span,
+                                "GROUP BY alias is not allowed before WINDOW",
+                            ),
+                            None => rest.error("GROUP BY alias is not allowed before WINDOW"),
+                        };
+                        return Err(nom::Err::Failure(err));
+                    }
+                    exprs.push(item.expr);
+                }
+                exprs
+            }
+        };
+        let (rest, (_, windows)) = rule! { "WINDOW" ~ ^#clause_list(item) }.parse(rest)?;
+        return Ok((
+            rest,
+            ScopeClause::Window {
+                partition_by,
+                within_group: within_group.unwrap_or_default(),
+                windows,
+                span: make_span(rest),
+            },
+        ));
+    }
+    if within_group.is_some() {
+        return Err(nom::Err::Failure(rest.error(
+            "WITHIN GROUP ORDER BY must be followed by AGGREGATE or WINDOW",
+        )));
+    }
+    Ok((
+        rest,
+        ScopeClause::Aggregate {
+            group_by,
+            within_group: Vec::new(),
+            aggregates: Vec::new(),
+            span: make_span(rest),
+        },
+    ))
 }
 
 #[inline(never)]
@@ -796,80 +807,7 @@ fn scope_group_agg_or_window(i: Grammar<'_>) -> Parsed<'_, ScopeClause> {
         ));
     }
     let (rest, group_by) = scope_group_by(i)?;
-    let (rest, within_group) = if rest.at("WITHIN") {
-        let (r, wg) = within_group_order_by(rest)?;
-        (r, Some(wg))
-    } else {
-        (rest, None)
-    };
-    if rest.at("AGGREGATE") {
-        let (rest, (_, aggregates)) = rule! { "AGGREGATE" ~ ^#clause_list(item) }.parse(rest)?;
-        return Ok((
-            rest,
-            ScopeClause::Aggregate {
-                group_by,
-                within_group: within_group.unwrap_or_default(),
-                aggregates,
-                span: make_span(rest),
-            },
-        ));
-    }
-    if rest.at("WINDOW") && !is_sql_named_window_ahead(rest) {
-        let partition_by = match group_by {
-            ScopeGroupBy::None => Vec::new(),
-            ScopeGroupBy::All => {
-                return Err(nom::Err::Failure(
-                    rest.error("GROUP BY ALL cannot be combined with WINDOW"),
-                ));
-            }
-            ScopeGroupBy::LegacyExprs(_) => {
-                return Err(nom::Err::Failure(rest.error(
-                    "ROLLUP, CUBE, and GROUPING SETS cannot be combined with WINDOW",
-                )));
-            }
-            ScopeGroupBy::Items(items) => {
-                let mut exprs = Vec::with_capacity(items.len());
-                for item in items {
-                    if let Some(alias) = item.alias {
-                        let err = match alias.span {
-                            Some(span) => SyntaxError::at_span(
-                                span,
-                                "GROUP BY alias is not allowed before WINDOW",
-                            ),
-                            None => rest.error("GROUP BY alias is not allowed before WINDOW"),
-                        };
-                        return Err(nom::Err::Failure(err));
-                    }
-                    exprs.push(item.expr);
-                }
-                exprs
-            }
-        };
-        let (rest, (_, windows)) = rule! { "WINDOW" ~ ^#clause_list(item) }.parse(rest)?;
-        return Ok((
-            rest,
-            ScopeClause::Window {
-                partition_by,
-                within_group: within_group.unwrap_or_default(),
-                windows,
-                span: make_span(rest),
-            },
-        ));
-    }
-    if within_group.is_some() {
-        return Err(nom::Err::Failure(rest.error(
-            "WITHIN GROUP ORDER BY must be followed by AGGREGATE or WINDOW",
-        )));
-    }
-    Ok((
-        rest,
-        ScopeClause::Aggregate {
-            group_by,
-            within_group: Vec::new(),
-            aggregates: Vec::new(),
-            span: make_span(rest),
-        },
-    ))
+    finish_scope_group_by(i.pos, start_span_pos, rest, group_by)
 }
 
 #[inline(never)]

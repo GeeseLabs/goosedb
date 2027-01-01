@@ -67,13 +67,16 @@ pub use binder::validate_sql_syntax;
 pub use error::SqlError;
 pub use goose_function::COMPAT_SQL_SCALARS;
 pub use goose_function::FuncRegistry;
+pub use goose_ir::ExplainFormat;
+pub use goose_ir::ExplainOptions;
 pub use goose_ir::SourceSpan;
-pub use goose_ir::display::ExplainFormat;
 pub use goose_parser::CreateConflict;
 pub use goose_parser::Kind;
 pub use goose_parser::Token;
+pub use goose_parser::TokenCursor;
 pub use goose_parser::edit_distance;
 pub use goose_parser::lex;
+pub use goose_parser::render_span_snippet;
 pub use goose_parser::split_sql_prefix;
 pub use goose_parser::split_sql_statement_ranges;
 pub use goose_parser::split_sql_statements;
@@ -82,21 +85,6 @@ pub use parameters::BoundSql;
 pub use parameters::bind_named_literals_mapped;
 pub use parameters::bind_positional_literals;
 pub use parameters::max_positional_parameter;
-pub use syntax::ExplainOptions;
-
-/// Renders a plain-text source snippet with line number gutter and `^` underline
-/// for `span`, plus an optional secondary snippet for `related`.
-pub fn render_span_snippet(
-    source: &str,
-    span: SourceSpan,
-    related: Option<SourceSpan>,
-) -> Option<String> {
-    goose_parser::render_span_snippet(
-        source,
-        syntax::to_parser_span(span),
-        related.map(syntax::to_parser_span),
-    )
-}
 
 pub fn sql_to_plan(
     sql: &str,

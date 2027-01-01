@@ -18,7 +18,6 @@ mod ops;
 pub mod properties;
 mod walk;
 
-use std::fmt::Write as _;
 use std::hash::Hash;
 use std::hash::Hasher;
 
@@ -784,50 +783,8 @@ impl Expr {
         }
     }
 
-    #[stacksafe]
     pub fn output_name(&self) -> String {
-        match self {
-            Expr::Column { name, .. } => name.clone(),
-            Expr::Literal(v) => format!("{v}"),
-            Expr::ScalarSubquery(plan) => plan
-                .schema()
-                .fields
-                .first()
-                .filter(|field| !field.name.is_empty())
-                .map_or_else(|| "scalar_subquery".to_owned(), |field| field.name.clone()),
-            Expr::Aggregate {
-                func,
-                args,
-                distinct,
-                ignore_nulls,
-                limit,
-                order_by,
-                filter,
-                ..
-            } => {
-                if !order_by.is_empty() || *ignore_nulls || limit.is_some() {
-                    return self.to_string();
-                }
-                let inputs = if args.is_empty() {
-                    "*".to_owned()
-                } else {
-                    let names: Vec<_> = args.iter().map(Expr::output_name).collect();
-                    let distinct = if *distinct { "DISTINCT " } else { "" };
-                    format!("{distinct}{}", names.join(", "))
-                };
-                let mut name = format!("{func}({inputs})");
-                if let Some(predicate) = filter {
-                    let _ = write!(name, " FILTER (WHERE {predicate})");
-                }
-                name
-            }
-            Expr::ScalarFunction { func, args, .. } => {
-                let fname = func.to_string();
-                let arg_s: Vec<String> = args.iter().map(|a| a.output_name()).collect();
-                format!("{fname}({})", arg_s.join(", "))
-            }
-            _ => format!("{self}"),
-        }
+        std::fmt::from_fn(|f| self.fmt_output_name(f)).to_string()
     }
 
     pub fn to_field(&self, schema: &Schema) -> Result<Field, IrError> {

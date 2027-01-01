@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Lexical grammar shared by SQL parsing and parameter substitution.
+//! Lexical grammar shared by SQL parsing, statement framing, and parameter substitution.
 
 use nom::IResult;
 use nom::Parser;
@@ -69,8 +69,13 @@ pub struct Token<'a> {
 /// Original source and its significant tokens. Nested queries borrow a range
 /// of these tokens, so diagnostics remain relative to the submitted statement.
 pub(crate) fn grammar_tokens(sql: &str) -> exn::Result<Vec<Token<'_>>, ParseError> {
-    let mut tokens = lex(sql)?;
-    tokens.retain(|t| t.kind != Kind::Trivia);
+    let mut tokens = Vec::new();
+    for token in TokenCursor::new(sql) {
+        let token = token?;
+        if token.kind != Kind::Trivia {
+            tokens.push(token);
+        }
+    }
     Ok(tokens)
 }
 
@@ -167,36 +172,63 @@ fn ordinary(input: &str) -> IResult<&str, Kind> {
     .parse(input)
 }
 
-/// Returns the byte length of an E-prefixed string and emits decoded scalars
-/// with their byte offsets relative to the start of the literal's contents.
-/// Scanning and materialization share the same escape rules.
-pub(crate) fn escape_literal(input: &str, mut emit: impl FnMut(usize, char)) -> Option<usize> {
-    let mut chars = input.get(2..)?.char_indices().peekable();
+enum EscapeScan {
+    Valid(usize),
+    Invalid(usize),
+    Unterminated,
+}
+
+/// Scans an E-prefixed string literal once, decoding escape sequences and locating its
+/// closing quote even when an escape sequence inside the literal is invalid.
+fn scan_escape_literal(input: &str, mut emit: impl FnMut(usize, char)) -> EscapeScan {
+    let Some(body) = input.get(2..) else {
+        return EscapeScan::Unterminated;
+    };
+    let mut chars = body.char_indices().peekable();
+    let mut valid = true;
     while let Some((pos, c)) = chars.next() {
         if c == '\'' {
             if chars.next_if(|&(_, c)| c == '\'').is_some() {
                 emit(pos, '\'');
                 continue;
             }
-            return Some(2 + pos + 1);
+            let len = 2 + pos + 1;
+            return if valid {
+                EscapeScan::Valid(len)
+            } else {
+                EscapeScan::Invalid(len)
+            };
         }
         if c != '\\' {
             emit(pos, c);
             continue;
         }
-        let (_, esc) = chars.next()?;
+        let Some((_, esc)) = chars.next() else {
+            return EscapeScan::Unterminated;
+        };
         let decoded = match esc {
-            'n' => '\n',
-            'r' => '\r',
-            't' => '\t',
-            'b' => '\x08',
-            'f' => '\x0c',
+            'n' => Some('\n'),
+            'r' => Some('\r'),
+            't' => Some('\t'),
+            'b' => Some('\x08'),
+            'f' => Some('\x0c'),
             'u' | 'U' => {
                 let mut n = 0u32;
+                let mut ok = true;
                 for _ in 0..if esc == 'u' { 4 } else { 8 } {
-                    n = n.checked_mul(16)? + chars.next()?.1.to_digit(16)?;
+                    let Some((_, digit)) = chars.next_if(|&(_, c)| c.is_ascii_hexdigit()) else {
+                        ok = false;
+                        break;
+                    };
+                    if let Some(d) = digit.to_digit(16)
+                        && let Some(next) = n.checked_mul(16).and_then(|v| v.checked_add(d))
+                    {
+                        n = next;
+                    } else {
+                        ok = false;
+                    }
                 }
-                char::from_u32(n)?
+                ok.then(|| char::from_u32(n)).flatten()
             }
             'x' | '0'..='7' => {
                 let (radix, limit, mut n) = if esc == 'x' {
@@ -208,23 +240,34 @@ pub(crate) fn escape_literal(input: &str, mut emit: impl FnMut(usize, char)) -> 
                     let Some((_, digit)) = chars.next_if(|&(_, c)| c.is_digit(radix)) else {
                         break;
                     };
-                    n = Some(n.unwrap_or(0) * radix + digit.to_digit(radix)?);
+                    n = Some(
+                        n.unwrap_or(0) * radix + digit.to_digit(radix).expect("checked digit"),
+                    );
                 }
                 // Three octal digits reach 0o777, beyond one byte.
-                let byte = u8::try_from(n.unwrap_or(u32::from('x'))).ok()?;
-                if !byte.is_ascii() {
-                    return None;
-                }
-                char::from(byte)
+                u8::try_from(n.unwrap_or(u32::from('x')))
+                    .ok()
+                    .filter(u8::is_ascii)
+                    .map(char::from)
             }
-            other => other,
+            other => Some(other),
         };
-        if decoded == '\0' {
-            return None;
+        match decoded {
+            Some('\0') | None => valid = false,
+            Some(ch) => emit(pos, ch),
         }
-        emit(pos, decoded);
     }
-    None
+    EscapeScan::Unterminated
+}
+
+/// Returns the byte length of an E-prefixed string and emits decoded scalars
+/// with their byte offsets relative to the start of the literal's contents.
+/// Scanning and materialization share the same escape rules.
+pub(crate) fn escape_literal(input: &str, emit: impl FnMut(usize, char)) -> Option<usize> {
+    match scan_escape_literal(input, emit) {
+        EscapeScan::Valid(len) => Some(len),
+        EscapeScan::Invalid(_) | EscapeScan::Unterminated => None,
+    }
 }
 
 fn quoted(input: &str, quote: char) -> Option<usize> {
@@ -261,63 +304,183 @@ fn block_comment(input: &str) -> Option<usize> {
     None
 }
 
-pub fn lex(sql: &str) -> exn::Result<Vec<Token<'_>>, ParseError> {
-    let mut result = Vec::new();
-    let mut start = 0;
-    while start < sql.len() {
-        let input = &sql[start..];
-        let fail = |msg| {
-            ParseError::invalid_sql(msg).at(
-                sql,
-                SourceSpan {
-                    start,
-                    end: sql.len(),
-                },
-            )
-        };
-        let (length, kind) = if input.starts_with("--") {
-            (
-                input.find(['\r', '\n']).unwrap_or(input.len()),
-                Kind::Trivia,
-            )
-        } else if input.starts_with("/*") {
-            (
-                block_comment(input).ok_or_else(|| fail("Unterminated block comment"))?,
-                Kind::Trivia,
-            )
-        } else if input.starts_with("0x") || input.starts_with("0X") {
+/// Raw lexical step produced by [`TokenCursor`] without allocating, used directly
+/// by both strict lexing and lenient statement framing / comment stripping.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RawToken<'a> {
+    Whitespace(SourceSpan),
+    LineComment {
+        span: SourceSpan,
+        terminated: bool,
+    },
+    BlockComment(SourceSpan),
+    UnterminatedBlockComment(SourceSpan),
+    UnterminatedQuoted {
+        span: SourceSpan,
+        message: &'static str,
+    },
+    InvalidEscape {
+        start: usize,
+    },
+    InvalidHex {
+        start: usize,
+    },
+    GluedNumber {
+        span: SourceSpan,
+    },
+    InvalidToken {
+        span: SourceSpan,
+    },
+    Token(Token<'a>),
+}
+
+/// Zero-allocation lexical cursor over SQL source text.
+#[derive(Clone, Copy, Debug)]
+pub struct TokenCursor<'a> {
+    sql: &'a str,
+    pos: usize,
+}
+
+impl<'a> TokenCursor<'a> {
+    pub const fn new(sql: &'a str) -> Self {
+        Self { sql, pos: 0 }
+    }
+
+    pub const fn position(&self) -> usize {
+        self.pos
+    }
+
+    pub fn remaining(&self) -> &'a str {
+        &self.sql[self.pos..]
+    }
+
+    pub(crate) fn next_raw(&mut self) -> Option<RawToken<'a>> {
+        if self.pos >= self.sql.len() {
+            return None;
+        }
+        let start = self.pos;
+        let input = &self.sql[start..];
+
+        if input.starts_with("--") {
+            let newline = input.find(['\r', '\n']);
+            let len = newline.unwrap_or(input.len());
+            let end = start + len;
+            self.pos = end;
+            return Some(RawToken::LineComment {
+                span: SourceSpan { start, end },
+                terminated: newline.is_some(),
+            });
+        }
+        if input.starts_with("/*") {
+            return Some(match block_comment(input) {
+                Some(len) => {
+                    let end = start + len;
+                    self.pos = end;
+                    RawToken::BlockComment(SourceSpan { start, end })
+                }
+                None => {
+                    self.pos = self.sql.len();
+                    RawToken::UnterminatedBlockComment(SourceSpan {
+                        start,
+                        end: self.sql.len(),
+                    })
+                }
+            });
+        }
+        if input.starts_with("0x") || input.starts_with("0X") {
             let length = 2 + input[2..]
                 .bytes()
                 .take_while(|b| b.is_ascii_hexdigit())
                 .count();
+            let end = start + length;
             if length == 2 {
-                return Err(fail("Expected hexadecimal digits").into());
+                self.pos = end;
+                return Some(RawToken::InvalidHex { start });
             }
-            (length, Kind::Hex)
-        } else if input.starts_with("N'") || input.starts_with("n'") {
-            let n =
-                quoted(&input[1..], '\'').ok_or_else(|| fail("Unterminated national string"))?;
-            (1 + n, Kind::NationalString)
-        } else if input.starts_with("E'") || input.starts_with("e'") {
-            (
-                escape_literal(input, |_, _| {})
-                    .ok_or_else(|| fail("Invalid or unterminated escape string"))?,
-                Kind::EscapedString,
-            )
-        } else if let Some(quote) = input
+            return Some(self.finish_numeric(start, end, Kind::Hex));
+        }
+        if input.starts_with("N'") || input.starts_with("n'") {
+            return Some(match quoted(&input[1..], '\'') {
+                Some(n) => {
+                    let end = start + 1 + n;
+                    self.pos = end;
+                    RawToken::Token(Token {
+                        kind: Kind::NationalString,
+                        text: &self.sql[start..end],
+                        span: SourceSpan { start, end },
+                    })
+                }
+                None => {
+                    self.pos = self.sql.len();
+                    RawToken::UnterminatedQuoted {
+                        span: SourceSpan {
+                            start,
+                            end: self.sql.len(),
+                        },
+                        message: "Unterminated national string",
+                    }
+                }
+            });
+        }
+        if input.starts_with("E'") || input.starts_with("e'") {
+            return Some(match scan_escape_literal(input, |_, _| {}) {
+                EscapeScan::Valid(len) => {
+                    let end = start + len;
+                    self.pos = end;
+                    RawToken::Token(Token {
+                        kind: Kind::EscapedString,
+                        text: &self.sql[start..end],
+                        span: SourceSpan { start, end },
+                    })
+                }
+                EscapeScan::Invalid(len) => {
+                    self.pos = start + len;
+                    RawToken::InvalidEscape { start }
+                }
+                EscapeScan::Unterminated => {
+                    self.pos = self.sql.len();
+                    RawToken::UnterminatedQuoted {
+                        span: SourceSpan {
+                            start,
+                            end: self.sql.len(),
+                        },
+                        message: "Invalid or unterminated escape string",
+                    }
+                }
+            });
+        }
+        if let Some(quote) = input
             .chars()
             .next()
             .filter(|q| matches!(q, '\'' | '"' | '`'))
         {
-            (
-                quoted(input, quote).ok_or_else(|| fail("Unterminated quoted token"))?,
-                if quote == '\'' {
-                    Kind::String
-                } else {
-                    Kind::Identifier
-                },
-            )
-        } else if let Some(rest) = input.strip_prefix('$') {
+            return Some(match quoted(input, quote) {
+                Some(len) => {
+                    let end = start + len;
+                    self.pos = end;
+                    RawToken::Token(Token {
+                        kind: if quote == '\'' {
+                            Kind::String
+                        } else {
+                            Kind::Identifier
+                        },
+                        text: &self.sql[start..end],
+                        span: SourceSpan { start, end },
+                    })
+                }
+                None => {
+                    self.pos = self.sql.len();
+                    RawToken::UnterminatedQuoted {
+                        span: SourceSpan {
+                            start,
+                            end: self.sql.len(),
+                        },
+                        message: "Unterminated quoted token",
+                    }
+                }
+            });
+        }
+        if let Some(rest) = input.strip_prefix('$') {
             let name = rest
                 .char_indices()
                 .find(|(_, c)| !c.is_alphanumeric() && *c != '_')
@@ -327,47 +490,132 @@ pub fn lex(sql: &str) -> exn::Result<Vec<Token<'_>>, ParseError> {
             {
                 let delimiter = &input[..name + 2];
                 let content = &input[delimiter.len()..];
-                (
-                    delimiter.len() * 2
-                        + content
-                            .find(delimiter)
-                            .ok_or_else(|| fail("Unterminated dollar-quoted string"))?,
-                    Kind::String,
-                )
-            } else {
-                (
-                    name + 1,
-                    if name == 0 {
-                        Kind::Symbol
-                    } else {
-                        Kind::Parameter
-                    },
-                )
+                return Some(match content.find(delimiter) {
+                    Some(offset) => {
+                        let end = start + delimiter.len() * 2 + offset;
+                        self.pos = end;
+                        RawToken::Token(Token {
+                            kind: Kind::String,
+                            text: &self.sql[start..end],
+                            span: SourceSpan { start, end },
+                        })
+                    }
+                    None => {
+                        self.pos = self.sql.len();
+                        RawToken::UnterminatedQuoted {
+                            span: SourceSpan {
+                                start,
+                                end: self.sql.len(),
+                            },
+                            message: "Unterminated dollar-quoted string",
+                        }
+                    }
+                });
             }
-        } else {
-            let (remaining, kind) = ordinary(input).map_err(|_| fail("Invalid SQL token"))?;
-            (input.len() - remaining.len(), kind)
+            let end = start + name + 1;
+            self.pos = end;
+            return Some(RawToken::Token(Token {
+                kind: if name == 0 {
+                    Kind::Symbol
+                } else {
+                    Kind::Parameter
+                },
+                text: &self.sql[start..end],
+                span: SourceSpan { start, end },
+            }));
+        }
+
+        let Ok((remaining, kind)) = ordinary(input) else {
+            self.pos = self.sql.len();
+            return Some(RawToken::InvalidToken {
+                span: SourceSpan {
+                    start,
+                    end: self.sql.len(),
+                },
+            });
         };
-        let end = start + length;
+        let end = start + (input.len() - remaining.len());
+        if kind == Kind::Trivia {
+            self.pos = end;
+            return Some(RawToken::Whitespace(SourceSpan { start, end }));
+        }
+        if kind == Kind::Number {
+            return Some(self.finish_numeric(start, end, Kind::Number));
+        }
+        self.pos = end;
+        Some(RawToken::Token(Token {
+            kind,
+            text: &self.sql[start..end],
+            span: SourceSpan { start, end },
+        }))
+    }
+
+    fn finish_numeric(&mut self, start: usize, end: usize, kind: Kind) -> RawToken<'a> {
         // `1_000`, `0b1` or `2day` would otherwise read as a number and an alias.
-        if matches!(kind, Kind::Number | Kind::Hex) && sql[end..].starts_with(word_continue) {
-            let glued = sql[end..]
+        if self.sql[end..].starts_with(word_continue) {
+            let glued = self.sql[end..]
                 .find(|c| !word_continue(c))
-                .unwrap_or(sql.len() - end);
+                .unwrap_or(self.sql.len() - end);
             let span = SourceSpan {
                 start,
                 end: end + glued,
             };
-            return Err(ParseError::invalid_sql("Invalid numeric literal")
-                .at(sql, span)
-                .into());
+            self.pos = span.end;
+            return RawToken::GluedNumber { span };
         }
-        result.push(Token {
+        self.pos = end;
+        RawToken::Token(Token {
             kind,
-            text: &sql[start..end],
+            text: &self.sql[start..end],
             span: SourceSpan { start, end },
-        });
-        start = end;
+        })
     }
-    Ok(result)
+}
+
+impl<'a> Iterator for TokenCursor<'a> {
+    type Item = exn::Result<Token<'a>, ParseError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let raw = self.next_raw()?;
+        let sql = self.sql;
+        let fail = |msg: &str, span: SourceSpan| ParseError::invalid_sql(msg).at(sql, span).into();
+        let tail_span = |start| SourceSpan {
+            start,
+            end: sql.len(),
+        };
+        Some(match raw {
+            RawToken::Whitespace(span)
+            | RawToken::LineComment { span, .. }
+            | RawToken::BlockComment(span) => Ok(Token {
+                kind: Kind::Trivia,
+                text: &sql[span.start..span.end],
+                span,
+            }),
+            RawToken::Token(tok) => Ok(tok),
+            RawToken::UnterminatedBlockComment(span) => {
+                Err(fail("Unterminated block comment", span))
+            }
+            RawToken::UnterminatedQuoted { span, message } => Err(fail(message, span)),
+            RawToken::InvalidEscape { start } => {
+                self.pos = sql.len();
+                Err(fail(
+                    "Invalid or unterminated escape string",
+                    tail_span(start),
+                ))
+            }
+            RawToken::InvalidHex { start } => {
+                self.pos = sql.len();
+                Err(fail("Expected hexadecimal digits", tail_span(start)))
+            }
+            RawToken::GluedNumber { span } => {
+                self.pos = sql.len();
+                Err(fail("Invalid numeric literal", span))
+            }
+            RawToken::InvalidToken { span } => Err(fail("Invalid SQL token", span)),
+        })
+    }
+}
+
+pub fn lex(sql: &str) -> exn::Result<Vec<Token<'_>>, ParseError> {
+    TokenCursor::new(sql).collect()
 }

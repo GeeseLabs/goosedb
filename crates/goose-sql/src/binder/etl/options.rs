@@ -21,6 +21,7 @@ use goose_ir::IcebergDataFormat;
 use goose_ir::ParquetEncoderProfile;
 use goose_ir::PartitionConfig;
 use goose_ir::PartitionTransform;
+use goose_ir::PartitionTransformExt;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_ir::SinkOptions;
@@ -40,8 +41,6 @@ use crate::syntax::ast::OptionAtom;
 use crate::syntax::ast::OptionValue;
 use crate::syntax::ast::PartitionExpr;
 use crate::syntax::ast::SqlOption;
-use crate::syntax::from_parser_partition_transform;
-use crate::syntax::from_parser_span;
 
 #[derive(Debug)]
 struct DeferredFormatOption {
@@ -153,7 +152,7 @@ impl EtlOptionBuilder {
         let first_transform = self
             .partition_by
             .iter()
-            .find(|p| from_parser_partition_transform(p.transform) != PartitionTransform::Identity);
+            .find(|p| p.transform != PartitionTransform::Identity);
         if self.format != SinkFormat::Iceberg
             && let Some(part) = first_transform
         {
@@ -173,7 +172,7 @@ impl EtlOptionBuilder {
                 }
             })?;
             let name = &source.name;
-            let transform = from_parser_partition_transform(part.transform);
+            let transform = part.transform;
             if self.format == SinkFormat::Iceberg {
                 transform.result_type(&source.data_type).map_err(|e| {
                     SqlError::invalid_sql(format!("{e} for column '{name}'")).with_span(part.span)
@@ -595,7 +594,7 @@ impl EtlOptionBuilder {
                 } else {
                     option.span
                 };
-                error.span = Some(from_parser_span(span));
+                error.span = Some(span);
                 exn::bail!(error);
             }
             let binding = (|| {
@@ -671,8 +670,7 @@ impl EtlOptionBuilder {
             })();
             binding.map_err(|e: exn::Exn<SqlError>| {
                 let mut diag = (*e).clone();
-                diag.span
-                    .get_or_insert_with(|| from_parser_span(option.span));
+                diag.span.get_or_insert(option.span);
                 e.raise(diag)
             })?;
         }

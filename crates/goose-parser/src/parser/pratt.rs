@@ -362,10 +362,6 @@ pub(crate) fn starts_with_query(input: Grammar<'_>) -> bool {
                     t.text == ")"
                         || t.word("HAVING")
                         || t.word("QUALIFY")
-                        || t.word("EXTEND")
-                        || t.word("SET")
-                        || t.word("DROP")
-                        || t.word("RENAME")
                         || t.word("PIVOT")
                         || t.word("UNPIVOT")
                         || query::starts_scope_clause(suffix)

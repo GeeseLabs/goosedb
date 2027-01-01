@@ -303,7 +303,7 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "snap",
             "zstd",
         ]),
-        "goose-parser" => Some(&["exn", "nom", "nom-rule", "stacksafe"]),
+        "goose-parser" => Some(&["exn", "goose-common", "nom", "nom-rule", "stacksafe"]),
         "goose-sample" => Some(&["exn", "goose-ir", "goose-vector", "serde", "serde_json"]),
         "goose-session" => Some(&[
             "exn",

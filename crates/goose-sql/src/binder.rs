@@ -1034,7 +1034,6 @@ impl<'a> SqlBinder<'a> {
                 options,
                 statement,
             } => {
-                let options: crate::ExplainOptions = options.into();
                 match statement.as_ref() {
                     Statement::Show(_) => exn::bail!(
                         SqlError::invalid_sql(

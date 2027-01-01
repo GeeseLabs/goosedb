@@ -18,6 +18,7 @@
 use goose_iceberg_spec::Literal;
 use goose_iceberg_spec::transform::Transform as SpecTransform;
 use goose_ir::PartitionTransform;
+use goose_ir::PartitionTransformExt;
 use goose_ir::ScalarValue;
 
 use crate::IoError;

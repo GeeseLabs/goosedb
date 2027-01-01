@@ -35,7 +35,6 @@ use crate::syntax::ast::Ident;
 use crate::syntax::ast::ObjectName;
 use crate::syntax::ast::ParsedAlterTable;
 use crate::syntax::ast::SqlOption;
-use crate::syntax::from_parser_partition_transform;
 
 impl SqlBinder<'_> {
     pub(crate) fn bind_alter_table(
@@ -103,7 +102,7 @@ impl SqlBinder<'_> {
             },
             AlterAction::AddPartitionField { field, name } => TableChange::AddPartitionField {
                 column: column_name(&field.column)?,
-                transform: from_parser_partition_transform(field.transform),
+                transform: field.transform,
                 name: name.as_ref().map(column_name).transpose()?,
             },
             AlterAction::DropPartitionField(name) => {

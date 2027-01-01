@@ -48,7 +48,7 @@ Every package below is checked against an **exact** normal direct dependency all
 | `goose-vector` | `exn`, `goose-ir`, `macroweave`, `rkyv` | Core: columnar vectors, spill workspace, storage traits |
 | `goose-function` | `base64`, `exn`, `goose-ir`, `goose-vector`, `hashcrew`, `jiff`, `macroweave`, `regex`, `stacksafe` | Core: scalar, aggregate, and window kernels |
 | `goose-optimizer` | `goose-function`, `goose-ir`, `stacksafe` | Core: logical rewrites and join ordering |
-| `goose-parser` | `exn`, `nom`, `nom-rule`, `stacksafe` | Core: SQL lexer, parser, and AST |
+| `goose-parser` | `exn`, `goose-common`, `nom`, `nom-rule`, `stacksafe` | Core: SQL lexer, parser, and AST |
 | `goose-sql` | `exn`, `goose-function`, `goose-ir`, `goose-parser`, `stacksafe` | Front end: SQL binder and type-checker |
 | `goose-exec` | `crossbeam-deque`, `datasketches`, `exn`, `fastant`, `goose-function`, `goose-ir`, `goose-vector`, `parking_lot`, `rkyv`, `stacksafe` | Core: physical planner, pure local morsel engine, memory pools, stage trait seams |
 | `goose-distributed` | `exn`, `fastant`, `goose-exec`, `goose-function`, `goose-ir`, `goose-vector`, `lz4_flex`, `parking_lot`, `rkyv`, `stacksafe` | Distributed runtime: `StageDag`, AQE, three-tier shuffle reservoir, framed TCP/tunnel transport, wire chunk codecs |

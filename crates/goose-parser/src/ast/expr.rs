@@ -14,6 +14,8 @@
 
 use std::fmt;
 
+use goose_common::IdentRef;
+
 use crate::SourceSpan;
 use crate::ast::query::OrderByExpr;
 use crate::ast::query::Query;
@@ -38,6 +40,15 @@ impl Ident {
             quote_style: Some(q),
             span: None,
         }
+    }
+    pub fn as_ident_ref(&self) -> IdentRef<'_> {
+        IdentRef::new(&self.value, self.quote_style.is_some())
+    }
+}
+
+impl<'a> From<&'a Ident> for IdentRef<'a> {
+    fn from(ident: &'a Ident) -> Self {
+        ident.as_ident_ref()
     }
 }
 impl fmt::Display for Ident {
@@ -211,9 +222,31 @@ pub enum DateTimeField {
     Millisecond,
     Microsecond,
 }
+impl DateTimeField {
+    pub const fn as_sql_str(self) -> &'static str {
+        match self {
+            Self::Year => "YEAR",
+            Self::Month => "MONTH",
+            Self::Day => "DAY",
+            Self::Week => "WEEK",
+            Self::IsoWeek => "ISOWEEK",
+            Self::Hour => "HOUR",
+            Self::Minute => "MINUTE",
+            Self::Second => "SECOND",
+            Self::Quarter => "QUARTER",
+            Self::Dow => "DOW",
+            Self::Doy => "DOY",
+            Self::Isodow => "ISODOW",
+            Self::Epoch => "EPOCH",
+            Self::Millisecond => "MILLISECOND",
+            Self::Microsecond => "MICROSECOND",
+        }
+    }
+}
+
 impl fmt::Display for DateTimeField {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
+        f.write_str(self.as_sql_str())
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -299,6 +332,248 @@ impl PartialEq for Expr {
 impl From<ExprKind> for Expr {
     fn from(kind: ExprKind) -> Self {
         Self { kind, span: None }
+    }
+}
+
+macro_rules! impl_ast_function_children {
+    ($name:ident, $iter:ident, $deref:ident $(, $mutable:ident)?) => {
+        /// Visits every direct child expression within this function call (arguments,
+        /// `ORDER BY`/`LIMIT` clauses, `WITHIN GROUP`, `FILTER`, and inline `OVER` spec).
+        pub fn $name<'a, E>(
+            &'a $($mutable)? self,
+            mut visit: impl FnMut(&'a $($mutable)? Expr) -> Result<(), E>,
+        ) -> Result<(), E> {
+            if let FunctionArguments::List(list) = & $($mutable)? self.args {
+                for arg in list.args.$iter() {
+                    let (FunctionArg::Named { arg, .. } | FunctionArg::Unnamed(arg)) = arg;
+                    if let FunctionArgExpr::Expr(e) = arg {
+                        visit(e)?;
+                    }
+                }
+                for clause in list.clauses.$iter() {
+                    match clause {
+                        FunctionArgumentClause::OrderBy(keys) => {
+                            for key in keys.$iter() {
+                                visit(& $($mutable)? key.expr)?;
+                            }
+                        }
+                        FunctionArgumentClause::Limit(e) => visit(e)?,
+                        FunctionArgumentClause::NullTreatment(_) => {}
+                    }
+                }
+            }
+            for key in self.within_group.$iter() {
+                visit(& $($mutable)? key.expr)?;
+            }
+            if let Some(filter) = self.filter.$deref() {
+                visit(filter)?;
+            }
+            if let Some(WindowType::WindowSpec(spec)) = & $($mutable)? self.over {
+                for e in spec.partition_by.$iter() {
+                    visit(e)?;
+                }
+                for key in spec.order_by.$iter() {
+                    visit(& $($mutable)? key.expr)?;
+                }
+                if let Some(frame) = & $($mutable)? spec.window_frame {
+                    if let WindowFrameBound::Preceding(Some(e))
+                    | WindowFrameBound::Following(Some(e)) = & $($mutable)? frame.start_bound
+                    {
+                        visit(e)?;
+                    }
+                    if let Some(
+                        WindowFrameBound::Preceding(Some(e))
+                        | WindowFrameBound::Following(Some(e)),
+                    ) = & $($mutable)? frame.end_bound
+                    {
+                        visit(e)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    };
+}
+
+impl Function {
+    impl_ast_function_children!(try_for_each_child, iter, as_deref);
+    impl_ast_function_children!(try_for_each_child_mut, iter_mut, as_deref_mut, mut);
+}
+
+macro_rules! impl_ast_expr_children {
+    ($name:ident, $iter:ident, $deref:ident $(, $mutable:ident)?) => {
+        /// Visits every direct child expression within the same lexical scope
+        /// (excluding nested [`Query`] subqueries).
+        pub fn $name<'a, E>(
+            &'a $($mutable)? self,
+            mut visit: impl FnMut(&'a $($mutable)? Self) -> Result<(), E>,
+        ) -> Result<(), E> {
+            match & $($mutable)? self.kind {
+                ExprKind::Identifier(_)
+                | ExprKind::CompoundIdentifier(_)
+                | ExprKind::Value(_)
+                | ExprKind::TypedString(_)
+                | ExprKind::Subquery(_)
+                | ExprKind::Exists { .. } => Ok(()),
+                ExprKind::Nested(e)
+                | ExprKind::IsNotNull(e)
+                | ExprKind::IsNull(e)
+                | ExprKind::UnaryOp { expr: e, .. }
+                | ExprKind::Cast { expr: e, .. }
+                | ExprKind::Extract { expr: e, .. }
+                | ExprKind::Floor { expr: e, .. }
+                | ExprKind::Ceil { expr: e, .. } => visit(e),
+                ExprKind::Interval(iv) => visit(& $($mutable)? iv.value),
+                ExprKind::IsDistinctFrom(l, r)
+                | ExprKind::IsNotDistinctFrom(l, r)
+                | ExprKind::BinaryOp {
+                    left: l, right: r, ..
+                }
+                | ExprKind::AtTimeZone {
+                    timestamp: l,
+                    time_zone: r,
+                }
+                | ExprKind::Position { expr: l, r#in: r } => {
+                    visit(l)?;
+                    visit(r)
+                }
+                ExprKind::Between {
+                    expr, low, high, ..
+                } => {
+                    visit(expr)?;
+                    visit(low)?;
+                    visit(high)
+                }
+                ExprKind::Like {
+                    expr,
+                    pattern,
+                    escape_char,
+                    ..
+                }
+                | ExprKind::ILike {
+                    expr,
+                    pattern,
+                    escape_char,
+                    ..
+                } => {
+                    visit(expr)?;
+                    visit(pattern)?;
+                    if let Some(esc) = escape_char.$deref() {
+                        visit(esc)?;
+                    }
+                    Ok(())
+                }
+                ExprKind::Trim {
+                    expr, characters, ..
+                } => {
+                    visit(expr)?;
+                    if let Some(chars) = characters.$deref() {
+                        visit(chars)?;
+                    }
+                    Ok(())
+                }
+                ExprKind::Substring {
+                    expr,
+                    substring_from,
+                    substring_for,
+                } => {
+                    visit(expr)?;
+                    if let Some(from) = substring_from.$deref() {
+                        visit(from)?;
+                    }
+                    if let Some(for_len) = substring_for.$deref() {
+                        visit(for_len)?;
+                    }
+                    Ok(())
+                }
+                ExprKind::Tuple(items) | ExprKind::Array(items) => items.$iter().try_for_each(visit),
+                ExprKind::Map(entries) => {
+                    for (k, v) in entries.$iter() {
+                        visit(k)?;
+                        visit(v)?;
+                    }
+                    Ok(())
+                }
+                ExprKind::In { expr, target, .. } => {
+                    visit(expr)?;
+                    match target {
+                        InTarget::List(items) => items.$iter().try_for_each(visit),
+                        InTarget::QuantifiedArray(_, arr) => visit(arr),
+                        InTarget::Subquery(_) | InTarget::Quantified(_, _) => Ok(()),
+                    }
+                }
+                ExprKind::CompoundFieldAccess { root, access_chain } => {
+                    visit(root)?;
+                    for sub in access_chain.$iter() {
+                        match sub {
+                            Subscript::Index { index } => visit(index)?,
+                            Subscript::Slice {
+                                lower_bound,
+                                upper_bound,
+                                stride,
+                            } => {
+                                if let Some(e) = lower_bound.$deref() {
+                                    visit(e)?;
+                                }
+                                if let Some(e) = upper_bound.$deref() {
+                                    visit(e)?;
+                                }
+                                if let Some(e) = stride.$deref() {
+                                    visit(e)?;
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                ExprKind::Case {
+                    operand,
+                    conditions,
+                    else_result,
+                } => {
+                    if let Some(op) = operand.$deref() {
+                        visit(op)?;
+                    }
+                    for cw in conditions.$iter() {
+                        visit(& $($mutable)? cw.condition)?;
+                        visit(& $($mutable)? cw.result)?;
+                    }
+                    if let Some(el) = else_result.$deref() {
+                        visit(el)?;
+                    }
+                    Ok(())
+                }
+                ExprKind::Function(func) => func.$name(visit),
+                ExprKind::GroupingSets(groups)
+                | ExprKind::Cube(groups)
+                | ExprKind::Rollup(groups) => {
+                    for row in groups.$iter() {
+                        for e in row.$iter() {
+                            visit(e)?;
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        }
+    };
+}
+
+impl Expr {
+    impl_ast_expr_children!(try_for_each_child, iter, as_deref);
+    impl_ast_expr_children!(try_for_each_child_mut, iter_mut, as_deref_mut, mut);
+
+    /// Returns the nested [`Query`] if this expression directly owns a subquery.
+    pub fn subquery(&self) -> Option<&Query> {
+        match &self.kind {
+            ExprKind::Subquery(q)
+            | ExprKind::Exists { subquery: q, .. }
+            | ExprKind::In {
+                target: InTarget::Subquery(q) | InTarget::Quantified(_, q),
+                ..
+            } => Some(q),
+            _ => None,
+        }
     }
 }
 

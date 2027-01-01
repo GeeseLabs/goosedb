@@ -18,6 +18,7 @@ use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::PartitionTransform as Transform;
+use goose_ir::PartitionTransformExt;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::properties::physical_column_slot;

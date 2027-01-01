@@ -16,6 +16,7 @@ use std::collections::HashMap;
 
 use goose_ir::DataType;
 use goose_ir::PartitionTransform;
+use goose_ir::PartitionTransformExt;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::parse_date32;
