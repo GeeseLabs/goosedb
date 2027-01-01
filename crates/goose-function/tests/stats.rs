@@ -243,3 +243,94 @@ fn a_known_nan_count_lets_float_bounds_prune() {
     assert_eq!(planned.min_value, None);
     assert_eq!(planned.max_value, None);
 }
+
+#[test]
+fn partition_range_and_length_range_helpers_preserve_nullability_and_tautology() {
+    use goose_function::stats::DataRange;
+    use goose_function::stats::column_length_to_range;
+    use goose_function::stats::nullability_range;
+    use goose_function::stats::range_is_always_true;
+    use goose_function::stats::range_without_nulls;
+    use goose_ir::ColumnLengthStats;
+
+    // All-NULL partition -> DataRange::all_null, without_nulls -> None.
+    let all_null = stats(None, None, Some(10), None);
+    let r = all_null.to_partition_range(&DataType::Int64, 10).unwrap();
+    assert_eq!(r, DataRange::all_null(&DataType::Int64));
+    assert!(range_without_nulls(&r).is_none());
+
+    // Inverted bounds are rejected.
+    let inverted = stats(
+        Some(ScalarValue::Int64(10)),
+        Some(ScalarValue::Int64(1)),
+        Some(0),
+        Some(0),
+    );
+    assert!(inverted.to_partition_range(&DataType::Int64, 5).is_none());
+
+    // Non-null boolean tautology check.
+    let always_true = DataRange::from_scalar(&ScalarValue::Boolean(true));
+    assert!(range_is_always_true(&always_true));
+    let nullable_true = DataRange::from_min_max(
+        &DataType::Boolean,
+        Some(&ScalarValue::Boolean(true)),
+        Some(&ScalarValue::Boolean(true)),
+        true,
+    )
+    .unwrap();
+    assert!(!range_is_always_true(&nullable_true));
+    assert!(range_is_always_true(
+        &range_without_nulls(&nullable_true).unwrap()
+    ));
+
+    // Exact vs inexact / overflow length stats.
+    let ls = ColumnLengthStats {
+        min_byte_len: 2,
+        max_byte_len: 10,
+        min_char_len: 1,
+        max_char_len: 6,
+        total_rows: 10,
+        null_count: 2,
+        has_non_null: true,
+        all_ascii: false,
+        exact: true,
+    };
+    let br = column_length_to_range(&ls, true, 10).unwrap();
+    assert_eq!(
+        br.to_min_max(),
+        (
+            Some(ScalarValue::Int32(2)),
+            Some(ScalarValue::Int32(10)),
+            true
+        )
+    );
+    let cr = column_length_to_range(&ls, false, 10).unwrap();
+    assert_eq!(
+        cr.to_min_max(),
+        (
+            Some(ScalarValue::Int32(1)),
+            Some(ScalarValue::Int32(6)),
+            true
+        )
+    );
+    assert!(column_length_to_range(&ColumnLengthStats { exact: false, ..ls }, true, 10).is_none());
+    assert!(
+        column_length_to_range(
+            &ColumnLengthStats {
+                max_byte_len: (i32::MAX as u32) + 1,
+                ..ls
+            },
+            true,
+            10
+        )
+        .is_none()
+    );
+
+    // Nullability-only range distinguishes all-null vs mixed vs non-null.
+    assert_eq!(
+        nullability_range(false, true),
+        DataRange::all_null(&DataType::Boolean)
+    );
+    assert!(nullability_range(true, true).contains_null());
+    assert!(!nullability_range(true, false).contains_null());
+}
