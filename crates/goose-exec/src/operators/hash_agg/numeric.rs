@@ -970,27 +970,6 @@ impl NumericAcc {
         cols: &[Vector],
         rows: impl Iterator<Item = (usize, usize)>,
     ) -> exn::Result<usize, ExecError> {
-        enum FlatOrOwned<'a> {
-            Borrowed(&'a FlatVector),
-            Owned(FlatVector),
-        }
-        impl<'a> FlatOrOwned<'a> {
-            fn as_flat(&self) -> &FlatVector {
-                match self {
-                    Self::Borrowed(f) => f,
-                    Self::Owned(f) => f,
-                }
-            }
-        }
-        let flat = |i: usize| -> Result<FlatOrOwned<'_>, ExecError> {
-            match cols.get(i) {
-                Some(Vector::Flat(f)) => Ok(FlatOrOwned::Borrowed(f)),
-                Some(Vector::Constant(c)) => {
-                    Ok(FlatOrOwned::Owned(Vector::Constant(c.clone()).to_flat()))
-                }
-                _ => Err(ExecError::internal("Missing numeric partial state")),
-            }
-        };
         match self {
             Self::DecimalSum { sums, flags } => {
                 visit_decimal_coefficients(cols, rows, |group, value| {
@@ -1010,38 +989,17 @@ impl NumericAcc {
             } => merge_decimal_limbs(cols, rows, *sum, totals, counts),
             Self::IntAvg { sums, counts } => merge_int_avg(cols, rows, sums, counts),
             Self::Stddev { counts, means, m2s } => {
-                let (f0, f1, f2) = (flat(0)?, flat(1)?, flat(2)?);
-                let (
-                    FlatVector::Int64 { values: ns, .. },
-                    FlatVector::Float64 { values: ms, .. },
-                    FlatVector::Float64 { values: ss, .. },
-                ) = (f0.as_flat(), f1.as_flat(), f2.as_flat())
-                else {
-                    return Err(exn::Exn::new(ExecError::invalid_sql(
-                        "Invalid variance partial state",
-                    )));
-                };
-                let (n, m, s) = (
-                    f0.as_flat().nulls(),
-                    f1.as_flat().nulls(),
-                    f2.as_flat().nulls(),
-                );
+                let invalid = "Invalid variance partial state";
+                let missing = "Missing numeric partial state";
+                let ns = Int64Col::decode(cols.first(), invalid, missing)?;
+                let ms = PartialCol::<f64>::decode(cols.get(1), invalid, missing)?;
+                let ss = PartialCol::<f64>::decode(cols.get(2), invalid, missing)?;
                 for (g, r) in rows {
-                    if n.is_some_and(|b| !b.is_set(r))
-                        || m.is_some_and(|b| !b.is_set(r))
-                        || s.is_some_and(|b| !b.is_set(r))
-                    {
+                    let (Some(n), Some(m), Some(s)) = (ns.get(r), ms.get(r), ss.get(r)) else {
                         continue;
-                    }
-                    let count = non_negative_count(ns[r])?;
-                    merge_variance(
-                        &mut counts[g],
-                        &mut means[g],
-                        &mut m2s[g],
-                        count,
-                        ms[r],
-                        ss[r],
-                    );
+                    };
+                    let count = non_negative_count(n)?;
+                    merge_variance(&mut counts[g], &mut means[g], &mut m2s[g], count, m, s);
                 }
                 Ok(3)
             }
@@ -1051,33 +1009,19 @@ impl NumericAcc {
                 means,
                 m2s,
             } => {
-                let (f0, f1, f2, f3) = (flat(0)?, flat(1)?, flat(2)?, flat(3)?);
-                let (
-                    FlatVector::Int64 { values: ns, .. },
-                    FlatVector::Int64 { values: orgs, .. },
-                    FlatVector::Float64 { values: ms, .. },
-                    FlatVector::Float64 { values: ss, .. },
-                ) = (f0.as_flat(), f1.as_flat(), f2.as_flat(), f3.as_flat())
-                else {
-                    return Err(exn::Exn::new(ExecError::invalid_sql(
-                        "Invalid centered integer STDDEV partial state",
-                    )));
-                };
-                let (n_nulls, o_nulls, m_nulls, s_nulls) = (
-                    f0.as_flat().nulls(),
-                    f1.as_flat().nulls(),
-                    f2.as_flat().nulls(),
-                    f3.as_flat().nulls(),
-                );
+                let invalid = "Invalid centered integer STDDEV partial state";
+                let missing = "Missing numeric partial state";
+                let ns = Int64Col::decode(cols.first(), invalid, missing)?;
+                let orgs = Int64Col::decode(cols.get(1), invalid, missing)?;
+                let ms = PartialCol::<f64>::decode(cols.get(2), invalid, missing)?;
+                let ss = PartialCol::<f64>::decode(cols.get(3), invalid, missing)?;
                 for (g, r) in rows {
-                    if n_nulls.is_some_and(|b| !b.is_set(r))
-                        || o_nulls.is_some_and(|b| !b.is_set(r))
-                        || m_nulls.is_some_and(|b| !b.is_set(r))
-                        || s_nulls.is_some_and(|b| !b.is_set(r))
-                    {
+                    let (Some(n), Some(origin), Some(mean), Some(m2)) =
+                        (ns.get(r), orgs.get(r), ms.get(r), ss.get(r))
+                    else {
                         continue;
-                    }
-                    let count = non_negative_count(ns[r])?;
+                    };
+                    let count = non_negative_count(n)?;
                     merge_centered_i64(
                         &mut counts[g],
                         &mut origins[g],
@@ -1085,9 +1029,9 @@ impl NumericAcc {
                         &mut m2s[g],
                         CenteredVariance {
                             n: count,
-                            origin: orgs[r],
-                            mean: ms[r],
-                            m2: ss[r],
+                            origin,
+                            mean,
+                            m2,
                         },
                     );
                 }

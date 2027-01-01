@@ -14,13 +14,13 @@
 
 use std::sync::Arc;
 
+use goose_exec::test_utils::expr_compile;
 use goose_exec::test_utils::expr_compile::dag::Op;
 use goose_exec::test_utils::expr_compile::matchers::CompiledInSet;
 use goose_exec::test_utils::expr_compile::matchers::CompiledShortPrefix;
 use goose_exec::test_utils::expr_compile::prepare;
 use goose_exec::test_utils::expr_compile::prepare::prepare_scalar_expr;
 use goose_exec::test_utils::expr_compile::*;
-use goose_exec::test_utils::expr_eval;
 use goose_exec::test_utils::ext::CompiledProgramTestExt;
 use goose_exec::test_utils::ext::ExprCompilerTestExt;
 use goose_exec::test_utils::ext::MemoryPoolTestExt;
@@ -2311,7 +2311,7 @@ fn projections_and_filters_match_the_evaluator_with_and_without_hints() {
             let mask = input.selection.as_ref();
             let explicit = program.eval_with_active(&batch, mask).unwrap();
             for (i, expr) in exprs.iter().enumerate() {
-                let expected = expr_eval::eval_expr(expr, input).unwrap();
+                let expected = expr_compile::eval_expr(expr, input).unwrap();
                 let one = ExprCompiler::compile_one(expr, &batch.schema, hints).unwrap();
                 let result = one.eval_one(&batch, mask).unwrap();
                 for actual in [&outputs[i], &explicit[i], &result] {
@@ -2322,7 +2322,7 @@ fn projections_and_filters_match_the_evaluator_with_and_without_hints() {
             let filter = ExprCompiler::compile_filter(&exprs[1], &batch.schema, hints).unwrap();
             let actual = filter.eval_one(&batch, mask).unwrap();
             assert_eq!(actual.data_type(), filter.output_types()[0]);
-            let expected = expr_eval::eval_filter(&exprs[1], input).unwrap();
+            let expected = expr_compile::eval_filter(&exprs[1], input).unwrap();
             assert_eq!(filter.eval_filter(input).unwrap(), expected);
             assert_eq!(
                 filter.eval_filter_with_active(&batch, mask).unwrap(),
@@ -3095,7 +3095,11 @@ fn compiled_upper_preserves_dictionary_codes() {
     };
     assert_eq!(output.values.len(), 2);
     assert_eq!(output.indices.as_slice(), &[0, 1, 0, 1]);
-    assert_values(&result, &expr_eval::eval_expr(&expr, &batch).unwrap(), None);
+    assert_values(
+        &result,
+        &expr_compile::eval_expr(&expr, &batch).unwrap(),
+        None,
+    );
 }
 
 fn assert_values(a: &Vector, b: &Vector, mask: Option<&SelectivityVector>) {
@@ -3146,13 +3150,13 @@ fn differential(exprs: &[Expr], batch: &RowVector) -> CompiledProgram {
         let implicit = program.eval(&selected).unwrap();
         for (i, e) in checked.iter().enumerate() {
             assert_values(&out[i], &base_out[i], active);
-            let expected = expr_eval::eval_expr_with_active(e, batch, active).unwrap();
+            let expected = expr_compile::eval_expr_with_active(e, batch, active).unwrap();
             assert_values(&out[i], &expected, active);
             assert_values(&implicit[i], &expected, active);
             let one = &singles[i];
             assert_values(&one.eval_one(batch, active).unwrap(), &expected, active);
             if matches!(e.get_type(), DataType::Boolean | DataType::Null) {
-                let expected = expr_eval::eval_filter_with_active(e, batch, active).unwrap();
+                let expected = expr_compile::eval_filter_with_active(e, batch, active).unwrap();
                 let base_sel = goose_function::select_boolean(&base_out[i], true, active).unwrap();
                 assert_eq!(base_sel, expected, "{e}");
                 assert_eq!(
@@ -3730,7 +3734,7 @@ fn invalid_patterns_stay_lazy() {
             );
         }
         let checked = prepare_scalar_expr(&e, &batch.schema).unwrap();
-        let expected = expr_eval::eval_expr(&checked, &batch).unwrap_err().code;
+        let expected = expr_compile::eval_expr(&checked, &batch).unwrap_err().code;
         assert_eq!(p.eval_one(&batch, None).unwrap_err().code, expected);
         assert_eq!(p.eval_filter(&batch).unwrap_err().code, expected);
     }
@@ -3767,7 +3771,7 @@ fn decimal_adjustments_and_variant_paths() {
     let ok = p.eval_one(&batch, Some(&mask)).unwrap();
     assert_values(
         &ok,
-        &expr_eval::eval_expr_with_active(&checked, &batch, Some(&mask)).unwrap(),
+        &expr_compile::eval_expr_with_active(&checked, &batch, Some(&mask)).unwrap(),
         Some(&mask),
     );
     assert_eq!(
@@ -3775,7 +3779,7 @@ fn decimal_adjustments_and_variant_paths() {
         ErrorCode::Overflow
     );
     assert_eq!(
-        expr_eval::eval_expr(&checked, &batch).unwrap_err().code,
+        expr_compile::eval_expr(&checked, &batch).unwrap_err().code,
         ErrorCode::Overflow
     );
     let inner = scalar_fn(ScalarFunc::VariantGetField, vec![col("v"), lit("a")]);
@@ -4034,11 +4038,11 @@ fn error_catalog_compares_selected_and_excluded_failures() {
         let batch = oracle_input(4096, dict);
         for (e, pred, code) in &cases {
             let predicate = prepare_scalar_expr(pred, &batch.schema).unwrap();
-            let sel = expr_eval::eval_filter(&predicate, &batch).unwrap();
+            let sel = expr_compile::eval_filter(&predicate, &batch).unwrap();
             let checked = prepare_scalar_expr(e, &batch.schema).unwrap();
             let p = ExprCompiler::compile_one(e, &batch.schema, None).unwrap();
             assert_eq!(
-                expr_eval::eval_expr_with_active(&checked, &batch, Some(&sel))
+                expr_compile::eval_expr_with_active(&checked, &batch, Some(&sel))
                     .unwrap_err()
                     .code,
                 *code
@@ -4172,7 +4176,7 @@ fn nested_simple_case_preserves_projected_frame_filter_short_circuit() {
     };
     let prog = ExprCompiler::compile_one(&outer, &schema, None).unwrap();
     let actual = prog.eval_one(&batch, None).unwrap();
-    let expected = expr_eval::eval_expr(&outer, &batch).unwrap();
+    let expected = expr_compile::eval_expr(&outer, &batch).unwrap();
     assert_eq!(values(&actual), values(&expected));
     assert_eq!(
         values(&actual),
@@ -4497,7 +4501,7 @@ fn active_safe_leaf_compaction_respects_selectivity_and_boundaries() {
         )
         .unwrap();
         let actual = prog.eval_filter(&batch).unwrap();
-        let expected = expr_eval::eval_filter(&guarded, &batch).unwrap();
+        let expected = expr_compile::eval_filter(&guarded, &batch).unwrap();
         assert_eq!(
             actual.to_indices(),
             expected.to_indices(),

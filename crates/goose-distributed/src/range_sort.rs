@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use goose_exec::MemoryPool;
 use goose_exec::MemoryReservation;
-use goose_exec::expr_eval::eval_expr;
+use goose_exec::expr_compile::ExprCompiler;
 use goose_exec::operators::ordering::compare_vector_row_to_scalar;
 use goose_exec::operators::ordering::sql_cmp_f32;
 use goose_exec::operators::ordering::sql_cmp_f64;
@@ -204,7 +204,7 @@ impl SortKeySampler {
         }
         let mut cols = Vec::with_capacity(exprs.len());
         for se in exprs {
-            let col = eval_expr(&se.expr, batch).map_err(|e| (*e).clone())?;
+            let col = ExprCompiler::eval_expr(&se.expr, batch).map_err(|e| (*e).clone())?;
             cols.push(col);
         }
         'rows: for row in batch.active_indices() {
@@ -321,7 +321,7 @@ pub fn scatter_range_batch(
     check()?;
     let mut key_cols = Vec::with_capacity(spec.exprs.len());
     for se in &spec.exprs {
-        let col = eval_expr(&se.expr, &batch).map_err(|e| (*e).clone())?;
+        let col = ExprCompiler::eval_expr(&se.expr, &batch).map_err(|e| (*e).clone())?;
         key_cols.push(col);
     }
     let mut targets = Vec::with_capacity(active);

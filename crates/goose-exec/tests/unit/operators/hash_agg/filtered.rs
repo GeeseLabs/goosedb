@@ -16,8 +16,8 @@ mod tests {
     use std::sync::Arc;
 
     use goose_exec::expr_compile::ExprCompiler;
+    use goose_exec::test_utils::expr_compile::eval_expr;
     use goose_exec::test_utils::expr_compile::prepare::simple_predicate;
-    use goose_exec::test_utils::expr_eval::eval_expr;
     use goose_exec::test_utils::operators::hash_agg::HashAggMode;
     use goose_exec::test_utils::operators::hash_agg::filtered::*;
     use goose_exec::test_utils::operators::hash_agg::slot::AggSpec;
@@ -1136,7 +1136,7 @@ mod tests {
 mod mask_tests {
     use std::sync::Arc;
 
-    use goose_exec::test_utils::expr_eval::eval_expr;
+    use goose_exec::test_utils::expr_compile::eval_expr;
     use goose_exec::test_utils::operators::hash_agg::HashAggMode;
     use goose_exec::test_utils::operators::hash_agg::filtered::*;
     use goose_exec::test_utils::operators::hash_agg::slot::AggSpec;

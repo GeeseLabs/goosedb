@@ -358,7 +358,7 @@ impl PerfectAggState {
             self.gids_buf.clear();
             return Ok(());
         }
-        self.slot_to_gid.resize(self.spec.domain_size, u32::MAX);
+        self.slot_to_gid.resize(self.spec.domain_size, EMPTY_SLOT);
         self.slots_buf.resize(active_n, 0);
 
         for (col_idx, (col_spec, vec)) in self.spec.cols.iter().zip(key_vecs.iter()).enumerate() {
@@ -401,7 +401,7 @@ impl PerfectAggState {
         let new_hits = self
             .slots_buf
             .iter()
-            .filter(|&&slot| self.slot_to_gid[slot as usize] == u32::MAX)
+            .filter(|&&slot| self.slot_to_gid[slot as usize] == EMPTY_SLOT)
             .count()
             .min(remaining_cap);
         self.approx_memory_bytes()
@@ -419,7 +419,7 @@ impl PerfectAggState {
         self.gids_buf.reserve(active_n);
         for &slot in &self.slots_buf {
             let entry = &mut self.slot_to_gid[slot as usize];
-            if *entry == u32::MAX {
+            if *entry == EMPTY_SLOT {
                 let gid = self.present_slots.len() as u32;
                 *entry = gid;
                 self.present_slots.push(slot);
@@ -465,10 +465,10 @@ impl PerfectAggState {
         if !self.compatible_with(other) {
             return false;
         }
-        self.slot_to_gid.resize(self.spec.domain_size, u32::MAX);
+        self.slot_to_gid.resize(self.spec.domain_size, EMPTY_SLOT);
         for (src_gid, &slot) in other.present_slots.iter().enumerate() {
             let entry = &mut self.slot_to_gid[slot as usize];
-            let dst_gid = if *entry == u32::MAX {
+            let dst_gid = if *entry == EMPTY_SLOT {
                 let gid = self.present_slots.len() as u32;
                 *entry = gid;
                 self.present_slots.push(slot);
@@ -631,6 +631,45 @@ impl PerfectAggState {
     }
 }
 
+#[inline(always)]
+fn accumulate_slots(
+    active_indices: &[usize],
+    num_rows: usize,
+    nulls: Option<&goose_vector::Bitmap>,
+    null_add: u32,
+    out_slots: &mut [u32],
+    mut digit_add: impl FnMut(usize) -> Result<u32, OutOfRange>,
+) -> Result<(), OutOfRange> {
+    if active_indices.is_empty() {
+        if let Some(bm) = nulls {
+            for (r, out) in out_slots.iter_mut().enumerate().take(num_rows) {
+                *out += if !bm.is_set(r) {
+                    null_add
+                } else {
+                    digit_add(r)?
+                };
+            }
+        } else {
+            for (r, out) in out_slots.iter_mut().enumerate().take(num_rows) {
+                *out += digit_add(r)?;
+            }
+        }
+    } else if let Some(bm) = nulls {
+        for (&r, out) in active_indices.iter().zip(out_slots.iter_mut()) {
+            *out += if !bm.is_set(r) {
+                null_add
+            } else {
+                digit_add(r)?
+            };
+        }
+    } else {
+        for (&r, out) in active_indices.iter().zip(out_slots.iter_mut()) {
+            *out += digit_add(r)?;
+        }
+    }
+    Ok(())
+}
+
 fn accumulate_int_col(
     vec: &Vector,
     min: i128,
@@ -673,91 +712,27 @@ fn accumulate_int_col(
     let nulls = flat.nulls();
     let null_add = span.wrapping_mul(stride);
 
-    macro_rules! scan_int_slice {
-        ($slice:expr) => {{
-            let slice = $slice;
-            if active_indices.is_empty() {
-                if let Some(bm) = nulls {
-                    for (r, out) in out_slots.iter_mut().enumerate().take(num_rows) {
-                        if !bm.is_set(r) {
-                            *out += null_add;
-                        } else {
-                            let d = i128::from(slice[r]).checked_sub(min).ok_or(OutOfRange)?;
-                            if d < 0 || d >= span_i128 {
-                                return Err(OutOfRange);
-                            }
-                            *out += (d as u32) * stride;
-                        }
-                    }
-                } else {
-                    for (r, out) in out_slots.iter_mut().enumerate().take(num_rows) {
-                        let d = i128::from(slice[r]).checked_sub(min).ok_or(OutOfRange)?;
-                        if d < 0 || d >= span_i128 {
-                            return Err(OutOfRange);
-                        }
-                        *out += (d as u32) * stride;
-                    }
+    goose_vector::for_each_ord_int_flat!(
+        flat,
+        |values, _| {
+            let slice = values.as_slice();
+            accumulate_slots(active_indices, num_rows, nulls, null_add, out_slots, |r| {
+                let d = i128::from(slice[r]).checked_sub(min).ok_or(OutOfRange)?;
+                if d < 0 || d >= span_i128 {
+                    return Err(OutOfRange);
                 }
-            } else if let Some(bm) = nulls {
-                for (&r, out) in active_indices.iter().zip(out_slots.iter_mut()) {
-                    if !bm.is_set(r) {
-                        *out += null_add;
-                    } else {
-                        let d = i128::from(slice[r]).checked_sub(min).ok_or(OutOfRange)?;
-                        if d < 0 || d >= span_i128 {
-                            return Err(OutOfRange);
-                        }
-                        *out += (d as u32) * stride;
-                    }
-                }
-            } else {
-                for (&r, out) in active_indices.iter().zip(out_slots.iter_mut()) {
-                    let d = i128::from(slice[r]).checked_sub(min).ok_or(OutOfRange)?;
-                    if d < 0 || d >= span_i128 {
-                        return Err(OutOfRange);
-                    }
-                    *out += (d as u32) * stride;
-                }
+                Ok((d as u32) * stride)
+            })
+        },
+        match flat {
+            FlatVector::Boolean { values, .. } => {
+                accumulate_slots(active_indices, num_rows, nulls, null_add, out_slots, |r| {
+                    Ok(u32::from(values.is_set(r)) * stride)
+                })
             }
-            Ok(())
-        }};
-    }
-
-    match flat {
-        FlatVector::Boolean { values, .. } => {
-            if active_indices.is_empty() {
-                for (r, out) in out_slots.iter_mut().enumerate().take(num_rows) {
-                    if nulls.is_some_and(|bm| !bm.is_set(r)) {
-                        *out += null_add;
-                    } else {
-                        *out += u32::from(values.is_set(r)) * stride;
-                    }
-                }
-            } else {
-                for (&r, out) in active_indices.iter().zip(out_slots.iter_mut()) {
-                    if nulls.is_some_and(|bm| !bm.is_set(r)) {
-                        *out += null_add;
-                    } else {
-                        *out += u32::from(values.is_set(r)) * stride;
-                    }
-                }
-            }
-            Ok(())
+            _ => Err(OutOfRange),
         }
-        FlatVector::Int8 { values, .. } => scan_int_slice!(values.as_slice()),
-        FlatVector::Int16 { values, .. } => scan_int_slice!(values.as_slice()),
-        FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
-            scan_int_slice!(values.as_slice())
-        }
-        FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
-            scan_int_slice!(values.as_slice())
-        }
-        FlatVector::UInt8 { values, .. } => scan_int_slice!(values.as_slice()),
-        FlatVector::UInt16 { values, .. } => scan_int_slice!(values.as_slice()),
-        FlatVector::UInt32 { values, .. } => scan_int_slice!(values.as_slice()),
-        FlatVector::UInt64 { values, .. } => scan_int_slice!(values.as_slice()),
-        _ => Err(OutOfRange),
-    }
+    )
 }
 
 /// Verifies that every entry in a dictionary's value table has a distinct canonical SQL key so
@@ -835,17 +810,11 @@ fn dict_values_strictly_unique(values: &FlatVector) -> bool {
 }
 
 fn scalar_to_i128(v: &ScalarValue) -> Option<i128> {
-    match *v {
-        ScalarValue::Int8(x) => Some(i128::from(x)),
-        ScalarValue::Int16(x) => Some(i128::from(x)),
-        ScalarValue::Int32(x) | ScalarValue::Date32(x) => Some(i128::from(x)),
-        ScalarValue::Int64(x) | ScalarValue::TimestampMicros(x) => Some(i128::from(x)),
-        ScalarValue::UInt8(x) => Some(i128::from(x)),
-        ScalarValue::UInt16(x) => Some(i128::from(x)),
-        ScalarValue::UInt32(x) => Some(i128::from(x)),
-        ScalarValue::UInt64(x) => Some(i128::from(x)),
+    v.as_integer().or(match *v {
+        ScalarValue::Date32(x) => Some(i128::from(x)),
+        ScalarValue::TimestampMicros(x) => Some(i128::from(x)),
         _ => None,
-    }
+    })
 }
 
 fn accumulate_dict_col(
@@ -874,51 +843,20 @@ fn accumulate_dict_col(
         return Err(OutOfRange);
     }
     let codes = d.indices.as_slice();
-    let nulls = d.nulls.as_ref();
-    if active_indices.is_empty() {
-        if let Some(bm) = nulls {
-            for (r, out) in out_slots.iter_mut().enumerate().take(num_rows) {
-                if !bm.is_set(r) {
-                    *out += null_add;
-                } else {
-                    let c = codes[r];
-                    if c >= dict_len {
-                        return Err(OutOfRange);
-                    }
-                    *out += c * stride;
-                }
-            }
-        } else {
-            for (r, out) in out_slots.iter_mut().enumerate().take(num_rows) {
-                let c = codes[r];
-                if c >= dict_len {
-                    return Err(OutOfRange);
-                }
-                *out += c * stride;
-            }
-        }
-    } else if let Some(bm) = nulls {
-        for (&r, out) in active_indices.iter().zip(out_slots.iter_mut()) {
-            if !bm.is_set(r) {
-                *out += null_add;
-            } else {
-                let c = codes[r];
-                if c >= dict_len {
-                    return Err(OutOfRange);
-                }
-                *out += c * stride;
-            }
-        }
-    } else {
-        for (&r, out) in active_indices.iter().zip(out_slots.iter_mut()) {
+    accumulate_slots(
+        active_indices,
+        num_rows,
+        d.nulls.as_ref(),
+        null_add,
+        out_slots,
+        |r| {
             let c = codes[r];
             if c >= dict_len {
                 return Err(OutOfRange);
             }
-            *out += c * stride;
-        }
-    }
-    Ok(())
+            Ok(c * stride)
+        },
+    )
 }
 
 fn decode_int_range_col(

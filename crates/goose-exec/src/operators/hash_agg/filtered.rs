@@ -14,25 +14,29 @@
 
 //! Keep source row numbers through group lookup. A filtered argument can then
 //! update ordinary typed accumulators without scattering CASE results into a vector.
-use goose_ir::BinaryOp;
-use goose_ir::ColumnId;
+
+mod helpers;
+mod specializations;
+
 use goose_ir::hash::TableMap;
 use goose_vector::SelectivityVector;
-use goose_vector::concrete::Int8Type;
-use goose_vector::concrete::Int16Type;
-use goose_vector::concrete::Int32Type;
 
+pub(crate) use self::helpers::adjusted_decimal_product;
+use self::helpers::filter_with;
+pub(crate) use self::helpers::same_fixed_point_operand;
+pub use self::specializations::ShiftedSum;
+pub use self::specializations::decimal_pairs;
+#[cfg(feature = "test-utils")]
+pub use self::specializations::reduce_bools;
+pub use self::specializations::update_decimal_pairs;
+pub(crate) use self::specializations::update_global_value;
 use crate::error::ExecError;
 use crate::expr_compile::CompiledProgram;
 use crate::expr_compile::ExprCompiler;
-use crate::expr_eval::eval_on_rows;
-use crate::expr_eval::filter_with;
-use crate::expr_eval::simple_predicate;
+use crate::expr_compile::simple_predicate;
 use crate::operators::hash_agg::AggFunc;
 use crate::operators::hash_agg::AggSpec;
 use crate::operators::hash_agg::Arc;
-use crate::operators::hash_agg::Bitmap;
-use crate::operators::hash_agg::ColumnarAccs;
 use crate::operators::hash_agg::DataType;
 use crate::operators::hash_agg::Expr;
 use crate::operators::hash_agg::FlatVector;
@@ -68,10 +72,6 @@ pub use crate::operators::hash_agg::arg_extrema::update;
 pub use crate::operators::hash_agg::arg_extrema::update_with;
 #[cfg(feature = "test-utils")]
 pub use crate::operators::hash_agg::arg_extrema::with_order_keys;
-use crate::operators::hash_agg::eval_expr;
-use crate::operators::hash_agg::extended;
-use crate::operators::hash_agg::numeric::wide_decimal::DecimalGroupCounts;
-use crate::operators::hash_agg::slot::TypedAccCol;
 
 pub enum Argument {
     GlobalSum(Option<i128>),
@@ -271,6 +271,23 @@ pub(crate) fn strict_selection(
     strict_selection_with_active(expr, batch, batch.selection.as_ref())
 }
 
+fn scatter_boolean_selection(
+    value: &Vector,
+    num_rows: usize,
+    rows: Option<&[u32]>,
+) -> SelectivityVector {
+    let hits = goose_function::select_boolean(value, true, None)
+        .unwrap_or_else(|_| SelectivityVector::empty(value.len()));
+    let Some(rows) = rows else {
+        return hits;
+    };
+    let mut out = MutableBitmap::new_all_unset(num_rows);
+    for hit in hits.iter_selected() {
+        out.set(rows[hit] as usize);
+    }
+    SelectivityVector::from_bitmap(out.freeze())
+}
+
 fn strict_selection_with_active(
     expr: &Expr,
     batch: &RowVector,
@@ -280,27 +297,17 @@ fn strict_selection_with_active(
     if selected.is_some_and(SelectivityVector::is_empty_selection) {
         return Ok(SelectivityVector::empty(batch.num_rows));
     }
-    let rows: Vec<_> = selected
-        .into_iter()
-        .flat_map(|s| s.iter_selected().map(|r| r as u32))
-        .collect();
-    let value = if selected.is_some() {
-        eval_on_rows(expr, batch, &rows)?
-    } else {
-        eval_expr(expr, batch)?
-    };
-    let FlatVector::Boolean { values, nulls, .. } = value.to_flat() else {
-        return Ok(SelectivityVector::empty(batch.num_rows));
-    };
-    let hits = nulls.map_or_else(|| values.clone(), |valid| valid.bitwise_and(&values));
-    if selected.is_none() {
-        return Ok(SelectivityVector::from_bitmap(hits));
+    if let Some(sel) = selected {
+        let rows: Vec<u32> = sel.iter_selected().map(|r| r as u32).collect();
+        let value = ExprCompiler::eval_on_rows(expr, batch, &rows)?;
+        return Ok(scatter_boolean_selection(
+            &value,
+            batch.num_rows,
+            Some(&rows),
+        ));
     }
-    let mut mask = MutableBitmap::new_all_unset(batch.num_rows);
-    for i in hits.iter_set_bits() {
-        mask.set(rows[i] as usize);
-    }
-    Ok(SelectivityVector::from_bitmap(mask.freeze()))
+    let value = ExprCompiler::eval_expr(expr, batch)?;
+    Ok(scatter_boolean_selection(&value, batch.num_rows, None))
 }
 
 fn compact_value(
@@ -310,7 +317,7 @@ fn compact_value(
     target: &DataType,
 ) -> exn::Result<Value, ExecError> {
     let indices: Vec<_> = selected.iter_selected().map(|r| r as u32).collect();
-    let mut vector = eval_on_rows(expr, batch, &indices)?;
+    let mut vector = ExprCompiler::eval_on_rows(expr, batch, &indices)?;
     if vector.data_type() != *target {
         vector = goose_function::cast_vector(&vector, target).map_err(ExecError::from_vector)?;
     }
@@ -464,31 +471,20 @@ fn eval_compiled_strict_selection(
     if selected.is_some_and(SelectivityVector::is_empty_selection) {
         return Some(Ok(SelectivityVector::empty(batch.num_rows)));
     }
-    let rows: Vec<u32> = selected
-        .into_iter()
-        .flat_map(|s| s.iter_selected().map(|r| r as u32))
-        .collect();
-    let value = if selected.is_some() {
-        match program.try_eval_one_on_rows_trusted(batch, &rows)? {
-            Ok(v) => v,
-            Err(err) => return Some(Err(err)),
-        }
-    } else {
-        match program.try_eval_one_trusted(batch, None)? {
-            Ok(v) => v,
-            Err(err) => return Some(Err(err)),
-        }
-    };
-    let hits = goose_function::select_boolean(&value, true, None)
-        .unwrap_or_else(|_| SelectivityVector::empty(value.len()));
-    if selected.is_some() {
-        let mut out = MutableBitmap::new_all_unset(batch.num_rows);
-        for hit in hits.iter_selected() {
-            out.set(rows[hit] as usize);
-        }
-        Some(Ok(SelectivityVector::from_bitmap(out.freeze())))
-    } else {
-        Some(Ok(hits))
+    if let Some(sel) = selected {
+        let rows: Vec<u32> = sel.iter_selected().map(|r| r as u32).collect();
+        return match program.try_eval_one_on_rows_trusted(batch, &rows)? {
+            Ok(v) => Some(Ok(scatter_boolean_selection(
+                &v,
+                batch.num_rows,
+                Some(&rows),
+            ))),
+            Err(err) => Some(Err(err)),
+        };
+    }
+    match program.try_eval_one_trusted(batch, None)? {
+        Ok(v) => Some(Ok(scatter_boolean_selection(&v, batch.num_rows, None))),
+        Err(err) => Some(Err(err)),
     }
 }
 
@@ -611,7 +607,7 @@ fn eval_cached_arg<'a>(
     earlier: &[Argument],
 ) -> exn::Result<Vector, ExecError> {
     if !e.is_deterministic_scalar() {
-        return crate::expr_eval::eval_expr_with_active(e, batch, active);
+        return ExprCompiler::eval_expr_with_active(e, batch, active);
     }
     if let Some((_, value)) = cache.iter().find(|(key, _)| same_physical_expr(key, e)) {
         return Ok(value.clone());
@@ -624,18 +620,18 @@ fn eval_cached_arg<'a>(
     if !same_mask
         && (!e.is_infallible() || !crate::expr_compile::expr_decimal_inputs_in_contract(e, batch))
     {
-        return crate::expr_eval::eval_expr_with_active(e, batch, active);
+        return ExprCompiler::eval_expr_with_active(e, batch, active);
     }
     if matches!(e, Expr::BinaryExpr { .. }) {
         for (spec, arg) in specs.iter().zip(earlier) {
             if let (Some(previous), Argument::Ordinary(Some(v))) = (&spec.arg_expr, arg)
-                && crate::expr_eval::same_fixed_point_operand(previous, e)
+                && same_fixed_point_operand(previous, e)
             {
                 return Ok(v.clone());
             }
         }
     }
-    let value = crate::expr_eval::eval_expr_with_active(e, batch, batch.selection.as_ref())?;
+    let value = ExprCompiler::eval_expr_with_active(e, batch, batch.selection.as_ref())?;
     let value = if matches!(&value, Vector::Dictionary(_)) {
         Vector::Flat(value.to_flat())
     } else {
@@ -705,7 +701,7 @@ impl PreparedArguments {
                 // operand identity before reusing the candidate found by the hash table.
                 let previous = |child: &Expr| {
                     let (prior, index) = completed.get_key_value(child)?;
-                    crate::expr_eval::same_fixed_point_operand(prior, child).then_some(*index)
+                    same_fixed_point_operand(prior, child).then_some(*index)
                 };
                 let (left, right) = (previous(left), previous(right));
                 if index + 1 < specs.len() {
@@ -920,7 +916,7 @@ fn arguments_with_programs<'a>(
                 (Some(Expr::Literal(v)), _) => Ok(Value::Literal(v.clone())),
                 (Some(expr), Some(mask)) => compact_value(expr, batch, mask, dt),
                 (Some(expr), None) => {
-                    crate::expr_eval::eval_expr_with_active(expr, batch, batch.selection.as_ref())
+                    ExprCompiler::eval_expr_with_active(expr, batch, batch.selection.as_ref())
                         .map(Value::Column)
                 }
             };
@@ -1019,7 +1015,7 @@ fn arguments_with_programs<'a>(
         if let Some(expr @ Expr::BinaryExpr { .. }) = &spec.arg_expr
             && let Some((_, value)) = cache
                 .iter()
-                .find(|(key, _)| crate::expr_eval::same_fixed_point_operand(key, expr))
+                .find(|(key, _)| same_fixed_point_operand(key, expr))
         {
             return Ok(Argument::Ordinary(Some(value.clone())));
         }
@@ -1053,7 +1049,7 @@ fn arguments_with_programs<'a>(
                         Argument::Ordinary(Some(v)) => Some(v),
                         _ => None,
                     };
-                    if let Some(v) = crate::expr_eval::adjusted_decimal_product(
+                    if let Some(v) = adjusted_decimal_product(
                         [l, r],
                         [previous(*left), previous(*right)],
                         data_type,
@@ -1064,7 +1060,7 @@ fn arguments_with_programs<'a>(
                     }
                 }
                 let load = |index: Option<usize>, expr: &Expr| match index {
-                    None => eval_expr(expr, batch),
+                    None => ExprCompiler::eval_expr(expr, batch),
                     Some(index) => match &earlier[index] {
                         Argument::Ordinary(Some(v)) => Ok(v.clone()),
                         _ => unreachable!("shared unfiltered arithmetic argument"),
@@ -1107,7 +1103,7 @@ fn arguments_with_programs<'a>(
         Ok(Argument::Ordinary(
             spec.arg_expr
                 .as_ref()
-                .map(|e| eval_expr(e, batch))
+                .map(|e| ExprCompiler::eval_expr(e, batch))
                 .transpose()?,
         ))
     };
@@ -1116,147 +1112,6 @@ fn arguments_with_programs<'a>(
         arguments.push(build(index, spec, &arguments)?);
     }
     Ok(arguments)
-}
-
-/// Candidates only. The vectors must still be identical when both arguments have
-/// been evaluated on this batch, including after spill rebinding.
-pub fn decimal_pairs(specs: &[AggSpec]) -> Vec<(usize, usize)> {
-    if !specs.iter().any(|s| s.func == AggFunc::Avg)
-        || !specs.iter().any(|s| s.func == AggFunc::Sum)
-    {
-        return Vec::new();
-    }
-    let mut pending = TableMap::<&Expr, usize>::default();
-    let mut pairs = Vec::new();
-    for (i, spec) in specs.iter().enumerate() {
-        if !matches!(spec.func, AggFunc::Sum | AggFunc::Avg)
-            || !spec.input_type.is_narrow_decimal()
-            || spec.distinct
-            || spec.filter_expr.is_some()
-            || !spec.order_by.is_empty()
-        {
-            continue;
-        }
-        let Some(column @ Expr::Column { .. }) = &spec.arg_expr else {
-            continue;
-        };
-        if let Some(j) = pending
-            .get(column)
-            .copied()
-            .filter(|&j| specs[j].func != spec.func && specs[j].input_type == spec.input_type)
-        {
-            pending.remove(column);
-            pairs.push(if spec.func == AggFunc::Sum {
-                (i, j)
-            } else {
-                (j, i)
-            });
-        } else {
-            pending.insert(column, i);
-        }
-    }
-    pairs
-}
-
-pub fn update_decimal_pairs(
-    accs: &mut ColumnarAccs,
-    gids: &[u32],
-    rows: &[usize],
-    args: &[Argument],
-) -> (Vec<bool>, Option<DecimalGroupCounts>) {
-    let mut handled = Vec::new();
-    let mut group_counts = None;
-    for &(sum, avg) in &accs.decimal_pairs {
-        let (Argument::Ordinary(Some(a)), Argument::Ordinary(Some(b))) = (&args[sum], &args[avg])
-        else {
-            continue;
-        };
-        let a_id = a.storage_identity();
-        if a_id.is_none() || a_id != b.storage_identity() {
-            continue;
-        }
-        let Vector::Flat(flat) = a else {
-            continue;
-        };
-        let Ok([TypedAccCol::Numeric(sum_col), TypedAccCol::Numeric(avg_col)]) =
-            accs.cols.get_disjoint_mut([sum, avg])
-        else {
-            continue;
-        };
-        if let Some(counts) = sum_col.update_decimal_pair(avg_col, flat, gids, rows) {
-            // With no NULLs, this argument counted every selected group ID.
-            if group_counts.is_none() && flat.nulls().is_none() {
-                group_counts = Some(counts);
-            }
-            if handled.is_empty() {
-                handled.resize(args.len(), false);
-            }
-            handled[sum] = true;
-            handled[avg] = true;
-        }
-    }
-    (handled, group_counts)
-}
-
-// Argument evaluation has completed, including any errors in later rows.
-// With no grouping keys a decisive value applies to all remaining input.
-pub(crate) fn update_global_value(
-    state: &mut extended::ExtendedAgg,
-    func: AggFunc,
-    value: &Value,
-    selected: Option<&SelectivityVector>,
-    n: usize,
-    rows: &[usize],
-) {
-    if state.is_decided() {
-        return;
-    }
-    if rows.is_empty()
-        && selected.is_none()
-        && func != AggFunc::AnyValue
-        && let Value::Column(column) = value
-        && let Vector::Flat(FlatVector::Boolean { values, nulls }) = column
-        && values.len() == n
-    {
-        if let Some(result) = reduce_bools(values, nulls.as_ref(), func == AggFunc::BoolAnd) {
-            state.add(&ScalarValue::Boolean(result), None);
-        }
-        return;
-    }
-    for i in 0..n {
-        let row = if rows.is_empty() { i } else { rows[i] };
-        if selected.is_none_or(|mask| mask.is_selected(row)) {
-            state.add(&value.scalar_at(row), None);
-            if state.is_decided() {
-                break;
-            }
-        }
-    }
-}
-
-/// Reduce a whole boolean column without materializing a scalar per row.
-/// A word with no valid lanes contributes nothing, including at the tail.
-pub fn reduce_bools(values: &Bitmap, nulls: Option<&Bitmap>, and: bool) -> Option<bool> {
-    let Some(valid) = nulls else {
-        return (!values.is_empty()).then(|| {
-            if and {
-                values.all_set()
-            } else {
-                values.any_set()
-            }
-        });
-    };
-    let mut seen = false;
-    for word in 0..valid.num_words() {
-        let mask = valid.get_word(word);
-        seen |= mask != 0;
-        let bits = values.get_word(word);
-        let decisive = if and { !bits } else { bits };
-        if decisive & mask != 0 {
-            return Some(!and);
-        }
-    }
-    seen.then_some(and)
 }
 
 /// Work done by ARG_MIN / ARG_MAX updates on the current thread. Tests read
@@ -1303,113 +1158,5 @@ pub mod arg_stats {
 
     pub fn take() -> ArgStats {
         STATS.with(Cell::take)
-    }
-}
-
-/// Reduces `SUM(x ± constant)` from a single batch sum and non-NULL count when the declared
-/// source integer range proves every shifted row value fits in `i64`.
-#[derive(Clone)]
-pub struct ShiftedSum {
-    id: ColumnId,
-    qualifier: Option<String>,
-    name: String,
-    source_type: DataType,
-    offset: i64,
-}
-
-impl ShiftedSum {
-    pub fn compile(spec: &AggSpec) -> Option<Self> {
-        if !spec.has_signed_sum_state() || !spec.order_by.is_empty() || spec.filter_expr.is_some() {
-            return None;
-        }
-        let Expr::BinaryExpr {
-            left,
-            op,
-            right,
-            data_type: DataType::Int64,
-        } = spec.arg_expr.as_ref()?
-        else {
-            return None;
-        };
-        let (column, offset) = match (left.as_ref(), op, right.as_ref()) {
-            (x, BinaryOp::Add, Expr::Literal(ScalarValue::Int64(c)))
-            | (Expr::Literal(ScalarValue::Int64(c)), BinaryOp::Add, x) => (x, *c),
-            (x, BinaryOp::Sub, Expr::Literal(ScalarValue::Int64(c))) => (x, c.checked_neg()?),
-            _ => return None,
-        };
-        let Expr::Cast {
-            expr,
-            data_type: DataType::Int64,
-        } = column
-        else {
-            return None;
-        };
-        let Expr::Column {
-            id,
-            qualifier,
-            name,
-            data_type,
-        } = expr.as_ref()
-        else {
-            return None;
-        };
-        let (lo, hi) = match data_type {
-            DataType::Int8 => (i64::from(i8::MIN), i64::from(i8::MAX)),
-            DataType::Int16 => (i64::from(i16::MIN), i64::from(i16::MAX)),
-            DataType::Int32 => (i64::from(i32::MIN), i64::from(i32::MAX)),
-            _ => return None,
-        };
-        lo.checked_add(offset)?;
-        hi.checked_add(offset)?;
-        Some(Self {
-            id: *id,
-            qualifier: qualifier.clone(),
-            name: name.clone(),
-            source_type: data_type.clone(),
-            offset,
-        })
-    }
-
-    // None requests ordinary expression evaluation if the physical binding changed.
-    // Some(None) is a SQL NULL subtotal.
-    pub fn evaluate(
-        &self,
-        batch: &RowVector,
-        cache: &mut TableMap<usize, (i128, usize)>,
-    ) -> Option<Option<i128>> {
-        let index = batch
-            .schema
-            .resolve_column(self.id, self.qualifier.as_deref(), &self.name)?;
-        let column = &batch.columns[index];
-        if column.data_type() != self.source_type {
-            return None;
-        }
-        let (sum, count) = *cache.entry(index).or_insert_with(|| {
-            macro_rules! reduce {
-                ($ty:ty) => {{
-                    let input = column.view::<$ty>().expect("checked signed source type");
-                    let mut sum = 0i128;
-                    let mut count = 0usize;
-                    let mut add = |row| {
-                        if let Some(v) = input.get(row) {
-                            sum += i128::from(v.0);
-                            count += 1;
-                        }
-                    };
-                    match &batch.selection {
-                        Some(mask) if !mask.is_all_selected() => mask.iter_selected().for_each(add),
-                        _ => (0..batch.num_rows).for_each(&mut add),
-                    }
-                    (sum, count)
-                }};
-            }
-            match self.source_type {
-                DataType::Int8 => reduce!(Int8Type),
-                DataType::Int16 => reduce!(Int16Type),
-                DataType::Int32 => reduce!(Int32Type),
-                _ => unreachable!("proven signed source type"),
-            }
-        });
-        Some((count != 0).then(|| sum + i128::from(self.offset) * count as i128))
     }
 }

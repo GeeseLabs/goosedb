@@ -28,7 +28,6 @@ pub mod config;
 pub mod engine;
 pub mod error;
 pub mod expr_compile;
-pub mod expr_eval;
 pub mod filter_sample;
 pub mod global;
 pub mod memory_pool;

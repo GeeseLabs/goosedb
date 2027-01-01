@@ -31,7 +31,7 @@ use crate::engine::ProfileStart;
 use crate::engine::execute_node_stream;
 use crate::engine::execute_uncorrelated_single_build;
 use crate::error::ExecError;
-use crate::expr_eval::KeyPrograms;
+use crate::expr_compile::KeyPrograms;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;

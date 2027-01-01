@@ -97,6 +97,7 @@ pub mod config {
 }
 
 pub mod expr_compile {
+    pub use crate::expr_compile::cache::*;
     pub use crate::expr_compile::*;
     use crate::test_utils::*;
 
@@ -108,6 +109,36 @@ pub mod expr_compile {
     }
     pub mod prepare {
         pub use crate::expr_compile::prepare::*;
+    }
+
+    pub fn eval_expr(
+        expr: &goose_ir::Expr,
+        batch: &goose_vector::RowVector,
+    ) -> exn::Result<goose_vector::Vector, crate::ExecError> {
+        crate::expr_compile::ExprCompiler::eval_expr(expr, batch)
+    }
+
+    pub fn eval_expr_with_active(
+        expr: &goose_ir::Expr,
+        batch: &goose_vector::RowVector,
+        active: Option<&goose_vector::SelectivityVector>,
+    ) -> exn::Result<goose_vector::Vector, crate::ExecError> {
+        crate::expr_compile::ExprCompiler::eval_expr_with_active(expr, batch, active)
+    }
+
+    pub fn eval_filter(
+        expr: &goose_ir::Expr,
+        batch: &goose_vector::RowVector,
+    ) -> exn::Result<goose_vector::SelectivityVector, crate::ExecError> {
+        crate::expr_compile::ExprCompiler::eval_filter(expr, batch)
+    }
+
+    pub fn eval_filter_with_active(
+        expr: &goose_ir::Expr,
+        batch: &goose_vector::RowVector,
+        active: Option<&goose_vector::SelectivityVector>,
+    ) -> exn::Result<goose_vector::SelectivityVector, crate::ExecError> {
+        crate::expr_compile::ExprCompiler::eval_filter_with_active(expr, batch, active)
     }
 
     pub trait ExprCompilerTestExt {
@@ -162,48 +193,6 @@ pub mod expr_compile {
         fn block_ref(&self) -> &Arc<crate::expr_compile::dag::DagBlock> {
             self.block_ref()
         }
-    }
-}
-
-pub mod expr_eval {
-    pub use crate::expr_eval::cache::*;
-    pub use crate::expr_eval::*;
-
-    pub fn eval_expr_with_active(
-        expr: &goose_ir::Expr,
-        batch: &goose_vector::RowVector,
-        active: Option<&goose_vector::SelectivityVector>,
-    ) -> exn::Result<goose_vector::Vector, crate::ExecError> {
-        crate::expr_eval::eval_expr_with_active(expr, batch, active)
-    }
-
-    pub fn eval_filter(
-        expr: &goose_ir::Expr,
-        batch: &goose_vector::RowVector,
-    ) -> exn::Result<goose_vector::SelectivityVector, crate::ExecError> {
-        crate::expr_eval::eval_filter(expr, batch)
-    }
-
-    pub fn eval_filter_with_active(
-        expr: &goose_ir::Expr,
-        batch: &goose_vector::RowVector,
-        active: Option<&goose_vector::SelectivityVector>,
-    ) -> exn::Result<goose_vector::SelectivityVector, crate::ExecError> {
-        crate::expr_eval::eval_filter_with_active(expr, batch, active)
-    }
-
-    pub fn same_fixed_point_operand(left: &goose_ir::Expr, right: &goose_ir::Expr) -> bool {
-        crate::expr_eval::same_fixed_point_operand(left, right)
-    }
-
-    pub fn adjusted_decimal_product(
-        operands: [&goose_ir::Expr; 2],
-        previous: [Option<&goose_vector::Vector>; 2],
-        output: &goose_ir::DataType,
-        batch: &goose_vector::RowVector,
-        active: Option<&goose_vector::SelectivityVector>,
-    ) -> Option<goose_vector::Vector> {
-        crate::expr_eval::adjusted_decimal_product(operands, previous, output, batch, active)
     }
 }
 
@@ -569,7 +558,7 @@ pub mod operators {
         pub use crate::operators::distinct::*;
     }
     pub mod exchange {
-        pub use crate::expr_eval::cache::*;
+        pub use crate::expr_compile::cache::*;
         pub use crate::operators::exchange::*;
 
         pub fn partition_batch(
@@ -627,6 +616,22 @@ pub mod operators {
         }
         pub mod filtered {
             pub use crate::operators::hash_agg::filtered::*;
+
+            pub fn same_fixed_point_operand(left: &goose_ir::Expr, right: &goose_ir::Expr) -> bool {
+                crate::operators::hash_agg::filtered::same_fixed_point_operand(left, right)
+            }
+
+            pub fn adjusted_decimal_product(
+                operands: [&goose_ir::Expr; 2],
+                previous: [Option<&goose_vector::Vector>; 2],
+                output: &goose_ir::DataType,
+                batch: &goose_vector::RowVector,
+                active: Option<&goose_vector::SelectivityVector>,
+            ) -> Option<goose_vector::Vector> {
+                crate::operators::hash_agg::filtered::adjusted_decimal_product(
+                    operands, previous, output, batch, active,
+                )
+            }
         }
         pub mod index_budget {
             pub use crate::operators::hash_agg::index_budget::*;
@@ -726,10 +731,6 @@ pub mod operators {
             cmp: impl Fn(&T, &T) -> std::cmp::Ordering + Sync,
         ) {
             crate::operators::ordering::sort_row_indices(rows, drivers, cmp);
-        }
-
-        pub fn encode_f64_ord(v: f64) -> u64 {
-            crate::operators::ordering::encode_f64_ord(v)
         }
 
         pub fn compare_scalars_with_sort(

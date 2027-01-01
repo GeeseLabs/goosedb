@@ -408,9 +408,9 @@ fn compound_window_keys_and_filters_preserve_bounded_error_order() {
 
 #[test]
 fn computed_window_masks_division_before_ordered_sum() {
-    use goose_exec::test_utils::expr_eval::eval_expr;
-    use goose_exec::test_utils::expr_eval::eval_expr_with_active;
-    use goose_exec::test_utils::expr_eval::eval_filter;
+    use goose_exec::test_utils::expr_compile::eval_expr;
+    use goose_exec::test_utils::expr_compile::eval_expr_with_active;
+    use goose_exec::test_utils::expr_compile::eval_filter;
     use goose_ir::BinaryOp;
     use goose_ir::binary;
     use goose_ir::lit;

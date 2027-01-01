@@ -23,7 +23,6 @@ use goose_vector::RowVector;
 use crate::error::ExecError;
 use crate::expr_compile::CompiledProgram;
 use crate::expr_compile::ExprCompiler;
-use crate::expr_eval::eval_expr;
 use crate::metrics::OperatorMetrics;
 use crate::primitives::lane_ir::LaneProjectEval;
 
@@ -111,7 +110,7 @@ impl ProjectOp {
             }
             self.exprs
                 .iter()
-                .map(|e| eval_expr(e, &batch))
+                .map(|e| ExprCompiler::eval_expr(e, &batch))
                 .collect::<Result<_, _>>()?
         };
 

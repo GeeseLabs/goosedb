@@ -64,8 +64,6 @@ use slot::scalar_as_f64;
 use slot::signed_sum_from_parts;
 pub(crate) use table::GenericAggTable;
 
-use crate::expr_eval::eval_expr;
-
 /// Processes a fully merged batch on its partition's finalization thread. Returning
 /// a batch retains it in partition order; returning None consumes it completely.
 pub(crate) type FinalGroupSink<'a> = &'a (

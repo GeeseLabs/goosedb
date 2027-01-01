@@ -33,8 +33,6 @@ use goose_vector::VariantSlice;
 use goose_vector::VariantVectorBuilder;
 
 #[cfg(feature = "test-utils")]
-pub use self::arena::MAX_UTF8_PAGE_BYTES;
-#[cfg(feature = "test-utils")]
 pub use self::arena::MIN_UTF8_PAGE_BYTES;
 pub use self::arena::StringArena;
 pub use self::key_col::GroupKeyStore;

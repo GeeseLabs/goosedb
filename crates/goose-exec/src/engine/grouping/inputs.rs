@@ -31,8 +31,8 @@ use goose_vector::eval_memory::EvalScratchGuard;
 
 use crate::engine::steps::StreamStep;
 use crate::error::ExecError;
-use crate::expr_eval::KeyPrograms;
-use crate::expr_eval::eval_expr;
+use crate::expr_compile::ExprCompiler;
+use crate::expr_compile::KeyPrograms;
 use crate::memory_pool::MemoryPool;
 use crate::metrics::OperatorMetrics;
 use crate::operators::hash_agg::AggSpec;
@@ -197,7 +197,7 @@ impl AggregateInputs {
                         && error.code.is_try_recoverable()
                         && predicate.is_deterministic_scalar() =>
                 {
-                    cols.push(eval_expr(&self.exprs[guard.start], &batch)?);
+                    cols.push(ExprCompiler::eval_expr(&self.exprs[guard.start], &batch)?);
                     continue;
                 }
                 Err(error) => return Err(error),
