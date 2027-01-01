@@ -126,3 +126,158 @@ fn ipc_reports_cut_streams_and_never_returns_partial_batches() {
         assert!(err.to_string().contains("peer reset"), "{cutoff}: {err:?}");
     }
 }
+
+#[test]
+fn ipc_decodes_extended_scalar_json_and_nested_types() {
+    use arrow_array::ArrayRef;
+    use arrow_array::FixedSizeBinaryArray;
+    use arrow_array::Float16Array;
+    use arrow_array::Int32Array;
+    use arrow_array::ListArray;
+    use arrow_array::MapArray;
+    use arrow_array::StringArray;
+    use arrow_array::StructArray;
+    use arrow_array::Time32MillisecondArray;
+    use arrow_array::Time64MicrosecondArray;
+    use arrow_array::types::ArrowPrimitiveType;
+    use arrow_array::types::Float16Type;
+    use arrow_buffer::OffsetBuffer;
+    use arrow_schema::Fields;
+    use arrow_schema::TimeUnit;
+
+    let struct_fields: Fields = vec![
+        arrow_schema::Field::new("k", A::Int32, false),
+        arrow_schema::Field::new("v", A::Utf8, true),
+    ]
+    .into();
+    let list_item = Arc::new(arrow_schema::Field::new("item", A::Int32, true));
+    let map_entries = Arc::new(arrow_schema::Field::new(
+        "entries",
+        A::Struct(
+            vec![
+                arrow_schema::Field::new("keys", A::Utf8, false),
+                arrow_schema::Field::new("values", A::Int32, true),
+            ]
+            .into(),
+        ),
+        false,
+    ));
+
+    let schema = Arc::new(ArrowSchema::new(vec![
+        arrow_schema::Field::new("f16", A::Float16, true),
+        arrow_schema::Field::new("t32", A::Time32(TimeUnit::Millisecond), true),
+        arrow_schema::Field::new("t64", A::Time64(TimeUnit::Microsecond), true),
+        arrow_schema::Field::new("fsb", A::FixedSizeBinary(3), true),
+        arrow_schema::Field::new("json", A::Utf8, true)
+            .with_metadata([(ARROW_EXTENSION_NAME_KEY.to_owned(), "arrow.json".to_owned())]),
+        arrow_schema::Field::new("st", A::Struct(struct_fields.clone()), true),
+        arrow_schema::Field::new("lst", A::List(list_item.clone()), true),
+        arrow_schema::Field::new("mp", A::Map(map_entries.clone(), false), true),
+    ]));
+
+    let f16_col: ArrayRef = Arc::new(Float16Array::from(vec![
+        Some(<Float16Type as ArrowPrimitiveType>::Native::from_f32(1.5)),
+        None,
+    ]));
+    let t32_col: ArrayRef = Arc::new(Time32MillisecondArray::from(vec![Some(2_500), None]));
+    let t64_col: ArrayRef = Arc::new(Time64MicrosecondArray::from(vec![Some(42_000), None]));
+    let fsb_col: ArrayRef = Arc::new(
+        FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            vec![Some([1u8, 2, 3]), None].into_iter(),
+            3,
+        )
+        .unwrap(),
+    );
+    let json_col: ArrayRef = Arc::new(StringArray::from(vec![Some(r#"{"a":7}"#), None]));
+    let st_col: ArrayRef = Arc::new(StructArray::new(
+        struct_fields,
+        vec![
+            Arc::new(Int32Array::from(vec![10, 20])),
+            Arc::new(StringArray::from(vec![Some("hi"), None])),
+        ],
+        Some(arrow_buffer::NullBuffer::from(vec![true, false])),
+    ));
+    let lst_col: ArrayRef = Arc::new(ListArray::new(
+        list_item,
+        OffsetBuffer::new(vec![0i32, 2, 2].into()),
+        Arc::new(Int32Array::from(vec![Some(1), Some(2)])),
+        Some(arrow_buffer::NullBuffer::from(vec![true, false])),
+    ));
+    let map_struct = StructArray::new(
+        vec![
+            arrow_schema::Field::new("keys", A::Utf8, false),
+            arrow_schema::Field::new("values", A::Int32, true),
+        ]
+        .into(),
+        vec![
+            Arc::new(StringArray::from(vec!["x"])),
+            Arc::new(Int32Array::from(vec![Some(9)])),
+        ],
+        None,
+    );
+    let mp_col: ArrayRef = Arc::new(MapArray::new(
+        map_entries,
+        OffsetBuffer::new(vec![0i32, 1, 1].into()),
+        map_struct,
+        Some(arrow_buffer::NullBuffer::from(vec![true, false])),
+        false,
+    ));
+
+    let batch = arrow_array::RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            f16_col, t32_col, t64_col, fsb_col, json_col, st_col, lst_col, mp_col,
+        ],
+    )
+    .unwrap();
+    let mut bytes = Vec::new();
+    {
+        let mut writer = StreamWriter::try_new(&mut bytes, &schema).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+    }
+
+    let (decoded_schema, batches) = decode_batches_from_arrow_ipc(bytes.as_slice()).unwrap();
+    assert_eq!(
+        decoded_schema
+            .fields
+            .iter()
+            .map(|f| f.data_type.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            DataType::Float32,
+            DataType::Int64,
+            DataType::Int64,
+            DataType::Binary,
+            DataType::Variant,
+            DataType::Variant,
+            DataType::Variant,
+            DataType::Variant,
+        ]
+    );
+    assert_eq!(batches.len(), 1);
+    let row0 = batches[0].get_row(0);
+    assert_eq!(row0[0], ScalarValue::Float32(1.5));
+    assert_eq!(row0[1], ScalarValue::Int64(2_500_000));
+    assert_eq!(row0[2], ScalarValue::Int64(42_000));
+    assert_eq!(row0[3], ScalarValue::Binary(vec![1, 2, 3]));
+    assert_eq!(
+        row0[4],
+        ScalarValue::Variant(goose_ir::variant::parse_json(r#"{"a":7}"#).unwrap())
+    );
+    assert_eq!(
+        row0[5],
+        ScalarValue::Variant(goose_ir::variant::parse_json(r#"{"k":10,"v":"hi"}"#).unwrap())
+    );
+    assert_eq!(
+        row0[6],
+        ScalarValue::Variant(goose_ir::variant::parse_json("[1,2]").unwrap())
+    );
+    assert_eq!(
+        row0[7],
+        ScalarValue::Variant(goose_ir::variant::parse_json(r#"{"x":9}"#).unwrap())
+    );
+    for (col_idx, cell) in batches[0].get_row(1).iter().enumerate() {
+        assert!(cell.is_null(), "row 1 col {col_idx} should be null");
+    }
+}

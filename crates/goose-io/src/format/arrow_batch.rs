@@ -29,6 +29,8 @@ use arrow_array::Int8Array;
 use arrow_array::Int16Array;
 use arrow_array::Int32Array;
 use arrow_array::Int64Array;
+use arrow_array::LargeBinaryArray;
+use arrow_array::LargeStringArray;
 use arrow_array::RecordBatch;
 use arrow_array::StringArray;
 use arrow_array::Time64MicrosecondArray;
@@ -122,6 +124,39 @@ pub(crate) fn arrow_field(field: &goose_ir::Field, variant_extension: &str) -> A
     }
 }
 
+pub(crate) fn arrow_schema_for_exchange(
+    schema: &goose_ir::Schema,
+    large_flags: &[bool],
+) -> ArrowSchema {
+    ArrowSchema::new(
+        schema
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(idx, f)| {
+                let mut field = arrow_field(f, crate::arrow_ffi::VARIANT_EXTENSION_NAME);
+                let is_large = large_flags.get(idx).copied().unwrap_or(false);
+                match f.data_type {
+                    DataType::TimestampMicros => {
+                        field = field.with_data_type(ArrowDataType::Timestamp(
+                            TimeUnit::Microsecond,
+                            Some("UTC".into()),
+                        ));
+                    }
+                    DataType::Utf8 | DataType::Variant if is_large => {
+                        field = field.with_data_type(ArrowDataType::LargeUtf8);
+                    }
+                    DataType::Binary if is_large => {
+                        field = field.with_data_type(ArrowDataType::LargeBinary);
+                    }
+                    _ => {}
+                }
+                field
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
 /// Own the vector allocation for the entire lifetime of the Arrow array, including slices.
 struct SharedValues<T: ArrowNativeType>(AlignedBuffer<T>);
 
@@ -157,6 +192,35 @@ fn bitmap_to_boolean_buffer(bm: &Bitmap) -> BooleanBuffer {
 
 fn nulls_to_arrow(nulls: Option<&Bitmap>) -> Option<NullBuffer> {
     nulls.map(|bm| NullBuffer::new(bitmap_to_boolean_buffer(bm)))
+}
+
+fn large_byte_buffers<'a>(
+    rows: usize,
+    valid: Option<&Bitmap>,
+    bytes: impl Fn(usize) -> &'a [u8],
+    overflow: &'static str,
+) -> exn::Result<(OffsetBuffer<i64>, Buffer), IoError> {
+    let mut offsets = Vec::with_capacity(rows + 1);
+    let mut length = 0usize;
+    offsets.push(0i64);
+    for row in 0..rows {
+        if valid.is_none_or(|bm| bm.is_set(row)) {
+            length = length
+                .checked_add(bytes(row).len())
+                .ok_or_else(|| IoError::overflow(overflow))?;
+        }
+        offsets.push(i64::try_from(length).map_err(|_| IoError::overflow(overflow))?);
+    }
+    let mut data = Vec::with_capacity(length);
+    for (row, ends) in offsets.windows(2).enumerate() {
+        if ends[0] != ends[1] {
+            data.extend_from_slice(bytes(row));
+        }
+    }
+    Ok((
+        OffsetBuffer::new(ScalarBuffer::from(offsets)),
+        Buffer::from_vec(data),
+    ))
 }
 
 fn byte_buffers<'a>(
@@ -337,6 +401,25 @@ pub fn to_record_batch(
                 buffers,
                 nulls,
                 ..
+            } if *field.data_type() == ArrowDataType::LargeUtf8 => {
+                let (offsets, data) = large_byte_buffers(
+                    views.len(),
+                    nulls.as_ref(),
+                    |row| views[row].as_bytes(&buffers),
+                    "UTF-8 column exceeds Arrow LargeStringArray 64-bit offset limit",
+                )?;
+                Arc::new(
+                    LargeStringArray::try_new(offsets, data, nulls_to_arrow(nulls.as_ref()))
+                        .map_err(|e| {
+                            IoError::internal(format!("LargeStringArray build error: {e}"))
+                        })?,
+                )
+            }
+            FlatVector::Utf8 {
+                views,
+                buffers,
+                nulls,
+                ..
             } => {
                 let (offsets, data) = byte_buffers(
                     views.len(),
@@ -360,6 +443,22 @@ pub fn to_record_batch(
                 |row| Some(Cow::Borrowed(views[row].0.as_bytes(&buffers))),
                 field.name(),
             )?,
+            FlatVector::Binary {
+                views,
+                buffers,
+                nulls,
+            } if *field.data_type() == ArrowDataType::LargeBinary => {
+                let (offsets, data) = large_byte_buffers(
+                    views.len(),
+                    nulls.as_ref(),
+                    |row| views[row].0.as_bytes(&buffers),
+                    "Binary column exceeds Arrow 64-bit offset limit",
+                )?;
+                Arc::new(
+                    LargeBinaryArray::try_new(offsets, data, nulls_to_arrow(nulls.as_ref()))
+                        .map_err(|e| IoError::internal(e.to_string()))?,
+                )
+            }
             FlatVector::Binary {
                 views,
                 buffers,
@@ -391,6 +490,37 @@ pub fn to_record_batch(
                     arena.as_slice(),
                     nulls.as_ref(),
                 )?
+            }
+            FlatVector::Variant {
+                slices,
+                arena,
+                nulls,
+            } if *field.data_type() == ArrowDataType::LargeUtf8 => {
+                let slice = slices.as_slice();
+                let arena_s = arena.as_slice();
+                let mut offsets: Vec<i64> = Vec::with_capacity(slice.len() + 1);
+                let mut data: Vec<u8> = Vec::with_capacity(arena_s.len());
+                let mut scratch = String::new();
+                offsets.push(0);
+                for (i, s) in slice.iter().enumerate() {
+                    if nulls.as_ref().is_none_or(|bm| bm.is_set(i)) {
+                        scratch.clear();
+                        goose_ir::variant::write_variant_json(s.as_variant(arena_s), &mut scratch);
+                        data.extend_from_slice(scratch.as_bytes());
+                    }
+                    offsets.push(i64::try_from(data.len()).map_err(|_| {
+                        IoError::overflow(
+                            "Variant JSON column exceeds Arrow LargeStringArray 64-bit offset limit",
+                        )
+                    })?);
+                }
+                let arr = LargeStringArray::try_new(
+                    OffsetBuffer::new(ScalarBuffer::from(offsets)),
+                    Buffer::from_vec(data),
+                    nulls_to_arrow(nulls.as_ref()),
+                )
+                .map_err(|e| IoError::internal(format!("LargeStringArray build error: {e}")))?;
+                Arc::new(arr)
             }
             FlatVector::Variant {
                 slices,

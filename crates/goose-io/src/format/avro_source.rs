@@ -57,10 +57,12 @@ const MAX_JSON_ZERO_WIDTH_ITEMS_PER_BLOCK: usize = 1_048_576;
 mod decode;
 mod schema;
 
+use decode::ColumnBuilder;
 use decode::RangeCursor;
-use decode::decode_scalar;
+use decode::decode_into_builder;
 use decode::decompress_block;
 use decode::parse_ocf_header;
+use decode::skip_value;
 use schema::AvroFileHeader;
 use schema::ByteCursor;
 
@@ -201,16 +203,32 @@ impl AvroTableSource {
             None
         };
 
-        // Map each Avro record field index to its output column index (if projected).
-        let mut file_field_to_out = vec![Vec::new(); header.fields.len()];
-        let mut projected_from_file = vec![false; out_indices.len()];
+        enum OutSlot {
+            FileField(usize),
+            Filename,
+            Missing(DataType),
+        }
+
+        let zero_width_record = header.fields.iter().all(|f| f.ty.has_zero_byte_encoding());
+        let row_bytes: usize = out_fields
+            .iter()
+            .map(|f| f.data_type.nominal_byte_width())
+            .fold(0usize, usize::saturating_add)
+            .max(1);
+        let batch_bytes = max_window_bytes.min(SPLIT_BYTES as usize);
+        let step = batch_size.min(batch_bytes / row_bytes).clamp(1, 4096);
+
+        let has_file_filename = header
+            .fields
+            .iter()
+            .any(|f| f.name.eq_ignore_ascii_case("filename"));
+        let mut out_slots = Vec::with_capacity(out_indices.len());
+        let mut file_builders: Vec<Option<ColumnBuilder>> =
+            (0..header.fields.len()).map(|_| None).collect();
+        let mut file_multiplicity = vec![0usize; header.fields.len()];
         for (out_pos, &schema_idx) in out_indices.iter().enumerate() {
-            if Some(schema_idx) == filename_idx
-                && !header
-                    .fields
-                    .iter()
-                    .any(|f| f.name.eq_ignore_ascii_case("filename"))
-            {
+            if Some(schema_idx) == filename_idx && !has_file_filename {
+                out_slots.push(OutSlot::Filename);
                 continue;
             }
             let target_field = &self.scan_schema.fields[schema_idx];
@@ -219,43 +237,47 @@ impl AvroTableSource {
                 .iter()
                 .position(|f| f.name == target_field.name)
             {
-                file_field_to_out[avro_pos].push(out_pos);
-                projected_from_file[out_pos] = true;
+                if file_builders[avro_pos].is_none() {
+                    file_builders[avro_pos] =
+                        Some(ColumnBuilder::new(&out_fields[out_pos].data_type, step)?);
+                }
+                file_multiplicity[avro_pos] += 1;
+                out_slots.push(OutSlot::FileField(avro_pos));
+            } else {
+                out_slots.push(OutSlot::Missing(out_fields[out_pos].data_type.clone()));
             }
         }
 
-        let zero_width_record = header.fields.iter().all(|f| f.ty.has_zero_byte_encoding());
-        let row_bytes = out_fields
-            .len()
-            .max(1)
-            .saturating_mul(size_of::<ScalarValue>());
-        let batch_bytes = max_window_bytes.min(SPLIT_BYTES as usize);
-        let step = batch_size.min(batch_bytes / row_bytes).clamp(1, 4096);
         let mut buffered_bytes = 0usize;
-        let mut columns: Vec<Vec<ScalarValue>> = (0..out_fields.len())
-            .map(|_| Vec::with_capacity(step))
-            .collect();
         let mut buffered_rows = 0usize;
         let display_filename = crate::redact_uri(location);
 
-        let mut flush = |columns: &mut Vec<Vec<ScalarValue>>,
+        let mut flush = |builders: &mut [Option<ColumnBuilder>],
                          buffered: &mut usize|
          -> exn::Result<bool, IoError> {
-            if *buffered == 0 {
+            let rows = *buffered;
+            if rows == 0 {
                 return Ok(true);
             }
-            let vecs = out_fields
+            let finished: Vec<Option<Vector>> = builders
+                .iter_mut()
+                .map(|b| b.as_mut().map(ColumnBuilder::finish_and_reset))
+                .collect();
+            let vecs: Vec<Vector> = out_slots
                 .iter()
-                .zip(columns.iter())
-                .map(|(field, vals)| {
-                    Vector::from_scalars(&field.data_type, vals).map_err(IoError::from_vector)
+                .map(|slot| match slot {
+                    OutSlot::FileField(avro_pos) => finished[*avro_pos]
+                        .as_ref()
+                        .expect("projected Avro column builder initialized")
+                        .clone(),
+                    OutSlot::Filename => {
+                        Vector::new_constant(ScalarValue::Utf8(display_filename.clone()), rows)
+                    }
+                    OutSlot::Missing(dt) => Vector::new_null(dt.clone(), rows),
                 })
-                .collect::<exn::Result<Vec<_>, _>>()?;
-            let rv = RowVector::new_with_rows(Arc::clone(&out_schema), vecs, *buffered)
+                .collect();
+            let rv = RowVector::new_with_rows(Arc::clone(&out_schema), vecs, rows)
                 .map_err(IoError::from_vector)?;
-            for col in columns.iter_mut() {
-                col.clear();
-            }
             *buffered = 0;
             on_batch(rv)
         };
@@ -303,46 +325,22 @@ impl AvroTableSource {
             let mut zero_width_budget = MAX_JSON_ZERO_WIDTH_ITEMS_PER_BLOCK;
             for _ in 0..record_count {
                 for (avro_idx, field) in header.fields.iter().enumerate() {
-                    if let Some((&out_pos, extra)) = file_field_to_out[avro_idx].split_first() {
-                        let val = decode_scalar(
+                    if let Some(builder) = &mut file_builders[avro_idx] {
+                        let payload = decode_into_builder(
                             &mut block_cur,
                             &field.ty,
-                            &out_fields[out_pos].data_type,
+                            builder,
                             &mut zero_width_budget,
                         )?;
-                        let payload = match &val {
-                            ScalarValue::Utf8(s) => s.len(),
-                            ScalarValue::Binary(b) => b.len(),
-                            ScalarValue::Variant(v) => v.as_bytes().len(),
-                            _ => 0,
-                        };
-                        buffered_bytes += payload * (extra.len() + 1);
-                        for &duplicate in extra {
-                            columns[duplicate].push(val.clone());
-                        }
-                        columns[out_pos].push(val);
+                        buffered_bytes += payload * file_multiplicity[avro_idx];
                     } else {
-                        let (dt, _) = field.ty.to_goose_type();
-                        let _ =
-                            decode_scalar(&mut block_cur, &field.ty, &dt, &mut zero_width_budget)?;
-                    }
-                }
-                for (out_pos, &schema_idx) in out_indices.iter().enumerate() {
-                    if projected_from_file[out_pos] {
-                        continue;
-                    }
-                    if Some(schema_idx) == filename_idx {
-                        buffered_bytes += display_filename.len();
-                        columns[out_pos].push(ScalarValue::Utf8(display_filename.clone()));
-                    } else {
-                        columns[out_pos]
-                            .push(ScalarValue::Null(out_fields[out_pos].data_type.clone()));
+                        skip_value(&mut block_cur, &field.ty, &mut zero_width_budget)?;
                     }
                 }
                 buffered_rows += 1;
                 buffered_bytes += row_bytes;
                 if buffered_rows >= step || buffered_bytes >= batch_bytes {
-                    if !flush(&mut columns, &mut buffered_rows)? {
+                    if !flush(&mut file_builders, &mut buffered_rows)? {
                         return Ok(());
                     }
                     buffered_bytes = 0;
@@ -355,7 +353,7 @@ impl AvroTableSource {
                 )));
             }
         }
-        flush(&mut columns, &mut buffered_rows)?;
+        flush(&mut file_builders, &mut buffered_rows)?;
         Ok(())
     }
 }

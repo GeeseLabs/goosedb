@@ -21,7 +21,12 @@ use arrow_array::ArrayRef;
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Date32Type;
+use arrow_array::types::Date64Type;
 use arrow_array::types::Decimal128Type;
+use arrow_array::types::DurationMicrosecondType;
+use arrow_array::types::DurationMillisecondType;
+use arrow_array::types::DurationNanosecondType;
+use arrow_array::types::DurationSecondType;
 use arrow_array::types::Float16Type;
 use arrow_array::types::Float32Type;
 use arrow_array::types::Float64Type;
@@ -283,16 +288,32 @@ fn arrow_temporal_or_decimal_to_vector(
     let nulls = arrow_nulls_to_bitmap(arr.as_ref());
     match dt {
         DataType::Date32 => {
-            let a = arr.as_primitive_opt::<Date32Type>().ok_or_else(|| {
-                IoError::data_corruption(format!(
-                    "Expected Date32 Arrow array, got {:?}",
-                    arr.data_type()
-                ))
-            })?;
-            Ok(Vector::Flat(FlatVector::Date32 {
-                values: AlignedBuffer::from_slice(a.values()),
-                nulls,
-            }))
+            if let Some(a) = arr.as_primitive_opt::<Date32Type>() {
+                return Ok(Vector::Flat(FlatVector::Date32 {
+                    values: AlignedBuffer::from_slice(a.values()),
+                    nulls,
+                }));
+            }
+            if let Some(a) = arr.as_primitive_opt::<Date64Type>() {
+                let mut out = MutableBuffer::<i32>::with_capacity(len);
+                for i in 0..len {
+                    if a.is_valid(i) {
+                        let days = i32::try_from(a.value(i).div_euclid(86_400_000))
+                            .map_err(|_| IoError::overflow("Arrow date exceeds date range"))?;
+                        out.push(days);
+                    } else {
+                        out.push(0);
+                    }
+                }
+                return Ok(Vector::Flat(FlatVector::Date32 {
+                    values: out.freeze(),
+                    nulls,
+                }));
+            }
+            Err(exn::Exn::new(IoError::data_corruption(format!(
+                "Expected Date32 or Date64 Arrow array, got {:?}",
+                arr.data_type()
+            ))))
         }
         DataType::TimestampMicros => {
             let mut out = MutableBuffer::<i64>::with_capacity(len);
@@ -325,8 +346,7 @@ fn arrow_temporal_or_decimal_to_vector(
             for i in 0..len {
                 if a.is_valid(i) {
                     let v = a.value(i);
-                    goose_ir::decimal::checked(v, *p, *s)
-                        .map_err(|e| IoError::data_corruption(e.to_string()))?;
+                    goose_ir::decimal::checked(v, *p, *s).map_err(IoError::from)?;
                     out.push(v);
                 } else {
                     out.push(0);
@@ -424,12 +444,100 @@ fn arrow_bytes_to_vector(
     }
 }
 
+fn arrow_dictionary_to_vector(
+    arr: &ArrayRef,
+    dt: &DataType,
+    parse_json_strings: bool,
+    uuid: Option<&LogicalLayout>,
+) -> exn::Result<Vector, IoError> {
+    let ArrowDataType::Dictionary(key_dt, _) = arr.data_type() else {
+        unreachable!("non-dictionary dispatched to arrow_dictionary_to_vector");
+    };
+    macro_rules! decode_dict {
+        ($key_ty:ty) => {{
+            let dict = arr.as_dictionary::<$key_ty>();
+            let values_arr = dict.values();
+            let count = values_arr.len();
+            let values = arrow_array_to_vector(values_arr, dt, parse_json_strings, uuid)?;
+            let nulls = arrow_nulls_to_bitmap(arr.as_ref());
+            if count == 0 {
+                return Ok(Vector::new_null(values.data_type(), arr.len()));
+            }
+            let keys = dict.keys();
+            let mut codes = MutableBuffer::<u32>::with_capacity(keys.len());
+            for i in 0..keys.len() {
+                if keys.is_null(i) {
+                    codes.push(0);
+                    continue;
+                }
+                let idx = u32::try_from(keys.value(i))
+                    .ok()
+                    .filter(|&k| (k as usize) < count)
+                    .ok_or_else(|| {
+                        IoError::data_corruption("Arrow dictionary index out of bounds")
+                    })?;
+                codes.push(idx);
+            }
+            Vector::from_dictionary(codes.freeze(), values, nulls).map_err(crate::from_vector)
+        }};
+    }
+    match key_dt.as_ref() {
+        ArrowDataType::Int8 => decode_dict!(Int8Type),
+        ArrowDataType::Int16 => decode_dict!(Int16Type),
+        ArrowDataType::Int32 => decode_dict!(Int32Type),
+        ArrowDataType::Int64 => decode_dict!(Int64Type),
+        ArrowDataType::UInt8 => decode_dict!(UInt8Type),
+        ArrowDataType::UInt16 => decode_dict!(UInt16Type),
+        ArrowDataType::UInt32 => decode_dict!(UInt32Type),
+        ArrowDataType::UInt64 => decode_dict!(UInt64Type),
+        other => Err(exn::Exn::new(IoError::data_corruption(format!(
+            "Unsupported Arrow dictionary index type: {other:?}"
+        )))),
+    }
+}
+
+fn arrow_dictionary_value_row(
+    arr: &dyn Array,
+    row: usize,
+) -> exn::Result<(&dyn Array, usize), IoError> {
+    let ArrowDataType::Dictionary(key_dt, _) = arr.data_type() else {
+        unreachable!("non-dictionary dispatched to arrow_dictionary_value_row");
+    };
+    macro_rules! resolve_dict {
+        ($key_ty:ty) => {{
+            let dict = arr.as_dictionary::<$key_ty>();
+            let values = dict.values().as_ref();
+            let idx = usize::try_from(dict.keys().value(row))
+                .ok()
+                .filter(|&k| k < values.len())
+                .ok_or_else(|| IoError::data_corruption("Arrow dictionary index out of bounds"))?;
+            Ok((values, idx))
+        }};
+    }
+    match key_dt.as_ref() {
+        ArrowDataType::Int8 => resolve_dict!(Int8Type),
+        ArrowDataType::Int16 => resolve_dict!(Int16Type),
+        ArrowDataType::Int32 => resolve_dict!(Int32Type),
+        ArrowDataType::Int64 => resolve_dict!(Int64Type),
+        ArrowDataType::UInt8 => resolve_dict!(UInt8Type),
+        ArrowDataType::UInt16 => resolve_dict!(UInt16Type),
+        ArrowDataType::UInt32 => resolve_dict!(UInt32Type),
+        ArrowDataType::UInt64 => resolve_dict!(UInt64Type),
+        other => Err(exn::Exn::new(IoError::data_corruption(format!(
+            "Unsupported Arrow dictionary index type: {other:?}"
+        )))),
+    }
+}
+
 fn arrow_array_to_vector(
     arr: &ArrayRef,
     dt: &DataType,
     parse_json_strings: bool,
     uuid: Option<&LogicalLayout>,
 ) -> exn::Result<Vector, IoError> {
+    if matches!(arr.data_type(), ArrowDataType::Dictionary(_, _)) {
+        return arrow_dictionary_to_vector(arr, dt, parse_json_strings, uuid);
+    }
     match dt {
         DataType::Variant => arrow_array_to_variant(arr.as_ref(), parse_json_strings, uuid),
         DataType::Null => Ok(Vector::new_null(DataType::Null, arr.len())),
@@ -514,6 +622,23 @@ fn arrow_time_micros(arr: &dyn Array, row: usize) -> exn::Result<i64, IoError> {
         ArrowDataType::Time64(TimeUnit::Nanosecond) => {
             crate::schema::checked_time_nanos(arr.as_primitive::<Time64NanosecondType>().value(row))
         }
+        ArrowDataType::Duration(TimeUnit::Second) => arr
+            .as_primitive::<DurationSecondType>()
+            .value(row)
+            .checked_mul(1_000_000)
+            .ok_or_else(|| IoError::overflow("Arrow duration exceeds microsecond range").into()),
+        ArrowDataType::Duration(TimeUnit::Millisecond) => arr
+            .as_primitive::<DurationMillisecondType>()
+            .value(row)
+            .checked_mul(1_000)
+            .ok_or_else(|| IoError::overflow("Arrow duration exceeds microsecond range").into()),
+        ArrowDataType::Duration(TimeUnit::Microsecond) => {
+            Ok(arr.as_primitive::<DurationMicrosecondType>().value(row))
+        }
+        ArrowDataType::Duration(TimeUnit::Nanosecond) => Ok(arr
+            .as_primitive::<DurationNanosecondType>()
+            .value(row)
+            .div_euclid(1_000)),
         _ => exn::bail!(IoError::data_corruption("Expected Arrow time column")),
     }
 }
@@ -674,10 +799,19 @@ fn encode_primitive_or_temporal_row(
             vb.add_decimal128(v, *scale);
         }
         ArrowDataType::Date32 => vb.add_date32(arr.as_primitive::<Date32Type>().value(row)),
+        ArrowDataType::Date64 => {
+            let days = i32::try_from(
+                arr.as_primitive::<Date64Type>()
+                    .value(row)
+                    .div_euclid(86_400_000),
+            )
+            .map_err(|_| IoError::overflow("Arrow date exceeds date range"))?;
+            vb.add_date32(days);
+        }
         ArrowDataType::Timestamp(_, _) => {
             vb.add_timestamp_micros(arrow_timestamp_micros(arr, row)?)
         }
-        ArrowDataType::Time32(_) | ArrowDataType::Time64(_) => {
+        ArrowDataType::Time32(_) | ArrowDataType::Time64(_) | ArrowDataType::Duration(_) => {
             vb.add_i64(arrow_time_micros(arr, row)?)
         }
         _ => unreachable!("non-primitive dispatched to encode_primitive_or_temporal_row"),
@@ -850,9 +984,15 @@ fn encode_selected_row(
         | ArrowDataType::Float64
         | ArrowDataType::Decimal128(_, _)
         | ArrowDataType::Date32
+        | ArrowDataType::Date64
         | ArrowDataType::Timestamp(_, _)
         | ArrowDataType::Time32(_)
-        | ArrowDataType::Time64(_) => encode_primitive_or_temporal_row(arr, row, vb),
+        | ArrowDataType::Time64(_)
+        | ArrowDataType::Duration(_) => encode_primitive_or_temporal_row(arr, row, vb),
+        ArrowDataType::Dictionary(_, _) => {
+            let (values, idx) = arrow_dictionary_value_row(arr, row)?;
+            encode_selected_row(values, idx, vb, uuid, layout)
+        }
         ArrowDataType::Utf8View
         | ArrowDataType::BinaryView
         | ArrowDataType::Utf8
@@ -935,6 +1075,19 @@ pub(crate) fn arrow_map_key_to_string(
     Ok(match keys.data_type() {
         ArrowDataType::Date32 => {
             goose_ir::format_date32(keys.as_primitive::<Date32Type>().value(row))
+        }
+        ArrowDataType::Date64 => {
+            let days = i32::try_from(
+                keys.as_primitive::<Date64Type>()
+                    .value(row)
+                    .div_euclid(86_400_000),
+            )
+            .map_err(|_| IoError::overflow("Arrow date exceeds date range"))?;
+            goose_ir::format_date32(days)
+        }
+        ArrowDataType::Dictionary(_, _) => {
+            let (values, idx) = arrow_dictionary_value_row(keys, row)?;
+            arrow_map_key_to_string(values, idx, uuid, scratch)?
         }
         ArrowDataType::Utf8View => keys.as_string_view().value(row).to_string(),
         ArrowDataType::Utf8 => keys.as_string::<i32>().value(row).to_string(),

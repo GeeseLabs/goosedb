@@ -29,7 +29,7 @@ use goose_ir::Schema;
 use goose_vector::RowVector;
 
 use crate::IoError;
-use crate::arrow_batch::arrow_field;
+use crate::arrow_batch::arrow_schema_for_exchange;
 use crate::arrow_batch::ipc_array_to_vector;
 use crate::arrow_batch::to_record_batch;
 use crate::arrow_ffi::ARROW_EXTENSION_NAME_KEY;
@@ -48,57 +48,105 @@ fn invalid(error: impl std::fmt::Display) -> IoError {
 }
 
 fn arrow_schema(schema: &Schema) -> ArrowSchema {
-    ArrowSchema::new(
-        schema
-            .fields
-            .iter()
-            .map(|f| {
-                let field = arrow_field(f, VARIANT_EXTENSION_NAME);
-                if f.data_type == DataType::TimestampMicros {
-                    field.with_data_type(A::Timestamp(
-                        arrow_schema::TimeUnit::Microsecond,
-                        Some("UTC".into()),
-                    ))
-                } else {
-                    field
-                }
-            })
-            .collect::<Vec<_>>(),
-    )
+    arrow_schema_for_exchange(schema, &[])
+}
+
+pub(crate) fn is_json_extension(field: &arrow_schema::Field) -> bool {
+    field
+        .metadata()
+        .get(ARROW_EXTENSION_NAME_KEY)
+        .is_some_and(|ext| ext == VARIANT_EXTENSION_NAME || ext == "arrow.json")
+}
+
+pub(crate) fn goose_data_type_from_arrow(
+    dt: &A,
+    is_json_ext: bool,
+    depth: usize,
+) -> exn::Result<DataType, IoError> {
+    if depth > 64 {
+        exn::bail!(invalid("Arrow type nesting exceeds maximum depth"));
+    }
+    Ok(match dt {
+        A::Null => DataType::Null,
+        A::Boolean => DataType::Boolean,
+        A::Int8 => DataType::Int8,
+        A::Int16 => DataType::Int16,
+        A::Int32 => DataType::Int32,
+        A::Int64 | A::Time32(_) | A::Time64(_) | A::Duration(_) => DataType::Int64,
+        A::UInt8 => DataType::UInt8,
+        A::UInt16 => DataType::UInt16,
+        A::UInt32 => DataType::UInt32,
+        A::UInt64 => DataType::UInt64,
+        A::Float16 | A::Float32 => DataType::Float32,
+        A::Float64 => DataType::Float64,
+        A::Date32 | A::Date64 => DataType::Date32,
+        A::Timestamp(_, _) => DataType::TimestampMicros,
+        A::Decimal128(p, s) if *p > 0 && *p <= 38 && *s >= 0 && *s <= *p as i8 => {
+            DataType::Decimal(*p, *s)
+        }
+        A::Binary | A::LargeBinary | A::BinaryView => DataType::Binary,
+        A::FixedSizeBinary(width) if *width >= 0 => DataType::Binary,
+        A::Utf8 | A::LargeUtf8 | A::Utf8View if is_json_ext => DataType::Variant,
+        A::Utf8 | A::LargeUtf8 | A::Utf8View => DataType::Utf8,
+        A::Struct(fields) => {
+            for f in fields {
+                goose_data_type_from_arrow(f.data_type(), is_json_extension(f), depth + 1)?;
+            }
+            DataType::Variant
+        }
+        A::List(item) | A::LargeList(item) => {
+            goose_data_type_from_arrow(item.data_type(), is_json_extension(item), depth + 1)?;
+            DataType::Variant
+        }
+        A::FixedSizeList(item, size) if *size >= 0 => {
+            goose_data_type_from_arrow(item.data_type(), is_json_extension(item), depth + 1)?;
+            DataType::Variant
+        }
+        A::Map(entries, _) => {
+            let A::Struct(entry_fields) = entries.data_type() else {
+                exn::bail!(invalid("Arrow map entries must be a 2-field struct"));
+            };
+            if entry_fields.len() != 2 {
+                exn::bail!(invalid("Arrow map entries must have key and value fields"));
+            }
+            goose_data_type_from_arrow(
+                entry_fields[0].data_type(),
+                is_json_extension(&entry_fields[0]),
+                depth + 1,
+            )?;
+            goose_data_type_from_arrow(
+                entry_fields[1].data_type(),
+                is_json_extension(&entry_fields[1]),
+                depth + 1,
+            )?;
+            DataType::Variant
+        }
+        A::Dictionary(key_dt, value_dt) => {
+            if !matches!(
+                key_dt.as_ref(),
+                A::Int8
+                    | A::Int16
+                    | A::Int32
+                    | A::Int64
+                    | A::UInt8
+                    | A::UInt16
+                    | A::UInt32
+                    | A::UInt64
+            ) {
+                exn::bail!(invalid(format!(
+                    "unsupported Arrow dictionary index type {key_dt}"
+                )));
+            }
+            goose_data_type_from_arrow(value_dt, is_json_ext, depth + 1)?
+        }
+        dt => exn::bail!(invalid(format!("unsupported column type {dt}"))),
+    })
 }
 
 fn goose_schema(schema: &ArrowSchema) -> exn::Result<Schema, IoError> {
     let mut fields = Vec::with_capacity(schema.fields.len());
     for f in &schema.fields {
-        let dt = match f.data_type() {
-            A::Null => DataType::Null,
-            A::Boolean => DataType::Boolean,
-            A::Int8 => DataType::Int8,
-            A::Int16 => DataType::Int16,
-            A::Int32 => DataType::Int32,
-            A::Int64 => DataType::Int64,
-            A::UInt8 => DataType::UInt8,
-            A::UInt16 => DataType::UInt16,
-            A::UInt32 => DataType::UInt32,
-            A::UInt64 => DataType::UInt64,
-            A::Float32 => DataType::Float32,
-            A::Float64 => DataType::Float64,
-            A::Date32 => DataType::Date32,
-            A::Timestamp(_, _) => DataType::TimestampMicros,
-            A::Decimal128(p, s) if *p > 0 && *p <= 38 && *s >= 0 && *s <= *p as i8 => {
-                DataType::Decimal(*p, *s)
-            }
-            A::Binary | A::LargeBinary | A::BinaryView => DataType::Binary,
-            A::Utf8 | A::LargeUtf8 | A::Utf8View
-                if f.metadata()
-                    .get(ARROW_EXTENSION_NAME_KEY)
-                    .is_some_and(|ext| ext == VARIANT_EXTENSION_NAME) =>
-            {
-                DataType::Variant
-            }
-            A::Utf8 | A::LargeUtf8 | A::Utf8View => DataType::Utf8,
-            dt => exn::bail!(invalid(format!("unsupported column type {dt}"))),
-        };
+        let dt = goose_data_type_from_arrow(f.data_type(), is_json_extension(f), 0)?;
         fields.push(Field::new(f.name(), dt, f.is_nullable()));
     }
     Ok(Schema::new(fields))

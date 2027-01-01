@@ -14,23 +14,26 @@
 
 //! Single unsafe C Data and C Stream boundary for `arrow_ffi`.
 //!
-//! All raw pointer dereferences, `slice::from_raw_parts` materializations, C-string reads,
-//! unaligned buffer decodes, exported `Box` ownership transitions, and C `release` / stream
-//! callback wrappers live in this module behind validated safe views and RAII adapters.
+//! Validates untrusted C descriptors before delegating layout/buffer decoding to
+//! `arrow_array::ffi::{from_ffi_and_data_type, to_ffi}` and `arrow_schema::ffi::FFI_ArrowSchema`,
+//! and provides unwind-safe C Stream callbacks.
 
+#[cfg(feature = "test-utils")]
 use std::any::Any;
-use std::borrow::Cow;
 use std::ffi::CStr;
 use std::ffi::CString;
 use std::ffi::c_void;
-use std::marker::PhantomData;
 use std::os::raw::c_char;
 use std::os::raw::c_int;
 use std::ptr;
-use std::ptr::NonNull;
 
-use goose_vector::Bitmap;
-use goose_vector::MutableBitmap;
+use arrow_array::Array;
+use arrow_array::StructArray;
+use arrow_array::ffi::FFI_ArrowArray;
+use arrow_array::ffi::FFI_ArrowSchema;
+use arrow_array::ffi::from_ffi_and_data_type;
+use arrow_schema::DataType as ArrowDataType;
+use arrow_schema::Field as ArrowField;
 
 use crate::IoError;
 use crate::arrow_ffi::ArrowArray;
@@ -40,28 +43,29 @@ use crate::arrow_ffi::ERRNO_EINVAL;
 use crate::arrow_ffi::ERRNO_EIO;
 use crate::arrow_ffi::catch_ffi_panic;
 
-/// Sealed fixed-width primitive types whose every bit pattern of `[u8; size_of::<Self>()]` is a
-/// valid value, permitting zero-copy aligned slice views and safe unaligned byte decoding.
-pub(crate) trait FfiScalar: Copy + Default + 'static {
-    fn from_ne_slice(bytes: &[u8]) -> Self;
+const MAX_NESTING_DEPTH: usize = 64;
+const MAX_METADATA_PAIRS: i32 = 4096;
+
+static ZERO_SENTINEL: [u64; 4] = [0; 4];
+
+const _: () = {
+    assert!(size_of::<ArrowSchema>() == size_of::<FFI_ArrowSchema>());
+    assert!(align_of::<ArrowSchema>() == align_of::<FFI_ArrowSchema>());
+    assert!(size_of::<ArrowArray>() == size_of::<FFI_ArrowArray>());
+    assert!(align_of::<ArrowArray>() == align_of::<FFI_ArrowArray>());
+};
+
+pub(crate) fn ffi_schema_into_arrow(schema: FFI_ArrowSchema) -> ArrowSchema {
+    // SAFETY: `ArrowSchema` and `FFI_ArrowSchema` are both `#[repr(C)]` implementations of the
+    // Arrow C Data Interface schema struct with identical field layout, size, and alignment.
+    unsafe { std::mem::transmute::<FFI_ArrowSchema, ArrowSchema>(schema) }
 }
 
-macro_rules! impl_ffi_scalar {
-    ($($ty:ty),+ $(,)?) => {
-        $(
-            impl FfiScalar for $ty {
-                #[inline]
-                fn from_ne_slice(bytes: &[u8]) -> Self {
-                    let arr: [u8; size_of::<$ty>()] =
-                        bytes.try_into().expect("exact FfiScalar byte width");
-                    <$ty>::from_ne_bytes(arr)
-                }
-            }
-        )+
-    };
+pub(crate) fn ffi_array_into_arrow(array: FFI_ArrowArray) -> ArrowArray {
+    // SAFETY: `ArrowArray` and `FFI_ArrowArray` are both `#[repr(C)]` implementations of the
+    // Arrow C Data Interface array struct with identical field layout, size, and alignment.
+    unsafe { std::mem::transmute::<FFI_ArrowArray, ArrowArray>(array) }
 }
-
-impl_ffi_scalar!(i8, u8, i16, u16, i32, u32, i64, u64, i128, f32, f64);
 
 fn ranges_overlap<A, B>(a: *const A, b: *const B) -> bool {
     let a_start = a.addr();
@@ -92,647 +96,958 @@ pub(crate) fn drop_with_release<T>(
     }
 }
 
-/// Validates and dereferences a non-null, aligned borrowed descriptor pointer for lifetime `'a`.
-///
-/// # Safety
-/// When `ptr` is non-null and aligned, it must reference an initialized `T` live for `'a`.
 unsafe fn deref_descriptor<'a, T>(ptr: *const T, err: &'static str) -> exn::Result<&'a T, IoError> {
     if ptr.is_null() || !ptr.is_aligned() {
         exn::bail!(IoError::data_corruption(err));
     }
-    // SAFETY: `ptr` was verified non-null and aligned for `T`, and the caller guarantees liveness
-    // for `'a` under the Arrow C Data Interface descriptor tree contract.
+    // SAFETY: `ptr` is verified non-null and aligned for `T`, and lives for `'a`.
     Ok(unsafe { &*ptr })
 }
 
-/// Materializes a byte slice of `len` bytes from `ptr`, tolerating a null pointer when `len == 0`.
-///
-/// # Safety
-/// When `len > 0` and `ptr` is non-null with `len <= isize::MAX`, `ptr` must reference `len`
-/// initialized readable bytes live for `'a`.
-unsafe fn raw_byte_slice<'a>(
-    ptr: *const u8,
-    len: usize,
-    err: &'static str,
-) -> exn::Result<&'a [u8], IoError> {
+unsafe fn ptr_table<'a, T>(table: *const T, count: i64) -> exn::Result<&'a [T], IoError> {
+    let len = usize::try_from(count)
+        .ok()
+        .filter(|&n| {
+            n.checked_mul(size_of::<T>())
+                .is_some_and(|b| b <= isize::MAX as usize)
+        })
+        .ok_or_else(|| IoError::data_corruption("Arrow descriptor has invalid table count"))?;
     if len == 0 {
         return Ok(&[]);
     }
-    if ptr.is_null() || len > isize::MAX as usize {
-        exn::bail!(IoError::data_corruption(err));
+    if table.is_null() || !table.is_aligned() {
+        exn::bail!(IoError::data_corruption(
+            "Arrow descriptor has null or unaligned table pointer"
+        ));
     }
-    // SAFETY: `len > 0`, `len <= isize::MAX`, `ptr` is non-null, `u8` has alignment 1, and the
-    // caller guarantees `len` initialized bytes live for `'a`.
-    Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
+    // SAFETY: `table` is non-null, aligned, and covers `len` readable entries for `'a`.
+    Ok(unsafe { std::slice::from_raw_parts(table, len) })
 }
 
-/// Reads an optional NUL-terminated UTF-8 C string.
-///
-/// # Safety
-/// When non-null, `ptr` must reference a live NUL-terminated C string for `'a`.
 unsafe fn opt_c_str<'a>(
     ptr: *const c_char,
-    utf8_err: &'static str,
+    err: &'static str,
 ) -> exn::Result<Option<&'a str>, IoError> {
     if ptr.is_null() {
         return Ok(None);
     }
-    // SAFETY: Caller guarantees non-null `ptr` points to a live NUL-terminated C string for `'a`.
-    let cstr = unsafe { CStr::from_ptr(ptr) };
-    cstr.to_str()
-        .map(Some)
-        .map_err(|_| IoError::data_corruption(utf8_err).into())
+    // SAFETY: Caller guarantees non-null C strings in Arrow descriptors are NUL-terminated.
+    let s = unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .map_err(|_| IoError::data_corruption(err))?;
+    Ok(Some(s))
 }
 
-/// Validated C pointer table (`children` or `buffers`) that reads individual slots on demand
-/// without forming a Rust slice over uninspected trailing entries.
-#[derive(Clone, Copy)]
-struct ValidatedPtrTable<'a, T: Copy> {
-    ptr: *const T,
-    len: usize,
-    _marker: PhantomData<&'a [T]>,
-}
-
-impl<'a, T: Copy> ValidatedPtrTable<'a, T> {
-    /// # Safety
-    /// Whenever `raw_count > 0` and `ptr` is non-null and aligned, every slot read via
-    /// [`Self::get`] must be initialized and live for `'a`.
-    unsafe fn new(ptr: *const T, raw_count: i64) -> exn::Result<Self, IoError> {
-        let len = usize::try_from(raw_count)
-            .ok()
-            .filter(|&n| n <= isize::MAX as usize / size_of::<T>())
-            .ok_or_else(|| IoError::data_corruption("Invalid Arrow pointer count"))?;
-        if len > 0 && (ptr.is_null() || !ptr.is_aligned()) {
-            exn::bail!(IoError::data_corruption("Invalid Arrow pointer table"));
+unsafe fn validate_metadata_blob(meta: *const c_char) -> exn::Result<(), IoError> {
+    if meta.is_null() {
+        return Ok(());
+    }
+    let base = meta.cast::<u8>();
+    let mut offset = 0usize;
+    let read_i32 = |off: &mut usize| -> exn::Result<i32, IoError> {
+        let next = off
+            .checked_add(4)
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| IoError::data_corruption("Arrow metadata length overflow"))?;
+        // SAFETY: Caller guarantees metadata is readable up to the pair count or first negative
+        // len.
+        let bytes = unsafe { std::slice::from_raw_parts(base.add(*off), 4) };
+        *off = next;
+        Ok(i32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    };
+    let count = read_i32(&mut offset)?;
+    if !(0..=MAX_METADATA_PAIRS).contains(&count) {
+        exn::bail!(IoError::data_corruption(format!(
+            "Invalid Arrow schema metadata pair count: {count}"
+        )));
+    }
+    for _ in 0..count {
+        for err in [
+            "Negative Arrow metadata key length",
+            "Negative Arrow metadata value length",
+        ] {
+            let raw_len = read_i32(&mut offset)?;
+            let len = usize::try_from(raw_len).map_err(|_| IoError::data_corruption(err))?;
+            offset = offset
+                .checked_add(len)
+                .filter(|&n| n <= isize::MAX as usize)
+                .ok_or_else(|| IoError::data_corruption("Arrow metadata length overflow"))?;
         }
-        Ok(Self {
-            ptr,
-            len,
-            _marker: PhantomData,
-        })
     }
+    Ok(())
+}
 
-    #[inline]
-    fn len(self) -> usize {
-        self.len
+unsafe fn validate_schema_tree(raw: &ArrowSchema, depth: usize) -> exn::Result<(), IoError> {
+    if depth > MAX_NESTING_DEPTH {
+        exn::bail!(IoError::data_corruption(
+            "Invalid or over-nested Arrow field"
+        ));
     }
-
-    #[inline]
-    fn get(self, index: usize) -> Option<T> {
-        if index >= self.len {
-            return None;
+    if raw.is_released() && !raw.private_data.is_null() {
+        exn::bail!(IoError::data_corruption("Released ArrowSchema"));
+    }
+    // SAFETY: Caller guarantees live NUL-terminated strings, metadata, and pointer tables.
+    unsafe {
+        let fmt = opt_c_str(raw.format, "Invalid Arrow field format")?
+            .ok_or_else(|| IoError::data_corruption("ArrowSchema has null format pointer"))?;
+        let _ = opt_c_str(raw.name, "ArrowSchema child name is not UTF-8")?;
+        validate_metadata_blob(raw.metadata)?;
+        if let Some(rest) = fmt.strip_prefix("d:") {
+            let parts: Vec<&str> = rest.split(',').collect();
+            if (parts.len() != 2 && parts.len() != 3) || (parts.len() == 3 && parts[2] != "128") {
+                exn::bail!(IoError::data_corruption(format!(
+                    "Invalid Arrow decimal format string '{fmt}'"
+                )));
+            }
         }
-        debug_assert!(!self.ptr.is_null() && self.ptr.is_aligned());
-        // SAFETY: `ValidatedPtrTable::new` verified `self.ptr` is non-null, aligned for `T`, and
-        // `self.len * size_of::<T>() <= isize::MAX`. `index < self.len` stays within the table
-        // without materializing a slice over unreferenced slots.
-        Some(unsafe { *self.ptr.add(index) })
-    }
-}
-
-struct MetadataCursor<'a> {
-    base: NonNull<u8>,
-    offset: usize,
-    _marker: PhantomData<&'a [u8]>,
-}
-
-impl<'a> MetadataCursor<'a> {
-    fn take_bytes(&mut self, len: usize) -> exn::Result<&'a [u8], IoError> {
-        if len == 0 {
-            return Ok(&[]);
+        let children = ptr_table(raw.children.cast_const(), raw.n_children)?;
+        if fmt == "+s" {
+            // Struct accepts any child count.
+        } else if matches!(fmt, "+l" | "+L" | "+m") || fmt.starts_with("+w:") {
+            if children.len() != 1 {
+                exn::bail!(IoError::data_corruption(format!(
+                    "Arrow schema format '{fmt}' requires exactly 1 child, got {}",
+                    children.len()
+                )));
+            }
+        } else if fmt.starts_with('+') {
+            exn::bail!(IoError::data_corruption(format!(
+                "Unsupported Arrow C Data Interface format string '{fmt}'"
+            )));
+        } else if !children.is_empty() {
+            exn::bail!(IoError::data_corruption(format!(
+                "Arrow scalar format '{fmt}' cannot have children"
+            )));
         }
-        let next = self
-            .offset
-            .checked_add(len)
-            .filter(|&end| end <= isize::MAX as usize)
-            .ok_or_else(|| {
-                IoError::data_corruption("Arrow schema metadata exceeds addressable extent")
-            })?;
-        // SAFETY: `self.base` points to an `ArrowSchema::metadata` byte stream valid for `'a`,
-        // `self.offset + len <= isize::MAX`, and Arrow metadata framing guarantees `len` readable
-        // bytes for each declared header and key/value entry.
-        let bytes = unsafe {
-            raw_byte_slice(
-                self.base.as_ptr().add(self.offset),
-                len,
-                "Invalid Arrow schema metadata buffer",
-            )?
-        };
-        self.offset = next;
-        Ok(bytes)
-    }
-
-    fn read_i32(&mut self) -> exn::Result<i32, IoError> {
-        let bytes: [u8; 4] = self
-            .take_bytes(size_of::<i32>())?
-            .try_into()
-            .expect("exact 4-byte metadata length");
-        Ok(i32::from_ne_bytes(bytes))
-    }
-
-    fn read_string(&mut self, neg_len_err: &'static str) -> exn::Result<String, IoError> {
-        let raw_len = self.read_i32()?;
-        let len = usize::try_from(raw_len).map_err(|_| IoError::data_corruption(neg_len_err))?;
-        let bytes = self.take_bytes(len)?;
-        Ok(String::from_utf8_lossy(bytes).into_owned())
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct ArrowSchemaView<'a> {
-    raw: &'a ArrowSchema,
-    children: ValidatedPtrTable<'a, *mut ArrowSchema>,
-    metadata: Option<NonNull<u8>>,
-    pub(crate) format: &'a str,
-    pub(crate) name: Option<&'a str>,
-}
-
-impl<'a> ArrowSchemaView<'a> {
-    /// # Safety
-    /// The tree must satisfy the storage contract of `import_arrow_schema` for `'a`.
-    pub(crate) unsafe fn new(raw: &'a ArrowSchema) -> exn::Result<Self, IoError> {
-        // Borrowed descriptors can omit a release callback. A cleared slot has no format.
-        if raw.is_released() && !raw.private_data.is_null() {
-            exn::bail!(IoError::data_corruption("Released ArrowSchema"));
-        }
-        // SAFETY: The producer supplies live NUL-terminated strings and a live child table for
-        // `'a`.
-        let (format, name, children) = unsafe {
-            let format = opt_c_str(raw.format, "Invalid Arrow field format")?
-                .ok_or_else(|| IoError::data_corruption("ArrowSchema has null format pointer"))?;
-            let name = opt_c_str(raw.name, "ArrowSchema child name is not UTF-8")?;
-            let children = ValidatedPtrTable::new(raw.children.cast_const(), raw.n_children)?;
-            (format, name, children)
-        };
-        Ok(Self {
-            raw,
-            children,
-            metadata: NonNull::new(raw.metadata.cast_mut().cast::<u8>()),
-            format,
-            name,
-        })
-    }
-
-    pub(crate) fn has_dictionary(self) -> bool {
-        !self.raw.dictionary.is_null()
-    }
-
-    pub(crate) fn flags(self) -> i64 {
-        self.raw.flags
-    }
-
-    fn child(self, ptr: *mut ArrowSchema) -> exn::Result<Self, IoError> {
-        // SAFETY: Child and dictionary schema pointers share the parent's lifetime and storage
-        // contract; `deref_descriptor` validates non-nullness and alignment first.
-        unsafe {
-            let child = deref_descriptor(ptr.cast_const(), "Missing Arrow field")?;
-            if !self.raw.is_released() && child.is_released() {
+        for &child_ptr in children {
+            let child = deref_descriptor(child_ptr.cast_const(), "Missing Arrow field")?;
+            if !raw.is_released() && child.is_released() {
                 exn::bail!(IoError::data_corruption("Released Arrow schema child"));
             }
-            Self::new(child)
+            validate_schema_tree(child, depth + 1)?;
+        }
+        if !raw.dictionary.is_null() {
+            let dict = deref_descriptor(raw.dictionary.cast_const(), "Missing Arrow dictionary")?;
+            if !raw.is_released() && dict.is_released() {
+                exn::bail!(IoError::data_corruption("Released Arrow schema dictionary"));
+            }
+            validate_schema_tree(dict, depth + 1)?;
         }
     }
+    Ok(())
+}
 
-    pub(crate) fn children(self) -> impl ExactSizeIterator<Item = exn::Result<Self, IoError>> {
-        (0..self.children.len()).map(move |idx| {
-            let ptr = self
-                .children
-                .get(idx)
-                .expect("child index within validated n_children");
-            self.child(ptr)
-        })
-    }
+pub(crate) struct ChildSchemaMeta {
+    pub(crate) has_name: bool,
+    pub(crate) n_children: i64,
+}
 
-    pub(crate) fn dictionary(self) -> exn::Result<Option<Self>, IoError> {
-        let ptr = self.raw.dictionary;
-        (!ptr.is_null()).then(|| self.child(ptr)).transpose()
-    }
+pub(crate) struct ValidatedSchema {
+    pub(crate) root_field: ArrowField,
+    pub(crate) root_flags: i64,
+    pub(crate) child_meta: Vec<ChildSchemaMeta>,
+}
 
-    pub(crate) fn metadata(self) -> exn::Result<Vec<(String, String)>, IoError> {
-        let Some(base) = self.metadata else {
-            return Ok(Vec::new());
-        };
-        let mut cur = MetadataCursor {
-            base,
-            offset: 0,
-            _marker: PhantomData,
-        };
-        let count = cur.read_i32()?;
-        if !(0..=4096).contains(&count) {
+/// Validates an untrusted C `ArrowSchema` tree and parses it through
+/// `arrow_schema::ffi::FFI_ArrowSchema`.
+///
+/// # Safety
+/// `raw` and its referenced strings, metadata, and child/dictionary trees must remain live.
+pub(crate) unsafe fn validate_and_parse_schema(
+    raw: &ArrowSchema,
+) -> exn::Result<ValidatedSchema, IoError> {
+    // SAFETY: Caller guarantees `raw` is live for the duration of validation and parsing.
+    unsafe {
+        validate_schema_tree(raw, 0)?;
+        let root_fmt = opt_c_str(raw.format, "Invalid Arrow field format")?
+            .ok_or_else(|| IoError::data_corruption("ArrowSchema has null format pointer"))?;
+        if root_fmt != "+s" {
             exn::bail!(IoError::data_corruption(format!(
-                "Invalid Arrow schema metadata pair count: {count}"
+                "Expected Arrow struct schema '+s', got '{root_fmt}'"
             )));
         }
-        let mut pairs = Vec::with_capacity(count as usize);
-        for _ in 0..count {
-            pairs.push((
-                cur.read_string("Negative Arrow metadata key length")?,
-                cur.read_string("Negative Arrow metadata value length")?,
-            ));
+        let children = ptr_table(raw.children.cast_const(), raw.n_children)?;
+        let mut child_meta = Vec::with_capacity(children.len());
+        for &child_ptr in children {
+            let child = deref_descriptor(child_ptr.cast_const(), "Missing Arrow field")?;
+            child_meta.push(ChildSchemaMeta {
+                has_name: !child.name.is_null(),
+                n_children: child.n_children,
+            });
         }
-        Ok(pairs)
+        let ffi_ref = &*ptr::from_ref(raw).cast::<FFI_ArrowSchema>();
+        let root_field = ArrowField::try_from(ffi_ref)
+            .map_err(|e| IoError::data_corruption(format!("Invalid Arrow schema: {e}")))?;
+        Ok(ValidatedSchema {
+            root_field,
+            root_flags: raw.flags,
+            child_meta,
+        })
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct ArrowArrayView<'a> {
-    raw: &'a ArrowArray,
-    children: ValidatedPtrTable<'a, *mut ArrowArray>,
-    buffers: ValidatedPtrTable<'a, *const c_void>,
+/// Shallow non-owning wrapper built from a validated borrowed [`ArrowArray`] tree so
+/// `arrow_array::ffi::from_ffi_and_data_type` can decode borrowed C descriptors without calling
+/// the producer's `release` callback.
+struct BorrowedArrayShell {
+    buffers: Box<[*const c_void]>,
+    children_ptrs: Box<[*mut ArrowArray]>,
+    _children: Box<[ArrowArray]>,
+    _dictionary: Option<Box<ArrowArray>>,
+}
+
+unsafe extern "C" fn release_borrowed_shell(array: *mut ArrowArray) {
+    if array.is_null() || !array.is_aligned() {
+        return;
+    }
+    // SAFETY: Exclusively installed on shallow wrappers allocated in `build_borrowed_shell`.
+    unsafe {
+        let a = &mut *array;
+        if a.release.take().is_some() {
+            let data = a.private_data.cast::<BorrowedArrayShell>();
+            ptr::write(a, ArrowArray::empty());
+            if !data.is_null() {
+                drop(Box::from_raw(data));
+            }
+        }
+    }
+}
+
+fn fixed_elem_byte_width(dt: &ArrowDataType) -> Option<usize> {
+    match dt {
+        ArrowDataType::Int8 | ArrowDataType::UInt8 => Some(1),
+        ArrowDataType::Int16 | ArrowDataType::UInt16 | ArrowDataType::Float16 => Some(2),
+        ArrowDataType::Int32
+        | ArrowDataType::UInt32
+        | ArrowDataType::Float32
+        | ArrowDataType::Date32
+        | ArrowDataType::Time32(_) => Some(4),
+        ArrowDataType::Int64
+        | ArrowDataType::UInt64
+        | ArrowDataType::Float64
+        | ArrowDataType::Date64
+        | ArrowDataType::Time64(_)
+        | ArrowDataType::Duration(_)
+        | ArrowDataType::Timestamp(_, _) => Some(8),
+        ArrowDataType::Decimal128(_, _) => Some(16),
+        ArrowDataType::FixedSizeBinary(w) => usize::try_from(*w).ok(),
+        _ => None,
+    }
+}
+
+fn check_extent_bytes(end: usize, width: usize) -> exn::Result<usize, IoError> {
+    end.checked_mul(width)
+        .filter(|&b| b <= isize::MAX as usize)
+        .ok_or_else(|| IoError::data_corruption("Arrow buffer extent overflow").into())
+}
+
+unsafe fn validate_offsets_i32(
+    buf_ptr: *const c_void,
     offset: usize,
     len: usize,
+    max_bound: Option<usize>,
+) -> exn::Result<usize, IoError> {
+    let count = offset
+        .checked_add(len)
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| IoError::data_corruption("Arrow offset count overflow"))?;
+    check_extent_bytes(count, size_of::<i32>())?;
+    if len == 0 && offset == 0 {
+        return Ok(0);
+    }
+    if buf_ptr.is_null() {
+        exn::bail!(IoError::data_corruption("ArrowArray offset buffer is null"));
+    }
+    let ptr = buf_ptr.cast::<i32>();
+    // SAFETY: Caller guarantees non-null offset buffer covers `offset + len + 1` i32 elements.
+    let mut prev = unsafe { ptr.add(offset).read_unaligned() };
+    if prev < 0 {
+        exn::bail!(IoError::data_corruption("Negative Arrow offset"));
+    }
+    for i in (offset + 1)..count {
+        // SAFETY: `i < count` stays within the validated offset buffer.
+        let cur = unsafe { ptr.add(i).read_unaligned() };
+        if cur < prev {
+            exn::bail!(IoError::data_corruption("Decreasing Arrow offset"));
+        }
+        prev = cur;
+    }
+    let last = usize::try_from(prev)
+        .ok()
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or_else(|| IoError::data_corruption("Arrow offset exceeds address space"))?;
+    if let Some(bound) = max_bound
+        && last > bound
+    {
+        exn::bail!(IoError::data_corruption(
+            "Arrow nested offset exceeds child length"
+        ));
+    }
+    Ok(last)
 }
 
-impl<'a> ArrowArrayView<'a> {
-    /// # Safety
-    /// The tree and buffers must satisfy `import_arrow_batch`'s storage contract for `'a`.
-    pub(crate) unsafe fn new(raw: &'a ArrowArray) -> exn::Result<Self, IoError> {
-        // SAFETY: Caller guarantees the root descriptor satisfies the Arrow C storage contract.
-        unsafe { Self::from_raw(raw, true) }
+unsafe fn validate_offsets_i64(
+    buf_ptr: *const c_void,
+    offset: usize,
+    len: usize,
+    max_bound: Option<usize>,
+) -> exn::Result<usize, IoError> {
+    let count = offset
+        .checked_add(len)
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| IoError::data_corruption("Arrow offset count overflow"))?;
+    check_extent_bytes(count, size_of::<i64>())?;
+    if len == 0 && offset == 0 {
+        return Ok(0);
     }
+    if buf_ptr.is_null() {
+        exn::bail!(IoError::data_corruption("ArrowArray offset buffer is null"));
+    }
+    let ptr = buf_ptr.cast::<i64>();
+    // SAFETY: Caller guarantees non-null offset buffer covers `offset + len + 1` i64 elements.
+    let mut prev = unsafe { ptr.add(offset).read_unaligned() };
+    if prev < 0 {
+        exn::bail!(IoError::data_corruption("Negative Arrow offset"));
+    }
+    for i in (offset + 1)..count {
+        // SAFETY: `i < count` stays within the validated offset buffer.
+        let cur = unsafe { ptr.add(i).read_unaligned() };
+        if cur < prev {
+            exn::bail!(IoError::data_corruption("Decreasing Arrow offset"));
+        }
+        prev = cur;
+    }
+    let last = usize::try_from(prev)
+        .ok()
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or_else(|| IoError::data_corruption("Arrow offset exceeds address space"))?;
+    if let Some(bound) = max_bound
+        && last > bound
+    {
+        exn::bail!(IoError::data_corruption(
+            "Arrow nested offset exceeds child length"
+        ));
+    }
+    Ok(last)
+}
 
-    /// # Safety
-    /// `raw` and its referenced buffers/children must remain live and adhere to the Arrow C Data
-    /// Interface contract for `'a`.
-    unsafe fn from_raw(raw: &'a ArrowArray, is_root: bool) -> exn::Result<Self, IoError> {
-        // Caller-owned borrowed struct arrays may omit `release`, whereas an empty cleared root
-        // slot has neither buffer table nor children. Borrowed child `Null` arrays (`n_buffers ==
-        // 0`, `n_children == 0`) are permitted when `!is_root`, while any released
-        // descriptor still retaining `private_data` is corrupt.
-        if raw.is_released()
-            && (!raw.private_data.is_null()
-                || (is_root && raw.buffers.is_null() && raw.children.is_null()))
-        {
-            exn::bail!(IoError::data_corruption("Released ArrowArray"));
-        }
-        let len = usize::try_from(raw.length)
-            .map_err(|_| IoError::data_corruption("ArrowArray has an invalid length"))?;
-        let offset = usize::try_from(raw.offset)
-            .ok()
-            .filter(|start| {
-                start
-                    .checked_add(len)
-                    .is_some_and(|end| end <= isize::MAX as usize)
-            })
-            .ok_or_else(|| IoError::data_corruption("ArrowArray has an invalid offset"))?;
-        if !(-1..=raw.length).contains(&raw.null_count) {
-            exn::bail!(IoError::data_corruption(format!(
-                "ArrowArray null_count {} is outside -1..={}",
-                raw.null_count, raw.length
-            )));
-        }
-        // SAFETY: Both pointer tables belong to the live ArrowArray descriptor for `'a`.
-        let (children, buffers) = unsafe {
-            (
-                ValidatedPtrTable::new(raw.children.cast_const(), raw.n_children)?,
-                ValidatedPtrTable::new(raw.buffers.cast_const(), raw.n_buffers)?,
-            )
-        };
-        Ok(Self {
-            raw,
-            children,
-            buffers,
-            offset,
-            len,
+unsafe fn validate_and_shell_array(
+    raw: &ArrowArray,
+    dt: &ArrowDataType,
+    is_root: bool,
+    depth: usize,
+) -> exn::Result<ArrowArray, IoError> {
+    if depth > MAX_NESTING_DEPTH {
+        exn::bail!(IoError::data_corruption(
+            "Invalid or over-nested Arrow array"
+        ));
+    }
+    if raw.is_released()
+        && (!raw.private_data.is_null()
+            || (is_root && raw.buffers.is_null() && raw.children.is_null()))
+    {
+        exn::bail!(IoError::data_corruption("Released ArrowArray"));
+    }
+    let len = usize::try_from(raw.length)
+        .map_err(|_| IoError::data_corruption("ArrowArray has an invalid length"))?;
+    let offset = usize::try_from(raw.offset)
+        .ok()
+        .filter(|start| {
+            start
+                .checked_add(len)
+                .is_some_and(|end| end <= isize::MAX as usize)
         })
+        .ok_or_else(|| IoError::data_corruption("ArrowArray has an invalid offset"))?;
+    let end = offset + len;
+    if !(-1..=raw.length).contains(&raw.null_count) {
+        exn::bail!(IoError::data_corruption(format!(
+            "ArrowArray null_count {} is outside -1..={}",
+            raw.null_count, raw.length
+        )));
+    }
+    // SAFETY: Caller guarantees live pointer tables for `n_children` / `n_buffers`.
+    let (raw_children, raw_buffers) = unsafe {
+        (
+            ptr_table(raw.children.cast_const(), raw.n_children)?,
+            ptr_table(raw.buffers.cast_const(), raw.n_buffers)?,
+        )
+    };
+    let is_dict = matches!(dt, ArrowDataType::Dictionary(_, _));
+    if !is_dict && !raw.dictionary.is_null() {
+        exn::bail!(IoError::data_corruption(
+            "Unexpected dictionary on non-dictionary ArrowArray"
+        ));
     }
 
-    pub(crate) fn slice(self, start: usize, len: usize) -> exn::Result<Self, IoError> {
-        if start.checked_add(len).is_none_or(|end| end > self.len) {
+    let check_validity = |buffers: &[*const c_void]| -> exn::Result<*const c_void, IoError> {
+        if raw.null_count == 0 {
+            return Ok(ptr::null());
+        }
+        let Some(&val_ptr) = buffers.first() else {
             exn::bail!(IoError::data_corruption(
-                "ArrowArray child does not cover the struct slice"
+                "ArrowArray missing required validity buffer"
             ));
-        }
-        let offset = self
-            .offset
-            .checked_add(start)
-            .filter(|off| {
-                off.checked_add(len)
-                    .is_some_and(|end| end <= isize::MAX as usize)
-            })
-            .ok_or_else(|| IoError::data_corruption("ArrowArray slice offset overflow"))?;
-        Ok(Self {
-            offset,
-            len,
-            ..self
-        })
-    }
-
-    pub(crate) fn len(self) -> usize {
-        self.len
-    }
-
-    pub(crate) fn offset(self) -> usize {
-        self.offset
-    }
-
-    pub(crate) fn n_buffers(self) -> usize {
-        self.buffers.len()
-    }
-
-    pub(crate) fn require_buffers(self, min_count: usize) -> exn::Result<(), IoError> {
-        if self.buffers.len() < min_count {
-            exn::bail!(IoError::data_corruption(format!(
-                "ArrowArray missing required buffer {} (n_buffers={})",
-                self.buffers.len(),
-                self.buffers.len()
-            )));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn null_count(self) -> i64 {
-        self.raw.null_count
-    }
-
-    pub(crate) fn has_dictionary(self) -> bool {
-        !self.raw.dictionary.is_null()
-    }
-
-    fn child(self, ptr: *mut ArrowArray) -> exn::Result<Self, IoError> {
-        // SAFETY: Child and dictionary array pointers share the parent's lifetime and storage
-        // contract; `deref_descriptor` validates non-nullness and alignment first.
-        unsafe {
-            let child = deref_descriptor(ptr.cast_const(), "Missing Arrow array child")?;
-            if !self.raw.is_released() && child.is_released() {
-                exn::bail!(IoError::data_corruption("Released Arrow array child"));
-            }
-            Self::from_raw(child, false)
-        }
-    }
-
-    pub(crate) fn children(self) -> impl ExactSizeIterator<Item = exn::Result<Self, IoError>> {
-        (0..self.children.len()).map(move |idx| {
-            let ptr = self
-                .children
-                .get(idx)
-                .expect("child index within validated n_children");
-            self.child(ptr)
-        })
-    }
-
-    pub(crate) fn nested_child(self, index: usize, expected: usize) -> exn::Result<Self, IoError> {
-        if self.children.len() != expected || index >= expected {
-            exn::bail!(IoError::data_corruption("Invalid Arrow nested child count"));
-        }
-        let ptr = self
-            .children
-            .get(index)
-            .expect("child index within expected");
-        self.child(ptr)
-    }
-
-    pub(crate) fn dictionary(self) -> exn::Result<Self, IoError> {
-        self.child(self.raw.dictionary)
-    }
-
-    fn buffer(self, slot: usize) -> exn::Result<*const c_void, IoError> {
-        Ok(self.buffers.get(slot).ok_or_else(|| {
-            IoError::data_corruption(format!(
-                "ArrowArray missing required buffer {slot} (n_buffers={})",
-                self.buffers.len()
-            ))
-        })?)
-    }
-
-    pub(crate) fn byte_buffer(self, slot: usize, len: usize) -> exn::Result<&'a [u8], IoError> {
-        let ptr = self.buffer(slot)?;
-        // SAFETY: Validated Arrow format/offset/view bounds guarantee `len` readable bytes at
-        // `ptr` when `len > 0`; `raw_byte_slice` enforces null tolerance for `len == 0` and
-        // non-null + `<= isize::MAX` for `len > 0`.
-        unsafe { raw_byte_slice(ptr.cast::<u8>(), len, "Invalid Arrow data buffer") }
-    }
-
-    fn typed_buffer<T: FfiScalar>(self, count: usize) -> exn::Result<Cow<'a, [T]>, IoError> {
-        let bytes = self.fixed_range(size_of::<T>(), count)?;
-        if bytes.is_empty() {
-            return Ok(Cow::Borrowed(&[]));
-        }
-        let ptr = bytes.as_ptr().cast::<T>();
-        if ptr.is_aligned() {
-            // SAFETY: `fixed_range` verified `count * size_of::<T>()` readable bytes (`<=
-            // isize::MAX`), `ptr` is non-null and aligned for `T`, and `T: FfiScalar` guarantees
-            // every bit pattern is a valid value of `T`.
-            return Ok(Cow::Borrowed(unsafe {
-                std::slice::from_raw_parts(ptr, count)
-            }));
-        }
-        // The C interface permits unaligned buffers; decode native-endian bytes without forming an
-        // unaligned reference.
-        Ok(Cow::Owned(
-            bytes
-                .chunks_exact(size_of::<T>())
-                .map(T::from_ne_slice)
-                .collect(),
-        ))
-    }
-
-    pub(crate) fn values<T: FfiScalar>(self) -> exn::Result<Cow<'a, [T]>, IoError> {
-        self.typed_buffer(self.len)
-    }
-
-    pub(crate) fn offsets<T: FfiScalar>(self) -> exn::Result<Cow<'a, [T]>, IoError> {
-        let count = self
-            .len
-            .checked_add(1)
-            .ok_or_else(|| IoError::data_corruption("Arrow offset count overflow"))?;
-        self.typed_buffer(count)
-    }
-
-    pub(crate) fn fixed_bytes(self, width: usize) -> exn::Result<&'a [u8], IoError> {
-        self.fixed_range(width, self.len)
-    }
-
-    pub(crate) fn check_elem_extent(
-        self,
-        width: usize,
-        count: usize,
-    ) -> exn::Result<(usize, usize), IoError> {
-        let total_elems = self
-            .offset
-            .checked_add(count)
-            .ok_or_else(|| IoError::data_corruption("Arrow fixed buffer extent overflow"))?;
-        if width == 0 {
-            return Ok((0, 0));
-        }
-        let start_byte = self
-            .offset
-            .checked_mul(width)
-            .filter(|&n| n <= isize::MAX as usize)
-            .ok_or_else(|| IoError::data_corruption("Arrow fixed buffer offset overflow"))?;
-        let total_bytes = total_elems
-            .checked_mul(width)
-            .filter(|&n| n <= isize::MAX as usize)
-            .ok_or_else(|| IoError::data_corruption("Arrow fixed buffer extent overflow"))?;
-        Ok((start_byte, total_bytes))
-    }
-
-    fn fixed_range(self, width: usize, count: usize) -> exn::Result<&'a [u8], IoError> {
-        self.require_buffers(2)?;
-        let (start_byte, total_bytes) = self.check_elem_extent(width, count)?;
-        if count == 0 || width == 0 {
-            return Ok(&[]);
-        }
-        Ok(&self.byte_buffer(1, total_bytes)?[start_byte..])
-    }
-
-    pub(crate) fn has_validity(self) -> exn::Result<bool, IoError> {
-        Ok(!self.buffer(0)?.is_null())
-    }
-
-    pub(crate) fn bitmap(self, slot: usize) -> exn::Result<Option<Bitmap>, IoError> {
-        let ptr = self.buffer(slot)?;
-        if self.len == 0 {
-            return Ok(Some(Bitmap::empty()));
-        }
-        if ptr.is_null() {
-            return Ok(None);
-        }
-        let end = self
-            .offset
-            .checked_add(self.len)
-            .filter(|&e| e <= isize::MAX as usize)
-            .ok_or_else(|| IoError::data_corruption("Arrow bitmap extent overflow"))?;
-        let byte_len = (end / 8)
-            .checked_add(usize::from(!end.is_multiple_of(8)))
-            .ok_or_else(|| IoError::data_corruption("Arrow bitmap byte length overflow"))?;
-        let bytes = self.byte_buffer(slot, byte_len)?;
-        let mut bits = MutableBitmap::with_capacity(self.len);
-        for i in self.offset..end {
-            bits.push(bytes[i / 8] & (1 << (i % 8)) != 0);
-        }
-        Ok(Some(bits.freeze()))
-    }
-
-    pub(crate) fn validity(self) -> exn::Result<Option<Bitmap>, IoError> {
-        if self.null_count() == 0 {
-            return Ok(None);
-        }
-        let bitmap = self.bitmap(0)?;
-        if bitmap.is_none() && self.null_count() > 0 {
+        };
+        if val_ptr.is_null() && raw.null_count > 0 {
             exn::bail!(IoError::data_corruption(
                 "ArrowArray reports nulls without a validity bitmap"
             ));
         }
-        Ok(bitmap.filter(|bits| bits.count_ones() != self.len))
+        Ok(val_ptr)
+    };
+
+    let zero_ptr = ZERO_SENTINEL.as_ptr().cast::<c_void>();
+    let mut norm_buffers: Vec<*const c_void>;
+    let mut children: Vec<ArrowArray> = Vec::new();
+    let mut dictionary: Option<Box<ArrowArray>> = None;
+    // Normalize `null_count` to `-1` whenever a non-null validity bitmap is active so `from_ffi`
+    // recomputes the exact count matching the bitmap.
+    let mut norm_null_count = if raw.null_count == 0 { 0 } else { -1 };
+
+    let effective_dt = match dt {
+        ArrowDataType::Dictionary(key_dt, value_dt) => {
+            if !raw_children.is_empty() {
+                exn::bail!(IoError::data_corruption(
+                    "Arrow dictionary array must have no children"
+                ));
+            }
+            // SAFETY: Validated non-null aligned dictionary descriptor shares caller lifetime.
+            let dict_raw = unsafe {
+                let d = deref_descriptor(raw.dictionary.cast_const(), "Missing Arrow dictionary")?;
+                if !raw.is_released() && d.is_released() {
+                    exn::bail!(IoError::data_corruption("Released Arrow array dictionary"));
+                }
+                d
+            };
+            let dict_shell =
+                // SAFETY: `dict_raw` shares caller lifetime.
+                unsafe { validate_and_shell_array(dict_raw, value_dt, false, depth + 1)? };
+            dictionary = Some(Box::new(dict_shell));
+            key_dt.as_ref()
+        }
+        other => other,
+    };
+
+    match effective_dt {
+        ArrowDataType::Null => {
+            norm_buffers = Vec::new();
+            norm_null_count = raw.length;
+        }
+        ArrowDataType::Boolean => {
+            if raw_buffers.len() < 2 {
+                exn::bail!(IoError::data_corruption(
+                    "ArrowArray boolean missing required buffers"
+                ));
+            }
+            let val_ptr = check_validity(raw_buffers)?;
+            let data_ptr = raw_buffers[1];
+            if len > 0 && data_ptr.is_null() {
+                exn::bail!(IoError::data_corruption(
+                    "ArrowArray boolean data buffer is null"
+                ));
+            }
+            norm_buffers = vec![
+                val_ptr,
+                if len == 0 && offset == 0 && data_ptr.is_null() {
+                    zero_ptr
+                } else {
+                    data_ptr
+                },
+            ];
+        }
+        dt if fixed_elem_byte_width(dt).is_some() => {
+            let width = fixed_elem_byte_width(dt).expect("checked Some");
+            if raw_buffers.len() < 2 {
+                exn::bail!(IoError::data_corruption(
+                    "ArrowArray primitive missing required buffers"
+                ));
+            }
+            check_extent_bytes(end, width)?;
+            let val_ptr = check_validity(raw_buffers)?;
+            let data_ptr = raw_buffers[1];
+            if len > 0 && width > 0 && data_ptr.is_null() {
+                exn::bail!(IoError::data_corruption("ArrowArray data buffer is null"));
+            }
+            norm_buffers = vec![
+                val_ptr,
+                if (len == 0 && offset == 0 || width == 0) && data_ptr.is_null() {
+                    zero_ptr
+                } else {
+                    data_ptr
+                },
+            ];
+        }
+        ArrowDataType::Utf8 | ArrowDataType::Binary => {
+            if raw_buffers.len() < 3 {
+                exn::bail!(IoError::data_corruption(
+                    "ArrowArray variable-width column missing required buffers"
+                ));
+            }
+            let val_ptr = check_validity(raw_buffers)?;
+            // SAFETY: Caller guarantees offset buffer covers `offset + len + 1` elements.
+            let last = unsafe { validate_offsets_i32(raw_buffers[1], offset, len, None)? };
+            if last > 0 && raw_buffers[2].is_null() {
+                exn::bail!(IoError::data_corruption(
+                    "ArrowArray variable-width data buffer is null"
+                ));
+            }
+            let off_ptr = if len == 0 && offset == 0 && raw_buffers[1].is_null() {
+                zero_ptr
+            } else {
+                raw_buffers[1]
+            };
+            norm_buffers = vec![val_ptr, off_ptr, raw_buffers[2]];
+        }
+        ArrowDataType::LargeUtf8 | ArrowDataType::LargeBinary => {
+            if raw_buffers.len() < 3 {
+                exn::bail!(IoError::data_corruption(
+                    "ArrowArray large variable-width column missing required buffers"
+                ));
+            }
+            let val_ptr = check_validity(raw_buffers)?;
+            // SAFETY: Caller guarantees offset buffer covers `offset + len + 1` elements.
+            let last = unsafe { validate_offsets_i64(raw_buffers[1], offset, len, None)? };
+            if last > 0 && raw_buffers[2].is_null() {
+                exn::bail!(IoError::data_corruption(
+                    "ArrowArray variable-width data buffer is null"
+                ));
+            }
+            let off_ptr = if len == 0 && offset == 0 && raw_buffers[1].is_null() {
+                zero_ptr
+            } else {
+                raw_buffers[1]
+            };
+            norm_buffers = vec![val_ptr, off_ptr, raw_buffers[2]];
+        }
+        ArrowDataType::Utf8View | ArrowDataType::BinaryView => {
+            if raw_buffers.len() < 2 || raw_buffers.len() > i32::MAX as usize + 3 {
+                exn::bail!(IoError::data_corruption(
+                    "ArrowArray byte-view has invalid buffer count"
+                ));
+            }
+            check_extent_bytes(end, 16)?;
+            let val_ptr = check_validity(raw_buffers)?;
+            if len == 0 && offset == 0 {
+                norm_buffers = vec![ptr::null(), zero_ptr, zero_ptr];
+            } else {
+                if raw_buffers.len() < 3 {
+                    exn::bail!(IoError::data_corruption(
+                        "ArrowArray byte-view missing variadic sizes buffer"
+                    ));
+                }
+                if raw_buffers[1].is_null() {
+                    exn::bail!(IoError::data_corruption(
+                        "ArrowArray byte-view views buffer is null"
+                    ));
+                }
+                let variadic_count = raw_buffers.len() - 3;
+                if variadic_count > 0 {
+                    let sizes_ptr = raw_buffers[raw_buffers.len() - 1];
+                    if sizes_ptr.is_null() {
+                        exn::bail!(IoError::data_corruption(
+                            "ArrowArray byte-view variadic sizes buffer is null"
+                        ));
+                    }
+                    check_extent_bytes(variadic_count, size_of::<i64>())?;
+                    let sizes = sizes_ptr.cast::<i64>();
+                    for k in 0..variadic_count {
+                        // SAFETY: Caller guarantees sizes buffer holds `variadic_count` i64s.
+                        let sz = unsafe { sizes.add(k).read_unaligned() };
+                        if sz < 0
+                            || usize::try_from(sz)
+                                .ok()
+                                .is_none_or(|n| n > isize::MAX as usize)
+                        {
+                            exn::bail!(IoError::data_corruption(
+                                "ArrowArray byte-view has invalid variadic buffer size"
+                            ));
+                        }
+                        if sz > 0 && raw_buffers[2 + k].is_null() {
+                            exn::bail!(IoError::data_corruption(
+                                "ArrowArray byte-view data buffer is null"
+                            ));
+                        }
+                    }
+                }
+                norm_buffers = raw_buffers.to_vec();
+                norm_buffers[0] = val_ptr;
+            }
+        }
+        ArrowDataType::Struct(fields) => {
+            if raw_children.len() != fields.len() {
+                exn::bail!(IoError::data_corruption(format!(
+                    "ArrowArray child count {} does not match schema field count {}",
+                    raw_children.len(),
+                    fields.len()
+                )));
+            }
+            if raw_buffers.is_empty() && raw.null_count != 0 {
+                exn::bail!(IoError::data_corruption(
+                    "ArrowArray struct missing required validity buffer"
+                ));
+            }
+            let val_ptr = if raw_buffers.is_empty() {
+                ptr::null()
+            } else {
+                check_validity(raw_buffers)?
+            };
+            norm_buffers = vec![val_ptr];
+            children.reserve(fields.len());
+            for (&child_ptr, field) in raw_children.iter().zip(fields.iter()) {
+                // SAFETY: Validated non-null aligned child descriptor shares caller lifetime.
+                let child_raw = unsafe {
+                    let c = deref_descriptor(child_ptr.cast_const(), "Missing Arrow array child")?;
+                    if !raw.is_released() && c.is_released() {
+                        exn::bail!(IoError::data_corruption("Released Arrow array child"));
+                    }
+                    c
+                };
+                let child_len = usize::try_from(child_raw.length)
+                    .map_err(|_| IoError::data_corruption("ArrowArray child has invalid length"))?;
+                if end > child_len {
+                    exn::bail!(IoError::data_corruption(
+                        "ArrowArray child does not cover the struct slice"
+                    ));
+                }
+                // SAFETY: `child_raw` shares caller lifetime.
+                children.push(unsafe {
+                    validate_and_shell_array(child_raw, field.data_type(), false, depth + 1)?
+                });
+            }
+        }
+        ArrowDataType::List(item) | ArrowDataType::Map(item, _) => {
+            if raw_buffers.len() < 2 || raw_children.len() != 1 {
+                exn::bail!(IoError::data_corruption(
+                    "Invalid Arrow list/map array layout"
+                ));
+            }
+            let val_ptr = check_validity(raw_buffers)?;
+            // SAFETY: Validated non-null aligned child descriptor shares caller lifetime.
+            let child_raw = unsafe {
+                let c = deref_descriptor(raw_children[0].cast_const(), "Missing Arrow list child")?;
+                if !raw.is_released() && c.is_released() {
+                    exn::bail!(IoError::data_corruption("Released Arrow array child"));
+                }
+                c
+            };
+            let child_len = usize::try_from(child_raw.length)
+                .map_err(|_| IoError::data_corruption("ArrowArray child has invalid length"))?;
+            // SAFETY: Caller guarantees offset buffer covers `offset + len + 1` elements.
+            unsafe { validate_offsets_i32(raw_buffers[1], offset, len, Some(child_len))? };
+            // SAFETY: `child_raw` shares caller lifetime.
+            children.push(unsafe {
+                validate_and_shell_array(child_raw, item.data_type(), false, depth + 1)?
+            });
+            let off_ptr = if len == 0 && offset == 0 && raw_buffers[1].is_null() {
+                zero_ptr
+            } else {
+                raw_buffers[1]
+            };
+            norm_buffers = vec![val_ptr, off_ptr];
+        }
+        ArrowDataType::LargeList(item) => {
+            if raw_buffers.len() < 2 || raw_children.len() != 1 {
+                exn::bail!(IoError::data_corruption(
+                    "Invalid Arrow large-list array layout"
+                ));
+            }
+            let val_ptr = check_validity(raw_buffers)?;
+            // SAFETY: Validated non-null aligned child descriptor shares caller lifetime.
+            let child_raw = unsafe {
+                let c = deref_descriptor(raw_children[0].cast_const(), "Missing Arrow list child")?;
+                if !raw.is_released() && c.is_released() {
+                    exn::bail!(IoError::data_corruption("Released Arrow array child"));
+                }
+                c
+            };
+            let child_len = usize::try_from(child_raw.length)
+                .map_err(|_| IoError::data_corruption("ArrowArray child has invalid length"))?;
+            // SAFETY: Caller guarantees offset buffer covers `offset + len + 1` elements.
+            unsafe { validate_offsets_i64(raw_buffers[1], offset, len, Some(child_len))? };
+            // SAFETY: `child_raw` shares caller lifetime.
+            children.push(unsafe {
+                validate_and_shell_array(child_raw, item.data_type(), false, depth + 1)?
+            });
+            let off_ptr = if len == 0 && offset == 0 && raw_buffers[1].is_null() {
+                zero_ptr
+            } else {
+                raw_buffers[1]
+            };
+            norm_buffers = vec![val_ptr, off_ptr];
+        }
+        ArrowDataType::FixedSizeList(item, size) => {
+            let elem_count = usize::try_from(*size)
+                .map_err(|_| IoError::data_corruption("Invalid Arrow FixedSizeList width"))?;
+            if raw_buffers.is_empty() || raw_children.len() != 1 {
+                exn::bail!(IoError::data_corruption(
+                    "Invalid Arrow fixed-size list array layout"
+                ));
+            }
+            let val_ptr = check_validity(raw_buffers)?;
+            let needed = check_extent_bytes(end, elem_count)?;
+            // SAFETY: Validated non-null aligned child descriptor shares caller lifetime.
+            let child_raw = unsafe {
+                let c = deref_descriptor(raw_children[0].cast_const(), "Missing Arrow list child")?;
+                if !raw.is_released() && c.is_released() {
+                    exn::bail!(IoError::data_corruption("Released Arrow array child"));
+                }
+                c
+            };
+            let child_len = usize::try_from(child_raw.length)
+                .map_err(|_| IoError::data_corruption("ArrowArray child has invalid length"))?;
+            if needed > child_len {
+                exn::bail!(IoError::data_corruption(
+                    "Arrow FixedSizeList exceeds child length"
+                ));
+            }
+            // SAFETY: `child_raw` shares caller lifetime.
+            children.push(unsafe {
+                validate_and_shell_array(child_raw, item.data_type(), false, depth + 1)?
+            });
+            norm_buffers = vec![val_ptr];
+        }
+        other => exn::bail!(IoError::data_corruption(format!(
+            "Unsupported Arrow array type {other}"
+        ))),
     }
+
+    let mut boxed_children = children.into_boxed_slice();
+    let children_ptrs: Box<[*mut ArrowArray]> =
+        boxed_children.iter_mut().map(ptr::from_mut).collect();
+    let dict_ptr = dictionary
+        .as_deref_mut()
+        .map_or(ptr::null_mut(), ptr::from_mut);
+    let mut shell = Box::new(BorrowedArrayShell {
+        buffers: norm_buffers.into_boxed_slice(),
+        children_ptrs,
+        _children: boxed_children,
+        _dictionary: dictionary,
+    });
+    let n_buffers = shell.buffers.len() as i64;
+    let buffers_ptr = if shell.buffers.is_empty() {
+        ptr::null_mut()
+    } else {
+        shell.buffers.as_mut_ptr()
+    };
+    let n_children = shell.children_ptrs.len() as i64;
+    let children_ptr = if shell.children_ptrs.is_empty() {
+        ptr::null_mut()
+    } else {
+        shell.children_ptrs.as_mut_ptr()
+    };
+    Ok(ArrowArray {
+        length: raw.length,
+        null_count: norm_null_count,
+        offset: raw.offset,
+        n_buffers,
+        n_children,
+        buffers: buffers_ptr,
+        children: children_ptr,
+        dictionary: dict_ptr,
+        release: Some(release_borrowed_shell),
+        private_data: Box::into_raw(shell).cast(),
+    })
 }
 
-/// Validates and borrows a paired `(ArrowSchema, ArrowArray)` root descriptor pair.
+/// Validates and imports a borrowed struct [`ArrowArray`] through
+/// `arrow_array::ffi::from_ffi_and_data_type`.
 ///
 /// # Safety
-/// Both descriptors and their referenced trees/buffers must satisfy `import_arrow_batch`'s
-/// storage contract for `'a`.
-pub(crate) unsafe fn borrow_schema_and_array<'a>(
-    schema: &'a ArrowSchema,
-    array: &'a ArrowArray,
-) -> exn::Result<(ArrowSchemaView<'a>, ArrowArrayView<'a>), IoError> {
-    // SAFETY: Caller guarantees both trees and backing buffers remain live for `'a`.
-    unsafe { Ok((ArrowSchemaView::new(schema)?, ArrowArrayView::new(array)?)) }
-}
-
-/// Owned RAII consumer for an imported [`ArrowArrayStream`] encapsulating callback pointers and
-/// C-string diagnostic reads.
-pub(crate) struct ArrowStreamReader {
-    owned: ArrowArrayStream,
-}
-
-impl ArrowStreamReader {
-    /// # Safety
-    /// `stream` must be null or a valid, aligned pointer to an initialized [`ArrowArrayStream`]
-    /// transferred exclusively to this reader under the Apache Arrow C Stream contract.
-    pub(crate) unsafe fn take(stream: *mut ArrowArrayStream) -> exn::Result<Self, IoError> {
-        if stream.is_null() {
-            exn::bail!(IoError::invalid_sql("Null ArrowArrayStream pointer"));
-        }
-        if !stream.is_aligned() {
-            exn::bail!(IoError::data_corruption(
-                "Unaligned ArrowArrayStream pointer"
-            ));
-        }
-        // Move ownership into a local `ArrowArrayStream` so `Drop` guarantees `release` is called
-        // on every return path, leaving the caller's slot marked released.
-        // SAFETY: `stream` is non-null, aligned, and exclusively transferred by the caller.
-        let owned = unsafe { ptr::replace(stream, ArrowArrayStream::empty()) };
-        if owned.is_released() {
-            exn::bail!(IoError::invalid_sql(
-                "ArrowArrayStream has already been released"
-            ));
-        }
-        if owned.get_schema.is_none() {
-            exn::bail!(IoError::data_corruption(
-                "ArrowArrayStream missing get_schema callback"
-            ));
-        }
-        if owned.get_next.is_none() {
-            exn::bail!(IoError::data_corruption(
-                "ArrowArrayStream missing get_next callback"
-            ));
-        }
-        Ok(Self { owned })
+/// `raw` and its backing buffers must remain live until the returned [`StructArray`] is dropped.
+pub(crate) unsafe fn import_borrowed_struct_array(
+    raw: &ArrowArray,
+    struct_type: &ArrowDataType,
+) -> exn::Result<StructArray, IoError> {
+    // SAFETY: Caller guarantees `raw` and its referenced buffers remain live for this call.
+    let shell = unsafe { validate_and_shell_array(raw, struct_type, true, 0)? };
+    // SAFETY: `ArrowArray` and `FFI_ArrowArray` have identical `#[repr(C)]` ABI layout.
+    let ffi_array = unsafe { std::mem::transmute::<ArrowArray, FFI_ArrowArray>(shell) };
+    // SAFETY: `validate_and_shell_array` verified every pointer, count, alignment, and extent.
+    let data = unsafe { from_ffi_and_data_type(ffi_array, struct_type.clone()) }
+        .map_err(|e| IoError::data_corruption(format!("Invalid Arrow array: {e}")))?;
+    let struct_array = StructArray::from(data);
+    for col in struct_array.columns() {
+        col.to_data()
+            .validate_full()
+            .map_err(|e| IoError::data_corruption(format!("Invalid Arrow column data: {e}")))?;
     }
+    Ok(struct_array)
+}
 
-    fn last_error(&mut self, rc: c_int) -> String {
-        if let Some(err_fn) = self.owned.get_last_error {
-            // SAFETY: `self.owned` is a live `ArrowArrayStream` under the C Stream contract, and a
-            // non-null `get_last_error` result points to a NUL-terminated C string valid until the
-            // next stream callback or release.
-            unsafe {
-                let cptr = err_fn(ptr::from_mut(&mut self.owned));
-                if !cptr.is_null() {
-                    return CStr::from_ptr(cptr).to_string_lossy().into_owned();
+/// Enforces the stricter parameter-row invariants before importing via
+/// `import_borrowed_struct_array`.
+///
+/// # Safety
+/// `row` must be a live borrowed 1-row struct array descriptor.
+pub(crate) unsafe fn validate_parameter_row_array(
+    row: &ArrowArray,
+    struct_type: &ArrowDataType,
+) -> exn::Result<(), IoError> {
+    let ArrowDataType::Struct(fields) = struct_type else {
+        exn::bail!(IoError::invalid_sql("Expected Arrow parameter struct"));
+    };
+    if usize::try_from(row.n_children).ok() != Some(fields.len())
+        || (!fields.is_empty() && row.children.is_null())
+    {
+        exn::bail!(IoError::invalid_sql("Arrow parameter field count mismatch"));
+    }
+    // SAFETY: Caller guarantees `row` has live `buffers` and `children` tables.
+    unsafe {
+        let buffers = ptr_table(row.buffers.cast_const(), row.n_buffers)
+            .map_err(|_| IoError::invalid_sql("Invalid Arrow parameter buffer table"))?;
+        let val_ptr = buffers.first().copied().unwrap_or(ptr::null());
+        if val_ptr.is_null() && row.null_count == -1 {
+            exn::bail!(IoError::invalid_sql(
+                "Missing Arrow parameter validity bitmap"
+            ));
+        }
+        if !val_ptr.is_null() {
+            let bit = usize::try_from(row.offset)
+                .map_err(|_| IoError::invalid_sql("Invalid Arrow parameter offset"))?;
+            let byte = *val_ptr.cast::<u8>().add(bit / 8);
+            if (byte & (1 << (bit % 8))) == 0 {
+                exn::bail!(IoError::invalid_sql("Arrow parameter struct row is null"));
+            }
+        }
+        let children = ptr_table(row.children.cast_const(), row.n_children)
+            .map_err(|_| IoError::invalid_sql("Invalid Arrow parameter child table"))?;
+        for (&child_ptr, field) in children.iter().zip(fields.iter()) {
+            let child =
+                deref_descriptor(child_ptr.cast_const(), "Invalid Arrow parameter field")
+                    .map_err(|_| IoError::invalid_sql("Invalid Arrow parameter field layout"))?;
+            let expected_buffers: i64 = match field.data_type() {
+                ArrowDataType::Null => 0,
+                ArrowDataType::Utf8
+                | ArrowDataType::LargeUtf8
+                | ArrowDataType::Binary
+                | ArrowDataType::LargeBinary => 3,
+                _ => 2,
+            };
+            let is_view = matches!(
+                field.data_type(),
+                ArrowDataType::Utf8View | ArrowDataType::BinaryView
+            );
+            if !child.dictionary.is_null()
+                || child.n_children != 0
+                || if is_view {
+                    child.n_buffers < 2
+                } else {
+                    child.n_buffers != expected_buffers
+                }
+            {
+                exn::bail!(IoError::invalid_sql("Invalid Arrow parameter field layout"));
+            }
+            if expected_buffers > 0 && child.null_count > 0 {
+                let cbufs = ptr_table(child.buffers.cast_const(), child.n_buffers)
+                    .map_err(|_| IoError::invalid_sql("Invalid Arrow parameter field layout"))?;
+                if cbufs.first().copied().unwrap_or(ptr::null()).is_null() {
+                    exn::bail!(IoError::invalid_sql(
+                        "Missing Arrow parameter validity bitmap"
+                    ));
                 }
             }
         }
-        format!("ArrowArrayStream error code {rc}")
+    }
+    Ok(())
+}
+
+/// Exclusive owning reader over a caller-supplied [`ArrowArrayStream`].
+/// Always releases the stream on drop, including on early errors or panics.
+pub(crate) struct ArrowStreamReader {
+    stream: ArrowArrayStream,
+}
+
+impl ArrowStreamReader {
+    /// Transfers exclusive ownership of `stream` into an RAII reader, clearing the caller's slot
+    /// immediately so double-release is impossible.
+    ///
+    /// # Safety
+    /// When non-null and aligned, `stream` must point to a live [`ArrowArrayStream`] whose
+    /// ownership is transferred to this reader under the Arrow C Stream contract.
+    pub(crate) unsafe fn take(stream: *mut ArrowArrayStream) -> exn::Result<Self, IoError> {
+        if stream.is_null() {
+            exn::bail!(IoError::invalid_sql("ArrowArrayStream pointer is null"));
+        }
+        if !stream.is_aligned() {
+            exn::bail!(IoError::data_corruption(
+                "ArrowArrayStream pointer is unaligned"
+            ));
+        }
+        // SAFETY: `stream` is non-null, aligned, and exclusively owned by this call.
+        let taken = unsafe { ptr::replace(stream, ArrowArrayStream::empty()) };
+        if taken.is_released() {
+            exn::bail!(IoError::invalid_sql("ArrowArrayStream is already released"));
+        }
+        Ok(Self { stream: taken })
     }
 
-    pub(crate) fn schema<'a>(
-        &mut self,
-        slot: &'a mut ArrowSchema,
-    ) -> exn::Result<ArrowSchemaView<'a>, IoError> {
-        *slot = ArrowSchema::empty();
-        let get_schema = self.owned.get_schema.expect("validated get_schema");
-        // SAFETY: `self.owned` is live, `slot` is a writable empty `ArrowSchema`, and a zero
-        // status from `get_schema` populates a valid schema tree in `slot` for `'a`.
-        unsafe {
-            let rc = get_schema(ptr::from_mut(&mut self.owned), ptr::from_mut(slot));
-            if rc != 0 {
-                exn::bail!(IoError::data_corruption(format!(
-                    "ArrowArrayStream::get_schema failed: {}",
-                    self.last_error(rc)
-                )));
-            }
-            ArrowSchemaView::new(slot)
+    fn last_error(&mut self, rc: c_int) -> String {
+        let Some(get_last_error) = self.stream.get_last_error else {
+            return format!("errno={rc}");
+        };
+        let raw = ptr::from_mut(&mut self.stream);
+        // SAFETY: `self.stream` is live and unreleased for the duration of this call.
+        let msg_ptr = unsafe { get_last_error(raw) };
+        if msg_ptr.is_null() {
+            return format!("errno={rc}");
         }
+        // SAFETY: Non-null return from `get_last_error` is a NUL-terminated C string valid until
+        // the next stream call or stream release.
+        unsafe { CStr::from_ptr(msg_ptr) }
+            .to_string_lossy()
+            .into_owned()
     }
 
-    pub(crate) fn next_batch<'a>(
+    pub(crate) fn schema(
         &mut self,
-        slot: &'a mut ArrowArray,
-    ) -> exn::Result<Option<ArrowArrayView<'a>>, IoError> {
-        *slot = ArrowArray::empty();
-        let get_next = self.owned.get_next.expect("validated get_next");
-        // SAFETY: `self.owned` is live, `slot` is a writable empty `ArrowArray`, and a non-released
-        // zero-status output from `get_next` populates a valid array tree in `slot` for `'a`.
-        unsafe {
-            let rc = get_next(ptr::from_mut(&mut self.owned), ptr::from_mut(slot));
-            if rc != 0 {
-                exn::bail!(IoError::data_corruption(format!(
-                    "ArrowArrayStream::get_next failed: {}",
-                    self.last_error(rc)
-                )));
-            }
-            if slot.is_released() {
-                return Ok(None);
-            }
-            ArrowArrayView::new(slot).map(Some)
+        slot: &mut ArrowSchema,
+    ) -> exn::Result<ValidatedSchema, IoError> {
+        let get_schema = self
+            .stream
+            .get_schema
+            .ok_or_else(|| IoError::data_corruption("ArrowArrayStream has null get_schema"))?;
+        let raw = ptr::from_mut(&mut self.stream);
+        // SAFETY: `self.stream` is live and `slot` is an empty caller-allocated output struct.
+        let rc = unsafe { get_schema(raw, ptr::from_mut(slot)) };
+        if rc != 0 {
+            exn::bail!(IoError::data_corruption(format!(
+                "ArrowArrayStream::get_schema failed: {}",
+                self.last_error(rc)
+            )));
         }
+        // SAFETY: `slot` was populated by `get_schema` and remains live until dropped by caller.
+        unsafe { validate_and_parse_schema(slot) }
+    }
+
+    pub(crate) fn next_batch(
+        &mut self,
+        slot: &mut ArrowArray,
+        struct_type: &ArrowDataType,
+    ) -> exn::Result<Option<StructArray>, IoError> {
+        let get_next = self
+            .stream
+            .get_next
+            .ok_or_else(|| IoError::data_corruption("ArrowArrayStream has null get_next"))?;
+        let raw = ptr::from_mut(&mut self.stream);
+        // SAFETY: `self.stream` is live and `slot` is an empty caller-allocated output struct.
+        let rc = unsafe { get_next(raw, ptr::from_mut(slot)) };
+        if rc != 0 {
+            exn::bail!(IoError::data_corruption(format!(
+                "ArrowArrayStream::get_next failed: {}",
+                self.last_error(rc)
+            )));
+        }
+        if slot.is_released() {
+            return Ok(None);
+        }
+        // SAFETY: `slot` was populated by `get_next` and remains live until dropped by caller.
+        unsafe { import_borrowed_struct_array(slot, struct_type).map(Some) }
     }
 }
 
-/// A descriptor owns its payload, pointer tables and child descriptors together.
-/// Dropping the boxed slice invokes each child's own release callback.
+/// Test-only descriptor payload used by FFI safety tests to exercise idempotent and unwind-safe
+/// `release` handling on synthetic `ArrowArray` instances.
+#[cfg(feature = "test-utils")]
 pub struct PrivateData<T, Payload, Buffers> {
     pub _kept_alive: Payload,
     pub _buffer_ptrs: Buffers,
@@ -740,42 +1055,9 @@ pub struct PrivateData<T, Payload, Buffers> {
     pub _children: Box<[T]>,
 }
 
-pub(crate) type SchemaPrivateData =
-    PrivateData<ArrowSchema, (CString, CString, Option<Vec<u8>>), ()>;
+#[cfg(feature = "test-utils")]
 pub type ArrayPrivateData = PrivateData<ArrowArray, Vec<Box<dyn Any>>, Vec<*const c_void>>;
 
-impl<T, Payload, Buffers> PrivateData<T, Payload, Buffers> {
-    fn new(payload: Payload, buffers: Buffers, children: Vec<T>) -> Box<Self> {
-        Box::new(Self {
-            _kept_alive: payload,
-            _buffer_ptrs: buffers,
-            _children_ptrs: Vec::with_capacity(children.len()),
-            _children: children.into_boxed_slice(),
-        })
-    }
-
-    fn children_ptr(&mut self) -> *mut *mut T {
-        self._children_ptrs.clear();
-        self._children_ptrs
-            .extend(self._children.iter_mut().map(ptr::from_mut));
-        table_ptr(&mut self._children_ptrs)
-    }
-}
-
-fn table_ptr<T>(entries: &mut [T]) -> *mut T {
-    if entries.is_empty() {
-        ptr::null_mut()
-    } else {
-        entries.as_mut_ptr()
-    }
-}
-
-/// Releases an exported descriptor slot idempotently, clearing the descriptor before dropping its
-/// boxed private payload so panicking child/payload destructors leave a valid released header.
-///
-/// # Safety
-/// When non-null and aligned, `slot` must be exclusively owned by the release callback and
-/// `detach` must return at most once the `Box::into_raw` allocation of type `D` owned by `slot`.
 unsafe fn release_owned_slot<T: Default, D>(
     slot: *mut T,
     detach: impl FnOnce(&mut T) -> Option<*mut D>,
@@ -785,8 +1067,7 @@ unsafe fn release_owned_slot<T: Default, D>(
     }
     catch_ffi_panic(
         || {
-            // SAFETY: Non-null, aligned `slot` is exclusively owned by this release call, and
-            // clearing `*slot_ref` before `Box::from_raw` transfers sole ownership of `Box<D>`.
+            // SAFETY: Non-null, aligned `slot` is exclusively owned by this release call.
             unsafe {
                 let slot_ref = &mut *slot;
                 if let Some(data) = detach(slot_ref) {
@@ -801,52 +1082,7 @@ unsafe fn release_owned_slot<T: Default, D>(
     );
 }
 
-unsafe extern "C" fn release_arrow_schema(schema: *mut ArrowSchema) {
-    // SAFETY: Installed exclusively by `into_exported_schema` with a boxed `SchemaPrivateData`.
-    unsafe {
-        release_owned_slot(schema, |s| {
-            s.release
-                .take()
-                .map(|_| s.private_data.cast::<SchemaPrivateData>())
-        });
-    }
-}
-
-/// Allocates and wires an exported [`ArrowSchema`] backed by [`SchemaPrivateData`].
-pub(crate) fn into_exported_schema(
-    c_format: CString,
-    c_name: CString,
-    metadata: Option<Vec<u8>>,
-    flags: i64,
-    children: Vec<ArrowSchema>,
-) -> ArrowSchema {
-    // Derive all exported pointers after the final move; `release_arrow_schema` reclaims the box.
-    let data = Box::leak(SchemaPrivateData::new(
-        (c_format, c_name, metadata),
-        (),
-        children,
-    ));
-    let (format, name, metadata) = &data._kept_alive;
-    ArrowSchema {
-        format: format.as_ptr(),
-        name: name.as_ptr(),
-        metadata: metadata
-            .as_ref()
-            .map_or(ptr::null(), |m| m.as_ptr().cast::<c_char>()),
-        flags,
-        n_children: data._children.len() as i64,
-        children: data.children_ptr(),
-        dictionary: ptr::null_mut(),
-        release: Some(release_arrow_schema),
-        private_data: ptr::from_mut(data).cast(),
-    }
-}
-
-/// Releases an exported [`ArrowArray`] backed by [`ArrayPrivateData`].
-///
-/// # Safety
-/// `array` must be null or point to an [`ArrowArray`] produced by [`into_exported_array`] (or test
-/// fixtures transferring an owned `Box<ArrayPrivateData>`).
+#[cfg(feature = "test-utils")]
 pub(crate) unsafe fn release_exported_array(array: *mut ArrowArray) {
     // SAFETY: Caller guarantees `array` carries a matching `Box<ArrayPrivateData>` when unreleased.
     unsafe {
@@ -855,29 +1091,6 @@ pub(crate) unsafe fn release_exported_array(array: *mut ArrowArray) {
                 .take()
                 .map(|_| a.private_data.cast::<ArrayPrivateData>())
         });
-    }
-}
-
-/// Allocates and wires an exported [`ArrowArray`] backed by [`ArrayPrivateData`].
-pub(crate) fn into_exported_array(
-    length: i64,
-    null_count: i64,
-    buffer_ptrs: Vec<*const c_void>,
-    kept_alive: Vec<Box<dyn Any>>,
-    children: Vec<ArrowArray>,
-) -> ArrowArray {
-    let data = Box::leak(ArrayPrivateData::new(kept_alive, buffer_ptrs, children));
-    ArrowArray {
-        length,
-        null_count,
-        offset: 0,
-        n_buffers: data._buffer_ptrs.len() as i64,
-        n_children: data._children.len() as i64,
-        buffers: table_ptr(&mut data._buffer_ptrs),
-        children: data.children_ptr(),
-        dictionary: ptr::null_mut(),
-        release: Some(crate::arrow_ffi::export::release_arrow_array),
-        private_data: ptr::from_mut(data).cast(),
     }
 }
 
@@ -907,12 +1120,6 @@ fn format_stream_io_error(e: exn::Exn<IoError>) -> (c_int, String) {
     (ERRNO_EIO, format!("GooseError:{json}"))
 }
 
-/// Validates `(stream, out)`, runs `body` against `RawStreamState` under panic isolation, and
-/// writes the exported descriptor into `out` on success.
-///
-/// # Safety
-/// When non-null and aligned, `stream` must point to an [`ArrowArrayStream`] created by
-/// [`into_exported_stream`] and `out` must point to a writable `T` slot.
 unsafe fn with_raw_stream_out<T>(
     stream: *mut ArrowArrayStream,
     out: *mut T,
@@ -939,8 +1146,7 @@ unsafe fn with_raw_stream_out<T>(
     }
     catch_ffi_panic(
         || {
-            // SAFETY: `private_ptr` is non-null, aligned, and disjoint from `out`; its exclusive
-            // borrow ends before `on_panic` executes if `body` unwinds, and `out` is writable.
+            // SAFETY: `private_ptr` is non-null, aligned, and disjoint from `out`.
             unsafe {
                 let state = &mut *private_ptr;
                 match body(state.source.as_mut()) {
@@ -957,8 +1163,7 @@ unsafe fn with_raw_stream_out<T>(
             }
         },
         |message| {
-            // SAFETY: `body`'s stack frame has unwound, so re-borrowing `private_ptr` to record
-            // the diagnostic does not alias any live reference.
+            // SAFETY: `body`'s stack frame has unwound, so re-borrowing `private_ptr` is exclusive.
             unsafe {
                 (*private_ptr).set_error(format!("Rust panic: {message}"));
             }
@@ -994,7 +1199,7 @@ unsafe extern "C" fn raw_stream_get_last_error(stream: *mut ArrowArrayStream) ->
     catch_ffi_panic(
         || {
             // SAFETY: `stream` is non-null and aligned; while unreleased, non-null aligned
-            // `private_data` points to the live `RawStreamState` created by `into_exported_stream`.
+            // `private_data` points to the live `RawStreamState`.
             unsafe {
                 let st = &*stream;
                 let private_ptr = st.private_data.cast::<RawStreamState>().cast_const();
