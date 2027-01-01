@@ -159,6 +159,7 @@ pub fn build_one_join(
     };
     let join_metrics = OperatorMetrics::new_join();
     ctx.register_flow_plan(node, &join_metrics);
+    let ctx = &ctx.for_operator(&join_metrics);
     let independent_build = build_filters.is_empty();
     for rf in &mut build_filters {
         rf.producer_join_id.get_or_insert(join_metrics.join_id);

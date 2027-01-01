@@ -220,6 +220,8 @@ impl Tree<'_, '_> {
         .attr("id", id)
         .optional("detail", detail);
         result.metric("rows_in", m.rows_in);
+        result.metric("active_reserved_bytes", m.active_reserved_bytes);
+        result.metric("peak_reserved_bytes", m.peak_reserved_bytes);
         result.metric("rows_out", m.rows_out);
         result.metric("wall_ms", format!("{:.3}", m.wall_time_ns as f64 / 1e6));
         if let Some(cost) = local_cost(m, goose_ir::timeline::operator_cost) {
@@ -247,15 +249,11 @@ impl Tree<'_, '_> {
         if let Some(t) = &m.output_schedule {
             result.metric("output_schedule", t);
         }
-        if m.bytes_scanned != 0
-            || m.morsels_processed != 0
-            || m.spill_files != 0
-            || m.spilled_bytes != 0
-        {
+        result.metric("spilled_bytes", m.spilled_bytes);
+        result.metric("spill_files", m.spill_files);
+        if m.bytes_scanned != 0 || m.morsels_processed != 0 {
             result.metric("planned_bytes", m.bytes_scanned);
             result.metric("morsels", m.morsels_processed);
-            result.metric("spilled_bytes", m.spilled_bytes);
-            result.metric("spill_files", m.spill_files);
         }
         if matches!(node.kind, ProfileOperatorKind::Scan { .. }) {
             if let Some(files) = planned {

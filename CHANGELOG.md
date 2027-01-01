@@ -15,6 +15,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Query execution
 
+- Execution profiles now show each operator’s peak reserved memory, bytes spilled and spill file count. Shared buffers remain charged to their owner until the last reader releases them.
 - Compatible filters, projections and joins can feed grouped and global aggregates without writing an intermediate batch. Streaming partial aggregation can stop hashing when most input keys are distinct.
 - Joins that find several matches for a probe row can stream those matches through later filters and projections. A downstream limit can stop even a large cross product before the join builds the remaining results.
 - Hash joins with one matching build row per key can now pass row handles to later filters, projections and joins. Semi joins and `NOT IN` can test membership in the same pass.

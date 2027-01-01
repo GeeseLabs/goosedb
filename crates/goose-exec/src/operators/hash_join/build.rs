@@ -251,6 +251,7 @@ impl HashJoinTable {
             null_equals_null,
             fast_paths,
         } = spec;
+        let memory_pool = memory_pool.map(|pool| pool.for_operator(&metrics));
         let drivers = drivers
             .max(1)
             .min(MorselThreadPool::current().num_workers());

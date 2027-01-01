@@ -350,7 +350,11 @@ pub(crate) fn run_table_source<'a>(
     };
     // Keep room for every concurrent decoder while spillable sinks retain state
     // between callbacks. A full sink can then spill on its next ingestion.
-    let mut scan_workspace = MemoryReservation::new(ctx.memory_pool.clone(), "MorselScanExec");
+    let scan_pool = ctx
+        .memory_pool
+        .as_ref()
+        .map(|pool| pool.for_operator(source_metrics));
+    let mut scan_workspace = MemoryReservation::new(scan_pool.clone(), "MorselScanExec");
     scan_workspace.try_resize(scan_slot.saturating_mul(effective_drivers))?;
 
     let input_slot = if deferred_morsels { scan_slot / 2 } else { 0 };
@@ -405,8 +409,8 @@ pub(crate) fn run_table_source<'a>(
         let _scope = ctx.config.query_deadline.enter();
         let _budget = ctx.config.scan_byte_budget.enter();
         ctx.check_cancelled()?;
-        let charge = prepaid
-            .unwrap_or_else(|| MemoryReservation::new(ctx.memory_pool.clone(), "MorselScanExec"));
+        let charge =
+            prepaid.unwrap_or_else(|| MemoryReservation::new(scan_pool.clone(), "MorselScanExec"));
         let sequence = scan_sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _morsel =
             goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Morsel { id: sequence });
@@ -675,7 +679,7 @@ pub(crate) fn run_table_source<'a>(
                                 return Ok(false);
                             };
                             let mut input =
-                                MemoryReservation::new(ctx.memory_pool.clone(), "MorselScanExec");
+                                MemoryReservation::new(scan_pool.clone(), "MorselScanExec");
                             input.try_resize(bytes.saturating_sub(input_slot))?;
                             budget.plan_splits(1);
                             (morsel, input)
@@ -859,7 +863,7 @@ pub(crate) fn run_table_source<'a>(
                         return Err(ExecError::internal("Invalid scan tail ranges").into());
                     }
                     let donor = prepaid.get_or_insert_with(|| {
-                        MemoryReservation::new(ctx.memory_pool.clone(), "Scan tail")
+                        MemoryReservation::new(scan_pool.clone(), "Scan tail")
                     });
                     if donor.bytes() == 0
                         && (ctx
@@ -870,8 +874,7 @@ pub(crate) fn run_table_source<'a>(
                     {
                         break;
                     }
-                    let mut transferred =
-                        MemoryReservation::new(ctx.memory_pool.clone(), "Scan tail");
+                    let mut transferred = MemoryReservation::new(scan_pool.clone(), "Scan tail");
                     transferred.take_charge(donor, right_rows.saturating_mul(scan_width))?;
                     unclaimed.fetch_add(1, Ordering::Relaxed);
                     budget.plan_splits(1);
@@ -988,10 +991,8 @@ pub(crate) fn run_table_source<'a>(
                             .and_then(|b| usize::try_from(b).ok())
                             .unwrap_or(prefetch_budget)
                             .min(prefetch_budget);
-                        let mut lookahead_res = MemoryReservation::new(
-                            ctx.memory_pool.clone(),
-                            "MorselScanExec lookahead",
-                        );
+                        let mut lookahead_res =
+                            MemoryReservation::new(scan_pool.clone(), "MorselScanExec lookahead");
                         // Never prefetch a split the TopN cutoff will skip.
                         let (handle, res_opt) = if next_morsel.waiting_for_io()
                             || topn.as_ref().is_some_and(|topn| {

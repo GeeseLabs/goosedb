@@ -178,9 +178,15 @@ pub(crate) fn topn_state(
         )
         .with_cancellation(ctx.shared_cancelled())
     });
-    LocalTopNState::new_with_pool(fetch, Arc::clone(programs), ctx.memory_pool.clone())
-        .with_cancellation(ctx.shared_cancelled())
-        .with_fallback(fallback)
+    LocalTopNState::new_with_pool(
+        fetch,
+        Arc::clone(programs),
+        ctx.memory_pool
+            .as_ref()
+            .map(|pool| pool.for_operator(metrics)),
+    )
+    .with_cancellation(ctx.shared_cancelled())
+    .with_fallback(fallback)
 }
 
 pub fn build_driver_sink<'a>(

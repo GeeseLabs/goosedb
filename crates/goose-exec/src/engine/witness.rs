@@ -167,6 +167,7 @@ pub fn build(
     }
     let metrics = OperatorMetrics::new_join();
     ctx.register_flow_plan(plan, &metrics);
+    let ctx = &ctx.for_operator(&metrics);
     let (index, batches, actual_rows, within_ratio) =
         build_candidate_index_or_spill(spec, batches, &metrics, ctx)?;
     let profile = if index.is_none() {

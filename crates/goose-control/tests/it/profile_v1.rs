@@ -48,6 +48,10 @@ fn profile_v1_ndjson_roundtrip_and_forward_compat() {
         operator: "HashAgg (group_by=[k], secret_literal='abc')".into(),
         metrics: MetricsDto {
             wall_time_ms: 12.5,
+            active_reserved_bytes: 512,
+            peak_reserved_bytes: 32768,
+            spilled_bytes: 1234,
+            spill_files: 2,
             rows_in: 1000,
             rows_out: 10,
             ..Default::default()
@@ -177,6 +181,20 @@ fn profile_v1_ndjson_roundtrip_and_forward_compat() {
     assert_eq!(rebuilt.local_operator_ids, vec!["9007199254740993"]);
     assert_eq!(rebuilt.children.len(), 1);
     assert_eq!(rebuilt.children[0].metrics.bytes_scanned, 65536);
+    assert_eq!(rebuilt.metrics.active_reserved_bytes, 512);
+    assert_eq!(rebuilt.metrics.peak_reserved_bytes, 32768);
+    assert_eq!(rebuilt.metrics.spilled_bytes, 1234);
+    assert_eq!(rebuilt.metrics.spill_files, 2);
+    assert_eq!(rebuilt.children[0].metrics.peak_reserved_bytes, 0);
+
+    let mut old = serde_json::to_value(&rebuilt.metrics).unwrap();
+    let fields = old.as_object_mut().unwrap();
+    fields.remove("active_reserved_bytes");
+    fields.remove("peak_reserved_bytes");
+    let restored: MetricsDto = serde_json::from_value(old).unwrap();
+    assert_eq!(restored.active_reserved_bytes, 0);
+    assert_eq!(restored.peak_reserved_bytes, 0);
+    assert_eq!(restored.spilled_bytes, 1234);
 
     // Redaction strips SQL literals from operator labels.
     let (redacted_nodes, _) = profile_v1::flatten_profile_tree(&root, true);

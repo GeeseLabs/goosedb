@@ -90,11 +90,15 @@ impl RssSampleState {
 
 impl MemoryPool {
     pub(crate) fn record_release_for_rss(&self, bytes: usize) {
-        if !self.rss_pressure_active.0.load(Ordering::Relaxed) {
+        if !self.account.rss_pressure_active.0.load(Ordering::Relaxed) {
             return;
         }
-        let stride = rss_release_epoch_bytes(self.limit_bytes);
-        let prev_released = self.released_bytes.0.fetch_add(bytes, Ordering::Relaxed);
+        let stride = rss_release_epoch_bytes(self.account.limit_bytes);
+        let prev_released = self
+            .account
+            .released_bytes
+            .0
+            .fetch_add(bytes, Ordering::Relaxed);
         let steps = prev_released.wrapping_add(bytes) / stride - prev_released / stride;
         let bump = if bytes >= stride {
             (bytes / stride).max(steps) as u64
@@ -102,7 +106,10 @@ impl MemoryPool {
             steps as u64
         };
         if bump > 0 {
-            self.release_epoch.0.fetch_add(bump, Ordering::Release);
+            self.account
+                .release_epoch
+                .0
+                .fetch_add(bump, Ordering::Release);
         }
     }
 
@@ -121,7 +128,11 @@ impl MemoryPool {
         if !self.is_bounded() {
             return Ok(());
         }
-        let prev = self.rss_check_bytes.0.fetch_add(bytes, Ordering::Relaxed);
+        let prev = self
+            .account
+            .rss_check_bytes
+            .0
+            .fetch_add(bytes, Ordering::Relaxed);
         let next = prev.wrapping_add(bytes);
         if bytes < RSS_CHECK_STRIDE_BYTES
             && prev / RSS_CHECK_STRIDE_BYTES == next / RSS_CHECK_STRIDE_BYTES
@@ -145,13 +156,22 @@ impl MemoryPool {
             capacity / 100 * RSS_REDLINE_PCT + capacity % 100 * RSS_REDLINE_PCT / 100;
         let max_redline =
             capacity / 100 * RSS_MAX_REDLINE_PCT + capacity % 100 * RSS_MAX_REDLINE_PCT / 100;
-        let redline = base_redline.max(self.limit_bytes.min(max_redline));
+        let redline = base_redline.max(self.account.limit_bytes.min(max_redline));
 
         let now_ns = ctx.monotonic_ns();
-        let release_epoch = self.release_epoch.0.load(Ordering::Acquire);
-        let last_ns = self.rss_sample.last_rss_sample_ns.load(Ordering::Acquire);
-        let cached_rss = self.rss_sample.last_rss_bytes.load(Ordering::Acquire);
+        let release_epoch = self.account.release_epoch.0.load(Ordering::Acquire);
+        let last_ns = self
+            .account
+            .rss_sample
+            .last_rss_sample_ns
+            .load(Ordering::Acquire);
+        let cached_rss = self
+            .account
+            .rss_sample
+            .last_rss_bytes
+            .load(Ordering::Acquire);
         let sampled_epoch = self
+            .account
             .rss_sample
             .last_rss_release_epoch
             .load(Ordering::Acquire);
@@ -159,7 +179,10 @@ impl MemoryPool {
         // Releasing memory cannot increase RSS; only bypass the sample cache when the cached
         // reading would otherwise reject and a post-sample release may have reclaimed space.
         let release_invalidated = cached_breaches && release_epoch > sampled_epoch;
-        let query_purge_threshold = self.limit_bytes.saturating_add(self.limit_bytes / 4);
+        let query_purge_threshold = self
+            .account
+            .limit_bytes
+            .saturating_add(self.account.limit_bytes / 4);
         let warm_threshold = query_purge_threshold.min(redline) / 4 * 3;
         let sample_interval_ns = if last_ns == UNSET_NS || release_invalidated {
             0
@@ -179,6 +202,7 @@ impl MemoryPool {
         {
             cached_rss
         } else if self
+            .account
             .rss_sample
             .last_rss_sample_ns
             .compare_exchange(last_ns, now_ns, Ordering::AcqRel, Ordering::Acquire)
@@ -188,10 +212,15 @@ impl MemoryPool {
             let Some(measured) = ctx.process_rss_bytes() else {
                 return Ok(());
             };
-            self.rss_sample.record_sample(measured, release_epoch);
+            self.account
+                .rss_sample
+                .record_sample(measured, release_epoch);
             measured
         } else {
-            self.rss_sample.last_rss_bytes.load(Ordering::Acquire)
+            self.account
+                .rss_sample
+                .last_rss_bytes
+                .load(Ordering::Acquire)
         };
 
         if rss.saturating_add(bytes) <= redline {
@@ -208,32 +237,44 @@ impl MemoryPool {
                 )
                 && let Some(after_purge) = ctx.process_rss_bytes()
             {
-                self.rss_sample.record_sample(after_purge, release_epoch);
-                self.rss_sample
+                self.account
+                    .rss_sample
+                    .record_sample(after_purge, release_epoch);
+                self.account
+                    .rss_sample
                     .last_rss_sample_ns
                     .store(ctx.monotonic_ns(), Ordering::Release);
             }
-            if rss < redline / 4 * 3 && self.rss_pressure_active.0.load(Ordering::Relaxed) {
-                self.rss_pressure_active.0.store(false, Ordering::Release);
+            if rss < redline / 4 * 3 && self.account.rss_pressure_active.0.load(Ordering::Relaxed) {
+                self.account
+                    .rss_pressure_active
+                    .0
+                    .store(false, Ordering::Release);
             }
             return Ok(());
         }
-        if !self.rss_pressure_active.0.load(Ordering::Relaxed) {
-            self.rss_pressure_active.0.store(true, Ordering::Release);
+        if !self.account.rss_pressure_active.0.load(Ordering::Relaxed) {
+            self.account
+                .rss_pressure_active
+                .0
+                .store(true, Ordering::Release);
         }
         let mut purged =
             ctx.purge_allocator_dirty_pages_with_cooldown(now_ns, RSS_PURGE_COOLDOWN_NS);
         if purged {
-            self.rss_sample
+            self.account
+                .rss_sample
                 .last_purge_release_epoch
                 .fetch_max(release_epoch, Ordering::AcqRel);
         } else {
             let last_purge_epoch = self
+                .account
                 .rss_sample
                 .last_purge_release_epoch
                 .load(Ordering::Acquire);
             if release_epoch > last_purge_epoch {
                 let last_rel_ns = self
+                    .account
                     .rss_sample
                     .last_release_purge_ns
                     .load(Ordering::Acquire);
@@ -246,6 +287,7 @@ impl MemoryPool {
                     last_rel_ns == UNSET_NS || now_ns.saturating_sub(last_rel_ns) >= debounce_ns;
                 if debounce_ok
                     && self
+                        .account
                         .rss_sample
                         .last_release_purge_ns
                         .compare_exchange(last_rel_ns, now_ns, Ordering::AcqRel, Ordering::Acquire)
@@ -253,29 +295,42 @@ impl MemoryPool {
                 {
                     purged = ctx.purge_allocator_dirty_pages_with_cooldown(now_ns, 0);
                     if purged {
-                        self.rss_sample
+                        self.account
+                            .rss_sample
                             .last_purge_release_epoch
                             .fetch_max(release_epoch, Ordering::AcqRel);
                     } else {
-                        let _ = self.rss_sample.last_release_purge_ns.compare_exchange(
-                            now_ns,
-                            last_rel_ns,
-                            Ordering::AcqRel,
-                            Ordering::Relaxed,
-                        );
+                        let _ = self
+                            .account
+                            .rss_sample
+                            .last_release_purge_ns
+                            .compare_exchange(
+                                now_ns,
+                                last_rel_ns,
+                                Ordering::AcqRel,
+                                Ordering::Relaxed,
+                            );
                     }
                 }
             }
         }
         if purged && let Some(after_purge) = ctx.process_rss_bytes() {
-            self.rss_sample.record_sample(after_purge, release_epoch);
-            self.rss_sample
+            self.account
+                .rss_sample
+                .record_sample(after_purge, release_epoch);
+            self.account
+                .rss_sample
                 .last_rss_sample_ns
                 .store(ctx.monotonic_ns(), Ordering::Release);
             rss = after_purge;
             if rss.saturating_add(bytes) <= redline {
-                if rss < redline / 4 * 3 && self.rss_pressure_active.0.load(Ordering::Relaxed) {
-                    self.rss_pressure_active.0.store(false, Ordering::Release);
+                if rss < redline / 4 * 3
+                    && self.account.rss_pressure_active.0.load(Ordering::Relaxed)
+                {
+                    self.account
+                        .rss_pressure_active
+                        .0
+                        .store(false, Ordering::Release);
                 }
                 return Ok(());
             }

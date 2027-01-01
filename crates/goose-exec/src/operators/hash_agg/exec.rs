@@ -445,7 +445,9 @@ impl HashAggExec {
         if let Some(host) = pool.and_then(|p| p.host()) {
             self.host = Some(Arc::clone(host));
         }
-        self.memory_pool = pool.filter(|p| p.is_bounded()).cloned();
+        self.memory_pool = pool
+            .filter(|p| p.is_bounded())
+            .map(|pool| pool.for_operator(&self.metrics));
         self
     }
 

@@ -26,6 +26,7 @@ use crate::memory_pool::slabs::SharedSlabs;
 use crate::memory_pool::slabs::SlabKey;
 use crate::memory_pool::slabs::group_by_shard;
 use crate::memory_pool::slabs::slab_shard_idx;
+use crate::metrics::OperatorMetrics;
 
 /// Minimum consecutive small `try_grow` calls before engaging wholesale quantum prefetch, so
 /// one-shot allocations and tiny builds remain byte-exact without peak inflation.
@@ -35,6 +36,44 @@ const QUANTUM_MIN_SMALL_GROWS: u8 = 4;
 /// operators cross the threshold within 1-2 batches.
 const QUANTUM_MIN_ACTIVE_BYTES: usize = 64 << 10;
 
+/// Credits stay with the producer of a shared allocation until the last
+/// reader releases it. Private credit can move to another operator without
+/// reserving it a second time.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ReservationOwner(pub(super) Option<Arc<OperatorMetrics>>);
+
+impl ReservationOwner {
+    #[inline]
+    pub(super) fn acquire(&self, bytes: usize) {
+        if bytes != 0
+            && let Some(metrics) = &self.0
+        {
+            let bytes = bytes as u64;
+            let held = metrics
+                .active_reserved_bytes
+                .fetch_add(bytes, Ordering::Relaxed)
+                + bytes;
+            if held > metrics.peak_reserved_bytes.load(Ordering::Relaxed) {
+                metrics
+                    .peak_reserved_bytes
+                    .fetch_max(held, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn release(&self, bytes: usize) {
+        if bytes != 0
+            && let Some(metrics) = &self.0
+        {
+            let held = metrics
+                .active_reserved_bytes
+                .fetch_sub(bytes as u64, Ordering::Relaxed);
+            debug_assert!(held >= bytes as u64);
+        }
+    }
+}
+
 /// RAII memory reservation owned by a stateful operator or driver state.
 ///
 /// Automatically releases all held bytes (including any local wholesale quantum slack) to its
@@ -42,6 +81,7 @@ const QUANTUM_MIN_ACTIVE_BYTES: usize = 64 << 10;
 #[derive(Debug)]
 pub struct MemoryReservation {
     pool: Option<Arc<MemoryPool>>,
+    owner: ReservationOwner,
     bytes: usize,
     /// Portion of `bytes` accounted through the lock-free exclusive buffer fast path (never
     /// registered in `pool.slabs`). Always `<= bytes`.
@@ -58,6 +98,10 @@ pub struct MemoryReservation {
 impl MemoryReservation {
     pub fn new(pool: Option<Arc<MemoryPool>>, label: &'static str) -> Self {
         Self {
+            owner: pool
+                .as_ref()
+                .map(|pool| pool.owner.clone())
+                .unwrap_or_default(),
             pool,
             bytes: 0,
             exclusive_bytes: 0,
@@ -65,6 +109,22 @@ impl MemoryReservation {
             small_grows: 0,
             label,
             slabs: None,
+        }
+    }
+
+    /// Bind all subsequent pool admissions, releases and transfers to an operator.
+    pub fn for_operator(
+        pool: Option<Arc<MemoryPool>>,
+        label: &'static str,
+        metrics: &Arc<OperatorMetrics>,
+    ) -> Self {
+        match pool {
+            Some(pool) => Self::new(Some(pool.for_operator(metrics)), label),
+            None => {
+                let mut lease = Self::new(None, label);
+                lease.owner = ReservationOwner(Some(metrics.clone()));
+                lease
+            }
         }
     }
 
@@ -131,6 +191,7 @@ impl MemoryReservation {
     pub(crate) fn flush_slack(&mut self) {
         if self.slack > 0 {
             let flush = std::mem::take(&mut self.slack);
+            self.owner.release(flush);
             if let Some(pool) = &self.pool {
                 pool.release(flush);
             }
@@ -146,6 +207,7 @@ impl MemoryReservation {
         let max_slack = q.saturating_mul(2);
         if self.slack > max_slack {
             let flush = self.slack - q;
+            self.owner.release(flush);
             if let Some(pool) = &self.pool {
                 pool.release(flush);
             }
@@ -184,12 +246,12 @@ impl MemoryReservation {
             if slice.is_empty() {
                 continue;
             }
-            let guard = pool.slabs[s].entries.read();
+            let guard = pool.account.slabs[s].entries.read();
             for &key in slice {
-                if let Some((refs, bytes)) = guard.get(&key)
-                    && refs.load(Ordering::Acquire) == 1
+                if let Some(slab) = guard.get(&key)
+                    && slab.refs.load(Ordering::Acquire) == 1
                 {
-                    total = total.saturating_add(*bytes);
+                    total = total.saturating_add(slab.bytes);
                 }
             }
         }
@@ -213,9 +275,7 @@ impl MemoryReservation {
     ) -> exn::Result<(), ExecError> {
         let Some(pool) = self.pool.as_ref() else {
             drop(scope);
-            self.bytes = target_total;
-            self.exclusive_bytes = self.exclusive_bytes.min(self.bytes);
-            return Ok(());
+            return self.try_resize(target_total);
         };
         let Some(scope) = scope else {
             return self.try_resize(target_total);
@@ -241,10 +301,9 @@ impl MemoryReservation {
                 held, 0,
                 "cannot absorb reserved pool bytes into an unbounded reservation"
             );
-            self.bytes = target_total;
-            self.exclusive_bytes = self.exclusive_bytes.min(self.bytes);
-            return Ok(());
+            return self.try_resize(target_total);
         }
+        self.owner.acquire(held);
         self.slack = self.slack.saturating_add(held);
         if target_total > self.bytes {
             let delta = target_total - self.bytes;
@@ -331,11 +390,15 @@ impl MemoryReservation {
             .fold(self.bytes.saturating_sub(private), usize::saturating_add);
         // Reserve the net growth before publishing either refcount change.
         pool.try_reserve(added.saturating_sub(removed), self.label)?;
+        // Retire old credits first so an atomic replacement never reports
+        // a peak containing both the old and the replacement allocation.
+        self.owner.release(self.bytes.saturating_sub(private));
         for &key in &removed_keys {
             guards.dec_or_remove(key);
         }
+        self.owner.acquire(private.saturating_sub(self.bytes));
         for &(key, bytes) in &added_entries {
-            guards.insert_or_inc(key, bytes);
+            guards.insert_or_inc(key, bytes, &self.owner);
         }
         pool.release(removed.saturating_sub(added));
         drop(guards);
@@ -385,10 +448,12 @@ impl MemoryReservation {
             let transfer = donor.as_ref().map_or(0, |d| d.bytes.min(direct));
             pool.try_reserve(direct - transfer, self.label)?;
             if let Some(donor) = donor {
+                donor.owner.release(transfer);
                 donor.bytes -= transfer;
                 donor.exclusive_bytes = donor.exclusive_bytes.min(donor.bytes);
                 donor.trim_excess_slack();
             }
+            self.owner.acquire(direct);
             self.bytes = direct;
             self.exclusive_bytes = exclusive;
             return Ok(());
@@ -407,10 +472,12 @@ impl MemoryReservation {
             pool.try_reserve(direct - transfer, self.label)?;
             acquired.commit();
             if let Some(donor) = donor {
+                donor.owner.release(transfer);
                 donor.bytes -= transfer;
                 donor.exclusive_bytes = donor.exclusive_bytes.min(donor.bytes);
                 donor.trim_excess_slack();
             }
+            self.owner.acquire(direct);
             self.bytes = direct;
             self.exclusive_bytes = exclusive;
             self.set_slabs(slabs);
@@ -429,14 +496,16 @@ impl MemoryReservation {
         pool.try_reserve(new_bytes - transfer, self.label)?;
         acquired.commit();
         if let Some(donor) = donor {
+            donor.owner.release(transfer);
             donor.bytes -= transfer;
             donor.exclusive_bytes = donor.exclusive_bytes.min(donor.bytes);
             donor.trim_excess_slack();
         }
         for &(key, bytes) in &missing {
-            guards.insert_or_inc(key, bytes);
+            guards.insert_or_inc(key, bytes, &self.owner);
         }
         drop(guards);
+        self.owner.acquire(direct);
         self.bytes = direct;
         self.exclusive_bytes = exclusive;
         self.set_slabs(slabs);
@@ -469,6 +538,7 @@ impl MemoryReservation {
         });
         let old_exclusive = self.exclusive_bytes;
         if to_promote.is_empty() {
+            self.owner.release(old_exclusive);
             self.bytes = self.bytes.saturating_sub(old_exclusive);
             self.exclusive_bytes = 0;
             pool.release(old_exclusive);
@@ -483,11 +553,12 @@ impl MemoryReservation {
         if new_slab_bytes > old_exclusive {
             pool.try_reserve(new_slab_bytes - old_exclusive, self.label)?;
         }
+        self.owner.release(old_exclusive);
         let slabs = self
             .slabs
             .get_or_insert_with(|| Box::new(SharedSlabs::default()));
         for (key, bytes) in to_promote {
-            guards.insert_or_inc(key, bytes);
+            guards.insert_or_inc(key, bytes, &self.owner);
             slabs.insert(key, bytes);
         }
         drop(guards);
@@ -518,7 +589,7 @@ impl MemoryReservation {
         self.pool
             .as_ref()
             .zip(other.pool.as_ref())
-            .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+            .is_some_and(|(a, b)| a.same_budget(b))
     }
 
     pub fn try_grow(&mut self, additional: usize) -> exn::Result<(), ExecError> {
@@ -526,6 +597,7 @@ impl MemoryReservation {
             return Ok(());
         }
         if self.pool.is_none() {
+            self.owner.acquire(additional.min(usize::MAX - self.bytes));
             self.bytes = self.bytes.saturating_add(additional);
             return Ok(());
         }
@@ -570,6 +642,7 @@ impl MemoryReservation {
             }
             0
         };
+        self.owner.acquire(shortfall + added_slack);
         self.slack = added_slack;
         self.bytes = next_bytes;
         Ok(())
@@ -587,10 +660,13 @@ impl MemoryReservation {
         };
         remaining -= slack_xfer;
         self.try_grow(remaining)?;
+        donor.owner.release(shared + slack_xfer);
         donor.bytes -= shared;
         donor.exclusive_bytes = donor.exclusive_bytes.min(donor.bytes);
         donor.slack -= slack_xfer;
         donor.trim_excess_slack();
+        self.owner
+            .acquire((shared + slack_xfer).min(usize::MAX - self.bytes));
         self.bytes = self.bytes.saturating_add(shared.saturating_add(slack_xfer));
         Ok(())
     }
@@ -603,6 +679,7 @@ impl MemoryReservation {
         self.bytes -= release;
         self.exclusive_bytes = self.exclusive_bytes.min(self.bytes);
         if self.pool.is_none() {
+            self.owner.release(release);
             return;
         }
         self.slack = self.slack.saturating_add(release);
@@ -623,6 +700,7 @@ impl MemoryReservation {
         self.flush_slack();
         let pool = self.pool.as_ref().expect("tracked pool");
         pool.try_reserve_with_headroom(additional, headroom, self.label)?;
+        self.owner.acquire(additional);
         self.bytes = self.bytes.saturating_add(additional);
         Ok(())
     }

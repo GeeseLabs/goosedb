@@ -220,8 +220,8 @@ impl HashJoinTable {
     }
 
     pub fn set_probe_pool(&mut self, pool: Option<&Arc<MemoryPool>>) {
-        self.probe_pool = pool.cloned();
-        self.residual = crate::operators::exchange::PreparedFilter::new(pool);
+        self.probe_pool = pool.map(|pool| pool.for_operator(&self.metrics));
+        self.residual = crate::operators::exchange::PreparedFilter::new(self.probe_pool.as_ref());
     }
 
     #[cfg(feature = "test-utils")]

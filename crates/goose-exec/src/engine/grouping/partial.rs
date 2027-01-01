@@ -76,6 +76,7 @@ pub(crate) fn try_streaming_partial(
     }
     let metrics = OperatorMetrics::new_arc();
     ctx.register_flow_plan(plan, &metrics);
+    let ctx = &ctx.for_operator(&metrics);
     let input_schema = input.schema();
     let mut exec = HashAggExec::new(
         group_exprs.clone(),

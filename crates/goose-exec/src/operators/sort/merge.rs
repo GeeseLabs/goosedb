@@ -531,6 +531,7 @@ impl LocalSortState {
         spill_runtime: Option<Arc<dyn SpillRuntime>>,
         metrics: Arc<OperatorMetrics>,
     ) -> Self {
+        let memory_pool = memory_pool.map(|pool| pool.for_operator(&metrics));
         let (spill_batch_size, _) = merge_layout(&schema, batch_size, memory_pool.as_ref());
         Self {
             schema,

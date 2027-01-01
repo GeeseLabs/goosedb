@@ -25,6 +25,12 @@ source: /reference/profile-format
 | `"lanes"` | `0..N` | `{ title, unit, extent, window_us?, lanes }`（驱动执行区间与 CPU/堆采样泳道）。 |
 | `"summary"` | `0..1`（末尾） | `{ status, wall_ms, error?, query_timing_ns?, operators, shuffle?, stage_memory?, memory_summary?, compaction?, groups?, driver_intervals?, dropped_intervals?, window_us? }`。 |
 
+## 算子内存
+
+末行 `summary.operators` 以首行的字符串节点 ID 为键。`active_reserved_bytes` 记录采样时尚未释放的预留字节数，`peak_reserved_bytes` 记录该算子同时持有的最大预留字节数。共享缓冲区一直计入原算子，直到最后一个读者释放它。多个工作节点的副本取其中最大的峰值。不同算子可以在不同时刻达到峰值，直接相加无法得出查询峰值。
+
+`spilled_bytes` 和 `spill_files` 累计该算子运行期间写入的溢写字节数和文件数，可用来区分内存峰值偏高和反复溢写回读。
+
 ## 最小样例
 
 ```json

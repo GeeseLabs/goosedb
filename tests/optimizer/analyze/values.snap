@@ -9,6 +9,7 @@ Timing is summed per operator across threads. A dash marks an unmeasured field.
 [1] SortExec · order by i ASC NULLS LAST
     rows in 3   out 3   operator wall <time> ms
     self CPU —   CPU/row —   wait —
+    peak reserved 2.1 KiB   spilled=0 B files=0
     estimated=3 actual=3 q_error=1 (exact)
     upper bound 3 (satisfied)
 └─ [2] ProjectExec
@@ -19,6 +20,7 @@ Timing is summed per operator across threads. A dash marks an unmeasured field.
    └─ [3] ValuesExec
           rows in 0   out 3   operator wall <time> ms
           self CPU —   CPU/row —   wait —
+          peak reserved 768 B
           planned_bytes 0 B   morsels 1   spilled=0 B files=0
           estimated=3 actual=3 q_error=1 (exact)
           upper bound 3 (satisfied)

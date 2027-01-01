@@ -20,11 +20,26 @@ use parking_lot::RwLock;
 use parking_lot::RwLockWriteGuard;
 
 use crate::memory_pool::MemoryPool;
+use crate::memory_pool::reservation::ReservationOwner;
 
 pub type SharedSlabs = TableMap<SlabKey, usize>;
 pub(crate) type SlabKey = (usize, usize);
 pub(crate) type AcquiredAndMissing = (Vec<SlabKey>, Vec<(SlabKey, usize)>);
-type ShardEntryMap = TableMap<SlabKey, (AtomicUsize, usize)>;
+type ShardEntryMap = TableMap<SlabKey, Slab>;
+
+/// One physical charge, even when the last reader belongs to a different operator.
+#[derive(Debug)]
+pub(crate) struct Slab {
+    pub(super) refs: AtomicUsize,
+    pub(super) bytes: usize,
+    owner: ReservationOwner,
+}
+
+impl Drop for Slab {
+    fn drop(&mut self) {
+        self.owner.release(self.bytes);
+    }
+}
 
 pub(crate) const SLAB_SHARDS: usize = 64;
 
@@ -115,7 +130,7 @@ impl<'a> ShardWriteGuards<'a> {
         shard_ids.dedup();
         let guards = shard_ids
             .iter()
-            .map(|&s| pool.slabs[s].entries.write())
+            .map(|&s| pool.account.slabs[s].entries.write())
             .collect();
         Self {
             pool,
@@ -139,31 +154,47 @@ impl<'a> ShardWriteGuards<'a> {
     pub(crate) fn sole_ref_bytes(&self, key: &SlabKey) -> Option<usize> {
         self.guards[self.guard_idx(*key)]
             .get(key)
-            .filter(|(refs, _)| refs.load(Ordering::Acquire) == 1)
-            .map(|(_, bytes)| *bytes)
+            .filter(|slab| slab.refs.load(Ordering::Acquire) == 1)
+            .map(|slab| slab.bytes)
     }
 
-    pub(crate) fn insert_or_inc(&mut self, key: SlabKey, bytes: usize) {
+    pub(super) fn insert_or_inc(&mut self, key: SlabKey, bytes: usize, owner: &ReservationOwner) {
         let pos = self.guard_idx(key);
-        if let Some((refs, _)) = self.guards[pos].get(&key) {
+        if let Some(Slab { refs, .. }) = self.guards[pos].get(&key) {
             refs.fetch_add(1, Ordering::AcqRel);
         } else {
-            self.guards[pos].insert(key, (AtomicUsize::new(1), bytes));
-            self.pool.tracked_slabs.0.fetch_add(1, Ordering::Release);
+            owner.acquire(bytes);
+            self.guards[pos].insert(
+                key,
+                Slab {
+                    refs: AtomicUsize::new(1),
+                    bytes,
+                    owner: owner.clone(),
+                },
+            );
+            self.pool
+                .account
+                .tracked_slabs
+                .0
+                .fetch_add(1, Ordering::Release);
         }
     }
 
     pub(crate) fn dec_or_remove(&mut self, key: SlabKey) {
         let pos = self.guard_idx(key);
         let remove = {
-            let (refs, _) = self.guards[pos].get(&key).expect("referenced slab");
+            let Slab { refs, .. } = self.guards[pos].get(&key).expect("referenced slab");
             let prev = refs.fetch_sub(1, Ordering::AcqRel);
             debug_assert!(prev >= 1);
             prev == 1
         };
         if remove {
             self.guards[pos].remove(&key);
-            self.pool.tracked_slabs.0.fetch_sub(1, Ordering::AcqRel);
+            self.pool
+                .account
+                .tracked_slabs
+                .0
+                .fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -195,9 +226,9 @@ impl MemoryPool {
         let mut missing = Vec::new();
         if slabs.len() <= 8 {
             for (&key, &bytes) in slabs {
-                let shard = &self.slabs[slab_shard_idx(key)];
+                let shard = &self.account.slabs[slab_shard_idx(key)];
                 let guard = shard.entries.read();
-                if let Some((refs, _)) = guard.get(&key)
+                if let Some(Slab { refs, .. }) = guard.get(&key)
                     && try_inc_nonzero(refs)
                 {
                     acquired.push(key);
@@ -218,9 +249,9 @@ impl MemoryPool {
             if slice.is_empty() {
                 continue;
             }
-            let guard = self.slabs[s].entries.read();
+            let guard = self.account.slabs[s].entries.read();
             for &(key, bytes) in slice {
-                if let Some((refs, _)) = guard.get(&key)
+                if let Some(Slab { refs, .. }) = guard.get(&key)
                     && try_inc_nonzero(refs)
                 {
                     acquired.push(key);
@@ -242,24 +273,24 @@ impl MemoryPool {
         }
         if count_hint <= 8 {
             for key in keys {
-                let shard = &self.slabs[slab_shard_idx(key)];
+                let shard = &self.account.slabs[slab_shard_idx(key)];
                 let released_fast = {
                     let guard = shard.entries.read();
                     guard
                         .get(&key)
-                        .is_some_and(|(refs, _)| try_dec_above_one(refs))
+                        .is_some_and(|slab| try_dec_above_one(&slab.refs))
                 };
                 if !released_fast {
                     let mut guard = shard.entries.write();
                     let remove_bytes = {
-                        let (refs, bytes) = guard.get(&key).expect("referenced slab");
+                        let Slab { refs, bytes, .. } = guard.get(&key).expect("referenced slab");
                         let prev = refs.fetch_sub(1, Ordering::AcqRel);
                         debug_assert!(prev >= 1);
                         (prev == 1).then_some(*bytes)
                     };
                     if let Some(bytes) = remove_bytes {
                         guard.remove(&key);
-                        self.tracked_slabs.0.fetch_sub(1, Ordering::AcqRel);
+                        self.account.tracked_slabs.0.fetch_sub(1, Ordering::AcqRel);
                         self.release(bytes);
                     }
                 }
@@ -276,11 +307,11 @@ impl MemoryPool {
             if slice.is_empty() {
                 continue;
             }
-            let guard = self.slabs[s].entries.read();
+            let guard = self.account.slabs[s].entries.read();
             for &key in slice {
                 let ok = guard
                     .get(&key)
-                    .is_some_and(|(refs, _)| try_dec_above_one(refs));
+                    .is_some_and(|slab| try_dec_above_one(&slab.refs));
                 if !ok {
                     last_refs.push((s, key));
                 }
@@ -293,18 +324,18 @@ impl MemoryPool {
             while end < last_refs.len() && last_refs[end].0 == s {
                 end += 1;
             }
-            let mut guard = self.slabs[s].entries.write();
+            let mut guard = self.account.slabs[s].entries.write();
             let mut freed = 0usize;
             for &(_, key) in &last_refs[i..end] {
                 let remove_bytes = {
-                    let (refs, bytes) = guard.get(&key).expect("referenced slab");
+                    let Slab { refs, bytes, .. } = guard.get(&key).expect("referenced slab");
                     let prev = refs.fetch_sub(1, Ordering::AcqRel);
                     debug_assert!(prev >= 1);
                     (prev == 1).then_some(*bytes)
                 };
                 if let Some(bytes) = remove_bytes {
                     guard.remove(&key);
-                    self.tracked_slabs.0.fetch_sub(1, Ordering::AcqRel);
+                    self.account.tracked_slabs.0.fetch_sub(1, Ordering::AcqRel);
                     freed = freed.saturating_add(bytes);
                 }
             }

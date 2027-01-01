@@ -336,6 +336,7 @@ fn execute_window(
 ) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
     let metrics = OperatorMetrics::new_arc();
     ctx.register_flow_plan(plan, &metrics);
+    let ctx = &ctx.for_operator(&metrics);
     let pipe = run_streaming_pipeline(
         input,
         PipelineSinkKind::WindowInput(
@@ -403,6 +404,7 @@ fn execute_cte_ref(
     let mut children = Vec::new();
     let metrics = OperatorMetrics::new_arc();
     ctx.register_flow_plan(plan, &metrics);
+    let ctx = &ctx.for_operator(&metrics);
     let batches = cell
         .rows
         .get_or_init(|| {
@@ -541,6 +543,7 @@ fn execute_cascading_rollup(
     };
     let metrics = OperatorMetrics::new_arc();
     ctx.register_flow_plan(plan, &metrics);
+    let ctx = &ctx.for_operator(&metrics);
     let _flow_op = crate::flow::enter_op(&metrics);
     let start = ProfileStart::now();
 
@@ -735,7 +738,7 @@ impl RootBatches {
             let (rows, profile) = run_sort(
                 input,
                 exprs,
-                ctx,
+                &ctx.for_operator(&metrics),
                 SortOutput::Pull,
                 false,
                 0..usize::MAX,
@@ -1134,6 +1137,7 @@ pub(crate) fn execute_node_stream(
         } => {
             let metrics = OperatorMetrics::new_arc();
             ctx.register_flow_plan(plan, &metrics);
+            let ctx = &ctx.for_operator(&metrics);
             let t0 = ProfileStart::now();
             let (in_batches, child_prof) = execute_node_stream(input, ctx, sink_summary)?;
             let rr = AtomicUsize::new(0);

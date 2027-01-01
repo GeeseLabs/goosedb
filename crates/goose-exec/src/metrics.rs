@@ -174,6 +174,10 @@ pub struct OperatorMetrics {
     flow_op: AtomicU32,
     scan_timing: parking_lot::Mutex<ScanTiming>,
     topn: parking_lot::Mutex<TopNCounters>,
+    /// Outstanding pool credits across every driver of this operator.
+    pub active_reserved_bytes: AtomicU64,
+    /// Highest simultaneous credit, including quantum slack and owned slabs.
+    pub peak_reserved_bytes: AtomicU64,
     pub wall_time_ns: AtomicU64,
     pub rows_in: AtomicU64,
     pub rows_out: AtomicU64,
@@ -335,6 +339,8 @@ impl OperatorMetrics {
             local_operator_ids: self.profile_id.get().copied().into_iter().collect(),
             scan_timing: *self.scan_timing.lock(),
             topn: *self.topn.lock(),
+            active_reserved_bytes: self.active_reserved_bytes.load(Ordering::Relaxed),
+            peak_reserved_bytes: self.peak_reserved_bytes.load(Ordering::Relaxed),
             wall_time_ns: self.wall_time_ns.load(Ordering::Relaxed),
             rows_in: self.rows_in.load(Ordering::Relaxed),
             rows_out: self.rows_out.load(Ordering::Relaxed),
@@ -443,6 +449,10 @@ pub struct MetricsSnapshot {
     #[rkyv(with = rkyv::with::Skip)]
     pub scan_timing: ScanTiming,
     pub topn: TopNCounters,
+    /// Outstanding reservations at the local snapshot boundary.
+    pub active_reserved_bytes: u64,
+    /// Largest high-water mark on any one worker.
+    pub peak_reserved_bytes: u64,
     pub wall_time_ns: u64,
     pub rows_in: u64,
     pub rows_out: u64,
@@ -463,6 +473,10 @@ pub struct MetricsSnapshot {
 
 impl MetricsSnapshot {
     pub(crate) fn merge_spills_from(&mut self, other: &Self) {
+        // A materialized source can grow a new replay buffer after it was
+        // first profiled. Its input rows already belong to the original scan.
+        self.peak_reserved_bytes = self.peak_reserved_bytes.max(other.peak_reserved_bytes);
+        self.active_reserved_bytes = other.active_reserved_bytes;
         self.spilled_bytes = self.spilled_bytes.saturating_add(other.spilled_bytes);
         self.spill_files = self.spill_files.saturating_add(other.spill_files);
     }
@@ -486,6 +500,11 @@ impl MetricsSnapshot {
         }
         self.scan_timing.merge(&other.scan_timing);
         self.topn.merge(&other.topn);
+        self.active_reserved_bytes = self
+            .active_reserved_bytes
+            .saturating_add(other.active_reserved_bytes);
+        // Peaks on separate workers need not have occurred at the same time.
+        self.peak_reserved_bytes = self.peak_reserved_bytes.max(other.peak_reserved_bytes);
         self.wall_time_ns += other.wall_time_ns;
         self.rows_in += other.rows_in;
         self.rows_out += other.rows_out;
@@ -846,6 +865,7 @@ impl ExecutionProfile {
             }
         }
         for (key, value) in [
+            ("peak_reserved_bytes", m.peak_reserved_bytes),
             ("morsels", m.morsels_processed),
             ("bytes", m.bytes_scanned),
             ("pruned_rgs", m.pruned_row_groups),

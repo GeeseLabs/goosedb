@@ -163,6 +163,26 @@ fn render_operator(node: &ExplainNode, pad: &TreePrefix, out: &mut String) {
         if let Some(t) = node.get_metric("output_schedule") {
             writeln!(out, "{prefix}{t}").unwrap();
         }
+        if let Some(peak) = node.get_metric("peak_reserved_bytes")
+            && (peak != "0" || get("spilled_bytes") != "0" || get("spill_files") != "0")
+        {
+            write!(
+                out,
+                "{prefix}peak reserved {}",
+                bytes(peak.parse().unwrap())
+            )
+            .unwrap();
+            if node.get_metric("planned_bytes").is_none() {
+                write!(
+                    out,
+                    "   spilled={} files={}",
+                    bytes(get("spilled_bytes").parse().unwrap()),
+                    count(get("spill_files"))
+                )
+                .unwrap();
+            }
+            out.push('\n');
+        }
         if let Some(planned) = node.get_metric("planned_bytes") {
             writeln!(
                 out,
