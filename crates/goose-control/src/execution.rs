@@ -236,11 +236,8 @@ impl ControlPlane {
                 PreparedStatement::Plan(p) if p.explain.is_some_and(|o| o.format == ExplainFormat::Json)
             ) || matches!(
                 &prepared,
-                PreparedStatement::Direct(
-                    SqlStatement::Delete { explain: Some(o), .. }
-                        | SqlStatement::Update { explain: Some(o), .. }
-                        | SqlStatement::Merge { explain: Some(o), .. }
-                ) if o.format == ExplainFormat::Json
+                PreparedStatement::Direct(SqlStatement::Explain { options, .. })
+                    if options.format == ExplainFormat::Json
             );
             let (mut response, post_commit) = self.execute_sql_inner(
                 prepared,
@@ -850,9 +847,13 @@ impl ControlPlane {
 fn defers_catalog_write_lock(prepared: &PreparedStatement) -> bool {
     matches!(
         prepared,
-        PreparedStatement::Direct(
-            SqlStatement::Delete { .. } | SqlStatement::Update { .. } | SqlStatement::Merge { .. }
-        )
+        PreparedStatement::Direct(stmt)
+            if matches!(
+                stmt.explain_target().0,
+                SqlStatement::Delete { .. }
+                    | SqlStatement::Update { .. }
+                    | SqlStatement::Merge { .. }
+            )
     ) || matches!(
         prepared,
         PreparedStatement::Direct(SqlStatement::Context(ctx))

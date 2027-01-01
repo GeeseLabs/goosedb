@@ -161,9 +161,63 @@ pub(crate) fn encode_table_function_uri(
                 }
                 None => {}
             }
-            for (key, value) in options {
-                write!(out, "&{key}={}", encode_sql_scan_param(value))
+            if let Some(table) = &options.table {
+                write!(out, "&table={}", encode_sql_scan_param(table))
                     .expect("writing to a string cannot fail");
+            }
+            for (key, byte) in [
+                ("delimiter", options.delimiter),
+                ("quote", options.quote),
+                ("escape", options.escape),
+            ] {
+                if let Some(byte) = byte {
+                    let s = std::str::from_utf8(std::slice::from_ref(&byte))
+                        .expect("single-byte option is ASCII UTF-8");
+                    write!(out, "&{key}={}", encode_sql_scan_param(s))
+                        .expect("writing to a string cannot fail");
+                }
+            }
+            for (key, flag) in [
+                ("header", options.header),
+                ("all_varchar", options.all_varchar),
+                ("null_padding", options.null_padding),
+                ("ignore_errors", options.ignore_errors),
+                ("filename", options.filename),
+            ] {
+                if let Some(flag) = flag {
+                    write!(out, "&{key}={flag}").expect("writing to a string cannot fail");
+                }
+            }
+            if let Some(sample_size) = options.sample_size {
+                write!(out, "&sample_size={sample_size}").expect("writing to a string cannot fail");
+            }
+            for nullstr in &options.null_strings {
+                write!(out, "&nullstr={}", encode_sql_scan_param(nullstr))
+                    .expect("writing to a string cannot fail");
+            }
+            for (col, dt) in &options.column_types {
+                write!(
+                    out,
+                    "&column_type={}",
+                    encode_sql_scan_param(&format!("{col}={dt}"))
+                )
+                .expect("writing to a string cannot fail");
+            }
+            for (col, dt) in &options.column_type_hints {
+                write!(
+                    out,
+                    "&column_type_hint={}",
+                    encode_sql_scan_param(&format!("{col}={dt}"))
+                )
+                .expect("writing to a string cannot fail");
+            }
+            for dt in &options.column_type_positions {
+                write!(
+                    out,
+                    "&column_type_pos={}",
+                    encode_sql_scan_param(&dt.to_string())
+                )
+                .expect("writing to a string cannot fail");
             }
             Ok(out)
         }

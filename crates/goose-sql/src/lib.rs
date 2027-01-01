@@ -25,6 +25,7 @@ pub use binder::ContextOptions;
 pub use binder::ContextStatement;
 pub use binder::ContextTarget;
 pub use binder::DynamicPivot;
+pub use binder::FileScanOptions;
 pub use binder::IcebergMetadataTable;
 pub use binder::OptimizeKind;
 pub use binder::PreparedRemoteSql;

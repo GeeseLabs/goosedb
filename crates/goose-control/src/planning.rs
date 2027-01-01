@@ -203,7 +203,7 @@ impl ControlPlane {
         let bound = session.runtime_statement(
             statement.map_err(|e| self.adapt_stateless_error(ControlError::from_statement(e)))?,
         );
-        if !discover && matches!(bound, SqlStatement::DynamicPivot(_)) {
+        if !discover && bound.is_dynamic_pivot() {
             return Ok(None);
         }
         self.authorize_statement(state, &bound)?;
@@ -218,11 +218,22 @@ impl ControlPlane {
             SqlStatement::DynamicPivot(_) => unreachable!("dynamic pivot resolved during binding"),
             SqlStatement::Query(plan) => (plan, None, None),
             SqlStatement::Sink { input, spec } => (input, Some(spec), None),
-            SqlStatement::Explain {
-                plan,
-                sink,
-                options,
-            } => (plan, sink, Some(options)),
+            SqlStatement::Explain { statement, options } => match *statement {
+                SqlStatement::Query(plan) => (plan, None, Some(options)),
+                SqlStatement::Sink { input, spec } => (input, Some(spec), Some(options)),
+                dml @ (SqlStatement::Delete { .. }
+                | SqlStatement::Update { .. }
+                | SqlStatement::Merge { .. }) => {
+                    return Ok(Some(PreparedStatement::Direct(SqlStatement::Explain {
+                        statement: Box::new(dml),
+                        options,
+                    })));
+                }
+                SqlStatement::DynamicPivot(_) => {
+                    unreachable!("dynamic pivot resolved during binding")
+                }
+                _ => unreachable!("EXPLAIN binder validates inner statement"),
+            },
             direct @ (SqlStatement::CreateView { .. }
             | SqlStatement::DropView { .. }
             | SqlStatement::Context(_)

@@ -231,8 +231,14 @@ pub(crate) fn bind_sample_table_function(
     let mut saw_named = false;
     let mut scale_factor = None;
     let mut seed = None;
+    let arg_policy = crate::binder::scan::FunctionArgPolicy {
+        require_unquoted_right_arrow: true,
+        allow_null_key: false,
+        bad_eq_lhs: "Expected a sample scan option name before '='",
+        unsupported_arg: "Invalid sample scan argument",
+    };
     for arg in options {
-        let (name, expr) = scan_argument(arg)?;
+        let (name, expr) = crate::binder::scan::unpack_function_arg(arg, &arg_policy)?;
         let key = match name {
             Some(name) => {
                 saw_named = true;
@@ -287,36 +293,6 @@ fn sample_string_arg(arg: &ast::FunctionArg, key: &str) -> exn::Result<String, S
     exn::bail!(SqlError::invalid_sql(format!(
         "Sample {key} requires a string literal"
     )));
-}
-
-fn scan_argument(arg: &ast::FunctionArg) -> exn::Result<(Option<&str>, &ast::Expr), SqlError> {
-    match arg {
-        ast::FunctionArg::Named {
-            name,
-            arg: ast::FunctionArgExpr::Expr(expr),
-            operator: ast::FunctionArgOperator::RightArrow,
-        } if name.quote_style.is_none() => Ok((Some(&name.value), expr)),
-        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(ast::Expr {
-            kind:
-                ast::ExprKind::BinaryOp {
-                    left,
-                    op: ast::BinaryOperator::Eq,
-                    right,
-                },
-            ..
-        })) => {
-            if let ast::ExprKind::Identifier(name) = &left.kind
-                && name.quote_style.is_none()
-            {
-                return Ok((Some(&name.value), right));
-            }
-            exn::bail!(SqlError::invalid_sql(
-                "Expected a sample scan option name before '='"
-            ));
-        }
-        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(expr)) => Ok((None, expr)),
-        _ => exn::bail!(SqlError::invalid_sql("Invalid sample scan argument")),
-    }
 }
 
 fn scan_number_arg(expr: &ast::Expr, key: &str) -> exn::Result<String, SqlError> {

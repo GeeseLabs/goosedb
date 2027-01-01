@@ -79,11 +79,11 @@ fn new_registration<'a>(ctx: &SessionContext, statement: &'a SqlStatement) -> Op
             return Some(name);
         }
         SqlStatement::Sink { spec, .. } => spec,
-        SqlStatement::Explain {
-            sink: Some(spec),
-            options,
-            ..
-        } if options.analyze => spec,
+        SqlStatement::Explain { statement, options } if options.analyze => match statement.as_ref()
+        {
+            SqlStatement::Sink { spec, .. } => spec,
+            _ => return None,
+        },
         _ => return None,
     };
     if spec.write_mode == goose_ir::SinkWriteMode::ErrorIfExists

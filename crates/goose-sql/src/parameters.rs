@@ -14,7 +14,7 @@
 
 use goose_parser::Kind;
 use goose_parser::Token;
-use goose_parser::lex;
+use goose_parser::TokenCursor;
 
 use crate::SqlError;
 
@@ -37,7 +37,8 @@ fn positional_index(token: Token<'_>, sql: &str) -> exn::Result<Option<usize>, S
 
 pub fn max_positional_parameter(sql: &str) -> exn::Result<usize, SqlError> {
     let mut max = 0;
-    for token in lex(sql).map_err(SqlError::from_parse)? {
+    for token in TokenCursor::new(sql) {
+        let token = token.map_err(SqlError::from_parse)?;
         max = max.max(positional_index(token, sql)?.unwrap_or(0));
     }
     Ok(max)
@@ -133,6 +134,48 @@ pub fn bind_named_literals_mapped(
     })
 }
 
+/// Tracks whether the current top-level statement starts with
+/// `CREATE [OR REPLACE] [TEMP | TEMPORARY] VIEW` in a single token pass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewHeaderState {
+    Start,
+    AfterCreate,
+    AfterOr,
+    AfterReplace,
+    AfterTemp,
+    CreateView,
+    Other,
+}
+
+impl ViewHeaderState {
+    fn advance(self, token: Token<'_>) -> Self {
+        match (self, token.kind) {
+            (Self::CreateView | Self::Other, _) => self,
+            (Self::Start, Kind::Word) if token.text.eq_ignore_ascii_case("create") => {
+                Self::AfterCreate
+            }
+            (Self::AfterCreate, Kind::Word) if token.text.eq_ignore_ascii_case("or") => {
+                Self::AfterOr
+            }
+            (Self::AfterCreate | Self::AfterReplace, Kind::Word)
+                if token.text.eq_ignore_ascii_case("temp")
+                    || token.text.eq_ignore_ascii_case("temporary") =>
+            {
+                Self::AfterTemp
+            }
+            (Self::AfterCreate | Self::AfterReplace | Self::AfterTemp, Kind::Word)
+                if token.text.eq_ignore_ascii_case("view") =>
+            {
+                Self::CreateView
+            }
+            (Self::AfterOr, Kind::Word) if token.text.eq_ignore_ascii_case("replace") => {
+                Self::AfterReplace
+            }
+            _ => Self::Other,
+        }
+    }
+}
+
 fn rewrite<'a>(
     sql: &'a str,
     mut replacement: impl FnMut(Token<'a>) -> exn::Result<Option<(usize, String)>, SqlError>,
@@ -140,8 +183,39 @@ fn rewrite<'a>(
     let mut edits = Vec::new();
     let mut output = String::new();
     let mut copied = 0;
-    for token in lex(sql).map_err(SqlError::from_parse)? {
+    let mut header = ViewHeaderState::Start;
+    let mut paren_depth = 0usize;
+    let mut stmt_has_edit = false;
+    for token in TokenCursor::new(sql) {
+        let token = token.map_err(SqlError::from_parse)?;
+        if token.kind == Kind::Trivia {
+            continue;
+        }
+        if token.kind == Kind::Symbol {
+            match token.text {
+                "(" => paren_depth += 1,
+                ")" => paren_depth = paren_depth.saturating_sub(1),
+                ";" if paren_depth == 0 => {
+                    if header == ViewHeaderState::CreateView && stmt_has_edit {
+                        exn::bail!(SqlError::invalid_sql(
+                            "View definitions cannot contain parameters"
+                        ));
+                    }
+                    header = ViewHeaderState::Start;
+                    stmt_has_edit = false;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        header = header.advance(token);
         if let Some((end, literal)) = replacement(token)? {
+            stmt_has_edit = true;
+            if header == ViewHeaderState::CreateView {
+                exn::bail!(SqlError::invalid_sql(
+                    "View definitions cannot contain parameters"
+                ));
+            }
             output.push_str(&sql[copied..token.span.start]);
             let start = output.len();
             output.push(' ');
@@ -160,27 +234,13 @@ fn rewrite<'a>(
             copied = end;
         }
     }
+    if header == ViewHeaderState::CreateView && stmt_has_edit {
+        exn::bail!(SqlError::invalid_sql(
+            "View definitions cannot contain parameters"
+        ));
+    }
     if edits.is_empty() {
         return Ok(BoundSql::borrowed(sql));
-    }
-    // A client-side literal substitution must obey the same view rule as SqlBinder.
-    for range in crate::split_sql_statement_ranges(sql) {
-        if !crate::binder::first_word(&sql[range.clone()]).eq_ignore_ascii_case("create") {
-            continue;
-        }
-        let index = edits.partition_point(|(_, span)| span.start < range.start);
-        if edits
-            .get(index)
-            .is_some_and(|(_, span)| span.start < range.end)
-            && matches!(
-                crate::syntax::parse(&sql[range]),
-                Ok(crate::syntax::ast::Statement::CreateView(_))
-            )
-        {
-            exn::bail!(SqlError::invalid_sql(
-                "View definitions cannot contain parameters"
-            ));
-        }
     }
     output.push_str(&sql[copied..]);
     Ok(BoundSql {

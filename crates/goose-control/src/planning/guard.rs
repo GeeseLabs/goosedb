@@ -297,15 +297,10 @@ impl ControlPlane {
         state: &CatalogState,
         stmt: &SqlStatement,
     ) -> exn::Result<(), ControlError> {
-        match stmt {
-            SqlStatement::Query(plan)
-            | SqlStatement::Sink { input: plan, .. }
-            | SqlStatement::Explain { plan, .. } => {
-                if let SqlStatement::Sink { spec, .. }
-                | SqlStatement::Explain {
-                    sink: Some(spec), ..
-                } = stmt
-                {
+        let (target, _) = stmt.explain_target();
+        match target {
+            SqlStatement::Query(plan) | SqlStatement::Sink { input: plan, .. } => {
+                if let SqlStatement::Sink { spec, .. } = target {
                     self.check_output(
                         &state.session,
                         spec.table_name.as_deref(),
@@ -408,10 +403,9 @@ impl ControlPlane {
             _ => {}
         }
         if !self.principal.scopes.contains("query:read")
-            && match stmt {
+            && match target {
                 SqlStatement::Query(plan)
                 | SqlStatement::Sink { input: plan, .. }
-                | SqlStatement::Explain { plan, .. }
                 | SqlStatement::Delete { plan, .. }
                 | SqlStatement::Update { plan, .. }
                 | SqlStatement::Merge { plan, .. } => !plan.referenced_tables().is_empty(),

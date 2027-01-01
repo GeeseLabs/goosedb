@@ -113,15 +113,11 @@ impl QueryPreview {
             .describe_statement_schema(statement)
             .map_err(ControlError::from_dataframe)?;
         self.rows = None;
-        let label = match statement {
-            SqlStatement::Query(plan)
-            | SqlStatement::Sink { input: plan, .. }
-            | SqlStatement::Explain { plan, .. } => {
-                let sink = match statement {
-                    SqlStatement::Sink { spec, .. }
-                    | SqlStatement::Explain {
-                        sink: Some(spec), ..
-                    } => Some(spec.as_ref()),
+        let (inner, explain) = statement.explain_target();
+        let label = match inner {
+            SqlStatement::Query(plan) | SqlStatement::Sink { input: plan, .. } => {
+                let sink = match inner {
+                    SqlStatement::Sink { spec, .. } => Some(spec.as_ref()),
                     _ => None,
                 };
                 let (optimized, mut plan_memo) = session
@@ -255,10 +251,10 @@ impl QueryPreview {
             SqlStatement::DropSchema { .. } => "DropSchema",
             SqlStatement::AlterTable { .. } => "AlterTable",
             SqlStatement::RenameTable { .. } => "RenameTable",
-            SqlStatement::Delete { table, explain, .. }
-            | SqlStatement::Update { table, explain, .. }
-            | SqlStatement::Merge { table, explain, .. } => {
-                let write_label = match statement {
+            SqlStatement::Delete { table, .. }
+            | SqlStatement::Update { table, .. }
+            | SqlStatement::Merge { table, .. } => {
+                let write_label = match inner {
                     SqlStatement::Update { .. } => "Update",
                     SqlStatement::Merge { .. } => "Merge",
                     _ => "Delete",
@@ -278,6 +274,7 @@ impl QueryPreview {
                     write_label
                 }
             }
+            SqlStatement::Explain { .. } => unreachable!("explain_target unwraps Explain"),
             SqlStatement::NoOp { .. } => "NoOp",
             SqlStatement::DynamicPivot(_) => exn::bail!(ControlError::invalid_sql(
                 "Dynamic PIVOT requires execution"

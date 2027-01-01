@@ -21,6 +21,7 @@ use goose_ir::SinkSpec;
 use goose_ir::SinkWriteMode;
 use goose_ir::TableScanSpec;
 
+use crate::binder::FileScanOptions;
 use crate::binder::ScanFileFormat;
 use crate::binder::SqlBinder;
 use crate::binder::SqlStatement;
@@ -30,8 +31,6 @@ use crate::binder::etl::lookup_catalog_name;
 use crate::binder::etl::options::EtlOptionBuilder;
 use crate::binder::scan::custom_format_spec;
 use crate::binder::scan::supports_bool_file_option;
-use crate::binder::scan::validate_sample_size;
-use crate::binder::scan::validate_single_byte_option;
 use crate::binder::scope::exact_relation_name;
 use crate::binder::scope::fold_unquoted_parts;
 use crate::error::SqlError;
@@ -241,8 +240,7 @@ impl SqlBinder<'_> {
             let format = ScanFileFormat::parse_copy_from(&inferred).ok_or_else(|| {
                 SqlError::invalid_sql(format!("Unsupported COPY FROM format '{inferred}'"))
             })?;
-            let mut file_options = Vec::new();
-            let mut all_varchar = false;
+            let mut file_options = FileScanOptions::default();
             for (key, value, span) in raw_options {
                 let canonical = if key == "null" {
                     "nullstr"
@@ -259,9 +257,9 @@ impl SqlBinder<'_> {
                                 .with_span(span)
                             );
                         };
-                        let decoded = validate_single_byte_option(canonical, &atom.into_text())
+                        file_options
+                            .set_single_byte(fmt, canonical, &atom.into_text())
                             .map_err(|e| SqlError::at_span(e, span))?;
-                        file_options.push((canonical.to_owned(), decoded));
                     }
                     (fmt, "sample_size") if fmt.is_delimited() => {
                         let OptionValue::Scalar(atom) = value else {
@@ -274,9 +272,9 @@ impl SqlBinder<'_> {
                             SqlError::invalid_sql("sample_size requires a positive integer")
                                 .with_span(span)
                         })?;
-                        let formatted =
-                            validate_sample_size(count).map_err(|e| SqlError::at_span(e, span))?;
-                        file_options.push((canonical.to_owned(), formatted));
+                        file_options
+                            .set_sample_size(fmt, count)
+                            .map_err(|e| SqlError::at_span(e, span))?;
                     }
                     (fmt, k) if supports_bool_file_option(fmt, k) => {
                         let flag = match value {
@@ -299,18 +297,17 @@ impl SqlBinder<'_> {
                         if k == "header" && !flag {
                             by_position = true;
                         }
-                        if k == "all_varchar" {
-                            all_varchar = flag;
-                        }
-                        file_options.push((k.to_owned(), flag.to_string()));
+                        file_options
+                            .set_bool(fmt, k, flag)
+                            .map_err(|e| SqlError::at_span(e, span))?;
                     }
                     (fmt, "nullstr") if fmt.is_delimited() => match value {
                         OptionValue::Scalar(atom) => {
-                            file_options.push((canonical.to_owned(), atom.into_text()));
+                            file_options.null_strings.push(atom.into_text());
                         }
                         OptionValue::List(atoms) => {
                             for atom in atoms {
-                                file_options.push((canonical.to_owned(), atom.into_text()));
+                                file_options.null_strings.push(atom.into_text());
                             }
                         }
                         OptionValue::Flag => exn::bail!(
@@ -326,23 +323,8 @@ impl SqlBinder<'_> {
                     ),
                 }
             }
-            if format.is_delimited()
-                && !all_varchar
-                && let Some(target_schema) = self.provider.table_schema_checked(&table_name)?
-            {
-                if by_position {
-                    for field in &target_schema.fields {
-                        file_options
-                            .push(("column_type_pos".to_owned(), field.data_type.to_string()));
-                    }
-                } else {
-                    for field in &target_schema.fields {
-                        file_options.push((
-                            "column_type_hint".to_owned(),
-                            format!("{}={}", field.name, field.data_type),
-                        ));
-                    }
-                }
+            if let Some(target_schema) = self.provider.table_schema_checked(&table_name)? {
+                file_options.apply_target_schema_hints(format, &target_schema, by_position);
             }
             TableFunctionSpec::File {
                 format,

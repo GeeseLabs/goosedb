@@ -484,7 +484,7 @@ impl ControlPlane {
     ) -> exn::Result<QueryExecutionResponse, ControlError> {
         let session = self.catalog.read_session();
         self.validate_statement_output(&session, &stmt)?;
-        let referenced_tables = match &stmt {
+        let referenced_tables = match stmt.explain_target().0 {
             SqlStatement::DescribeTable { table_name } => session.relation_sources(table_name),
             SqlStatement::CloneTable { source, .. } => session.relation_sources(source),
             SqlStatement::Delete { plan, .. }
@@ -501,6 +501,10 @@ impl ControlPlane {
         };
         drop(session);
         let mut sink_summary = None;
+        let (stmt, explain) = match stmt {
+            SqlStatement::Explain { statement, options } => (*statement, Some(options)),
+            other => (other, None),
+        };
         let (schema, batches, label, workers_used, committed) = match stmt {
             SqlStatement::Context(statement) => {
                 let (output, workers_used, committed) = self
@@ -516,13 +520,12 @@ impl ControlPlane {
             dml @ (SqlStatement::Delete { .. }
             | SqlStatement::Update { .. }
             | SqlStatement::Merge { .. }) => {
-                let (kind, label, table, file_col, pos_col, row_id_col, plan, explain) = match dml {
+                let (kind, label, table, file_col, pos_col, row_id_col, plan) = match dml {
                     SqlStatement::Delete {
                         table,
                         file_col,
                         pos_col,
                         plan,
-                        explain,
                     } => (
                         goose_session::context::DmlKind::Delete,
                         "Delete",
@@ -531,7 +534,6 @@ impl ControlPlane {
                         pos_col,
                         None,
                         plan,
-                        explain,
                     ),
                     SqlStatement::Update {
                         table,
@@ -539,7 +541,6 @@ impl ControlPlane {
                         pos_col,
                         row_id_col,
                         plan,
-                        explain,
                     } => (
                         goose_session::context::DmlKind::Update,
                         "Update",
@@ -548,7 +549,6 @@ impl ControlPlane {
                         pos_col,
                         Some(row_id_col),
                         plan,
-                        explain,
                     ),
                     SqlStatement::Merge {
                         table,
@@ -556,7 +556,6 @@ impl ControlPlane {
                         pos_col,
                         row_id_col,
                         plan,
-                        explain,
                         ..
                     } => (
                         goose_session::context::DmlKind::Merge,
@@ -566,7 +565,6 @@ impl ControlPlane {
                         pos_col,
                         Some(row_id_col),
                         plan,
-                        explain,
                     ),
                     _ => unreachable!("matched Delete, Update, or Merge"),
                 };

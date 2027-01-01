@@ -24,6 +24,12 @@ pub(crate) fn parse(sql: &str) -> exn::Result<ast::Statement, SqlError> {
     goose_parser::parse(sql).map_err(SqlError::from_parse)
 }
 
+pub(crate) fn parse_spanned(
+    sql: &str,
+) -> exn::Result<(ast::Statement, goose_parser::SourceSpan), SqlError> {
+    goose_parser::parse_spanned(sql).map_err(SqlError::from_parse)
+}
+
 pub(crate) fn catalog_command(sql: &str) -> exn::Result<Option<ast::CatalogCommand>, SqlError> {
     goose_parser::catalog_command(sql).map_err(SqlError::from_parse)
 }

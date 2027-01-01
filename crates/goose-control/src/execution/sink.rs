@@ -133,7 +133,8 @@ impl ControlPlane {
         session: &SessionContext,
         statement: &SqlStatement,
     ) -> exn::Result<(), ControlError> {
-        let output = match statement {
+        let (inner, explain) = statement.explain_target();
+        let output = match inner {
             SqlStatement::CreateTable {
                 temporary: false,
                 format,
@@ -145,11 +146,8 @@ impl ControlPlane {
                 Some((Some(name.as_str()), location.as_str()))
             }
             SqlStatement::Sink { spec, .. }
-            | SqlStatement::Explain {
-                options: goose_sql::ExplainOptions { analyze: true, .. },
-                sink: Some(spec),
-                ..
-            } if spec.format != SinkFormat::Memory => {
+                if explain.is_none_or(|o| o.analyze) && spec.format != SinkFormat::Memory =>
+            {
                 Some((spec.table_name.as_deref(), spec.target_path.as_str()))
             }
             SqlStatement::LoadSample(spec) => {
@@ -169,21 +167,11 @@ impl ControlPlane {
                 }
                 _ => None,
             },
-            SqlStatement::Delete {
-                table,
-                explain: None,
-                ..
-            }
-            | SqlStatement::Update {
-                table,
-                explain: None,
-                ..
-            }
-            | SqlStatement::Merge {
-                table,
-                explain: None,
-                ..
-            } => {
+            SqlStatement::Delete { table, .. }
+            | SqlStatement::Update { table, .. }
+            | SqlStatement::Merge { table, .. }
+                if explain.is_none() =>
+            {
                 if let Some(location) = session
                     .dml_output_location(table)
                     .map_err(ControlError::from_dataframe)?

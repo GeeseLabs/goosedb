@@ -26,14 +26,15 @@ use crate::binder::SqlBinder;
 use crate::binder::expr::SelectAliases;
 use crate::binder::expr::bind_data_type;
 use crate::binder::query::reject_unnest;
+use crate::binder::scan::FileScanOptions;
+use crate::binder::scan::FunctionArgPolicy;
 use crate::binder::scan::IcebergMetadataTable;
 use crate::binder::scan::ScanFileFormat;
 use crate::binder::scan::TableFunctionSpec;
 use crate::binder::scan::TimeTravel;
 use crate::binder::scan::custom_format_spec;
 use crate::binder::scan::supports_bool_file_option;
-use crate::binder::scan::validate_sample_size;
-use crate::binder::scan::validate_single_byte_option;
+use crate::binder::scan::unpack_function_arg;
 use crate::binder::scope::BindScope;
 use crate::binder::scope::ident_parts;
 use crate::error::SqlError;
@@ -630,37 +631,18 @@ pub(crate) fn bind_file_table_function(
     let mut from_snapshot_id: Option<i64> = None;
     let mut to_snapshot_id: Option<i64> = None;
     let mut positional_idx = 0usize;
-    let mut options = Vec::new();
+    let mut options = FileScanOptions::default();
     let mut custom_options = Vec::new();
     let mut seen = HashSet::new();
+    let unsupported_msg = format!("{func_name}() received an unsupported argument");
+    let arg_policy = FunctionArgPolicy {
+        require_unquoted_right_arrow: false,
+        allow_null_key: true,
+        bad_eq_lhs: "Expected an option name before '='",
+        unsupported_arg: &unsupported_msg,
+    };
     for arg in args {
-        let (name, expr) = match arg {
-            ast::FunctionArg::Named {
-                name,
-                arg: ast::FunctionArgExpr::Expr(expr),
-                ..
-            } => (Some(name.value.as_str()), expr),
-            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(SqlExpr {
-                kind:
-                    ExprKind::BinaryOp {
-                        left,
-                        op: ast::BinaryOperator::Eq,
-                        right,
-                    },
-                ..
-            })) => {
-                let name = match &left.kind {
-                    ExprKind::Identifier(id) => id.value.as_str(),
-                    ExprKind::Value(v) if matches!(v.value, Value::Null) => "null",
-                    _ => exn::bail!(SqlError::invalid_sql("Expected an option name before '='")),
-                };
-                (Some(name), right.as_ref())
-            }
-            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(expr)) => (None, expr),
-            _ => exn::bail!(SqlError::invalid_sql(format!(
-                "{func_name}() received an unsupported argument"
-            ))),
-        };
+        let (name, expr) = unpack_function_arg(arg, &arg_policy)?;
         let name = if let Some(name) = name {
             name.to_ascii_lowercase()
         } else {
@@ -748,10 +730,9 @@ pub(crate) fn bind_file_table_function(
                 ))),
             },
             TableFnTarget::File(format) => match (*format, key) {
-                (ScanFileFormat::Goose, "table") => options.push((
-                    key.to_owned(),
-                    extract_table_fn_string_arg(binder, expr, func_name)?,
-                )),
+                (ScanFileFormat::Goose, "table") => {
+                    options.table = Some(extract_table_fn_string_arg(binder, expr, func_name)?);
+                }
                 (ScanFileFormat::Iceberg, "snapshot_id") => {
                     if time_travel.is_some() {
                         exn::bail!(SqlError::invalid_sql(format!(
@@ -786,11 +767,11 @@ pub(crate) fn bind_file_table_function(
                 }
                 (fmt, "sample_size") if fmt.is_delimited() => {
                     let count = extract_table_fn_int_arg(binder, expr, func_name, key)?;
-                    options.push((key.to_owned(), validate_sample_size(count)?));
+                    options.set_sample_size(fmt, count)?;
                 }
                 (fmt, "quote" | "delimiter" | "escape") if fmt.is_delimited() => {
                     let raw = text_option_string(binder, expr, key)?;
-                    options.push((key.to_owned(), validate_single_byte_option(key, raw)?));
+                    options.set_single_byte(fmt, key, raw)?;
                 }
                 (fmt, k) if supports_bool_file_option(fmt, k) => {
                     let ExprKind::Value(_) = &expr.kind else {
@@ -801,7 +782,7 @@ pub(crate) fn bind_file_table_function(
                     else {
                         exn::bail!(SqlError::invalid_sql(format!("'{k}' requires a boolean")));
                     };
-                    options.push((k.to_owned(), value.to_string()));
+                    options.set_bool(fmt, k, value)?;
                 }
                 (fmt, "nullstr") if fmt.is_delimited() => {
                     let values = match &expr.kind {
@@ -810,10 +791,9 @@ pub(crate) fn bind_file_table_function(
                         _ => std::slice::from_ref(expr),
                     };
                     for value in values {
-                        options.push((
-                            key.to_owned(),
-                            text_option_string(binder, value, key)?.to_owned(),
-                        ));
+                        options
+                            .null_strings
+                            .push(text_option_string(binder, value, key)?.to_owned());
                     }
                 }
                 (fmt, "columns") if fmt.is_delimited() => {
@@ -845,7 +825,7 @@ pub(crate) fn bind_file_table_function(
                             ))
                         })?;
                         let dt = bind_data_type(&parsed)?;
-                        options.push(("column_type".to_owned(), format!("{col_name}={dt}")));
+                        options.column_types.push((col_name.to_owned(), dt));
                     }
                 }
                 _ => exn::bail!(SqlError::invalid_sql(format!(
@@ -884,32 +864,19 @@ pub(crate) fn apply_insert_csv_hint(spec: &mut TableFunctionSpec, hint: &InsertC
     else {
         return;
     };
-    if !format.is_delimited() {
-        return;
-    }
-    if options
-        .iter()
-        .any(|(k, v)| k == "all_varchar" && v == "true")
-        || options.iter().any(|(k, _)| {
-            matches!(
-                k.as_str(),
-                "column_type" | "column_type_hint" | "column_type_pos"
-            )
-        })
+    if !format.is_delimited()
+        || options.all_varchar == Some(true)
+        || options.has_column_type_config()
     {
         return;
     }
-    let header_false = options.iter().any(|(k, v)| k == "header" && v == "false");
+    let header_false = options.header == Some(false);
     match hint {
         InsertCsvHint::ByName(cols) if !header_false => {
-            for (name, dt) in cols {
-                options.push(("column_type_hint".to_owned(), format!("{name}={dt}")));
-            }
+            options.column_type_hints.extend(cols.iter().cloned());
         }
         InsertCsvHint::ByPosition(types) => {
-            for dt in types {
-                options.push(("column_type_pos".to_owned(), dt.to_string()));
-            }
+            options.column_type_positions.extend(types.iter().cloned());
         }
         InsertCsvHint::ByName(_) => {}
     }

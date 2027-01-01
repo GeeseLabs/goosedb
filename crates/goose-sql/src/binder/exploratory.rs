@@ -36,7 +36,6 @@ use goose_ir::col_ref;
 use goose_ir::lit;
 use goose_ir::next_column_id;
 
-use crate::ExplainOptions;
 use crate::SqlError;
 use crate::binder::SqlBinder;
 use crate::binder::SqlStatement;
@@ -57,7 +56,6 @@ pub struct DynamicPivot {
     on: Expr,
     aggregate: Expr,
     groups: Vec<Expr>,
-    pub(crate) explain: Option<ExplainOptions>,
 }
 
 impl DynamicPivot {
@@ -93,16 +91,7 @@ impl DynamicPivot {
             .into_iter()
             .map(|scalar| (lit(scalar), None))
             .collect();
-        let explain = self.explain;
-        let plan = self.plan(values)?;
-        Ok(match explain {
-            Some(options) => SqlStatement::Explain {
-                plan,
-                sink: None,
-                options,
-            },
-            None => SqlStatement::Query(plan),
-        })
+        Ok(SqlStatement::Query(self.plan(values)?))
     }
 
     fn template_plan(self) -> exn::Result<LogicalPlan, SqlError> {
@@ -306,7 +295,6 @@ impl SqlBinder<'_> {
             on,
             aggregate,
             groups,
-            explain: None,
         })
     }
 
