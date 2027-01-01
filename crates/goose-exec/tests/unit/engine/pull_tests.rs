@@ -447,9 +447,12 @@ mod simulated {
                 )
             });
             let (plan, catalog) = large_table();
-            let config = ExecutionConfig::default()
+            let mut config = ExecutionConfig::default()
                 .with_num_drivers(2)
                 .with_batch_size(ROWS);
+            if simulated {
+                config.query_deadline = QueryDeadline::after_ms_for_host(&context, Some(5));
+            }
             let cancelled = Arc::new(AtomicBool::new(false));
             let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let output: RootOutput = {

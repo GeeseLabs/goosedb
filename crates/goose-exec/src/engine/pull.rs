@@ -690,11 +690,11 @@ pub fn execute_to_output(
     ctx: &ExecutionContext<'_>,
     output: &RootOutput,
 ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), ExecError> {
-    ctx.check_cancelled()?;
     let started = ProfileStart::now();
     let host = ctx.resolve_or_build_host();
     let _query = crate::pool::MorselThreadPool::enter_query_for_host(&host, &ctx.config.tenant);
     let _deadline = ctx.config.query_deadline.enter_for_host(host);
+    ctx.check_cancelled()?;
     let pool = MemoryPool::for_execution(ctx.memory_pool.as_ref(), ctx.config.memory_limit_bytes);
     let cache = CteResults::default();
     let mut flow = crate::engine::LocalFlowScope::start(plan, ctx, &pool, false);
@@ -883,6 +883,9 @@ impl LocalStreamContext {
         if config.scan_byte_budget.remaining().is_none() {
             config.scan_byte_budget = ScanByteBudget::current();
         }
+        // The initial check must use the same clock as subsequent pulls,
+        // including when the caller has no active deadline scope.
+        let _deadline = config.query_deadline.enter_for_host(Arc::clone(&host));
         context.check_cancelled()?;
         let pool =
             MemoryPool::for_execution(context.memory_pool.as_ref(), config.memory_limit_bytes);
