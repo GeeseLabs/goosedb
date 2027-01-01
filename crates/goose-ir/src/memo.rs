@@ -59,13 +59,42 @@ use crate::stats::RowEstimate;
 use crate::stats::cardinality::CteEstimates;
 use crate::stats::cardinality::estimate_node_with;
 
-/// Interned structural identifier for a [`LogicalPlan`] subtree within one [`PlanMemo`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// Numeric identity of a node within a plan. A [`PlanMemo`] interns
+/// structurally identical logical subtrees, while execution assigns a
+/// distinct identity to each physical operator in a query.
+#[repr(transparent)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
 pub struct PlanId(u32);
 
 impl PlanId {
+    pub const fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
     pub const fn as_u32(self) -> u32 {
         self.0
+    }
+
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl std::fmt::Display for PlanId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
     }
 }
 
@@ -467,7 +496,7 @@ impl PlanMemo {
             .cte_replay_slots
             .entry((ref_id, def_id))
             .or_insert_with(|| {
-                let producer_schema = &self.entries[def_id.0 as usize].schema;
+                let producer_schema = &self.entries[def_id.as_usize()].schema;
                 cte_replay_slots(producer_schema, consumer_schema)
             });
         *slots.get(index)?
@@ -556,7 +585,7 @@ impl PlanMemo {
     /// Intern `plan` bottom-up, returning its canonical physical [`PlanId`].
     #[stacksafe]
     pub fn intern(&mut self, plan: &LogicalPlan) -> PlanId {
-        let mut child_buf = [PlanId(0); 2];
+        let mut child_buf = [PlanId::new(0); 2];
         let mut child_vec: Vec<PlanId> = Vec::new();
         let mut count = 0usize;
         let Ok(()) = plan.try_for_each_child(|child| {
@@ -592,7 +621,7 @@ impl PlanMemo {
         if let Some(&id) = ptrs.get(&ptr) {
             return id;
         }
-        let mut child_buf = [PlanId(0); 2];
+        let mut child_buf = [PlanId::new(0); 2];
         let mut child_vec: Vec<PlanId> = Vec::new();
         let mut count = 0usize;
         let Ok(()) = plan.try_for_each_child(|child| {
@@ -630,7 +659,7 @@ impl PlanMemo {
         let hash = hasher.finish();
         if let Some(bucket) = self.buckets.get(&hash) {
             for &id in bucket.as_slice() {
-                let entry = &self.entries[id.0 as usize];
+                let entry = &self.entries[id.as_usize()];
                 if entry.children.as_slice() == child_ids
                     && entry.op.matches_physical(&entry.schema, plan)
                 {
@@ -647,9 +676,9 @@ impl PlanMemo {
         let schema = self.derive_schema_from_children(plan, child_ids, base_schema.as_ref());
         let mut features = PlanFeatures::compute_shallow(plan);
         for &cid in child_ids {
-            features = features.union(self.entries[cid.0 as usize].features);
+            features = features.union(self.entries[cid.as_usize()].features);
         }
-        let id = PlanId(self.entries.len() as u32);
+        let id = PlanId::new(u32::try_from(self.entries.len()).expect("plan id space exhausted"));
         self.entries.push(InternEntry {
             op: PlanOpSnapshot::from_plan(plan, base_schema),
             children: SmallChildren::from_slice(child_ids),
@@ -666,13 +695,13 @@ impl PlanMemo {
     /// Return the precomputed operator feature bitmask for an interned [`PlanId`] in O(1).
     #[inline]
     pub fn features_of(&self, id: PlanId) -> PlanFeatures {
-        self.entries[id.0 as usize].features
+        self.entries[id.as_usize()].features
     }
 
     /// Return the interned child [`PlanId`] slice for an interned [`PlanId`] in O(1).
     #[inline]
     pub fn child_ids_of(&self, id: PlanId) -> &[PlanId] {
-        self.entries[id.0 as usize].children.as_slice()
+        self.entries[id.as_usize()].children.as_slice()
     }
 
     fn intern_base_schema(&mut self, schema: &Schema) -> Arc<Schema> {
@@ -706,11 +735,11 @@ impl PlanMemo {
             | LogicalPlan::Limit { .. }
             | LogicalPlan::WithCtes { .. } => child_ids
                 .last()
-                .map(|&id| Arc::clone(&self.entries[id.0 as usize].schema))
+                .map(|&id| Arc::clone(&self.entries[id.as_usize()].schema))
                 .unwrap_or_else(|| Arc::new(plan.schema())),
             LogicalPlan::Unnest { fields, .. } => {
                 if let Some(&cid) = child_ids.first() {
-                    let mut schema = (*self.entries[cid.0 as usize].schema).clone();
+                    let mut schema = (*self.entries[cid.as_usize()].schema).clone();
                     schema.fields.extend(fields.iter().cloned());
                     Arc::new(schema)
                 } else {
@@ -729,9 +758,9 @@ impl PlanMemo {
             }
             LogicalPlan::Project { schema, .. } | LogicalPlan::Union { schema, .. } => {
                 if let Some(&cid) = child_ids.first()
-                    && physical_schema_eq(schema, &self.entries[cid.0 as usize].schema)
+                    && physical_schema_eq(schema, &self.entries[cid.as_usize()].schema)
                 {
-                    Arc::clone(&self.entries[cid.0 as usize].schema)
+                    Arc::clone(&self.entries[cid.as_usize()].schema)
                 } else {
                     Arc::new(schema.clone())
                 }
@@ -741,9 +770,9 @@ impl PlanMemo {
                     kind,
                     JoinKind::Regular(crate::JoinType::LeftSemi | crate::JoinType::LeftAnti)
                 ) && let Some(&cid) = child_ids.first()
-                    && physical_schema_eq(schema, &self.entries[cid.0 as usize].schema)
+                    && physical_schema_eq(schema, &self.entries[cid.as_usize()].schema)
                 {
-                    Arc::clone(&self.entries[cid.0 as usize].schema)
+                    Arc::clone(&self.entries[cid.as_usize()].schema)
                 } else {
                     Arc::new(schema.clone())
                 }
@@ -757,7 +786,7 @@ impl PlanMemo {
 
     /// Return the cached derived output [`Schema`] for an interned [`PlanId`] in O(1).
     pub fn schema_of(&self, id: PlanId) -> Arc<Schema> {
-        Arc::clone(&self.entries[id.0 as usize].schema)
+        Arc::clone(&self.entries[id.as_usize()].schema)
     }
 
     /// Intern `plan` and return its cached derived output [`Schema`].
@@ -890,7 +919,7 @@ impl PlanMemo {
                 }
             }
             LogicalPlan::WithCtes { ctes, body } => {
-                let child_ids = self.entries[id.0 as usize].children.clone();
+                let child_ids = self.entries[id.as_usize()].children.clone();
                 let child_slice = child_ids.as_slice();
                 let mut cur_scope = scope;
                 let mut safe = true;
@@ -908,7 +937,7 @@ impl PlanMemo {
                 body_props
             }
             _ => {
-                let child_ids = self.entries[id.0 as usize].children.clone();
+                let child_ids = self.entries[id.as_usize()].children.clone();
                 let child_slice = child_ids.as_slice();
                 let mut child_props = Vec::with_capacity(child_slice.len());
                 let Ok(()) = plan.try_for_each_child(|child| {
@@ -918,7 +947,7 @@ impl PlanMemo {
                 });
                 let schemas: Vec<_> = child_slice
                     .iter()
-                    .map(|cid| self.entries[cid.0 as usize].schema.as_ref())
+                    .map(|cid| self.entries[cid.as_usize()].schema.as_ref())
                     .collect();
                 Arc::new(LogicalProperties::from_shared_children(
                     plan,
@@ -989,7 +1018,7 @@ impl PlanMemo {
         }
         self.counters.stat_misses += 1;
         let est = if let LogicalPlan::WithCtes { ctes: defs, body } = plan {
-            let child_ids = self.entries[id.0 as usize].children.clone();
+            let child_ids = self.entries[id.as_usize()].children.clone();
             let child_slice = child_ids.as_slice();
             let mut scoped = ctes.clone();
             let mut cur_scope = scope;
