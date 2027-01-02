@@ -247,7 +247,7 @@ jobs:
                 "goose "[0-9]*) printf "%s\n" "$version" ;;
                 *) printf "Unexpected version output: %s\n" "$version" >&2; exit 1 ;;
               esac
-              out="$("$bin" sql --format jsonl "SELECT 42 AS answer")"
+              out="$("$bin" --format jsonl -c "SELECT 42 AS answer")"
               if [ "$out" != "{\"answer\":42}" ]; then
                 printf "Unexpected smoke query output: %s\n" "$out" >&2
                 exit 1
@@ -297,7 +297,7 @@ jobs:
           cargo build --release --locked --target "$env:TARGET" -p goose-cli -p goose-dataframe
           $buildDir = "target\$env:TARGET\release"
           & "$buildDir\goose.exe" --version
-          $out = & "$buildDir\goose.exe" sql --format jsonl "SELECT 42 AS answer"
+          $out = & "$buildDir\goose.exe" --format jsonl -c "SELECT 42 AS answer"
           if (($out -join "`n").Trim() -cne '{"answer":42}') {
             throw "Unexpected Windows release smoke output: $out"
           }
