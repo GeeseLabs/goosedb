@@ -244,3 +244,157 @@ fn join_key_copies_are_admitted_once_and_shared() {
     drop(shared);
     assert_eq!(pool.reserved_bytes(), 0);
 }
+
+#[test]
+fn tile_probe_admission_can_flush_the_downstream_sort_before_emitting_rows() {
+    use goose_exec::FastPath;
+    use goose_exec::FastPathSwitches;
+    use goose_exec::test_utils::operators::sort::FinishSortParams;
+    use goose_exec::test_utils::operators::sort::SortPrograms;
+    use goose_exec::test_utils::operators::sort::finish_sort_states;
+    use goose_vector::SpillRuntime;
+
+    use crate::engine::steps::GlobalSinkResult;
+    use crate::engine::steps::StreamStep;
+
+    // Exercise both one batch and the late-bound split path.
+    for batch_size in [1024, 512] {
+        let config = ExecutionConfig {
+            batch_size,
+            num_drivers: 4,
+            fast_paths: FastPathSwitches::disabling(
+                [FastPath::JoinDirectProbe].into_iter().collect(),
+            ),
+            ..Default::default()
+        };
+        let pool = goose_exec::MemoryPool::new(1 << 20);
+        let disk = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
+        let catalog = Default::default();
+        let ctx = ExecutionContext::local(&config, &catalog)
+            .with_memory_pool(pool.clone())
+            .with_spill_runtime(disk.clone());
+        let values = |name| PhysicalPlan::Values {
+            schema: Schema::new(vec![Field::new(name, DataType::Int64, false)]),
+            rows: (0..128).map(|k| vec![ScalarValue::Int64(k)]).collect(),
+        };
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("p", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let probe_schema = values("p").schema();
+        let join = PhysicalPlan::HashJoin {
+            left: Box::new(values("p")),
+            right: Box::new(values("b")),
+            build_side: Default::default(),
+            join_type: JoinType::Inner,
+            on: vec![(goose_ir::col("p"), goose_ir::col("b"))],
+            filter: None,
+            null_equals_null: vec![],
+            schema: schema.as_ref().clone(),
+            output_projection: None,
+        };
+        let BuiltJoin::Full {
+            table,
+            probe_keys,
+            right_profile,
+            ..
+        } = build_one_join(&join, &Default::default(), None, None, vec![], true, &ctx).unwrap()
+        else {
+            panic!("expected an in-memory build")
+        };
+        let step = StreamStep::HashJoinProbe {
+            table,
+            probe_keys,
+            right_profile,
+            residual_filter: None,
+            probe_schema: probe_schema.clone(),
+            output_schema: schema.clone(),
+            output_projection: None,
+            batch_size: config.batch_size,
+            early_stop: false,
+            name: "HashJoinExec (Inner)".to_owned(),
+        };
+        let order = Arc::new(vec![SortExpr::new(goose_ir::col("p"), true, false)]);
+        let metrics = OperatorMetrics::new_arc();
+        let kind = PipelineSinkKind::Sort(
+            schema.clone(),
+            SortPrograms::new(order.clone()),
+            metrics.clone(),
+        );
+        let mut sink = build_driver_sink(&kind, 0, 4, &ctx, &metrics).unwrap();
+        let keys = (0..1024).rev().map(ScalarValue::Int64).collect::<Vec<_>>();
+        let input = goose_test_kit::fixtures::row_batch(&probe_schema, std::slice::from_ref(&keys));
+        let mut held = MemoryReservation::new(Some(pool.clone()), "sibling");
+        // An empty sorter cannot free space for the probe. The original limit
+        // must still apply, without leaking credit or emitting a prefix.
+        held.try_grow(pool.available_bytes() - 4096).unwrap();
+        let before = pool.reserved_bytes();
+        let error = apply_steps_and_feed(
+            input.clone(),
+            std::slice::from_ref(&step),
+            &mut [Default::default()],
+            &mut sink,
+            &ctx,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        assert_eq!(pool.reserved_bytes(), before);
+        held.clear();
+        let buffered = goose_test_kit::fixtures::row_batch(&schema, &[keys.clone(), keys]);
+        apply_steps_and_feed(buffered, &[], &mut [], &mut sink, &ctx).unwrap();
+        assert_eq!(disk.bytes_spilled(), 0);
+        held.try_grow(pool.available_bytes() - 4096).unwrap();
+        let cancelled = ctx
+            .clone()
+            .with_shared_cancelled(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let error = apply_steps_and_feed(
+            input.clone(),
+            std::slice::from_ref(&step),
+            &mut [Default::default()],
+            &mut sink,
+            &cancelled,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
+        assert_eq!(disk.bytes_spilled(), 0);
+        assert_eq!(pool.reserved_bytes(), before);
+        apply_steps_and_feed(input, &[step], &mut [Default::default()], &mut sink, &ctx).unwrap();
+        assert!(disk.bytes_spilled() > 0);
+        drop(held);
+        let GlobalSinkResult::SortStates(states) =
+            collect_global_sink_result(kind, vec![sink], false, &mut None, &ctx).unwrap()
+        else {
+            panic!("expected sort states")
+        };
+        let stream = finish_sort_states(
+            states,
+            FinishSortParams {
+                schema,
+                sort_exprs: &order,
+                batch_size: config.batch_size,
+                drivers: 4,
+                fetch: None,
+                skip: 0,
+                memory_pool: Some(pool.clone()),
+                spill_runtime: Some(disk.clone()),
+                cancelled: None,
+                parent_cancelled: None,
+                metrics: &metrics,
+            },
+        )
+        .unwrap();
+        let mut expected =
+            (0..1024).flat_map(|k| std::iter::repeat_n(k, if k < 128 { 2 } else { 1 }));
+        while let Some(batch) = stream.next_batch().unwrap() {
+            for row in batch.active_indices() {
+                let key = ScalarValue::Int64(expected.next().unwrap());
+                assert_eq!(batch.get_row(row), [key.clone(), key]);
+            }
+        }
+        assert_eq!(expected.next(), None);
+        drop(stream);
+        assert_eq!(pool.reserved_bytes(), 0);
+        assert!(pool.peak_bytes() <= pool.limit_bytes());
+        assert_eq!(disk.live_bytes(), 0);
+    }
+}
