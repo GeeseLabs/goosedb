@@ -34,7 +34,6 @@ use goose_vector::row_vector_chunk_decode_reservation;
 use parking_lot::Mutex;
 
 use crate::DistributedError;
-use crate::decode_wire_chunk;
 use crate::partition_store::ExchangeDirectory;
 use crate::partition_store::ShufflePartitionStore;
 use crate::protocol::ChunkPayload;
@@ -46,6 +45,7 @@ use crate::pull_stream::ShuffleChunkFetcher;
 use crate::transport::framing::write_frame_for;
 use crate::transport::read_frame_bounded;
 use crate::transport::tunnel::TunnelResultChannel;
+use crate::wire_codec::decode_wire_chunk;
 
 const TARGET_BYTES: usize = 1 << 20;
 
@@ -179,7 +179,7 @@ pub(crate) fn sender_for_tenant(
                 let compress = charge
                     .try_grow(encoder.encoded_bytes().saturating_mul(3))
                     .is_ok();
-                let bytes = crate::finish_wire_chunk(encoder, compress);
+                let bytes = crate::wire_codec::finish_wire_chunk(encoder, compress);
                 charge.try_resize(bytes.capacity())?;
                 if count == 1 || bytes.len() <= TARGET_BYTES {
                     break Some(bytes);

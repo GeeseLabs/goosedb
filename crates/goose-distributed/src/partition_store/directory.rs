@@ -49,18 +49,6 @@ pub struct PartitionByteSlice {
     pub remote_block: Option<RemoteBlockExtent>,
 }
 
-impl PartitionByteSlice {
-    /// Byte span covered by this slice (`0` if empty or unbounded `u64::MAX` sentinel).
-    #[cfg(feature = "test-utils")]
-    pub fn bounded_bytes(&self) -> u64 {
-        if self.end_offset == u64::MAX {
-            0
-        } else {
-            self.end_offset.saturating_sub(self.start_offset)
-        }
-    }
-}
-
 /// Splits a logical byte-range slice against sorted, disjoint `remote_extents` for its partition.
 /// Local gaps retain `remote_block: None`; overlapped remote blocks receive `remote_block: Some`.
 fn split_slice_for_remote(

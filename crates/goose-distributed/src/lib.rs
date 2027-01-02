@@ -70,12 +70,17 @@ pub use dispatch::DispatchObserver;
 pub use global::DistributedGlobalContext;
 #[cfg(not(feature = "test-utils"))]
 pub(crate) use protocol::key_range_codec as runtime_filter_codec;
+#[cfg(feature = "test-utils")]
 pub use wire_codec::FormatWireColumnCodec;
-pub use wire_codec::Lz4WireChunkCompression;
+#[cfg(feature = "test-utils")]
 pub use wire_codec::MAX_DECOMPRESSED_CHUNK_BYTES;
+#[cfg(feature = "test-utils")]
 pub use wire_codec::decode_wire_chunk;
+#[cfg(feature = "test-utils")]
 pub use wire_codec::encode_wire_chunk_compressed;
+#[cfg(feature = "test-utils")]
 pub use wire_codec::finish_wire_chunk;
+#[cfg(feature = "test-utils")]
 pub use wire_codec::try_encode_wire_chunk_compressed;
 
 pub(crate) mod job_registry;

@@ -30,11 +30,11 @@ use goose_exec::metrics::shuffle::{self};
 use goose_vector::RowVector;
 use parking_lot::Mutex;
 
-use crate::decode_wire_chunk;
 use crate::packed;
 use crate::protocol::ChunkPayload;
 use crate::protocol::ChunkRun;
 use crate::protocol::IncomingExchangeSpec;
+use crate::wire_codec::decode_wire_chunk;
 
 pub(crate) const PREFETCH_MIN_POOL_BYTES: usize = 64 << 20;
 pub(crate) const PREFETCH_MIN_CHUNKS: u64 = 8;

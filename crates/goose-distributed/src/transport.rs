@@ -51,9 +51,10 @@ pub(crate) use client::ConnectionPool;
 pub use client::DataLaneShuffleFetcher;
 pub use client::RpcAuthToken;
 pub(crate) use client::clear_credit_connections_in;
+#[cfg(feature = "test-utils")]
 pub use client::probe_worker;
 pub use client::probe_worker_in_with_auth;
-pub use client::probe_worker_with_auth;
+pub(crate) use client::probe_worker_with_auth;
 pub(crate) use client::read_static_progress;
 #[cfg(feature = "test-utils")]
 pub use client::send_control_rpc;
@@ -61,6 +62,7 @@ pub(crate) use client::send_control_rpc_with_auth;
 #[cfg(feature = "test-utils")]
 pub use client::send_data_rpc;
 pub(crate) use client::send_result_stage_with_auth;
+#[cfg(feature = "test-utils")]
 pub use client::send_rpc;
 pub(crate) use client::send_rpc_typed_in_pool_with_auth;
 pub use client::send_rpc_with_auth;
@@ -90,12 +92,13 @@ pub use tunnel::TUNNEL_FRAME_REQUEST;
 pub use tunnel::TunnelSender;
 pub use tunnel::TunnelSession;
 pub use tunnel::decode_tunnel_frame;
-pub use tunnel::dispatch_coordinator_tunnel_request;
 pub use tunnel::dispatch_coordinator_tunnel_request_in;
 pub use tunnel::encode_tunnel_frame;
 pub use tunnel::is_tunnel_addr;
+#[cfg(feature = "test-utils")]
 pub use tunnel::register_worker_tunnel;
 pub use tunnel::register_worker_tunnel_in;
 pub use tunnel::tunnel_coordinator_addr;
+#[cfg(feature = "test-utils")]
 pub use tunnel::unregister_worker_tunnel;
 pub use tunnel::unregister_worker_tunnel_in;

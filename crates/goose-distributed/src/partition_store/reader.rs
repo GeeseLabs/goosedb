@@ -147,11 +147,6 @@ impl ShufflePartitionStore {
         &self.host
     }
 
-    /// Returns this store's configured three-tier reservoir parameters.
-    pub fn reservoir_config(&self) -> ShuffleReservoirConfig {
-        self.reservoir.config()
-    }
-
     /// Returns `true` when shuffle memory is at or above the 45% low watermark (or draining),
     /// signaling that new overlap pairs should fall back to materialized stages.
     pub fn is_above_low_watermark(&self) -> bool {

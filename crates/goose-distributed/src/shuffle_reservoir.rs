@@ -1127,17 +1127,6 @@ impl WorkerShuffleReservoir {
         st.core.q_local > 0 || st.core.q_s3 > 0
     }
 
-    #[cfg(feature = "test-utils")]
-    pub fn inflight_slot_counts(&self) -> (usize, usize) {
-        let st = self.state.lock();
-        (st.core.q_local, st.core.q_s3)
-    }
-
-    #[cfg(feature = "test-utils")]
-    pub fn local_disk_healthy(&self) -> bool {
-        self.state.lock().core.local_disk_healthy
-    }
-
     /// Updates observed hot bytes when a chunk enters `ShufflePartitionStore` and opens the
     /// dual-watermark gate if `reserved_bytes >= high_watermark`.
     pub fn observe_hot_admit(&self, chunk_bytes: usize, pool_reserved_bytes: usize) -> bool {
@@ -1253,17 +1242,6 @@ impl WorkerShuffleReservoir {
             DrainSlotAttempt::Acquired(guard) => Some(guard),
             DrainSlotAttempt::Busy | DrainSlotAttempt::NoEligibleTier => None,
         }
-    }
-
-    /// Marks local disk unhealthy (e.g. after `ENOSPC`) so subsequent drains route straight to S3
-    /// until the cooldown window elapses.
-    #[cfg(feature = "test-utils")]
-    pub fn mark_local_disk_failed(&self) {
-        let now = self.host.monotonic_ns();
-        let mut st = self.state.lock();
-        st.core.local_disk_healthy = false;
-        st.local_disk_unhealthy_since_ns = Some(now);
-        self.cv.notify_all();
     }
 
     fn finish_slot(

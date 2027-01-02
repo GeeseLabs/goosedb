@@ -47,7 +47,6 @@ use goose_vector::RowVector;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
-use crate::decode_wire_chunk;
 use crate::global::PullPrefetchTask;
 use crate::partition_store::DEFAULT_FETCH_BATCH_BYTES;
 use crate::partition_store::FetchChunkRequest;
@@ -58,6 +57,7 @@ use crate::partition_store::PartitionByteSlice;
 use crate::partition_store::ShufflePartitionStore;
 use crate::protocol::ChunkPayload;
 use crate::stage_sessions::StageSessions;
+use crate::wire_codec::decode_wire_chunk;
 
 /// Minimum in-flight fetch budget so every pull stream can make forward progress.
 pub const MIN_INFLIGHT_FETCH_BYTES: usize = 64 * 1024;
