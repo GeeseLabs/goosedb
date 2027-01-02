@@ -158,8 +158,8 @@ fn bind(case: Case) -> (RowVector, Option<CompiledProgram>, CompiledProgram) {
     let schema = &batch.schema;
     let predicate = filter
         .as_ref()
-        .map(|p| ExprCompiler::compile_filter(p, schema, None).unwrap());
-    let output = ExprCompiler::compile_one(&expr, schema, None).unwrap();
+        .map(|p| ExprCompiler::compile_filter(p, schema).unwrap());
+    let output = ExprCompiler::compile_one(&expr, schema).unwrap();
     (batch, predicate, output)
 }
 

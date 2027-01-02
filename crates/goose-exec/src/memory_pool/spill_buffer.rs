@@ -35,7 +35,6 @@ pub(crate) use self::accounting::classify_batch_allocations;
 pub use self::accounting::finish_spill_partitions;
 pub(crate) use self::accounting::reservation_matches_pool;
 pub use self::accounting::try_precharge_batch;
-pub use self::buffer::BatchCoalescer;
 pub(crate) use self::buffer::DEFAULT_COALESCE_MAX_BYTES;
 pub use self::buffer::SpillableBatchBuffer;
 use crate::error::ExecError;
@@ -166,7 +165,7 @@ pub struct ReplayableBatches {
 }
 
 impl ReplayableBatches {
-    pub fn num_rows(&self) -> usize {
+    pub(crate) fn num_rows(&self) -> usize {
         self.rows
     }
 

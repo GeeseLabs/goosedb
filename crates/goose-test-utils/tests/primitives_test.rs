@@ -1015,7 +1015,7 @@ fn first_lane_fault_keeps_its_own_operator_and_operands() {
         let mut lowerer = LaneLowerer::new(&schema);
         lowerer.lower_expr(&expr, &schema).unwrap();
         let actual = diagnose(lowerer).expect("live SQL fault");
-        let expected = ExprCompiler::compile_one(&expr, &schema, None)
+        let expected = ExprCompiler::compile_one(&expr, &schema)
             .unwrap()
             .eval_one(&batch, None)
             .unwrap_err();

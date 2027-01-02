@@ -633,7 +633,7 @@ const DEFAULT_BROADCAST_BYTES: u64 = 32 * 1024 * 1024;
 /// limit nor host/container memory capacity is available.
 pub const DEFAULT_WORKER_INBOX_LIMIT_BYTES: usize = 2 * 1024 * 1024 * 1024;
 /// Upper bound on automatic host-derived worker shuffle inbox capacity.
-pub const MAX_DEFAULT_WORKER_INBOX_LIMIT_BYTES: usize = 16 * 1024 * 1024 * 1024;
+const MAX_DEFAULT_WORKER_INBOX_LIMIT_BYTES: usize = 16 * 1024 * 1024 * 1024;
 const MAX_DEFAULT_EXCHANGE_CREDIT_WINDOW_BYTES: usize = 128 * 1024 * 1024;
 
 pub fn default_worker_inbox_limit_bytes_for_host(host: &GlobalContext) -> usize {
@@ -661,7 +661,7 @@ pub const DEFAULT_AQE_SWAP_BUILD_RATIO: u64 = 3;
 
 /// Default inline byte threshold for non-streaming terminal root stages before switching to
 /// `ShufflePartitionStore` + `ResultPartitionPager`.
-pub const DEFAULT_RESULT_PAGE_INLINE_THRESHOLD_BYTES: u64 = 1024 * 1024;
+const DEFAULT_RESULT_PAGE_INLINE_THRESHOLD_BYTES: u64 = 1024 * 1024;
 
 /// Experiment switches read once per default configuration: `GOOSE_AQE_DISABLE=1` turns off
 /// adaptive stage planning, `GOOSE_AQE_SWAP_BUILD=0` disables the committed-input build swap and
@@ -774,19 +774,8 @@ impl ExecutionConfig {
         }
     }
 
-    pub fn with_host(mut self, host: Arc<GlobalContext>) -> Self {
-        self.host = Some(host);
-        self
-    }
-
     pub fn with_tenant(mut self, tenant: goose_ir::TenantTag) -> Self {
         self.tenant = tenant;
-        self
-    }
-
-    /// Override the empirically calibrated physical [`CostProfile`](crate::planner::CostProfile).
-    pub fn with_cost_profile(mut self, cost_profile: crate::planner::CostProfile) -> Self {
-        self.cost_profile = cost_profile;
         self
     }
 

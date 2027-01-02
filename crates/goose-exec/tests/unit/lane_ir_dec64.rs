@@ -300,12 +300,8 @@ fn dec64_narrow_wide_transitions_i64_min_and_nulls_match_ordinary() {
     let cmp_lt = binary(a_expr, BinaryOp::Lt, b_expr);
 
     // Check scalar expressions directly via ExprCompiler against exact Rust reference.
-    let prog = ExprCompiler::compile(
-        &[sum_ab.clone(), prod_ab.clone(), neg_a, cmp_lt],
-        &schema,
-        None,
-    )
-    .unwrap();
+    let prog =
+        ExprCompiler::compile(&[sum_ab.clone(), prod_ab.clone(), neg_a, cmp_lt], &schema).unwrap();
     let cols = prog.eval(&batch).unwrap();
     for i in 0..n {
         if i == 135 || i == 140 {
@@ -428,7 +424,7 @@ fn dec64_precision_overflow_and_masked_dead_branch() {
         right: Box::new(col_ref(schema.field(1))),
         data_type: DataType::Decimal(6, 2),
     };
-    let unmasked = ExprCompiler::compile_one(&doubled, &schema, None).unwrap();
+    let unmasked = ExprCompiler::compile_one(&doubled, &schema).unwrap();
     assert_eq!(
         unmasked.eval_one(&batch, None).unwrap_err().code,
         ErrorCode::Overflow
@@ -441,7 +437,7 @@ fn dec64_precision_overflow_and_masked_dead_branch() {
         else_expr: Some(Box::new(lit(ScalarValue::Decimal128(0, 6, 2)))),
         data_type: DataType::Decimal(6, 2),
     };
-    let prog = ExprCompiler::compile_one(&guarded, &schema, None).unwrap();
+    let prog = ExprCompiler::compile_one(&guarded, &schema).unwrap();
     let out = prog.eval_one(&batch, None).unwrap();
     assert_eq!(out.get_scalar(0), ScalarValue::Decimal128(999_998, 6, 2));
     assert_eq!(out.get_scalar(1), ScalarValue::Decimal128(0, 6, 2));
@@ -558,7 +554,7 @@ fn dec64_batch_staging_large_batch_flush_mid_batch_growth_and_dict_lut_edge_case
         lit(ScalarValue::Decimal128(5, 15, 2)),
     );
     let (group_exprs, aggr_exprs, out_schema, exec_grouped) = make_q01_agg_parts(&schema, true);
-    let filter_prog = ExprCompiler::compile_filter(&filter_expr, &schema, None).unwrap();
+    let filter_prog = ExprCompiler::compile_filter(&filter_expr, &schema).unwrap();
     let sel = filter_prog.eval_filter(&batch).unwrap();
     let mut filtered_batch = batch.clone();
     filtered_batch.selection = Some(sel);
@@ -828,7 +824,6 @@ fn dec64_try_preserves_negative_sign_for_captured_and_returned_decimals() {
             masked_try,
         ],
         &schema,
-        None,
     )
     .unwrap();
 

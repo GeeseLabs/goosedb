@@ -83,8 +83,7 @@ pub(crate) mod exec {
                 .chain(right_filter_cols.iter().map(|index| left.len() + index))
                 .collect::<Vec<_>>();
             let schema = Arc::new(combined.project(&positions).map_err(ExecError::from)?);
-            let compiled =
-                ExprCompiler::compile_filter_arc(predicate, Arc::clone(&schema), None).ok();
+            let compiled = ExprCompiler::compile_filter_arc(predicate, Arc::clone(&schema)).ok();
             let fallible = !goose_function::expr_is_infallible(predicate, Some(&schema));
             Ok(Self {
                 predicate,
@@ -272,12 +271,12 @@ pub(crate) mod exec {
         }
 
         #[inline]
-        pub const fn is_empty(self) -> bool {
+        pub(crate) const fn is_empty(self) -> bool {
             matches!(self, Self::Empty)
         }
 
         #[inline]
-        pub const fn has_null(self) -> bool {
+        pub(crate) const fn has_null(self) -> bool {
             matches!(self, Self::NonEmptyWithNull)
         }
     }

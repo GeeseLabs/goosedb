@@ -348,7 +348,7 @@ impl ProbePlan {
                         bindings.push(right(i)?);
                     }
                     lowerer.rebind(bindings);
-                    let bound = ExprCompiler::compile_filter(predicate, &input, None).ok()?;
+                    let bound = ExprCompiler::compile_filter(predicate, &input).ok()?;
                     lowerer.lower_bound_filter(&bound, &input)?;
                     // A residual may reject a left row that will re-enter
                     // with a NULL build handle. Its masked loads do not

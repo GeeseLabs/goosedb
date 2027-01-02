@@ -145,7 +145,7 @@ impl FixedCapAggBinding<'_> {
                 .chain(args)
                 .cloned()
                 .collect::<Vec<_>>();
-            combined = ExprCompiler::compile(&expressions, cur_schema, None).ok()?;
+            combined = ExprCompiler::compile(&expressions, cur_schema).ok()?;
             &combined
         };
         let has_tail_project = steps

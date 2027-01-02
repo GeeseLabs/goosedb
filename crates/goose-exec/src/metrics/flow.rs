@@ -65,7 +65,7 @@ use crate::metrics::OperatorMetrics;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan;
 
-pub const FLOW_SAMPLE_FORMAT: &str = "goose-flow-v0";
+const FLOW_SAMPLE_FORMAT: &str = "goose-flow-v0";
 pub const FLOW_SAMPLE_MS_ENV: &str = "GOOSE_FLOW_SAMPLE_MS";
 pub const FLOW_SAMPLE_OUT_ENV: &str = "GOOSE_FLOW_SAMPLE_OUT";
 
@@ -85,7 +85,7 @@ pub fn is_active() -> bool {
 }
 
 #[inline]
-pub fn is_active_for_host(host: &GlobalContext) -> bool {
+pub(crate) fn is_active_for_host(host: &GlobalContext) -> bool {
     host.extension::<crate::ExecGlobalContext>()
         .is_some_and(|exec| exec.active_samplers.load(Ordering::Relaxed) != 0)
 }
@@ -94,18 +94,6 @@ pub fn is_active_for_host(host: &GlobalContext) -> bool {
 #[inline]
 pub(crate) fn enter_op(metrics: &OperatorMetrics) -> Option<goose_vector::ThreadFlowOpGuard> {
     if !is_active() {
-        return None;
-    }
-    let op = metrics.flow_op();
-    (op != goose_vector::NO_FLOW_OP).then(|| goose_vector::enter_thread_flow_op(op))
-}
-
-#[inline]
-pub fn enter_op_for_host(
-    host: &GlobalContext,
-    metrics: &OperatorMetrics,
-) -> Option<goose_vector::ThreadFlowOpGuard> {
-    if !is_active_for_host(host) {
         return None;
     }
     let op = metrics.flow_op();
@@ -134,7 +122,7 @@ pub fn resolve_config_checked() -> FlowSampleConfigResolution {
     })
 }
 
-pub fn resolve_config_checked_for_host(host: &GlobalContext) -> FlowSampleConfigResolution {
+fn resolve_config_checked_for_host(host: &GlobalContext) -> FlowSampleConfigResolution {
     let Some(raw_ms) = host.env_var(FLOW_SAMPLE_MS_ENV) else {
         return FlowSampleConfigResolution::Disabled;
     };
@@ -193,7 +181,7 @@ pub fn hash_query_text(text: &str) -> String {
     format!("{hash:016x}")
 }
 
-pub fn default_build_commit() -> &'static str {
+fn default_build_commit() -> &'static str {
     option_env!("GOOSE_BUILD_COMMIT").unwrap_or("unknown")
 }
 
@@ -208,11 +196,11 @@ pub struct FlowPlanNode {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-pub struct OperatorSample {
-    pub rows_in: u64,
-    pub rows_out: u64,
-    pub bytes_in: u64,
-    pub bytes_out: u64,
+struct OperatorSample {
+    rows_in: u64,
+    rows_out: u64,
+    bytes_in: u64,
+    bytes_out: u64,
 }
 
 /// Per-query live operator metrics registry.
@@ -227,7 +215,7 @@ pub struct FlowRegistry {
 }
 
 impl FlowRegistry {
-    pub fn from_plan(plan: &PhysicalPlan) -> Arc<Self> {
+    fn from_plan(plan: &PhysicalPlan) -> Arc<Self> {
         let mut nodes = Vec::new();
         let mut slots_by_plan = Vec::new();
         FlowPlanNode::collect(
@@ -245,7 +233,7 @@ impl FlowRegistry {
         })
     }
 
-    pub fn nodes(&self) -> &[FlowPlanNode] {
+    fn nodes(&self) -> &[FlowPlanNode] {
         &self.nodes
     }
 
@@ -262,7 +250,7 @@ impl FlowRegistry {
         }
     }
 
-    pub fn sample_node(&self, idx: usize) -> OperatorSample {
+    fn sample_node(&self, idx: usize) -> OperatorSample {
         let is_scan = self.nodes[idx].is_scan;
         let slot = self.slots[idx].read();
         let mut out = OperatorSample::default();
@@ -603,18 +591,6 @@ impl FlowSampler {
             .host()
             .cloned()
             .or_else(crate::pool::try_active_driver_host)?;
-        Self::start_local_for_host(host, plan, pool, spill, budget, query_hash, build_commit)
-    }
-
-    pub fn start_local_for_host(
-        host: Arc<GlobalContext>,
-        plan: &PhysicalPlan,
-        pool: Arc<MemoryPool>,
-        spill: Option<Arc<dyn SpillRuntime>>,
-        budget: ScanByteBudget,
-        query_hash: Option<&str>,
-        build_commit: Option<&str>,
-    ) -> Option<Self> {
         Self::start_with_source(
             host,
             plan,
@@ -627,16 +603,6 @@ impl FlowSampler {
             query_hash,
             build_commit,
         )
-    }
-
-    pub fn start_distributed(
-        plan: &PhysicalPlan,
-        workers: Arc<DistributedFlowWorkers>,
-        query_hash: Option<&str>,
-        build_commit: Option<&str>,
-    ) -> Option<Self> {
-        let host = crate::pool::try_active_driver_host()?;
-        Self::start_distributed_for_host(host, plan, workers, query_hash, build_commit)
     }
 
     pub fn start_distributed_for_host(

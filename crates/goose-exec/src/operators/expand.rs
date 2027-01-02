@@ -59,7 +59,7 @@ impl ExpandOp {
             .get_or_init(|| {
                 self.projections
                     .iter()
-                    .map(|set| ExprCompiler::compile_arc(set, Arc::clone(&schema), None))
+                    .map(|set| ExprCompiler::compile_arc(set, Arc::clone(&schema)))
                     .collect::<Result<Vec<_>, _>>()
                     .ok()
             })

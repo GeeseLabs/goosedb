@@ -290,7 +290,7 @@ impl LaneLowerer {
 
     #[cfg(feature = "test-utils")]
     pub fn lower_filter(&mut self, predicate: &Expr, schema: &Schema) -> Option<()> {
-        let program = ExprCompiler::compile_filter(predicate, schema, None).ok()?;
+        let program = ExprCompiler::compile_filter(predicate, schema).ok()?;
         self.lower_bound_filter(&program, schema)
     }
 
@@ -329,7 +329,7 @@ impl LaneLowerer {
 
     #[cfg(feature = "test-utils")]
     pub fn lower_project(&mut self, exprs: &[Expr], schema: &Schema) -> Option<()> {
-        let program = ExprCompiler::compile(exprs, schema, None).ok()?;
+        let program = ExprCompiler::compile(exprs, schema).ok()?;
         self.lower_bound_project(&program, schema)
     }
 
@@ -603,7 +603,7 @@ impl LaneLowerer {
 
     #[cfg(feature = "test-utils")]
     pub fn lower_expr(&mut self, expr: &Expr, schema: &Schema) -> Option<LoweredVal> {
-        let program = ExprCompiler::compile_one(expr, schema, None).ok()?;
+        let program = ExprCompiler::compile_one(expr, schema).ok()?;
         self.lower_checked(schema, None, &program)
     }
 

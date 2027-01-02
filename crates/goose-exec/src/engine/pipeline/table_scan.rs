@@ -72,11 +72,6 @@ impl ScanReadTimer {
         Self::for_optional_host(Some(host), sequence)
     }
 
-    #[cfg(feature = "test-utils")]
-    pub fn for_host(host: Arc<GlobalContext>, sequence: u64) -> Self {
-        Self::for_optional_host(Some(host), sequence)
-    }
-
     pub(crate) fn for_optional_host(host: Option<Arc<GlobalContext>>, sequence: u64) -> Self {
         let phase = sequence.wrapping_mul(13);
         let cpu_start = Self::sample_cpu(host.as_deref(), phase);

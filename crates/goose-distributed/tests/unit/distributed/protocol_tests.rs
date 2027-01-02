@@ -25,11 +25,11 @@ use super::*;
 use crate::planner::PhysicalPlan;
 
 #[test]
-fn optional_fields_reject_invalid_presence_bytes() {
+fn boolean_fields_reject_invalid_tags() {
     for tag in [2, 255] {
         let bytes = [tag, 42];
         let mut reader = BufReader::new(&bytes);
-        assert!(reader.read_opt(BufReader::u8).is_err());
+        assert!(reader.bool().is_err());
     }
 }
 

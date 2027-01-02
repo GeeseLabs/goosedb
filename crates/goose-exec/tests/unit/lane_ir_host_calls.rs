@@ -48,7 +48,7 @@ use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
 fn assert_vec_parity(expr: &Expr, batch: &RowVector) {
-    let compiled = ExprCompiler::compile_one(expr, &batch.schema, None).expect("compile expr");
+    let compiled = ExprCompiler::compile_one(expr, &batch.schema).expect("compile expr");
     let expected = compiled
         .eval_one(batch, batch.selection.as_ref())
         .expect("oracle eval");
@@ -82,8 +82,7 @@ fn assert_vec_parity(expr: &Expr, batch: &RowVector) {
 }
 
 fn assert_filter_parity(predicate: &Expr, batch: &RowVector) {
-    let compiled =
-        ExprCompiler::compile_filter(predicate, &batch.schema, None).expect("compile filter");
+    let compiled = ExprCompiler::compile_filter(predicate, &batch.schema).expect("compile filter");
     let expected = compiled
         .eval_filter_with_active(batch, batch.selection.as_ref())
         .expect("oracle filter");

@@ -407,7 +407,7 @@ impl HashAggExec {
 
     pub(crate) fn recompile_inputs(&mut self, input_schema: &Schema) {
         self.compiled_groups = if self.mode != HashAggMode::Final && !self.group_exprs.is_empty() {
-            OnceLock::from(ExprCompiler::compile(&self.group_exprs, input_schema, None).ok())
+            OnceLock::from(ExprCompiler::compile(&self.group_exprs, input_schema).ok())
         } else {
             OnceLock::new()
         };
@@ -427,7 +427,7 @@ impl HashAggExec {
             return Ok(Vec::new());
         }
         let compiled = self.compiled_groups.get_or_init(|| {
-            ExprCompiler::compile_arc(&self.group_exprs, Arc::clone(&batch.schema), None).ok()
+            ExprCompiler::compile_arc(&self.group_exprs, Arc::clone(&batch.schema)).ok()
         });
         if let Some(result) = compiled
             .as_ref()
@@ -640,7 +640,7 @@ impl HashAggExec {
         let local_spill_threshold = compute_local_spill_threshold(est_entry_bytes);
         let agg_specs = Arc::new(agg_specs);
         let compiled_groups = if mode != HashAggMode::Final && !group_exprs.is_empty() {
-            OnceLock::from(ExprCompiler::compile(&group_exprs, input_schema, None).ok())
+            OnceLock::from(ExprCompiler::compile(&group_exprs, input_schema).ok())
         } else {
             OnceLock::new()
         };

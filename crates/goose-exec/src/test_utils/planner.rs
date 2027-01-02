@@ -22,7 +22,6 @@ pub use crate::planner::properties::PropKey;
 pub use crate::planner::properties::RequiredProps;
 pub use crate::planner::search::CteBinding;
 pub use crate::planner::search::CteEnvId;
-pub use crate::planner::search::MAX_SEARCH_STATES;
 pub use crate::planner::search::PhysSearchKey;
 pub use crate::planner::search::PhysWinner;
 pub use crate::planner::search::PhysicalSearchEngine;

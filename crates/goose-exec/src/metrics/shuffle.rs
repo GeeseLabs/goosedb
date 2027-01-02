@@ -165,7 +165,7 @@ pub struct OmittedEdges {
 }
 
 impl OmittedEdges {
-    pub fn insert(&mut self, hash: u64) {
+    fn insert(&mut self, hash: u64) {
         if self.smallest.len() < HASH_SAMPLE {
             self.smallest.insert(hash);
             return;
@@ -353,7 +353,7 @@ pub fn record(peer: &PeerCounters, values: &[(ShuffleMetric, u64)]) {
     }
 }
 
-pub fn cpu_now_for_host(host: &goose_ir::GlobalContext) -> Option<u64> {
+fn cpu_now_for_host(host: &goose_ir::GlobalContext) -> Option<u64> {
     host.thread_cpu_time_ns()
 }
 
@@ -370,7 +370,7 @@ pub fn cpu_delta(metric: ShuffleMetric, start: Option<u64>) -> (ShuffleMetric, u
 
 /// Distributed profiles collect exchange counters by default. A coordinator
 /// can disable the collector when measuring its overhead on the same plan.
-pub fn enabled_for_host(host: &goose_ir::GlobalContext) -> bool {
+fn enabled_for_host(host: &goose_ir::GlobalContext) -> bool {
     host.env_var("GOOSE_SHUFFLE_PROFILE").as_deref() != Some("0")
 }
 

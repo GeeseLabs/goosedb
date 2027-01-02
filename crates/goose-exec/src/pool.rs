@@ -431,7 +431,7 @@ impl MorselThreadPool {
 
     /// Binds this thread to `host`'s pool (scoped to `tenant`) and records `host` as the
     /// active driver host for nested operator execution.
-    pub fn enter_query_for_host(
+    pub(crate) fn enter_query_for_host(
         host: &Arc<goose_ir::GlobalContext>,
         tenant: &goose_ir::TenantTag,
     ) -> QueryHostScope {

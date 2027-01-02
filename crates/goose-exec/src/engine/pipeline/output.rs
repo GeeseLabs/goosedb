@@ -101,18 +101,6 @@ pub fn schedule<S, T>(
     schedule_for_optional_host(host.as_deref(), admission, open, next, consume, close)
 }
 
-#[cfg(feature = "test-utils")]
-pub fn schedule_for_host<S, T>(
-    host: &GlobalContext,
-    admission: Admission,
-    open: impl Fn() -> S + Sync,
-    next: impl Fn() -> exn::Result<Option<T>, ExecError> + Sync,
-    consume: impl Fn(&mut S, T) -> exn::Result<(), ExecError> + Sync,
-    close: impl Fn(S) -> exn::Result<(), ExecError> + Sync,
-) -> exn::Result<OutputSchedule, ExecError> {
-    schedule_for_optional_host(Some(host), admission, open, next, consume, close)
-}
-
 fn schedule_for_optional_host<S, T>(
     host: Option<&GlobalContext>,
     admission: Admission,

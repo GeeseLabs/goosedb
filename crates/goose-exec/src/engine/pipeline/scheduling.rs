@@ -122,24 +122,6 @@ pub fn schedule_sink_drivers<'a, S: Send>(
     )
 }
 
-#[cfg(feature = "test-utils")]
-pub fn schedule_sink_drivers_for_host<'a, S: Send>(
-    host: Arc<goose_ir::GlobalContext>,
-    sink_kind: &PipelineSinkKind<'a>,
-    count: usize,
-    init: &(impl Fn(usize) -> exn::Result<SinkDriverState<'a, S>, ExecError> + Sync),
-    more: &(impl Fn(&mut SinkDriverState<'a, S>) -> exn::Result<bool, ExecError> + Sync),
-) -> exn::Result<Vec<DriverSink<'a>>, ExecError> {
-    schedule_on(
-        Some(host),
-        |host| host.map(MorselThreadPool::current_or_for_host),
-        sink_kind,
-        count,
-        init,
-        more,
-    )
-}
-
 // Resolve the pool lazily so an inline pull never starts worker threads.
 fn schedule_on<'a, S: Send>(
     host: Option<Arc<goose_ir::GlobalContext>>,

@@ -56,7 +56,7 @@ impl AggSpec {
     }
 
     /// Masks each partial-state column of a conditional `SUM` or `COUNT` before `Final` merging.
-    pub fn mask_partial_exprs(
+    pub(crate) fn mask_partial_exprs(
         &self,
         pred: &Expr,
         state_fields: &[Field],

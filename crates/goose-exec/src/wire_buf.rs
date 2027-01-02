@@ -41,21 +41,11 @@ impl BufWriter {
         self.buf.push(v);
     }
 
-    pub fn bool(&mut self, v: bool) {
+    pub(crate) fn bool(&mut self, v: bool) {
         self.u8(u8::from(v));
     }
 
-    #[cfg(feature = "test-utils")]
-    pub fn i16(&mut self, v: i16) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
     pub fn u16(&mut self, v: u16) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    #[cfg(feature = "test-utils")]
-    pub fn i32(&mut self, v: i32) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -71,12 +61,7 @@ impl BufWriter {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
-    #[cfg(feature = "test-utils")]
-    pub fn f32(&mut self, v: f32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    pub fn f64(&mut self, v: f64) {
+    pub(crate) fn f64(&mut self, v: f64) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -88,16 +73,6 @@ impl BufWriter {
     pub fn bytes(&mut self, b: &[u8]) {
         self.u32(b.len() as u32);
         self.buf.extend_from_slice(b);
-    }
-
-    pub fn write_opt<T>(&mut self, value: Option<T>, write: impl FnOnce(&mut Self, T)) {
-        match value {
-            Some(v) => {
-                self.u8(1);
-                write(self, v);
-            }
-            None => self.u8(0),
-        }
     }
 
     pub fn write_slice<T>(&mut self, items: &[T], mut write: impl FnMut(&mut Self, &T)) {
@@ -154,12 +129,6 @@ impl<'a> BufReader<'a> {
         Ok(u16::from_le_bytes(b.try_into().unwrap()))
     }
 
-    #[cfg(feature = "test-utils")]
-    pub fn i32(&mut self) -> exn::Result<i32, ExecError> {
-        let b = self.take(4)?;
-        Ok(i32::from_le_bytes(b.try_into().unwrap()))
-    }
-
     pub fn i64(&mut self) -> exn::Result<i64, ExecError> {
         let b = self.take(8)?;
         Ok(i64::from_le_bytes(b.try_into().unwrap()))
@@ -175,13 +144,7 @@ impl<'a> BufReader<'a> {
         Ok(u64::from_le_bytes(b.try_into().unwrap()))
     }
 
-    #[cfg(feature = "test-utils")]
-    pub fn f32(&mut self) -> exn::Result<f32, ExecError> {
-        let b = self.take(4)?;
-        Ok(f32::from_le_bytes(b.try_into().unwrap()))
-    }
-
-    pub fn f64(&mut self) -> exn::Result<f64, ExecError> {
+    pub(crate) fn f64(&mut self) -> exn::Result<f64, ExecError> {
         let b = self.take(8)?;
         Ok(f64::from_le_bytes(b.try_into().unwrap()))
     }
@@ -216,17 +179,6 @@ impl<'a> BufReader<'a> {
     pub fn initial_capacity<T>(&self, len: usize) -> usize {
         const MAX_PREALLOCATED_BYTES: usize = 64 * 1024;
         len.min(self.remaining().min(MAX_PREALLOCATED_BYTES) / size_of::<T>().max(1))
-    }
-
-    pub fn read_opt<T>(
-        &mut self,
-        decode: impl FnOnce(&mut Self) -> exn::Result<T, ExecError>,
-    ) -> exn::Result<Option<T>, ExecError> {
-        if !self.bool()? {
-            Ok(None)
-        } else {
-            Ok(Some(decode(self)?))
-        }
     }
 
     pub fn read_vec<T>(

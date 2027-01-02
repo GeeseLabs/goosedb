@@ -18,6 +18,7 @@ mod tests {
     use goose_exec::expr_compile::ExprCompiler;
     use goose_exec::test_utils::expr_compile::eval_expr;
     use goose_exec::test_utils::expr_compile::prepare::simple_predicate;
+    use goose_exec::test_utils::ext::CompiledProgramTestExt;
     use goose_exec::test_utils::operators::hash_agg::HashAggMode;
     use goose_exec::test_utils::operators::hash_agg::filtered::*;
     use goose_exec::test_utils::operators::hash_agg::slot::AggSpec;
@@ -112,7 +113,10 @@ mod tests {
             panic!("expected one shared argument program")
         };
         assert_eq!(
-            (segment.program.len(), segment.program.node_count()),
+            (
+                segment.program.len(),
+                segment.program.block_ref().nodes.len()
+            ),
             (2, 1)
         );
         let input = scalar_batch(
@@ -411,7 +415,7 @@ mod tests {
             data_type: DataType::Int64,
         }
         .add(lit(1i64));
-        assert!(ExprCompiler::compile_one(&uncompilable, &schema, None).is_err());
+        assert!(ExprCompiler::compile_one(&uncompilable, &schema).is_err());
         mid.arg_expr = Some(uncompilable);
         let specs = Arc::new(vec![
             AggSpec::from_expr(&sum(goose_ir::cast(col("v"), DataType::Float64)), &schema).unwrap(),

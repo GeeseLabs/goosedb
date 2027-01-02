@@ -223,7 +223,7 @@ impl KeyPrograms {
             return Ok(None);
         }
         self.shared.get(exprs, || {
-            ExprCompiler::compile_arc(exprs, self.schema.clone(), None)
+            ExprCompiler::compile_arc(exprs, self.schema.clone())
                 .ok()
                 .filter(CompiledProgram::is_infallible)
         })
@@ -253,7 +253,7 @@ impl KeyPrograms {
     fn single(&self, i: usize, expr: &Expr) -> exn::Result<Option<&CompiledProgram>, ExecError> {
         let exprs = std::slice::from_ref(expr);
         self.ordered[i].get(exprs, || {
-            ExprCompiler::compile_arc(exprs, self.schema.clone(), None).ok()
+            ExprCompiler::compile_arc(exprs, self.schema.clone()).ok()
         })
     }
 
@@ -335,8 +335,7 @@ impl PreparedValue {
     ) -> exn::Result<Vector, ExecError> {
         self.0
             .get(std::slice::from_ref(expr), || {
-                ExprCompiler::compile_arc(std::slice::from_ref(expr), batch.schema.clone(), None)
-                    .ok()
+                ExprCompiler::compile_arc(std::slice::from_ref(expr), batch.schema.clone()).ok()
             })?
             .and_then(|p| {
                 if preserve_dictionaries {
@@ -366,7 +365,7 @@ impl PreparedFilter {
     ) -> exn::Result<SelectivityVector, ExecError> {
         self.0
             .get(std::slice::from_ref(expr), || {
-                ExprCompiler::compile_filter_arc(expr, batch.schema.clone(), None).ok()
+                ExprCompiler::compile_filter_arc(expr, batch.schema.clone()).ok()
             })?
             .and_then(|p| p.try_eval_filter_trusted(batch, batch.selection.as_ref()))
             .unwrap_or_else(|| ExprCompiler::eval_filter(expr, batch))

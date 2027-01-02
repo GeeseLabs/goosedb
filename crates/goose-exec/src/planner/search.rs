@@ -44,7 +44,7 @@ pub use intern::CteBinding;
 pub use intern::CteEnvId;
 use intern::CteEnvInterner;
 pub(crate) use intern::HashPreference;
-pub use intern::MAX_SEARCH_STATES;
+use intern::MAX_SEARCH_STATES;
 pub(crate) use intern::NodeSearchReq;
 pub(crate) use intern::OperatorCandidate;
 pub use intern::PhysSearchKey;

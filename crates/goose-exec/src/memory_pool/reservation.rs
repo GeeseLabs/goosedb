@@ -112,22 +112,6 @@ impl MemoryReservation {
         }
     }
 
-    /// Bind all subsequent pool admissions, releases and transfers to an operator.
-    pub fn for_operator(
-        pool: Option<Arc<MemoryPool>>,
-        label: &'static str,
-        metrics: &Arc<OperatorMetrics>,
-    ) -> Self {
-        match pool {
-            Some(pool) => Self::new(Some(pool.for_operator(metrics)), label),
-            None => {
-                let mut lease = Self::new(None, label);
-                lease.owner = ReservationOwner(Some(metrics.clone()));
-                lease
-            }
-        }
-    }
-
     #[inline]
     fn has_slabs(&self) -> bool {
         self.slabs.as_deref().is_some_and(|s| !s.is_empty())
@@ -319,7 +303,7 @@ impl MemoryReservation {
 
     /// Atomically transfers bytes held by an `EvalMemoryScope` into `self` and grows `self` by
     /// `additional_retained` bytes.
-    pub fn absorb_eval_scope(
+    pub(crate) fn absorb_eval_scope(
         &mut self,
         scope: Option<goose_vector::eval_memory::EvalMemoryScope>,
         additional_retained: usize,

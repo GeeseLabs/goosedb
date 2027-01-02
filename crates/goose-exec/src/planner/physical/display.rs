@@ -91,7 +91,7 @@ impl PhysicalPlan {
         self.display_tree_with_pruning(&ScanPruning::default())
     }
 
-    pub fn display_tree_with_pruning(&self, pruning: &ScanPruning<'_>) -> String {
+    pub(crate) fn display_tree_with_pruning(&self, pruning: &ScanPruning<'_>) -> String {
         self.explain_tree(pruning).render(ExplainFormat::Text)
     }
 

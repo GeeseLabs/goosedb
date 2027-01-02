@@ -51,31 +51,6 @@ impl Default for PhysicalTraceOptions {
     }
 }
 
-impl PhysicalTraceOptions {
-    pub fn compact() -> Self {
-        Self {
-            include_pruned: false,
-            include_facts: false,
-            include_costs: true,
-        }
-    }
-
-    pub fn with_pruned(mut self, include_pruned: bool) -> Self {
-        self.include_pruned = include_pruned;
-        self
-    }
-
-    pub fn with_facts(mut self, include_facts: bool) -> Self {
-        self.include_facts = include_facts;
-        self
-    }
-
-    pub fn with_costs(mut self, include_costs: bool) -> Self {
-        self.include_costs = include_costs;
-        self
-    }
-}
-
 /// Outcome of one physical implementation candidate evaluated for a search node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CandidateStatus {
@@ -119,7 +94,7 @@ pub struct PhysicalTraceNode {
 }
 
 impl PhysicalTraceNode {
-    pub fn new(operator: impl Into<String>, required: impl Into<String>) -> Self {
+    fn new(operator: impl Into<String>, required: impl Into<String>) -> Self {
         Self {
             operator: operator.into(),
             plan_id: None,
@@ -135,7 +110,7 @@ impl PhysicalTraceNode {
         }
     }
 
-    pub fn with_memo_ids(
+    fn with_memo_ids(
         mut self,
         plan_id: Option<u32>,
         scope_id: Option<u32>,
@@ -209,11 +184,6 @@ impl PhysicalPlannerTrace {
         if let Some(top) = self.stack.last_mut() {
             top.candidates.push(candidate);
         }
-    }
-
-    /// Record a budget-limit fallback on the trace summary.
-    pub fn record_budget_fallback(&mut self) {
-        self.budget_fallbacks += 1;
     }
 
     /// Close the current node, recording its winning delivered properties and cost.

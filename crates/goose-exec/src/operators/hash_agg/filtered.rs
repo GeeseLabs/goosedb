@@ -64,10 +64,6 @@ pub use crate::operators::hash_agg::arg_extrema::RankKeys;
 pub use crate::operators::hash_agg::arg_extrema::arg_scratch_bytes;
 pub(crate) use crate::operators::hash_agg::arg_extrema::has_headroom;
 #[cfg(feature = "test-utils")]
-pub use crate::operators::hash_agg::arg_extrema::keys;
-#[cfg(feature = "test-utils")]
-pub use crate::operators::hash_agg::arg_extrema::ranks;
-#[cfg(feature = "test-utils")]
 pub use crate::operators::hash_agg::arg_extrema::update;
 pub use crate::operators::hash_agg::arg_extrema::update_with;
 #[cfg(feature = "test-utils")]
@@ -430,7 +426,7 @@ impl CompiledPredicate {
                 Box::new(Self::compile(right, schema)?),
             ));
         }
-        let program = ExprCompiler::compile_filter(expr, schema, None).ok()?;
+        let program = ExprCompiler::compile_filter(expr, schema).ok()?;
         let use_filter = program.is_infallible() || simple_predicate(expr);
         Some(Self::Leaf {
             program,
@@ -725,7 +721,7 @@ impl PreparedArguments {
                     if pending_exprs.is_empty() {
                         return;
                     }
-                    if let Ok(program) = ExprCompiler::compile(pending_exprs, schema, None) {
+                    if let Ok(program) = ExprCompiler::compile(pending_exprs, schema) {
                         let seg_idx = segments.len();
                         for (out_idx, &spec_idx) in pending_indices.iter().enumerate() {
                             slots[spec_idx] = Some((seg_idx, out_idx));
@@ -781,7 +777,7 @@ impl PreparedArguments {
                             .as_ref()
                             .is_some_and(|e| !goose_function::expr_is_infallible(e, Some(schema))));
                 let fallible_prog = match ordinary {
-                    Some(expr) => match ExprCompiler::compile_one(expr, schema, None) {
+                    Some(expr) => match ExprCompiler::compile_one(expr, schema) {
                         Ok(program) if program.is_infallible() && !barrier => {
                             pending_indices.push(index);
                             pending_exprs.push(expr.clone());

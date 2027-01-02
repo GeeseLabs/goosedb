@@ -827,8 +827,7 @@ mod topn_budget_tests {
             data_type: DataType::Utf8,
         };
         let case_prog =
-            goose_exec::expr_compile::ExprCompiler::compile_one(&case_expr, &case_schema, None)
-                .unwrap();
+            goose_exec::expr_compile::ExprCompiler::compile_one(&case_expr, &case_schema).unwrap();
         let case_pool = MemoryPool::new(32 << 10);
         let case_scope = case_pool.enter_eval_memory_scope();
         let case_err = case_prog
@@ -864,8 +863,7 @@ mod topn_budget_tests {
             )],
         );
         let lit_prog =
-            goose_exec::expr_compile::ExprCompiler::compile_one(&rev_concat, &lit_schema, None)
-                .unwrap();
+            goose_exec::expr_compile::ExprCompiler::compile_one(&rev_concat, &lit_schema).unwrap();
         let lit_pool = MemoryPool::new(4 << 20);
         let lit_scope = lit_pool.enter_eval_memory_scope();
         let _out = lit_prog
@@ -1100,8 +1098,7 @@ mod topn_budget_tests {
             columns.into_iter().map(|(_, v)| v).collect(),
         )
         .unwrap();
-        let program =
-            goose_exec::expr_compile::ExprCompiler::compile_one(expr, &schema, None).unwrap();
+        let program = goose_exec::expr_compile::ExprCompiler::compile_one(expr, &schema).unwrap();
         let pool = MemoryPool::new(limit);
         let scope = pool.enter_eval_memory_scope();
         let result = program.try_eval_one_trusted(&batch, None).unwrap();
@@ -1674,8 +1671,7 @@ mod topn_budget_tests {
             ],
         )
         .unwrap();
-        let program =
-            goose_exec::expr_compile::ExprCompiler::compile_one(&expr, &schema, None).unwrap();
+        let program = goose_exec::expr_compile::ExprCompiler::compile_one(&expr, &schema).unwrap();
         let pool = MemoryPool::new(1 << 20);
         let _scope = pool.enter_eval_memory_scope();
         let subset = batch.gather_selected(&[1], &[1, 3]).unwrap();
@@ -2020,10 +2016,9 @@ mod topn_budget_tests {
         let batch = RowVector::new(schema, vec![value]).unwrap();
         let flatten = |limit: usize| {
             let key = goose_ir::col("s");
-            let cache =
-                goose_exec::expr_compile::ExprCompiler::compile_one(&key, &batch.schema, None)
-                    .unwrap()
-                    .approx_memory_bytes();
+            let cache = goose_exec::expr_compile::ExprCompiler::compile_one(&key, &batch.schema)
+                .unwrap()
+                .approx_memory_bytes();
             let programs = SortPrograms::new(Arc::new(vec![SortExpr::new(key, true, false)]));
             let pool = MemoryPool::new(limit + cache);
             let mut reservation = MemoryReservation::new(Some(pool), "sort");
@@ -2105,7 +2100,7 @@ mod topn_budget_tests {
             )],
         );
         let nullif_prog =
-            goose_exec::expr_compile::ExprCompiler::compile_one(&rev_nullif, &nullif_schema, None)
+            goose_exec::expr_compile::ExprCompiler::compile_one(&rev_nullif, &nullif_schema)
                 .unwrap();
         // REPEAT produces 2 * 128 KiB = 256 KiB; REVERSE needs another 256 KiB concurrently
         // (+ 128 KiB scratch = 640 KiB total), so a 512 KiB pool MUST fail with OOM.
@@ -2135,8 +2130,7 @@ mod topn_budget_tests {
         .unwrap();
         let bin_concat = scalar_fn(ScalarFunc::Concat, vec![col("b"), lit(42_i64)]);
         let bin_prog =
-            goose_exec::expr_compile::ExprCompiler::compile_one(&bin_concat, &bin_schema, None)
-                .unwrap();
+            goose_exec::expr_compile::ExprCompiler::compile_one(&bin_concat, &bin_schema).unwrap();
         let bin_pool = MemoryPool::new(1 << 20);
         let bin_scope = bin_pool.enter_eval_memory_scope();
         let bin_err = bin_prog
@@ -2180,12 +2174,9 @@ mod topn_budget_tests {
         .unwrap();
         let try_div_expr =
             goose_ir::Expr::Try(Box::new(binary(lit(1_i64), BinaryOp::IntDiv, col("d"))));
-        let try_div_prog = goose_exec::expr_compile::ExprCompiler::compile_one(
-            &try_div_expr,
-            &try_div_schema,
-            None,
-        )
-        .unwrap();
+        let try_div_prog =
+            goose_exec::expr_compile::ExprCompiler::compile_one(&try_div_expr, &try_div_schema)
+                .unwrap();
         let try_div_pool = MemoryPool::new(1 << 20);
         let try_div_scope = try_div_pool.enter_eval_memory_scope();
         let try_div_err = try_div_prog
@@ -2208,9 +2199,8 @@ mod topn_budget_tests {
         .unwrap();
         for func in [ScalarFunc::Hex, ScalarFunc::Upper] {
             let expr = scalar_fn(func, vec![col("s")]);
-            let prog =
-                goose_exec::expr_compile::ExprCompiler::compile_one(&expr, &scratch_schema, None)
-                    .unwrap();
+            let prog = goose_exec::expr_compile::ExprCompiler::compile_one(&expr, &scratch_schema)
+                .unwrap();
             let p = MemoryPool::new(512 << 10);
             let sc = p.enter_eval_memory_scope();
             let e = prog

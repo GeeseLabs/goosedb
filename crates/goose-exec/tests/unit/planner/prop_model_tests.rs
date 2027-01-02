@@ -674,7 +674,11 @@ fn physical_planner_trace_renders_readable_tree_and_compact_view() {
     assert!(full.contains("x [PRUNED] SingleGather"));
     assert!(full.contains("Scan(orders) [plan#9 scope#0 cte#0] [CACHE HIT]"));
 
-    let compact = trace.render(&PhysicalTraceOptions::compact());
+    let compact = trace.render(&PhysicalTraceOptions {
+        include_pruned: false,
+        include_facts: false,
+        ..Default::default()
+    });
     assert!(compact.contains("* [WINNER] HashAgg(Single)"));
     assert!(!compact.contains("x [PRUNED]"));
     assert!(!compact.contains("facts:"));

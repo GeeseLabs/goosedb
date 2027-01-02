@@ -65,14 +65,6 @@ impl ScanTiming {
         self.read_intervals != 0 || self.claim_calls != 0
     }
 
-    pub fn summary(&self) -> String {
-        self.fields()
-            .into_iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-
     fn fields(&self) -> [(&'static str, String); 6] {
         let cpu = if self.cpu_samples != 0 {
             format!("{:.3}", self.sampled_cpu_ns as f64 / 1e6)
@@ -139,15 +131,7 @@ impl TopNCounters {
         *self != Self::default()
     }
 
-    pub fn summary(&self) -> String {
-        self.fields()
-            .into_iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-
-    pub fn fields(&self) -> [(&'static str, String); 6] {
+    pub(crate) fn fields(&self) -> [(&'static str, String); 6] {
         [
             (
                 "topn_ingest_ms",
@@ -277,7 +261,7 @@ impl OperatorMetrics {
     }
 
     #[inline]
-    pub fn add_wall_ns(&self, ns: u64) {
+    pub(crate) fn add_wall_ns(&self, ns: u64) {
         self.wall_time_ns.fetch_add(ns, Ordering::Relaxed);
     }
 
@@ -287,7 +271,7 @@ impl OperatorMetrics {
     }
 
     #[inline]
-    pub fn add_rows_out(&self, n: u64) {
+    pub(crate) fn add_rows_out(&self, n: u64) {
         self.rows_out.fetch_add(n, Ordering::Relaxed);
     }
 
@@ -297,35 +281,35 @@ impl OperatorMetrics {
     }
 
     #[inline]
-    pub fn add_batches_out(&self, n: u64) {
+    pub(crate) fn add_batches_out(&self, n: u64) {
         self.batches_out.fetch_add(n, Ordering::Relaxed);
     }
 
     #[inline]
-    pub fn add_morsels(&self, n: u64) {
+    pub(crate) fn add_morsels(&self, n: u64) {
         self.morsels_processed.fetch_add(n, Ordering::Relaxed);
     }
 
     #[inline]
-    pub fn add_bytes_in(&self, n: u64) {
+    pub(crate) fn add_bytes_in(&self, n: u64) {
         self.bytes_in.fetch_add(n, Ordering::Relaxed);
     }
 
     #[inline]
-    pub fn add_output_bytes(&self, n: u64) {
+    pub(crate) fn add_output_bytes(&self, n: u64) {
         self.output_bytes.fetch_add(n, Ordering::Relaxed);
     }
-    pub fn add_bytes_scanned(&self, n: u64) {
+    fn add_bytes_scanned(&self, n: u64) {
         self.bytes_scanned.fetch_add(n, Ordering::Relaxed);
     }
 
     #[inline]
-    pub fn add_pruned_row_groups(&self, n: u64) {
+    fn add_pruned_row_groups(&self, n: u64) {
         self.pruned_row_groups.fetch_add(n, Ordering::Relaxed);
     }
 
     #[inline]
-    pub fn add_pruned_files(&self, n: u64) {
+    fn add_pruned_files(&self, n: u64) {
         self.pruned_files.fetch_add(n, Ordering::Relaxed);
     }
 
@@ -339,12 +323,12 @@ impl OperatorMetrics {
     }
 
     #[inline]
-    pub fn add_spilled_bytes(&self, n: u64) {
+    pub(crate) fn add_spilled_bytes(&self, n: u64) {
         self.spilled_bytes.fetch_add(n, Ordering::Relaxed);
     }
 
     #[inline]
-    pub fn add_spill_files(&self, n: u64) {
+    pub(crate) fn add_spill_files(&self, n: u64) {
         self.spill_files.fetch_add(n, Ordering::Relaxed);
     }
 

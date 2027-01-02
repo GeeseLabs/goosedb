@@ -301,6 +301,7 @@ pub mod memory_pool {
     }
 
     pub trait MemoryPoolTestExt {
+        fn for_operator(self: &Arc<Self>, metrics: &Arc<crate::OperatorMetrics>) -> Arc<Self>;
         fn spill_arbiter_ref(&self) -> &Arc<SpillArbiter>;
         fn for_execution(parent: Option<&Arc<Self>>, limit: Option<usize>) -> Arc<Self>;
         fn child(self: &Arc<Self>, limit_bytes: usize) -> Arc<Self>;
@@ -318,6 +319,10 @@ pub mod memory_pool {
     }
 
     impl MemoryPoolTestExt for MemoryPool {
+        fn for_operator(self: &Arc<Self>, metrics: &Arc<crate::OperatorMetrics>) -> Arc<Self> {
+            MemoryPool::for_operator(self, metrics)
+        }
+
         fn spill_arbiter_ref(&self) -> &Arc<SpillArbiter> {
             &self.spill_arbiter
         }
@@ -1069,8 +1074,7 @@ pub mod primitives {
             expr: &goose_ir::Expr,
             batch: &goose_vector::RowVector,
         ) -> exn::Result<goose_vector::Vector, crate::ExecError> {
-            let compiled =
-                crate::expr_compile::ExprCompiler::compile_one(expr, &batch.schema, None)?;
+            let compiled = crate::expr_compile::ExprCompiler::compile_one(expr, &batch.schema)?;
             let out_dt = compiled.output_types()[0].clone();
             let mut lowerer = LaneLowerer::new(&batch.schema).with_host_calls();
             let lowered = lowerer

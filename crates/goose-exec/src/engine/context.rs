@@ -224,21 +224,21 @@ pub enum CancelFlag<'a> {
 }
 
 impl<'a> CancelFlag<'a> {
-    pub fn as_atomic(&self) -> &std::sync::atomic::AtomicBool {
+    fn as_atomic(&self) -> &std::sync::atomic::AtomicBool {
         match self {
             Self::Borrowed(flag) => flag,
             Self::Shared(flag) => flag,
         }
     }
 
-    pub fn to_shared(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+    fn to_shared(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
         match self {
             Self::Borrowed(_) => None,
             Self::Shared(flag) => Some(Arc::clone(flag)),
         }
     }
 
-    pub fn is_cancelled(&self) -> bool {
+    fn is_cancelled(&self) -> bool {
         self.as_atomic().load(std::sync::atomic::Ordering::Acquire)
     }
 }

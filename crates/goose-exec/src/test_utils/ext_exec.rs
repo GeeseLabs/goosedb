@@ -20,29 +20,10 @@ use crate::ExecError;
 use crate::ExecutionContext;
 use crate::OperatorMetrics;
 use crate::PhysicalPlan;
-use crate::ScanTiming;
 use crate::metrics::OutputSchedule;
+use crate::metrics::ScanTiming;
 use crate::planner::WitnessSpec;
-use crate::wire_buf::BufReader;
 
-pub trait BufReaderTestExt<'a>: Sized {
-    fn initial_capacity<T>(&self, len: usize) -> usize;
-    fn read_opt<T>(
-        &mut self,
-        decode: impl FnOnce(&mut Self) -> exn::Result<T, ExecError>,
-    ) -> exn::Result<Option<T>, ExecError>;
-}
-impl<'a> BufReaderTestExt<'a> for BufReader<'a> {
-    fn initial_capacity<T>(&self, len: usize) -> usize {
-        BufReader::initial_capacity::<T>(self, len)
-    }
-    fn read_opt<T>(
-        &mut self,
-        decode: impl FnOnce(&mut Self) -> exn::Result<T, ExecError>,
-    ) -> exn::Result<Option<T>, ExecError> {
-        BufReader::read_opt(self, decode)
-    }
-}
 pub trait PhysicalPlanTestExt: Sized {
     fn produces_ordered_rows(&self) -> bool;
     fn ordered_on(&self, keys: &[SortExpr]) -> bool;

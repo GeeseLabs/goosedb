@@ -30,13 +30,30 @@ fn hermetic_clock_never_attributes_elapsed_time_to_cpu() {
         }
         metrics.record_scan_timing(&timer.timing);
     }
-    let timing = metrics.snapshot().scan_timing;
+    let snapshot = metrics.snapshot();
+    let timing = snapshot.scan_timing;
     assert_eq!(timing.read_intervals, INTERVAL_STRIDE * 3);
     assert_eq!(timing.unavailable_samples, 3);
     assert_eq!(timing.cpu_samples, 0);
     assert_eq!(timing.sampled_cpu_ns, 0);
     assert_eq!(timing.sampled_wall_ns, 0);
-    assert!(timing.summary().contains("cpu_ms=unavailable"));
+    let profile = goose_exec::ExecutionProfile {
+        root: Some(goose_exec::ExecutionProfileNode {
+            kind: goose_exec::ProfileOperatorKind::Scan {
+                table_name: "t".into(),
+            },
+            rf_meta: Default::default(),
+            operator: "scan".into(),
+            metrics: snapshot,
+            children: vec![],
+        }),
+        ..Default::default()
+    };
+    assert!(
+        profile
+            .format_tree()
+            .contains("sampled_source_cpu_ms=unavailable")
+    );
 }
 
 #[test]

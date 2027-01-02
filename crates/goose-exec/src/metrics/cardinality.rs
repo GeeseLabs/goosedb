@@ -280,23 +280,15 @@ impl CardinalityProfile {
         domain
     }
 
-    pub fn format(self, profile: &ExecutionProfile) -> String {
-        self.format_tree(profile, true)
-    }
-
     pub fn format_tree(self, profile: &ExecutionProfile, verbose: bool) -> String {
-        self.format_with_search(profile, verbose, &ScanPruning::default(), |_, _| {})
-    }
-
-    pub fn format_with_search(
-        self,
-        profile: &ExecutionProfile,
-        verbose: bool,
-        pruning: &ScanPruning<'_>,
-        write_search: impl FnOnce(&mut String, &HashMap<String, Option<usize>>),
-    ) -> String {
-        self.explain_tree(profile, verbose, ExplainFormat::Text, pruning, write_search)
-            .render(ExplainFormat::Text)
+        self.explain_tree(
+            profile,
+            verbose,
+            ExplainFormat::Text,
+            &ScanPruning::default(),
+            |_, _| {},
+        )
+        .render(ExplainFormat::Text)
     }
 
     pub fn explain_tree(

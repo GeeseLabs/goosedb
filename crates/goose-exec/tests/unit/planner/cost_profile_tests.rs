@@ -598,7 +598,7 @@ fn cost_profile_config_override_steers_broadcast_vs_repartition_join() {
     );
 
     // Overriding CostProfile with heavy broadcast build amplification flips the join to
-    // Hash repartition cleanly via ExecutionConfig::with_cost_profile.
+    // Hash repartition.
     let heavy_bcast = goose_exec::CostProfile {
         broadcast_build_amp_milli: 20_000,
         exchange_fixed_overhead_bytes_per_worker: 0,
@@ -609,7 +609,8 @@ fn cost_profile_config_override_steers_broadcast_vs_repartition_join() {
             .transfer_cost(4, 1, 4)
     };
     let default_transfer = transfer(&cfg_default);
-    let cfg_override = cfg_default.with_cost_profile(heavy_bcast);
+    let mut cfg_override = cfg_default;
+    cfg_override.cost_profile = heavy_bcast;
     assert!(default_transfer < transfer(&cfg_override));
     let plan_override = goose_exec::PhysicalPlanner::new(&cfg_override, &catalog)
         .plan_for_workers(&logical, 4)

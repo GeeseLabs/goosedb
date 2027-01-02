@@ -224,15 +224,13 @@ impl VectorDictEvalBench {
             Field::new("bucket", DataType::Int64, false),
             Field::new("offset_value", DataType::Int64, false),
         ]));
-        let filter =
-            ExprCompiler::compile_filter(&col("bucket").eq(lit(0_i64)), &schema, None).unwrap();
+        let filter = ExprCompiler::compile_filter(&col("bucket").eq(lit(0_i64)), &schema).unwrap();
         let project = ExprCompiler::compile(
             &[
                 scalar_fn(ScalarFunc::Upper, vec![col("s")]),
                 col("bucket") + col("offset_value"),
             ],
             &schema,
-            None,
         )
         .unwrap();
         let batches = (0..ROWS)
