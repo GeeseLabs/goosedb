@@ -26,9 +26,9 @@ use exn::Result;
 use crate::FormatError;
 
 /// Largest supported fixed-point decimal precision on `.goose` disk.
-pub const MAX_DECIMAL_PRECISION: u8 = 38;
+const MAX_DECIMAL_PRECISION: u8 = 38;
 /// Largest decimal precision whose coefficients fit in physical `Int64`.
-pub const MAX_NARROW_DECIMAL_PRECISION: u8 = 18;
+const MAX_NARROW_DECIMAL_PRECISION: u8 = 18;
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(derive(Debug))]
@@ -50,7 +50,7 @@ pub(crate) const HLL_REGISTERS: usize = 1 << HLL_P;
 pub const MAX_SCALAR_BYTES_LEN: usize = 64;
 
 #[inline]
-pub fn micros_to_nanos(micros: i64) -> Result<i64, FormatError> {
+pub(crate) fn micros_to_nanos(micros: i64) -> Result<i64, FormatError> {
     micros.checked_mul(NANOS_PER_MICRO).ok_or_else(|| {
         FormatError::overflow(format!(
             "Timestamp {micros} us exceeds i64 Unix nanosecond range"
@@ -60,7 +60,7 @@ pub fn micros_to_nanos(micros: i64) -> Result<i64, FormatError> {
 }
 
 #[inline]
-pub const fn micros_to_nanos_i128(micros: i64) -> i128 {
+pub(crate) const fn micros_to_nanos_i128(micros: i64) -> i128 {
     (micros as i128) * (NANOS_PER_MICRO as i128)
 }
 
@@ -81,7 +81,7 @@ pub fn nanos_i128_to_micros(nanos: i128) -> Result<i64, FormatError> {
 
 /// Validates `(precision, scale)` against SQL decimal bounds (`1..=38`, `0..=precision`).
 #[inline]
-pub fn validate_decimal_type(precision: u8, scale: i8) -> Result<(), FormatError> {
+fn validate_decimal_type(precision: u8, scale: i8) -> Result<(), FormatError> {
     if !(1..=MAX_DECIMAL_PRECISION).contains(&precision) || !(0..=precision as i8).contains(&scale)
     {
         exn::bail!(FormatError::data_corruption(format!(
@@ -114,7 +114,7 @@ pub enum FormatScalar {
 
 impl FormatScalar {
     #[inline]
-    pub fn is_nan(&self) -> bool {
+    pub(crate) fn is_nan(&self) -> bool {
         match self {
             Self::Float32(x) => x.is_nan(),
             Self::Float64(x) => x.is_nan(),
@@ -167,7 +167,7 @@ impl FormatScalar {
     }
 
     /// Whether this scalar matches the logical and physical type declared by `field`.
-    pub fn matches_field(&self, field: &GooseField) -> bool {
+    pub(crate) fn matches_field(&self, field: &GooseField) -> bool {
         match &field.logical_type {
             GooseLogicalType::None | GooseLogicalType::Extension { .. } => matches!(
                 (self, field.physical_type),
@@ -273,7 +273,7 @@ pub struct GooseSchema {
 }
 
 impl GooseSchema {
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.fields.len()
     }
 
@@ -432,7 +432,7 @@ impl GooseField {
     }
 
     #[inline]
-    pub fn is_narrow_decimal(&self) -> bool {
+    fn is_narrow_decimal(&self) -> bool {
         matches!(
             self.logical_type,
             GooseLogicalType::Decimal { precision, .. }
@@ -441,7 +441,7 @@ impl GooseField {
     }
 
     #[inline]
-    pub fn is_int64_backed(&self) -> bool {
+    pub(crate) fn is_int64_backed(&self) -> bool {
         matches!(
             self.logical_type,
             GooseLogicalType::Int {
@@ -462,7 +462,7 @@ impl GooseField {
     /// Whether a column chunk of this field may store physical type `pt`. Decimal and timestamp
     /// chunks store `Int64` when all values fit and widen to `Int128` otherwise.
     #[inline]
-    pub fn physical_type_compatible(&self, pt: PhysicalType) -> bool {
+    pub(crate) fn physical_type_compatible(&self, pt: PhysicalType) -> bool {
         match self.logical_type {
             GooseLogicalType::Decimal { .. } | GooseLogicalType::Timestamp { .. } => {
                 pt == PhysicalType::Int128 || pt == PhysicalType::Int64
@@ -503,7 +503,7 @@ impl GooseField {
         }
     }
 
-    pub fn type_name(&self) -> String {
+    pub(crate) fn type_name(&self) -> String {
         match &self.logical_type {
             GooseLogicalType::None | GooseLogicalType::Extension { .. } => {
                 format!("{:?}", self.physical_type)
@@ -855,7 +855,7 @@ impl TableHll {
         }
     }
 
-    pub fn from_registers(regs: &[u8]) -> Option<Self> {
+    pub(crate) fn from_registers(regs: &[u8]) -> Option<Self> {
         if regs.len() == HLL_REGISTERS {
             Some(Self {
                 regs: regs.to_vec(),
@@ -866,7 +866,7 @@ impl TableHll {
     }
 
     #[inline]
-    pub fn add_u64(&mut self, value: u64) {
+    pub(crate) fn add_u64(&mut self, value: u64) {
         let mut h = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
         h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -884,7 +884,7 @@ impl TableHll {
         self.add_u64(hashcrew::xxhash::xxh3_64(bytes));
     }
 
-    pub fn merge_slice(&mut self, other: &[u8]) {
+    pub(crate) fn merge_slice(&mut self, other: &[u8]) {
         if other.len() != HLL_REGISTERS {
             return;
         }

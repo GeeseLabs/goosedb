@@ -69,25 +69,6 @@ impl ColumnStats {
         }
     }
 
-    /// Statistics of two units taken together.
-    ///
-    /// A bound of the result covers both units, so a bound missing on either side is missing from
-    /// the result. A NaN bound says nothing about the finite values: it counts as missing, and a
-    /// NaN count that denies it becomes unknown.
-    pub fn merge(&self, other: &Self) -> Self {
-        let bound = |a: Option<&ScalarValue>, b: Option<&ScalarValue>, keep_right: Ordering| {
-            let (a, b) = (finite_bound(a)?, finite_bound(b)?);
-            Some(if b.cmp(a) == keep_right { b } else { a }.clone())
-        };
-        let count = |a: Option<u64>, b: Option<u64>| a?.checked_add(b?);
-        Self {
-            min: bound(self.min.as_ref(), other.min.as_ref(), Ordering::Less),
-            max: bound(self.max.as_ref(), other.max.as_ref(), Ordering::Greater),
-            null_count: count(self.null_count, other.null_count),
-            nan_count: count(self.known_nan_count(), other.known_nan_count()),
-        }
-    }
-
     /// The NaN count, unless a NaN bound contradicts a count of zero.
     fn known_nan_count(&self) -> Option<u64> {
         let has_nan_bound = [&self.min, &self.max].into_iter().flatten().any(is_nan);
@@ -96,7 +77,7 @@ impl ColumnStats {
 
     /// Converts column min/max/null statistics into a [`DataRange`] for unified `eval_range`
     /// pruning through `goose-function`.
-    pub fn to_data_range(&self, data_type: &DataType) -> Option<DataRange> {
+    fn to_data_range(&self, data_type: &DataType) -> Option<DataRange> {
         let contains_null = self.null_count.is_none_or(|c| c > 0);
         if self.min.is_none() && self.max.is_none() {
             return None;
@@ -415,7 +396,7 @@ impl StatsPredicateOutcome {
 
     /// Conjunction (`AND`) of two tri-state predicate outcomes on the same unit.
     #[inline]
-    pub const fn and(self, other: Self) -> Self {
+    const fn and(self, other: Self) -> Self {
         match (self, other) {
             (Self::Prune, _) | (_, Self::Prune) => Self::Prune,
             (Self::AlwaysTrue, Self::AlwaysTrue) => Self::AlwaysTrue,

@@ -469,7 +469,8 @@ impl GooseFrame {
     #[cfg(feature = "test-utils")]
     pub fn encode_batch(batch: &RowVector) -> Vec<u8> {
         let mut out = Vec::new();
-        Self::encode_batch_into(batch, &mut out);
+        Self::try_encode_batch_with_column_codecs(batch, &[], None, None, &mut out)
+            .expect("validated frame dimensions");
         out
     }
 
@@ -480,11 +481,6 @@ impl GooseFrame {
         MutableAlignedSlab::from_slice(&bytes).freeze()
     }
 
-    /// Appends one complete `GooseFrame` encoding of `batch` into `out`.
-    pub fn encode_batch_into(batch: &RowVector, out: &mut Vec<u8>) {
-        Self::try_encode_batch_into(batch, out).expect("validated frame dimensions");
-    }
-
     /// Returns `true` when `frame` starts with a valid `GooseFrame` header whose
     /// [`GOOSE_FRAME_FLAG_COLUMN_ENCODED`] bit is set.
     #[cfg(feature = "test-utils")]
@@ -493,14 +489,6 @@ impl GooseFrame {
         frame.len() >= GOOSE_FRAME_HEADER_LEN
             && frame[0..4] == GOOSE_FRAME_MAGIC
             && (u16::from_le_bytes([frame[6], frame[7]]) & GOOSE_FRAME_FLAG_COLUMN_ENCODED) != 0
-    }
-
-    pub fn try_encode_batch_into(
-        batch: &RowVector,
-        out: &mut Vec<u8>,
-    ) -> exn::Result<(), VectorError> {
-        Self::try_encode_batch_with_schema_into(&batch.schema, batch, &[], None, None, out)
-            .map(|_| ())
     }
 
     /// Appends one complete `GooseFrame` encoding of `batch` into `out`, applying per-column

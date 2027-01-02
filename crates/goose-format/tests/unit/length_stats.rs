@@ -436,13 +436,13 @@ fn footer_length_stats_extension_tail_read_select_stripes_and_zero_row() {
     .unwrap();
     let (empty_cur, _) = empty_writer.finish().unwrap();
     let empty_view = GooseFileView::open_bytes(&empty_cur.into_inner()).unwrap();
-    assert_eq!(empty_view.column_length_range(0), None);
+    assert_eq!(empty_view.column_summaries[0].length_range.known(), None);
     assert_eq!(
-        empty_view.column_length_range(1),
+        empty_view.column_summaries[1].length_range.known(),
         Some(LengthRange::all_null(true))
     );
     assert_eq!(
-        empty_view.column_length_range(2),
+        empty_view.column_summaries[2].length_range.known(),
         Some(LengthRange::all_null(false))
     );
 
@@ -522,13 +522,13 @@ fn footer_length_stats_extension_tail_read_select_stripes_and_zero_row() {
     let (cur, _) = writer.finish().unwrap();
     let bytes = cur.into_inner();
     let view = GooseFileView::open_bytes(&bytes).unwrap();
-    assert_eq!(view.column_length_range(0), None);
+    assert_eq!(view.column_summaries[0].length_range.known(), None);
     assert_eq!(
-        view.column_length_range(1),
+        view.column_summaries[1].length_range.known(),
         Some(LengthRange::from_bounds(2, 100, 1, 100, false))
     );
     assert_eq!(
-        view.column_length_range(2),
+        view.column_summaries[2].length_range.known(),
         Some(LengthRange::from_bounds(1, 3, 1, 3, false))
     );
     assert_eq!(
@@ -540,23 +540,23 @@ fn footer_length_stats_extension_tail_read_select_stripes_and_zero_row() {
         Some(LengthRange::from_bounds(2, 100, 1, 100, false))
     );
 
-    // select_stripes recomputes column_length_range over only selected stripes.
+    // The length summary must reflect only the selected stripes.
     let only_s0 = view.select_stripes(&[(0, 1)]).unwrap();
     assert_eq!(
-        only_s0.column_length_range(1),
+        only_s0.column_summaries[1].length_range.known(),
         Some(LengthRange::all_null(true))
     );
     assert_eq!(
-        only_s0.column_length_range(2),
+        only_s0.column_summaries[2].length_range.known(),
         Some(LengthRange::from_bounds(1, 3, 1, 3, false))
     );
     let only_s1 = view.select_stripes(&[(1, 2)]).unwrap();
     assert_eq!(
-        only_s1.column_length_range(1),
+        only_s1.column_summaries[1].length_range.known(),
         Some(LengthRange::from_bounds(2, 100, 1, 100, false))
     );
     assert_eq!(
-        only_s1.column_length_range(2),
+        only_s1.column_summaries[2].length_range.known(),
         Some(LengthRange::all_null(false))
     );
 
@@ -634,8 +634,8 @@ fn footer_length_stats_extension_old_file_fallback_and_corruption_matrix() {
     let mut old_footer = raw_footer.clone();
     old_footer[key_pos..key_pos + key_bytes.len()].copy_from_slice(b"goose.unknown_ext_.v0");
     let old_view = GooseFileView::from_footer_bytes(&old_footer, data_end).unwrap();
-    assert_eq!(old_view.column_length_range(1), None);
-    assert_eq!(old_view.column_length_range(2), None);
+    assert_eq!(old_view.column_summaries[1].length_range.known(), None);
+    assert_eq!(old_view.column_summaries[2].length_range.known(), None);
     assert_eq!(old_view.stripe_length_range(0, 1), None);
 
     // Corrupting the extension payload (e.g. bad version byte or global/stripe mismatch) fails
@@ -694,7 +694,7 @@ fn footer_length_stats_extension_old_file_fallback_and_corruption_matrix() {
     )
     .unwrap();
     assert_eq!(
-        tail_view.column_length_range(1),
+        tail_view.column_summaries[1].length_range.known(),
         Some(LengthRange::from_bounds(2, 6, 2, 2, false))
     );
     let _ = (FILE_TRAILER_BYTES, FileTrailer::decode);

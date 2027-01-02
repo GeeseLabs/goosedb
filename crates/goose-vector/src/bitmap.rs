@@ -49,7 +49,7 @@ pub fn combine_nulls(a: Option<&Bitmap>, b: Option<&Bitmap>) -> Option<Bitmap> {
 }
 
 impl Bitmap {
-    pub fn empty() -> Self {
+    fn empty() -> Self {
         Self {
             words: AlignedBuffer::empty(),
             bit_offset: 0,
@@ -372,7 +372,7 @@ impl MutableBitmap {
         }
     }
 
-    pub fn allocated_bytes(&self) -> usize {
+    pub(crate) fn allocated_bytes(&self) -> usize {
         self.words.capacity() * std::mem::size_of::<u64>()
     }
 
@@ -432,7 +432,7 @@ impl MutableBitmap {
     }
 
     #[inline]
-    pub fn reserve(&mut self, additional_bits: usize) {
+    pub(crate) fn reserve(&mut self, additional_bits: usize) {
         let needed_words = self
             .len
             .checked_add(additional_bits)
@@ -830,7 +830,7 @@ impl SelectivityVector {
     }
 
     /// Visits live backing allocations, reporting whether each allocation is exclusively owned.
-    pub fn visit_allocations_classified(&self, mut visit: impl FnMut(usize, usize, bool)) {
+    pub(crate) fn visit_allocations_classified(&self, mut visit: impl FnMut(usize, usize, bool)) {
         let Some(partial) = self.partial.as_ref() else {
             return;
         };

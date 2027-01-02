@@ -104,11 +104,6 @@ impl WriteOptions {
         self.prepare(schema).map(|_| ())
     }
 
-    /// Validates these write options against `schema`.
-    pub fn validate_for_schema(&self, schema: &GooseSchema) -> Result<(), FormatError> {
-        self.validate(schema)
-    }
-
     pub fn prepare(&self, schema: &GooseSchema) -> Result<StripeOptions, FormatError> {
         fn dimension(value: u64, key: &str) -> Result<usize, FormatError> {
             usize::try_from(value)
@@ -224,7 +219,7 @@ pub enum SummaryBound {
 
 impl SummaryBound {
     #[inline]
-    pub fn known(&self) -> Option<&FormatScalar> {
+    fn known(&self) -> Option<&FormatScalar> {
         match self {
             Self::Known(v) => Some(v),
             Self::Unset | Self::Incomplete => None,
@@ -404,7 +399,7 @@ impl MergedColumnSummary {
         }
     }
 
-    pub fn record_stripe_col(
+    pub(crate) fn record_stripe_col(
         &mut self,
         col: &ColumnChunkMeta,
         stripe_rows: u64,
@@ -551,11 +546,7 @@ impl<'a> StripeView<'a> {
         })
     }
 
-    pub fn validate_for_schema(&self, schema: &GooseSchema) -> Result<(), FormatError> {
-        self.validate_for_schema_with_tree(schema, None)
-    }
-
-    pub fn validate_for_schema_with_tree(
+    pub(crate) fn validate_for_schema_with_tree(
         &self,
         schema: &GooseSchema,
         tree: Option<&NestedTree>,
@@ -862,7 +853,7 @@ impl<'a> ColumnChunkView<'a> {
         self.validate_for_field_with_varlen(field, false)
     }
 
-    pub fn validate_for_field_with_varlen(
+    fn validate_for_field_with_varlen(
         &self,
         field: &GooseField,
         allow_varlen_rows: bool,
@@ -932,10 +923,7 @@ impl<'a> ColumnChunkView<'a> {
         self.to_owned_meta_allow_empty(false)
     }
 
-    pub fn to_owned_meta_allow_empty(
-        self,
-        allow_empty: bool,
-    ) -> Result<ColumnChunkMeta, FormatError> {
+    fn to_owned_meta_allow_empty(self, allow_empty: bool) -> Result<ColumnChunkMeta, FormatError> {
         let st = self.decode_stats()?;
         let idx = self.chunk_idx_u32();
         let kvs = &self.batch.chunk_metadata;
@@ -1128,7 +1116,7 @@ pub struct OwnedTableEntry {
 }
 
 impl OwnedTableEntry {
-    pub fn new(schema: GooseSchema, options: WriteOptions) -> Self {
+    pub(crate) fn new(schema: GooseSchema, options: WriteOptions) -> Self {
         let cols = schema.len();
         Self {
             schema,
@@ -1337,7 +1325,7 @@ pub(crate) fn encode_stripes(
 
 /// Table metadata key marking field IDs a writer assigned from an external schema (such as an
 /// Apache Iceberg table's) rather than by column position.
-pub const ASSIGNED_FIELD_IDS_KEY: &str = "goose.assigned-field-ids";
+pub(crate) const ASSIGNED_FIELD_IDS_KEY: &str = "goose.assigned-field-ids";
 
 /// Format-native column zone-map bounds and null count for a stripe chunk or merged file summary.
 #[derive(Clone, Debug, PartialEq)]

@@ -247,30 +247,6 @@ pub fn decimal_magnitude_bound(values: &[i128]) -> u128 {
     (u128::from(lo0 | lo1) | (u128::from(hi0 | hi1) << 64)).saturating_add(1)
 }
 
-/// Evaluate a dense exact product with a literal addition or subtraction on one
-/// operand. The boolean in `adjustment` identifies a left-hand literal. Any
-/// unsupported scale or failed check returns to the ordinary two kernels,
-/// preserving their error ordering and wide-intermediate semantics.
-#[cfg(feature = "test-utils")]
-pub fn try_adjusted_decimal_product(
-    factor: &Vector,
-    input: &Vector,
-    literal: &ScalarValue,
-    adjustment: (BinaryOp, bool),
-    intermediate: &DataType,
-    output: &DataType,
-) -> Option<Vector> {
-    try_adjusted_decimal_product_selected(
-        factor,
-        input,
-        literal,
-        adjustment,
-        intermediate,
-        output,
-        None,
-    )
-}
-
 /// One operand of an adjusted product. Dictionary codes are all in range and
 /// the entries have no NULLs.
 #[derive(Clone, Copy)]

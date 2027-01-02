@@ -112,7 +112,7 @@ pub enum CompiledEarlyPredicate<'a> {
 }
 
 impl<'a> CompiledEarlyPredicate<'a> {
-    pub fn new(pred: &'a EarlyPredicate, column: &DataType) -> Self {
+    fn new(pred: &'a EarlyPredicate, column: &DataType) -> Self {
         match pred {
             EarlyPredicate::InSet(values) => Self::InSet(MembershipSet::new(values, column)),
             _ => Self::Direct(pred),
@@ -228,16 +228,8 @@ fn eval_direct(
     })
 }
 
-/// True when no key of the complete sorted join-key set `keys` falls inside `[lo, hi]`, so
-/// interior gaps between sparse keys can prune units covered by the filter's outer bounds.
-pub fn sparse_keys_exclude(keys: &[i64], lo: i64, hi: i64) -> bool {
-    lo <= hi
-        && keys
-            .get(keys.partition_point(|k| *k < lo))
-            .is_none_or(|k| *k > hi)
-}
-
-/// Scalar-bound wrapper over [`sparse_keys_exclude`] for `Int32` and `Int64` metadata bounds.
+/// Returns true when the complete sorted key set contains no value between the
+/// inclusive integer bounds, including gaps inside the outer join-key range.
 /// Missing, incompatible, or reversed bounds never exclude a unit.
 pub fn sparse_keys_exclude_scalars(keys: &[i64], low: &ScalarValue, high: &ScalarValue) -> bool {
     let (lo, hi) = match (low, high) {
@@ -245,5 +237,8 @@ pub fn sparse_keys_exclude_scalars(keys: &[i64], low: &ScalarValue, high: &Scala
         (ScalarValue::Int64(a), ScalarValue::Int64(b)) => (*a, *b),
         _ => return false,
     };
-    sparse_keys_exclude(keys, lo, hi)
+    lo <= hi
+        && keys
+            .get(keys.partition_point(|k| *k < lo))
+            .is_none_or(|k| *k > hi)
 }

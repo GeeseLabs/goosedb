@@ -212,7 +212,7 @@ impl FsstTable {
     }
 
     #[inline]
-    pub fn encode_one(&self, input: &[u8], out: &mut Vec<u8>) {
+    pub(crate) fn encode_one(&self, input: &[u8], out: &mut Vec<u8>) {
         let Some(enc) = self.encoder.as_deref() else {
             // Read-side equality pushdown encodes a single literal target without building the
             // 64 KiB encoder hash table; scan symbols in serialized (longest-first) order.
@@ -500,7 +500,7 @@ impl FsstTable {
 }
 
 /// Encodes a slice of string payloads (empty slice for nulls) into an FSST page body.
-pub fn encode_utf8_fsst_rows<'a>(
+pub(crate) fn encode_utf8_fsst_rows<'a>(
     num_rows: usize,
     get_row: impl Fn(usize) -> Option<&'a [u8]>,
     fsst: &FsstTable,
@@ -535,13 +535,10 @@ pub fn encode_utf8_fsst_rows<'a>(
     out.extend_from_slice(&comp_data);
 }
 
-pub type FsstPageHeader<'a> = (usize, u8, &'a [u8], &'a [u8]);
+type FsstPageHeader<'a> = (usize, u8, &'a [u8], &'a [u8]);
 
 #[inline]
-pub fn parse_fsst_page_header(
-    body: &[u8],
-    num_rows: usize,
-) -> Result<FsstPageHeader<'_>, FormatError> {
+fn parse_fsst_page_header(body: &[u8], num_rows: usize) -> Result<FsstPageHeader<'_>, FormatError> {
     if body.len() < 5 {
         exn::bail!(FormatError::data_corruption("Truncated FSST page header"));
     }
@@ -574,7 +571,7 @@ pub fn parse_fsst_page_header(
 /// Visits `(row_idx, encoded_slice)` for every row of an FSST page in order. Returning `Ok(false)`
 /// from `on_row` stops iteration early.
 #[inline]
-pub fn for_each_fsst_row<'a>(
+fn for_each_fsst_row<'a>(
     min_l: usize,
     bw: u8,
     packed_lens: &[u8],
@@ -653,7 +650,7 @@ fn decode_fsst_view_into(
 /// Decodes a full FSST page into a contiguous `slab` + `sink`, returning the final `slab` byte
 /// length.
 #[inline(never)]
-pub fn decode_utf8_fsst_into(
+pub(crate) fn decode_utf8_fsst_into(
     body: &[u8],
     num_rows: usize,
     nulls: Option<BitSlice<'_>>,
@@ -694,7 +691,7 @@ pub fn decode_utf8_fsst_into(
     clippy::too_many_arguments,
     reason = "Avoids heap wrapper structs on the selective FSST decode hot path"
 )]
-pub fn decode_utf8_fsst_selected_into(
+pub(crate) fn decode_utf8_fsst_selected_into(
     body: &[u8],
     num_rows: usize,
     selected_nulls: Option<BitSlice<'_>>,
@@ -884,7 +881,7 @@ pub fn eval_fsst_prefix_words(
 
 /// Extracts a literal prefix from a SQL LIKE pattern if and only if the pattern is of the form
 /// `<literal>%` with no `%`, `_`, or `\` inside `<literal>`.
-pub fn literal_like_prefix(pattern: &str) -> Option<&[u8]> {
+pub(crate) fn literal_like_prefix(pattern: &str) -> Option<&[u8]> {
     let prefix = pattern.strip_suffix('%')?;
     if prefix.contains('%') || prefix.contains('_') || prefix.contains('\\') {
         return None;

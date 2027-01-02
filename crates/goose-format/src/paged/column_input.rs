@@ -44,7 +44,7 @@ impl<'a> BitSlice<'a> {
     }
 
     #[inline]
-    pub const fn len(&self) -> usize {
+    pub(crate) const fn len(&self) -> usize {
         self.len
     }
 
@@ -61,7 +61,7 @@ impl<'a> BitSlice<'a> {
     }
 
     #[inline]
-    pub fn get_word(&self, word_idx: usize) -> u64 {
+    pub(crate) fn get_word(&self, word_idx: usize) -> u64 {
         let num_words = self.len.div_ceil(64);
         let start_bit = self.bit_offset + word_idx * 64;
         let base_word_idx = start_bit >> 6;
@@ -86,7 +86,7 @@ impl<'a> BitSlice<'a> {
         word
     }
 
-    pub fn count_ones(&self) -> usize {
+    pub(crate) fn count_ones(&self) -> usize {
         let nw = self.len.div_ceil(64);
         let mut total = 0usize;
         for w in 0..nw {
@@ -113,12 +113,12 @@ pub enum IntKind {
 
 impl IntKind {
     #[inline]
-    pub const fn physical_type(self) -> PhysicalType {
+    pub(crate) const fn physical_type(self) -> PhysicalType {
         PhysicalType::Int64
     }
 
     #[inline]
-    pub fn to_format_scalar(self, v: i64) -> FormatScalar {
+    pub(crate) fn to_format_scalar(self, v: i64) -> FormatScalar {
         match self {
             Self::Int8 => FormatScalar::Int8(v as i8),
             Self::Int16 => FormatScalar::Int16(v as i16),
@@ -246,7 +246,7 @@ pub enum ColumnInput<'a> {
 
 impl<'a> ColumnInput<'a> {
     #[inline]
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         match self {
             Self::Null { len }
             | Self::Utf8 { len, .. }
@@ -273,7 +273,7 @@ impl<'a> ColumnInput<'a> {
     }
 
     #[inline]
-    pub fn nulls(&self) -> Option<BitSlice<'a>> {
+    pub(crate) fn nulls(&self) -> Option<BitSlice<'a>> {
         match self {
             Self::Null { .. } => None,
             Self::Bool { nulls, .. }
@@ -297,7 +297,7 @@ impl<'a> ColumnInput<'a> {
     }
 
     /// Returns true if this input matches the logical and physical type of `field`.
-    pub fn matches_field(&self, field: &GooseField) -> bool {
+    pub(crate) fn matches_field(&self, field: &GooseField) -> bool {
         match (self, field.physical_type, &field.logical_type) {
             (Self::Null { .. }, PhysicalType::Null, GooseLogicalType::None) => true,
             (

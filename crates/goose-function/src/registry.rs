@@ -15,11 +15,11 @@
 //! Unified [`FuncRegistry`] backed by a static `OnceLock` singleton.
 //!
 //! Single source of truth for:
-//! - Function/operator signatures, SQL aliases, arity, coercion, fallibility, and dictionary policy
+//! - Scalar signatures, SQL aliases, arity, coercion, and dictionary policy
 //! - Active-lane-aware vectorized evaluation over `goose-vector`
 //! - Co-located `eval_range` zone-map interval propagation
 //! - 1-row constant folding and reference-oracle scalar evaluation
-//! - Aggregate and window descriptors (including partial state schemas)
+//! - Aggregate and window descriptors for return type resolution
 
 mod builtins;
 mod special;
@@ -50,13 +50,12 @@ use crate::error::FunctionError;
 use crate::kernels;
 use crate::temporal::interval;
 
-/// Signature metadata for a registered function or operator.
+/// Signature metadata for a registered scalar function.
 #[derive(Debug, Clone)]
 pub struct FunctionSig {
     pub name: &'static str,
     pub min_args: usize,
     pub max_args: Option<usize>,
-    pub fallible: bool,
 }
 
 impl FunctionSig {
@@ -194,9 +193,9 @@ impl ScalarFuncEntry {
         self.eval_dictionary_inner(dict, rest, active, out, true)
     }
 
-    /// Evaluate directly on dictionary values whenever any entry is reused
-    /// (`count < rows`), independent of the half-density threshold. Used on
-    /// bounded-memory retry slices to prevent flattening amplification.
+    /// Exercises dictionary evaluation on every reused entry in differential tests,
+    /// including inputs denser than the production threshold.
+    #[cfg(feature = "test-utils")]
     pub fn eval_dictionary_any_density(
         &self,
         dict: &DictionaryVector,
@@ -331,14 +330,12 @@ impl ScalarFuncEntry {
 
 pub struct BinaryOpEntry {
     pub op: BinaryOp,
-    pub sig: FunctionSig,
     pub eval: BinaryEvalFn,
     pub eval_range: BinaryRangeFn,
 }
 
 pub struct UnaryOpEntry {
     pub op: UnaryOp,
-    pub sig: FunctionSig,
     pub eval: UnaryEvalFn,
     pub eval_range: UnaryRangeFn,
 }
@@ -409,7 +406,7 @@ impl FuncRegistry {
     }
 
     /// Iterates all SQL-callable scalar canonical names and aliases in deterministic order.
-    pub fn sql_scalar_names(&self) -> impl Iterator<Item = &'static str> + '_ {
+    fn sql_scalar_names(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.sql_scalars()
             .flat_map(|entry| std::iter::once(entry.sig.name).chain(entry.aliases.iter().copied()))
     }
@@ -432,6 +429,7 @@ impl FuncRegistry {
         self.aggregates.get(&func)
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn aggregates(&self) -> impl Iterator<Item = &AggregateDescriptor> {
         self.aggregates.values()
     }
@@ -456,7 +454,7 @@ impl FuncRegistry {
     }
 
     /// Iterates SQL-callable compatibility and syntax-macro functions lowered in the SQL binder.
-    pub fn syntax_sql_functions(
+    fn syntax_sql_functions(
         &self,
     ) -> impl Iterator<Item = &'static crate::pg_compat::CompatSqlScalar> {
         crate::pg_compat::COMPAT_SQL_SCALARS
@@ -603,26 +601,6 @@ impl FuncRegistry {
     ) -> Option<DataRange> {
         let entry = self.scalar(func)?;
         (entry.eval_range)(args, out_type)
-    }
-
-    pub fn eval_scalar_cast(
-        &self,
-        arg: &ScalarValue,
-        target: &DataType,
-    ) -> exn::Result<ScalarValue, FunctionError> {
-        let v = Vector::new_constant(arg.clone(), 1);
-        let out = self.eval_cast(&v, None, target)?;
-        Ok(out.get_scalar(0))
-    }
-
-    pub fn eval_scalar_try_cast(
-        &self,
-        arg: &ScalarValue,
-        target: &DataType,
-    ) -> exn::Result<ScalarValue, FunctionError> {
-        let v = Vector::new_constant(arg.clone(), 1);
-        let out = self.eval_try_cast(&v, None, target)?;
-        Ok(out.get_scalar(0))
     }
 
     pub fn eval_scalar_func(

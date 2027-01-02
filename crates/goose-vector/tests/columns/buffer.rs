@@ -226,7 +226,7 @@ fn shared_slice_reports_full_slab() {
     let view = AlignedBuffer::from_shared_slab_bytes(&slab, 64, 1);
     let mut seen = Vec::new();
     let mut record = |addr, bytes| seen.push((addr, bytes));
-    slab.visit_allocation(&mut record);
+    AlignedBuffer::from_shared_slab_bytes(&slab, 0, 65).visit_allocation(&mut record);
     view.visit_allocation(&mut record);
     assert_eq!(seen, [(slab.as_ptr() as usize, 512); 2]);
 }
@@ -301,17 +301,17 @@ fn tls_slab_alloc_zeroed_clears_reused_dirty_memory() {
         drop(slab1);
 
         // Request exact same size (2 KiB class) zeroed: must hit the cached dirty slab and zero it.
-        let slab2 = MutableAlignedSlab::zeroed(2_000);
+        let slab2 = MutableAlignedSlab::zeroed(2_000).freeze();
         assert_eq!(slab2.as_slice().as_ptr() as usize, ptr1);
         assert!(slab2.as_slice().iter().all(|&b| b == 0));
         drop(slab2);
 
         // Dirty again and request a smaller length in the same 2 KiB class (1_500 bytes).
-        let slab3 = MutableAlignedSlab::from_slice(&vec![0x5Au8; 2_000]);
+        let slab3 = MutableAlignedSlab::from_slice(&vec![0x5Au8; 2_000]).freeze();
         assert_eq!(slab3.as_slice().as_ptr() as usize, ptr1);
         drop(slab3);
 
-        let slab4 = MutableAlignedSlab::zeroed(1_500);
+        let slab4 = MutableAlignedSlab::zeroed(1_500).freeze();
         assert_eq!(slab4.as_slice().as_ptr() as usize, ptr1);
         assert_eq!(slab4.len(), 1_500);
         assert!(slab4.as_slice().iter().all(|&b| b == 0));

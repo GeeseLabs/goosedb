@@ -655,18 +655,23 @@ fn check_view<T: ConcreteType>(vector: &Vector, rows: &[ScalarValue], context: &
         .unwrap_or_else(|| panic!("no view for {context}"));
     assert_eq!(view.len(), rows.len(), "{context}");
     assert_eq!(view.is_empty(), rows.is_empty(), "{context}");
-    assert_eq!(view.data_type(), vector.data_type(), "{context}");
     let meta = view.meta();
+    assert_eq!(
+        T::data_type_with_meta(meta),
+        vector.data_type(),
+        "{context}"
+    );
     let mut builder = T::Builder::with_capacity_and_meta(rows.len(), meta);
-    for (i, value) in view.iter().enumerate() {
-        assert_eq!(view.is_null(i), rows[i].is_null(), "{context} row {i}");
+    for (i, expected) in rows.iter().enumerate() {
+        let value = view.get(i);
+        assert_eq!(value.is_none(), expected.is_null(), "{context} row {i}");
+        assert_eq!(vector.is_null(i), expected.is_null(), "{context} row {i}");
         assert!(
-            view.may_have_nulls() || !view.is_null(i),
+            vector.may_have_nulls() || value.is_some(),
             "{context} row {i}"
         );
-        match value {
-            Some(value) => assert_eq!(value.upcast(meta), rows[i], "{context} row {i}"),
-            None => assert!(rows[i].is_null(), "{context} row {i}"),
+        if let Some(value) = value {
+            assert_eq!(value.upcast(meta), *expected, "{context} row {i}");
         }
         builder.try_append_option(value).unwrap();
     }

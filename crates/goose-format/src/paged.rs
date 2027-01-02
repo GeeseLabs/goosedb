@@ -50,18 +50,18 @@ pub use self::bitpack::NullHeaderRaw;
 pub use self::bitpack::PageDecompressor;
 pub use self::bitpack::StripeDecomp;
 pub use self::bitpack::ValidityMask;
-pub use self::bitpack::bit_width_u64;
+pub(crate) use self::bitpack::bit_width_u64;
 pub use self::bitpack::compress_page;
 pub use self::bitpack::decode_null_header_raw;
 pub use self::bitpack::encode_null_header_with;
 pub use self::bitpack::low_bits_mask;
 pub use self::bitpack::pack_u64_lanes;
 pub use self::bitpack::read_packed_bits;
-pub use self::bitpack::read_varint_u32;
-pub use self::bitpack::unpack_bits_with;
+pub(crate) use self::bitpack::read_varint_u32;
+pub(crate) use self::bitpack::unpack_bits_with;
 pub use self::bitpack::unpack_u64_lanes;
 pub use self::bitpack::unpack_u64_selected;
-pub use self::bitpack::zigzag_decode;
+pub(crate) use self::bitpack::zigzag_decode;
 pub use self::column_input::BitSlice;
 pub use self::column_input::ByteSliceAccessor;
 pub use self::column_input::ColumnInput;
@@ -69,33 +69,30 @@ pub use self::column_input::IntKind;
 pub use self::column_input::VariantPageShredder;
 pub use self::decode::ByteViewSink;
 pub use self::decode::ConstantRaw;
-pub use self::decode::ForBitPackPage;
 pub(crate) use self::decode::INLINE_VIEW_MAX;
 pub use self::decode::PageDecodeScratch;
-pub use self::decode::PlainFixedPage;
 pub use self::decode::SelectionWords;
 pub(crate) use self::decode::decode_constant_raw;
-pub(crate) use self::decode::decode_for_i64_into;
+#[cfg(feature = "test-utils")]
+pub use self::decode::decode_for_i64_into;
 pub(crate) use self::decode::decode_for_u64_into;
 pub(crate) use self::decode::decode_i64_delta_to_vec;
 pub(crate) use self::decode::decode_i64_rle_to_vec;
 pub use self::decode::decode_null_header_is_valid_out;
 pub(crate) use self::decode::decode_null_header_selected_words;
 pub(crate) use self::decode::decode_null_header_words;
-pub(crate) use self::decode::decode_plain_fixed_into;
+#[cfg(feature = "test-utils")]
+pub use self::decode::decode_plain_fixed_into;
 pub use self::decode::decompress_sub_block;
 pub(crate) use self::decode::fill_plain_bool_words;
 pub use self::decode::fill_selected_words_from_le_bytes;
 pub use self::decode::fill_words_from_le_bytes;
-pub use self::decode::for_bitpack_header;
 pub(crate) use self::decode::gather_byte_stream_split_into;
 pub(crate) use self::decode::words_from_le_bytes;
-pub use self::decode_bytes::DictBitPackPage;
-pub use self::decode_bytes::DictBytesView;
-pub use self::decode_bytes::DictI64View;
 pub use self::decode_bytes::DictSidecarEncoding;
 pub use self::decode_bytes::decode_dict_codes_into;
 pub use self::decode_bytes::decode_dict_codes_selected_into;
+#[cfg(feature = "test-utils")]
 pub use self::decode_bytes::decode_dict_header;
 pub use self::decode_bytes::decode_dict_header_kind;
 pub use self::decode_bytes::decode_dict_i64s;
@@ -155,7 +152,6 @@ pub use self::fastlanes::unpack_fastlanes_1024_selected;
 pub use self::fetch_plan::ByteFetchRange;
 pub use self::fetch_plan::CoalescedFetchWindow;
 pub use self::fetch_plan::FETCH_COALESCE_GAP_BYTES;
-pub use self::fetch_plan::FETCH_MAX_COALESCED_SPAN_BYTES;
 pub use self::fetch_plan::PageFetchPlan;
 pub use self::fetch_plan::PageFetchStrategy;
 pub use self::fetch_plan::PageRowSelection;
@@ -170,10 +166,7 @@ pub use self::index::PageIndex;
 pub use self::index::PageLayout;
 pub use self::index::PageMinMax;
 pub use self::index::SubBlockEntry;
-pub use self::int_like::encode_i64_delta_body;
 pub use self::int_like::encode_i64_for_body;
-pub use self::int_like::encode_i64_rle_body;
-pub use self::int_like::encode_u64_for_body;
 pub use self::offsets::DecodedPageOffsets;
 pub(crate) use self::offsets::OFFSETS_MAGIC;
 pub(crate) use self::offsets::OFFSETS_VERSION;
@@ -185,10 +178,10 @@ pub use self::offsets::OffsetsLengthOut;
 pub use self::offsets::OffsetsPageKind;
 pub use self::offsets::PAGE_FLAG_TILE_PREFIX;
 pub use self::offsets_view::OffsetsPageView;
-pub use self::pfor::PforExceptionCursor;
 pub use self::pfor::PforPage;
 pub(crate) use self::pfor::decode_pfor_into;
-pub(crate) use self::pfor::decode_pfor_selected_into;
+#[cfg(feature = "test-utils")]
+pub use self::pfor::decode_pfor_selected_into;
 pub use self::pfor::encode_pfor_body;
 pub(crate) use self::pfor::eval_pfor_predicate_words;
 pub use self::variant::DecodedShredColumn;
@@ -202,15 +195,13 @@ pub use self::variant::select_frequent_shred_fields;
 use crate::FormatError;
 pub use crate::length_stats::LENGTH_RANGE_PAYLOAD_BYTES;
 pub use crate::length_stats::LengthRange;
-use crate::schema::GooseField;
-use crate::schema::GooseLogicalType;
 use crate::schema::PhysicalType;
 use crate::stripe::BlockSpan;
 
 pub const PAGE_ROWS: usize = 4_096;
 /// Maximum uncompressed byte target per physical sub-block inside a large variable-width page.
-pub const MAX_PAGE_SUB_BLOCK_BYTES: usize = 1 << 20;
-pub const MAX_DICT_CARD: usize = 65_536;
+pub(crate) const MAX_PAGE_SUB_BLOCK_BYTES: usize = 1 << 20;
+pub(crate) const MAX_DICT_CARD: usize = 65_536;
 /// Set in the leading entry count of a dictionary sidecar whose entries follow as
 /// `[raw_len: u32][Zstd frame]` instead of inline. Mutually exclusive with [`DICT_ENTRIES_FSST`].
 pub const DICT_ENTRIES_ZSTD: u32 = 1 << 31;
@@ -219,9 +210,9 @@ pub const DICT_ENTRIES_ZSTD: u32 = 1 << 31;
 /// Mutually exclusive with [`DICT_ENTRIES_ZSTD`].
 pub const DICT_ENTRIES_FSST: u32 = 1 << 30;
 /// Reserved flag bits (`17..=29`) in the 4-byte dictionary sidecar header; must be zero.
-pub const DICT_HEADER_RESERVED_MASK: u32 = 0x3FFE_0000;
+pub(crate) const DICT_HEADER_RESERVED_MASK: u32 = 0x3FFE_0000;
 /// Entry count bits (`0..=16`) in the 4-byte dictionary sidecar header (`<= MAX_DICT_CARD`).
-pub const DICT_HEADER_COUNT_MASK: u32 = 0x0001_FFFF;
+pub(crate) const DICT_HEADER_COUNT_MASK: u32 = 0x0001_FFFF;
 /// Largest raw entry payload a dictionary sidecar is compressed from.
 pub(crate) const MAX_ZSTD_DICT_ENTRY_BYTES: usize = 64 << 20;
 pub const PAGE_INDEX_MAGIC: &[u8; 4] = b"PGI1";
@@ -256,17 +247,7 @@ pub struct PagedColumnMeta {
 }
 
 impl PagedColumnMeta {
-    #[inline]
-    pub fn is_narrow_decimal_field(&self, field: &GooseField) -> bool {
-        matches!(field.logical_type, GooseLogicalType::Decimal { .. })
-            && self.physical_type == PhysicalType::Int64
-    }
-
-    pub fn validate_range(&self, data_start: u64, end: u64) -> Result<(), FormatError> {
-        self.validate_range_allow_empty(data_start, end, false)
-    }
-
-    pub fn validate_range_allow_empty(
+    pub(crate) fn validate_range_allow_empty(
         &self,
         data_start: u64,
         end: u64,
@@ -374,7 +355,7 @@ impl PageEncoding {
     /// Returns true for random-access algebraic encodings that support O(1) sub-page tile seeking
     /// when stored with `PageCodec::None`.
     #[inline]
-    pub const fn is_random_access_algebraic(self) -> bool {
+    pub(crate) const fn is_random_access_algebraic(self) -> bool {
         matches!(
             self,
             Self::Constant

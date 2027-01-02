@@ -42,9 +42,9 @@ use crate::error::VectorError;
 use crate::source::WireColumnEncoding;
 use crate::vector::VariantSlice;
 
-pub const GOOSE_FRAME_MAGIC: [u8; 4] = *b"GSF1";
-pub const GOOSE_FRAME_VERSION: u16 = 1;
-pub const GOOSE_FRAME_HEADER_LEN: usize = 64;
+const GOOSE_FRAME_MAGIC: [u8; 4] = *b"GSF1";
+const GOOSE_FRAME_VERSION: u16 = 1;
+pub(crate) const GOOSE_FRAME_HEADER_LEN: usize = 64;
 /// Frame header flag bit 0: at least one column in this frame uses a [`WireColumnEncoding`]
 /// (`tags 4..=7`).
 pub const GOOSE_FRAME_FLAG_COLUMN_ENCODED: u16 = 1 << 0;

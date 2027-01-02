@@ -49,7 +49,6 @@ pub use length_stats::LENGTH_STATS_EXTENSION_KEY;
 pub use length_stats::LengthRange;
 pub use length_stats::MergedLengthStats;
 pub use nested_tree::ChildPageSpans;
-pub use nested_tree::NESTED_TREE_EXTENSION_KEY;
 pub use nested_tree::NestedTree;
 pub use nested_tree::OFFSETS_FLAG_CHILD_SPANS;
 
@@ -75,7 +74,7 @@ pub struct FormatError {
 }
 
 impl FormatError {
-    pub fn new(kind: FormatErrorKind, message: impl Into<String>) -> Self {
+    fn new(kind: FormatErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),
@@ -86,19 +85,19 @@ impl FormatError {
         Self::new(FormatErrorKind::DataCorruption, message)
     }
 
-    pub fn invalid_input(message: impl Into<String>) -> Self {
+    pub(crate) fn invalid_input(message: impl Into<String>) -> Self {
         Self::new(FormatErrorKind::InvalidInput, message)
     }
 
-    pub fn overflow(message: impl Into<String>) -> Self {
+    pub(crate) fn overflow(message: impl Into<String>) -> Self {
         Self::new(FormatErrorKind::Overflow, message)
     }
 
-    pub fn not_found(message: impl Into<String>) -> Self {
+    fn not_found(message: impl Into<String>) -> Self {
         Self::new(FormatErrorKind::NotFound, message)
     }
 
-    pub fn access_denied(message: impl Into<String>) -> Self {
+    fn access_denied(message: impl Into<String>) -> Self {
         Self::new(FormatErrorKind::AccessDenied, message)
     }
 
@@ -150,12 +149,10 @@ pub mod test_utils {
     pub use crate::paged::FL_BLOCK;
     pub use crate::paged::FlCmp;
     pub use crate::paged::FlPredicate;
-    pub use crate::paged::MAX_PAGE_SUB_BLOCK_BYTES;
     pub use crate::paged::PAGE_INDEX_MAGIC;
     pub use crate::paged::PAGE_INDEX_VERSION;
     pub use crate::paged::PackedLanes;
     pub use crate::paged::PforPage;
-    pub use crate::paged::bit_width_u64;
     pub use crate::paged::compress_page;
     pub use crate::paged::decode_alp_f32_into;
     pub use crate::paged::decode_alp_f32_selected_into;
@@ -180,7 +177,6 @@ pub mod test_utils {
     pub use crate::paged::unpack_fastlanes_1024_selected;
     pub use crate::paged::unpack_u64_lanes;
     pub use crate::paged::unpack_u64_selected;
-    pub use crate::stripe::MAX_STRIPE_ROWS;
     pub use crate::stripe::StripeMeta;
     pub use crate::stripe::StripeOptions;
     pub use crate::stripe::StripeSizing;
@@ -188,7 +184,6 @@ pub mod test_utils {
     pub const DATA_START: u64 = crate::file::DATA_START;
     pub const FOOTER_CODEC_LZ4: u8 = crate::file::FOOTER_CODEC_LZ4;
     pub const FOOTER_CODEC_NONE: u8 = crate::file::FOOTER_CODEC_NONE;
-    pub const SUPPORTED_FILE_INCOMPAT_FEATURES: u64 = crate::file::SUPPORTED_FILE_INCOMPAT_FEATURES;
     pub const SUPPORTED_FILE_RO_COMPAT_FEATURES: u64 =
         crate::file::SUPPORTED_FILE_RO_COMPAT_FEATURES;
     pub const MAX_SCALAR_BYTES_LEN: usize = crate::schema::MAX_SCALAR_BYTES_LEN;

@@ -27,9 +27,9 @@ use crate::schema::GooseSchema;
 use crate::schema::PhysicalType;
 
 /// Footer extension key encoding the pre-order child-count tree for nested `.goose` schemas.
-pub const NESTED_TREE_EXTENSION_KEY: &str = "goose.nested_tree.v1";
+pub(crate) const NESTED_TREE_EXTENSION_KEY: &str = "goose.nested_tree.v1";
 /// Wire format version for [`NESTED_TREE_EXTENSION_KEY`].
-pub const NESTED_TREE_VERSION: u8 = 1;
+const NESTED_TREE_VERSION: u8 = 1;
 /// `GOF1` header flag bit (`flags = 1 << 1`) identifying a `List`/`Map` cumulative child-row page
 /// span directory (`(page_count + 1)` little-endian `u64` cumulative offsets).
 pub const OFFSETS_FLAG_CHILD_SPANS: u8 = 1 << 1;
@@ -190,7 +190,7 @@ impl NestedTree {
         out
     }
 
-    /// Decodes and validates a [`NESTED_TREE_EXTENSION_KEY`] payload against `schema`.
+    /// Decodes and validates the nested tree extension against `schema`.
     pub fn decode(bytes: &[u8], schema: &GooseSchema) -> Result<Self, FormatError> {
         if bytes.len() < 5 {
             exn::bail!(FormatError::data_corruption(
@@ -231,11 +231,6 @@ impl NestedTree {
     #[inline]
     pub fn roots(&self) -> &[usize] {
         &self.roots
-    }
-
-    #[inline]
-    pub fn parent(&self, idx: usize) -> Option<usize> {
-        self.parents.get(idx).copied().flatten()
     }
 
     /// Half-open pre-order physical column index range owned by node `idx` (including `idx`).
@@ -403,49 +398,11 @@ impl ChildPageSpans {
         Self::new(offsets)
     }
 
-    #[inline]
-    pub fn offsets(&self) -> &[u64] {
-        &self.offsets
-    }
-
-    #[inline]
-    pub fn page_count(&self) -> usize {
-        self.offsets.len().saturating_sub(1)
-    }
-
-    #[inline]
-    pub fn total_child_rows(&self) -> u64 {
-        self.offsets.last().copied().unwrap_or(0)
-    }
-
     /// Half-open child-row range `[start, end)` owned by parent page `parent_page_idx`.
     #[inline]
     pub fn child_row_range(&self, parent_page_idx: usize) -> Option<(u64, u64)> {
         let start = *self.offsets.get(parent_page_idx)?;
         let end = *self.offsets.get(parent_page_idx + 1)?;
         Some((start, end))
-    }
-
-    /// Half-open child page index range `[first_page, end_page)` covering all child rows owned by
-    /// parent page `parent_page_idx` when child pages hold `child_page_rows` rows each (default
-    /// `4,096`: `[c_p >> 12 .. (c_{p+1} + 4095) >> 12)`).
-    ///
-    /// Returns `Some(0..0)` when the parent page has zero child rows.
-    pub fn child_page_range(
-        &self,
-        parent_page_idx: usize,
-        child_page_rows: usize,
-    ) -> Option<Range<usize>> {
-        if child_page_rows == 0 {
-            return None;
-        }
-        let (c_start, c_end) = self.child_row_range(parent_page_idx)?;
-        if c_start == c_end {
-            return Some(0..0);
-        }
-        let step = child_page_rows as u64;
-        let first = (c_start / step) as usize;
-        let end = c_end.div_ceil(step) as usize;
-        Some(first..end)
     }
 }

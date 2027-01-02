@@ -85,12 +85,11 @@ const TEXT_ONLY: ScalarArguments = ScalarArguments::Overloads {
 };
 
 macro_rules! fn_sig {
-    ($name:expr, ($min:expr, $max:expr), $fallible:expr) => {
+    ($name:expr, ($min:expr, $max:expr)) => {
         FunctionSig {
             name: $name,
             min_args: $min,
             max_args: $max,
-            fallible: $fallible,
         }
     };
 }
@@ -100,7 +99,7 @@ macro_rules! scalar_entry {
         ScalarFuncEntry {
             func: ScalarFunc::$func,
             arguments: $args,
-            sig: fn_sig!(ScalarFunc::$func.name(), $arity, !ScalarFunc::$func.is_total()),
+            sig: fn_sig!(ScalarFunc::$func.name(), $arity),
             sql_callable: is_sql_callable(ScalarFunc::$func),
             aliases: scalar_aliases(ScalarFunc::$func),
             dict_policy: scalar_dict_policy(ScalarFunc::$func),
@@ -112,7 +111,7 @@ macro_rules! scalar_entry {
         ScalarFuncEntry {
             func: ScalarFunc::$func,
             arguments: $args,
-            sig: fn_sig!(ScalarFunc::$func.name(), $arity, !ScalarFunc::$func.is_total()),
+            sig: fn_sig!(ScalarFunc::$func.name(), $arity),
             sql_callable: is_sql_callable(ScalarFunc::$func),
             aliases: scalar_aliases(ScalarFunc::$func),
             dict_policy: scalar_dict_policy(ScalarFunc::$func),
@@ -276,85 +275,59 @@ fn eval_sample_priority(
 
 impl FuncRegistry {
     pub(crate) fn register_default_binaries(&mut self) {
-        let mut insert_bin = |op: BinaryOp,
-                              name: &'static str,
-                              fallible: bool,
-                              eval: BinaryEvalFn,
-                              eval_range: BinaryRangeFn| {
+        let mut insert_bin = |op: BinaryOp, eval: BinaryEvalFn, eval_range: BinaryRangeFn| {
             self.binaries.insert(
                 op,
                 BinaryOpEntry {
                     op,
-                    sig: fn_sig!(name, (2, Some(2)), fallible),
                     eval,
                     eval_range,
                 },
             );
         };
-        for (op, name, fallible) in [
-            (BinaryOp::Add, "ADD", true),
-            (BinaryOp::Sub, "SUB", true),
-            (BinaryOp::Mul, "MUL", true),
-            (BinaryOp::Div, "DIVIDE", true),
-            (BinaryOp::IntDiv, "DIV", true),
-            (BinaryOp::Mod, "MOD", true),
+        for op in [
+            BinaryOp::Add,
+            BinaryOp::Sub,
+            BinaryOp::Mul,
+            BinaryOp::Div,
+            BinaryOp::IntDiv,
+            BinaryOp::Mod,
         ] {
-            insert_bin(
-                op,
-                name,
-                fallible,
-                kernels::eval_binary_arith,
-                interval::eval_range_arith,
-            );
+            insert_bin(op, kernels::eval_binary_arith, interval::eval_range_arith);
         }
-        for (op, name, fallible) in [
-            (BinaryOp::BitAnd, "BIT_AND", false),
-            (BinaryOp::BitOr, "BIT_OR", false),
-            (BinaryOp::BitXor, "BIT_XOR", false),
-            (BinaryOp::ShiftLeft, "SHIFT_LEFT", true),
-            (BinaryOp::ShiftRight, "SHIFT_RIGHT", true),
+        for op in [
+            BinaryOp::BitAnd,
+            BinaryOp::BitOr,
+            BinaryOp::BitXor,
+            BinaryOp::ShiftLeft,
+            BinaryOp::ShiftRight,
         ] {
-            insert_bin(
-                op,
-                name,
-                fallible,
-                kernels::eval_binary_arith,
-                |_, _, _, _| None,
-            );
+            insert_bin(op, kernels::eval_binary_arith, |_, _, _, _| None);
         }
-        for (op, name) in [
-            (BinaryOp::Eq, "EQ"),
-            (BinaryOp::NotEq, "NEQ"),
-            (BinaryOp::Lt, "LT"),
-            (BinaryOp::LtEq, "LTE"),
-            (BinaryOp::Gt, "GT"),
-            (BinaryOp::GtEq, "GTE"),
+        for op in [
+            BinaryOp::Eq,
+            BinaryOp::NotEq,
+            BinaryOp::Lt,
+            BinaryOp::LtEq,
+            BinaryOp::Gt,
+            BinaryOp::GtEq,
         ] {
             insert_bin(
                 op,
-                name,
-                false,
                 |op, l, r, active, _| kernels::eval_cmp_or_logic(op, l, r, active),
                 |op, l, r, _| interval::eval_range_cmp(op, l, r),
             );
         }
-        for (op, name) in [
-            (BinaryOp::IsDistinctFrom, "IS DISTINCT FROM"),
-            (BinaryOp::IsNotDistinctFrom, "IS NOT DISTINCT FROM"),
-        ] {
+        for op in [BinaryOp::IsDistinctFrom, BinaryOp::IsNotDistinctFrom] {
             insert_bin(
                 op,
-                name,
-                false,
                 |op, l, r, active, _| kernels::eval_distinct(op, l, r, active),
                 |op, l, r, _| interval::eval_range_distinct(op, l, r),
             );
         }
-        for (op, name) in [(BinaryOp::And, "AND"), (BinaryOp::Or, "OR")] {
+        for op in [BinaryOp::And, BinaryOp::Or] {
             insert_bin(
                 op,
-                name,
-                false,
                 |op, l, r, active, _| kernels::eval_cmp_or_logic(op, l, r, active),
                 |op, l, r, _| match op {
                     BinaryOp::And => interval::eval_range_and(Some(l), Some(r)),
@@ -370,7 +343,6 @@ impl FuncRegistry {
             UnaryOp::Not,
             UnaryOpEntry {
                 op: UnaryOp::Not,
-                sig: fn_sig!("NOT", (1, Some(1)), false),
                 eval: |_, arg, active, _| kernels::eval_not(arg, active),
                 eval_range: |_, arg, _| interval::eval_range_not(arg),
             },
@@ -379,7 +351,6 @@ impl FuncRegistry {
             UnaryOp::BitNot,
             UnaryOpEntry {
                 op: UnaryOp::BitNot,
-                sig: fn_sig!("BIT_NOT", (1, Some(1)), false),
                 eval: |_, arg, active, _| kernels::eval_bit_not_active(arg, active),
                 eval_range: |_, _, _| None,
             },
@@ -388,7 +359,6 @@ impl FuncRegistry {
             UnaryOp::Neg,
             UnaryOpEntry {
                 op: UnaryOp::Neg,
-                sig: fn_sig!("NEG", (1, Some(1)), true),
                 eval: |_, arg, active, _| kernels::eval_unary_neg_active(arg, active),
                 eval_range: |_, arg, _| interval::eval_range_neg(arg),
             },

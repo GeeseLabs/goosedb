@@ -152,12 +152,12 @@ pub enum WireColumnEncoding {
 
 impl WireColumnEncoding {
     #[inline]
-    pub const fn tag(self) -> u8 {
+    pub(crate) const fn tag(self) -> u8 {
         self as u8
     }
 
     #[inline]
-    pub const fn from_tag(tag: u8) -> Option<Self> {
+    pub(crate) const fn from_tag(tag: u8) -> Option<Self> {
         match tag {
             4 => Some(Self::ForBitPack),
             5 => Some(Self::DeltaBitPack),

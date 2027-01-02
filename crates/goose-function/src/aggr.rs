@@ -16,8 +16,6 @@
 
 use goose_ir::AggFunc;
 use goose_ir::DataType;
-use goose_ir::Field;
-use goose_ir::Schema;
 use goose_ir::WindowFunc;
 
 use crate::error::FunctionError;
@@ -164,63 +162,6 @@ impl AggregateDescriptor {
         arg_types: &[DataType],
     ) -> exn::Result<DataType, FunctionError> {
         resolve_aggregate_return_type(self.func, self.name, arg_types)
-    }
-
-    /// Canonical partial-aggregate state schema for two-phase / distributed aggregation.
-    pub fn state_schema(&self, arg_types: &[DataType]) -> exn::Result<Schema, FunctionError> {
-        let ret = self.resolve_return_type(arg_types)?;
-        Ok(match self.func {
-            AggFunc::Count => Schema::new(vec![Field::new("count", DataType::Int64, false)]),
-            AggFunc::Sum if matches!(ret, DataType::Int32 | DataType::Int64) => Schema::new(vec![
-                Field::new("sum_lo", DataType::Int64, true),
-                Field::new("sum_hi", DataType::Int64, true),
-            ]),
-            AggFunc::Sum => Schema::new(vec![Field::new("sum", ret, true)]),
-            AggFunc::Min => Schema::new(vec![Field::new("min", ret, true)]),
-            AggFunc::Max => Schema::new(vec![Field::new("max", ret, true)]),
-            AggFunc::Avg => Schema::new(vec![
-                Field::new("sum", DataType::Float64, true),
-                Field::new("count", DataType::Int64, false),
-            ]),
-            f if f.uses_moments() => {
-                Schema::new(vec![Field::new("moments", DataType::Binary, false)])
-            }
-            AggFunc::Mode | AggFunc::PercentileDisc => {
-                Schema::new(vec![Field::new("ordered", DataType::Binary, false)])
-            }
-            AggFunc::StddevSamp => Schema::new(vec![
-                Field::new("count", DataType::Int64, false),
-                Field::new("mean", DataType::Float64, false),
-                Field::new("m2", DataType::Float64, false),
-            ]),
-            AggFunc::ArgMax | AggFunc::ArgMin => Schema::new(vec![
-                Field::new("value", ret, true),
-                Field::new("order", arg_types[1].clone(), true),
-            ]),
-            AggFunc::StringAgg => Schema::new(vec![
-                Field::new("joined", DataType::Utf8, true),
-                Field::new("separator", DataType::Utf8, true),
-            ]),
-            AggFunc::ApproxCountDistinct => {
-                Schema::new(vec![Field::new("hll", DataType::Variant, true)])
-            }
-            AggFunc::ApproxPercentile | AggFunc::ApproxQuantiles => {
-                Schema::new(vec![Field::new("tdigest", DataType::Binary, false)])
-            }
-            AggFunc::ApproxQuantile => {
-                Schema::new(vec![Field::new("sketch", DataType::Binary, false)])
-            }
-            AggFunc::JsonObjectAgg => {
-                Schema::new(vec![Field::new("object", DataType::Variant, true)])
-            }
-            AggFunc::BitAndAgg | AggFunc::BitOrAgg | AggFunc::BitXorAgg => {
-                Schema::new(vec![Field::new("value", ret, true)])
-            }
-            AggFunc::Median | AggFunc::PercentileCont => exn::bail!(FunctionError::invalid_sql(
-                "Holistic aggregates have no partial state"
-            )),
-            _ => Schema::new(vec![Field::new("value", ret, true)]),
-        })
     }
 }
 

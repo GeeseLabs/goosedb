@@ -28,7 +28,6 @@ use goose_format::paged::ByteSliceAccessor;
 use goose_format::paged::ColumnInput;
 use goose_format::paged::DICT_ENTRIES_FSST;
 use goose_format::paged::DICT_ENTRIES_ZSTD;
-use goose_format::paged::DictBytesView;
 use goose_format::paged::DictRlePage;
 use goose_format::paged::DictSidecarEncoding;
 use goose_format::paged::MAX_DICT_RLE_RUNS;
@@ -37,7 +36,10 @@ use goose_format::paged::PageEncoding;
 use goose_format::paged::PageIndex;
 use goose_format::paged::SelectionWords;
 use goose_format::paged::StripeDecomp;
+use goose_format::paged::decode_dict_header;
 use goose_format::paged::decode_dict_header_kind;
+use goose_format::paged::decode_null_header_raw;
+use goose_format::paged::visit_dict_fsst_bytes;
 use goose_format::paged::write_paged_column;
 use goose_format::schema::GooseField;
 use goose_format::schema::GooseLogicalType;
@@ -125,20 +127,21 @@ fn dict_rle_selected_for_clustered_runs_and_random_access_matches() {
             &mut ctx,
         )
         .unwrap();
-    let page = DictRlePage::parse(raw, n, 32).unwrap();
+    let (_, header) = decode_null_header_raw(raw, n).unwrap();
+    let page = DictRlePage::parse_body(&raw[header..], n, 32).unwrap();
     assert_eq!(page.num_runs(), 32);
 
-    // Every 64-row tile lies completely inside one 128-row run -> O(1) constant tile!
-    for tile in 0..64usize {
-        assert_eq!(page.tile_constant_code(tile), Some((tile / 2) as u32));
-        let mut tile_codes = [0u32; 64];
-        page.unpack_tile_codes(tile, &mut tile_codes);
-        assert!(tile_codes.iter().all(|&c| c == (tile / 2) as u32));
+    // Every 64-row selection falls inside a single 128-row run.
+    for tile in 0..64u32 {
+        let rows: [u32; 64] = std::array::from_fn(|i| tile * 64 + i as u32);
+        let mut codes = [u32::MAX; 64];
+        page.decode_selected_into(&rows, &mut codes);
+        assert_eq!(codes, [tile / 2; 64]);
     }
-
-    // Random point lookup and selective decode.
-    for r in [0usize, 1, 127, 128, 129, 2047, 2048, 4095] {
-        assert_eq!(page.get_code(r), (r / 128) as u32);
+    for r in [0u32, 1, 127, 128, 129, 2047, 2048, 4095] {
+        let mut code = [u32::MAX];
+        page.decode_selected_into(&[r], &mut code);
+        assert_eq!(code, [r / 128]);
     }
     let mut all = vec![0u32; n];
     page.decode_all_into(&mut all);
@@ -268,21 +271,18 @@ fn fsst_compressed_dictionary_sidecar_round_trip_and_corruption_checks() {
         [fsst_span.offset as usize..fsst_span.offset as usize + fsst_span.compressed_len as usize];
     let fsst = FsstTable::deserialize(fsst_bytes).unwrap();
 
-    let (count, enc, _body) = decode_dict_header_kind(dict_bytes).unwrap();
+    let (count, enc, body) = decode_dict_header_kind(dict_bytes).unwrap();
     assert_eq!(count, distinct.len());
     assert_eq!(enc, DictSidecarEncoding::Fsst);
-
-    // Verify O(1) random single-entry decode via DictBytesView.
-    let view = DictBytesView::parse(dict_bytes, true).unwrap();
-    assert_eq!(view.len(), distinct.len());
-    let mut scratch = Vec::new();
-    for (code, expected) in distinct.iter().enumerate() {
-        let got = view.decode_entry(code, Some(&fsst), &mut scratch).unwrap();
-        assert_eq!(got, Some(expected.as_slice()));
-    }
-    // Missing FSST table fails closed.
+    let mut expected = distinct.iter();
+    visit_dict_fsst_bytes(&body, count, &fsst, |entry| {
+        assert_eq!(Some(entry), expected.next().map(Vec::as_slice));
+        Ok(())
+    })
+    .unwrap();
+    assert!(expected.next().is_none());
     assert_eq!(
-        view.decode_entry(0, None, &mut scratch).unwrap_err().kind,
+        decode_dict_header(dict_bytes).unwrap_err().kind,
         FormatErrorKind::DataCorruption
     );
 
@@ -370,16 +370,16 @@ fn nested_tree_and_child_page_spans_round_trip_and_validation() {
         FormatErrorKind::DataCorruption
     );
 
-    // ChildPageSpans round-trip and exact [c_p >> 12 .. (c_{p+1} + 4095) >> 12) mapping.
+    // The nested reader consumes exact child-row offsets, including empty parent pages.
     let spans = ChildPageSpans::new(vec![0, 4_096, 4_096, 12_289]).unwrap();
     let raw = spans.encode().unwrap();
     assert_eq!(raw[6], OFFSETS_FLAG_CHILD_SPANS);
     let parsed = ChildPageSpans::decode(&raw, 3).unwrap();
     assert_eq!(parsed, spans);
     assert_eq!(parsed.child_row_range(0), Some((0, 4_096)));
-    assert_eq!(parsed.child_page_range(0, 4_096), Some(0..1));
-    assert_eq!(parsed.child_page_range(1, 4_096), Some(0..0));
-    assert_eq!(parsed.child_page_range(2, 4_096), Some(1..4));
+    assert_eq!(parsed.child_row_range(1), Some((4_096, 4_096)));
+    assert_eq!(parsed.child_row_range(2), Some((4_096, 12_289)));
+    assert_eq!(parsed.child_row_range(3), None);
 
     // Corrupt non-monotonic ChildPageSpans rejected.
     assert_eq!(

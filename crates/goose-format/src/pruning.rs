@@ -28,15 +28,12 @@ use crate::paged::FlCmp;
 use crate::paged::FlPredicate;
 use crate::paged::IntKind;
 use crate::paged::PageEntry;
-use crate::paged::PageMinMax;
 use crate::paged::PforPage;
 use crate::paged::SelectionWords;
 use crate::paged::eval_pfor_predicate_words;
 use crate::schema::GooseField;
 use crate::schema::GooseLogicalType;
 use crate::schema::PhysicalType;
-use crate::schema::micros_to_nanos;
-use crate::schema::micros_to_nanos_i128;
 
 /// Portable comparison operator mirrored from SQL/IR binary comparisons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,7 +48,7 @@ pub enum FormatCmpOp {
 
 impl FormatCmpOp {
     #[inline]
-    pub const fn to_fl_cmp(self) -> FlCmp {
+    const fn to_fl_cmp(self) -> FlCmp {
         match self {
             Self::Eq => FlCmp::Eq,
             Self::NotEq => FlCmp::NotEq,
@@ -88,7 +85,7 @@ pub enum FormatScalarRef<'a> {
 
 impl FormatScalarRef<'_> {
     #[inline]
-    pub const fn is_null(&self) -> bool {
+    pub(crate) const fn is_null(&self) -> bool {
         matches!(self, Self::Null)
     }
 }
@@ -113,7 +110,6 @@ pub enum FormatRuntimeFilter<'a> {
         low: FormatScalarRef<'a>,
         high: FormatScalarRef<'a>,
     },
-    Other,
 }
 
 /// Borrowed predicate translated from engine `EarlyPredicate` for `.goose` format pruning and
@@ -189,32 +185,6 @@ pub fn predicates_supported_by_offsets(preds: &[FormatPredicate<'_>], field: &Go
 }
 
 #[inline]
-fn scalar_as_i64(s: FormatScalarRef<'_>, field: &GooseField) -> Option<i64> {
-    let is_ts = matches!(field.logical_type, GooseLogicalType::Timestamp { .. });
-    match (s, is_ts) {
-        (FormatScalarRef::TimestampMicros(v), true) => micros_to_nanos(v).ok(),
-        (FormatScalarRef::TimestampMicros(_), false) | (_, true) => None,
-        (FormatScalarRef::Int8(v), false) => Some(i64::from(v)),
-        (FormatScalarRef::Int16(v), false) => Some(i64::from(v)),
-        (FormatScalarRef::Int32(v) | FormatScalarRef::Date32(v), false) => Some(i64::from(v)),
-        (FormatScalarRef::Int64(v), false) => Some(v),
-        (FormatScalarRef::UInt8(v), false) => Some(i64::from(v)),
-        (FormatScalarRef::UInt16(v), false) => Some(i64::from(v)),
-        (FormatScalarRef::UInt32(v), false) => Some(i64::from(v)),
-        _ => None,
-    }
-}
-
-#[inline]
-fn scalar_as_f64(s: FormatScalarRef<'_>) -> Option<f64> {
-    match s {
-        FormatScalarRef::Float32(v) if !v.is_nan() => Some(f64::from(v)),
-        FormatScalarRef::Float64(v) if !v.is_nan() => Some(v),
-        _ => None,
-    }
-}
-
-#[inline]
 fn cmp_range_pruned<T: PartialOrd>(lo: T, hi: T, op: FormatCmpOp, lit: T) -> bool {
     match op {
         FormatCmpOp::Eq => lit < lo || lit > hi,
@@ -233,232 +203,6 @@ fn sparse_keys_exclude(keys: &[i64], lo: i64, hi: i64) -> bool {
     }
     let idx = keys.partition_point(|&k| k < lo);
     idx >= keys.len() || keys[idx] > hi
-}
-
-fn single_pred_prunes_page(
-    entry: &PageEntry,
-    field: &GooseField,
-    pred: &FormatPredicate<'_>,
-) -> bool {
-    let all_null = entry.null_count == entry.num_rows;
-    let col_dec_scale = match field.logical_type {
-        GooseLogicalType::Decimal { scale, .. } => Some(scale),
-        _ => None,
-    };
-    let is_ts = matches!(field.logical_type, GooseLogicalType::Timestamp { .. });
-    match pred {
-        FormatPredicate::IsNull => entry.null_count == 0,
-        FormatPredicate::IsNotNull => all_null,
-        FormatPredicate::Cmp { op, lit } => {
-            if all_null || lit.is_null() {
-                return true;
-            }
-            match (&entry.min_max, *lit) {
-                (PageMinMax::I64(lo, hi), s) if col_dec_scale.is_none() => {
-                    scalar_as_i64(s, field).is_some_and(|v| cmp_range_pruned(*lo, *hi, *op, v))
-                }
-                (PageMinMax::U64(lo, hi), FormatScalarRef::UInt64(v)) => {
-                    cmp_range_pruned(*lo, *hi, *op, v)
-                }
-                (PageMinMax::I128(lo, hi), FormatScalarRef::Decimal128(v, _, s))
-                    if col_dec_scale == Some(s) =>
-                {
-                    cmp_range_pruned(*lo, *hi, *op, v)
-                }
-                (PageMinMax::I128(lo, hi), FormatScalarRef::TimestampMicros(v)) if is_ts => {
-                    cmp_range_pruned(*lo, *hi, *op, micros_to_nanos_i128(v))
-                }
-                (PageMinMax::F64(lo, hi), s) => {
-                    scalar_as_f64(s).is_some_and(|v| cmp_range_pruned(*lo, *hi, *op, v))
-                }
-                (PageMinMax::Bool(lo, hi), FormatScalarRef::Boolean(v)) => {
-                    cmp_range_pruned(*lo, *hi, *op, v)
-                }
-                (
-                    PageMinMax::Bytes {
-                        lo,
-                        hi,
-                        truncated_flags,
-                    },
-                    FormatScalarRef::Utf8(s),
-                ) if *truncated_flags == 0 => {
-                    cmp_range_pruned(lo.as_slice(), hi.as_slice(), *op, s.as_bytes())
-                }
-                _ => false,
-            }
-        }
-        FormatPredicate::Between { low, high } => {
-            if all_null || low.is_null() || high.is_null() {
-                return true;
-            }
-            match (&entry.min_max, *low, *high) {
-                (PageMinMax::I64(lo, hi), a, b) if col_dec_scale.is_none() => {
-                    match (scalar_as_i64(a, field), scalar_as_i64(b, field)) {
-                        (Some(al), Some(bh)) => *hi < al || *lo > bh,
-                        _ => false,
-                    }
-                }
-                (
-                    PageMinMax::U64(lo, hi),
-                    FormatScalarRef::UInt64(al),
-                    FormatScalarRef::UInt64(bh),
-                ) => *hi < al || *lo > bh,
-                (
-                    PageMinMax::I128(lo, hi),
-                    FormatScalarRef::Decimal128(al, _, sl),
-                    FormatScalarRef::Decimal128(bh, _, sh),
-                ) if col_dec_scale == Some(sl) && col_dec_scale == Some(sh) => *hi < al || *lo > bh,
-                (
-                    PageMinMax::I128(lo, hi),
-                    FormatScalarRef::TimestampMicros(al),
-                    FormatScalarRef::TimestampMicros(bh),
-                ) if is_ts => *hi < micros_to_nanos_i128(al) || *lo > micros_to_nanos_i128(bh),
-                (PageMinMax::F64(lo, hi), a, b) => scalar_as_f64(a)
-                    .zip(scalar_as_f64(b))
-                    .is_some_and(|(al, bh)| *hi < al || *lo > bh),
-                (
-                    PageMinMax::Bytes {
-                        lo,
-                        hi,
-                        truncated_flags,
-                    },
-                    FormatScalarRef::Utf8(al),
-                    FormatScalarRef::Utf8(bh),
-                ) if *truncated_flags == 0 => {
-                    hi.as_slice() < al.as_bytes() || lo.as_slice() > bh.as_bytes()
-                }
-                _ => false,
-            }
-        }
-        FormatPredicate::InSet(values) => {
-            all_null
-                || values.is_empty()
-                || values.iter().all(|v| {
-                    single_pred_prunes_page(
-                        entry,
-                        field,
-                        &FormatPredicate::Cmp {
-                            op: FormatCmpOp::Eq,
-                            lit: *v,
-                        },
-                    )
-                })
-        }
-        FormatPredicate::Like(pattern) => {
-            if all_null {
-                return true;
-            }
-            if let (
-                PageMinMax::Bytes {
-                    lo,
-                    hi,
-                    truncated_flags,
-                },
-                Some(prefix),
-            ) = (&entry.min_max, literal_like_prefix(pattern))
-                && !prefix.is_empty()
-                && *truncated_flags == 0
-            {
-                if hi.as_slice() < prefix {
-                    return true;
-                }
-                let mut upper = prefix.to_vec();
-                while let Some(&last) = upper.last() {
-                    if last < 0xFF {
-                        *upper.last_mut().unwrap() = last + 1;
-                        return lo.as_slice() >= upper.as_slice();
-                    }
-                    upper.pop();
-                }
-            }
-            false
-        }
-        FormatPredicate::NotLike(_) => all_null,
-        FormatPredicate::Runtime(rf) => runtime_filter_prunes_page(entry, field, *rf),
-        FormatPredicate::Opaque { .. } => false,
-    }
-}
-
-fn runtime_filter_prunes_page(
-    entry: &PageEntry,
-    field: &GooseField,
-    rf: FormatRuntimeFilter<'_>,
-) -> bool {
-    if entry.null_count == entry.num_rows {
-        return true;
-    }
-    let col_dec_scale = match field.logical_type {
-        GooseLogicalType::Decimal { scale, .. } => Some(scale),
-        _ => None,
-    };
-    let col_is_ts = matches!(field.logical_type, GooseLogicalType::Timestamp { .. });
-    match (&entry.min_max, rf) {
-        (_, FormatRuntimeFilter::Empty) => true,
-        (
-            PageMinMax::I64(lo, hi),
-            FormatRuntimeFilter::Int {
-                min,
-                max,
-                is_int64_width,
-                is_timestamp_micros,
-                decimal_scale,
-                sorted_keys,
-            },
-        ) => {
-            if let Some(keys) = sorted_keys
-                && sparse_keys_exclude(keys, *lo, *hi)
-            {
-                return true;
-            }
-            if col_is_ts && is_timestamp_micros && is_int64_width {
-                match (micros_to_nanos(min).ok(), micros_to_nanos(max).ok()) {
-                    (Some(min_ns), Some(max_ns)) => *hi < min_ns || *lo > max_ns,
-                    _ => false,
-                }
-            } else if col_dec_scale.is_none()
-                && !col_is_ts
-                && decimal_scale.is_none()
-                && !is_timestamp_micros
-            {
-                *hi < min || *lo > max
-            } else {
-                false
-            }
-        }
-        (
-            PageMinMax::I128(lo, hi),
-            FormatRuntimeFilter::Int {
-                min,
-                max,
-                is_int64_width,
-                is_timestamp_micros,
-                decimal_scale,
-                ..
-            },
-        ) => {
-            if col_is_ts && is_timestamp_micros && is_int64_width {
-                *hi < micros_to_nanos_i128(min) || *lo > micros_to_nanos_i128(max)
-            } else if col_dec_scale.is_some() && col_dec_scale == decimal_scale {
-                *hi < i128::from(min) || *lo > i128::from(max)
-            } else {
-                false
-            }
-        }
-        (
-            PageMinMax::Bytes {
-                lo,
-                hi,
-                truncated_flags,
-            },
-            FormatRuntimeFilter::Utf8 { min, max },
-        ) if *truncated_flags == 0 => {
-            hi.as_slice() < min.as_bytes() || lo.as_slice() > max.as_bytes()
-        }
-        (_, FormatRuntimeFilter::Range { low, high }) => {
-            single_pred_prunes_page(entry, field, &FormatPredicate::Between { low, high })
-        }
-        _ => false,
-    }
 }
 
 #[inline]
@@ -701,25 +445,6 @@ pub fn empty_string_pruned_by_length_range(
     preds
         .iter()
         .any(|p| single_pred_prunes_empty_string_by_length(range, null_count, num_rows, p))
-}
-
-/// Returns `true` when page zone-map bounds prove no row in `entry` can satisfy all `preds`.
-pub fn page_pruned_by_predicates(
-    entry: &PageEntry,
-    field: &GooseField,
-    preds: &[FormatPredicate<'_>],
-) -> bool {
-    preds
-        .iter()
-        .any(|p| single_pred_prunes_page(entry, field, p))
-        || entry.length_range.is_some_and(|range| {
-            empty_string_pruned_by_length_range(
-                range,
-                u64::from(entry.null_count),
-                u64::from(entry.num_rows),
-                preds,
-            )
-        })
 }
 
 // =============================================================================

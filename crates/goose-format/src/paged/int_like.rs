@@ -19,7 +19,11 @@ use crate::paged::bitpack::pack_u64_lanes;
 use crate::paged::bitpack::write_varint_u32;
 use crate::paged::bitpack::zigzag_encode;
 
-pub fn encode_u64_for_body(vals: &[u64], is_valid: impl Fn(usize) -> bool, out: &mut Vec<u8>) {
+pub(crate) fn encode_u64_for_body(
+    vals: &[u64],
+    is_valid: impl Fn(usize) -> bool,
+    out: &mut Vec<u8>,
+) {
     if vals.is_empty() {
         out.extend_from_slice(&0u64.to_le_bytes());
         out.push(0);
@@ -88,7 +92,11 @@ pub fn encode_i64_for_body(vals: &[i64], is_valid: impl Fn(usize) -> bool, out: 
     pack_u64_lanes(&deltas, bw, out);
 }
 
-pub fn encode_i64_delta_body(vals: &[i64], is_valid: impl Fn(usize) -> bool, out: &mut Vec<u8>) {
+pub(crate) fn encode_i64_delta_body(
+    vals: &[i64],
+    is_valid: impl Fn(usize) -> bool,
+    out: &mut Vec<u8>,
+) {
     if vals.is_empty() {
         out.extend_from_slice(&0i64.to_le_bytes());
         out.push(0);
@@ -115,7 +123,11 @@ pub fn encode_i64_delta_body(vals: &[i64], is_valid: impl Fn(usize) -> bool, out
     pack_u64_lanes(&zdeltas, bw, out);
 }
 
-pub fn encode_i64_rle_body(vals: &[i64], is_valid: impl Fn(usize) -> bool, out: &mut Vec<u8>) {
+pub(crate) fn encode_i64_rle_body(
+    vals: &[i64],
+    is_valid: impl Fn(usize) -> bool,
+    out: &mut Vec<u8>,
+) {
     if vals.is_empty() {
         out.extend_from_slice(&0u32.to_le_bytes());
         return;

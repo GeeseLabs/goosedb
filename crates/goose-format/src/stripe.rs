@@ -199,8 +199,8 @@ impl ArchivedBlockSpan {
 }
 
 pub const READ_BATCH_ROWS: usize = 65_536;
-pub const MAX_STRIPE_ROWS: usize = 1_048_576;
-pub const STRIPE_ALIGNMENT: usize = 4096;
+pub(crate) const MAX_STRIPE_ROWS: usize = 1_048_576;
+const STRIPE_ALIGNMENT: usize = 4096;
 pub const HARD_MAX_STRIPE_BYTES: usize = 64 << 20;
 
 impl Default for StripeSizing {

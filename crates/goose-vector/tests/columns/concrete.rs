@@ -28,7 +28,7 @@ fn primitive_builders_keep_boundaries_validity_and_float_bits() {
     let flat = builder.finish();
     assert_eq!(flat.len(), 3);
     let view = flat.view::<Int8Type>().unwrap();
-    assert_eq!(view.as_slice(), &[i8::MIN, 0, i8::MAX]);
+    assert_eq!(view.values, &[i8::MIN, 0, i8::MAX]);
     assert_eq!(view.get(0), Some(Int8(i8::MIN)));
     assert_eq!(view.get(1), None);
     assert!(view.is_null(1) && !view.is_null(2));
@@ -39,9 +39,9 @@ fn primitive_builders_keep_boundaries_validity_and_float_bits() {
     assert!(vector.view::<UInt8Type>().is_none());
     assert!(vector.view::<Int16Type>().is_none());
     let typed = vector.view::<Int8Type>().unwrap();
-    assert!(typed.may_have_nulls());
+    assert!(vector.may_have_nulls());
     assert_eq!(
-        typed.iter().collect::<Vec<_>>(),
+        (0..typed.len()).map(|i| typed.get(i)).collect::<Vec<_>>(),
         [Some(Int8(i8::MIN)), None, Some(Int8(i8::MAX))]
     );
 
@@ -107,7 +107,10 @@ fn decimal_vectors_carry_precision_and_scale_through_every_encoding() {
     assert_eq!(vector.data_type(), DataType::Decimal(38, 38));
     assert_eq!(vector.get_scalar(1), ScalarValue::Decimal128(-max, 38, 38));
     let typed = vector.view::<Decimal128Type>().unwrap();
-    assert_eq!(typed.data_type(), DataType::Decimal(38, 38));
+    assert_eq!(
+        Decimal128Type::data_type_with_meta(typed.meta()),
+        DataType::Decimal(38, 38)
+    );
 
     let constant_vec = Vector::new_constant(ScalarValue::Decimal128(-5, 3, 2), 2);
     let constant = constant_vec.view::<Decimal128Type>().unwrap();
@@ -118,11 +121,14 @@ fn decimal_vectors_carry_precision_and_scale_through_every_encoding() {
     let typed_null_vec = Vector::new_null(DataType::Decimal(5, 2), 2);
     let typed_null = typed_null_vec.view::<Decimal128Type>().unwrap();
     assert_eq!(typed_null.meta(), DecimalMeta::new(5, 2));
-    assert!(typed_null.is_null(1) && typed_null.may_have_nulls());
+    assert!(typed_null.get(1).is_none() && typed_null_vec.may_have_nulls());
     assert_eq!(typed_null.get(0), None);
     let untyped_vec = Vector::new_null(DataType::Null, 2);
     let untyped = untyped_vec.view::<Decimal128Type>().unwrap();
-    assert_eq!(untyped.data_type(), DataType::Decimal(38, 0));
+    assert_eq!(
+        Decimal128Type::data_type_with_meta(untyped.meta()),
+        DataType::Decimal(38, 0)
+    );
     assert_eq!(
         Decimal128Type::default_data_type(),
         DataType::Decimal(38, 0)
@@ -142,7 +148,7 @@ fn constant_and_dictionary_views_respect_logical_types_and_nulls() {
         }
     ));
     assert_eq!(typed.get(2), Some(Int16(i16::MIN)));
-    assert!(!typed.may_have_nulls());
+    assert!(!constant.may_have_nulls());
     // Physically identical integer and temporal payloads are distinct logical types.
     let int = Vector::new_constant(ScalarValue::Int32(1), 1);
     assert!(int.view::<Int16Type>().is_none());
@@ -167,13 +173,16 @@ fn constant_and_dictionary_views_respect_logical_types_and_nulls() {
     });
     let typed = dictionary.view::<Utf8Type>().unwrap();
     assert_eq!(typed.len(), 4);
-    assert!(typed.may_have_nulls());
+    assert!(dictionary.may_have_nulls());
     assert_eq!(
-        typed.iter().collect::<Vec<_>>(),
+        (0..typed.len()).map(|i| typed.get(i)).collect::<Vec<_>>(),
         [Some("x"), None, None, Some("x")]
     );
     assert_eq!(
-        typed.iter().rev().map(|v| v.is_some()).collect::<Vec<_>>(),
+        (0..typed.len())
+            .rev()
+            .map(|i| typed.get(i).is_some())
+            .collect::<Vec<_>>(),
         [true, false, false, true]
     );
 }

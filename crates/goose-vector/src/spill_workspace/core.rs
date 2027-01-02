@@ -187,16 +187,6 @@ impl SpillWorkspaceCore {
         self.total_bytes.saturating_sub(self.writer_bytes)
     }
 
-    /// Updates total capacity when the host envelope grows (e.g. a larger worker budget).
-    /// Never shrinks below currently charged bytes.
-    #[cfg(feature = "test-utils")]
-    pub fn set_total_bytes(&mut self, total_bytes: usize) {
-        let floor = self.writer_bytes.saturating_add(self.active_scratch_bytes);
-        let _ = self.step(SpillEvent::SetTotalBytes {
-            total_bytes: total_bytes.max(floor),
-        });
-    }
-
     #[cfg(feature = "test-utils")]
     pub fn enable_trace(&mut self) {
         if self.trace.is_none() {
@@ -205,18 +195,8 @@ impl SpillWorkspaceCore {
     }
 
     #[cfg(feature = "test-utils")]
-    pub fn disable_trace(&mut self) {
-        self.trace = None;
-    }
-
-    #[cfg(feature = "test-utils")]
     pub fn take_trace(&mut self) -> Vec<TraceFrame> {
         self.trace.as_mut().map(std::mem::take).unwrap_or_default()
-    }
-
-    #[cfg(feature = "test-utils")]
-    pub fn trace(&self) -> &[TraceFrame] {
-        self.trace.as_deref().unwrap_or(&[])
     }
 
     #[cfg(feature = "test-utils")]

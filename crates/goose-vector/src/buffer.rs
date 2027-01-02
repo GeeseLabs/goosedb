@@ -311,22 +311,6 @@ impl MutableAlignedSlab {
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub fn as_slice(&self) -> &[u8] {
-        if self.len == 0 {
-            return &[];
-        }
-        // SAFETY: `self.len <= self.raw.cap` and bytes `[0..self.len]` are initialized.
-        unsafe { std::slice::from_raw_parts(self.raw.ptr.as_ptr(), self.len) }
-    }
-
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         if self.len == 0 {
             return &mut [];
@@ -353,13 +337,6 @@ pub struct AlignedSlab {
 }
 
 impl AlignedSlab {
-    pub fn empty() -> Self {
-        Self {
-            raw: Arc::new(RawAligned::alloc(0)),
-            len: 0,
-        }
-    }
-
     pub fn from_slice(src: &[u8]) -> Self {
         MutableAlignedSlab::from_slice(src).freeze()
     }
@@ -386,12 +363,6 @@ impl AlignedSlab {
         }
         // SAFETY: `self.len <= self.raw.cap` and bytes `[0..self.len]` are initialized.
         unsafe { std::slice::from_raw_parts(self.raw.ptr.as_ptr(), self.len) }
-    }
-
-    pub fn visit_allocation(&self, visit: &mut impl FnMut(usize, usize)) {
-        if self.raw.cap != 0 {
-            visit(self.raw.ptr.as_ptr() as usize, self.raw.layout.size());
-        }
     }
 }
 

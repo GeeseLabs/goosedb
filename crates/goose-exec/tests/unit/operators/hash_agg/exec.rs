@@ -243,3 +243,147 @@ fn clustered_i64_run_collapse_preserves_nulls_selection_and_overflow_fallback() 
     }
     assert_eq!(seen, 10);
 }
+
+#[test]
+fn partial_fields_follow_the_bound_argument_types() {
+    use goose_function::FuncRegistry;
+    use goose_ir::AggFunc::*;
+    use goose_ir::DataType::*;
+    use goose_ir::Expr;
+    use goose_ir::SortExpr;
+
+    use super::AggSpec;
+
+    let field = |name, dt, nullable| (Some(name), dt, nullable);
+    let output = |dt, nullable| (None, dt, nullable);
+    let cases = [
+        (Count, vec![Utf8], vec![output(Int64, false)]),
+        (
+            Sum,
+            vec![Int32],
+            vec![
+                field("__sum_lo_7", Int64, true),
+                field("__sum_hi_7", Int64, true),
+            ],
+        ),
+        (Sum, vec![UInt64], vec![output(UInt64, true)]),
+        (Sum, vec![Float32], vec![output(Float64, true)]),
+        (
+            Sum,
+            vec![Decimal(10, 2)],
+            vec![output(Decimal(38, 2), true)],
+        ),
+        (
+            Sum,
+            vec![Decimal(28, 2)],
+            vec![
+                field("__sum_count_7", Int64, false),
+                field("__sum_low_7", Decimal(38, 2), false),
+                field("__sum_high_7", Decimal(38, 0), false),
+            ],
+        ),
+        (Min, vec![Utf8], vec![output(Utf8, true)]),
+        (Max, vec![Float64], vec![output(Float64, true)]),
+        (
+            Avg,
+            vec![Int64],
+            vec![
+                field("__avg_lo_7", Int64, false),
+                field("__avg_hi_7", Int64, false),
+                field("__avg_cnt_7", Int64, false),
+            ],
+        ),
+        (
+            Avg,
+            vec![Decimal(19, 2)],
+            vec![
+                field("__avg_low_7", Decimal(38, 2), false),
+                field("__avg_high_7", Decimal(38, 0), false),
+                field("__avg_cnt_7", Int64, false),
+            ],
+        ),
+        (
+            Avg,
+            vec![Float64],
+            vec![
+                field("__avg_sum_7", Float64, true),
+                field("__avg_cnt_7", Int64, false),
+            ],
+        ),
+        (
+            StddevSamp,
+            vec![Float64],
+            vec![
+                field("__stddev_n_7", Int64, false),
+                field("__stddev_mean_7", Float64, false),
+                field("__stddev_m2_7", Float64, false),
+            ],
+        ),
+        (VarPop, vec![Int64], vec![output(Binary, false)]),
+        (
+            Mode,
+            vec![Int64],
+            vec![field("__ordered_agg_7", Binary, false)],
+        ),
+        (
+            ArgMin,
+            vec![Utf8, Date32],
+            vec![output(Utf8, true), field("__agg_order_7", Date32, true)],
+        ),
+        (
+            StringAgg,
+            vec![Utf8, Utf8],
+            vec![output(Utf8, true), field("__agg_sep_7", Utf8, true)],
+        ),
+        (
+            ApproxCountDistinct,
+            vec![Int64],
+            vec![output(Variant, true)],
+        ),
+        (BoolOr, vec![Boolean], vec![output(Boolean, true)]),
+    ];
+    for (func, types, expected) in cases {
+        let data_type = FuncRegistry::get()
+            .aggregate(func)
+            .unwrap()
+            .resolve_return_type(&types)
+            .unwrap();
+        let schema = Schema::new(
+            types
+                .iter()
+                .enumerate()
+                .map(|(i, dt)| Field::new(format!("x{i}"), dt.clone(), true))
+                .collect(),
+        );
+        let expr = Expr::Aggregate {
+            func,
+            args: schema.fields.iter().map(|f| col(&f.name)).collect(),
+            order_by: if func == Mode {
+                vec![SortExpr {
+                    expr: col("x0"),
+                    asc: true,
+                    nulls_first: false,
+                }]
+            } else {
+                vec![]
+            },
+            distinct: false,
+            filter: None,
+            data_type,
+            ignore_nulls: false,
+            limit: None,
+        };
+        let spec = AggSpec::from_expr(&expr, &schema).unwrap();
+        let fields = spec.partial_fields(7);
+        assert_eq!(spec.partial_col_count(), expected.len(), "{func}{types:?}");
+        assert_eq!(fields.len(), expected.len(), "{func}{types:?}");
+        for (actual, (name, dt, nullable)) in fields.iter().zip(expected) {
+            let name = name.unwrap_or(&spec.name);
+            assert_eq!(
+                (actual.name.as_str(), &actual.data_type, actual.nullable),
+                (name, &dt, nullable),
+                "{func}{types:?}"
+            );
+        }
+    }
+}

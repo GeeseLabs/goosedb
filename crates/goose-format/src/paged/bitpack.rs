@@ -26,7 +26,7 @@ pub struct ValidityMask {
 }
 
 impl ValidityMask {
-    pub fn from_le_bytes(src: &[u8], len: usize) -> Self {
+    fn from_le_bytes(src: &[u8], len: usize) -> Self {
         let nbytes = len.div_ceil(8);
         let mut bytes = vec![0u8; nbytes];
         let copy = src.len().min(nbytes);
@@ -38,7 +38,7 @@ impl ValidityMask {
         Self { bytes, len }
     }
 
-    pub fn all_unset(len: usize) -> Self {
+    pub(crate) fn all_unset(len: usize) -> Self {
         Self {
             bytes: vec![0u8; len.div_ceil(8)],
             len,
@@ -61,11 +61,11 @@ impl ValidityMask {
     }
 
     #[inline]
-    pub fn is_set(&self, i: usize) -> bool {
+    pub(crate) fn is_set(&self, i: usize) -> bool {
         (self.bytes[i >> 3] & (1u8 << (i & 7))) != 0
     }
 
-    pub fn count_ones(&self) -> usize {
+    pub(crate) fn count_ones(&self) -> usize {
         self.bytes.iter().map(|b| b.count_ones() as usize).sum()
     }
 }
@@ -81,7 +81,7 @@ pub enum NullHeaderRaw<'a> {
 impl<'a> NullHeaderRaw<'a> {
     /// Returns whether `row_idx` is valid (non-null) in O(1).
     #[inline]
-    pub fn is_valid(&self, row_idx: usize) -> bool {
+    pub(crate) fn is_valid(&self, row_idx: usize) -> bool {
         match *self {
             Self::AllValid => true,
             Self::AllNull => false,
@@ -90,43 +90,10 @@ impl<'a> NullHeaderRaw<'a> {
                 .is_some_and(|&b| (b & (1u8 << (row_idx & 7))) != 0),
         }
     }
-
-    /// Returns the 64-lane validity word for `tile_idx` (`rows = tile_idx * 64 .. min(end,
-    /// num_rows)`), with bits past `num_rows` masked to 0.
-    #[inline]
-    pub fn tile_validity_word(&self, tile_idx: usize, num_rows: usize) -> u64 {
-        let start = tile_idx.saturating_mul(64);
-        if start >= num_rows {
-            return 0;
-        }
-        let count = (num_rows - start).min(64);
-        let mask = if count == 64 {
-            u64::MAX
-        } else {
-            (1u64 << count) - 1
-        };
-        match *self {
-            Self::AllValid => mask,
-            Self::AllNull => 0,
-            Self::Bitmap(bytes) => {
-                let byte_off = tile_idx * 8;
-                let word = match bytes.get(byte_off..).and_then(<[u8]>::first_chunk::<8>) {
-                    Some(chunk) => u64::from_le_bytes(*chunk),
-                    None => {
-                        let mut buf = [0u8; 8];
-                        let tail = bytes.get(byte_off..).unwrap_or_default();
-                        buf[..tail.len()].copy_from_slice(tail);
-                        u64::from_le_bytes(buf)
-                    }
-                };
-                word & mask
-            }
-        }
-    }
 }
 
 #[inline]
-pub const fn bit_width_u64(max_val: u64) -> u8 {
+pub(crate) const fn bit_width_u64(max_val: u64) -> u8 {
     if max_val == 0 {
         0
     } else {
@@ -140,7 +107,7 @@ pub const fn zigzag_encode(v: i64) -> u64 {
 }
 
 #[inline]
-pub fn zigzag_decode(z: u64) -> i64 {
+pub(crate) fn zigzag_decode(z: u64) -> i64 {
     ((z >> 1) as i64) ^ (-((z & 1) as i64))
 }
 
@@ -210,7 +177,7 @@ pub fn read_packed_bits(src: &[u8], bit: usize, mask: u64) -> u64 {
 /// Calls `put(i, value)` for the `count` consecutive `bw`-bit values of an LSB-first stream, in
 /// order. Values past the end of `src` decode as zero.
 #[inline(always)]
-pub fn unpack_bits_with(src: &[u8], count: usize, bw: u8, mut put: impl FnMut(usize, u64)) {
+pub(crate) fn unpack_bits_with(src: &[u8], count: usize, bw: u8, mut put: impl FnMut(usize, u64)) {
     #[inline(always)]
     fn widen<const W: usize>(
         src: &[u8],
@@ -286,7 +253,7 @@ pub(crate) fn write_varint_u32(mut v: u32, out: &mut Vec<u8>) {
 }
 
 #[inline]
-pub fn read_varint_u32(src: &[u8], pos: &mut usize) -> Result<u32, FormatError> {
+pub(crate) fn read_varint_u32(src: &[u8], pos: &mut usize) -> Result<u32, FormatError> {
     let mut shift = 0u32;
     let mut v = 0u32;
     loop {

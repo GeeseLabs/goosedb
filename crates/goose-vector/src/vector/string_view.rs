@@ -447,7 +447,7 @@ pub struct StringViewBuilder {
 }
 
 impl StringViewBuilder {
-    pub fn allocated_bytes(&self) -> usize {
+    pub(crate) fn allocated_bytes(&self) -> usize {
         self.inner.allocated_bytes()
     }
 
@@ -612,7 +612,7 @@ impl From<StringView> for BinaryView {
 pub struct BinaryViewBuilder(ByteViewBuilder<BinaryView>);
 
 impl BinaryViewBuilder {
-    pub fn allocated_bytes(&self) -> usize {
+    pub(crate) fn allocated_bytes(&self) -> usize {
         self.0.allocated_bytes()
     }
 
