@@ -110,8 +110,16 @@ const BATCH: i64 = 5;
 /// Runs one actor for each role in lockstep over a table of three small files, then checks
 /// every row, the snapshot chain and every object left behind.
 fn simulate(seed: u64, publication: Publication, roles: &[Role], faults: Faults) -> Run {
+    struct CloseWorld<'a>(&'a World);
+    impl Drop for CloseWorld<'_> {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+
     let dir = TestDir::new("iceberg-simulation");
     let world = World::start(seed, faults);
+    let _close_world = CloseWorld(&world);
     if publication == Publication::Rest {
         let request = serde_json::json!({"namespace": ["ns"]});
         world.catalog.reply("POST", "/v1/namespaces", "", &request);

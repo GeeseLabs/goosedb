@@ -237,8 +237,10 @@ pub mod opendal_store {
     pub mod transport {
         pub use crate::opendal_store::transport::Interrupted;
         pub use crate::opendal_store::transport::deadline_expired;
+        pub use crate::opendal_store::transport::interruption;
         pub use crate::opendal_store::transport::retry_after;
         pub use crate::opendal_store::transport::write_failure;
+        pub use crate::opendal_store::transport::write_failure_for_host;
     }
 
     pub mod uri {

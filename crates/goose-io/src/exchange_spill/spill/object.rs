@@ -89,7 +89,7 @@ impl ObjectSpillShared {
             || goose_vector::ScanByteBudget::current()
                 .read_cancellation()
                 .is_some_and(|flag| flag.load(Ordering::Acquire))
-            || crate::object_store::io_deadline().remaining_ms() == Some(0)
+            || crate::object_store::io_deadline().remaining_ms_for_host(&self.host) == Some(0)
         {
             exn::bail!(IoError::new(ErrorCode::Cancelled, "Remote spill cancelled"));
         }
@@ -104,7 +104,8 @@ impl ObjectSpillShared {
         self.check_active()?;
         // Atomic cancellation has no condvar notification. Bound both waits
         // even when a query has no deadline and the current uploader is stuck.
-        let timeout = crate::object_store::io_deadline().cap(std::time::Duration::from_millis(5));
+        let timeout = crate::object_store::io_deadline()
+            .cap_for_host(&self.host, std::time::Duration::from_millis(5));
         self.budget.waiting_uploads.fetch_add(1, Ordering::Release);
         cv.wait_for(state, timeout);
         self.budget.waiting_uploads.fetch_sub(1, Ordering::Release);
