@@ -281,7 +281,7 @@ impl<V: Copy + Default + From<StringView> + Send + Sync + 'static> ByteViewSink
 #[inline]
 fn slab_buffers(slab: Option<Vec<u8>>) -> Arc<Vec<StringBuffer>> {
     match slab {
-        Some(s) if !s.is_empty() => Arc::new(vec![StringBuffer::Owned(Arc::new(s))]),
+        Some(s) if !s.is_empty() => Arc::new(vec![StringBuffer::from_owner(s)]),
         _ => Arc::new(Vec::new()),
     }
 }

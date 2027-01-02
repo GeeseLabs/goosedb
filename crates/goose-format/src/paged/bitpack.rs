@@ -533,7 +533,7 @@ impl PageDecompressor {
     }
 
     /// Decompresses directly into a freshly allocated owned `Vec<u8>` without zero-filling
-    /// (for Zstd/ZstdDict), enabling zero-copy `StringBuffer::Owned` handoff on plain
+    /// (for Zstd/ZstdDict), enabling zero-copy `ByteBuffer` handoff on plain
     /// variable-width pages.
     pub fn decompress_owned(
         &mut self,

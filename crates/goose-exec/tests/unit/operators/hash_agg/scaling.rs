@@ -104,10 +104,10 @@ fn hash_table_reservation_counts_unused_group_capacity_and_shared_slabs() {
     assert!(table.approx_memory_bytes() > before);
 
     let mut strings = Utf8AggTable::new(Arc::new(vec![]), 16);
-    let mut backing = Vec::with_capacity(1024);
+    let mut backing = goose_vector::MutableBuffer::<u8>::with_capacity(1024);
     backing.extend_from_slice(b"a shared string with spare capacity");
-    let bytes = backing.capacity();
-    let buf = goose_vector::StringBuffer::from(backing);
+    let buf = backing.freeze();
+    let bytes = buf.root_allocated_bytes();
     strings.keys.arena.buffers.extend([buf.clone(), buf]);
     let mut slabs = goose_exec::test_utils::memory_pool::SharedSlabs::default();
     let first = strings.approx_memory_bytes_dedup(&mut slabs);
@@ -119,8 +119,8 @@ fn hash_table_reservation_counts_unused_group_capacity_and_shared_slabs() {
 fn sealed_buffers_survive_colliding_merges_split_and_emit() {
     let specs = Arc::new(vec![]);
     let mut base = Utf8AggTable::new(specs.clone(), 16);
-    let backing = Arc::new(b"common prefix on distinct strings".to_vec());
-    let input = [goose_vector::StringBuffer::Owned(backing.clone())];
+    let backing = goose_vector::StringBuffer::from_slice(b"common prefix on distinct strings");
+    let input = [backing.clone()];
     let long = StringView::new_out_of_line(&backing, 0, 0);
     base.find_or_insert_view(StringView::new_inline(b"in"), &[], 7);
     base.find_or_insert_null();
@@ -500,21 +500,13 @@ fn shared_utf8_slabs_adopt_zero_copy_while_transient_slabs_copy() {
         let FlatVector::Utf8 { buffers, .. } = &flat else {
             unreachable!()
         };
-        let upstream = buffers
-            .iter()
-            .map(|buf| {
-                let goose_vector::StringBuffer::Owned(bytes) = buf else {
-                    unreachable!()
-                };
-                Arc::downgrade(bytes)
-            })
-            .collect::<Vec<_>>();
+        let upstream: Vec<goose_vector::StringBuffer> = buffers.iter().cloned().collect();
         let s_col = Vector::Flat(flat);
         let i_col = Vector::new_constant(ScalarValue::Int32(0), 64);
         let batch = RowVector::new(schema.clone(), vec![s_col, i_col]).unwrap();
         agg.ingest_batch(&mut state, &batch).unwrap();
         drop(batch);
-        assert!(upstream.iter().all(|slab| slab.upgrade().is_none()));
+        assert!(upstream.iter().all(goose_vector::ByteBuffer::is_exclusive));
     }
     let out = agg.finalize_parallel(vec![state], 1, 256).unwrap();
     let total_rows: usize = out.iter().map(|b| b.num_rows).sum();

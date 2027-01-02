@@ -89,7 +89,7 @@ impl DriverUtf8Slabs {
         if bytes.len() <= StringView::INLINE_MAX {
             return StringView::new_inline(bytes);
         }
-        let buf = StringBuffer::Owned(Arc::new(bytes.to_vec()));
+        let buf = StringBuffer::from_slice(bytes);
         let idx = *self.id_to_idx.entry(buf.identity_key()).or_insert_with(|| {
             let next = u32::try_from(self.buffers.len()).expect("too many string buffers");
             self.buffers.push(buf);

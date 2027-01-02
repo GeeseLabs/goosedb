@@ -15,6 +15,7 @@
 [workspace]
 members = [
   "xtask",
+  "crates/goose-buffer",
   "crates/goose-common",
   "crates/goose-types",
   "crates/goose-variant",
@@ -68,6 +69,7 @@ disallowed_types = "deny"
 
 [workspace.dependencies]
 goose-bench = { path = "crates/goose-bench", version = "0.1.0" }
+goose-buffer = { path = "crates/goose-buffer", version = "0.1.0" }
 goose-cli = { path = "crates/goose-cli", version = "0.1.0" }
 goose-common = { path = "crates/goose-common", version = "0.1.0" }
 goose-control = { path = "crates/goose-control", version = "0.1.0" }

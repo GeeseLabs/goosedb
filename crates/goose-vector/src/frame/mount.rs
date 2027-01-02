@@ -158,9 +158,7 @@ impl<'a> BodyMount<'a> {
         }
         // SAFETY: `T: Pod` accepts every bit pattern, `abs_offset % 64 == 0`, and
         // `[abs_offset..abs_offset + byte_len)` is bounds-checked inside `self.slab`.
-        Ok(unsafe {
-            AlignedBuffer::<T>::from_shared_slab_internal(self.slab, abs_offset, expected_len)
-        })
+        Ok(unsafe { AlignedBuffer::<T>::from_shared_slab(self.slab, abs_offset, expected_len) })
     }
 
     fn mount_bitmap(
@@ -228,12 +226,9 @@ impl<'a> BodyMount<'a> {
             views.push(view.into());
         }
         let buffers = if external {
-            let shared = AlignedBuffer::from_shared_slab_bytes_internal(
-                self.slab,
-                data_abs_offset,
-                data_byte_len,
-            );
-            vec![StringBuffer::Aligned(shared)]
+            let shared =
+                AlignedBuffer::from_shared_slab_bytes(self.slab, data_abs_offset, data_byte_len);
+            vec![shared]
         } else {
             Vec::new()
         };
@@ -345,7 +340,7 @@ impl<'a> BodyMount<'a> {
                 let arena_desc = read_buf_desc(meta, pos)?;
                 let slices = self.mount_pod::<VariantSlice>(slices_desc, num_rows)?;
                 let (arena_abs_offset, arena_byte_len) = self.claim_region(arena_desc, None)?;
-                let arena = AlignedBuffer::from_shared_slab_bytes_internal(
+                let arena = AlignedBuffer::from_shared_slab_bytes(
                     self.slab,
                     arena_abs_offset,
                     arena_byte_len,

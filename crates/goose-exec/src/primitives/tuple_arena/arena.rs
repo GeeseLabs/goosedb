@@ -17,6 +17,7 @@
 
 use std::sync::Arc;
 
+use goose_vector::MutableBuffer;
 use goose_vector::StringBuffer;
 use goose_vector::StringView;
 
@@ -28,22 +29,115 @@ use crate::memory_pool::SharedSlabs;
 pub const MIN_UTF8_PAGE_BYTES: usize = 64 * 1024;
 pub const MAX_UTF8_PAGE_BYTES: usize = 1024 * 1024;
 
-/// Sealed pages are either shareable string buffers or owned Variant bytes.
+/// Sealed byte-page backing for [`TupleArena`], pairing an appendable tail with O(1) zero-copy
+/// sealing.
+pub trait ArenaPage: Sized {
+    type Tail: Default;
+
+    fn tail_len(tail: &Self::Tail) -> usize;
+    fn tail_capacity(tail: &Self::Tail) -> usize;
+    fn tail_allocated_bytes(tail: &Self::Tail) -> usize;
+    fn allocation_bytes_for_capacity(cap: usize) -> usize;
+    fn tail_reserve_exact(tail: &mut Self::Tail, additional: usize);
+    fn tail_extend_from_slice(tail: &mut Self::Tail, bytes: &[u8]);
+    fn seal_tail(tail: Self::Tail) -> Self;
+}
+
+impl ArenaPage for Vec<u8> {
+    type Tail = Vec<u8>;
+
+    #[inline]
+    fn tail_len(tail: &Self::Tail) -> usize {
+        tail.len()
+    }
+
+    #[inline]
+    fn tail_capacity(tail: &Self::Tail) -> usize {
+        tail.capacity()
+    }
+
+    #[inline]
+    fn tail_allocated_bytes(tail: &Self::Tail) -> usize {
+        tail.capacity()
+    }
+
+    #[inline]
+    fn allocation_bytes_for_capacity(cap: usize) -> usize {
+        cap
+    }
+
+    #[inline]
+    fn tail_reserve_exact(tail: &mut Self::Tail, additional: usize) {
+        tail.reserve_exact(additional);
+    }
+
+    #[inline]
+    fn tail_extend_from_slice(tail: &mut Self::Tail, bytes: &[u8]) {
+        tail.extend_from_slice(bytes);
+    }
+
+    #[inline]
+    fn seal_tail(tail: Self::Tail) -> Self {
+        tail
+    }
+}
+
+impl ArenaPage for StringBuffer {
+    type Tail = MutableBuffer<u8>;
+
+    #[inline]
+    fn tail_len(tail: &Self::Tail) -> usize {
+        tail.len()
+    }
+
+    #[inline]
+    fn tail_capacity(tail: &Self::Tail) -> usize {
+        tail.capacity()
+    }
+
+    #[inline]
+    fn tail_allocated_bytes(tail: &Self::Tail) -> usize {
+        tail.allocated_bytes()
+    }
+
+    #[inline]
+    fn allocation_bytes_for_capacity(cap: usize) -> usize {
+        MutableBuffer::<u8>::allocation_bytes_for_capacity(cap)
+    }
+
+    #[inline]
+    fn tail_reserve_exact(tail: &mut Self::Tail, additional: usize) {
+        tail.try_reserve_exact(additional)
+            .expect("TupleArena reserve_exact overflow");
+    }
+
+    #[inline]
+    fn tail_extend_from_slice(tail: &mut Self::Tail, bytes: &[u8]) {
+        tail.extend_from_slice(bytes);
+    }
+
+    #[inline]
+    fn seal_tail(tail: Self::Tail) -> Self {
+        tail.freeze()
+    }
+}
+
+/// Sealed pages are either shareable 64-byte-aligned string buffers or owned Variant bytes.
 /// The open tail has index `buffers.len()`. Only copied pages drive growth.
-pub struct TupleArena<B> {
+pub struct TupleArena<B: ArenaPage> {
     pub buffers: Vec<B>,
-    pub tail: Vec<u8>,
+    pub tail: B::Tail,
     owned_pages: u32,
     charge: Option<Box<MemoryReservation>>,
 }
 
-impl<B> Default for TupleArena<B> {
+impl<B: ArenaPage> Default for TupleArena<B> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<B> TupleArena<B> {
+impl<B: ArenaPage> TupleArena<B> {
     pub fn new() -> Self {
         Self::with_pool(None)
     }
@@ -51,7 +145,7 @@ impl<B> TupleArena<B> {
     pub fn with_pool(pool: Option<Arc<MemoryPool>>) -> Self {
         Self {
             buffers: Vec::new(),
-            tail: Vec::new(),
+            tail: B::Tail::default(),
             owned_pages: 0,
             charge: pool.map(|p| Box::new(MemoryReservation::new(Some(p), "TupleArena"))),
         }
@@ -81,18 +175,17 @@ impl<B> TupleArena<B> {
 
     pub fn clear(&mut self) {
         self.buffers = Vec::new();
-        self.tail = Vec::new();
+        self.tail = B::Tail::default();
         self.owned_pages = 0;
         if let Some(charge) = &mut self.charge {
             charge.clear();
         }
     }
-}
 
-impl<B: From<Vec<u8>>> TupleArena<B> {
     pub fn seal(&mut self) {
-        if self.tail.capacity() != 0 {
-            self.buffers.push(std::mem::take(&mut self.tail).into());
+        if B::tail_capacity(&self.tail) != 0 {
+            self.buffers
+                .push(B::seal_tail(std::mem::take(&mut self.tail)));
             self.owned_pages = self.owned_pages.saturating_add(1);
         }
     }
@@ -116,24 +209,34 @@ impl<B: From<Vec<u8>>> TupleArena<B> {
         let len = u32::try_from(bytes.len())
             .map_err(|_| ExecError::overflow("Tuple value exceeds 32-bit length"))?;
         let limit = page_bytes.min(MAX_UTF8_PAGE_BYTES);
-        let rollover = !self.tail.is_empty() && bytes.len() > limit.saturating_sub(self.tail.len());
+        let tail_len = B::tail_len(&self.tail);
+        let rollover = tail_len != 0 && bytes.len() > limit.saturating_sub(tail_len);
         let index = self.buffers.len() + usize::from(rollover);
         let page =
             u32::try_from(index).map_err(|_| ExecError::overflow("Too many tuple arena pages"))?;
-        let offset = if rollover { 0 } else { self.tail.len() };
+        let offset = if rollover { 0 } else { tail_len };
         // An empty raw value still needs a page that will survive sealing.
         let needed = (offset + bytes.len()).max(1);
-        if rollover || needed > self.tail.capacity() {
+        if rollover || needed > B::tail_capacity(&self.tail) {
             self.grow(rollover, needed, limit)?;
         }
-        self.tail.extend_from_slice(bytes);
+        B::tail_extend_from_slice(&mut self.tail, bytes);
         Ok((page, offset as u32, len))
     }
 
     fn grow(&mut self, rollover: bool, needed: usize, limit: usize) -> exn::Result<(), ExecError> {
         // Start small for sparse partitions, then grow in 16 KiB steps.
         // Established arenas allocate a full page on the first append.
-        let old = if rollover { 0 } else { self.tail.capacity() };
+        let old = if rollover {
+            0
+        } else {
+            B::tail_capacity(&self.tail)
+        };
+        let old_alloc = if rollover {
+            0
+        } else {
+            B::tail_allocated_bytes(&self.tail)
+        };
         let sealed = self.owned_pages.saturating_add(u32::from(rollover));
         let target = if old == 0 && sealed >= 2 {
             limit
@@ -143,6 +246,7 @@ impl<B: From<Vec<u8>>> TupleArena<B> {
             (old * 2).min(limit)
         };
         let capacity = target.max(needed);
+        let new_alloc = B::allocation_bytes_for_capacity(capacity);
         if let Some(charge) = &mut self.charge {
             // Include the pending tail's directory entry so seal is infallible.
             let entries = self.buffers.len() + usize::from(rollover) + 1;
@@ -152,13 +256,16 @@ impl<B: From<Vec<u8>>> TupleArena<B> {
             } else {
                 current
             };
-            charge.try_grow(capacity - old + (next - current) * size_of::<B>())?;
+            charge.try_grow(
+                new_alloc.saturating_sub(old_alloc) + (next - current) * size_of::<B>(),
+            )?;
             self.buffers.reserve_exact(next - self.buffers.len());
         }
         if rollover {
             self.seal();
         }
-        self.tail.reserve_exact(capacity - self.tail.len());
+        let tail_len = B::tail_len(&self.tail);
+        B::tail_reserve_exact(&mut self.tail, capacity - tail_len);
         Ok(())
     }
 }
@@ -214,7 +321,7 @@ impl TupleArena<StringBuffer> {
     }
 
     pub fn allocated_bytes(&self, slabs: &mut SharedSlabs) -> usize {
-        self.tail.capacity()
+        self.tail.allocated_bytes()
             + self.buffers.capacity() * size_of::<StringBuffer>()
             + buffer_bytes(&self.buffers, slabs)
     }
