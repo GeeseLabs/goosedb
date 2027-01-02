@@ -153,18 +153,6 @@ fn with_definitions_scope<R>(
     f(scope, &env, memo)
 }
 
-pub fn expr_bounds(
-    expr: &Expr,
-    input: &LogicalPlan,
-    definitions: &HashMap<u64, &LogicalPlan>,
-    stats: Option<&dyn StatisticsProvider>,
-    memo: &mut PlanMemo,
-) -> Option<NumericBound> {
-    with_definitions_scope(definitions, memo, |scope, env, memo| {
-        expr_bounds_in_scope(expr, input, scope, env, stats, memo)
-    })
-}
-
 pub fn expr_bounds_in_scope(
     expr: &Expr,
     input: &LogicalPlan,

@@ -30,12 +30,12 @@ use std::sync::Arc;
 
 pub use bounds::ColBound;
 pub use bounds::MAX_DOMAIN_RANGES;
-pub use bounds::checked_integer_bound;
+pub(crate) use bounds::checked_integer_bound;
 pub use bounds::expr_numeric_bound;
 pub use bounds::expr_proven_numeric_bound;
 pub use bounds::expr_supports_numeric_bound;
 pub use bounds::sum_bound;
-pub use bounds::sum_expr_bound;
+pub(crate) use bounds::sum_expr_bound;
 pub use bounds::widen_domain;
 #[cfg(feature = "test-utils")]
 pub use derive::evaluation_is_infallible;
@@ -46,7 +46,6 @@ pub(crate) use fd::MAX_FUNCTIONAL_DEPS;
 pub use plan_bounds::BoundLookup;
 pub use plan_bounds::column_bounds;
 pub use plan_bounds::column_bounds_in_scope;
-pub use plan_bounds::expr_bounds;
 pub use plan_bounds::expr_bounds_in_scope;
 pub use plan_bounds::is_bounded_int_equality;
 pub use plan_bounds::sum_bounds;

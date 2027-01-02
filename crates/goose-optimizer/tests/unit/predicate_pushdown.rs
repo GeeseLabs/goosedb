@@ -2181,8 +2181,7 @@ fn nested_window_expr_key_and_sort_chains_and_malformed_agg() {
     );
 
     // 9. 25 chained materialized CTEs (`x+y AS x, x-y AS y`) share BoundsCache across CteRef
-    //    lookups (O(N) instead of O(2^N)), and mismatched ValueRange::all_discrete_points returns
-    //    false without panicking.
+    //    lookups (O(N) instead of O(2^N)).
     let xy_schema = Schema::new(vec![
         Field::new("x", DataType::Int64, false),
         Field::new("y", DataType::Int64, false),
@@ -2266,7 +2265,15 @@ fn nested_window_expr_key_and_sort_chains_and_malformed_agg() {
         ScalarValue::Utf8("b".into()),
     )
     .unwrap();
-    assert!(!utf8_range.all_discrete_points(&DataType::Int32, 2, |_| true));
+    assert!(matches!(
+        goose_ir::domain::ValueDomain::try_from_parts(
+            DataType::Int32,
+            vec![utf8_range],
+            false,
+            false
+        ),
+        Err(goose_ir::IrError::TypeMismatch(_))
+    ));
 
     // 10. 100 stacked Limit/TopN over Values(x=1, payload=<64 KiB string>) with 5 arithmetic
     //     equalities shares one BoundsCache across all 5 conjuncts without retaining properties.

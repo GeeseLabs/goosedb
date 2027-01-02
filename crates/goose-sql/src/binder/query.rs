@@ -96,7 +96,7 @@ impl OutputSite {
 pub(crate) type OutputSites<'a> = Option<&'a mut Vec<OutputSite>>;
 
 impl SqlBinder<'_> {
-    pub fn bind_query(&mut self, query: &Query) -> exn::Result<LogicalPlan, SqlError> {
+    pub(crate) fn bind_query(&mut self, query: &Query) -> exn::Result<LogicalPlan, SqlError> {
         self.bind_query_with_sites(query, None)
     }
 

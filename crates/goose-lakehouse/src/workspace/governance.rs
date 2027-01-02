@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Format-neutral table ownership fencing (`goose.managed_by`) and commit governance
-//! (`CommitGovernance`, `CommitPrecondition`, `goose.idempotency_key`, and `WriteOrigin`).
+//! (`CommitPrecondition`, `goose.idempotency_key`, and `WriteOrigin`).
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -21,7 +21,6 @@ use std::collections::HashMap;
 use goose_iceberg_catalog::CatalogError;
 pub use goose_iceberg_catalog::MANAGED_BY_PROPERTY;
 pub use goose_iceberg_catalog::WriteOrigin;
-pub use goose_ir::CommitGovernance;
 pub use goose_ir::CommitPrecondition;
 use goose_ir::SinkOptions;
 pub use goose_ir::WriteOriginWire;

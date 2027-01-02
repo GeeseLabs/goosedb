@@ -41,7 +41,7 @@ pub enum NumericBound {
 impl NumericBound {
     /// Narrow two compatible bounds to values allowed by both.
     /// Returns `None` when the intersection is empty or incompatible.
-    pub fn intersect(self, other: Self) -> Option<Self> {
+    pub(crate) fn intersect(self, other: Self) -> Option<Self> {
         match (self, other) {
             (Self::Integer(a, b), Self::Integer(c, d)) => {
                 let (lo, hi) = (a.max(c), b.min(d));
@@ -55,21 +55,13 @@ impl NumericBound {
     }
 
     /// Widen two compatible bounds to enclose values allowed by either.
-    pub fn union(self, other: Self) -> Option<Self> {
+    pub(crate) fn union(self, other: Self) -> Option<Self> {
         match (self, other) {
             (Self::Integer(a, b), Self::Integer(c, d)) => Some(Self::Integer(a.min(c), b.max(d))),
             (Self::Decimal(a, sa), Self::Decimal(b, sb)) if sa == sb => {
                 Some(Self::Decimal(a.max(b), sa))
             }
             _ => None,
-        }
-    }
-
-    /// Return the closed integer interval `[lo, hi]` when this bound is integer-typed.
-    pub const fn as_integer(self) -> Option<(i128, i128)> {
-        match self {
-            Self::Integer(lo, hi) => Some((lo, hi)),
-            Self::Decimal(..) => None,
         }
     }
 }
@@ -164,7 +156,7 @@ impl ValueRange {
         &self.end
     }
 
-    pub fn all() -> Self {
+    fn all() -> Self {
         Self {
             start: DomainCut::Start,
             end: DomainCut::End,
@@ -184,40 +176,6 @@ impl ValueRange {
             (DomainCut::Before(a), DomainCut::After(b)) if a == b => Some(a),
             _ => None,
         }
-    }
-
-    /// For discrete types, returns `true` iff this range contains at most `max_points`
-    /// values and every value satisfies `pred`.
-    pub fn all_discrete_points(
-        &self,
-        dt: &DataType,
-        max_points: usize,
-        mut pred: impl FnMut(&ScalarValue) -> bool,
-    ) -> bool {
-        if self.start.value().is_some_and(|v| v.data_type() != *dt)
-            || self.end.value().is_some_and(|v| v.data_type() != *dt)
-        {
-            return false;
-        }
-        if let Some(pt) = self.exact_point() {
-            return max_points > 0 && pred(pt);
-        }
-        if max_points == 0 {
-            return false;
-        }
-        let Some((min, max)) = discrete_limits(dt) else {
-            return false;
-        };
-        let Some((lo, hi)) = self.closed_ordinals(min, max) else {
-            return true;
-        };
-        let Some(span) = hi.checked_sub(lo).and_then(|d| u128::try_from(d).ok()) else {
-            return false;
-        };
-        if span >= max_points as u128 {
-            return false;
-        }
-        (lo..=hi).all(|ord| pred(&from_ordinal(dt, ord)))
     }
 
     fn closed_ordinals(&self, min: i128, max: i128) -> Option<(i128, i128)> {
@@ -479,7 +437,7 @@ impl ValueDomain {
         }
     }
 
-    pub fn empty(data_type: DataType) -> Self {
+    fn empty(data_type: DataType) -> Self {
         Self {
             data_type,
             ranges: Vec::new(),
@@ -488,7 +446,7 @@ impl ValueDomain {
         }
     }
 
-    pub fn null_only(data_type: DataType) -> Self {
+    fn null_only(data_type: DataType) -> Self {
         Self {
             may_be_null: true,
             ..Self::empty(data_type)
@@ -534,15 +492,15 @@ impl ValueDomain {
         })
     }
 
-    pub fn data_type(&self) -> &DataType {
+    fn data_type(&self) -> &DataType {
         &self.data_type
     }
 
-    pub fn ranges(&self) -> &[ValueRange] {
+    fn ranges(&self) -> &[ValueRange] {
         &self.ranges
     }
 
-    pub fn may_be_null(&self) -> bool {
+    fn may_be_null(&self) -> bool {
         self.may_be_null
     }
 
@@ -550,7 +508,7 @@ impl ValueDomain {
         self.may_be_nan
     }
 
-    pub fn is_non_null(&self) -> bool {
+    fn is_non_null(&self) -> bool {
         !self.may_be_null
     }
 
@@ -558,7 +516,7 @@ impl ValueDomain {
         self.ranges.is_empty() && !self.may_be_null && !self.may_be_nan
     }
 
-    pub fn intersect(&self, other: &Self) -> Self {
+    fn intersect(&self, other: &Self) -> Self {
         if self.data_type != other.data_type {
             return self.clone();
         }
@@ -623,7 +581,7 @@ impl ValueDomain {
         }
     }
 
-    pub fn is_subset_of(&self, other: &Self) -> bool {
+    fn is_subset_of(&self, other: &Self) -> bool {
         if self.data_type != other.data_type
             || (self.may_be_null && !other.may_be_null)
             || (self.may_be_nan && !other.may_be_nan)
@@ -648,7 +606,7 @@ impl ValueDomain {
     ///
     /// Returns `None` when the domain contains no ordinary values. The upper bound is `None`
     /// while `NaN` remains possible because `NaN` sorts above finite floats.
-    pub fn hull_bounds(&self) -> Option<(Option<&ScalarValue>, Option<&ScalarValue>)> {
+    fn hull_bounds(&self) -> Option<(Option<&ScalarValue>, Option<&ScalarValue>)> {
         let (first, last) = (self.ranges.first()?, self.ranges.last()?);
         let all = Self::all(self.data_type.clone());
         let (all_start, all_end) = all
@@ -665,7 +623,7 @@ impl ValueDomain {
 
     /// Returns up to `max_points` isolated excluded values lying strictly inside gaps between
     /// adjacent ranges (e.g. `k != 2` or small discrete `NOT IN` holes), in ascending order.
-    pub fn excluded_points(&self, max_points: usize) -> Vec<ScalarValue> {
+    fn excluded_points(&self, max_points: usize) -> Vec<ScalarValue> {
         const MAX_DISCRETE_GAP: i128 = 8;
         if max_points == 0 || self.ranges.len() < 2 {
             return Vec::new();

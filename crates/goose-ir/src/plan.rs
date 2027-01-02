@@ -87,7 +87,7 @@ impl ColumnProjection {
     /// Output nullability for projecting this sub-stream from a base column with nullability
     /// `base_nullable`.
     #[inline]
-    pub const fn output_nullable(self, base_nullable: bool) -> bool {
+    const fn output_nullable(self, base_nullable: bool) -> bool {
         match self {
             Self::Full | Self::ByteLen | Self::CharLen => base_nullable,
             Self::IsValid => false,
@@ -96,7 +96,7 @@ impl ColumnProjection {
 
     /// Human-readable display suffix used in `EXPLAIN` projection lists.
     #[inline]
-    pub const fn display_suffix(self) -> &'static str {
+    pub(crate) const fn display_suffix(self) -> &'static str {
         match self {
             Self::Full => "",
             Self::ByteLen => "ByteLen",
@@ -199,37 +199,6 @@ impl TableScanSpec {
             .iter()
             .chain(&self.filter_scan_fields)
             .any(|sf| sf.projection != ColumnProjection::Full)
-    }
-
-    /// Returns the effective ordered [`ScanField`] list for this scan, expanding
-    /// [`Self::projection`] into `Full` fields when [`Self::scan_fields`] is empty.
-    pub fn effective_scan_fields(&self) -> Vec<ScanField> {
-        if !self.scan_fields.is_empty() {
-            return self.scan_fields.clone();
-        }
-        match &self.projection {
-            Some(indices) => indices
-                .iter()
-                .filter_map(|&col| {
-                    self.schema.fields.get(col).map(|f| ScanField {
-                        col,
-                        projection: ColumnProjection::Full,
-                        id: f.id,
-                    })
-                })
-                .collect(),
-            None => self
-                .schema
-                .fields
-                .iter()
-                .enumerate()
-                .map(|(col, f)| ScanField {
-                    col,
-                    projection: ColumnProjection::Full,
-                    id: f.id,
-                })
-                .collect(),
-        }
     }
 
     pub fn projected_schema(&self) -> Schema {

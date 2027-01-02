@@ -12,16 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
-
 use goose_common::error::IrError;
 use goose_types::DataType;
 use goose_types::Field;
 use goose_types::Schema;
 
 use crate::plan::CommitPrecondition;
-use crate::plan::CsvSinkOptions;
-use crate::plan::IcebergDataFormat;
 use crate::plan::SinkFormat;
 use crate::plan::SinkOptions;
 use crate::plan::SinkWriteMode;
@@ -31,12 +27,12 @@ impl SinkOptions {
     pub const MAX_FORMAT_OPTION_KEY_BYTES: usize = 1024;
     pub const MAX_FORMAT_OPTION_VALUE_BYTES: usize = 64 * 1024;
     pub const MAX_FORMAT_OPTION_TOTAL_BYTES: usize = 1024 * 1024;
-    pub const MAX_COMMIT_PROPERTIES: usize = 128;
-    pub const MAX_COMMIT_PROPERTY_KEY_BYTES: usize = 1024;
-    pub const MAX_COMMIT_PROPERTY_VALUE_BYTES: usize = 64 * 1024;
-    pub const MAX_COMMIT_PROPERTY_TOTAL_BYTES: usize = 256 * 1024;
+    const MAX_COMMIT_PROPERTIES: usize = 128;
+    const MAX_COMMIT_PROPERTY_KEY_BYTES: usize = 1024;
+    const MAX_COMMIT_PROPERTY_VALUE_BYTES: usize = 64 * 1024;
+    const MAX_COMMIT_PROPERTY_TOTAL_BYTES: usize = 256 * 1024;
     /// Iceberg table property key naming the default data file format (`write.format.default`).
-    pub const WRITE_FORMAT_DEFAULT: &'static str = "write.format.default";
+    pub(crate) const WRITE_FORMAT_DEFAULT: &'static str = "write.format.default";
     /// Table property key recording a managed writer component (`goose.managed_by`).
     pub const MANAGED_BY_PROPERTY: &'static str = "goose.managed_by";
     /// Commit metadata key recording a caller-supplied commit idempotency token.
@@ -84,7 +80,7 @@ impl SinkOptions {
         )
     }
 
-    pub fn unsupported_expected_version_error(
+    fn unsupported_expected_version_error(
         table_name: Option<&str>,
         format: &SinkFormat,
     ) -> IrError {
@@ -111,7 +107,7 @@ impl SinkOptions {
         Ok(())
     }
 
-    pub fn validate_idempotency_key_value(value: &str) -> Result<(), IrError> {
+    fn validate_idempotency_key_value(value: &str) -> Result<(), IrError> {
         if value.is_empty()
             || value.trim() != value
             || value.len() > Self::MAX_IDEMPOTENCY_KEY_BYTES
@@ -181,30 +177,6 @@ impl SinkOptions {
             )));
         }
         Ok(version as u8)
-    }
-
-    pub fn validate_iceberg_data_format(raw: &str) -> Result<String, IrError> {
-        IcebergDataFormat::from_str_name(raw).map(|fmt| fmt.as_str().to_owned())
-    }
-
-    pub fn parse_csv_write_options(
-        options: &BTreeMap<String, String>,
-    ) -> Result<CsvSinkOptions, IrError> {
-        let mut csv = CsvSinkOptions::default();
-        for (key, value) in options {
-            match key.as_str() {
-                "delimiter" => csv.delimiter = CsvSinkOptions::parse_delimiter(value)?,
-                "quote" => csv.quote = CsvSinkOptions::parse_quote(value)?,
-                "header" => csv.header = CsvSinkOptions::parse_header(value)?,
-                other => {
-                    return Err(IrError::invalid_sql(format!(
-                        "Unsupported CSV format option '{other}'"
-                    )));
-                }
-            }
-        }
-        csv.validate()?;
-        Ok(csv)
     }
 
     pub fn validate_format_options(&self, format: &SinkFormat) -> Result<(), IrError> {

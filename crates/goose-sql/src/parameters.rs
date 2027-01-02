@@ -65,7 +65,7 @@ pub struct BoundSql<'a> {
 }
 
 impl<'a> BoundSql<'a> {
-    pub fn borrowed(sql: &'a str) -> Self {
+    fn borrowed(sql: &'a str) -> Self {
         Self {
             sql: sql.into(),
             edits: Vec::new(),

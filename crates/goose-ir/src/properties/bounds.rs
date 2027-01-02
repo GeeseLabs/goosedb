@@ -316,7 +316,7 @@ pub(crate) fn count_domain(lo: i64, max_rows: Option<usize>) -> ProvenDomain {
 pub type ColBound<'a> = &'a dyn Fn(usize) -> Option<NumericBound>;
 
 /// Accept an inclusive interval only if both endpoints fit the declared integer type.
-pub fn checked_integer_bound(lo: i128, hi: i128, ty: &DataType) -> Option<NumericBound> {
+pub(crate) fn checked_integer_bound(lo: i128, hi: i128, ty: &DataType) -> Option<NumericBound> {
     (lo <= hi
         && ScalarValue::from_integer(lo, ty).is_ok()
         && ScalarValue::from_integer(hi, ty).is_ok())
@@ -593,7 +593,7 @@ pub fn sum_bound(input: &DataType, output: &DataType, max_rows: u64) -> Option<N
 
 /// Prove that `SUM(arg)` into `output` cannot overflow over at most `max_rows` inputs,
 /// refining [`sum_bound`] with an optional certified per-row `input_bound`.
-pub fn sum_expr_bound(
+pub(crate) fn sum_expr_bound(
     input_bound: Option<NumericBound>,
     input: &DataType,
     output: &DataType,

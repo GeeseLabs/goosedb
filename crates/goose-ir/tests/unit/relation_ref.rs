@@ -35,14 +35,12 @@ fn relation_ref_preserves_plain_names_and_round_trips_quoted_segments() {
     for &(parts, expected) in cases {
         let formatted = RelationRef::format_parts(parts.iter().copied());
         assert_eq!(formatted, expected);
-        let rel = RelationRef::from_parts(parts.iter().copied());
-        assert_eq!(rel.to_string(), expected);
-        assert_eq!(rel.len(), parts.len());
-        assert!(!rel.is_empty());
-
         let parsed = RelationRef::parse(&formatted).expect("canonical form must parse");
-        assert_eq!(parsed, rel);
+        assert_eq!(parsed.to_string(), expected);
+        assert_eq!(parsed.parts().len(), parts.len());
+        assert!(!parsed.parts().is_empty());
         assert_eq!(parsed.parts(), parts);
+        assert_eq!(parsed.into_parts(), parts);
     }
 }
 

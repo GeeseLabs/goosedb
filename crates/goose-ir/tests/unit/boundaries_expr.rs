@@ -113,10 +113,15 @@ fn subquery_walk_preserves_scope_order_and_early_exit() {
     assert!(!plan.any_expr(&mut |e| e == &lit(false)));
     for (i, target) in nodes.iter().enumerate() {
         let mut seen = 0;
-        assert!(plan.any_expr_with_subqueries(&mut |e| {
+        let stopped = plan.try_visit_exprs_with_subqueries(&mut |e| {
             seen += 1;
-            std::ptr::eq(e, *target)
-        }));
+            if std::ptr::eq(e, *target) {
+                Err(e)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(stopped, Err(*target));
         assert_eq!(seen, i + 1);
     }
 }

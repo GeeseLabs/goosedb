@@ -148,7 +148,6 @@ pub use plan::CasGenericCatalogBase;
 pub use plan::CasGenericCatalogWrite;
 pub use plan::ColumnProjection;
 pub use plan::ColumnWriteOptions;
-pub use plan::CommitGovernance;
 pub use plan::CommitPrecondition;
 pub use plan::CsvSinkOptions;
 pub use plan::CteDef;

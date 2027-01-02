@@ -149,15 +149,15 @@ impl PlanFeatures {
     pub const HAS_LIMIT: Self = Self(1 << 8);
     pub const HAS_SORT: Self = Self(1 << 9);
     pub const HAS_UNION: Self = Self(1 << 10);
-    pub const HAS_PROJECT: Self = Self(1 << 11);
-    pub const HAS_EMPTY_VALUES: Self = Self(1 << 12);
+    const HAS_PROJECT: Self = Self(1 << 11);
+    const HAS_EMPTY_VALUES: Self = Self(1 << 12);
     pub const HAS_JOIN_CONDITION: Self = Self(1 << 13);
     pub const HAS_TABLE_SCAN_FILTER: Self = Self(1 << 14);
     pub const HAS_UNNEST: Self = Self(1 << 15);
-    pub const HAS_INNER_OR_CROSS_JOIN: Self = Self(1 << 16);
+    const HAS_INNER_OR_CROSS_JOIN: Self = Self(1 << 16);
 
     #[inline]
-    pub const fn is_empty(self) -> bool {
+    pub(crate) const fn is_empty(self) -> bool {
         self.0 == 0
     }
 
@@ -333,7 +333,7 @@ impl<'a> CteEnv<'a> {
         }
     }
 
-    pub fn resolve(
+    pub(crate) fn resolve(
         &self,
         plan_id: PlanId,
         scope: ScopeId,
@@ -787,12 +787,6 @@ impl PlanMemo {
     /// Return the cached derived output [`Schema`] for an interned [`PlanId`] in O(1).
     pub fn schema_of(&self, id: PlanId) -> Arc<Schema> {
         Arc::clone(&self.entries[id.as_usize()].schema)
-    }
-
-    /// Intern `plan` and return its cached derived output [`Schema`].
-    pub fn schema(&mut self, plan: &LogicalPlan) -> Arc<Schema> {
-        let id = self.intern(plan);
-        self.schema_of(id)
     }
 
     /// Return proven [`LogicalProperties`] for `plan` under `scope` (never reads statistics).

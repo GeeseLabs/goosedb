@@ -200,12 +200,6 @@ impl LogicalPlan {
             plan.try_for_each_expression(|expr| expr.try_visit_exprs_with_subqueries(visit))
         })
     }
-
-    /// Like [`Self::any_expr`], crossing subquery boundaries until the first match.
-    pub fn any_expr_with_subqueries<'a>(&'a self, test: &mut impl FnMut(&'a Expr) -> bool) -> bool {
-        self.try_visit_exprs_with_subqueries(&mut |e| if test(e) { Err(()) } else { Ok(()) })
-            .is_err()
-    }
 }
 
 impl Expr {

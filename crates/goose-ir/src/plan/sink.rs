@@ -171,17 +171,6 @@ impl SinkWriteMode {
             SinkWriteMode::ErrorIfExists => "error_if_exists",
         }
     }
-
-    pub fn from_str_name(s: &str) -> Result<Self, IrError> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "overwrite" | "replace" => Ok(SinkWriteMode::Overwrite),
-            "append" => Ok(SinkWriteMode::Append),
-            "error_if_exists" | "errorifexists" | "error" => Ok(SinkWriteMode::ErrorIfExists),
-            other => Err(IrError::invalid_sql(format!(
-                "Unsupported sink write mode '{other}'; expected 'overwrite', 'append', or 'error_if_exists'"
-            ))),
-        }
-    }
 }
 
 #[derive(
@@ -347,25 +336,6 @@ impl CommitPrecondition {
     }
 }
 
-/// Format-neutral commit governance attached to a mutating table write.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct CommitGovernance {
-    pub write_origin: WriteOriginWire,
-    pub expected_version: CommitPrecondition,
-    pub commit_properties: BTreeMap<String, String>,
-    pub idempotency_key: Option<String>,
-}
-
-impl CommitGovernance {
-    pub fn idempotency_key(&self) -> Option<&str> {
-        self.idempotency_key.as_deref().or_else(|| {
-            self.commit_properties
-                .get(SinkOptions::IDEMPOTENCY_KEY)
-                .map(String::as_str)
-        })
-    }
-}
-
 /// Logical types that share their execution representation with another Iceberg type.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
@@ -465,7 +435,7 @@ impl CsvSinkOptions {
         self.delimiter == b',' && self.header && self.quote == b'"'
     }
 
-    pub const fn first_non_default_option_name(&self) -> Option<&'static str> {
+    pub(crate) const fn first_non_default_option_name(&self) -> Option<&'static str> {
         if self.delimiter != b',' {
             Some("delimiter")
         } else if !self.header {
@@ -779,16 +749,6 @@ impl SinkOptions {
                 .or_insert_with(|| key.to_owned());
         }
         out
-    }
-
-    /// Snapshots format-neutral commit governance settings carried by this sink.
-    pub fn commit_governance(&self) -> CommitGovernance {
-        CommitGovernance {
-            write_origin: self.write_origin.clone(),
-            expected_version: self.expected_version,
-            commit_properties: self.commit_properties.clone(),
-            idempotency_key: self.idempotency_key.as_deref().map(str::to_owned),
-        }
     }
 
     /// Identifies the writer for the `goose.managed_by` table ownership check.

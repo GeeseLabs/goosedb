@@ -51,7 +51,7 @@ impl FunctionalDepSet {
         self.0.iter()
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.0.len()
     }
 
@@ -133,7 +133,7 @@ impl FunctionalDepSet {
     /// Remap slots through a partial mapping (e.g. `Project` or `CteRef` replay).
     /// A dependency survives only when every determinant slot maps to an output slot;
     /// mapped dependent slots are retained.
-    pub fn remap(&self, mut position: impl FnMut(usize) -> Option<usize>) -> Self {
+    pub(crate) fn remap(&self, mut position: impl FnMut(usize) -> Option<usize>) -> Self {
         let mut out = Self::default();
         for fd in &self.0 {
             let Some(det) = fd

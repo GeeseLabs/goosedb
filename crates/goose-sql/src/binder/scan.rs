@@ -61,7 +61,7 @@ pub enum ScanFileFormat {
 }
 
 impl ScanFileFormat {
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Parquet => "parquet",
             Self::Csv => "csv",
@@ -73,11 +73,11 @@ impl ScanFileFormat {
         }
     }
 
-    pub fn is_delimited(self) -> bool {
+    pub(crate) fn is_delimited(self) -> bool {
         matches!(self, Self::Csv | Self::Tsv)
     }
 
-    pub fn parse_copy_from(name: &str) -> Option<Self> {
+    pub(crate) fn parse_copy_from(name: &str) -> Option<Self> {
         match name {
             "parquet" => Some(Self::Parquet),
             "csv" => Some(Self::Csv),
@@ -89,7 +89,7 @@ impl ScanFileFormat {
         }
     }
 
-    pub fn infer_from_location(location: &str) -> Option<Self> {
+    pub(crate) fn infer_from_location(location: &str) -> Option<Self> {
         let clean = location.trim().split(['?', '#']).next().unwrap_or(location);
         let lower = clean.to_ascii_lowercase();
         let stripped = lower
@@ -119,15 +119,7 @@ pub enum IcebergMetadataTable {
 }
 
 impl IcebergMetadataTable {
-    pub const ALL: [Self; 5] = [
-        Self::Snapshots,
-        Self::History,
-        Self::Files,
-        Self::Manifests,
-        Self::Partitions,
-    ];
-
-    pub fn parse(name: &str) -> Option<Self> {
+    fn parse(name: &str) -> Option<Self> {
         match name {
             "snapshots" => Some(Self::Snapshots),
             "history" => Some(Self::History),
@@ -138,7 +130,7 @@ impl IcebergMetadataTable {
         }
     }
 
-    pub fn from_table_function(name: &str) -> Option<Self> {
+    pub(crate) fn from_table_function(name: &str) -> Option<Self> {
         match name {
             "iceberg_snapshots" => Some(Self::Snapshots),
             "iceberg_history" => Some(Self::History),
@@ -149,7 +141,7 @@ impl IcebergMetadataTable {
         }
     }
 
-    pub const fn as_str(self) -> &'static str {
+    const fn as_str(self) -> &'static str {
         match self {
             Self::Snapshots => "snapshots",
             Self::History => "history",
@@ -172,7 +164,7 @@ impl IcebergMetadataTable {
     /// Returns a hint such as `"Use iceberg_snapshots('<parent>')"` when a failed table lookup
     /// ends in `.snapshots`/`.files`/`.manifests`/`.history`/`.partitions` or contains
     /// `$snapshots`/`$files`/etc.
-    pub fn lookup_hint(name: &str) -> Option<String> {
+    fn lookup_hint(name: &str) -> Option<String> {
         let trimmed = name.trim();
         let unquoted = trimmed
             .strip_prefix('\'')
@@ -198,7 +190,7 @@ impl IcebergMetadataTable {
         Some(format!("Use {}('{escaped}')", kind.table_function_name()))
     }
 
-    /// Appends [`Self::lookup_hint`] to a missing-table diagnostic message when applicable.
+    /// Suggests the matching metadata table function when a table lookup fails.
     pub fn attach_lookup_hint(mut message: String, name: &str) -> String {
         if let Some(hint) = Self::lookup_hint(name)
             && !message.contains(&hint)
@@ -255,10 +247,6 @@ pub struct FileScanOptions {
 }
 
 impl FileScanOptions {
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-
     pub(crate) fn has_column_type_config(&self) -> bool {
         !self.column_types.is_empty()
             || !self.column_type_hints.is_empty()

@@ -164,7 +164,7 @@ impl LogicalProperties {
 
     /// Derive one node using precomputed child schemas and a precomputed output `Arc<Schema>`,
     /// avoiding any redundant `plan.schema()` / `TableScanSpec::projected_schema()` allocation.
-    pub fn from_children_with_output_schema(
+    fn from_children_with_output_schema(
         plan: &LogicalPlan,
         children: Vec<Self>,
         input_schemas: &[&Schema],
@@ -232,7 +232,7 @@ impl LogicalProperties {
 
     /// Derive one node using precomputed child schemas so pass-through nodes (`Sort`, `Filter`,
     /// `Distinct`) never recursively walk down to a leaf to recompute `input.schema()`.
-    pub fn from_children_with_schemas(
+    fn from_children_with_schemas(
         plan: &LogicalPlan,
         children: Vec<Self>,
         input_schemas: &[&Schema],

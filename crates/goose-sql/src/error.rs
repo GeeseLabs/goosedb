@@ -96,11 +96,11 @@ impl SqlError {
         error
     }
 
-    pub fn table_not_found(message: impl Into<String>) -> Self {
+    pub(crate) fn table_not_found(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::TableNotFound, message)
     }
 
-    pub fn ambiguous_column(message: impl Into<String>) -> Self {
+    pub(crate) fn ambiguous_column(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::AmbiguousColumn, message)
     }
 
@@ -114,11 +114,11 @@ impl SqlError {
         Self::new(ErrorCode::TypeMismatch, message)
     }
 
-    pub fn overflow(message: impl Into<String>) -> Self {
+    pub(crate) fn overflow(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::Overflow, message)
     }
 
-    pub fn internal(message: impl Into<String>) -> Self {
+    pub(crate) fn internal(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::Internal, message)
     }
 
@@ -151,7 +151,7 @@ impl SqlError {
     }
 
     /// Render the `^`-underlined source snippet for this error's span.
-    pub fn snippet(&self, sql: &str) -> Option<String> {
+    fn snippet(&self, sql: &str) -> Option<String> {
         let span = self.span?;
         crate::render_span_snippet(sql, span, self.related_span)
     }
@@ -166,7 +166,7 @@ impl SqlError {
         }
     }
 
-    pub fn from_parse(err: Exn<ParseError>) -> Exn<Self> {
+    pub(crate) fn from_parse(err: Exn<ParseError>) -> Exn<Self> {
         let mut result = Self::invalid_sql(err.message.clone());
         result.span = err.span;
         result.related_span = err.related_span;
@@ -174,7 +174,7 @@ impl SqlError {
         err.raise(result)
     }
 
-    pub fn from_function(err: Exn<FunctionError>) -> Exn<Self> {
+    pub(crate) fn from_function(err: Exn<FunctionError>) -> Exn<Self> {
         let code = err.code;
         let message = err.message.clone();
         let mut result = Self::new(code, message);

@@ -30,7 +30,8 @@ use goose_ir::lit;
 use goose_ir::memo::PlanMemo;
 use goose_ir::properties::NumericBound;
 use goose_ir::properties::SchemaSlotIndex;
-use goose_optimizer::OptimizerRule;
+use goose_optimizer::Optimizer;
+use goose_optimizer::TraceOptions;
 use goose_optimizer::rules::PredicatePushdown;
 use goose_optimizer::test_utils::algebra::column_bounds;
 use goose_optimizer::test_utils::filter;
@@ -51,8 +52,12 @@ fn values(lo: i64, hi: i64) -> LogicalPlan {
 }
 
 fn range(plan: &LogicalPlan, index: usize) -> Option<(i128, i128)> {
-    column_bounds(plan, index, &HashMap::new(), None, &mut PlanMemo::new())
-        .and_then(NumericBound::as_integer)
+    column_bounds(plan, index, &HashMap::new(), None, &mut PlanMemo::new()).and_then(|bound| {
+        match bound {
+            NumericBound::Integer(lo, hi) => Some((lo, hi)),
+            NumericBound::Decimal(..) => None,
+        }
+    })
 }
 
 #[test]
@@ -139,11 +144,52 @@ fn reordered_cte_offset_uses_the_replayed_column_before_adding_a_join_key() {
             }],
             body: Box::new(filter(joined, predicate.clone())),
         };
-        let (out, _) = PredicatePushdown.optimize(plan).unwrap();
+        let options = TraceOptions::default()
+            .with_verify(true)
+            .with_facts(true)
+            .with_all_passes(true)
+            .with_why_not("PredicatePushdown");
+        let result = Optimizer::with_rules(vec![Box::new(PredicatePushdown)], 1)
+            .optimize_with_trace_options(plan, None, &options)
+            .unwrap();
+        assert!(
+            !result.has_verify_errors(),
+            "{}",
+            result.render_trace(&options)
+        );
+        let pass = result
+            .trace
+            .iter()
+            .find(|p| p.rule_name == "PredicatePushdown")
+            .unwrap();
+        let detail = pass.why_not.as_ref().unwrap_or(&pass.root_facts);
+        let trace = format!(
+            "{}{} changed={} {detail}\n{}",
+            result.initial_plan_tree, pass.rule_name, pass.changed, result.final_plan_tree
+        );
+        let out = result.plan;
         let LogicalPlan::WithCtes { body, .. } = &out else {
             panic!("{out}")
         };
         if safe {
+            insta::assert_snapshot!(trace, @r"
+            WithCtes
+            ├─ CTE 1:
+            │  └─ Values: 1 rows, schema=[k: Int64, n: Int64]
+            └─ Body:
+               └─ Filter: (b = (n + 1))
+                  └─ Join (Inner): on=[q = k]
+                     ├─ Values: 1 rows, schema=[q: Int64, b: Int64]
+                     └─ CteRef 1
+            PredicatePushdown changed=true rows=0 (empty), const={b=0, n=10}, not_null=[q, b, n, k], bounds={q: empty, k: empty}, equiv=[[q, k]]
+            WithCtes
+            ├─ CTE 1:
+            │  └─ Values: 1 rows, schema=[k: Int64, n: Int64]
+            └─ Body:
+               └─ Join (Inner): on=[q = k], filter=(b = (n + 1))
+                  ├─ Values: 1 rows, schema=[q: Int64, b: Int64]
+                  └─ CteRef 1
+            ");
             assert!(
                 matches!(
                     &**body,
@@ -156,6 +202,25 @@ fn reordered_cte_offset_uses_the_replayed_column_before_adding_a_join_key() {
                 "{out}"
             );
         } else {
+            insta::assert_snapshot!(trace, @r"
+            WithCtes
+            ├─ CTE 1:
+            │  └─ Values: 1 rows, schema=[k: Int64, n: Int64]
+            └─ Body:
+               └─ Filter: (b = (n + 1))
+                  └─ Join (Inner): on=[q = k]
+                     ├─ Values: 1 rows, schema=[q: Int64, b: Int64]
+                     └─ CteRef 1
+            PredicatePushdown changed=false 1 Filter(s) and 0 residual Join filter(s) already at lowest valid boundary
+            WithCtes
+            ├─ CTE 1:
+            │  └─ Values: 1 rows, schema=[k: Int64, n: Int64]
+            └─ Body:
+               └─ Filter: (b = (n + 1))
+                  └─ Join (Inner): on=[q = k]
+                     ├─ Values: 1 rows, schema=[q: Int64, b: Int64]
+                     └─ CteRef 1
+            ");
             let LogicalPlan::Filter {
                 input,
                 predicate: kept,
