@@ -201,10 +201,6 @@ impl CacheSettings {
         self.detect_cache_dir_with(&OsVolumeProbe)
     }
 
-    pub fn detect_cache_dir_for_host(&mut self, host: &goose_ir::GlobalContext) -> bool {
-        self.detect_cache_dir_with_for_host(host, &OsVolumeProbe)
-    }
-
     /// [`Self::detect_cache_dir`] with volume capacities from `probe`.
     pub fn detect_cache_dir_with(&mut self, probe: &dyn SpillVolumeProbe) -> bool {
         self.detect_cache_dir_with_for_host(&crate::object_store::default_host(), probe)

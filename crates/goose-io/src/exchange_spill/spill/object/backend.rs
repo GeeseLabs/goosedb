@@ -83,19 +83,6 @@ impl OpenDalSpillBackend {
             store: Arc::new(store),
         })
     }
-
-    pub fn from_store(store: Arc<OpenDalObjectStore>) -> Self {
-        let (host, io) = crate::object_store::default_host_and_io();
-        Self::from_store_for_host(host, io, store)
-    }
-
-    pub fn from_store_for_host(
-        host: Arc<GlobalContext>,
-        io: Arc<crate::IoGlobalContext>,
-        store: Arc<OpenDalObjectStore>,
-    ) -> Self {
-        Self { host, io, store }
-    }
 }
 
 struct OpenDalSpillUpload {

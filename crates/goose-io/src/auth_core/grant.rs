@@ -299,16 +299,6 @@ impl LocationGrants {
         grants
     }
 
-    pub(crate) fn extend(&mut self, incoming: impl IntoIterator<Item = LocationGrant>) {
-        for grant in incoming {
-            if matches!(grant.target, GrantTarget::Remote(_)) {
-                self.enforce_remote = true;
-            }
-            self.entries.push(grant);
-        }
-        self.canonicalize_entries();
-    }
-
     /// Restricts `self` to remote grants also permitted by `other` (set intersection).
     ///
     /// If `self` has not yet enabled remote enforcement, it adopts `other`'s remote grants.

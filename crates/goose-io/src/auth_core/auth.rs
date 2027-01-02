@@ -393,14 +393,6 @@ impl JwtVerifier {
         Self::build_hmac(None, policy, secret)
     }
 
-    pub fn hmac_for_host(
-        host: Arc<GlobalContext>,
-        policy: JwtClaimsPolicy,
-        secret: &[u8],
-    ) -> exn::Result<Self, IoError> {
-        Self::build_hmac(Some(host), policy, secret)
-    }
-
     fn build_hmac(
         host: Option<Arc<GlobalContext>>,
         policy: JwtClaimsPolicy,

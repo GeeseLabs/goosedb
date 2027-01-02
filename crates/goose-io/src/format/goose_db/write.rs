@@ -330,17 +330,6 @@ impl GooseFileWriter {
         Self::create_with_options(path, schema, options, &[], SinkWriteMode::Overwrite)
     }
 
-    /// Creates a new local `.goose` writer bound to `io` that atomically replaces `path` on
-    /// [`Self::finish`].
-    pub fn create_in(
-        io: &crate::IoGlobalContext,
-        path: impl AsRef<Path>,
-        schema: &Schema,
-        options: GooseWriteOptions,
-    ) -> Result<Self, IoError> {
-        Self::create_with_options_in(io, path, schema, options, &[], SinkWriteMode::Overwrite)
-    }
-
     /// Creates a new local `.goose` writer with explicit sort keys and publication mode.
     pub fn create_with_options(
         path: impl AsRef<Path>,

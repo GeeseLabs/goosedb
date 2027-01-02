@@ -1246,10 +1246,6 @@ pub fn invalidate_process_cache_version_in(io: &crate::IoGlobalContext, key: &st
     }
 }
 
-pub fn invalidate_process_cache_version_prefix(key: &str) {
-    invalidate_process_cache_version_prefix_in(&crate::object_store::default_io(), key);
-}
-
 pub fn invalidate_process_cache_version_prefix_in(io: &crate::IoGlobalContext, key: &str) {
     if let Some(cache) = process_cache_in(io) {
         cache.invalidate_version_prefix(key);
@@ -1405,12 +1401,6 @@ pub fn hot_reader_in(
     hot_reader_from_store_in(Arc::clone(io), &store, &path.to_string_lossy())
 }
 /// Opens a streaming reader backed by `store` using [`CacheHint::HotMetadata`].
-pub fn hot_reader_from_store(
-    store: &Arc<dyn ObjectStore>,
-    key: &str,
-) -> exn::Result<Box<dyn Read>, IoError> {
-    hot_reader_from_store_in(crate::object_store::default_io(), store, key)
-}
 pub fn hot_reader_from_store_in(
     io: Arc<crate::IoGlobalContext>,
     store: &Arc<dyn ObjectStore>,
