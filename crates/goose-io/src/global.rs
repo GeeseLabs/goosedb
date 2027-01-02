@@ -254,8 +254,11 @@ impl IoGlobalContext {
         let weighted_io = scheduler.objects.clone();
         let devices = scheduler.devices.clone();
         let services: Arc<IoGlobalServices> = host.runtime_service();
+        // Bind SpillGovernor to the scheduler's detached instance host instead of
+        // `SpillGovernor::default()` (which captures `GlobalContext::entered()` and forms an
+        // `Arc` cycle whenever `IoGlobalContext::of(host)` runs inside `host.enter()`).
         let spill_governor = Arc::new(
-            crate::spill::governor::SpillGovernor::default()
+            crate::spill::governor::SpillGovernor::for_host(Arc::clone(scheduler.host()))
                 .with_io_services(Arc::clone(&services)),
         );
         Self {

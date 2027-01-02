@@ -429,6 +429,9 @@ pub(crate) fn worker_loop(shared: &PoolState) {
         if let Some((task, driver)) = q.claim(false) {
             drop(q);
             run_claim(shared, &task, driver, false);
+            // Release the task outside the queue lock so dropping a pool handle
+            // retained by the task cannot re-enter `shared.queue` on this thread.
+            drop(task);
             q = shared.queue.lock();
         } else {
             goose_ir::timeline::worker_park(true);
