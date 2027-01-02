@@ -17,6 +17,7 @@ use std::path::Path;
 
 use crate::BenchError;
 use crate::suite::BenchReport;
+use crate::suite::BenchSuiteKind;
 use crate::suite::MANIFEST_VERSION;
 use crate::write_json_pretty;
 
@@ -27,6 +28,7 @@ pub enum ComparisonVerdict {
     WithinNoise,
     Regression,
     ChecksumMismatch,
+    FastPathMissing,
     MissingInBaseline,
 }
 
@@ -38,6 +40,7 @@ impl ComparisonVerdict {
             Self::WithinNoise => "WITHIN_NOISE",
             Self::Regression => "REGRESSION",
             Self::ChecksumMismatch => "CHECKSUM_MISMATCH",
+            Self::FastPathMissing => "FAST_PATH_MISSING",
             Self::MissingInBaseline => "NEW",
         }
     }
@@ -52,6 +55,9 @@ pub struct ComparisonRow {
     pub verdict: ComparisonVerdict,
     /// MAD divided by median for the two reports, when a slowdown falls within the noise band.
     pub noise_pct: Option<(f64, f64)>,
+    /// Informational diff of non-required (incidental) fast-path hits between baseline and
+    /// current.
+    pub incidental_fast_path_diff: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +77,7 @@ impl ComparisonSummary {
             || (!allow_cross_config && !self.config_mismatches.is_empty())
             || self.rows.iter().any(|r| {
                 r.verdict == ComparisonVerdict::ChecksumMismatch
+                    || r.verdict == ComparisonVerdict::FastPathMissing
                     || (!allow_cross_config && r.verdict == ComparisonVerdict::MissingInBaseline)
             })
     }
@@ -183,6 +190,7 @@ pub fn compare_reports_with_options(
                     delta_pct: None,
                     verdict: ComparisonVerdict::MissingInBaseline,
                     noise_pct: None,
+                    incidental_fast_path_diff: None,
                 });
             }
             Some(base) => {
@@ -191,9 +199,28 @@ pub fn compare_reports_with_options(
                 } else {
                     0.0
                 };
+                let fast_paths_enforced = checksum_enforced
+                    && baseline.threads == current.threads
+                    && baseline.disabled_fast_paths == current.disabled_fast_paths
+                    && current.suite_kind.as_deref() == Some(BenchSuiteKind::FastPaths.as_str());
+                let required_targets: BTreeSet<&str> = base
+                    .required_fast_paths
+                    .iter()
+                    .chain(&curr.required_fast_paths)
+                    .map(String::as_str)
+                    .collect();
+                let missing_fast_path = fast_paths_enforced
+                    && required_targets
+                        .iter()
+                        .any(|path| !curr.fast_paths.iter().any(|obs| obs == path));
+                let incidental_fast_path_diff =
+                    incidental_fast_path_delta(base, curr, &required_targets);
                 let verdict = if checksum_enforced && !current.results_agree(base, curr) {
                     passed = false;
                     ComparisonVerdict::ChecksumMismatch
+                } else if missing_fast_path {
+                    passed = false;
+                    ComparisonVerdict::FastPathMissing
                 } else if delta_pct > max_regression_pct {
                     if curr.median_ms - base.median_ms > 3.0 * (base.mad_ms + curr.mad_ms) {
                         passed = false;
@@ -215,6 +242,7 @@ pub fn compare_reports_with_options(
                         100.0 * base.mad_ms / base.median_ms,
                         100.0 * curr.mad_ms / curr.median_ms,
                     )),
+                    incidental_fast_path_diff,
                     verdict,
                 });
             }
@@ -256,31 +284,38 @@ pub fn print_report_table(report: &BenchReport, cache_reused: bool) {
         println!("Rows/s and MiB/s use the declared input rows and bytes.");
     }
     println!(
-        "{:<28} | {:>7} | {:>8} | {:>8} | {:>8} | {:>7} | {:>10} | {:>8} | {:>18}",
+        "{:<30} | {:>7} | {:>8} | {:>8} | {:>8} | {:>7} | {:>8} | {:>8} | {:>8} | {:>18}",
         "Workload",
         "Drivers",
         "Min(ms)",
         "Med(ms)",
         "P95(ms)",
         "MAD",
-        "Rows/s",
+        "ns/row",
+        "PeakMiB",
         "MiB/s",
         "Checksum"
     );
     println!(
-        "{:-<28}-+-{:-<7}-+-{:-<8}-+-{:-<8}-+-{:-<8}-+-{:-<7}-+-{:-<10}-+-{:-<8}-+-{:-<18}",
-        "", "", "", "", "", "", "", "", ""
+        "{:-<30}-+-{:-<7}-+-{:-<8}-+-{:-<8}-+-{:-<8}-+-{:-<7}-+-{:-<8}-+-{:-<8}-+-{:-<8}-+-{:-<18}",
+        "", "", "", "", "", "", "", "", "", ""
     );
     for w in &report.workloads {
+        let ns_per_row = if w.ns_per_row > 0.0 {
+            w.ns_per_row
+        } else {
+            (w.median_ms * 1_000_000.0) / (report.rows.max(1) as f64)
+        };
         println!(
-            "{:<28} | {:>7} | {:>8.2} | {:>8.2} | {:>8.2} | {:>7.2} | {:>8.2} M | {:>8.1} | {:>18}",
+            "{:<30} | {:>7} | {:>8.2} | {:>8.2} | {:>8.2} | {:>7.2} | {:>8.1} | {:>8.2} | {:>8.1} | {:>18}",
             w.name,
             w.drivers,
             w.min_ms,
             w.median_ms,
             w.p95_ms,
             w.mad_ms,
-            w.rows_per_sec / 1_000_000.0,
+            ns_per_row,
+            w.peak_memory_bytes as f64 / (1024.0 * 1024.0),
             w.mib_per_sec,
             w.checksum
         );
@@ -300,11 +335,11 @@ pub fn print_comparison_table(summary: &ComparisonSummary) {
         summary.max_regression_pct, summary.checksum_enforced
     );
     println!(
-        "{:<28} | {:>14} | {:>14} | {:>10} | {:<18}",
+        "{:<30} | {:>14} | {:>14} | {:>10} | {:<18}",
         "Workload", "Base Med(ms)", "Curr Med(ms)", "Delta(%)", "Verdict"
     );
     println!(
-        "{:-<28}-+-{:-<14}-+-{:-<14}-+-{:-<10}-+-{:-<18}",
+        "{:-<30}-+-{:-<14}-+-{:-<14}-+-{:-<10}-+-{:-<18}",
         "", "", "", "", ""
     );
     for row in &summary.rows {
@@ -317,7 +352,7 @@ pub fn print_comparison_table(summary: &ComparisonSummary) {
             .map(|v| format!("{v:+.2}%"))
             .unwrap_or_else(|| "-".to_owned());
         println!(
-            "{:<28} | {:>14} | {:>14} | {:>10} | {:<18}",
+            "{:<30} | {:>14} | {:>14.2} | {:>10} | {:<18}",
             row.workload,
             base_s,
             row.curr_median_ms,
@@ -344,4 +379,42 @@ pub fn print_comparison_table(summary: &ComparisonSummary) {
             println!("  {name}: {base:.2}% / {current:.2}%{warning}");
         }
     }
+    let incidental: Vec<_> = summary
+        .rows
+        .iter()
+        .filter_map(|r| {
+            r.incidental_fast_path_diff
+                .as_deref()
+                .map(|diff| (&r.workload, diff))
+        })
+        .collect();
+    if !incidental.is_empty() {
+        println!(
+            "Incidental fast-path differences (non-required paths recorded for visibility only):"
+        );
+        for (name, diff) in incidental {
+            println!("  {name}: {diff}");
+        }
+    }
+}
+
+fn incidental_fast_path_delta(
+    base: &crate::suite::WorkloadResult,
+    curr: &crate::suite::WorkloadResult,
+    required: &BTreeSet<&str>,
+) -> Option<String> {
+    let base_set: BTreeSet<&str> = base.fast_paths.iter().map(String::as_str).collect();
+    let curr_set: BTreeSet<&str> = curr.fast_paths.iter().map(String::as_str).collect();
+    let mut parts = Vec::new();
+    for added in curr_set.difference(&base_set) {
+        if !required.contains(added) {
+            parts.push(format!("+{added}"));
+        }
+    }
+    for removed in base_set.difference(&curr_set) {
+        if !required.contains(removed) {
+            parts.push(format!("-{removed}"));
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
 }

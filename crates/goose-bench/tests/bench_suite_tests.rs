@@ -564,3 +564,100 @@ fn blindspot_suite_executes_all_workloads_with_deterministic_checksums() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn fast_paths_suite_verifies_required_kernels_and_detects_dropped_paths() {
+    assert_eq!(
+        BenchSuiteKind::parse("fast-paths").unwrap(),
+        BenchSuiteKind::FastPaths
+    );
+    let dir = temp_bench_dir("fast_paths_suite");
+    let data_dir = dir.join("data");
+    let cfg = BenchConfig {
+        suite: BenchSuiteKind::FastPaths,
+        seed: DEFAULT_BENCH_SEED,
+        rows: 4_000,
+        row_group_size: 512,
+        threads: 2,
+        warmup: 0,
+        iterations: 1,
+        data_dir: Some(data_dir),
+        ..Default::default()
+    };
+    let (r1, reused1) = run_benchmark(&cfg).unwrap();
+    let (r2, reused2) = run_benchmark(&cfg).unwrap();
+    assert!(!reused1);
+    assert!(reused2);
+    assert_eq!(r1.suite_kind.as_deref(), Some("fast-paths"));
+    assert_eq!(r1.workloads.len(), 10);
+    assert_eq!(r2.workloads.len(), 10);
+    for (w1, w2) in r1.workloads.iter().zip(r2.workloads.iter()) {
+        assert_eq!(w1.name, w2.name);
+        assert_eq!(w1.exact_checksum, w2.exact_checksum, "{}", w1.name);
+        assert!(w1.rows_out > 0, "workload {} produced 0 rows", w1.name);
+        assert!(
+            w1.ns_per_row > 0.0,
+            "workload {} missing ns_per_row",
+            w1.name
+        );
+    }
+
+    let cmp = compare_reports(&r1, &r2, 50.0);
+    assert!(
+        cmp.config_mismatches.is_empty(),
+        "{:?}",
+        cmp.config_mismatches
+    );
+    for row in &cmp.rows {
+        assert_ne!(row.verdict, ComparisonVerdict::ChecksumMismatch, "{row:?}");
+        assert_ne!(row.verdict, ComparisonVerdict::FastPathMissing, "{row:?}");
+    }
+
+    // Dropping any required fast path from a fast-paths baseline is a deterministic hard failure,
+    // even if timing improves.
+    let mut regressed = r1.clone();
+    let idx = regressed
+        .workloads
+        .iter()
+        .position(|w| !w.required_fast_paths.is_empty())
+        .expect("fast-paths suite records required fast paths");
+    regressed.workloads[idx].median_ms *= 0.5;
+    regressed.workloads[idx].fast_paths.clear();
+    let dropped = compare_reports(&r1, &regressed, 50.0);
+    assert!(!dropped.passed);
+    assert!(dropped.has_hard_failure(false));
+    assert_eq!(
+        dropped.rows[idx].verdict,
+        ComparisonVerdict::FastPathMissing
+    );
+
+    // Incidental non-required fast-path differences (e.g. concurrent multi-driver opportunistic
+    // hits alongside a required path) are recorded for visibility without failing the comparison.
+    let mut base_with_incidental = r1.clone();
+    let mut curr_without_incidental = r1.clone();
+    let dict_idx = base_with_incidental
+        .workloads
+        .iter()
+        .position(|w| w.name == "fp03_goose_dict_pair_agg")
+        .expect("fp03 workload present");
+    base_with_incidental.workloads[dict_idx]
+        .fast_paths
+        .push("agg-dictionary-pairs".to_owned());
+    curr_without_incidental.workloads[dict_idx]
+        .fast_paths
+        .retain(|p| p != "agg-dictionary-pairs");
+    let incidental_cmp = compare_reports(&base_with_incidental, &curr_without_incidental, 50.0);
+    assert!(incidental_cmp.passed, "{incidental_cmp:?}");
+    assert_ne!(
+        incidental_cmp.rows[dict_idx].verdict,
+        ComparisonVerdict::FastPathMissing
+    );
+    assert_eq!(
+        incidental_cmp.rows[dict_idx]
+            .incidental_fast_path_diff
+            .as_deref(),
+        Some("-agg-dictionary-pairs")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
