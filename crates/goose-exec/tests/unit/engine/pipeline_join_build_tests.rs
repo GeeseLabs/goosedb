@@ -187,7 +187,7 @@ fn aggregate_flush_releases_staging_and_latches_failed_fallback_writes() {
     let mut sink = AggregateSink::ordinary(exec.clone(), Some(coordinator()), Some(pool.clone()));
     let keys = (0..64).map(ScalarValue::Int64).collect::<Vec<_>>();
     let input = goose_test_kit::fixtures::row_batch(&schema, &[keys.clone(), keys]);
-    sink.ingest_ordinary(&input, None).unwrap();
+    sink.ingest(input.clone(), None).unwrap();
     assert!(pool.reserved_bytes() > 0);
     // Poll after each physical write without forcing one frame per group.
     let last = std::cell::Cell::new(0);

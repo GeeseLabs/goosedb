@@ -153,7 +153,7 @@ pub(crate) mod exec {
             .map_err(ExecError::from_vector)?;
             projected.selection = b.selection.clone();
             drop(b);
-            sink.ingest_ordinary(&projected, None)?;
+            sink.ingest_with_cancel(projected, None, &check)?;
             drop(input_charge);
         }
         Ok(())
