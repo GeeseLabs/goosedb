@@ -128,12 +128,6 @@ impl DistributedGlobalContext {
         host.service_or_init(Self::for_host)
     }
 
-    /// Uses a separate TCP connection pool for this context.
-    pub fn with_isolated_rpc_pool(mut self) -> Self {
-        self.rpc_pool = OnceLock::from(Arc::new(ConnectionPool::default()));
-        self
-    }
-
     /// Backup fragment executions of every query coordinated in this context.
     pub fn speculation(&self) -> SpeculationCounters {
         *self.speculation.lock()
@@ -157,12 +151,6 @@ impl DistributedGlobalContext {
         self.shuffle_reservoir_metrics
             .coalesce_retries_total
             .fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Defers remote shuffle job cleanup when immediate deletion fails (for example on S3 `503`).
-    pub fn defer_shuffle_cleanup(&self, store: Arc<dyn goose_vector::ShuffleStore>, job_id: u64) {
-        let host = goose_exec::pool::try_active_driver_host();
-        self.defer_shuffle_cleanup_inner(host.as_deref(), store, job_id);
     }
 
     /// Defers remote shuffle job cleanup using `host`'s monotonic clock.
@@ -213,6 +201,7 @@ impl DistributedGlobalContext {
 
     /// Idempotently retries all deferred remote shuffle job cleanups immediately (ignoring
     /// exponential backoff), used on graceful shutdown and in deterministic tests.
+    #[cfg(feature = "test-utils")]
     pub fn reconcile_shuffle_cleanup(&self) -> usize {
         self.reconcile_shuffle_cleanup_with_current(false)
     }
@@ -223,19 +212,13 @@ impl DistributedGlobalContext {
         self.reconcile_shuffle_cleanup_inner(Some(host), false)
     }
 
-    /// Idempotently retries deferred remote shuffle job cleanups whose exponential backoff has
-    /// elapsed, dropping entries that exceed retry/TTL bounds. Single-flight guarded so
-    /// concurrent ticks never pile up.
-    pub fn reconcile_shuffle_cleanup_due(&self) -> usize {
-        self.reconcile_shuffle_cleanup_with_current(true)
-    }
-
     /// Idempotently retries due deferred remote shuffle job cleanups using `host`'s monotonic
     /// clock.
     pub fn reconcile_shuffle_cleanup_due_for_host(&self, host: &GlobalContext) -> usize {
         self.reconcile_shuffle_cleanup_inner(Some(host), true)
     }
 
+    #[cfg(feature = "test-utils")]
     fn reconcile_shuffle_cleanup_with_current(&self, respect_backoff: bool) -> usize {
         let host = goose_exec::pool::try_active_driver_host();
         self.reconcile_shuffle_cleanup_inner(host.as_deref(), respect_backoff)

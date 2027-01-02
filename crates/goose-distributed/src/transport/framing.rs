@@ -256,7 +256,7 @@ impl TimeoutCache {
         Ok(())
     }
 
-    /// Like [`Self::read_exact_before`] for a transfer body that is being sent: besides the
+    /// Like `Self::read_exact_before` for a transfer body that is being sent: besides the
     /// overall `deadline`, each wait for the next byte gets at most `idle`, so a peer that
     /// stops sending fails the read long before the transfer budget runs out.
     pub fn read_exact_progressing(

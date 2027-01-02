@@ -155,11 +155,6 @@ impl PendingCall {
         }
     }
 
-    pub fn push(&self, payload: Vec<u8>) {
-        let len = payload.len();
-        self.push_with(len, move || payload);
-    }
-
     /// Reserves receive-pool budget from `payload.len()` before allocating a heap copy
     /// or enqueuing it on this call.
     pub fn push_slice(&self, payload: &[u8]) {
@@ -305,14 +300,6 @@ impl TunnelSession {
         })
     }
 
-    /// Delivers a reply or streaming frame sent by the worker for `call_id`.
-    pub fn deliver_reply(&self, call_id: u64, payload: Vec<u8>) {
-        let target = self.state.lock().pending.get(&call_id).cloned();
-        if let Some(call) = target {
-            call.push(payload);
-        }
-    }
-
     /// Delivers a reply or streaming frame from a borrowed buffer, admitting memory budget
     /// against the pending call's receive pool before allocating or enqueueing a copy.
     pub fn deliver_reply_slice(&self, call_id: u64, payload: &[u8]) {
@@ -433,6 +420,7 @@ impl TunnelSession {
 }
 
 /// Registers a coordinator-side worker control tunnel in the active host's RPC pool.
+#[cfg(feature = "test-utils")]
 pub fn register_worker_tunnel(addr: String, session: Arc<TunnelSession>) {
     let host = goose_exec::pool::try_active_driver_host()
         .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build());
@@ -452,6 +440,7 @@ pub fn register_worker_tunnel_in(
 
 /// Unregisters a coordinator-side worker control tunnel if the registered session matches
 /// `session`.
+#[cfg(feature = "test-utils")]
 pub fn unregister_worker_tunnel(addr: &str, session: &Arc<TunnelSession>) {
     let host = goose_exec::pool::try_active_driver_host()
         .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build());
@@ -468,18 +457,6 @@ pub fn unregister_worker_tunnel_in(
     crate::DistributedGlobalContext::of(host)
         .rpc_pool()
         .unregister_tunnel(addr, session);
-}
-
-/// Dispatches an inbound worker-initiated RPC (such as `ChargeScanBytes`) arriving on the
-/// coordinator side of a worker control tunnel.
-pub fn dispatch_coordinator_tunnel_request(
-    expected_worker_addr: &str,
-    call_id: u64,
-    payload: &[u8],
-) -> Vec<u8> {
-    let host = goose_exec::pool::try_active_driver_host()
-        .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build());
-    dispatch_coordinator_tunnel_request_in(&host, expected_worker_addr, call_id, payload)
 }
 
 /// Dispatches an inbound worker-initiated RPC using `host`'s RPC pool.

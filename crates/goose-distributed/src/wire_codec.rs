@@ -410,7 +410,7 @@ impl WireChunkCompression for Lz4WireChunkCompression {
 }
 
 /// Finalizes a [`RowVectorChunkEncoder`], applying outer LZ4 compression via
-/// [`Lz4WireChunkCompression`] when `compress` is `true` and beneficial.
+/// `Lz4WireChunkCompression` when `compress` is `true` and beneficial.
 #[inline]
 pub fn finish_wire_chunk(encoder: RowVectorChunkEncoder, compress: bool) -> Vec<u8> {
     encoder.finish_with_compression(compress.then_some(&Lz4WireChunkCompression))
@@ -425,7 +425,8 @@ pub fn decode_wire_chunk(data: &[u8]) -> exn::Result<Vec<RowVector>, VectorError
     )
 }
 
-/// Encodes `batches` into a compressed wire `RowVector` chunk using [`Lz4WireChunkCompression`].
+/// Encodes `batches` into a compressed wire `RowVector` chunk using `Lz4WireChunkCompression`.
+#[cfg(feature = "test-utils")]
 pub fn try_encode_wire_chunk_compressed(
     batches: &[RowVector],
 ) -> exn::Result<Vec<u8>, VectorError> {
@@ -437,6 +438,7 @@ pub fn try_encode_wire_chunk_compressed(
 }
 
 /// Encodes `batches` into a compressed wire `RowVector` chunk, panicking on invalid dimensions.
+#[cfg(feature = "test-utils")]
 pub fn encode_wire_chunk_compressed(batches: &[RowVector]) -> Vec<u8> {
     try_encode_wire_chunk_compressed(batches).expect("validated wire chunk dimensions")
 }

@@ -24,7 +24,7 @@
 //! - Oversized exact rings are converted to a bounded Bloom filter (or exact MinMax + 64-bit
 //!   residue mask if the resulting Bloom exceeds 50% bit density).
 //! - Payloads at or above [`RF_COMPRESS_MIN_BYTES`] are compressed via
-//!   `crate::Lz4WireChunkCompression` whenever compression shrinks the wire image.
+//!   `crate::wire_codec::Lz4WireChunkCompression` whenever compression shrinks the wire image.
 //! - Decode pre-charges `MemoryReservation` before allocating word buffers.
 
 use std::borrow::Cow;
@@ -36,10 +36,10 @@ use goose_ir::ScalarValue;
 use goose_vector::WireChunkCompression;
 
 use crate::DistributedError;
-use crate::Lz4WireChunkCompression;
 use crate::protocol::buf::BufReader;
 use crate::protocol::buf::BufWriter;
 use crate::protocol::key_range::KeyRange;
+use crate::wire_codec::Lz4WireChunkCompression;
 
 /// Protocol per-key wire byte ceiling for cross-node runtime filters (`KeyRange::MAX_WORDS * 8`).
 pub const MAX_RF_WIRE_BYTES: usize = KeyRange::MAX_WORDS * 8;

@@ -645,8 +645,9 @@ impl DriverShuffleWriter<'_> {
                 self.col_selector.prepare_hints(&piece, &mut self.col_hints);
             }
             let accepted = if use_col_enc {
-                let codec =
-                    Some(&crate::FormatWireColumnCodec as &dyn goose_vector::WireColumnCodec);
+                let codec = Some(
+                    &crate::wire_codec::FormatWireColumnCodec as &dyn goose_vector::WireColumnCodec,
+                );
                 if let Some(budget) = s.decode_budget {
                     if take == 1 && chunk.rows == 0 {
                         chunk
@@ -745,7 +746,7 @@ impl DriverShuffleWriter<'_> {
         let raw_bytes = encoder.encoded_bytes();
         let peer = s.encoding.get(bucket);
         let started = peer.and_then(|_| shuffle::cpu_now());
-        let bytes = crate::finish_wire_chunk(encoder, compress);
+        let bytes = crate::wire_codec::finish_wire_chunk(encoder, compress);
         if let Some(peer) = peer {
             shuffle::record(
                 peer,

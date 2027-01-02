@@ -652,12 +652,13 @@ fn exchange_payload_typed(
 }
 
 /// A fresh, idempotent health check independent of any stale pooled socket.
+#[cfg(feature = "test-utils")]
 pub fn probe_worker(addr: &str) -> exn::Result<(), DistributedError> {
     probe_worker_with_auth(addr, None)
 }
 
 /// A fresh, idempotent health check using optional cluster RPC authentication.
-pub fn probe_worker_with_auth(
+pub(crate) fn probe_worker_with_auth(
     addr: &str,
     auth: Option<&RpcAuthToken>,
 ) -> exn::Result<(), DistributedError> {
@@ -847,6 +848,7 @@ pub fn remaining_before(
     Ok(left)
 }
 
+#[cfg(feature = "test-utils")]
 pub fn send_rpc(addr: &str, msg: &WireMessage) -> exn::Result<WireMessage, DistributedError> {
     send_rpc_with_auth(addr, msg, None)
 }
