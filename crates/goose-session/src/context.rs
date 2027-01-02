@@ -15,7 +15,10 @@
 mod ddl;
 mod dml;
 mod execution;
+#[cfg(feature = "test-utils")]
 pub mod filter_sample;
+#[cfg(not(feature = "test-utils"))]
+pub(crate) mod filter_sample;
 mod information_schema;
 mod metadata;
 pub mod optimize;
@@ -49,9 +52,7 @@ use goose_lakehouse::SinkCommitSummary;
 use goose_optimizer::Optimizer;
 use goose_sql::SinkTableTarget;
 use goose_vector::RowVector;
-pub use information_schema::BuiltinMetadataSchema;
 pub(crate) use information_schema::builtin_metadata_readonly_error;
-pub use information_schema::builtin_metadata_schema;
 pub use information_schema::is_builtin_metadata_table;
 pub(crate) use information_schema::is_information_schema_table;
 #[cfg(feature = "test-utils")]

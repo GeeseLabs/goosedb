@@ -471,7 +471,7 @@ pub fn execute_optimize_target_with_cancel(
     clippy::too_many_arguments,
     reason = "explicit host context and RPC auth thread alongside existing optimize execution inputs"
 )]
-pub fn execute_optimize_target_with_cancel_for_host(
+pub(crate) fn execute_optimize_target_with_cancel_for_host(
     global: &goose_ir::GlobalContext,
     target: &OptimizeLocation,
     options: &OptimizeOptions,

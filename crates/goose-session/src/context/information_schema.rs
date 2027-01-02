@@ -38,14 +38,14 @@ use crate::context::runtime::rows_batch;
 
 /// Built-in read-only metadata namespaces (`information_schema`, `system`, and `pg_catalog`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BuiltinMetadataSchema {
+enum BuiltinMetadataSchema {
     InformationSchema,
     System,
     PgCatalog,
 }
 
 impl BuiltinMetadataSchema {
-    pub const fn readonly_error(self) -> &'static str {
+    const fn readonly_error(self) -> &'static str {
         match self {
             Self::InformationSchema => "The information_schema is read-only",
             Self::System => "The system catalog is read-only",
@@ -59,7 +59,7 @@ impl BuiltinMetadataSchema {
 /// Reserving 2-part `information_schema.<view>`, `system.<view>`, and `pg_catalog.<view>` names
 /// prevents any user mount aliased with those names from shadowing built-in metadata views while
 /// still allowing 3-part `<mount>.<namespace>.<table>` references against such a mount.
-pub fn builtin_metadata_schema(name: &str) -> Option<BuiltinMetadataSchema> {
+fn builtin_metadata_schema(name: &str) -> Option<BuiltinMetadataSchema> {
     let rel = goose_ir::RelationRef::parse(name)?;
     let [schema, table] = rel.parts() else {
         return None;

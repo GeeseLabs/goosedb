@@ -16,8 +16,8 @@
 //! surfaces.
 
 pub mod context;
-pub mod error;
-pub mod stream;
+pub(crate) mod error;
+pub(crate) mod stream;
 
 pub use context::CatalogMetadata;
 pub use context::QueryExecution;
