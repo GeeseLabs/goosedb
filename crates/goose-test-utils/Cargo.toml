@@ -62,7 +62,9 @@ goose-vector = { workspace = true }
 stacksafe = { workspace = true }
 
 [dev-dependencies]
+asyncband = { workspace = true }
 fastant = { workspace = true }
+goose-control = { workspace = true, features = ["test-utils"] }
 goose-ir = { workspace = true, features = ["test-utils"] }
 goose-optimizer = { workspace = true }
 goose-sample = { workspace = true }
@@ -71,3 +73,4 @@ insta = { workspace = true }
 parking_lot = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true }

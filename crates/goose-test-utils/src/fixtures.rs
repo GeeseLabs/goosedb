@@ -93,6 +93,90 @@ impl<'a> SessionQuery<'a> {
     }
 }
 
+pub fn new_test_session(memory_limit_bytes: usize) -> SessionContext {
+    let host = goose_ir::GlobalContext::isolated().build();
+    let config = ExecutionConfig::for_host(&host).with_memory_limit_bytes(Some(memory_limit_bytes));
+    SessionContext::with_config_for_host(config, host)
+}
+
+pub fn row_policy(ordered: bool) -> ResultPolicy {
+    if ordered {
+        ResultPolicy::ordered()
+    } else {
+        ResultPolicy::unordered()
+    }
+}
+
+pub fn output_to_rows(
+    output: SqlOutput,
+) -> exn::Result<Vec<Vec<ScalarValue>>, crate::TestUtilError> {
+    match output {
+        SqlOutput::Rows {
+            batches, schema, ..
+        } => concat_batches_to_rows(Arc::new(schema), &batches)
+            .map_err(crate::TestUtilError::from_vector),
+        SqlOutput::Explain(text) => exn::bail!(crate::TestUtilError::internal(format!(
+            "Expected row output, got EXPLAIN:\n{text}"
+        ))),
+    }
+}
+
+pub fn exec_query_rows(
+    ctx: &SessionContext,
+    sql: &str,
+) -> exn::Result<Vec<Vec<ScalarValue>>, crate::TestUtilError> {
+    Ok(query_rows(ctx, sql)?.rows)
+}
+
+/// Executes a bound logical plan directly through `PhysicalPlanner` without running the
+/// logical optimizer.
+pub fn exec_unoptimized_rows(
+    ctx: &SessionContext,
+    sql: &str,
+) -> exn::Result<Vec<Vec<ScalarValue>>, crate::TestUtilError> {
+    let statement = ctx
+        .query_logical_plan(sql)
+        .map_err(crate::TestUtilError::from_dataframe)?;
+    let catalog = ctx
+        .catalog_for_plan_tables(&statement.referenced_tables(), false)
+        .map_err(crate::TestUtilError::from_dataframe)?;
+    let physical = goose_exec::PhysicalPlanner::new_with_stats(ctx.config(), &catalog, Some(ctx))
+        .plan(&statement)
+        .map_err(|e| {
+            let code = e.code;
+            let message = e.message.clone();
+            e.raise(crate::TestUtilError::new(code, message))
+        })?;
+    let schema = statement.schema();
+    let (batches, _) = ctx
+        .execute_physical(StatementPlan::standalone(&physical))
+        .map_err(crate::TestUtilError::from_dataframe)?;
+    concat_batches_to_rows(Arc::new(schema), &batches).map_err(crate::TestUtilError::from_vector)
+}
+
+/// Deterministic 64-bit FNV-1a checksum over lossless canonical row text.
+pub fn compute_result_checksum(rows: &[Vec<ScalarValue>], ordered: bool) -> u64 {
+    let formatted = if ordered {
+        format_rows(rows.to_vec())
+    } else {
+        normalize_rows(rows.to_vec())
+    };
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for row in &formatted {
+        for cell in row {
+            for &byte in cell.as_bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            hash ^= 0x1f;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0x1e;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 pub fn collect_formatted(ctx: &SessionContext, sql: &str) -> Vec<Vec<String>> {
     let rows = collect_rows(ctx, sql);
     if rows.order == RowOrder::Ordered {
