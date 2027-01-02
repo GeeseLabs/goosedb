@@ -126,28 +126,29 @@ pub mod sink {
 }
 
 pub mod stage_scan {
-    pub use crate::stage_scan::CUSTOM_STAGE_SCAN;
+    pub use goose_io::stage_scan::CUSTOM_STAGE_SCAN;
+    pub use goose_io::stage_scan::IoStageScanPayload;
+    pub use goose_io::stage_scan::ParquetStageFile;
+    pub use goose_io::stage_scan::ParquetStageScan;
+    pub use goose_io::stage_scan::STAGE_HEADER_LEN;
+    pub use goose_io::stage_scan::TextStageFile;
+    pub use goose_io::stage_scan::TextStageScan;
+    pub use goose_io::stage_scan::WireField;
+    pub use goose_io::stage_scan::WireScalar;
+    pub use goose_io::stage_scan::WireSchema;
+    pub use goose_io::stage_scan::WireTextFormat;
+    pub use goose_io::stage_scan::custom;
+    pub use goose_io::stage_scan::decode_io_stage_scan;
+    pub use goose_io::stage_scan::encode_custom_stage_source;
+    pub use goose_io::stage_scan::encode_custom_stage_source_with_options;
+    pub use goose_io::stage_scan::encode_io_stage_scan;
+
     pub use crate::stage_scan::IcebergStageDataEntry;
     pub use crate::stage_scan::IcebergStageScan;
-    pub use crate::stage_scan::IoStageScanPayload;
-    pub use crate::stage_scan::ParquetStageFile;
-    pub use crate::stage_scan::ParquetStageScan;
-    pub use crate::stage_scan::STAGE_HEADER_LEN;
-    pub use crate::stage_scan::TextStageFile;
-    pub use crate::stage_scan::TextStageScan;
     pub use crate::stage_scan::WireDataFileEntry;
-    pub use crate::stage_scan::WireField;
-    pub use crate::stage_scan::WireScalar;
-    pub use crate::stage_scan::WireSchema;
-    pub use crate::stage_scan::WireTextFormat;
     pub use crate::stage_scan::WireTrackedFile;
-    pub use crate::stage_scan::custom;
     pub use crate::stage_scan::decode_iceberg_stage_scan;
-    pub use crate::stage_scan::decode_io_stage_scan;
     pub use crate::stage_scan::decode_stage_source;
-    pub use crate::stage_scan::encode_custom_stage_source;
-    pub use crate::stage_scan::encode_custom_stage_source_with_options;
-    pub use crate::stage_scan::encode_io_stage_scan;
 }
 
 pub mod iceberg_evolution {

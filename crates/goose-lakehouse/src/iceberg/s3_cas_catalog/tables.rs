@@ -29,7 +29,6 @@ use goose_ir::plan::IcebergCatalogWrite;
 
 use crate::IoError;
 use crate::OpenDalObjectStore;
-use crate::StorageLocation;
 use crate::iceberg::metadata::discover_local_metadata;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
 use crate::iceberg::metadata::path_to_file_uri;
@@ -41,6 +40,7 @@ use crate::iceberg::s3_cas_catalog::commit::check_metadata_location;
 use crate::iceberg::s3_cas_catalog::is_table_not_found;
 use crate::iceberg::s3_cas_catalog::local;
 use crate::iceberg::s3_cas_catalog::map_cas_error;
+use crate::location::StorageLocation;
 use crate::object_store::run_io_for_host;
 
 impl S3CasCatalogAdapter {

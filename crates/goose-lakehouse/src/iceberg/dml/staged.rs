@@ -33,7 +33,6 @@ use crate::adaptive_encoder::AdaptiveParquetWriter;
 use crate::adaptive_encoder::ParquetMemory;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
-use crate::iceberg::catalog::CatalogTableTarget;
 use crate::iceberg::compact::CompactBackend;
 use crate::iceberg::compact::FileRefKey;
 use crate::iceberg::compact::ManifestWriteGuard;
@@ -160,20 +159,6 @@ impl DmlStagingMetadata {
         } else {
             CompactBackend::from_location(location, credentials)?
         };
-        let loaded = backend.load_for_write("No Iceberg table found", write_origin)?;
-        Self::from_metadata(&loaded.metadata)
-    }
-
-    /// Loads staging metadata from a catalog-managed Iceberg table while enforcing location
-    /// policy and table write ownership.
-    pub fn load_catalog(
-        location: &str,
-        target: impl Into<CatalogTableTarget>,
-        credentials: &StorageCredentials,
-        write_origin: &WriteOriginWire,
-    ) -> exn::Result<Self, IoError> {
-        check_dml_location_write_policy(location, credentials)?;
-        let backend = CompactBackend::from_catalog(location, target.into(), credentials)?;
         let loaded = backend.load_for_write("No Iceberg table found", write_origin)?;
         Self::from_metadata(&loaded.metadata)
     }
@@ -373,6 +358,7 @@ fn check_batch_nullability(schema: &Schema, batch: &RowVector) -> exn::Result<()
 /// directory co-located with `target_location`, ready for
 /// [`crate::iceberg::IcebergDmlRequest::added_files`]. Enforces Iceberg field IDs, `NOT NULL`
 /// constraints, and default partition-spec partitioning, with RAII cleanup on drop.
+#[cfg(feature = "test-utils")]
 pub fn stage_dml_batches_to_parquet(
     meta: &DmlStagingMetadata,
     batches: &[RowVector],
@@ -387,6 +373,7 @@ pub fn stage_dml_batches_to_parquet(
 /// v3 tables, preserves each updated row's `_row_id` (and allows `NULL` for newly inserted
 /// `MERGE` rows) while omitting `_last_updated_sequence_number` so readers inherit the new
 /// commit's sequence number. For Iceberg v2 tables, strips the trailing lineage column.
+#[cfg(feature = "test-utils")]
 pub fn stage_dml_batches_with_row_ids(
     meta: &DmlStagingMetadata,
     batches: &[RowVector],
@@ -396,6 +383,7 @@ pub fn stage_dml_batches_with_row_ids(
     stage_dml_batches_inner(meta, batches, true, target_location, credentials)
 }
 
+#[cfg(feature = "test-utils")]
 fn stage_dml_batches_inner(
     meta: &DmlStagingMetadata,
     batches: &[RowVector],

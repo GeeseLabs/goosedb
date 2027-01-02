@@ -38,10 +38,11 @@ use self::occ_rebase::validate_dml_rebase_chain;
 use self::occ_rebase::validate_dml_rebase_disjointness;
 pub use self::staged::DmlStagingMetadata;
 pub use self::staged::StagedDmlFiles;
-pub use self::staged::StagedDmlGuard;
 use self::staged::StagedIngestCtx;
 use self::staged::ingest_staged_file;
+#[cfg(feature = "test-utils")]
 pub use self::staged::stage_dml_batches_to_parquet;
+#[cfg(feature = "test-utils")]
 pub use self::staged::stage_dml_batches_with_row_ids;
 use crate::IoError;
 use crate::child_uri;
@@ -381,6 +382,7 @@ impl IcebergDmlReport {
 
 /// Atomically commits row-level deletes and optional staged data files to a local or remote
 /// Iceberg table.
+#[cfg(feature = "test-utils")]
 pub fn commit_iceberg_dml_location(
     location: &str,
     request: IcebergDmlRequest,
@@ -432,24 +434,6 @@ fn commit(
     let canonical = crate::canonicalize_remote_uri(location)?;
     let backend = CompactBackend::from_location_in(Arc::clone(&io), &canonical, credentials)?;
     commit_with_backend(&io, &backend, request, credentials, positions, execution)
-}
-
-/// Atomically commits row-level deletes and optional staged data files to a catalog-managed
-/// Iceberg table.
-pub fn commit_iceberg_dml_catalog(
-    location: &str,
-    target: impl Into<CatalogTableTarget>,
-    request: IcebergDmlRequest,
-    credentials: &StorageCredentials,
-) -> exn::Result<IcebergDmlReport, IoError> {
-    commit(
-        location,
-        Some(target.into()),
-        request,
-        credentials,
-        DmlPositions::default(),
-        Execution::default(),
-    )
 }
 
 #[derive(Debug)]

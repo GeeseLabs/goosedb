@@ -25,6 +25,7 @@ use goose_ir::runtime::RuntimeLimits;
 use goose_ir::runtime::Slot;
 
 use crate::FormatRegistry;
+#[cfg(feature = "test-utils")]
 use crate::storage_provider::IoStorageProvider;
 
 /// Process-scoped lakehouse services shared across database instances derived from one host.
@@ -55,6 +56,7 @@ pub struct LakehouseGlobalContext {
     pub(crate) layouts: crate::sink::memory::IcebergWriteLayouts,
     pub(crate) delegation_cache: crate::delegation::GrantCache,
     format_registry: Arc<FormatRegistry>,
+    #[cfg(feature = "test-utils")]
     pub(crate) shared_provider: Arc<IoStorageProvider>,
 }
 
@@ -67,6 +69,7 @@ impl LakehouseGlobalContext {
             layouts: Default::default(),
             delegation_cache: Default::default(),
             format_registry: Arc::default(),
+            #[cfg(feature = "test-utils")]
             shared_provider: Arc::new(IoStorageProvider::default()),
         }
     }

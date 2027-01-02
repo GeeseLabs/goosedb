@@ -24,7 +24,6 @@ use goose_ir::CommitPrecondition;
 use goose_ir::Schema;
 use goose_ir::SinkOptions;
 
-use crate::CommitOutcome;
 use crate::IoError;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
@@ -73,6 +72,7 @@ use crate::opendal_store::redact_uri;
 use crate::sink::SinkWriteMode;
 use crate::sink::lock::new_run_id_for_host;
 use crate::sink::lock_sink_target;
+use crate::sink::outcome::CommitOutcome;
 
 /// Maximum optimistic CAS retry attempts for concurrent remote Iceberg `Append` commits.
 const MAX_REMOTE_CAS_ATTEMPTS: usize = 3;

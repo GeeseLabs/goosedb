@@ -369,10 +369,12 @@ pub(crate) fn apply_iceberg_types_to_arrow_schema(
 
 /// Extension trait for configuring Iceberg logical types on [`crate::AdaptiveParquetWriter`] and
 /// [`crate::StreamingParquetWriter`].
+#[cfg(feature = "test-utils")]
 pub trait ParquetWriterIcebergExt {
     fn set_iceberg_types(&mut self, columns: &[IcebergField]) -> exn::Result<(), IoError>;
 }
 
+#[cfg(feature = "test-utils")]
 impl ParquetWriterIcebergExt for crate::AdaptiveParquetWriter {
     fn set_iceberg_types(&mut self, columns: &[IcebergField]) -> exn::Result<(), IoError> {
         self.transform_arrow_schema(|plan, schema| {
@@ -381,6 +383,7 @@ impl ParquetWriterIcebergExt for crate::AdaptiveParquetWriter {
     }
 }
 
+#[cfg(feature = "test-utils")]
 impl ParquetWriterIcebergExt for crate::StreamingParquetWriter {
     fn set_iceberg_types(&mut self, columns: &[IcebergField]) -> exn::Result<(), IoError> {
         self.transform_arrow_schema(|plan, schema| {

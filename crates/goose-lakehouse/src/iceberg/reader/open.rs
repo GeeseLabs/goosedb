@@ -268,15 +268,6 @@ impl IcebergTableSource {
         Ok(table)
     }
 
-    pub fn open_metadata_file_at(
-        name: impl Into<String>,
-        meta_path: impl AsRef<Path>,
-        selector: IcebergSnapshotSelector,
-    ) -> exn::Result<Self, IoError> {
-        let (host, io) = crate::object_store::default_host_and_io();
-        Self::open_metadata_file_at_for_host(host, io, name, meta_path, selector)
-    }
-
     pub fn open_metadata_file_at_for_host(
         host: Arc<goose_ir::GlobalContext>,
         io: Arc<crate::IoGlobalContext>,
@@ -477,27 +468,6 @@ impl IcebergTableSource {
         let selector = snapshot_id
             .map(IcebergSnapshotSelector::SnapshotId)
             .unwrap_or(IcebergSnapshotSelector::Current);
-        Self::open_with_store_at_for_host(
-            host,
-            io,
-            name,
-            metadata_location,
-            selector,
-            store,
-            credentials,
-        )
-    }
-
-    /// Opens an Apache Iceberg table backed by an explicit [`ObjectStore`] at the requested
-    /// [`IcebergSnapshotSelector`].
-    pub fn open_with_store_at(
-        name: impl Into<String>,
-        metadata_location: &str,
-        selector: IcebergSnapshotSelector,
-        store: Arc<dyn ObjectStore>,
-        credentials: crate::credentials::StorageCredentials,
-    ) -> exn::Result<Self, IoError> {
-        let (host, io) = crate::object_store::default_host_and_io();
         Self::open_with_store_at_for_host(
             host,
             io,

@@ -93,13 +93,6 @@ impl WorkspaceLimits {
 }
 
 impl AuthSpec {
-    pub fn contains_literal(&self) -> bool {
-        self.secrets()
-            .into_iter()
-            .flatten()
-            .any(|s| matches!(s, SecretValue::Literal(_)))
-    }
-
     fn is_aws(&self) -> bool {
         matches!(
             self,

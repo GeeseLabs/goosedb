@@ -24,10 +24,8 @@ use goose_ir::WriteOriginWire;
 use goose_ir::plan::IcebergCatalogKind;
 use goose_ir::plan::IcebergCatalogWrite;
 
-use crate::CommitOutcome;
 use crate::IoError;
 use crate::OpenDalObjectStore;
-use crate::StorageLocation;
 use crate::credentials::StorageCredentials;
 use crate::iceberg::catalog::CatalogRebasePolicy;
 use crate::iceberg::metadata::IcebergTableMetadata;
@@ -38,6 +36,8 @@ use crate::iceberg::s3_cas_catalog::map_cas_error;
 use crate::iceberg::writer::prepare::advanced_by_pure_replace;
 use crate::iceberg::writer::prepare::find_idempotent_snapshot;
 use crate::iceberg::writer::prepare::is_pure_replace_chain;
+use crate::location::StorageLocation;
+use crate::sink::outcome::CommitOutcome;
 
 pub(crate) struct S3CasCommit {
     catalog: S3CasCatalogAdapter,

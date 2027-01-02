@@ -14,7 +14,6 @@
 
 //! Thin compatibility re-exports of [`crate::governance`] for internal Iceberg modules.
 
-pub use crate::governance::WriteOriginDef;
 pub(crate) use crate::governance::catalog_error;
 pub use crate::governance::check_table_write;
 pub(crate) use crate::governance::table_label;

@@ -61,9 +61,9 @@ pub use views_and_registration::GenericTableRegistration;
 
 use crate::IoError;
 use crate::OpenDalObjectStore;
-use crate::StorageLocation;
 use crate::credentials::StorageCredentials;
 use crate::iceberg::metadata::IcebergTableMetadata;
+use crate::location::StorageLocation;
 use crate::object_store::run_io_for_host;
 
 /// Identifies a table inside an `iceberg` catalog for maintenance commits.

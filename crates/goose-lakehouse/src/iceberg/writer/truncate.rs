@@ -20,7 +20,6 @@ use std::sync::Arc;
 use goose_ir::ErrorCode;
 use goose_ir::SinkOptions;
 
-use crate::CommitOutcome;
 use crate::IoError;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
@@ -57,6 +56,7 @@ use crate::sink::ensure_directories;
 use crate::sink::lock::new_run_id_for_host;
 use crate::sink::lock_sink_target;
 use crate::sink::new_run_id;
+use crate::sink::outcome::CommitOutcome;
 
 impl IcebergTableWriter {
     /// Commits an O(1) metadata-only empty overwrite snapshot against an existing Iceberg table,

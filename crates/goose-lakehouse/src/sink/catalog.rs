@@ -29,12 +29,11 @@ use goose_ir::Schema;
 
 use crate::IoError;
 use crate::OpenDalObjectStore;
-use crate::StorageLocation;
 use crate::iceberg::s3_cas_catalog::LoadedGenericTable;
 use crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
 use crate::is_remote_uri;
 use crate::location::DatasetInventory;
-use crate::sink::CommitOutcome;
+use crate::location::StorageLocation;
 use crate::sink::DriverSinkOutcome;
 use crate::sink::SinkCommitSummary;
 use crate::sink::SinkConfig;
@@ -42,6 +41,7 @@ use crate::sink::SinkWriteMode;
 use crate::sink::dataset::PublishRules;
 use crate::sink::lock;
 use crate::sink::lock::lock_sink_target;
+use crate::sink::outcome::CommitOutcome;
 
 pub(crate) struct GenericCatalogSink<'a> {
     pub(crate) host: &'a Arc<goose_ir::GlobalContext>,
@@ -396,7 +396,7 @@ impl GenericCatalogSink<'_> {
         let mut declared = None;
         if cas.is_dml_write {
             let current = self.check_current_location()?;
-            declared = crate::generic_pointer_declared_schema(&current.pointer)?;
+            declared = crate::open::generic_pointer_declared_schema(&current.pointer)?;
         }
         // Files that are already there may belong to a table another writer is creating at the
         // same location, so they stay until this writer owns the name.

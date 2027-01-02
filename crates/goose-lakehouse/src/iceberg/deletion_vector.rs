@@ -71,6 +71,7 @@ pub fn write_puffin_deletion_vectors(
 
 /// Reads an Iceberg v3 `deletion-vector-v1` blob from a local Puffin file at the given byte range
 /// into a compact 64-bit Roaring bitmap ([`RoaringTreemap`]).
+#[cfg(feature = "test-utils")]
 pub fn read_puffin_deletion_vector(
     path: &Path,
     content_offset: i64,
@@ -202,6 +203,7 @@ pub(crate) async fn fetch_puffin_dv_blob_async(
 
 /// Reads an Iceberg v3 `deletion-vector-v1` blob from an [`ObjectStore`] (routing through
 /// `CacheHint::HotMetadata` for `cache2` L1 caching) into a compact [`RoaringTreemap`].
+#[cfg(feature = "test-utils")]
 pub fn read_puffin_deletion_vector_from_store(
     store: &Arc<dyn ObjectStore>,
     key: &str,
@@ -254,16 +256,19 @@ pub(crate) fn validate_puffin_tail(
 /// Encodes sorted, deduplicated 64-bit row positions into the Apache Iceberg v3
 /// `deletion-vector-v1` binary payload: `[be32 len][magic 0xD1D33964][Roaring64 portable][be32
 /// crc32]`.
+#[cfg(feature = "test-utils")]
 pub fn encode_deletion_vector_v1(sorted_positions: &[u64]) -> exn::Result<Vec<u8>, IoError> {
     puffin::encode_vector_positions(sorted_positions)
         .map_err(|e| exn::Exn::new(IoError::data_corruption(e.to_string())))
 }
 
 /// Decodes an Apache Iceberg v3 `deletion-vector-v1` binary blob into a compact [`RoaringTreemap`].
+#[cfg(feature = "test-utils")]
 pub fn decode_deletion_vector_v1(blob: &[u8]) -> exn::Result<RoaringTreemap, IoError> {
     Ok(decode_puffin_dv_blob(blob, &ReadBudget::current_with_memory(None))?.0)
 }
 
+#[cfg(feature = "test-utils")]
 pub fn decode_deletion_vector_v1_for_host(
     blob: &[u8],
     host: &goose_ir::GlobalContext,

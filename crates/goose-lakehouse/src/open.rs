@@ -17,9 +17,10 @@
 use std::sync::Arc;
 
 use goose_io::AvroTableSource;
+#[cfg(feature = "test-utils")]
 use goose_io::CachedObjectReader;
 use goose_io::IoError;
-use goose_io::IoGlobalContext;
+#[cfg(feature = "test-utils")]
 use goose_io::LocationPolicy;
 use goose_io::OpenDalObjectStore;
 use goose_io::TableSource;
@@ -49,10 +50,12 @@ use crate::LakehouseGlobalContext;
 use crate::format_spi;
 use crate::goose_db;
 use crate::iceberg;
+#[cfg(feature = "test-utils")]
 use crate::secrets::SecretRegistry;
 
 /// Resolves scoped object credentials from `secrets` while retaining the caller's path and
 /// endpoint policies, then opens a [`CachedObjectReader`].
+#[cfg(feature = "test-utils")]
 pub fn open_cached_reader_with_secrets(
     location: impl Into<Arc<str>>,
     secrets: &SecretRegistry,
@@ -67,24 +70,6 @@ pub fn open_cached_reader_with_secrets(
         .unwrap_or_default()
         .with_location_policy(policy.clone());
     CachedObjectReader::open(location, credentials)
-}
-
-/// Like [`open_cached_reader_with_secrets`], bound to an explicit [`IoGlobalContext`].
-pub fn open_cached_reader_with_secrets_in(
-    io: Arc<IoGlobalContext>,
-    location: impl Into<Arc<str>>,
-    secrets: &SecretRegistry,
-    policy: &LocationPolicy,
-    restricted: bool,
-) -> exn::Result<CachedObjectReader, IoError> {
-    let location = location.into();
-    let credentials = secrets
-        .for_object_location(&location, restricted)
-        .map(|secret| secret.storage_credentials(&location))
-        .transpose()?
-        .unwrap_or_default()
-        .with_location_policy(policy.clone());
-    CachedObjectReader::open_in(io, location, credentials)
 }
 
 /// Recognizes path and URI syntax, including extensions registered by this session.

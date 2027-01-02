@@ -25,10 +25,6 @@ impl RoaringDeleteMask {
     pub fn from_arc(bitmap: Arc<RoaringTreemap>) -> Arc<dyn goose_io::RowDeleteMask> {
         Arc::new(Self(bitmap))
     }
-
-    pub fn new(bitmap: RoaringTreemap) -> Self {
-        Self(Arc::new(bitmap))
-    }
 }
 
 impl goose_io::RowDeleteMask for RoaringDeleteMask {

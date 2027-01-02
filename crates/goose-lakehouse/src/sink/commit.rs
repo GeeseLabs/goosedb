@@ -113,7 +113,7 @@ pub fn prepare_remote_sink_in(
             // The write goes to a new directory. Only catalog-owned current files will be removed.
             catalog.check_no_local_symlinks(&next)?;
             if let Some(current) = catalog.load_generic_table(&cas.namespace, &cas.name)? {
-                let location = crate::StorageLocation::parse(&current.pointer.location)?;
+                let location = crate::location::StorageLocation::parse(&current.pointer.location)?;
                 if crate::iceberg::s3_cas_catalog::pointer_has_managed_location(
                     &current.pointer.properties,
                 ) && catalog::catalog_owned_location(cas, location.as_str()).is_some()
