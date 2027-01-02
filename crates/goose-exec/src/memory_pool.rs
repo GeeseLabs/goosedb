@@ -171,13 +171,6 @@ impl MemoryPool {
         Self::with_container(limit_bytes, Some(host), container)
     }
 
-    pub fn worker_root(limit_bytes: usize) -> Arc<Self> {
-        let host = Self::resolve_host(None)
-            .unwrap_or_else(|| goose_ir::GlobalContext::builder_from_host().build());
-        let container = goose_vector::ContainerMemory::for_worker_for_host(&host, limit_bytes);
-        Self::with_container(limit_bytes, None, container)
-    }
-
     fn with_container(
         limit_bytes: usize,
         host: Option<Arc<goose_ir::GlobalContext>>,

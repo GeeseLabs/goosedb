@@ -361,16 +361,6 @@ impl PhysicalPlan {
         self.for_each_child(|child| child.visit(visit));
     }
 
-    pub fn scan_count(&self) -> usize {
-        let mut n = 0;
-        self.visit(&mut |node| {
-            if matches!(node, Self::Scan { .. }) {
-                n += 1
-            }
-        });
-        n
-    }
-
     /// Freeze the input size before executing joins that can replay a build or probe.
     /// For a single source the final pruned range inventory is available when it opens.
     pub fn register_scan_progress(

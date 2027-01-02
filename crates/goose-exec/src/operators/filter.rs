@@ -56,13 +56,13 @@ impl FilterOp {
 
     pub(crate) fn recompile(&mut self, input_schema: &Schema) {
         let schema_arc = Arc::new(input_schema.clone());
-        let program = ExprCompiler::compile_filter_arc(&self.predicate, schema_arc, None).ok();
+        let program = ExprCompiler::compile_filter_arc(&self.predicate, schema_arc).ok();
         self.compiled = OnceLock::from(program);
     }
 
     pub(crate) fn compiled_program(&self, input_schema: &Schema) -> Option<&CompiledProgram> {
         self.compiled
-            .get_or_init(|| ExprCompiler::compile_filter(&self.predicate, input_schema, None).ok())
+            .get_or_init(|| ExprCompiler::compile_filter(&self.predicate, input_schema).ok())
             .as_ref()
     }
 

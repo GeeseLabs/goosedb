@@ -383,8 +383,14 @@ fn distributed_flow_workers_emit_multi_worker_rows() {
             ..Default::default()
         },
     );
-    let mut sampler =
-        FlowSampler::start_distributed(&plan, workers, Some("deadbeef"), Some("1234abcd")).unwrap();
+    let mut sampler = FlowSampler::start_distributed_for_host(
+        Arc::clone(&host),
+        &plan,
+        workers,
+        Some("deadbeef"),
+        Some("1234abcd"),
+    )
+    .unwrap();
     sampler.finish();
 
     let content = std::fs::read_to_string(&out_path).unwrap();

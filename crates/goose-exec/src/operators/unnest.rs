@@ -114,11 +114,11 @@ impl UnnestOp {
         let mut out_schema = input_schema.clone();
         out_schema.fields.extend(fields.iter().cloned());
         let out_arc = Arc::new(out_schema);
-        let compiled_exprs = ExprCompiler::compile_arc(&exprs, Arc::clone(&input_arc), None).ok();
+        let compiled_exprs = ExprCompiler::compile_arc(&exprs, Arc::clone(&input_arc)).ok();
         let compiled_outer_on = outer_on
             .as_ref()
             .filter(|on| !matches!(on, Expr::Literal(ScalarValue::Boolean(true))))
-            .and_then(|on| ExprCompiler::compile_filter_arc(on, Arc::clone(&out_arc), None).ok());
+            .and_then(|on| ExprCompiler::compile_filter_arc(on, Arc::clone(&out_arc)).ok());
         Self {
             mode,
             outer_on,
@@ -193,9 +193,9 @@ impl UnnestOp {
                 retained.insert(id);
             });
         }
-        let compiled_exprs = self.compiled_exprs.get_or_init(|| {
-            ExprCompiler::compile_arc(&self.exprs, Arc::clone(&batch.schema), None).ok()
-        });
+        let compiled_exprs = self
+            .compiled_exprs
+            .get_or_init(|| ExprCompiler::compile_arc(&self.exprs, Arc::clone(&batch.schema)).ok());
         let raw_vectors = match compiled_exprs
             .as_ref()
             .and_then(|p| p.try_eval_trusted_with_active(&batch, batch.selection.as_ref()))
@@ -256,37 +256,36 @@ impl UnnestOp {
         let mut variant_builder = VariantBuilder::new();
         let mut flush =
             |chunk: &mut Chunk, charge: &mut MemoryReservation, fallback: Option<usize>| {
-                let out = if let Some(row) = fallback {
-                    charge.try_grow(fixed)?;
-                    let mut columns = batch.take(&[row as u32]).columns;
-                    columns.extend(
-                        self.fields.iter().map(|f| {
+                let out =
+                    if let Some(row) = fallback {
+                        charge.try_grow(fixed)?;
+                        let mut columns = batch.take(&[row as u32]).columns;
+                        columns.extend(self.fields.iter().map(|f| {
                             Vector::new_constant(ScalarValue::Null(f.data_type.clone()), 1)
-                        }),
-                    );
-                    RowVector::new(schema.clone(), columns).map_err(ExecError::from_vector)?
-                } else {
-                    let out = chunk.take(&batch, &schema)?;
-                    if let Some(on) = condition {
-                        let compiled_on = self.compiled_outer_on.get_or_init(|| {
-                            ExprCompiler::compile_filter_arc(on, Arc::clone(&out.schema), None).ok()
-                        });
-                        let selected = match compiled_on
-                            .as_ref()
-                            .and_then(|p| p.try_eval_filter_trusted(&out, None))
-                        {
-                            Some(result) => result?,
-                            None => ExprCompiler::eval_filter(on, &out)?,
-                        };
-                        if selected.active_count() == out.num_rows {
-                            out
-                        } else {
-                            out.take(&selected.to_indices())
-                        }
+                        }));
+                        RowVector::new(schema.clone(), columns).map_err(ExecError::from_vector)?
                     } else {
-                        out
-                    }
-                };
+                        let out = chunk.take(&batch, &schema)?;
+                        if let Some(on) = condition {
+                            let compiled_on = self.compiled_outer_on.get_or_init(|| {
+                                ExprCompiler::compile_filter_arc(on, Arc::clone(&out.schema)).ok()
+                            });
+                            let selected = match compiled_on
+                                .as_ref()
+                                .and_then(|p| p.try_eval_filter_trusted(&out, None))
+                            {
+                                Some(result) => result?,
+                                None => ExprCompiler::eval_filter(on, &out)?,
+                            };
+                            if selected.active_count() == out.num_rows {
+                                out
+                            } else {
+                                out.take(&selected.to_indices())
+                            }
+                        } else {
+                            out
+                        }
+                    };
                 let n = out.num_rows;
                 if n > 0 {
                     self.metrics.add_rows_out(n as u64);
@@ -673,37 +672,36 @@ impl UnnestOp {
         let mut variant_builder = VariantBuilder::new();
         let mut flush =
             |chunk: &mut FlattenChunk, charge: &mut MemoryReservation, fallback: Option<usize>| {
-                let out = if let Some(row) = fallback {
-                    charge.try_grow(fixed)?;
-                    let mut columns = batch.take(&[row as u32]).columns;
-                    columns.extend(
-                        self.fields.iter().map(|f| {
+                let out =
+                    if let Some(row) = fallback {
+                        charge.try_grow(fixed)?;
+                        let mut columns = batch.take(&[row as u32]).columns;
+                        columns.extend(self.fields.iter().map(|f| {
                             Vector::new_constant(ScalarValue::Null(f.data_type.clone()), 1)
-                        }),
-                    );
-                    RowVector::new(schema.clone(), columns).map_err(ExecError::from_vector)?
-                } else {
-                    let out = chunk.take(batch, schema)?;
-                    if let Some(on) = condition {
-                        let compiled_on = self.compiled_outer_on.get_or_init(|| {
-                            ExprCompiler::compile_filter_arc(on, Arc::clone(&out.schema), None).ok()
-                        });
-                        let selected = match compiled_on
-                            .as_ref()
-                            .and_then(|p| p.try_eval_filter_trusted(&out, None))
-                        {
-                            Some(result) => result?,
-                            None => ExprCompiler::eval_filter(on, &out)?,
-                        };
-                        if selected.active_count() == out.num_rows {
-                            out
-                        } else {
-                            out.take(&selected.to_indices())
-                        }
+                        }));
+                        RowVector::new(schema.clone(), columns).map_err(ExecError::from_vector)?
                     } else {
-                        out
-                    }
-                };
+                        let out = chunk.take(batch, schema)?;
+                        if let Some(on) = condition {
+                            let compiled_on = self.compiled_outer_on.get_or_init(|| {
+                                ExprCompiler::compile_filter_arc(on, Arc::clone(&out.schema)).ok()
+                            });
+                            let selected = match compiled_on
+                                .as_ref()
+                                .and_then(|p| p.try_eval_filter_trusted(&out, None))
+                            {
+                                Some(result) => result?,
+                                None => ExprCompiler::eval_filter(on, &out)?,
+                            };
+                            if selected.active_count() == out.num_rows {
+                                out
+                            } else {
+                                out.take(&selected.to_indices())
+                            }
+                        } else {
+                            out
+                        }
+                    };
                 let n = out.num_rows;
                 if n > 0 {
                     self.metrics.add_rows_out(n as u64);

@@ -63,7 +63,7 @@ pub struct ExecGlobalContext {
 }
 
 impl ExecGlobalContext {
-    pub fn for_host(host: &GlobalContext) -> Self {
+    pub(crate) fn for_host(host: &GlobalContext) -> Self {
         Self {
             services: host.runtime_service(),
             morsel_pool: OnceLock::new(),
@@ -94,7 +94,7 @@ impl ExecGlobalContext {
         }
     }
 
-    pub fn morsel_pool(&self, context: &GlobalContext) -> Arc<MorselThreadPool> {
+    pub(crate) fn morsel_pool(&self, context: &GlobalContext) -> Arc<MorselThreadPool> {
         if let Some(runtime) = context.simulation() {
             let simulated = || {
                 Arc::new(MorselThreadPool::simulated(

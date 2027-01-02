@@ -18,8 +18,8 @@
 use std::collections::BTreeMap;
 
 pub const MAX_STAGES: usize = 64;
-pub const KEEP: usize = 5;
-pub const DETAIL: usize = 24;
+pub(crate) const KEEP: usize = 5;
+pub(crate) const DETAIL: usize = 24;
 const EXACT: usize = 32;
 
 const PHASES: [&str; 6] = [
@@ -207,7 +207,7 @@ pub struct StageWindow {
 }
 
 impl StageWindow {
-    pub fn record(&mut self, a: &Attempt) {
+    fn record(&mut self, a: &Attempt) {
         self.first = Some(self.first.map_or(a.start_ns, |n| n.min(a.start_ns)));
         self.last_start = self.last_start.max(a.start_ns);
         self.end = self.end.max(a.end_ns);

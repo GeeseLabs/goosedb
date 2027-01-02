@@ -113,7 +113,7 @@ fn split_file_charges_local_pruning_to_owned_row_groups() {
             root: Some(root),
             ..Default::default()
         };
-        let text = goose_exec::CardinalityProfile::default().format(&profile);
+        let text = goose_exec::CardinalityProfile::default().format_tree(&profile, true);
         assert!(
             text.contains("executed_pruned_files=0   executed_pruned_row_groups=3"),
             "{text}"

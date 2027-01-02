@@ -56,30 +56,23 @@ impl ExecError {
         self
     }
 
-    pub fn error_report(&self) -> ErrorReport {
-        self.report
-            .as_deref()
-            .cloned()
-            .unwrap_or_else(|| ErrorReport::new(self.code, self.message.clone()))
-    }
-
-    pub fn invalid_sql(message: impl Into<String>) -> Self {
+    pub(crate) fn invalid_sql(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::InvalidSql, message)
     }
 
-    pub fn table_not_found(message: impl Into<String>) -> Self {
+    pub(crate) fn table_not_found(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::TableNotFound, message)
     }
 
-    pub fn type_mismatch(message: impl Into<String>) -> Self {
+    pub(crate) fn type_mismatch(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::TypeMismatch, message)
     }
 
-    pub fn overflow(message: impl Into<String>) -> Self {
+    pub(crate) fn overflow(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::Overflow, message)
     }
 
-    pub fn division_by_zero(message: impl Into<String>) -> Self {
+    pub(crate) fn division_by_zero(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::DivisionByZero, message)
     }
 
@@ -114,7 +107,7 @@ impl ExecError {
         err.raise(Self::new(code, message).with_report(report))
     }
 
-    pub fn from_function(err: Exn<FunctionError>) -> Exn<Self> {
+    pub(crate) fn from_function(err: Exn<FunctionError>) -> Exn<Self> {
         let code = err.code;
         let message = err.message.clone();
         let report = report_from_exn_frame(code, message.clone(), err.frame());
@@ -147,11 +140,6 @@ impl ExecError {
 
     pub fn from_vector_value(err: &VectorError) -> Self {
         Self::new(err.code, err.message.clone())
-    }
-
-    pub fn from_vector_exn(err: &Exn<VectorError>) -> Self {
-        let report = report_from_exn_frame(err.code, err.message.clone(), err.frame());
-        Self::new(err.code, err.message.clone()).with_report(report)
     }
 }
 

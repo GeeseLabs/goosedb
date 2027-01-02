@@ -48,7 +48,7 @@ impl LaneLowerer {
         key: &goose_ir::Expr,
         schema: &goose_ir::Schema,
     ) -> Option<LoweredVal> {
-        let bound = crate::expr_compile::ExprCompiler::compile_one(key, schema, None).ok()?;
+        let bound = crate::expr_compile::ExprCompiler::compile_one(key, schema).ok()?;
         let block = self.bound_block(&bound, schema)?;
         self.lower_root(|this| this.lower_single(block))
     }

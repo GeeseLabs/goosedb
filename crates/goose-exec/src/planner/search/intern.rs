@@ -111,7 +111,7 @@ pub(crate) struct OperatorCandidate {
 /// Hard per-query physical search state budget. Once reached, uncached subtrees
 /// fall back to single-path greedy planning so compilation time stays linear in
 /// the worst case.
-pub const MAX_SEARCH_STATES: usize = 4096;
+pub(super) const MAX_SEARCH_STATES: usize = 4096;
 
 /// Interned identifier for a [`RequiredProps`] vector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

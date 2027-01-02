@@ -287,7 +287,7 @@ fn outputs(context: &'static str, exprs: &[Expr], input: &Schema, schema: &Schem
         resolve(context, expr, input)?;
     }
     let program =
-        ExprCompiler::compile(exprs, input, None).map_err(|err| VerifyErrorKind::InvalidExpr {
+        ExprCompiler::compile(exprs, input).map_err(|err| VerifyErrorKind::InvalidExpr {
             context,
             message: err.message.clone(),
         })?;

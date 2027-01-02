@@ -29,7 +29,6 @@ use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
 use crate::ExecError;
-use crate::expr_compile::CompileHints;
 use crate::expr_compile::CompiledProgram;
 
 /// Byte size of a bit-packed validity or selection bitmap of length `len`.
@@ -783,27 +782,11 @@ pub(crate) fn resolve_active<'a>(
     })
 }
 
-pub(crate) fn validate_inputs(
-    exprs: &[Expr],
-    schema: &Schema,
-    hints: Option<&CompileHints>,
-) -> exn::Result<(), ExecError> {
+pub(crate) fn validate_decimal_types(schema: &Schema) -> exn::Result<(), ExecError> {
     for field in &schema.fields {
         if let DataType::Decimal(p, s) = field.data_type {
             goose_ir::decimal::decimal_type(p.into(), s.into())
                 .map_err(|e| exn::Exn::new(ExecError::from(e)))?;
-        }
-    }
-    if let Some(hints) = hints {
-        if !hints.non_null_slots.is_empty() && hints.non_null_slots.len() != schema.fields.len() {
-            exn::bail!(ExecError::invalid_sql(
-                "Non-null flags must match input width"
-            ));
-        }
-        if !hints.infallible_outputs.is_empty() && hints.infallible_outputs.len() != exprs.len() {
-            exn::bail!(ExecError::invalid_sql(
-                "Infallibility flags must match output count"
-            ));
         }
     }
     Ok(())

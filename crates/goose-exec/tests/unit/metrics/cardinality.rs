@@ -39,7 +39,8 @@ fn profiles_check_certificates_independently_of_point_errors() {
         }),
         ..Default::default()
     };
-    let render = |estimate| CardinalityProfile::with_result_rows(estimate).format(&profile);
+    let render =
+        |estimate| CardinalityProfile::with_result_rows(estimate).format_tree(&profile, true);
     let bound = render(Estimate::Upper {
         limit: 25.,
         source: Provenance::GroupDomain,

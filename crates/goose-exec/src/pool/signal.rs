@@ -203,7 +203,7 @@ impl DriverBlock {
         }
     }
 
-    pub fn sink_io(ticket: Option<DriverTicket>) -> Self {
+    pub(crate) fn sink_io(ticket: Option<DriverTicket>) -> Self {
         Self {
             kind: DriverBlockKind::SinkIo,
             ticket,

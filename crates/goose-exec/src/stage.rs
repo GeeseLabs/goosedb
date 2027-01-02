@@ -161,7 +161,7 @@ pub struct StaticWorkLease {
 }
 
 impl StaticWorkLease {
-    pub fn new(initial_units: Vec<u32>) -> Self {
+    pub(crate) fn new(initial_units: Vec<u32>) -> Self {
         Self {
             units: Mutex::new(VecDeque::from(initial_units)),
         }

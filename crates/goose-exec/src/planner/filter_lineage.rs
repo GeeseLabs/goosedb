@@ -154,7 +154,7 @@ impl LineageUse {
         matches!(self, Self::Filter | Self::Published { .. })
     }
 
-    pub fn field(self, schema: &Schema, slot: usize) -> Option<&Field> {
+    fn field(self, schema: &Schema, slot: usize) -> Option<&Field> {
         let field = schema.fields.get(slot)?;
         (!self.prunes()
             || schema
@@ -166,7 +166,7 @@ impl LineageUse {
             .then_some(field)
     }
 
-    pub fn scan_slot(self, spec: &TableScanSpec, slot: usize) -> Option<usize> {
+    fn scan_slot(self, spec: &TableScanSpec, slot: usize) -> Option<usize> {
         let filter_schema = spec.filter_schema().ok()?;
         if spec.limit.is_some()
             || self.prunes()
@@ -191,7 +191,7 @@ impl LineageUse {
         self.field(&spec.schema, raw).map(|_| raw)
     }
 
-    pub fn project_slot(
+    fn project_slot(
         self,
         source: &Schema,
         exprs: &[Expr],

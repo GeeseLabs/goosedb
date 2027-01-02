@@ -190,7 +190,7 @@ pub struct PrechargedBatch {
 }
 
 impl PrechargedBatch {
-    pub fn uncharged(batch: RowVector) -> Self {
+    pub(crate) fn uncharged(batch: RowVector) -> Self {
         Self {
             batch,
             precharged: None,

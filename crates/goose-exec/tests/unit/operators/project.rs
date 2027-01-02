@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use goose_exec::metrics::OperatorMetrics;
+use goose_exec::test_utils::ext::CompiledProgramTestExt;
 use goose_exec::test_utils::operators::project::*;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
@@ -127,7 +128,17 @@ fn shared_decimal_widening_keeps_selection_and_division_compacts() {
             OperatorMetrics::new_arc(),
         );
         if !mixed {
-            assert_eq!(op.compiled.get().unwrap().as_ref().unwrap().node_count(), 1);
+            assert_eq!(
+                op.compiled
+                    .get()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .block_ref()
+                    .nodes
+                    .len(),
+                1
+            );
         }
         let out = op.process(batch.clone()).unwrap();
         assert_eq!(out.selection, batch.selection);

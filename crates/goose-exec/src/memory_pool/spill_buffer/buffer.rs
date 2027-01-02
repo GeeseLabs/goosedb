@@ -39,7 +39,7 @@ pub(crate) const DEFAULT_COALESCE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Single-source-of-truth batch coalescer that merges small incoming [`RowVector`]s into dense
 /// target-sized batches while preserving row order and respecting [`MemoryPool`] bounds.
-pub struct BatchCoalescer {
+struct BatchCoalescer {
     target_rows: usize,
     max_bytes: usize,
     pending: Vec<RowVector>,
@@ -49,7 +49,7 @@ pub struct BatchCoalescer {
 }
 
 impl BatchCoalescer {
-    pub fn new(target_rows: usize, pool: Option<Arc<MemoryPool>>, label: &'static str) -> Self {
+    fn new(target_rows: usize, pool: Option<Arc<MemoryPool>>, label: &'static str) -> Self {
         let max_bytes = match pool.as_deref() {
             Some(p) if p.is_bounded() => {
                 (p.limit_bytes() / 8).clamp(4 * 1024, DEFAULT_COALESCE_MAX_BYTES)
@@ -67,22 +67,22 @@ impl BatchCoalescer {
     }
 
     #[inline]
-    pub fn is_empty(&self) -> bool {
+    fn is_empty(&self) -> bool {
         self.pending.is_empty()
     }
 
     #[inline]
-    pub fn target_rows(&self) -> usize {
+    fn target_rows(&self) -> usize {
         self.target_rows
     }
 
     #[inline]
-    pub fn pending_bytes(&self) -> usize {
+    fn pending_bytes(&self) -> usize {
         self.pending_bytes
     }
 
     /// Flushes any buffered small batches into a single dense [`RowVector`].
-    pub fn flush(&mut self) -> exn::Result<Option<RowVector>, ExecError> {
+    fn flush(&mut self) -> exn::Result<Option<RowVector>, ExecError> {
         if self.pending.is_empty() {
             return Ok(None);
         }
@@ -110,7 +110,7 @@ impl BatchCoalescer {
     /// - If reserving pending bytes hits `MemoryLimitExceeded`, pending batches are flushed first
     ///   and `batch` is passed through directly to `emit` so exact slab deduplication or spilling
     ///   can handle it without spurious OOM.
-    pub fn push_with_emit(
+    fn push_with_emit(
         &mut self,
         batch: RowVector,
         allow_bypass_on_oom: bool,
@@ -278,7 +278,7 @@ impl SpillableBatchBuffer {
         self.runtime.is_some()
     }
 
-    pub fn pool(&self) -> Option<Arc<MemoryPool>> {
+    pub(crate) fn pool(&self) -> Option<Arc<MemoryPool>> {
         self.pool.clone()
     }
 
@@ -421,7 +421,7 @@ impl SpillableBatchBuffer {
         Ok(())
     }
 
-    pub fn push_with_charge(
+    pub(crate) fn push_with_charge(
         &mut self,
         batch: RowVector,
         donor: Option<&mut MemoryReservation>,
@@ -502,7 +502,7 @@ impl SpillableBatchBuffer {
         Ok(())
     }
 
-    pub fn extend(
+    pub(crate) fn extend(
         &mut self,
         batches: impl IntoIterator<Item = RowVector>,
     ) -> exn::Result<(), ExecError> {

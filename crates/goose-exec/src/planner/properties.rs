@@ -31,7 +31,7 @@ pub use alignment::JoinAlignment;
 pub use alignment::LookaheadSpec;
 pub use derive::CteDeliveredMap;
 pub use derive::derive_delivered;
-pub use derive::derive_delivered_from_children;
+pub(crate) use derive::derive_delivered_from_children;
 pub(crate) use derive::remap_cte_delivered;
 pub use distribution::DeliveredDist;
 pub use distribution::PhysicalLayout;
@@ -79,7 +79,7 @@ impl CanonicalExpr {
         Self(expr)
     }
 
-    pub fn expr(&self) -> &Expr {
+    pub(crate) fn expr(&self) -> &Expr {
         &self.0
     }
 }
@@ -145,7 +145,7 @@ impl PropKey {
     }
 
     /// Resolve the expression's output [`DataType`] over `schema`.
-    pub fn data_type(&self, schema: &Schema) -> Option<DataType> {
+    pub(crate) fn data_type(&self, schema: &Schema) -> Option<DataType> {
         match self {
             Self::Column(_) => self
                 .to_slot(schema)
@@ -193,7 +193,7 @@ pub enum DistributionReq {
 }
 
 impl DistributionReq {
-    pub fn format_with_schema(&self, schema: &Schema) -> String {
+    fn format_with_schema(&self, schema: &Schema) -> String {
         let fmt_keys = |keys: &[PropKey]| {
             keys.iter()
                 .map(|k| k.format_with_schema(schema))
@@ -260,7 +260,7 @@ impl OrderKeyProp {
         }
     }
 
-    pub fn from_sort_expr(expr: &SortExpr, schema: &Schema) -> Self {
+    pub(crate) fn from_sort_expr(expr: &SortExpr, schema: &Schema) -> Self {
         Self {
             key: PropKey::from_expr(&expr.expr, schema),
             asc: expr.asc,
@@ -268,12 +268,12 @@ impl OrderKeyProp {
         }
     }
 
-    pub fn to_sort_expr(&self, schema: &Schema) -> Option<SortExpr> {
+    pub(crate) fn to_sort_expr(&self, schema: &Schema) -> Option<SortExpr> {
         let expr = self.key.to_expr(schema)?;
         Some(SortExpr::new(expr, self.asc, self.nulls_first))
     }
 
-    pub fn format_with_schema(&self, schema: &Schema) -> String {
+    pub(crate) fn format_with_schema(&self, schema: &Schema) -> String {
         format!(
             "{} {} NULLS {}",
             self.key.format_with_schema(schema),
@@ -305,14 +305,14 @@ pub enum OrderReq {
 }
 
 impl OrderReq {
-    pub fn is_any(&self) -> bool {
+    fn is_any(&self) -> bool {
         match self {
             Self::Any => true,
             Self::Prefix(keys) => keys.is_empty(),
         }
     }
 
-    pub fn format_with_schema(&self, schema: &Schema) -> String {
+    pub(crate) fn format_with_schema(&self, schema: &Schema) -> String {
         match self {
             Self::Any => "Any".to_owned(),
             Self::Prefix(keys) if keys.is_empty() => "Any".to_owned(),
@@ -371,7 +371,7 @@ impl RequiredProps {
         }
     }
 
-    pub fn broadcast(workers: usize) -> Self {
+    pub(crate) fn broadcast(workers: usize) -> Self {
         Self {
             dist: DistributionReq::Broadcast,
             ..Self::any(workers)
@@ -419,11 +419,11 @@ impl RequiredProps {
         self
     }
 
-    pub fn is_any(&self) -> bool {
+    pub(crate) fn is_any(&self) -> bool {
         matches!(self.dist, DistributionReq::Any) && self.order.is_any()
     }
 
-    pub fn with_local_only(mut self, local_only: bool) -> Self {
+    pub(crate) fn with_local_only(mut self, local_only: bool) -> Self {
         self.local_only = local_only;
         if local_only {
             self.dist = DistributionReq::Single;
@@ -494,7 +494,7 @@ impl DeliveredProps {
         }
     }
 
-    pub fn single(workers: usize) -> Self {
+    pub(crate) fn single(workers: usize) -> Self {
         Self {
             workers: workers.max(1),
             dist: DeliveredDist::Single,
@@ -579,7 +579,7 @@ impl fmt::Display for DeliveredProps {
 
 /// Hash type compatibility matching GooseDB's hash partitioning semantics:
 /// identical types, integer width families, or Decimal precision/scale families.
-pub fn hash_types_compatible(a: &DataType, b: &DataType) -> bool {
+pub(crate) fn hash_types_compatible(a: &DataType, b: &DataType) -> bool {
     a == b
         || (a.is_integer() && b.is_integer())
         || matches!((a, b), (DataType::Decimal(..), DataType::Decimal(..)))

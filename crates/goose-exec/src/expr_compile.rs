@@ -48,55 +48,6 @@ use crate::primitives::lane_ir::TilePredicate;
 pub(crate) use crate::primitives::lane_ir::materializer::widen_column;
 use crate::primitives::lane_ir::operators::LaneProjection;
 
-/// Trusted logical optimizer proofs for the exact compiled input schema and output list.
-/// Each nonempty flag vector must match its corresponding list in length and order.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CompileHints {
-    non_null_slots: Vec<bool>,
-    infallible_outputs: Vec<bool>,
-}
-
-impl CompileHints {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn with_non_null_slots(
-        mut self,
-        schema_len: usize,
-        slots: impl IntoIterator<Item = usize>,
-    ) -> Self {
-        self.non_null_slots = vec![false; schema_len];
-        for slot in slots {
-            if let Some(flag) = self.non_null_slots.get_mut(slot) {
-                *flag = true;
-            }
-        }
-        self
-    }
-
-    pub fn with_infallible_outputs(mut self, flags: Vec<bool>) -> Self {
-        self.infallible_outputs = flags;
-        self
-    }
-
-    pub fn is_slot_non_null(&self, slot: usize) -> bool {
-        self.non_null_slots.get(slot).copied().unwrap_or(false)
-    }
-
-    pub fn is_output_infallible(&self, index: usize) -> bool {
-        self.infallible_outputs.get(index).copied().unwrap_or(false)
-    }
-
-    pub fn non_null_slots(&self) -> &[bool] {
-        &self.non_null_slots
-    }
-
-    pub fn is_empty(&self) -> bool {
-        !self.non_null_slots.contains(&true) && !self.infallible_outputs.contains(&true)
-    }
-}
-
 /// Reusable bound expressions and their compiled `LaneProgram` evaluators for a fixed input
 /// schema.
 #[derive(Debug, Clone)]
@@ -188,13 +139,8 @@ impl CompiledProgram {
     }
 
     /// Returns whether this program retains compiled matchers (`IN`, `LIKE`, `REGEX`).
-    pub fn has_matchers(&self) -> bool {
+    pub(crate) fn has_matchers(&self) -> bool {
         self.block.has_matchers()
-    }
-
-    /// Number of unique nodes in the shared outer evaluation scope.
-    pub fn node_count(&self) -> usize {
-        self.block.nodes.len()
     }
 
     pub fn len(&self) -> usize {
@@ -373,20 +319,15 @@ impl CompiledProgram {
 pub struct ExprCompiler;
 
 impl ExprCompiler {
-    pub fn compile(
-        exprs: &[Expr],
-        schema: &Schema,
-        hints: Option<&CompileHints>,
-    ) -> exn::Result<CompiledProgram, ExecError> {
-        Self::compile_arc(exprs, Arc::new(schema.clone()), hints)
+    pub fn compile(exprs: &[Expr], schema: &Schema) -> exn::Result<CompiledProgram, ExecError> {
+        Self::compile_arc(exprs, Arc::new(schema.clone()))
     }
 
     pub(crate) fn compile_arc(
         exprs: &[Expr],
         schema: Arc<Schema>,
-        hints: Option<&CompileHints>,
     ) -> exn::Result<CompiledProgram, ExecError> {
-        Self::compile_with_options(exprs, schema, hints, CompileOptions::default())
+        Self::compile_with_options(exprs, schema, CompileOptions::default())
     }
 
     pub(crate) fn compile_one_untrusted_decimals(
@@ -396,7 +337,6 @@ impl ExprCompiler {
         Self::compile_with_options(
             std::slice::from_ref(expr),
             schema,
-            None,
             CompileOptions::untrusted_decimals(),
         )
     }
@@ -415,21 +355,20 @@ impl ExprCompiler {
         exprs: &[Expr],
         schema: Arc<Schema>,
     ) -> exn::Result<CompiledProgram, ExecError> {
-        Self::compile_with_options(exprs, schema, None, CompileOptions::unspecialized())
+        Self::compile_with_options(exprs, schema, CompileOptions::unspecialized())
     }
 
     fn compile_with_options(
         exprs: &[Expr],
         schema: Arc<Schema>,
-        hints: Option<&CompileHints>,
         options: CompileOptions,
     ) -> exn::Result<CompiledProgram, ExecError> {
-        prepare::validate_inputs(exprs, &schema, hints)?;
+        prepare::validate_decimal_types(&schema)?;
         let mut bound_slots = Vec::new();
         let mut checked_exprs = Vec::with_capacity(exprs.len());
         let mut output_types = Vec::with_capacity(exprs.len());
         let mut output_infallible = Vec::with_capacity(exprs.len());
-        for (i, expr) in exprs.iter().enumerate() {
+        for expr in exprs {
             let checked = prepare_scalar_expr(expr, &schema)?;
             // Type checking fills in missing IDs. Keep name-based bindings for
             // unbound references so a rename with the same ID invalidates them.
@@ -438,7 +377,7 @@ impl ExprCompiler {
             let infallible = goose_function::expr_is_infallible(&checked, Some(&schema))
                 && (options.trust_decimal_precision
                     || !prepare::expr_may_compute_decimal(&checked));
-            output_infallible.push(infallible || hints.is_some_and(|h| h.is_output_infallible(i)));
+            output_infallible.push(infallible);
             checked_exprs.push(checked);
         }
         bound_slots.sort_unstable();
@@ -473,28 +412,22 @@ impl ExprCompiler {
         })
     }
 
-    pub fn compile_one(
-        expr: &Expr,
-        schema: &Schema,
-        hints: Option<&CompileHints>,
-    ) -> exn::Result<CompiledProgram, ExecError> {
-        Self::compile(std::slice::from_ref(expr), schema, hints)
+    pub fn compile_one(expr: &Expr, schema: &Schema) -> exn::Result<CompiledProgram, ExecError> {
+        Self::compile(std::slice::from_ref(expr), schema)
     }
 
     pub fn compile_filter(
         predicate: &Expr,
         schema: &Schema,
-        hints: Option<&CompileHints>,
     ) -> exn::Result<CompiledProgram, ExecError> {
-        Self::compile_filter_arc(predicate, Arc::new(schema.clone()), hints)
+        Self::compile_filter_arc(predicate, Arc::new(schema.clone()))
     }
 
     pub(crate) fn compile_filter_arc(
         predicate: &Expr,
         schema: Arc<Schema>,
-        hints: Option<&CompileHints>,
     ) -> exn::Result<CompiledProgram, ExecError> {
-        let program = Self::compile_arc(std::slice::from_ref(predicate), schema, hints)?;
+        let program = Self::compile_arc(std::slice::from_ref(predicate), schema)?;
         program.checked_filter()?;
         Ok(program)
     }

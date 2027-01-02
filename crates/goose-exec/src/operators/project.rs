@@ -62,7 +62,7 @@ impl ProjectOp {
 
     pub(crate) fn recompile(&mut self, input_schema: &Schema) {
         let schema_arc = Arc::new(input_schema.clone());
-        let program = ExprCompiler::compile_arc(&self.exprs, Arc::clone(&schema_arc), None).ok();
+        let program = ExprCompiler::compile_arc(&self.exprs, Arc::clone(&schema_arc)).ok();
         self.lane_project = OnceLock::from(program.as_ref().and_then(|bound| {
             LaneProjectEval::try_compile(bound, schema_arc, &self.output_schema).map(Box::new)
         }));
@@ -71,7 +71,7 @@ impl ProjectOp {
 
     pub(crate) fn compiled_program(&self, input_schema: &Schema) -> Option<&CompiledProgram> {
         self.compiled
-            .get_or_init(|| ExprCompiler::compile(&self.exprs, input_schema, None).ok())
+            .get_or_init(|| ExprCompiler::compile(&self.exprs, input_schema).ok())
             .as_ref()
     }
 

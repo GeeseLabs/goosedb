@@ -89,9 +89,8 @@ fn nullif_compares_string_broadcasts_with_bitmap_workspace() {
         )
         .unwrap();
         let value = scalar_fn(ScalarFunc::NullIf, vec![lit(literal), col("s")]);
-        let validity =
-            ExprCompiler::compile_one(&is_null(value.clone()), &batch.schema, None).unwrap();
-        let materialized = ExprCompiler::compile_one(&value, &batch.schema, None).unwrap();
+        let validity = ExprCompiler::compile_one(&is_null(value.clone()), &batch.schema).unwrap();
+        let materialized = ExprCompiler::compile_one(&value, &batch.schema).unwrap();
         let pool = goose_exec::memory_pool::MemoryPool::new(1 << 20);
         {
             let _scope = pool.enter_eval_memory_scope();
@@ -142,7 +141,7 @@ fn nullif_validity_reads_sparse_dictionary_codes_with_bitmap_workspace() {
     let active = SelectivityVector::from_bitmap(mask.freeze());
     assert_eq!(active.active_count(), 10_000);
     let expr = is_null(scalar_fn(ScalarFunc::NullIf, vec![lit(10_i64), col("k")]));
-    let program = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
+    let program = ExprCompiler::compile_one(&expr, &batch.schema).unwrap();
     let pool = goose_exec::memory_pool::MemoryPool::new(1 << 20);
     {
         let _scope = pool.enter_eval_memory_scope();
@@ -191,7 +190,7 @@ fn compiled_nullable_dictionary_equality_uses_two_bitmaps() {
     });
     let batch = input(vec![("a", dict_a), ("b", dict_b)]);
     let expr = col("a").eq(col("b"));
-    let program = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
+    let program = ExprCompiler::compile_one(&expr, &batch.schema).unwrap();
     let pool = goose_exec::memory_pool::MemoryPool::new(1 << 20);
     {
         let _scope = pool.enter_eval_memory_scope();
@@ -256,7 +255,7 @@ fn compiled_masked_nullable_dictionary_equality_stays_within_two_bitmaps() {
     let active = SelectivityVector::from_bitmap(mask.freeze());
     let batch = input(vec![("a", dict_a), ("b", dict_b)]);
     let expr = col("a").eq(col("b"));
-    let program = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
+    let program = ExprCompiler::compile_one(&expr, &batch.schema).unwrap();
     let pool = goose_exec::memory_pool::MemoryPool::new(1 << 20);
     {
         let _scope = pool.enter_eval_memory_scope();
@@ -299,7 +298,7 @@ fn compiled_large_dictionary_constant_equality_bounds_entry_scratch() {
     });
     let batch = input(vec![("k", dict)]);
     let expr = col("k").eq(lit(10_i64));
-    let program = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
+    let program = ExprCompiler::compile_one(&expr, &batch.schema).unwrap();
     let pool = goose_exec::memory_pool::MemoryPool::new(1 << 20);
     {
         let _scope = pool.enter_eval_memory_scope();
@@ -339,7 +338,7 @@ fn compiled_large_dictionary_mixed_float_equality_bounds_scratch() {
     });
     let batch = input(vec![("k", dict)]);
     let expr = col("k").eq(lit(10.0_f64));
-    let program = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
+    let program = ExprCompiler::compile_one(&expr, &batch.schema).unwrap();
     let pool = goose_exec::memory_pool::MemoryPool::new(1 << 20);
     {
         let _scope = pool.enter_eval_memory_scope();
@@ -380,7 +379,7 @@ fn masked_is_distinct_from_returns_flat_boolean_within_two_bitmaps() {
     let active = SelectivityVector::from_bitmap(mask.freeze());
     let batch = input(vec![("a", col_a), ("b", col_b)]);
     let expr = binary(col("a"), BinaryOp::IsDistinctFrom, col("b"));
-    let program = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
+    let program = ExprCompiler::compile_one(&expr, &batch.schema).unwrap();
     let pool = goose_exec::memory_pool::MemoryPool::new(1 << 20);
     {
         let _scope = pool.enter_eval_memory_scope();
@@ -434,7 +433,7 @@ fn masked_is_distinct_from_returns_flat_boolean_within_two_bitmaps() {
         (BinaryOp::IsNotDistinctFrom, false),
     ] {
         let expr = binary(col("a"), op, col("b"));
-        let program = ExprCompiler::compile_one(&expr, &dict_batch.schema, None).unwrap();
+        let program = ExprCompiler::compile_one(&expr, &dict_batch.schema).unwrap();
         let _scope = pool.enter_eval_memory_scope();
         let out = program.eval_one(&dict_batch, Some(&active)).unwrap();
         let Vector::Flat(FlatVector::Boolean {
@@ -481,7 +480,6 @@ fn dictionary_bitwise_nested_logical_decimal_and_masked_constant_admission() {
     let bit_prog = ExprCompiler::compile_one(
         &binary(col("k"), BinaryOp::BitAnd, lit(1_i64)),
         &bit_batch.schema,
-        None,
     )
     .unwrap();
     // Single-column dictionary bitwise op runs on the 4 dictionary entries within 1 MiB.
@@ -521,7 +519,6 @@ fn dictionary_bitwise_nested_logical_decimal_and_masked_constant_admission() {
     let add_prog = ExprCompiler::compile_one(
         &binary(col("k"), BinaryOp::Add, lit(1_i64)),
         &nested_batch.schema,
-        None,
     )
     .unwrap();
     {
@@ -553,7 +550,6 @@ fn dictionary_bitwise_nested_logical_decimal_and_masked_constant_admission() {
     let const_add = ExprCompiler::compile_one(
         &binary(col("a"), BinaryOp::Add, col("b")),
         &const_batch.schema,
-        None,
     )
     .unwrap();
     {
@@ -579,7 +575,6 @@ fn dictionary_bitwise_nested_logical_decimal_and_masked_constant_admission() {
     let const_dist = ExprCompiler::compile_one(
         &binary(col("a"), BinaryOp::IsDistinctFrom, col("b")),
         &const_dist_batch.schema,
-        None,
     )
     .unwrap();
     {
@@ -616,7 +611,6 @@ fn dictionary_bitwise_nested_logical_decimal_and_masked_constant_admission() {
     let dist_filter = ExprCompiler::compile_filter(
         &binary(col("a"), BinaryOp::IsDistinctFrom, col("b")),
         &filt_batch.schema,
-        None,
     )
     .unwrap();
     {
@@ -652,7 +646,6 @@ fn dictionary_bitwise_nested_logical_decimal_and_masked_constant_admission() {
             data_type: DataType::Boolean,
         },
         &not_batch.schema,
-        None,
     )
     .unwrap();
     {
@@ -671,7 +664,6 @@ fn dictionary_bitwise_nested_logical_decimal_and_masked_constant_admission() {
     let and_prog = ExprCompiler::compile_one(
         &binary(col("a"), BinaryOp::And, col("b")),
         &and_batch.schema,
-        None,
     )
     .unwrap();
     {
@@ -710,7 +702,6 @@ fn dictionary_bitwise_nested_logical_decimal_and_masked_constant_admission() {
     let dec_prog = ExprCompiler::compile_one(
         &binary(col("a"), BinaryOp::Add, col("b")),
         &dec_batch.schema,
-        None,
     )
     .unwrap();
     {
@@ -759,7 +750,6 @@ fn round25_decimal_oob_masked_ops_casts_and_filter_accounting() {
     let oob_prog = ExprCompiler::compile_one(
         &binary(col("a"), BinaryOp::Add, col("b")),
         &oob_batch.schema,
-        None,
     )
     .unwrap();
     {
@@ -794,7 +784,6 @@ fn round25_decimal_oob_masked_ops_casts_and_filter_accounting() {
     let div_prog = ExprCompiler::compile_one(
         &binary(lit(8_i64), BinaryOp::IntDiv, col("d")),
         &div_batch.schema,
-        None,
     )
     .unwrap();
     {
@@ -818,7 +807,6 @@ fn round25_decimal_oob_masked_ops_casts_and_filter_accounting() {
                 data_type: DataType::Int64,
             },
             &const_unary_batch.schema,
-            None,
         )
         .unwrap();
         let _scope = pool_1m.enter_eval_memory_scope();
@@ -849,7 +837,6 @@ fn round25_decimal_oob_masked_ops_casts_and_filter_accounting() {
     let md_prog = ExprCompiler::compile_one(
         &binary(col("k"), BinaryOp::Add, lit(1_i64)),
         &md_batch.schema,
-        None,
     )
     .unwrap();
     {
@@ -876,7 +863,6 @@ fn round25_decimal_oob_masked_ops_casts_and_filter_accounting() {
     let bool_const_prog = ExprCompiler::compile_one(
         &binary(col("a"), BinaryOp::And, col("b")),
         &bool_const_batch.schema,
-        None,
     )
     .unwrap();
     {
@@ -895,7 +881,6 @@ fn round25_decimal_oob_masked_ops_casts_and_filter_accounting() {
             data_type: DataType::Decimal(8, 2),
         },
         &dec_const_batch.schema,
-        None,
     )
     .unwrap();
     {
@@ -919,8 +904,7 @@ fn round25_decimal_oob_masked_ops_casts_and_filter_accounting() {
     });
     let cast_batch = input(vec![("x", cast_dict)]);
     let cast_prog =
-        ExprCompiler::compile_one(&cast(col("x"), DataType::Int64), &cast_batch.schema, None)
-            .unwrap();
+        ExprCompiler::compile_one(&cast(col("x"), DataType::Int64), &cast_batch.schema).unwrap();
     {
         let _scope = pool_1m.enter_eval_memory_scope();
         let out = cast_prog.eval_one(&cast_batch, None).unwrap();
@@ -946,7 +930,6 @@ fn round25_decimal_oob_masked_ops_casts_and_filter_accounting() {
     let or_filter = ExprCompiler::compile_filter(
         &col("a").eq(lit(0_i64)).or(col("a").eq(lit(1_i64))),
         &or_batch.schema,
-        None,
     )
     .unwrap();
     {
@@ -982,7 +965,6 @@ fn round25_decimal_oob_masked_ops_casts_and_filter_accounting() {
     let and_filter = ExprCompiler::compile_filter(
         &col("a").eq(lit(0_i64)).and(col("b").eq(lit(42_i64))),
         &and_batch.schema,
-        None,
     )
     .unwrap();
     {
@@ -1009,7 +991,7 @@ fn round25_decimal_oob_masked_ops_casts_and_filter_accounting() {
         ),
     ]);
     let null_filter =
-        ExprCompiler::compile_filter(&col("a").eq(col("b")), &null_batch.schema, None).unwrap();
+        ExprCompiler::compile_filter(&col("a").eq(col("b")), &null_batch.schema).unwrap();
     {
         let _scope = pool_1m.enter_eval_memory_scope();
         assert!(
@@ -1040,7 +1022,7 @@ fn round25_decimal_oob_masked_ops_casts_and_filter_accounting() {
         else_expr: Some(Box::new(lit(0_i64))),
         data_type: DataType::Int64,
     };
-    let case_prog = ExprCompiler::compile_one(&case_expr, &case_batch.schema, None).unwrap();
+    let case_prog = ExprCompiler::compile_one(&case_expr, &case_batch.schema).unwrap();
     {
         let _scope = pool_1m.enter_eval_memory_scope();
         let out = case_prog.eval_one(&case_batch, None).unwrap();
@@ -1068,7 +1050,6 @@ fn round25_decimal_oob_masked_ops_casts_and_filter_accounting() {
     let comp_filter = ExprCompiler::compile_filter(
         &cast(col("s"), DataType::Int64).eq(lit(1_i64)),
         &comp_batch.schema,
-        None,
     )
     .unwrap();
     // #10: Tile-streamed filter evaluates masked casts without compacting all 50k rows up front.
@@ -1184,8 +1165,7 @@ fn round26_masked_integer_division_admits_widened_operand() {
         (BinaryOp::Div, ScalarValue::Float64(4.0)),
     ] {
         let program =
-            ExprCompiler::compile_one(&binary(lit(8_i64), op, col("d")), &batch.schema, None)
-                .unwrap();
+            ExprCompiler::compile_one(&binary(lit(8_i64), op, col("d")), &batch.schema).unwrap();
         bounded(1 << 20, || {
             let out = program.eval_one(&batch, Some(&mask)).unwrap();
             assert_eq!(out.get_scalar(0), expected);
@@ -1206,12 +1186,9 @@ fn round26_nested_null_sentinel_admits_sanitized_codes() {
         goose_exec::test_utils::operators::window::flatten_workspace_bytes(batch.column(0))
             >= 400_000
     );
-    let program = ExprCompiler::compile_one(
-        &binary(col("k"), BinaryOp::Add, lit(1_i64)),
-        &batch.schema,
-        None,
-    )
-    .unwrap();
+    let program =
+        ExprCompiler::compile_one(&binary(col("k"), BinaryOp::Add, lit(1_i64)), &batch.schema)
+            .unwrap();
     // Single-layer composition evaluates directly on the 1-entry dictionary within 1 MiB.
     bounded(1 << 20, || {
         let out = program.eval_one(&batch, None).unwrap();
@@ -1229,8 +1206,7 @@ fn round26_cast_admits_inner_decode_and_string_builder_overlap() {
     // Composed single-layer dictionary casts on the 100k dictionary entries directly within 1 MiB.
     let batch_int = input(vec![("k", repeated(repeated(ints, 100_000), 110_000))]);
     let prog_int =
-        ExprCompiler::compile_one(&cast(col("k"), DataType::Int64), &batch_int.schema, None)
-            .unwrap();
+        ExprCompiler::compile_one(&cast(col("k"), DataType::Int64), &batch_int.schema).unwrap();
     bounded(1 << 20, || {
         assert_eq!(
             prog_int.eval_one(&batch_int, None).unwrap().get_scalar(42),
@@ -1240,8 +1216,7 @@ fn round26_cast_admits_inner_decode_and_string_builder_overlap() {
     // Tile-streamed cast to Utf8 avoids an intermediate decoded Int64 column and fits within 1 MiB.
     let batch_str = input(vec![("k", repeated(int64s(50_000, |i| i as i64), 50_000))]);
     let prog_str =
-        ExprCompiler::compile_one(&cast(col("k"), DataType::Utf8), &batch_str.schema, None)
-            .unwrap();
+        ExprCompiler::compile_one(&cast(col("k"), DataType::Utf8), &batch_str.schema).unwrap();
     bounded(1 << 20, || {
         assert_eq!(
             prog_str.eval_one(&batch_str, None).unwrap().get_scalar(42),
@@ -1257,11 +1232,9 @@ fn round26_compact_cast_reuses_codes_and_admits_only_actual_retries() {
     let try_cast = ExprCompiler::compile_one(
         &goose_ir::try_cast(col("s"), DataType::Int64),
         &batch.schema,
-        None,
     )
     .unwrap();
-    let cast =
-        ExprCompiler::compile_one(&cast(col("s"), DataType::Int64), &batch.schema, None).unwrap();
+    let cast = ExprCompiler::compile_one(&cast(col("s"), DataType::Int64), &batch.schema).unwrap();
     let mask = every(batch.num_rows, 2);
     for (program, active) in [(&try_cast, None), (&cast, Some(&mask))] {
         let peak = bounded(1 << 20, || {
@@ -1298,7 +1271,7 @@ fn round26_masked_guard_and_constant_between_use_boolean_bitmaps() {
     let mask = every(n, 2);
     let guard = col("flag").and(binary(lit(1_i64), BinaryOp::IntDiv, col("d")).gt(lit(0_i64)));
     for (expr, expected) in [(guard, false), (range(col("c"), 3, false), true)] {
-        let program = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
+        let program = ExprCompiler::compile_one(&expr, &batch.schema).unwrap();
         bounded(1 << 20, || {
             let out = program.eval_one(&batch, Some(&mask)).unwrap();
             assert!(matches!(&out, Vector::Flat(FlatVector::Boolean { .. })));
@@ -1314,12 +1287,9 @@ fn round26_masked_dictionary_arithmetic_borrows_validity() {
     let n = 9_000_000;
     let batch = input(vec![("k", repeated(int64s(2, |i| i as i64), n))]);
     let mask = every(n, 2);
-    let program = ExprCompiler::compile_one(
-        &binary(col("k"), BinaryOp::Add, lit(1_i64)),
-        &batch.schema,
-        None,
-    )
-    .unwrap();
+    let program =
+        ExprCompiler::compile_one(&binary(col("k"), BinaryOp::Add, lit(1_i64)), &batch.schema)
+            .unwrap();
     let peak = bounded(1 << 20, || {
         let out = program.eval_one(&batch, Some(&mask)).unwrap();
         assert_eq!(out.get_scalar(0), ScalarValue::Int64(1));
@@ -1352,7 +1322,7 @@ fn round26_empty_filters_require_admission_unless_already_empty() {
         is_null(col("k")),
         membership(col("one"), vec![lit(0_i64)], false),
     ] {
-        let program = ExprCompiler::compile_filter(&expr, &batch.schema, None).unwrap();
+        let program = ExprCompiler::compile_filter(&expr, &batch.schema).unwrap();
         bounded(1 << 20, || {
             let out = program
                 .eval_filter_with_active(&batch, Some(&empty))
@@ -1365,7 +1335,7 @@ fn round26_empty_filters_require_admission_unless_already_empty() {
     // Non-constant 9M-row filters still require bitmap admission (> 1 MiB) and release cleanly on
     // OOM.
     for expr in [col("k").eq(col("null")), is_null(col("k"))] {
-        let program = ExprCompiler::compile_filter(&expr, &batch.schema, None).unwrap();
+        let program = ExprCompiler::compile_filter(&expr, &batch.schema).unwrap();
         bounded(1 << 20, || {
             assert_eq!(
                 program.eval_filter(&batch).unwrap_err().code,
@@ -1381,7 +1351,7 @@ fn round26_empty_filters_require_admission_unless_already_empty() {
         lit(false),
         membership(col("one"), vec![lit(0_i64)], false),
     ] {
-        let program = ExprCompiler::compile_filter(&expr, &batch.schema, None).unwrap();
+        let program = ExprCompiler::compile_filter(&expr, &batch.schema).unwrap();
         let peak = bounded(1, || {
             assert!(program.eval_filter(&batch).unwrap().is_empty_selection());
             assert_eq!(held_bytes(), 0);
@@ -1395,7 +1365,7 @@ fn round26_or_and_not_between_retire_empty_arms() {
     let n = 5_000_000;
     let batch = input(vec![("a", int64s(n, |_| 0))]);
     let expr = col("a").eq(lit(0_i64)).or(col("a").eq(lit(1_i64)));
-    let filter = ExprCompiler::compile_filter(&expr, &batch.schema, None).unwrap();
+    let filter = ExprCompiler::compile_filter(&expr, &batch.schema).unwrap();
     let peak = bounded(1 << 20, || {
         assert!(filter.eval_filter(&batch).unwrap().is_all_selected());
         assert_eq!(held_bytes(), 0);
@@ -1404,8 +1374,7 @@ fn round26_or_and_not_between_retire_empty_arms() {
 
     let n = 3_000_000;
     let batch = input(vec![("a", int64s(n, |i| if i % 2 == 0 { 1 } else { 3 }))]);
-    let filter =
-        ExprCompiler::compile_filter(&range(col("a"), 2, true), &batch.schema, None).unwrap();
+    let filter = ExprCompiler::compile_filter(&range(col("a"), 2, true), &batch.schema).unwrap();
     let peak = bounded(1 << 20, || {
         let selected = filter.eval_filter(&batch).unwrap();
         assert_eq!(selected.active_count(), n / 2);
@@ -1427,7 +1396,7 @@ fn round26_nullable_pair_fuses_both_validities_and_active_words() {
         })
     };
     let batch = input(vec![("a", column(0)), ("b", column(64))]);
-    let filter = ExprCompiler::compile_filter(&col("a").eq(col("b")), &batch.schema, None).unwrap();
+    let filter = ExprCompiler::compile_filter(&col("a").eq(col("b")), &batch.schema).unwrap();
     let mask = every(n, 2);
     for active in [None, Some(&mask)] {
         let peak = bounded(1 << 20, || {
@@ -1447,8 +1416,7 @@ fn round26_nullable_pair_fuses_both_validities_and_active_words() {
 fn round26_sparse_between_borrows_dictionary_lanes() {
     let n = 1_000_000;
     let batch = input(vec![("k", repeated(int64s(100_000, |i| i as i64 + 1), n))]);
-    let filter =
-        ExprCompiler::compile_filter(&range(col("k"), 10, false), &batch.schema, None).unwrap();
+    let filter = ExprCompiler::compile_filter(&range(col("k"), 10, false), &batch.schema).unwrap();
     let mask = every(n, 100);
     assert_eq!(mask.active_count(), 10_000);
     let peak = bounded(1 << 20, || {
@@ -1472,7 +1440,7 @@ fn round26_dictionary_null_and_literal_in_admit_entry_and_result_masks() {
         (is_null(col("k")), 1),
         (membership(col("k"), vec![lit(1_i64), lit(3_i64)], false), 0),
     ] {
-        let filter = ExprCompiler::compile_filter(&expr, &batch.schema, None).unwrap();
+        let filter = ExprCompiler::compile_filter(&expr, &batch.schema).unwrap();
         let peak = bounded(1 << 20, || {
             let out = filter.eval_filter(&batch).unwrap();
             assert_eq!(out.active_count(), n / 2);
@@ -1501,8 +1469,7 @@ fn round26_filter_distinguishes_borrowed_slice_and_owned_intersection() {
     });
     let batch = input(vec![("k", column.slice(7, 64))]);
     let filter =
-        ExprCompiler::compile_filter(&goose_ir::is_not_null(col("k")), &batch.schema, None)
-            .unwrap();
+        ExprCompiler::compile_filter(&goose_ir::is_not_null(col("k")), &batch.schema).unwrap();
     bounded(1 << 20, || {
         assert_eq!(filter.eval_filter(&batch).unwrap().active_count(), 63);
         assert_eq!(held_bytes(), 0);
@@ -1510,7 +1477,7 @@ fn round26_filter_distinguishes_borrowed_slice_and_owned_intersection() {
 
     let selected = batch.with_selection(every(64, 2));
     let mask = every(64, 3);
-    let filter = ExprCompiler::compile_filter(&lit(true), &selected.schema, None).unwrap();
+    let filter = ExprCompiler::compile_filter(&lit(true), &selected.schema).unwrap();
     bounded(1 << 20, || {
         let out = filter
             .eval_filter_with_active(&selected, Some(&mask))
@@ -1535,8 +1502,7 @@ fn round26_filter_distinguishes_borrowed_slice_and_owned_intersection() {
     });
     let selected =
         input(vec![("v", Vector::new_constant(1_i64.into(), 64))]).with_selection(every(64, 2));
-    let comparison =
-        ExprCompiler::compile_one(&col("v").eq(lit(1_i64)), &selected.schema, None).unwrap();
+    let comparison = ExprCompiler::compile_one(&col("v").eq(lit(1_i64)), &selected.schema).unwrap();
     bounded(1 << 20, || {
         let out = comparison.eval_one(&selected, Some(&mask)).unwrap();
         assert_eq!(out.null_bitmap(), every(64, 6).bitmap().cloned());
@@ -1571,7 +1537,6 @@ fn round26_unsafe_filter_gathers_only_referenced_slots() {
     let filter = ExprCompiler::compile_filter(
         &cast(col("s"), DataType::Int64).eq(lit(1_i64)),
         &batch.schema,
-        None,
     )
     .unwrap();
     let mask = every(n, 5);
@@ -1607,7 +1572,7 @@ fn round27_variant_cast_admits_slices_row_and_final_arena() {
     });
     let batch = input(vec![("v", int64s(n, |i| i as i64))]);
     let program =
-        ExprCompiler::compile_one(&cast(col("v"), DataType::Variant), &batch.schema, None).unwrap();
+        ExprCompiler::compile_one(&cast(col("v"), DataType::Variant), &batch.schema).unwrap();
     expect_projection_limit(&program, &batch, None);
     let peak = bounded(4 << 20, || {
         let out = program.eval_one(&batch, None).unwrap();
@@ -1625,7 +1590,7 @@ fn round27_variant_cast_admits_slices_row_and_final_arena() {
         Vector::from_scalars(&DataType::Utf8, &[text]).unwrap(),
     )]);
     let program =
-        ExprCompiler::compile_one(&cast(col("v"), DataType::Variant), &batch.schema, None).unwrap();
+        ExprCompiler::compile_one(&cast(col("v"), DataType::Variant), &batch.schema).unwrap();
     expect_projection_limit(&program, &batch, None);
 }
 
@@ -1642,7 +1607,7 @@ fn round27_variant_display_admits_and_reuses_hex_scratch() {
         Vector::from_scalars(&DataType::Variant, &[binary.clone(), binary]).unwrap(),
     )]);
     let program =
-        ExprCompiler::compile_one(&cast(col("v"), DataType::Utf8), &batch.schema, None).unwrap();
+        ExprCompiler::compile_one(&cast(col("v"), DataType::Utf8), &batch.schema).unwrap();
     let first = input(vec![("v", batch.column(0).slice(0, 1))]);
     expect_projection_limit(&program, &first, None);
     let peak = bounded(2 << 20, || {
@@ -1669,7 +1634,7 @@ fn round27_flatten_charges_one_copy_of_a_terminal_constant() {
     );
     let batch = input(vec![("v", dict)]);
     let program =
-        ExprCompiler::compile_one(&cast(col("v"), DataType::Int64), &batch.schema, None).unwrap();
+        ExprCompiler::compile_one(&cast(col("v"), DataType::Int64), &batch.schema).unwrap();
     // Collapsed Constant casts directly to Constant(1) without materializing the 2 MiB string.
     bounded(1 << 20, || {
         assert_eq!(
@@ -1714,7 +1679,7 @@ fn round27_guard_skips_settled_rows_and_admits_live_dictionary_decodes() {
         ]);
         let rhs = binary(lit(1_i64), BinaryOp::IntDiv, col("d")).gt(lit(0_i64));
         let program =
-            ExprCompiler::compile_one(&binary(col("flag"), op, rhs), &batch.schema, None).unwrap();
+            ExprCompiler::compile_one(&binary(col("flag"), op, rhs), &batch.schema).unwrap();
         assert!(matches!(root(&program, 0), Op::Guard(..)));
         if divisor == 0 {
             bounded(1 << 20, || {
@@ -1758,7 +1723,7 @@ fn round27_decimal_product_admits_adjustment_only_on_fallback() {
             ("price", decimal(200, nulls)),
             ("discount", decimal(25, None)),
         ]);
-        let program = ExprCompiler::compile_one(&product, &batch.schema, None).unwrap();
+        let program = ExprCompiler::compile_one(&product, &batch.schema).unwrap();
         assert!(matches!(root(&program, 0), Op::AdjustedDecimalProduct(_)));
         bounded(1 << 20, || {
             let out = program.eval_one(&batch, None).unwrap();
@@ -1782,7 +1747,7 @@ fn round27_literal_in_admits_nested_code_and_entry_bitmaps() {
     });
     let batch = input(vec![("k", dict)]);
     let expr = membership(col("k"), vec![lit(1_i64), lit(3_i64)], false);
-    let program = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
+    let program = ExprCompiler::compile_one(&expr, &batch.schema).unwrap();
     assert!(matches!(root(&program, 0), Op::LiteralIn(_)));
     bounded(1 << 20, || {
         let out = program.eval_one(&batch, None).unwrap();
@@ -1799,8 +1764,7 @@ fn round27_string_kernels_borrow_dictionary_lanes() {
     let mask = every(batch.num_rows, 2);
     for (func, length) in [(ScalarFunc::Length, 2), (ScalarFunc::OctetLength, 3)] {
         let program =
-            ExprCompiler::compile_one(&scalar_fn(func, vec![col("s")]), &batch.schema, None)
-                .unwrap();
+            ExprCompiler::compile_one(&scalar_fn(func, vec![col("s")]), &batch.schema).unwrap();
         bounded(420_000, || {
             let out = program.eval_one(&batch, Some(&mask)).unwrap();
             assert_eq!(out.get_scalar(0), ScalarValue::Int32(length));
@@ -1811,9 +1775,8 @@ fn round27_string_kernels_borrow_dictionary_lanes() {
     // At one entry per row the registry skips its dictionary optimization.
     let dense = Vector::Flat(Vector::new_constant("éa".into(), 50_000).to_flat());
     let batch = input(vec![("s", repeated(dense, 50_000))]);
-    let program = |func| {
-        ExprCompiler::compile_one(&scalar_fn(func, vec![col("s")]), &batch.schema, None).unwrap()
-    };
+    let program =
+        |func| ExprCompiler::compile_one(&scalar_fn(func, vec![col("s")]), &batch.schema).unwrap();
     bounded(1 << 20, || {
         let out = program(ScalarFunc::Upper).eval_one(&batch, None).unwrap();
         assert!(matches!(&out, Vector::Flat(FlatVector::Utf8 { .. })));
@@ -1854,12 +1817,9 @@ fn round27_dictionary_function_admits_used_codes_and_retains_intersection() {
         assert_eq!(held_bytes(), 0);
     });
     let batch = input(vec![("s", Vector::Dictionary(dict))]);
-    let program = ExprCompiler::compile_one(
-        &scalar_fn(ScalarFunc::Upper, vec![col("s")]),
-        &batch.schema,
-        None,
-    )
-    .unwrap();
+    let program =
+        ExprCompiler::compile_one(&scalar_fn(ScalarFunc::Upper, vec![col("s")]), &batch.schema)
+            .unwrap();
     let mask = every(n, 2);
     expect_projection_limit(&program, &batch, Some(&mask));
     bounded(2 << 20, || {
@@ -1894,7 +1854,7 @@ fn round27_filter_checks_only_referenced_input_bitmaps() {
     });
     let batch = input(vec![("s", strings), ("flag", flags)]);
     for (expr, expected) in [(lit(true), n), (col("flag"), n / 2)] {
-        let program = ExprCompiler::compile_filter(&expr, &batch.schema, None).unwrap();
+        let program = ExprCompiler::compile_filter(&expr, &batch.schema).unwrap();
         let peak = bounded(1, || {
             let out = program.eval_filter(&batch).unwrap();
             assert_eq!(out.active_count(), expected);
@@ -1917,7 +1877,7 @@ fn round27_boolean_nullif_borrows_keep_mask_without_codes() {
         ScalarValue::Null(DataType::Boolean),
     ] {
         let expr = scalar_fn(ScalarFunc::NullIf, vec![lit(left.clone()), col("b")]);
-        let program = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
+        let program = ExprCompiler::compile_one(&expr, &batch.schema).unwrap();
         bounded(1 << 20, || {
             let out = program.eval_one(&batch, None).unwrap();
             assert!(out.is_null(0));
@@ -1940,7 +1900,7 @@ fn round27_masked_string_broadcast_admits_codes_only_for_non_null() {
     let mask = every(n, 2);
     let batch = input(vec![("s", Vector::new_null(DataType::Utf8, n))]);
     let expr = scalar_fn(ScalarFunc::Upper, vec![col("s")]);
-    let program = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
+    let program = ExprCompiler::compile_one(&expr, &batch.schema).unwrap();
     bounded(4096, || {
         let out = program.eval_one(&batch, Some(&mask)).unwrap();
         assert!(matches!(&out, Vector::Constant(c) if c.value().is_null()));
@@ -1964,7 +1924,7 @@ fn round27_temporal_cast_shares_values_and_codes() {
     });
     let batch = input(vec![("t", repeated(entries, 1_000_000))]);
     let program =
-        ExprCompiler::compile_one(&cast(col("t"), DataType::Int64), &batch.schema, None).unwrap();
+        ExprCompiler::compile_one(&cast(col("t"), DataType::Int64), &batch.schema).unwrap();
     assert_eq!(
         batch.column(0).cast_workspace(&DataType::Int64, false),
         prepare::bitmap_bytes(200_000)
@@ -2008,7 +1968,7 @@ fn round27_between_recurses_or_borrows_when_entry_masks_do_not_fit() {
     ] {
         let batch = input(vec![("k", repeated(values, n))]);
         let program =
-            ExprCompiler::compile_filter(&range(col("k"), 10, false), &batch.schema, None).unwrap();
+            ExprCompiler::compile_filter(&range(col("k"), 10, false), &batch.schema).unwrap();
         let bits = bitmap_allocation(n);
         let peak = bounded(1 << 20, || {
             let out = program.eval_filter(&batch).unwrap();
@@ -2041,7 +2001,7 @@ fn round27_between_recurses_or_borrows_when_entry_masks_do_not_fit() {
         high: Box::new(lit("b")),
         negated: false,
     };
-    let program = ExprCompiler::compile_filter(&expr, &batch.schema, None).unwrap();
+    let program = ExprCompiler::compile_filter(&expr, &batch.schema).unwrap();
     bounded(bitmap_allocation(128), || {
         let out = program.eval_filter(&batch).unwrap();
         assert_eq!(out, every(128, 2));
@@ -2057,7 +2017,7 @@ fn round27_scalar_in_and_between_borrow_matching_selections() {
         membership(col("k"), vec![lit(1_i64), lit(2_i64)], false),
         range(col("k"), 3, false),
     ] {
-        let program = ExprCompiler::compile_filter(&expr, &batch.schema, None).unwrap();
+        let program = ExprCompiler::compile_filter(&expr, &batch.schema).unwrap();
         let peak = bounded(1, || {
             assert!(program.eval_filter(&batch).unwrap().is_all_selected());
             let out = program
@@ -2106,7 +2066,7 @@ fn nullif_validity_keeps_constant_columns_scalar() {
             (is_null(value.clone()), is_null_result),
             (goose_ir::is_not_null(value), !is_null_result),
         ] {
-            let program = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
+            let program = ExprCompiler::compile_one(&expr, &batch.schema).unwrap();
             let _scope = pool.enter_eval_memory_scope();
             let out = program.eval_one(&batch, None).unwrap();
             assert!(matches!(&out, Vector::Constant(c)
@@ -2125,7 +2085,7 @@ fn masked_constant_nullif_marks_inactive_rows_null() {
     ]);
     let active = SelectivityVector::from_bitmap(Bitmap::from_bools(&[true, false, true]));
     let expr = is_null(scalar_fn(ScalarFunc::NullIf, vec![col("a"), col("b")]));
-    let program = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
+    let program = ExprCompiler::compile_one(&expr, &batch.schema).unwrap();
     let out = program.eval_one(&batch, Some(&active)).unwrap();
     assert_eq!(values(&out), [false, true, false].map(ScalarValue::Boolean));
 }
@@ -2142,7 +2102,7 @@ fn nullif_validity_respects_nullable_operands() {
             (is_null(value.clone()), nulls),
             (goose_ir::is_not_null(value), nulls.map(|b| !b)),
         ] {
-            let program = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
+            let program = ExprCompiler::compile_one(&expr, &batch.schema).unwrap();
             let out = program.eval_one(&batch, None).unwrap();
             assert_eq!(values(&out), expected.map(ScalarValue::Boolean));
         }
@@ -2165,7 +2125,7 @@ fn arithmetic_admits_dictionary_entries_and_reuses_codes() {
     )
     .unwrap();
     let key = binary(col("k"), BinaryOp::Add, lit(1_i64));
-    let program = ExprCompiler::compile_one(&key, &batch.schema, None).unwrap();
+    let program = ExprCompiler::compile_one(&key, &batch.schema).unwrap();
     let pool = goose_exec::memory_pool::MemoryPool::new(1 << 20);
     {
         let _scope = pool.enter_eval_memory_scope();
@@ -2199,7 +2159,7 @@ fn subtraction_borrows_left_broadcast_at_dictionary_cardinality() {
     )
     .unwrap();
     let key = binary(lit(10_i64), BinaryOp::Sub, col("k"));
-    let program = ExprCompiler::compile_one(&key, &batch.schema, None).unwrap();
+    let program = ExprCompiler::compile_one(&key, &batch.schema).unwrap();
     let pool = goose_exec::memory_pool::MemoryPool::new(1 << 20);
     {
         let _scope = pool.enter_eval_memory_scope();
@@ -2242,7 +2202,7 @@ fn unused_dictionary_divisor_requires_dense_admission_on_fallback() {
     )
     .unwrap();
     let key = binary(lit(8_i64), BinaryOp::IntDiv, col("k"));
-    let program = ExprCompiler::compile_one(&key, &batch.schema, None).unwrap();
+    let program = ExprCompiler::compile_one(&key, &batch.schema).unwrap();
     // Dictionary `active_codes` skips the unused `0` divisor entry and preserves encoding in O(1).
     for limit in [64 << 10, 1 << 20, 2 << 20] {
         let pool = goose_exec::memory_pool::MemoryPool::new(limit);
@@ -2272,7 +2232,7 @@ fn simple_case_retires_each_replaced_operand() {
         else_expr: Some(Box::new(lit(-1_i64))),
         data_type: DataType::Int64,
     };
-    let program = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
+    let program = ExprCompiler::compile_one(&expr, &batch.schema).unwrap();
     let pool = goose_exec::memory_pool::MemoryPool::new(8 << 20);
     {
         let _scope = pool.enter_eval_memory_scope();
@@ -2288,7 +2248,7 @@ fn simple_case_retires_each_replaced_operand() {
 }
 
 #[test]
-fn projections_and_filters_match_the_evaluator_with_and_without_hints() {
+fn projections_and_filters_match_the_evaluator_on_dense_and_selected_batches() {
     let batch = batch();
     let active = SelectivityVector::from_bitmap(Bitmap::from_bools(&[false, true, true]));
     let selected = batch.clone().with_selection(active.clone());
@@ -2296,39 +2256,34 @@ fn projections_and_filters_match_the_evaluator_with_and_without_hints() {
         binary(col("n"), BinaryOp::Add, lit(1_i64)),
         binary(col("n"), BinaryOp::Gt, lit(0_i64)),
     ];
-    let hints = CompileHints::new().with_infallible_outputs(vec![true, true]);
-    let single = CompileHints::new().with_infallible_outputs(vec![true]);
-    for hints in [None, Some(&hints)] {
-        let program = ExprCompiler::compile(&exprs, &batch.schema, hints).unwrap();
-        assert_eq!(program.bound_slots_ref().len(), 1);
-        assert_eq!(
-            program.output_types(),
-            &[DataType::Int64, DataType::Boolean]
-        );
-        let hints = hints.map(|_| &single);
-        for input in [&batch, &selected] {
-            let outputs = program.eval(input).unwrap();
-            let mask = input.selection.as_ref();
-            let explicit = program.eval_with_active(&batch, mask).unwrap();
-            for (i, expr) in exprs.iter().enumerate() {
-                let expected = expr_compile::eval_expr(expr, input).unwrap();
-                let one = ExprCompiler::compile_one(expr, &batch.schema, hints).unwrap();
-                let result = one.eval_one(&batch, mask).unwrap();
-                for actual in [&outputs[i], &explicit[i], &result] {
-                    assert_eq!(actual.data_type(), program.output_types()[i]);
-                    assert_eq!(values(actual), values(&expected));
-                }
+    let program = ExprCompiler::compile(&exprs, &batch.schema).unwrap();
+    assert_eq!(program.bound_slots_ref().len(), 1);
+    assert_eq!(
+        program.output_types(),
+        &[DataType::Int64, DataType::Boolean]
+    );
+    for input in [&batch, &selected] {
+        let outputs = program.eval(input).unwrap();
+        let mask = input.selection.as_ref();
+        let explicit = program.eval_with_active(&batch, mask).unwrap();
+        for (i, expr) in exprs.iter().enumerate() {
+            let expected = expr_compile::eval_expr(expr, input).unwrap();
+            let one = ExprCompiler::compile_one(expr, &batch.schema).unwrap();
+            let result = one.eval_one(&batch, mask).unwrap();
+            for actual in [&outputs[i], &explicit[i], &result] {
+                assert_eq!(actual.data_type(), program.output_types()[i]);
+                assert_eq!(values(actual), values(&expected));
             }
-            let filter = ExprCompiler::compile_filter(&exprs[1], &batch.schema, hints).unwrap();
-            let actual = filter.eval_one(&batch, mask).unwrap();
-            assert_eq!(actual.data_type(), filter.output_types()[0]);
-            let expected = expr_compile::eval_filter(&exprs[1], input).unwrap();
-            assert_eq!(filter.eval_filter(input).unwrap(), expected);
-            assert_eq!(
-                filter.eval_filter_with_active(&batch, mask).unwrap(),
-                expected
-            );
         }
+        let filter = ExprCompiler::compile_filter(&exprs[1], &batch.schema).unwrap();
+        let actual = filter.eval_one(&batch, mask).unwrap();
+        assert_eq!(actual.data_type(), filter.output_types()[0]);
+        let expected = expr_compile::eval_filter(&exprs[1], input).unwrap();
+        assert_eq!(filter.eval_filter(input).unwrap(), expected);
+        assert_eq!(
+            filter.eval_filter_with_active(&batch, mask).unwrap(),
+            expected
+        );
     }
 }
 
@@ -2341,14 +2296,14 @@ fn explicit_widening_and_try_preserve_single_pass_resolved_types() {
         right: Box::new(lit(1_i32)),
         data_type: DataType::Int64,
     };
-    let program = ExprCompiler::compile_one(&widened, &batch.schema, None).unwrap();
+    let program = ExprCompiler::compile_one(&widened, &batch.schema).unwrap();
     assert_eq!(program.output_types(), &[DataType::Int64]);
     let actual = program.eval_one(&batch, None).unwrap();
     assert_eq!(actual.data_type(), DataType::Int64);
     assert_eq!(actual.get_scalar(0), ScalarValue::Int64(1 << 31));
 
     let try_widened = Expr::Try(Box::new(widened));
-    let try_prog = ExprCompiler::compile_one(&try_widened, &batch.schema, None).unwrap();
+    let try_prog = ExprCompiler::compile_one(&try_widened, &batch.schema).unwrap();
     assert_eq!(try_prog.output_types(), &[DataType::Int64]);
     let empty_mask = SelectivityVector::empty(batch.num_rows);
     let actual = try_prog.eval_one(&batch, Some(&empty_mask)).unwrap();
@@ -2365,13 +2320,12 @@ fn explicit_widening_and_try_preserve_single_pass_resolved_types() {
     let already_bound = goose_function::type_check_expr(prod.clone(), &mixed_schema).unwrap();
     assert_eq!(already_bound.get_type(), DataType::Decimal(20, 0));
 
-    let plain = ExprCompiler::compile_one(&prod, &mixed_schema, None).unwrap();
-    let recompiled = ExprCompiler::compile_one(&already_bound, &mixed_schema, None).unwrap();
+    let plain = ExprCompiler::compile_one(&prod, &mixed_schema).unwrap();
+    let recompiled = ExprCompiler::compile_one(&already_bound, &mixed_schema).unwrap();
     let wrapped =
-        ExprCompiler::compile_one(&Expr::Try(Box::new(prod.clone())), &mixed_schema, None).unwrap();
+        ExprCompiler::compile_one(&Expr::Try(Box::new(prod.clone())), &mixed_schema).unwrap();
     let wrapped_bound =
-        ExprCompiler::compile_one(&Expr::Try(Box::new(already_bound)), &mixed_schema, None)
-            .unwrap();
+        ExprCompiler::compile_one(&Expr::Try(Box::new(already_bound)), &mixed_schema).unwrap();
     let abs_wrapped = ExprCompiler::compile_one(
         &Expr::ScalarFunction {
             func: ScalarFunc::Abs,
@@ -2379,7 +2333,6 @@ fn explicit_widening_and_try_preserve_single_pass_resolved_types() {
             data_type: DataType::Null,
         },
         &mixed_schema,
-        None,
     )
     .unwrap();
     assert_eq!(plain.output_types(), &[DataType::Decimal(20, 0)]);
@@ -2466,7 +2419,7 @@ fn explicit_widening_and_try_preserve_single_pass_resolved_types() {
         ],
         data_type: DataType::Null,
     };
-    let round_prog = ExprCompiler::compile_one(&round_neg, &special_schema, None).unwrap();
+    let round_prog = ExprCompiler::compile_one(&round_neg, &special_schema).unwrap();
     assert_eq!(round_prog.output_types(), &[DataType::Decimal(8, 0)]);
     let round_out = round_prog.eval_one(&special_batch, None).unwrap();
     assert_eq!(round_out.data_type(), DataType::Decimal(8, 0));
@@ -2474,7 +2427,7 @@ fn explicit_widening_and_try_preserve_single_pass_resolved_types() {
 
     for op in [BinaryOp::Add, BinaryOp::Sub] {
         let date_null = binary(col("dt"), op, lit(ScalarValue::Null(DataType::Null)));
-        let prog = ExprCompiler::compile_one(&date_null, &special_schema, None).unwrap();
+        let prog = ExprCompiler::compile_one(&date_null, &special_schema).unwrap();
         assert_eq!(prog.output_types(), &[DataType::Date32]);
         let out = prog.eval_one(&special_batch, None).unwrap();
         assert_eq!(out.data_type(), DataType::Date32);
@@ -2497,7 +2450,7 @@ fn explicit_widening_and_try_preserve_single_pass_resolved_types() {
         data_type: DataType::Null,
     };
     let added = binary(case_expr, BinaryOp::Add, lit(1_i32));
-    let case_prog = ExprCompiler::compile_one(&added, &case_schema, None).unwrap();
+    let case_prog = ExprCompiler::compile_one(&added, &case_schema).unwrap();
     assert_eq!(case_prog.output_types(), &[DataType::Int64]);
     let case_batch = RowVector::new(
         Arc::clone(&case_schema),
@@ -2517,21 +2470,21 @@ fn explicit_widening_and_try_preserve_single_pass_resolved_types() {
     // Public IR builders (`scalar_fn`, `binary`) attach provisional types before column
     // binding; ExprCompiler must accept them while still rejecting explicit mismatches.
     let coal_builder = goose_ir::scalar_fn(ScalarFunc::Coalesce, vec![col("n"), lit(0_i32)]);
-    let coal_prog = ExprCompiler::compile_one(&coal_builder, &batch.schema, None).unwrap();
+    let coal_prog = ExprCompiler::compile_one(&coal_builder, &batch.schema).unwrap();
     assert_eq!(coal_prog.output_types(), &[DataType::Int64]);
     let date_sub = binary(
         lit(ScalarValue::Date32(10)),
         BinaryOp::Sub,
         lit(ScalarValue::Date32(3)),
     );
-    let date_sub_prog = ExprCompiler::compile_one(&date_sub, &batch.schema, None).unwrap();
+    let date_sub_prog = ExprCompiler::compile_one(&date_sub, &batch.schema).unwrap();
     assert_eq!(date_sub_prog.output_types(), &[DataType::Int64]);
     let date_sub_out = date_sub_prog.eval_one(&batch, None).unwrap();
     assert_eq!(date_sub_out.get_scalar(0), ScalarValue::Int64(7));
 
     // Unary negation wrapping a public builder with provisional metadata compiles cleanly.
     let neg_coal = goose_ir::unary(UnaryOp::Neg, coal_builder);
-    let neg_coal_prog = ExprCompiler::compile_one(&neg_coal, &batch.schema, None).unwrap();
+    let neg_coal_prog = ExprCompiler::compile_one(&neg_coal, &batch.schema).unwrap();
     assert_eq!(neg_coal_prog.output_types(), &[DataType::Int64]);
     assert_eq!(
         neg_coal_prog.eval_one(&batch, None).unwrap().get_scalar(0),
@@ -2565,7 +2518,7 @@ fn explicit_widening_and_try_preserve_single_pass_resolved_types() {
             },
         ],
     );
-    let round_cast_prog = ExprCompiler::compile_one(&round_cast, &round_cast_schema, None).unwrap();
+    let round_cast_prog = ExprCompiler::compile_one(&round_cast, &round_cast_schema).unwrap();
     assert_eq!(round_cast_prog.output_types(), &[DataType::Decimal(3, 0)]);
     let round_cast_out = round_cast_prog.eval_one(&round_cast_batch, None).unwrap();
     assert_eq!(round_cast_out.data_type(), DataType::Decimal(3, 0));
@@ -2596,7 +2549,7 @@ fn explicit_widening_and_try_preserve_single_pass_resolved_types() {
         right: Box::new(lit(1_i32)),
         data_type: DataType::Int64,
     };
-    let wide_coal_prog = ExprCompiler::compile_one(&wide_coal_add, &i32_schema, None).unwrap();
+    let wide_coal_prog = ExprCompiler::compile_one(&wide_coal_add, &i32_schema).unwrap();
     assert_eq!(wide_coal_prog.output_types(), &[DataType::Int64]);
     let wide_coal_out = wide_coal_prog.eval_one(&i32_batch, None).unwrap();
     assert_eq!(wide_coal_out.data_type(), DataType::Int64);
@@ -2620,8 +2573,8 @@ fn explicit_widening_and_try_preserve_single_pass_resolved_types() {
         lit(1.0_f32),
     );
     let bound_f32_add = goose_function::type_check_expr(raw_f32_add.clone(), &f32_schema).unwrap();
-    let raw_f32_prog = ExprCompiler::compile_one(&raw_f32_add, &f32_schema, None).unwrap();
-    let bound_f32_prog = ExprCompiler::compile_one(&bound_f32_add, &f32_schema, None).unwrap();
+    let raw_f32_prog = ExprCompiler::compile_one(&raw_f32_add, &f32_schema).unwrap();
+    let bound_f32_prog = ExprCompiler::compile_one(&bound_f32_add, &f32_schema).unwrap();
     assert_eq!(raw_f32_prog.output_types(), &[DataType::Float32]);
     assert_eq!(bound_f32_prog.output_types(), &[DataType::Float32]);
     assert_eq!(
@@ -2665,7 +2618,7 @@ fn explicit_widening_and_try_preserve_single_pass_resolved_types() {
         BinaryOp::Add,
         lit(ScalarValue::Decimal128(1, 1, 0)),
     );
-    let prov_dec_prog = ExprCompiler::compile_one(&prov_dec_add, &dec5_schema, None).unwrap();
+    let prov_dec_prog = ExprCompiler::compile_one(&prov_dec_add, &dec5_schema).unwrap();
     assert_eq!(prov_dec_prog.output_types(), &[DataType::Decimal(6, 0)]);
     let prov_dec_out = prov_dec_prog.eval_one(&dec5_batch, None).unwrap();
     assert_eq!(prov_dec_out.data_type(), DataType::Decimal(6, 0));
@@ -2696,7 +2649,7 @@ fn explicit_widening_and_try_preserve_single_pass_resolved_types() {
         data_type: DataType::Utf8,
     };
     let ts_eq = binary(col("ts"), BinaryOp::Eq, ts_lit.clone());
-    let ts_eq_prog = ExprCompiler::compile_filter(&ts_eq, &ts_schema, None).unwrap();
+    let ts_eq_prog = ExprCompiler::compile_filter(&ts_eq, &ts_schema).unwrap();
     assert_eq!(ts_eq_prog.eval_filter(&ts_batch).unwrap().active_count(), 1);
     let ts_between = Expr::Between {
         expr: Box::new(col("ts")),
@@ -2704,7 +2657,7 @@ fn explicit_widening_and_try_preserve_single_pass_resolved_types() {
         low: Box::new(ts_lit.clone()),
         high: Box::new(ts_lit),
     };
-    let ts_between_prog = ExprCompiler::compile_filter(&ts_between, &ts_schema, None).unwrap();
+    let ts_between_prog = ExprCompiler::compile_filter(&ts_between, &ts_schema).unwrap();
     assert_eq!(
         ts_between_prog
             .eval_filter(&ts_batch)
@@ -2756,9 +2709,7 @@ fn rejects_unsound_types_invalid_literals_boolean_arithmetic_and_narrowing_div()
         },
     ] {
         assert_eq!(
-            ExprCompiler::compile_one(&bad, &schema, None)
-                .unwrap_err()
-                .code,
+            ExprCompiler::compile_one(&bad, &schema).unwrap_err().code,
             ErrorCode::TypeMismatch
         );
     }
@@ -2770,7 +2721,7 @@ fn rejects_unsound_types_invalid_literals_boolean_arithmetic_and_narrowing_div()
         lit(ScalarValue::Decimal128(1, 1, 0)),
     );
     assert_eq!(
-        ExprCompiler::compile_one(&bad_dec, &schema, None)
+        ExprCompiler::compile_one(&bad_dec, &schema)
             .unwrap_err()
             .code,
         ErrorCode::Overflow
@@ -2779,17 +2730,17 @@ fn rejects_unsound_types_invalid_literals_boolean_arithmetic_and_narrowing_div()
     // Invalid decimal precision/scale in schema must return an error instead of panicking.
     let bad_dec_schema = Schema::new(vec![Field::new("d", DataType::Decimal(10, -1), true)]);
     let round_bad = goose_ir::scalar_fn(ScalarFunc::Round, vec![col("d"), lit(1_i64)]);
-    assert!(ExprCompiler::compile_one(&round_bad, &bad_dec_schema, None).is_err());
+    assert!(ExprCompiler::compile_one(&round_bad, &bad_dec_schema).is_err());
 
     let floor_x = Expr::ScalarFunction {
         func: ScalarFunc::Floor,
         args: vec![col("x")],
         data_type: DataType::Null,
     };
-    let prog = ExprCompiler::compile_one(&floor_x, &schema, None).unwrap();
+    let prog = ExprCompiler::compile_one(&floor_x, &schema).unwrap();
     assert_eq!(prog.output_types(), &[DataType::Float64]);
     assert_eq!(
-        ExprCompiler::compile_filter(&floor_x, &schema, None)
+        ExprCompiler::compile_filter(&floor_x, &schema)
             .unwrap_err()
             .code,
         ErrorCode::TypeMismatch
@@ -2800,14 +2751,13 @@ fn rejects_unsound_types_invalid_literals_boolean_arithmetic_and_narrowing_div()
         args: vec![col("n"), lit(0_i32)],
         data_type: DataType::Null,
     };
-    let prog = ExprCompiler::compile_one(&coalesce, &schema, None).unwrap();
+    let prog = ExprCompiler::compile_one(&coalesce, &schema).unwrap();
     assert_eq!(prog.output_types(), &[DataType::Int64]);
 }
 
 #[test]
-fn validation_reaches_nested_inputs_even_with_proofs() {
+fn validation_reaches_nested_inputs() {
     let schema = &batch().schema;
-    let hints = CompileHints::new().with_infallible_outputs(vec![true]);
     let abs = |args| Expr::ScalarFunction {
         func: ScalarFunc::Abs,
         args,
@@ -2834,16 +2784,16 @@ fn validation_reaches_nested_inputs_even_with_proofs() {
         abs(vec![col("n"), col("n")]),
         abs(vec![count_star()]),
     ] {
-        let err = ExprCompiler::compile_one(&expr, schema, Some(&hints)).unwrap_err();
+        let err = ExprCompiler::compile_one(&expr, schema).unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidSql);
-        assert!(ExprCompiler::compile_filter(&is_null(expr), schema, None).is_err());
+        assert!(ExprCompiler::compile_filter(&is_null(expr), schema).is_err());
     }
 }
 
 #[test]
 fn every_evaluation_checks_width_types_physical_vectors_and_bindings() {
     let schema = &batch().schema;
-    let program = ExprCompiler::compile_filter(&is_null(col("n")), schema, None).unwrap();
+    let program = ExprCompiler::compile_filter(&is_null(col("n")), schema).unwrap();
     for fields in [
         vec![],
         vec![Field::new("n", DataType::Utf8, true)],
@@ -2882,7 +2832,7 @@ fn every_evaluation_checks_width_types_physical_vectors_and_bindings() {
     )]));
     let narrow_col = Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(125)]).unwrap();
     let narrow_batch = RowVector::new(Arc::clone(&dec_schema), vec![narrow_col]).unwrap();
-    let dec_prog = ExprCompiler::compile_one(&col("d"), &dec_schema, None).unwrap();
+    let dec_prog = ExprCompiler::compile_one(&col("d"), &dec_schema).unwrap();
     let out = dec_prog.eval_one(&narrow_batch, None).unwrap();
     assert_eq!(out.data_type(), DataType::Decimal(10, 2));
 
@@ -2908,7 +2858,7 @@ fn every_evaluation_checks_width_types_physical_vectors_and_bindings() {
         true,
     )]));
     let tight_sum = binary(col("d"), BinaryOp::Add, col("d"));
-    let tight_prog = ExprCompiler::compile_one(&tight_sum, &tight_dec_schema, None).unwrap();
+    let tight_prog = ExprCompiler::compile_one(&tight_sum, &tight_dec_schema).unwrap();
     assert!(tight_prog.is_infallible());
     let overflow_const = RowVector::new(
         Arc::clone(&tight_dec_schema),
@@ -2963,12 +2913,12 @@ fn every_evaluation_checks_width_types_physical_vectors_and_bindings() {
     let renamed = RowVector::empty(Arc::new(Schema::new(vec![
         Field::new("other", DataType::Int64, true).with_id(ColumnId(1)),
     ])));
-    let unbound = ExprCompiler::compile_one(&col("n"), &named, None).unwrap();
+    let unbound = ExprCompiler::compile_one(&col("n"), &named).unwrap();
     assert!(unbound.try_eval_one_trusted(&renamed, None).is_none());
     assert!(unbound.eval(&renamed).is_err());
 
     let column = col_with_id(ColumnId(1), None, "n", DataType::Int64);
-    let program = ExprCompiler::compile_one(&column, schema, None).unwrap();
+    let program = ExprCompiler::compile_one(&column, schema).unwrap();
     let rebound = schema.field(0).clone().with_id(ColumnId(2));
     let input = RowVector::empty(Arc::new(Schema::new(vec![rebound])));
     assert!(program.eval(&input).is_err());
@@ -2980,7 +2930,7 @@ fn active_mask_length_and_batch_selection_intersection_are_enforced() {
     let sel = SelectivityVector::from_bitmap(Bitmap::from_bools(&[true, false, false]));
     let selected = batch.clone().with_selection(sel);
     let pred = binary(col("n"), BinaryOp::Gt, lit(0_i64));
-    let filter = ExprCompiler::compile_filter(&pred, &batch.schema, None).unwrap();
+    let filter = ExprCompiler::compile_filter(&pred, &batch.schema).unwrap();
 
     // Explicit mask selecting row 2 must NOT reactivate row 2 filtered out by batch.selection.
     let other = SelectivityVector::from_bitmap(Bitmap::from_bools(&[false, false, true]));
@@ -3005,44 +2955,28 @@ fn active_mask_length_and_batch_selection_intersection_are_enforced() {
 }
 
 #[test]
-fn filter_type_and_hint_dimensions_are_checked() {
+fn filter_type_is_checked_at_compilation_and_evaluation() {
     let schema = &batch().schema;
-    assert!(ExprCompiler::compile_filter(&lit(1_i64), schema, None).is_err());
+    assert!(ExprCompiler::compile_filter(&lit(1_i64), schema).is_err());
     // Even a program compiled via compile_one cannot bypass the filter contract.
     let non_bool =
-        ExprCompiler::compile_one(&lit(ScalarValue::Null(DataType::Int64)), schema, None).unwrap();
+        ExprCompiler::compile_one(&lit(ScalarValue::Null(DataType::Int64)), schema).unwrap();
     assert_eq!(
         non_bool.eval_filter(&batch()).unwrap_err().code,
         ErrorCode::TypeMismatch
     );
     let null = lit(ScalarValue::Null(DataType::Null));
-    assert!(ExprCompiler::compile_filter(&null, schema, None).is_ok());
-    for hints in [
-        CompileHints::new().with_non_null_slots(2, [1]),
-        CompileHints::new().with_infallible_outputs(vec![false, false]),
-    ] {
-        assert!(ExprCompiler::compile_one(&col("n"), schema, Some(&hints)).is_err());
-    }
+    assert!(ExprCompiler::compile_filter(&null, schema).is_ok());
 }
 
 #[test]
-fn hints_extend_static_proofs_by_output_index() {
+fn infallibility_is_derived_for_each_output() {
     let schema = &batch().schema;
     let exprs = [col("n"), binary(col("n"), BinaryOp::Add, lit(1_i64))];
-    let program = ExprCompiler::compile(&exprs, schema, None).unwrap();
+    let program = ExprCompiler::compile(&exprs, schema).unwrap();
     assert!(!program.is_infallible());
     assert!(program.is_output_infallible(0));
     assert!(!program.is_output_infallible(1));
-    assert!(CompileHints::new().is_empty());
-    let hints = CompileHints::new()
-        .with_non_null_slots(1, [0, 3])
-        .with_infallible_outputs(vec![false, true]);
-    assert!(!hints.is_empty());
-    assert_eq!(hints.non_null_slots(), &[true]);
-    assert!(hints.is_slot_non_null(0));
-    assert!(!hints.is_slot_non_null(3));
-    let program = ExprCompiler::compile(&exprs, schema, Some(&hints)).unwrap();
-    assert!(program.is_infallible());
     assert!(!program.is_output_infallible(2));
 }
 
@@ -3050,7 +2984,7 @@ fn hints_extend_static_proofs_by_output_index() {
 fn single_output_methods_reject_empty_and_multi_output_programs() {
     let batch = batch();
     for exprs in [vec![], vec![col("n"), col("n")]] {
-        let program = ExprCompiler::compile(&exprs, &batch.schema, None).unwrap();
+        let program = ExprCompiler::compile(&exprs, &batch.schema).unwrap();
         assert_eq!(program.is_empty(), exprs.is_empty());
         assert!(program.eval_one(&batch, None).is_err());
         assert!(program.eval_filter(&batch).is_err());
@@ -3088,7 +3022,7 @@ fn compiled_upper_preserves_dictionary_codes() {
     let [_, dict, _] = encodings(&["one".into(), "two".into()]);
     let batch = input(vec![("s", dict)]);
     let expr = scalar_fn(ScalarFunc::Upper, vec![col("s")]);
-    let program = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
+    let program = ExprCompiler::compile_one(&expr, &batch.schema).unwrap();
     let result = program.eval_one(&batch, None).unwrap();
     let Vector::Dictionary(output) = &result else {
         panic!("UPPER expanded repeated codes");
@@ -3125,7 +3059,7 @@ fn assert_values(a: &Vector, b: &Vector, mask: Option<&SelectivityVector>) {
 // unspecialized compiled execution, and the single-expression facade.
 // Inactive lanes have no observable value. Filters must agree on the entire bitmap.
 fn differential(exprs: &[Expr], batch: &RowVector) -> CompiledProgram {
-    let program = ExprCompiler::compile(exprs, &batch.schema, None).unwrap();
+    let program = ExprCompiler::compile(exprs, &batch.schema).unwrap();
     let baseline = ExprCompiler::compile_unspecialized(exprs, Arc::clone(&batch.schema)).unwrap();
     let checked: Vec<_> = exprs
         .iter()
@@ -3133,7 +3067,7 @@ fn differential(exprs: &[Expr], batch: &RowVector) -> CompiledProgram {
         .collect();
     let singles: Vec<_> = exprs
         .iter()
-        .map(|e| ExprCompiler::compile_one(e, &batch.schema, None).unwrap())
+        .map(|e| ExprCompiler::compile_one(e, &batch.schema).unwrap())
         .collect();
     let n = batch.num_rows;
     let mask = SelectivityVector::from_bitmap(Bitmap::from_bools(
@@ -3216,7 +3150,7 @@ fn shared_nodes_release_after_last_consumer() {
         ScalarValue::Null(DataType::Int64),
     ]) {
         let program = differential(&exprs, &input(vec![("i", v)]));
-        assert_eq!(program.node_count(), 6);
+        assert_eq!(program.block_ref().nodes.len(), 6);
         let shared = program.block_ref().outputs[0];
         assert_eq!(program.block_ref().nodes[shared].uses, 4);
         assert_eq!(
@@ -3379,7 +3313,7 @@ fn guards_and_recovery_are_local_to_their_rows() {
     assert_eq!(out[3].get_scalar(0), ScalarValue::Int64(7));
     assert!(out[4].is_null(0));
     assert_eq!(out[4].get_scalar(1), ScalarValue::Int64(5));
-    let recovery = ExprCompiler::compile_one(&exprs[4], &batch.schema, None).unwrap();
+    let recovery = ExprCompiler::compile_one(&exprs[4], &batch.schema).unwrap();
     let _deadline = goose_vector::QueryDeadline::after_ms(Some(0)).enter();
     assert_eq!(
         recovery.eval_one(&batch, None).unwrap_err().code,
@@ -3400,7 +3334,6 @@ fn conjunction_costs_stop_at_each_fallible_barrier() {
     let like_and_cheap = ExprCompiler::compile_filter(
         &binary(like.clone(), BinaryOp::And, cheap.clone()),
         &batch.schema,
-        None,
     )
     .unwrap();
     assert!(
@@ -3414,14 +3347,11 @@ fn conjunction_costs_stop_at_each_fallible_barrier() {
         BinaryOp::And,
         late.clone(),
     );
-    let p = ExprCompiler::compile_filter(&guarded, &batch.schema, None).unwrap();
+    let p = ExprCompiler::compile_filter(&guarded, &batch.schema).unwrap();
     assert!(p.eval_filter(&batch).unwrap().is_empty_selection());
-    let unguarded = ExprCompiler::compile_filter(
-        &binary(check.clone(), BinaryOp::And, late),
-        &batch.schema,
-        None,
-    )
-    .unwrap();
+    let unguarded =
+        ExprCompiler::compile_filter(&binary(check.clone(), BinaryOp::And, late), &batch.schema)
+            .unwrap();
     assert_eq!(
         unguarded.eval_filter(&batch).unwrap_err().code,
         ErrorCode::DivisionByZero
@@ -3431,7 +3361,7 @@ fn conjunction_costs_stop_at_each_fallible_barrier() {
         .into_iter()
         .reduce(|a, b| binary(a, BinaryOp::And, b))
         .unwrap();
-    let mixed_prog = ExprCompiler::compile_filter(&mixed, &batch.schema, None).unwrap();
+    let mixed_prog = ExprCompiler::compile_filter(&mixed, &batch.schema).unwrap();
     assert!(mixed_prog.eval_filter(&batch).unwrap().is_empty_selection());
 }
 
@@ -3528,10 +3458,9 @@ fn shared_patterns_charge_one_automaton_and_both_schedules() {
             vec![col(name), lit("[ab]{1000}")],
         )
     };
-    let one = ExprCompiler::compile_one(&regex("a"), &schema, None).unwrap();
-    let both_proj = ExprCompiler::compile(&[regex("a"), regex("b")], &schema, None).unwrap();
-    let both_filter =
-        ExprCompiler::compile_one(&regex("a").and(regex("b")), &schema, None).unwrap();
+    let one = ExprCompiler::compile_one(&regex("a"), &schema).unwrap();
+    let both_proj = ExprCompiler::compile(&[regex("a"), regex("b")], &schema).unwrap();
+    let both_filter = ExprCompiler::compile_one(&regex("a").and(regex("b")), &schema).unwrap();
     let budget = goose_function::CompiledRegexMatcher::PROGRAM_BUDGET;
     assert!(one.approx_memory_bytes() >= budget);
     assert!(both_proj.approx_memory_bytes() >= budget);
@@ -3608,7 +3537,7 @@ fn compiled_text_matchers_and_prefix_widths() {
         }
         for i in [0, 6, 9] {
             let e = &exprs[i];
-            let p = ExprCompiler::compile(&[e.clone(), e.clone()], &batch.schema, None).unwrap();
+            let p = ExprCompiler::compile(&[e.clone(), e.clone()], &batch.schema).unwrap();
             assert_eq!(p.block_ref().outputs[0], p.block_ref().outputs[1]);
         }
     }
@@ -3720,7 +3649,7 @@ fn invalid_patterns_stay_lazy() {
             vec![col("s"), lit("x".repeat(4097))],
         ),
     ] {
-        let p = ExprCompiler::compile_filter(&e, &batch.schema, None).unwrap();
+        let p = ExprCompiler::compile_filter(&e, &batch.schema).unwrap();
         assert!(matches!(root(&p, 0), Op::ScalarFn(_)));
         for mask in [
             SelectivityVector::empty(2),
@@ -3765,7 +3694,7 @@ fn decimal_adjustments_and_variant_paths() {
     let adjustment = binary(lit(decimal(1)), BinaryOp::Sub, col("discount"));
     let product = binary(col("price"), BinaryOp::Mul, adjustment);
     let checked = prepare_scalar_expr(&product, &batch.schema).unwrap();
-    let p = ExprCompiler::compile_one(&product, &batch.schema, None).unwrap();
+    let p = ExprCompiler::compile_one(&product, &batch.schema).unwrap();
     assert!(matches!(root(&p, 0), Op::AdjustedDecimalProduct(_)));
     let mask = SelectivityVector::from_bitmap(Bitmap::from_bools(&[true, false]));
     let ok = p.eval_one(&batch, Some(&mask)).unwrap();
@@ -4040,7 +3969,7 @@ fn error_catalog_compares_selected_and_excluded_failures() {
             let predicate = prepare_scalar_expr(pred, &batch.schema).unwrap();
             let sel = expr_compile::eval_filter(&predicate, &batch).unwrap();
             let checked = prepare_scalar_expr(e, &batch.schema).unwrap();
-            let p = ExprCompiler::compile_one(e, &batch.schema, None).unwrap();
+            let p = ExprCompiler::compile_one(e, &batch.schema).unwrap();
             assert_eq!(
                 expr_compile::eval_expr_with_active(&checked, &batch, Some(&sel))
                     .unwrap_err()
@@ -4064,7 +3993,7 @@ fn mixed_product_recovery_checks_deadline_and_output_type() {
         ),
     ]);
     let expr = Expr::Try(Box::new(binary(col("i"), BinaryOp::Mul, col("u"))));
-    let p = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
+    let p = ExprCompiler::compile_one(&expr, &batch.schema).unwrap();
     let out = p.eval_one(&batch, None).unwrap();
     assert_eq!(out.data_type(), DataType::Decimal(20, 0));
     assert_eq!(
@@ -4088,10 +4017,10 @@ fn shared_pattern_does_not_merge_different_inputs() {
     let pred = |name: &str| scalar_fn(ScalarFunc::Like, vec![col(name), lit("h%")]);
     let different = binary(pred("a"), BinaryOp::And, pred("b"));
     let repeated = binary(pred("a"), BinaryOp::And, pred("a"));
-    let both = ExprCompiler::compile_filter(&different, &batch.schema, None).unwrap();
+    let both = ExprCompiler::compile_filter(&different, &batch.schema).unwrap();
     assert!(both.eval_filter(&batch).unwrap().is_empty_selection());
-    let one = ExprCompiler::compile_filter(&repeated, &batch.schema, None).unwrap();
-    assert!(both.node_count() > one.node_count());
+    let one = ExprCompiler::compile_filter(&repeated, &batch.schema).unwrap();
+    assert!(both.block_ref().nodes.len() > one.block_ref().nodes.len());
     assert_eq!(one.eval_filter(&batch).unwrap().active_count(), 3);
 }
 
@@ -4174,7 +4103,7 @@ fn nested_simple_case_preserves_projected_frame_filter_short_circuit() {
         else_expr: Some(Box::new(lit(3_i64))),
         data_type: DataType::Int64,
     };
-    let prog = ExprCompiler::compile_one(&outer, &schema, None).unwrap();
+    let prog = ExprCompiler::compile_one(&outer, &schema).unwrap();
     let actual = prog.eval_one(&batch, None).unwrap();
     let expected = expr_compile::eval_expr(&outer, &batch).unwrap();
     assert_eq!(values(&actual), values(&expected));
@@ -4224,7 +4153,7 @@ fn case_concat_preserves_physically_distinct_variant_constants() {
     };
     for expr in [simple, multi] {
         let typeof_expr = goose_ir::scalar_fn(ScalarFunc::VariantTypeof, vec![expr]);
-        let prog = ExprCompiler::compile_one(&typeof_expr, &schema, None).unwrap();
+        let prog = ExprCompiler::compile_one(&typeof_expr, &schema).unwrap();
         let out = prog.eval_one(&batch, None).unwrap();
         assert_eq!(
             values(&out),
@@ -4292,7 +4221,7 @@ fn deep_or_chain_flattens_and_short_circuits_in_order() {
     for i in 1..500_i64 {
         pred = binary(pred, BinaryOp::Or, binary(col("n"), BinaryOp::Eq, lit(i)));
     }
-    let prog = ExprCompiler::compile_filter(&pred, &schema, None).unwrap();
+    let prog = ExprCompiler::compile_filter(&pred, &schema).unwrap();
     let cloned = prog.clone();
     assert_eq!(cloned.eval_filter(&batch).unwrap().to_indices(), vec![0, 1]);
 
@@ -4307,7 +4236,7 @@ fn deep_or_chain_flattens_and_short_circuits_in_order() {
         };
         alt = binary(alt, op, leaf);
     }
-    let alt_prog = ExprCompiler::compile_filter(&alt, &schema, None).unwrap();
+    let alt_prog = ExprCompiler::compile_filter(&alt, &schema).unwrap();
     let alt_clone = alt_prog.clone();
     assert_eq!(
         alt_clone.eval_filter(&batch).unwrap().to_indices(),
@@ -4323,7 +4252,7 @@ fn decimal_precision_guard_only_checks_computed_slots_and_sparse_dict_refs() {
         Field::new("d2", dec2.clone(), false),
     ]));
     let exprs = [binary(col("d1"), BinaryOp::Add, col("d1")), col("d2")];
-    let program = ExprCompiler::compile(&exprs, &schema, None).unwrap();
+    let program = ExprCompiler::compile(&exprs, &schema).unwrap();
     assert_eq!(program.decimal_bound_slots_ref(), vec![(0, 2)]);
 
     // Passthrough column `d2` is not scanned even when out of contract.
@@ -4462,7 +4391,7 @@ fn active_safe_leaf_compaction_respects_selectivity_and_boundaries() {
         BinaryOp::And,
         heavy_leaf,
     );
-    let prog = ExprCompiler::compile_filter(&guarded, &schema, None).unwrap();
+    let prog = ExprCompiler::compile_filter(&guarded, &schema).unwrap();
 
     for active_rows in [0usize, 10, 45] {
         let total = 50usize;
@@ -4549,11 +4478,10 @@ fn early_predicates_match_sql_on_encoded_numeric_vectors() {
             let batch = RowVector::new(schema.clone(), vec![vector]).unwrap();
             let active = every(batch.num_rows, 2);
             let check = |pred: EarlyPredicate, expr: Expr| {
-                let result =
-                    goose_exec::expr_compile::ExprCompiler::compile_one(&expr, &schema, None)
-                        .unwrap()
-                        .eval_one(&batch, None)
-                        .unwrap();
+                let result = goose_exec::expr_compile::ExprCompiler::compile_one(&expr, &schema)
+                    .unwrap()
+                    .eval_one(&batch, None)
+                    .unwrap();
                 let selected =
                     eval_early_predicates(&[pred], batch.column(0), Some(&active)).unwrap();
                 for i in 0..batch.num_rows {
@@ -4624,7 +4552,7 @@ fn concat_strict_chain_flattens_without_crossing_try() {
         data_type: DataType::Utf8,
     };
     let chain = concat2(concat2(concat2(col("a"), col("b")), col("c")), col("d"));
-    let compiled = ExprCompiler::compile(std::slice::from_ref(&chain), &schema, None).unwrap();
+    let compiled = ExprCompiler::compile(std::slice::from_ref(&chain), &schema).unwrap();
     let unspec =
         ExprCompiler::compile_unspecialized(std::slice::from_ref(&chain), Arc::clone(&schema))
             .unwrap();
@@ -4667,8 +4595,7 @@ fn concat_strict_chain_flattens_without_crossing_try() {
 
     // Flattening must never cross `Expr::Try`, preserving inner TRY recovery before outer NULL.
     let with_try = concat2(Expr::Try(Box::new(concat2(col("a"), col("b")))), col("c"));
-    let try_compiled =
-        ExprCompiler::compile(std::slice::from_ref(&with_try), &schema, None).unwrap();
+    let try_compiled = ExprCompiler::compile(std::slice::from_ref(&with_try), &schema).unwrap();
     let outer_concats: Vec<_> = try_compiled
         .block_ref()
         .nodes
@@ -4720,11 +4647,11 @@ fn empty_in_list_is_never_null_across_literal_dynamic_filter_and_encodings() {
             list: vec![],
             negated,
         };
-        let compiled_fast = ExprCompiler::compile_one(&expr, &schema, None).unwrap();
+        let compiled_fast = ExprCompiler::compile_one(&expr, &schema).unwrap();
         let compiled_dyn =
             ExprCompiler::compile_unspecialized(std::slice::from_ref(&expr), Arc::clone(&schema))
                 .unwrap();
-        let filter_fast = ExprCompiler::compile_filter(&expr, &schema, None).unwrap();
+        let filter_fast = ExprCompiler::compile_filter(&expr, &schema).unwrap();
 
         for vec in [&flat_col, &dict_col, &const_null] {
             let batch = RowVector::new(Arc::clone(&schema), vec![vec.clone()]).unwrap();
@@ -4798,7 +4725,7 @@ fn try_eval_columnar_recovery_handles_mixed_types_and_selection() {
 
     // 1. Int64 partial recovery (full + masked selection).
     let div_expr = Expr::Try(Box::new(binary(lit(100_i64), BinaryOp::IntDiv, col("d"))));
-    let div_prog = ExprCompiler::compile_one(&div_expr, &schema, None).unwrap();
+    let div_prog = ExprCompiler::compile_one(&div_expr, &schema).unwrap();
     bounded(1 << 20, || {
         let full = div_prog.eval_one(&batch, None).unwrap();
         assert_eq!(full.get_scalar(0), ScalarValue::Int64(50));
@@ -4822,7 +4749,7 @@ fn try_eval_columnar_recovery_handles_mixed_types_and_selection() {
         expr: Box::new(binary(lit(100_i64), BinaryOp::IntDiv, col("d"))),
         data_type: DataType::Utf8,
     }));
-    let utf8_prog = ExprCompiler::compile_one(&utf8_expr, &schema, None).unwrap();
+    let utf8_prog = ExprCompiler::compile_one(&utf8_expr, &schema).unwrap();
     bounded(1 << 20, || {
         let out = utf8_prog.eval_one(&batch, None).unwrap();
         assert_eq!(out.get_scalar(0), ScalarValue::Utf8("50".into()));
@@ -4834,7 +4761,7 @@ fn try_eval_columnar_recovery_handles_mixed_types_and_selection() {
 
     // 3. Variant partial recovery preserves arena payloads via assemble_case.
     let var_expr = Expr::Try(Box::new(scalar_fn(ScalarFunc::ParseJson, vec![col("j")])));
-    let var_prog = ExprCompiler::compile_one(&var_expr, &schema, None).unwrap();
+    let var_prog = ExprCompiler::compile_one(&var_expr, &schema).unwrap();
     bounded(1 << 20, || {
         let out = var_prog.eval_one(&batch, None).unwrap();
         assert_eq!(
@@ -4855,7 +4782,7 @@ fn try_eval_columnar_recovery_handles_mixed_types_and_selection() {
 
     // 4. All-failing recovery returns a constant null vector.
     let all_fail = Expr::Try(Box::new(binary(lit(1_i64), BinaryOp::IntDiv, lit(0_i64))));
-    let all_fail_prog = ExprCompiler::compile_one(&all_fail, &schema, None).unwrap();
+    let all_fail_prog = ExprCompiler::compile_one(&all_fail, &schema).unwrap();
     bounded(1 << 20, || {
         let out = all_fail_prog.eval_one(&batch, None).unwrap();
         assert!(matches!(out, Vector::Constant(_)));
@@ -4901,7 +4828,7 @@ fn variant_hash_in_set_probes_borrowed_refs_with_semantic_equality() {
                 let Op::LiteralIn(_) = root(&prog, 0) else {
                     panic!("expected compiled Variant LiteralIn");
                 };
-                let filter_prog = ExprCompiler::compile_filter(&expr, &batch.schema, None).unwrap();
+                let filter_prog = ExprCompiler::compile_filter(&expr, &batch.schema).unwrap();
                 let proj = prog.eval_one(&batch, None).unwrap();
                 let sel = filter_prog.eval_filter(&batch).unwrap();
                 for r in 0..probe_rows.len() {
@@ -5089,7 +5016,6 @@ fn multi_output_dict_split_respects_coalesce_short_prefix_and_adjusted_decimal_c
     let prog = ExprCompiler::compile(
         &[concat_coalesce, sum_ab.clone(), upper_dict.clone()],
         &batch.schema,
-        None,
     )
     .unwrap();
     let cols = prog.eval(&batch).unwrap();
@@ -5139,7 +5065,7 @@ fn multi_output_dict_split_respects_coalesce_short_prefix_and_adjusted_decimal_c
         data_type: DataType::Utf8,
     };
     let prog_prefix =
-        ExprCompiler::compile(&[combined_prefix, upper_dict.clone()], &batch.schema, None).unwrap();
+        ExprCompiler::compile(&[combined_prefix, upper_dict.clone()], &batch.schema).unwrap();
     let cols_prefix = prog_prefix.eval(&batch).unwrap();
     for i in 0..n {
         let expected = if i % 2 == 0 { "aa_0" } else { "miss" };
@@ -5159,7 +5085,7 @@ fn multi_output_dict_split_respects_coalesce_short_prefix_and_adjusted_decimal_c
         BinaryOp::Mul,
         binary(one_dec, BinaryOp::Sub, col("dec_b")),
     );
-    let prog_dec = ExprCompiler::compile(&[adj_prod, upper_dict], &batch.schema, None).unwrap();
+    let prog_dec = ExprCompiler::compile(&[adj_prod, upper_dict], &batch.schema).unwrap();
     assert!(matches!(root(&prog_dec, 0), Op::AdjustedDecimalProduct(_)));
     let cols_dec = prog_dec.eval(&batch).unwrap();
     for i in 0..n {
@@ -5208,7 +5134,6 @@ fn multi_output_fallible_dict_preserves_row_order_error_priority() {
             binary(lit(100_i64), BinaryOp::Div, col("b")),
         ],
         &arith_batch.schema,
-        None,
     )
     .unwrap();
     let err_arith_dict = prog_arith.eval(&arith_batch).unwrap_err();
@@ -5259,15 +5184,13 @@ fn multi_output_fallible_dict_preserves_row_order_error_priority() {
     let div_b = binary(lit(100_i64), BinaryOp::Div, col("b"));
     let upper_c = scalar_fn(ScalarFunc::Upper, vec![col("dict_c")]);
 
-    let prog_pair =
-        ExprCompiler::compile(&[cast_a.clone(), div_b.clone()], &batch.schema, None).unwrap();
+    let prog_pair = ExprCompiler::compile(&[cast_a.clone(), div_b.clone()], &batch.schema).unwrap();
     let err_pair = prog_pair.eval(&batch).unwrap_err();
     let err_pair_flat = prog_pair.eval(&flatten_batch(&batch)).unwrap_err();
     assert_eq!(err_pair.code, ErrorCode::DivisionByZero);
     assert_eq!(err_pair.code, err_pair_flat.code);
 
-    let prog_triple =
-        ExprCompiler::compile(&[cast_a, div_b, upper_c], &batch.schema, None).unwrap();
+    let prog_triple = ExprCompiler::compile(&[cast_a, div_b, upper_c], &batch.schema).unwrap();
     let err_triple = prog_triple.eval(&batch).unwrap_err();
     let err_triple_flat = prog_triple.eval(&flatten_batch(&batch)).unwrap_err();
     assert_eq!(err_triple.code, ErrorCode::DivisionByZero);
@@ -5377,7 +5300,7 @@ fn tight_pool_decimal_adjusted_product_nested_and_low_card_dict() {
         ("price", nested_price),
         ("discount", low_card_discount.clone()),
     ]);
-    let program = ExprCompiler::compile_one(&product, &batch.schema, None).unwrap();
+    let program = ExprCompiler::compile_one(&product, &batch.schema).unwrap();
     assert!(matches!(root(&program, 0), Op::AdjustedDecimalProduct(_)));
     bounded(1 << 20, || {
         let out = program.eval_one(&batch, None).unwrap();
@@ -5401,7 +5324,7 @@ fn tight_pool_decimal_adjusted_product_nested_and_low_card_dict() {
         ),
         ("discount", low_card_discount),
     ]);
-    let const_prog = ExprCompiler::compile_one(&product, &const_batch.schema, None).unwrap();
+    let const_prog = ExprCompiler::compile_one(&product, &const_batch.schema).unwrap();
     let peak = bounded(1 << 20, || {
         let out = const_prog.eval_one(&const_batch, None).unwrap();
         assert!(matches!(
@@ -5435,12 +5358,9 @@ fn tight_pool_masked_logical_and_boolean_nullif_fit_two_bitmaps() {
     });
     let batch = input(vec![("a", a), ("b", b)]);
 
-    let and_prog = ExprCompiler::compile_one(
-        &binary(col("a"), BinaryOp::And, col("b")),
-        &batch.schema,
-        None,
-    )
-    .unwrap();
+    let and_prog =
+        ExprCompiler::compile_one(&binary(col("a"), BinaryOp::And, col("b")), &batch.schema)
+            .unwrap();
     let peak_and = bounded(1 << 20, || {
         let out = and_prog.eval_one(&batch, Some(&mask)).unwrap();
         assert_eq!(out.get_scalar(0), ScalarValue::Boolean(true));
@@ -5454,7 +5374,6 @@ fn tight_pool_masked_logical_and_boolean_nullif_fit_two_bitmaps() {
     let nullif_prog = ExprCompiler::compile_one(
         &scalar_fn(ScalarFunc::NullIf, vec![lit(true), col("b")]),
         &batch.schema,
-        None,
     )
     .unwrap();
     let peak_nullif = bounded(1 << 20, || {
@@ -5504,7 +5423,7 @@ fn tight_pool_json_extract_scalar_and_variant_field_path_admit_masked_broadcast(
     // Compiled projection over constant JSON input enforces the same 4 MiB masked broadcast limit.
     let batch = input(vec![("j", json)]);
     let expr = scalar_fn(ScalarFunc::JsonExtractScalar, vec![col("j"), lit("$.a")]);
-    let prog = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
+    let prog = ExprCompiler::compile_one(&expr, &batch.schema).unwrap();
     expect_projection_limit(&prog, &batch, Some(&mask));
     bounded(8 << 20, || {
         let out = prog.eval_one(&batch, Some(&mask)).unwrap();
@@ -5587,8 +5506,8 @@ fn tight_pool_variant_unary_avoids_sparse_arena_repack() {
         });
         assert!(direct_peak < 64 << 10, "{func:?} direct peak={direct_peak}");
 
-        let prog = ExprCompiler::compile_one(&scalar_fn(func, vec![col("v")]), &batch.schema, None)
-            .unwrap();
+        let prog =
+            ExprCompiler::compile_one(&scalar_fn(func, vec![col("v")]), &batch.schema).unwrap();
         let compiled_peak = bounded(1 << 20, || {
             let out = prog.eval_one(&batch, None).unwrap();
             assert_eq!(out.get_scalar(0), expected);
@@ -5619,8 +5538,7 @@ fn tight_pool_constant_variant_cast_and_masked_failing_try_cast() {
     });
     let var_batch = input(vec![("v", const_var)]);
     let var_to_utf8 =
-        ExprCompiler::compile_one(&cast(col("v"), DataType::Utf8), &var_batch.schema, None)
-            .unwrap();
+        ExprCompiler::compile_one(&cast(col("v"), DataType::Utf8), &var_batch.schema).unwrap();
     expect_projection_limit(&var_to_utf8, &var_batch, None);
     let peak_v2s = bounded(2 << 20, || {
         let out = var_to_utf8.eval_one(&var_batch, None).unwrap();
@@ -5647,8 +5565,7 @@ fn tight_pool_constant_variant_cast_and_masked_failing_try_cast() {
             assert_eq!(held_bytes(), 0);
         });
         let b = input(vec![("v", const_in)]);
-        let p =
-            ExprCompiler::compile_one(&cast(col("v"), DataType::Variant), &b.schema, None).unwrap();
+        let p = ExprCompiler::compile_one(&cast(col("v"), DataType::Variant), &b.schema).unwrap();
         expect_projection_limit(&p, &b, None);
         let peak = bounded(2 << 20, || {
             let out = p.eval_one(&b, None).unwrap();
@@ -5676,7 +5593,6 @@ fn tight_pool_constant_variant_cast_and_masked_failing_try_cast() {
     let try_prog = ExprCompiler::compile_one(
         &goose_ir::try_cast(col("s"), DataType::Int64),
         &bad_batch.schema,
-        None,
     )
     .unwrap();
     let peak_compiled = bounded(1 << 20, || {
@@ -5728,7 +5644,7 @@ fn tight_pool_literal_in_releases_all_used_dict_bitmap() {
     let partial_mask = SelectivityVector::from_bitmap(partial_bits.freeze());
     let batch = input(vec![("k", dict)]);
     let expr = membership(col("k"), vec![lit(1_i64), lit(3_i64)], false);
-    let program = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
+    let program = ExprCompiler::compile_one(&expr, &batch.schema).unwrap();
     assert!(matches!(root(&program, 0), Op::LiteralIn(_)));
 
     for active in [&mask, &partial_mask] {
@@ -5766,7 +5682,7 @@ fn tight_pool_masked_constant_between_and_settled_guard_projections() {
             2usize,
         ),
     ] {
-        let program = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
+        let program = ExprCompiler::compile_one(&expr, &batch.schema).unwrap();
         let peak = bounded(1 << 20, || {
             let out = program.eval_one(&batch, Some(&mask)).unwrap();
             assert_eq!(out.get_scalar(0), ScalarValue::Boolean(expected));

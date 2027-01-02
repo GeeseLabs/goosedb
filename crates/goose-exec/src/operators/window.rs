@@ -159,18 +159,6 @@ impl WindowKeys {
         self.get(expr)[index].eval(Self::key_expr(expr, index), batch, batch.selection.as_ref())
     }
 
-    #[cfg(feature = "test-utils")]
-    pub fn eval(
-        &self,
-        expr: &WindowExpr,
-        batch: &RowVector,
-    ) -> exn::Result<Vec<Vector>, ExecError> {
-        let count = expr.partition_by.len() + expr.order_by.len();
-        (0..count)
-            .map(|i| self.eval_value(expr, i, batch))
-            .collect()
-    }
-
     pub fn eval_one(
         &self,
         expr: &WindowExpr,

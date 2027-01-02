@@ -233,7 +233,7 @@ fn retain_dist_in_schema(dist: DeliveredDist, schema: &Schema) -> DeliveredDist 
 
 /// Derive bottom-up [`DeliveredProps`] for a [`PhysicalPlan`] node given its already-derived
 /// child properties and enclosing CTE delivered properties.
-pub fn derive_delivered_from_children(
+pub(crate) fn derive_delivered_from_children(
     plan: &PhysicalPlan,
     children: &[DeliveredProps],
     workers: usize,

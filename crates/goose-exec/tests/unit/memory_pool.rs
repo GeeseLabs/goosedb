@@ -41,9 +41,10 @@ fn operator_scratch_inherits_the_owner_without_a_second_budget() {
     let query = MemoryPool::new(100);
     let scan = OperatorMetrics::new_arc();
     let join = OperatorMetrics::new_arc();
-    let mut stage = MemoryReservation::for_operator(Some(query.clone()), "stage", &scan);
+    let mut stage = MemoryReservation::new(Some(query.for_operator(&scan)), "stage");
     let mut decoder = MemoryReservation::new(stage.pool().cloned(), "decoder");
-    let mut build = MemoryReservation::for_operator(stage.pool().cloned(), "build", &join);
+    let mut build =
+        MemoryReservation::new(Some(stage.pool().unwrap().for_operator(&join)), "build");
     stage.try_grow(40).unwrap();
     decoder.try_grow(60).unwrap();
     assert_eq!(watermark(&scan), (100, 100));
@@ -70,7 +71,7 @@ fn operator_peaks_follow_committed_charges_and_transfers() {
     let pool = MemoryPool::new(100);
     let join = OperatorMetrics::new_arc();
     let agg = OperatorMetrics::new_arc();
-    let lease = |metrics| MemoryReservation::for_operator(Some(pool.clone()), "state", metrics);
+    let lease = |metrics| MemoryReservation::new(Some(pool.for_operator(metrics)), "state");
     let mut left = lease(&join);
     let mut right = lease(&agg);
     let mut scratch = lease(&join);
@@ -98,8 +99,8 @@ fn last_shared_reader_releases_the_original_operators_slab_charge() {
     let pool = MemoryPool::new(100);
     let source = OperatorMetrics::new_arc();
     let sink = OperatorMetrics::new_arc();
-    let mut decoded = MemoryReservation::for_operator(Some(pool.clone()), "scan", &source);
-    let mut retained = MemoryReservation::for_operator(Some(pool.clone()), "window", &sink);
+    let mut decoded = MemoryReservation::new(Some(pool.for_operator(&source)), "scan");
+    let mut retained = MemoryReservation::new(Some(pool.for_operator(&sink)), "window");
     let slabs = SharedSlabs::from_iter([((1, 80), 80)]);
     decoded.resize_state(20, slabs.clone()).unwrap();
     assert!(decoded.resize_state(21, slabs.clone()).is_err());
@@ -139,8 +140,7 @@ fn operator_credit_includes_reserved_slack_and_concurrent_drivers() {
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
-                let mut state =
-                    MemoryReservation::for_operator(Some(pool.clone()), "build", &owner);
+                let mut state = MemoryReservation::new(Some(pool.for_operator(&owner)), "build");
                 for _ in 0..40 {
                     state.try_grow(4096).unwrap();
                 }

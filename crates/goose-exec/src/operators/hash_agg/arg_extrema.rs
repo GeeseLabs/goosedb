@@ -48,7 +48,7 @@ pub const ARG_PROBE_BUDGET: usize = 8;
 
 /// Whether [`update_with`] ranks `spec` with typed keys when it may allocate
 /// ranking scratch.
-pub fn ranks(spec: &AggSpec) -> bool {
+fn ranks(spec: &AggSpec) -> bool {
     matches!(spec.func, AggFunc::ArgMin | AggFunc::ArgMax) && !spec.distinct
 }
 
@@ -336,7 +336,7 @@ where
 }
 
 /// Passes typed keys to `visit` without boxing them.
-pub fn keys<T: Ord, R>(
+fn keys<T: Ord, R>(
     key: impl Fn(usize) -> T,
     cmp: impl Fn(usize, &ScalarValue) -> Option<std::cmp::Ordering>,
     make: impl Fn(usize) -> ScalarValue,

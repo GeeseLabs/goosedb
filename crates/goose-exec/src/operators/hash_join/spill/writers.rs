@@ -807,18 +807,6 @@ impl GraceBuildCollector {
         }
     }
 
-    /// Global empty/NULL membership facts observed across spilled build rows.
-    #[cfg(feature = "test-utils")]
-    pub fn subquery_facts(&self) -> BuildDomainFacts {
-        self.writers.subquery_facts()
-    }
-
-    /// Snapshot of deterministic `Chao1` / `max_key_freq` skew statistics on spilled rows.
-    #[cfg(feature = "test-utils")]
-    pub fn skew_report(&self) -> SkewReport {
-        self.writers.skew_report()
-    }
-
     pub(crate) fn with_spill_filter(mut self, filter: Option<Arc<SpillKeyRange>>) -> Self {
         self.writers.filter = filter;
         self

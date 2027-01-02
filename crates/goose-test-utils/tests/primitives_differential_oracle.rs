@@ -713,7 +713,7 @@ fn assert_expr_parity(expr: &Expr, schema: &Schema, batch: &RowVector, label: &s
     let Some(prim_res) = eval_primitive_expr(expr, schema, batch) else {
         return false;
     };
-    let compiled = ExprCompiler::compile(std::slice::from_ref(expr), schema, None).unwrap();
+    let compiled = ExprCompiler::compile(std::slice::from_ref(expr), schema).unwrap();
     let base_res = compiled
         .eval_one(batch, batch.selection.as_ref())
         .map(|v| {
@@ -850,7 +850,7 @@ fn expr_1000_randomized_differential_oracle() {
     let prim_ov = eval_primitive_expr(&ov_add, &schema, &edge_batch)
         .unwrap()
         .unwrap_err();
-    let base_ov = ExprCompiler::compile(std::slice::from_ref(&ov_add), &schema, None)
+    let base_ov = ExprCompiler::compile(std::slice::from_ref(&ov_add), &schema)
         .unwrap()
         .eval_one(&edge_batch, None)
         .unwrap_err();
@@ -878,7 +878,7 @@ fn expr_1000_randomized_differential_oracle() {
     let prim_div0 = eval_primitive_expr(&ov_div, &schema, &batch_row1)
         .unwrap()
         .unwrap_err();
-    let base_div0 = ExprCompiler::compile(std::slice::from_ref(&ov_div), &schema, None)
+    let base_div0 = ExprCompiler::compile(std::slice::from_ref(&ov_div), &schema)
         .unwrap()
         .eval_one(&batch_row1, batch_row1.selection.as_ref())
         .unwrap_err();
@@ -896,7 +896,7 @@ fn expr_1000_randomized_differential_oracle() {
     let prim_tdiv = eval_primitive_expr(&int_true_div, &schema, &batch_row1)
         .unwrap()
         .unwrap_err();
-    let base_tdiv = ExprCompiler::compile(std::slice::from_ref(&int_true_div), &schema, None)
+    let base_tdiv = ExprCompiler::compile(std::slice::from_ref(&int_true_div), &schema)
         .unwrap()
         .eval_one(&batch_row1, batch_row1.selection.as_ref())
         .unwrap_err();
@@ -935,7 +935,7 @@ fn expr_1000_randomized_differential_oracle() {
         let prim_ddiv = eval_primitive_expr(&dec_div, &schema, &batch_row1)
             .unwrap()
             .unwrap_err();
-        let base_ddiv = ExprCompiler::compile(std::slice::from_ref(&dec_div), &schema, None)
+        let base_ddiv = ExprCompiler::compile(std::slice::from_ref(&dec_div), &schema)
             .unwrap()
             .eval_one(&batch_row1, batch_row1.selection.as_ref())
             .unwrap_err();

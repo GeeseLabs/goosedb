@@ -929,10 +929,4 @@ impl CompositeBloomFilter {
     pub fn probes_passed(&self) -> u64 {
         self.probes_packed.load(Ordering::Relaxed) & 0xFFFF_FFFF
     }
-
-    /// Heap bytes allocated by this Bloom filter's word array.
-    #[cfg(feature = "test-utils")]
-    pub fn allocated_bytes(&self) -> usize {
-        self.words.len().saturating_mul(size_of::<u64>())
-    }
 }

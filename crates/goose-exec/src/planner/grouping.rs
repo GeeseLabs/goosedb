@@ -30,10 +30,8 @@ use goose_ir::SortExpr;
 
 pub use self::deferred_keys::DeferredKeyPlan;
 pub use self::deferred_keys::DeferredSuffixStep;
-pub use self::dictionary::DictColumnPlan;
 pub use self::dictionary::DictJoinPlan;
 pub use self::dictionary::DictSuffixStep;
-pub use self::unique_bypass::SpeculativeUniquePrune;
 pub use self::unique_bypass::UniqueBypassPlan;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan;

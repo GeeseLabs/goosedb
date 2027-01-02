@@ -47,7 +47,7 @@ impl TileProgram {
         for (idx, step) in self.steps().iter().enumerate() {
             match step {
                 StreamStep::Project { op, .. } => {
-                    let exprs = ExprCompiler::compile(&op.exprs, &one.schema, None)?;
+                    let exprs = ExprCompiler::compile(&op.exprs, &one.schema)?;
                     if exprs
                         .block_for_schema(&one.schema)
                         .is_some_and(|b| b.has_volatile())
@@ -59,7 +59,7 @@ impl TileProgram {
                         .map_err(ExecError::from_vector)?;
                 }
                 StreamStep::Filter { op, .. } => {
-                    let predicate = ExprCompiler::compile_filter(&op.predicate, &one.schema, None)?;
+                    let predicate = ExprCompiler::compile_filter(&op.predicate, &one.schema)?;
                     if predicate
                         .block_for_schema(&one.schema)
                         .is_some_and(|b| b.has_volatile())
@@ -113,7 +113,7 @@ impl TileProgram {
                         .find(|p| p.step == idx)
                         .expect("lowered probe");
                     if pc < probe.residual.start {
-                        let keys = ExprCompiler::compile(probe_keys, &one.schema, None)?;
+                        let keys = ExprCompiler::compile(probe_keys, &one.schema)?;
                         if keys
                             .block_for_schema(&one.schema)
                             .is_some_and(|b| !b.has_volatile())
@@ -146,7 +146,7 @@ impl TileProgram {
                                 .collect::<exn::Result<Vec<_>, _>>()?,
                         );
                         one.schema = Arc::new(one.schema.merge(build));
-                        let predicate = ExprCompiler::compile_filter(filter, &one.schema, None)?;
+                        let predicate = ExprCompiler::compile_filter(filter, &one.schema)?;
                         if predicate
                             .block_for_schema(&one.schema)
                             .is_some_and(|b| !b.has_volatile())
