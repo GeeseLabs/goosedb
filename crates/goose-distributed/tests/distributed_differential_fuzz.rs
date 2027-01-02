@@ -174,24 +174,6 @@ impl CanonScalar {
             Self::Float(f.to_bits())
         }
     }
-
-    fn approx_eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Float(a), Self::Float(b)) => {
-                let fa = f64::from_bits(*a);
-                let fb = f64::from_bits(*b);
-                if fa.is_nan() && fb.is_nan() {
-                    true
-                } else if fa.is_infinite() || fb.is_infinite() {
-                    fa == fb
-                } else {
-                    let tol = 1e-6 * fa.abs().max(fb.abs()).max(1.0);
-                    (fa - fb).abs() <= tol
-                }
-            }
-            _ => self == other,
-        }
-    }
 }
 
 fn extract_rows(batches: &[RowVector]) -> Vec<Vec<CanonScalar>> {
@@ -209,17 +191,13 @@ fn rows_match(expected: &[Vec<CanonScalar>], actual: &[Vec<CanonScalar>], ordere
         return false;
     }
     if ordered {
-        return expected.iter().zip(actual.iter()).all(|(a, b)| {
-            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.approx_eq(y))
-        });
+        return expected == actual;
     }
     let mut e = expected.to_vec();
     let mut a = actual.to_vec();
     e.sort();
     a.sort();
-    e.iter()
-        .zip(a.iter())
-        .all(|(x, y)| x.len() == y.len() && x.iter().zip(y.iter()).all(|(u, v)| u.approx_eq(v)))
+    e == a
 }
 
 // ---------------------------------------------------------------------------

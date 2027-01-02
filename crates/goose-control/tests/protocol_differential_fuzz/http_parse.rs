@@ -674,7 +674,7 @@ fn check_jval_eq(actual: &JVal, expected: &JVal) -> Result<(), String> {
             }
             let fa: f64 = a.parse().map_err(|e| format!("bad num {a}: {e}"))?;
             let fb: f64 = b.parse().map_err(|e| format!("bad num {b}: {e}"))?;
-            if (fa - fb).abs() <= 1e-12 * fa.abs().max(fb.abs()).max(1.0) {
+            if fa == fb {
                 Ok(())
             } else {
                 Err(format!("JSON number mismatch: actual={a}, expected={b}"))
@@ -880,7 +880,7 @@ pub fn verify_job_results_format(fmt: &str, body: &[u8], gt: &TableResult) -> Re
                             let fb: f64 = exp.parse().map_err(|e| {
                                 format!("{fmt} ({r},{c}): bad expected float {exp:?}: {e}")
                             })?;
-                            if (fa - fb).abs() > 1e-12 * fa.abs().max(fb.abs()).max(1.0) {
+                            if fa != fb {
                                 return Err(format!(
                                     "{fmt} ({r},{c}): got {:?}, expected {exp:?}",
                                     field.value
