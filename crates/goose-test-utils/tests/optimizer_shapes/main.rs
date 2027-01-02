@@ -440,13 +440,17 @@ fn collect_scans<'a>(plan: &'a LogicalPlan, scans: &mut BTreeMap<&'a str, Vec<&'
 }
 
 fn run(direction: &'static str, start: u64, count: u64, workers: usize, threshold: u64) {
+    let host = GlobalContext::builder_from_host().build();
     let mut totals = BTreeMap::new();
     let mut combined = Coverage::default();
     let mut estimate_violations = 0;
     for offset in 0..count {
         let seed = start.wrapping_add(offset);
         let mut rng = generator::stream(direction, seed);
-        let mut ctx = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(1));
+        let mut ctx = SessionContext::with_config_for_host(
+            ExecutionConfig::default().with_num_drivers(1),
+            Arc::clone(&host),
+        );
         let mut input = Input {
             direction,
             seed,

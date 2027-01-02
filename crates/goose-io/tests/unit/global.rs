@@ -159,3 +159,28 @@ fn io_and_upload_concurrency_follow_the_effective_host() {
         assert_eq!(policy.max_workspace_bytes, workspace);
     }
 }
+
+#[test]
+fn io_global_context_initialized_while_entered_does_not_leak_host() {
+    let host = GlobalContext::isolated()
+        .env("GOOSE_SPILL_HOST_MARKER", "isolated")
+        .build();
+    let weak_host = Arc::downgrade(&host);
+    {
+        let _guard = host.enter();
+        let io = IoGlobalContext::of(&host);
+        assert_eq!(
+            io.spill_governor()
+                .host()
+                .env_var("GOOSE_SPILL_HOST_MARKER")
+                .as_deref(),
+            Some("isolated")
+        );
+        assert!(!Arc::ptr_eq(io.spill_governor().host(), &host));
+    }
+    drop(host);
+    assert!(
+        weak_host.upgrade().is_none(),
+        "GlobalContext must drop cleanly once external handles are released"
+    );
+}

@@ -90,7 +90,7 @@ impl ResultWorkers {
             .send(Box::new(run))
             .map_err(|_| io::Error::other("Result worker stopped"))?;
         Ok(ResultProducer {
-            worker,
+            worker: Some(worker),
             pool: self.clone(),
         })
     }
@@ -105,15 +105,27 @@ impl Drop for ResultWorkers {
 }
 
 pub struct ResultProducer {
-    worker: Worker,
+    worker: Option<Worker>,
     pool: Arc<ResultWorkers>,
+}
+
+impl Drop for ResultProducer {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            worker.stop();
+        }
+    }
 }
 
 impl ResultProducer {
     /// Waits for the job and returns what it reported. A worker that stopped before
     /// reporting, because its job panicked outside every panic boundary, is an error.
-    pub fn finish(self) -> Result<Profile, ExecError> {
-        let Self { worker, pool } = self;
+    pub fn finish(mut self) -> Result<Profile, ExecError> {
+        let worker = self
+            .worker
+            .take()
+            .expect("ResultProducer worker consumed only once");
+        let pool = Arc::clone(&self.pool);
         let Ok(profile) = worker.results.recv() else {
             worker.stop();
             return Err(ExecError::internal(

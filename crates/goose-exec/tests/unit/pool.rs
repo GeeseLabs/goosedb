@@ -772,3 +772,57 @@ fn default_config_probes_host_hardware_and_local_exec_runs_on_thread_pool() {
         expected.available_parallelism().max(1)
     );
 }
+
+#[test]
+fn dropping_morsel_thread_pools_reaps_workers_and_survives_worker_owned_drop() {
+    #[cfg(target_os = "linux")]
+    fn live_threads() -> usize {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|line| line.strip_prefix("Threads:"))
+                    .and_then(|v| v.trim().parse().ok())
+            })
+            .expect("read /proc/self/status Threads")
+    }
+
+    #[cfg(target_os = "linux")]
+    let before = live_threads();
+
+    // Repeatedly create, exercise with a self-referencing node-pool scope, and drop worker pools.
+    // Every worker thread must be joined on drop, and when a worker releases the last Arc<Pool>
+    // via ScopeTask teardown it must neither self-deadlock on the queue mutex nor panic on join.
+    for _ in 0..48 {
+        let pool = Arc::new(MorselThreadPool::for_worker(2));
+        let weak = Arc::downgrade(&pool);
+        {
+            let _scope = MorselThreadPool::enter_worker(Some(Arc::clone(&pool)));
+            let hits = AtomicUsize::new(0);
+            pool.scope(2, &|_| {
+                hits.fetch_add(1, Ordering::Relaxed);
+            });
+            assert_eq!(hits.load(Ordering::Relaxed), 2);
+        }
+        drop(pool);
+        // If a worker still held `task` briefly after `scope` returned, wait until it drops it.
+        let deadline = fastant::Instant::now() + std::time::Duration::from_secs(5);
+        while weak.upgrade().is_some() {
+            assert!(
+                fastant::Instant::now() < deadline,
+                "MorselThreadPool was not released after drop"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // 48 pools * 2 workers = 96 spawned OS threads; without joining, dozens remain live.
+        let after = live_threads();
+        assert!(
+            after <= before + 16,
+            "expected worker threads to be reaped on drop (before={before}, after={after})"
+        );
+    }
+}

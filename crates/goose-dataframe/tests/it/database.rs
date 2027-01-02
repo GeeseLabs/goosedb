@@ -1587,3 +1587,55 @@ sql = "SELECT 1 AS a"
         "RemoteUntrusted workspace override must preserve denied_remote_prefixes"
     );
 }
+
+#[test]
+fn ephemeral_sessions_release_host_and_reap_result_workers() {
+    #[cfg(target_os = "linux")]
+    fn live_threads() -> usize {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|line| line.strip_prefix("Threads:"))
+                    .and_then(|v| v.trim().parse().ok())
+            })
+            .expect("read /proc/self/status Threads")
+    }
+
+    #[cfg(target_os = "linux")]
+    let before = live_threads();
+
+    // Repeated ephemeral SessionContext executions must drop their per-instance GlobalContext
+    // (breaking the IoGlobalContext -> SpillGovernor host cycle) so ResultWorkers threads exit.
+    for _ in 0..48 {
+        let ctx = goose_session::SessionContext::with_config(
+            goose_exec::ExecutionConfig::default().with_num_drivers(1),
+        );
+        let weak_host = Arc::downgrade(ctx.global_context());
+        let db = Database::from_context(ctx.fork());
+        let session = db.session(SessionOptions::default()).unwrap();
+        let (batches, _) = session
+            .query("SELECT * FROM (VALUES (1), (2), (3)) t(x)", &[])
+            .unwrap()
+            .collect_with_profile()
+            .unwrap();
+        let total_rows: usize = batches.iter().map(|b| b.num_rows).sum();
+        assert_eq!(total_rows, 3);
+        drop(session);
+        drop(db);
+        drop(ctx);
+        assert!(
+            weak_host.upgrade().is_none(),
+            "ephemeral SessionContext leaked its GlobalContext and ResultWorkers thread"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let after = live_threads();
+        assert!(
+            after <= before + 16,
+            "ephemeral sessions leaked OS threads (before={before}, after={after})"
+        );
+    }
+}

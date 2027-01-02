@@ -386,6 +386,8 @@ pub struct MorselThreadPool {
     tenant: goose_ir::TenantTag,
     // Bound handles share the original pool's workers and shutdown lifetime.
     owner: Option<Arc<Self>>,
+    // Owned OS worker handles joined on drop; empty for simulated and tenant-bound pools.
+    workers: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl MorselThreadPool {
@@ -421,6 +423,7 @@ impl MorselThreadPool {
             worker_node: self.worker_node,
             tenant: tenant.clone(),
             owner: Some(self.clone()),
+            workers: Vec::new(),
         }
     }
 
@@ -543,6 +546,7 @@ impl MorselThreadPool {
             worker_node: false,
             tenant: Default::default(),
             owner: None,
+            workers: Vec::new(),
         }
     }
 
@@ -562,7 +566,7 @@ impl MorselThreadPool {
         let num_workers = num_workers.max(1);
         let state = Arc::new(PoolState::new(None));
 
-        let mut spawned = 0usize;
+        let mut workers = Vec::with_capacity(num_workers);
         for worker_idx in 0..num_workers {
             let shared = Arc::clone(&state);
             match std::thread::Builder::new()
@@ -571,13 +575,14 @@ impl MorselThreadPool {
                     set_worker_pool(Arc::as_ptr(&shared));
                     worker_loop(&shared);
                 }) {
-                Ok(_) => spawned += 1,
-                Err(e) if spawned == 0 => {
+                Ok(handle) => workers.push(handle),
+                Err(e) if workers.is_empty() => {
                     panic!("failed to spawn initial goose worker thread: {e}");
                 }
                 Err(_) => break,
             }
         }
+        let spawned = workers.len();
 
         Self {
             state,
@@ -586,6 +591,7 @@ impl MorselThreadPool {
             worker_node: false,
             tenant: Default::default(),
             owner: None,
+            workers,
         }
     }
 
@@ -984,7 +990,15 @@ impl Drop for MorselThreadPool {
         if self.owner.is_some() {
             return;
         }
-        self.state.queue.lock().shutdown = true;
+        {
+            self.state.queue.lock().shutdown = true;
+        }
         self.state.changed.notify_all();
+        let current = std::thread::current().id();
+        for handle in self.workers.drain(..) {
+            if handle.thread().id() != current {
+                let _ = handle.join();
+            }
+        }
     }
 }
