@@ -373,14 +373,6 @@ impl SessionContext {
 
 #[cfg(feature = "test-utils")]
 impl SessionContext {
-    pub fn validate_sink_write_for_test(
-        &self,
-        spec: &SinkSpec,
-        schema: &Schema,
-    ) -> exn::Result<(), DataFrameError> {
-        self.validate_sink_write(spec, schema)
-    }
-
     pub fn validate_write_location_for_test(
         &self,
         location: &str,
