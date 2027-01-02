@@ -434,7 +434,9 @@ impl RestTable {
     /// Report an empty table left behind after a failed write.
     fn discard_empty(&self, uuid: &str) -> exn::Result<(), IoError> {
         // The deadline of a failed query has often passed already.
-        let _deadline = QueryDeadline::after_ms(Some(CLEANUP_TIMEOUT_MS)).replace();
+        let host = crate::object_store::default_host();
+        let _deadline = QueryDeadline::after_ms_for_host(&host, Some(CLEANUP_TIMEOUT_MS))
+            .replace_for_host(host);
         let Some(loaded) = self.load()? else {
             return Ok(());
         };

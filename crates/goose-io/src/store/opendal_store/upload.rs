@@ -198,7 +198,7 @@ impl ObjectWriter {
 
     fn abort(&mut self) {
         if let Some(writer) = self.writer.take() {
-            crate::object_store::run_cleanup_io(abort_upload(writer));
+            crate::object_store::run_cleanup_io_on(&self.store.host, abort_upload(writer));
         }
     }
 }

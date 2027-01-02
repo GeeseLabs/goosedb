@@ -187,12 +187,13 @@ impl ScheduledTransport {
 }
 pub type Interrupted = Pin<Box<dyn Future<Output = opendal::Error> + Send + Sync>>;
 
-fn interruption(
+pub fn interruption(
+    host: &goose_ir::GlobalContext,
     message: &'static str,
     cancel: Option<Arc<AtomicBool>>,
     deadline: goose_vector::QueryDeadline,
 ) -> Option<Interrupted> {
-    let remaining = deadline.remaining_ms();
+    let remaining = deadline.remaining_ms_for_host(host);
     if cancel.is_none() && remaining.is_none() {
         return None;
     }
@@ -223,6 +224,7 @@ async fn stopped(stop: &mut Option<Interrupted>) -> opendal::Error {
     }
 }
 
+#[cfg(feature = "test-utils")]
 pub async fn write_failure(
     status: http::StatusCode,
     detail: String,
@@ -230,13 +232,39 @@ pub async fn write_failure(
     deadline: goose_vector::QueryDeadline,
     stop: &mut Option<Interrupted>,
 ) -> opendal::Error {
+    write_failure_with_remaining(status, detail, delay, deadline.remaining_ms(), stop).await
+}
+
+pub async fn write_failure_for_host(
+    host: &goose_ir::GlobalContext,
+    status: http::StatusCode,
+    detail: String,
+    delay: Duration,
+    deadline: goose_vector::QueryDeadline,
+    stop: &mut Option<Interrupted>,
+) -> opendal::Error {
+    write_failure_with_remaining(
+        status,
+        detail,
+        delay,
+        deadline.remaining_ms_for_host(host),
+        stop,
+    )
+    .await
+}
+
+async fn write_failure_with_remaining(
+    status: http::StatusCode,
+    detail: String,
+    delay: Duration,
+    remaining_ms: Option<u64>,
+    stop: &mut Option<Interrupted>,
+) -> opendal::Error {
     // Reading the body also spends the recovery budget. Never let a cooldown
     // replace the response already received with a deadline error.
     let retry = status != http::StatusCode::INSUFFICIENT_STORAGE
         && delay <= Duration::from_secs(1)
-        && deadline
-            .remaining_ms()
-            .is_none_or(|ms| delay < Duration::from_millis(ms));
+        && remaining_ms.is_none_or(|ms| delay < Duration::from_millis(ms));
     let code = if retry {
         if !delay.is_zero() {
             tokio::select! {
@@ -303,6 +331,7 @@ impl HttpTransport for ScheduledTransport {
             "Object shuffle job cancelled"
         };
         let mut stop = interruption(
+            &request.host,
             cancel_message,
             if cleanup.is_some() {
                 None
@@ -326,6 +355,7 @@ impl HttpTransport for ScheduledTransport {
                 .is_some_and(|q| q.split('&').any(|v| matches!(v, "uploads" | "uploads=")))
         {
             stop = interruption(
+                &self.host,
                 cancel_message,
                 None,
                 goose_vector::QueryDeadline::after_ms_for_host(
@@ -432,7 +462,9 @@ impl HttpTransport for ScheduledTransport {
             let status = response.status();
             let detail = crate::opendal_store::write_error_detail(response.into_body()).await;
             drop(permit);
-            let error = write_failure(status, detail, delay, deadline, &mut stop).await;
+            let error =
+                write_failure_for_host(&request.host, status, detail, delay, deadline, &mut stop)
+                    .await;
             return Err(error);
         }
         if is_get && response.status() == http::StatusCode::PARTIAL_CONTENT {
@@ -470,14 +502,12 @@ impl HttpTransport for ScheduledTransport {
             .filter(|_| response.status().is_client_error() || response.status().is_server_error())
         {
             let mut wait = wait.lock();
-            if deadline
-                .remaining_ms()
-                .is_some_and(|ms| delay >= Duration::from_millis(ms))
-            {
+            let remaining_ms = deadline.remaining_ms_for_host(&request.host);
+            if remaining_ms.is_some_and(|ms| delay >= Duration::from_millis(ms)) {
                 return Err(deadline_expired());
             }
             let until = Instant::now().checked_add(delay);
-            if deadline.remaining_ms().is_none() && delay > crate::opendal_store::DEFAULT_OP_TIMEOUT
+            if remaining_ms.is_none() && delay > crate::opendal_store::DEFAULT_OP_TIMEOUT
                 || until.is_none()
             {
                 *wait = Some(RetryWindow::Exhausted);

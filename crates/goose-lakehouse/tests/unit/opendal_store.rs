@@ -1348,6 +1348,117 @@ mod transport_tests {
             assert_eq!(error.code, expected);
         }
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn transport_deadlines_use_host_monotonic_clock_not_process_uptime() {
+        use std::sync::Arc;
+        use std::task::Context;
+        use std::task::Poll;
+        use std::task::Waker;
+
+        use goose_ir::GlobalContext;
+        use goose_ir::runtime::SimClock;
+        use goose_vector::QueryDeadline;
+
+        // Touch the real process clock so its monotonic origin is strictly ahead of a
+        // freshly-created simulation clock at 0ns.
+        let _ = GlobalContext::host_monotonic_ns();
+        let sim_behind = GlobalContext::isolated()
+            .monotonic_clock(Arc::new(SimClock::new(0)))
+            .build();
+        let live_on_sim = QueryDeadline::after_ms_for_host(&sim_behind, Some(1));
+        let mut stop = interruption(&sim_behind, "cancelled", None, live_on_sim)
+            .expect("deadline produces an interruption future");
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(
+            matches!(stop.as_mut().poll(&mut cx), Poll::Pending),
+            "a live virtual-clock deadline must not expire against a larger process uptime"
+        );
+
+        // Reverse skew: virtual clock is far ahead of process uptime and the deadline is expired.
+        let sim_ahead = GlobalContext::isolated()
+            .monotonic_clock(Arc::new(SimClock::new(120_000_000_000)))
+            .build();
+        let expired_on_sim = QueryDeadline::after_ms_for_host(&sim_ahead, Some(0));
+        let mut stop_expired = interruption(&sim_ahead, "cancelled", None, expired_on_sim)
+            .expect("expired deadline produces an interruption future");
+        assert!(
+            matches!(stop_expired.as_mut().poll(&mut cx), Poll::Ready(_)),
+            "an expired virtual-clock deadline must fire immediately even when process uptime is smaller"
+        );
+
+        let mut no_stop: Option<Interrupted> = None;
+        let err = write_failure_for_host(
+            &sim_ahead,
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            "busy".into(),
+            Duration::from_secs(1),
+            expired_on_sim,
+            &mut no_stop,
+        )
+        .await;
+        let err = goose_io::opendal_store::map_opendal_error(err, "write", "manifest");
+        assert_eq!(err.code, ErrorCode::QuotaExceeded);
+    }
+
+    #[test]
+    fn remote_commit_artifacts_drop_uses_store_host_cleanup_io() {
+        use std::collections::HashMap;
+        use std::io::BufReader;
+        use std::io::Write;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        use goose_io::OpenDalObjectStore;
+        use goose_io::credentials::StorageCredentials;
+        use goose_io::opendal_store::RemoteCommitArtifacts;
+        use goose_ir::GlobalContext;
+        use goose_ir::runtime::SimClock;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let delete_calls = Arc::new(AtomicUsize::new(0));
+        let delete_calls_srv = Arc::clone(&delete_calls);
+        let peer = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let headers = super::read_headers(&mut reader);
+            if headers.starts_with("DELETE ") {
+                delete_calls_srv.fetch_add(1, Ordering::SeqCst);
+            }
+            let _ = socket.write_all(
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        });
+
+        let sim_host = GlobalContext::isolated()
+            .monotonic_clock(Arc::new(SimClock::new(0)))
+            .build();
+        let creds = StorageCredentials::from_properties(
+            "s3://fixture-bucket",
+            HashMap::from([
+                ("s3.endpoint".into(), endpoint),
+                ("s3.region".into(), "us-east-1".into()),
+                ("s3.access-key-id".into(), "fixture".into()),
+                ("s3.secret-access-key".into(), "fixture".into()),
+                ("s3.path-style-access".into(), "true".into()),
+            ]),
+        )
+        .unwrap();
+        let store = Arc::new(OpenDalObjectStore::with_credentials_for_host(
+            Arc::clone(&sim_host),
+            creds,
+        ));
+        let mut artifacts = RemoteCommitArtifacts::new(store);
+        artifacts.push("s3://fixture-bucket/staged/orphan.parquet".to_owned());
+        // Drop outside `sim_host.enter()` to prove cleanup routes onto `store.host`.
+        drop(artifacts);
+
+        peer.join().unwrap();
+        assert_eq!(delete_calls.load(Ordering::SeqCst), 1);
+    }
 }
 
 mod uri_tests {

@@ -905,9 +905,11 @@ impl Drop for RemoteCommitArtifacts {
     fn drop(&mut self) {
         for key in self.keys.iter().rev() {
             let store = Arc::clone(&self.store);
+            let host = Arc::clone(&self.store.host);
             let key = key.clone();
-            let _ =
-                crate::object_store::run_cleanup_io(async move { store.delete_object(&key).await });
+            let _ = crate::object_store::run_cleanup_io_on(&host, async move {
+                store.delete_object(&key).await
+            });
         }
     }
 }

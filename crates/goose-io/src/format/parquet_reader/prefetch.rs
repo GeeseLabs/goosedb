@@ -915,7 +915,11 @@ impl MorselPrefetchHubInner {
             if let Some(out) = self.try_slot_locked(slot_id, &mut state)? {
                 return Ok(out);
             }
-            match self.request.deadline.remaining_ms() {
+            match self
+                .request
+                .deadline
+                .remaining_ms_for_host(&self.request.host)
+            {
                 Some(0) => exn::bail!(IoError::new(
                     goose_ir::ErrorCode::Cancelled,
                     "Prefetch deadline expired"
@@ -1384,7 +1388,13 @@ impl PrefetchMorselTicket {
         if let Some(out) = inner.try_slot_locked(self.slot_id, &mut state)? {
             return Ok(crate::io_channel::PollAsyncSlot::Ready(out));
         }
-        if !was_pending && inner.request.deadline.remaining_ms() == Some(0) {
+        if !was_pending
+            && inner
+                .request
+                .deadline
+                .remaining_ms_for_host(&inner.request.host)
+                == Some(0)
+        {
             exn::bail!(IoError::new(
                 goose_ir::ErrorCode::Cancelled,
                 "Prefetch deadline expired"
