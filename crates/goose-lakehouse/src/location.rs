@@ -673,11 +673,23 @@ fn is_any_dataset_file_name(name: &str) -> bool {
         && (crate::is_supported_data_extension(name) || crate::goose_db::is_goose_location(name))
 }
 
+fn check_local_read_policy(
+    policy: &crate::LocationPolicy,
+    path: &Path,
+) -> exn::Result<(), IoError> {
+    let Some(text) = path.to_str() else {
+        exn::bail!(IoError::access_denied(
+            "Non-UTF-8 local path cannot be verified against location policy"
+        ));
+    };
+    policy.check_concrete_read_path(text)
+}
+
 fn local_dir_has_existing_dataset(
     dir: &Path,
-    policy: &crate::LocalPathPolicy,
+    policy: &crate::LocationPolicy,
 ) -> exn::Result<bool, IoError> {
-    policy.check_path(dir)?;
+    check_local_read_policy(policy, dir)?;
     if !dir.try_exists().map_err(|e| local_access_error(dir, e))? {
         return Ok(false);
     }
@@ -686,7 +698,7 @@ fn local_dir_has_existing_dataset(
         .try_exists()
         .map_err(|e| local_access_error(&metadata, e))?
     {
-        policy.check_path(&metadata)?;
+        check_local_read_policy(policy, &metadata)?;
         crate::iceberg::metadata::try_is_iceberg_table_dir(dir)?
     } else {
         false
@@ -709,7 +721,7 @@ fn local_dir_has_existing_dataset(
             .file_type()
             .map_err(|e| local_access_error(&path, e))?;
         if kind.is_symlink() {
-            policy.check_path(&path)?;
+            check_local_read_policy(policy, &path)?;
             continue;
         }
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -729,7 +741,7 @@ fn local_dir_has_existing_dataset(
 
     let mut has_non_empty_hive_partition = false;
     while let Some(sub) = hive_stack.pop() {
-        policy.check_path(&sub)?;
+        check_local_read_policy(policy, &sub)?;
         let entries = match crate::local_io::read_dir(&sub) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -742,7 +754,7 @@ fn local_dir_has_existing_dataset(
                 .file_type()
                 .map_err(|e| local_access_error(&path, e))?;
             if kind.is_symlink() {
-                policy.check_path(&path)?;
+                check_local_read_policy(policy, &path)?;
                 continue;
             }
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -911,7 +923,7 @@ pub(crate) fn validate_write_ancestors(
     }
 
     let target = crate::LocalPathPolicy::resolve_path(&crate::local_path_from_location(location)?)?;
-    let policy = &credentials.location_policy().local;
+    let policy = credentials.location_policy();
     for child in target.ancestors() {
         let Some(parent) = child.parent() else { break };
         let name = child
@@ -943,7 +955,7 @@ pub(crate) fn validate_write_ancestors(
             .try_exists()
             .map_err(|e| local_access_error(&metadata, e))?
         {
-            policy.check_path(&metadata)?;
+            check_local_read_policy(policy, &metadata)?;
             if crate::iceberg::metadata::try_is_iceberg_table_dir(parent)? {
                 exn::bail!(nested());
             }

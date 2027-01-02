@@ -100,11 +100,23 @@ fn select_metadata_file(
     .map_err(SelectMetadataErr::into_io)
 }
 
+fn check_local_read_policy(
+    policy: &crate::LocationPolicy,
+    path: &Path,
+) -> exn::Result<(), IoError> {
+    let Some(text) = path.to_str() else {
+        exn::bail!(IoError::access_denied(
+            "Non-UTF-8 local path cannot be verified against location policy"
+        ));
+    };
+    policy.check_concrete_read_path(text)
+}
+
 pub(crate) fn local_metadata_names(
     meta_dir: &Path,
-    policy: &crate::LocalPathPolicy,
+    policy: &crate::LocationPolicy,
 ) -> exn::Result<Vec<String>, IoError> {
-    policy.check_path(meta_dir)?;
+    check_local_read_policy(policy, meta_dir)?;
     let entries = match crate::local_io::read_dir(meta_dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -124,7 +136,7 @@ pub(crate) fn local_metadata_names(
             continue;
         }
         let path = entry.path();
-        policy.check_path(&path)?;
+        check_local_read_policy(policy, &path)?;
         let is_file = match entry.file_type() {
             Ok(ft) if ft.is_file() => true,
             Ok(ft) if ft.is_symlink() => path.is_file(),
@@ -171,32 +183,42 @@ pub(crate) fn discover_local_metadata(
     meta_dir: &Path,
 ) -> exn::Result<Option<(u64, PathBuf)>, IoError> {
     // Catalog probes and writers need to distinguish an absent standalone commit.
-    discover_local_metadata_impl(meta_dir, &crate::LocalPathPolicy::Unrestricted, false)
+    discover_local_metadata_impl(meta_dir, &crate::LocationPolicy::default(), false)
 }
 
 pub(crate) fn discover_local_metadata_checked(
     meta_dir: &Path,
-    policy: &crate::LocalPathPolicy,
+    policy: &crate::LocationPolicy,
 ) -> exn::Result<Option<(u64, PathBuf)>, IoError> {
     discover_local_metadata_impl(meta_dir, policy, true)
 }
 
 fn discover_local_metadata_impl(
     meta_dir: &Path,
-    policy: &crate::LocalPathPolicy,
+    policy: &crate::LocationPolicy,
     standalone_read: bool,
 ) -> exn::Result<Option<(u64, PathBuf)>, IoError> {
     let names = local_metadata_names(meta_dir, policy)?;
     let hint_path = meta_dir.join("version-hint.text");
-    let hint = match crate::local_io::AdmittedFile::open(&hint_path).and_then(|mut file| {
-        let mut hint = String::new();
-        std::io::Read::read_to_string(&mut file, &mut hint)?;
-        Ok(hint)
-    }) {
-        Ok(hint) => Some(hint),
+    let hint = match std::fs::symlink_metadata(&hint_path) {
+        Ok(_) => {
+            check_local_read_policy(policy, &hint_path)?;
+            match crate::local_io::AdmittedFile::open(&hint_path).and_then(|mut file| {
+                let mut hint = String::new();
+                std::io::Read::read_to_string(&mut file, &mut hint)?;
+                Ok(hint)
+            }) {
+                Ok(hint) => Some(hint),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => exn::bail!(IoError::data_corruption(format!(
+                    "Failed to read Iceberg version hint {}: {e}",
+                    hint_path.display()
+                ))),
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => exn::bail!(IoError::data_corruption(format!(
-            "Failed to read Iceberg version hint {}: {e}",
+            "Failed to inspect Iceberg version hint {}: {e}",
             hint_path.display()
         ))),
     };
@@ -234,14 +256,12 @@ fn discover_local_metadata_impl(
 pub fn find_latest_metadata_file_with_version(
     meta_dir: &Path,
 ) -> exn::Result<(u64, PathBuf), IoError> {
-    discover_local_metadata_checked(meta_dir, &crate::LocalPathPolicy::Unrestricted)?.ok_or_else(
-        || {
-            exn::Exn::new(IoError::data_corruption(format!(
-                "No Iceberg *.metadata.json found in {}",
-                meta_dir.display()
-            )))
-        },
-    )
+    discover_local_metadata_checked(meta_dir, &crate::LocationPolicy::default())?.ok_or_else(|| {
+        exn::Exn::new(IoError::data_corruption(format!(
+            "No Iceberg *.metadata.json found in {}",
+            meta_dir.display()
+        )))
+    })
 }
 
 /// Reads an explicit metadata object exactly, or discovers the current metadata at a table root.

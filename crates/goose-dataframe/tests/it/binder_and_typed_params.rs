@@ -207,3 +207,59 @@ fn parameters_in_nested_queries_and_literal_positions() {
         assert!(s.query("SELECT 1 LIMIT $n", &[("n", bad)]).is_err());
     }
 }
+
+#[test]
+fn placeholder_output_names_stay_value_independent_and_roundtrip_nul_arrow_c_stream() {
+    let s = session();
+
+    let first = s
+        .sql("SELECT $1, $tag")
+        .param("secret_payload_alpha")
+        .bind("tag", "secret_tag_beta")
+        .execute()
+        .unwrap();
+    let second = s
+        .sql("SELECT $1, $tag")
+        .param("different_value_gamma")
+        .bind("tag", "different_tag_delta")
+        .execute()
+        .unwrap();
+    let names = |stream: &goose_dataframe::QueryStream| -> Vec<String> {
+        stream
+            .schema()
+            .fields
+            .iter()
+            .map(|f| f.name.clone())
+            .collect()
+    };
+    assert_eq!(names(&first), vec!["$1", "$tag"]);
+    assert_eq!(names(&second), vec!["$1", "$tag"]);
+
+    let aliased = s
+        .sql("SELECT $1 AS col_pos, $tag AS col_named")
+        .param("secret_payload_alpha")
+        .bind("tag", "secret_tag_beta")
+        .execute()
+        .unwrap();
+    assert_eq!(names(&aliased), vec!["col_pos", "col_named"]);
+
+    let nul_payload = "nul\0byte'\"\\;--end";
+    let mut arrow_stream = s
+        .sql("SELECT $1, $tag")
+        .param(nul_payload)
+        .bind("tag", nul_payload)
+        .into_arrow_c_stream()
+        .unwrap();
+    // SAFETY: `arrow_stream` was just exported by `Query::into_arrow_c_stream`.
+    let (schema, batches) = unsafe { goose_io::import_arrow_stream(&mut arrow_stream) }.unwrap();
+    let exported_names: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(exported_names, vec!["$1", "$tag"]);
+    assert_eq!(batches.len(), 1);
+    assert_eq!(
+        batches[0].get_row(0),
+        vec![
+            ScalarValue::Utf8(nul_payload.to_owned()),
+            ScalarValue::Utf8(nul_payload.to_owned()),
+        ]
+    );
+}

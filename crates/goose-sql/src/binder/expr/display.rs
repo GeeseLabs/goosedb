@@ -22,11 +22,18 @@ use crate::syntax::ast::Expr as SqlExpr;
 use crate::syntax::ast::ExprKind;
 use crate::syntax::ast::Function;
 use crate::syntax::ast::InTarget;
+use crate::syntax::ast::Value;
 
 /// Formats a raw SQL expression for use as an unaliased output column name.
 /// Returns `None` when the caller should fall back to the bound IR `output_name()`.
 pub(crate) fn format_unnamed_expr(expr: &SqlExpr) -> Option<String> {
-    if matches!(expr.kind, ExprKind::Value(_)) || !is_alias_displayable(expr) {
+    if let ExprKind::Value(val) = &expr.kind {
+        return match &val.value {
+            Value::Placeholder(token) => Some(token.clone()),
+            _ => None,
+        };
+    }
+    if !is_alias_displayable(expr) {
         return None;
     }
     Some(expr.to_string())

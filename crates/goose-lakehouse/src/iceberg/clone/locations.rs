@@ -165,7 +165,7 @@ pub(crate) fn load_local_metadata_checked(
     if hint_path.symlink_metadata().is_ok() {
         policy.check_concrete_read_path(&hint_path.to_string_lossy())?;
     }
-    let Some((ver, meta_path)) = discover_local_metadata_checked(&meta_dir, &policy.local)? else {
+    let Some((ver, meta_path)) = discover_local_metadata_checked(&meta_dir, policy)? else {
         return Ok(None);
     };
     policy.check_concrete_read_path(&meta_path.to_string_lossy())?;
