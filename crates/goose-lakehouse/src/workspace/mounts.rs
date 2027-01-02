@@ -340,10 +340,6 @@ impl MountSpec {
         }
     }
 
-    pub fn check_auth(&self) -> exn::Result<(), IoError> {
-        self.check_caller(None)
-    }
-
     /// Declared catalog type label (`"cas"` when configured via `type = "cas"`, otherwise
     /// [`MountKind::as_str`]).
     pub fn catalog_type(&self) -> &'static str {

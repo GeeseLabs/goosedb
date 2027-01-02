@@ -28,10 +28,7 @@ use goose_ir::CasGenericCatalogWrite;
 use goose_ir::ErrorCode;
 use goose_ir::WriteOriginWire;
 
-use crate::CommitOutcome;
 use crate::IoError;
-use crate::PurgeOutcome;
-use crate::StorageLocation;
 use crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
 use crate::iceberg::s3_cas_catalog::build_ident;
 use crate::iceberg::s3_cas_catalog::ensure_commit_unknown;
@@ -39,6 +36,9 @@ use crate::iceberg::s3_cas_catalog::is_table_not_found;
 use crate::iceberg::s3_cas_catalog::map_cas_error;
 use crate::iceberg::s3_cas_catalog::schema_to_generic_column_specs;
 use crate::location::DatasetInventory;
+use crate::location::PurgeOutcome;
+use crate::location::StorageLocation;
+use crate::sink::outcome::CommitOutcome;
 
 /// Returns whether a generic catalog table pointer records catalog-managed directory ownership.
 pub(crate) fn pointer_has_managed_location(properties: &BTreeMap<String, String>) -> bool {
@@ -348,26 +348,6 @@ impl S3CasCatalogAdapter {
         let files_deleted = inventory.delete(&self.credentials)?;
         self.cleanup_purged_entry(&ident);
         Ok(PurgeOutcome::Purged { files_deleted })
-    }
-
-    /// Publishes or CAS-replaces the `_catalog/tables/<ns>/<table>.json` generic table pointer
-    /// after dataset files have been committed.
-    pub fn publish_generic_sink(
-        &self,
-        bound: &CasGenericCatalogWrite,
-        format: &str,
-        location: &str,
-        table_properties: &BTreeMap<String, Option<String>>,
-        origin: &WriteOriginWire,
-    ) -> exn::Result<(), IoError> {
-        self.publish_generic_sink_with_schema(
-            bound,
-            format,
-            location,
-            None,
-            table_properties,
-            origin,
-        )
     }
 
     /// Publishes or CAS-replaces the `_catalog/tables/<ns>/<table>.json` generic table pointer,

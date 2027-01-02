@@ -19,7 +19,6 @@ use goose_ir::WriteOriginWire;
 use goose_ir::plan::IcebergCatalogKind;
 use goose_ir::plan::IcebergCatalogWrite;
 
-use crate::CommitOutcome;
 use crate::IoError;
 use crate::credentials::StorageCredentials;
 use crate::iceberg::metadata::IcebergTableMetadata;
@@ -31,6 +30,7 @@ use crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
 use crate::iceberg::s3_cas_catalog::S3CasCommit;
 use crate::iceberg::s3_cas_catalog::S3CasTableTarget;
 use crate::iceberg::writer::serialize_iceberg_metadata_json;
+use crate::sink::outcome::CommitOutcome;
 
 /// Rebase rules applied when opening a bound catalog table whose pointer advanced since bind time.
 #[derive(Clone, Copy)]

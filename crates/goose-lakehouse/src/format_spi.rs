@@ -20,7 +20,9 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
+#[cfg(feature = "test-utils")]
 pub use goose_function::stats::ColumnStats;
+#[cfg(feature = "test-utils")]
 pub use goose_function::stats::can_prune_with_filters;
 use goose_ir::Schema;
 use goose_vector::RowVector;

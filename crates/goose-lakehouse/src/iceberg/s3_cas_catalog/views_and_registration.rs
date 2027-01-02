@@ -30,7 +30,6 @@ use goose_ir::CasGenericCatalogWrite;
 use goose_ir::WriteOriginWire;
 
 use crate::IoError;
-use crate::StorageLocation;
 use crate::credentials::StorageCredentials;
 use crate::iceberg::ownership;
 use crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
@@ -38,6 +37,7 @@ use crate::iceberg::s3_cas_catalog::build_ident;
 use crate::iceberg::s3_cas_catalog::build_namespace;
 use crate::iceberg::s3_cas_catalog::is_view_not_found;
 use crate::iceberg::s3_cas_catalog::map_cas_error;
+use crate::location::StorageLocation;
 
 /// Parameters for [`S3CasCatalogAdapter::register_generic_table`].
 pub struct GenericTableRegistration<'a> {

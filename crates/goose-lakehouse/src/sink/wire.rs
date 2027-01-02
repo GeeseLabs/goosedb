@@ -19,7 +19,6 @@ use serde::Serialize;
 
 use crate::IoError;
 use crate::sink::DriverSinkOutcome;
-use crate::sink::SinkCommitSummary;
 
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "goose_ir::SinkSortField")]
@@ -361,26 +360,6 @@ pub fn decode_driver_outcomes_json(bytes: &[u8]) -> exn::Result<Vec<DriverSinkOu
     serde_json::from_slice(bytes).map_err(|e| {
         exn::Exn::new(IoError::internal(format!(
             "Failed to decode DriverSinkOutcomes: {e}"
-        )))
-    })
-}
-
-/// JSON wire encoder for `SinkCommitSummary`.
-pub fn encode_sink_commit_summary_json(
-    summary: &SinkCommitSummary,
-) -> exn::Result<Vec<u8>, IoError> {
-    serde_json::to_vec(summary).map_err(|e| {
-        exn::Exn::new(IoError::internal(format!(
-            "Failed to encode SinkCommitSummary: {e}"
-        )))
-    })
-}
-
-/// JSON wire decoder for `SinkCommitSummary`.
-pub fn decode_sink_commit_summary_json(bytes: &[u8]) -> exn::Result<SinkCommitSummary, IoError> {
-    serde_json::from_slice(bytes).map_err(|e| {
-        exn::Exn::new(IoError::internal(format!(
-            "Failed to decode SinkCommitSummary: {e}"
         )))
     })
 }

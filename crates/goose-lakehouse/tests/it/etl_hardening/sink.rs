@@ -106,10 +106,6 @@ fn test_sink_file_rolling_hive_partitions_append_and_error_cleanup() {
     );
     assert!(!stage1.exists(), "staging dir must be cleaned up on commit");
 
-    let sum_json = encode_sink_commit_summary_json(&summary).unwrap();
-    let sum_rt = decode_sink_commit_summary_json(&sum_json).unwrap();
-    assert_eq!(sum_rt.rows_written, 1_602);
-
     // Verify Hive subdirs exist including __HIVE_DEFAULT_PARTITION__
     assert!(hive_target.join("d_year=1993").is_dir());
     assert!(hive_target.join("d_year=1994").is_dir());

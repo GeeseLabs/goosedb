@@ -15,13 +15,13 @@
 mod catalog;
 mod commit;
 mod dataset;
-mod driver;
+pub(crate) mod driver;
 mod hive;
 pub(crate) mod lock;
 pub(crate) mod memory;
-mod outcome;
+pub(crate) mod outcome;
 mod text;
-mod wire;
+pub(crate) mod wire;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -29,19 +29,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use commit::cleanup_aborted_remote_sink;
-pub use commit::cleanup_aborted_remote_sink_in;
+pub(crate) use commit::cleanup_aborted_remote_sink_in;
 use commit::collect_and_validate_staged_files;
 use commit::collect_staged_layouts;
 use commit::commit_custom;
 pub use commit::commit_sink;
-pub use commit::commit_sink_in;
 pub use commit::prepare_remote_sink;
-pub use commit::prepare_remote_sink_in;
 use commit::publish_dataset;
 use commit::sweep_uncommitted_remote_run_objects;
 use commit::validate_partition_columns;
 pub use dataset::discover_parquet_files;
 pub use dataset::validate_sample_target;
+#[cfg(feature = "test-utils")]
 pub use driver::DriverSinkWriter;
 use goose_ir::Schema;
 pub use goose_ir::SinkFormat;
@@ -64,14 +63,15 @@ pub(crate) use lock::validate_staging_dir;
 pub(crate) use memory::GOOSE_STRIPE_ENCODE_COPIES;
 #[cfg(feature = "test-utils")]
 pub(crate) use memory::shared_iceberg_write_layout;
+#[cfg(feature = "test-utils")]
 pub use outcome::CommitOutcome;
 use serde::Deserialize;
 use serde::Serialize;
 pub use wire::SortFieldWire;
+#[cfg(feature = "test-utils")]
 pub use wire::decode_driver_outcomes_json;
-pub use wire::decode_sink_commit_summary_json;
+#[cfg(feature = "test-utils")]
 pub use wire::encode_driver_outcomes_json;
-pub use wire::encode_sink_commit_summary_json;
 
 use crate::IoError;
 use crate::TextCompression;

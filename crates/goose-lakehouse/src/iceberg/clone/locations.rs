@@ -19,7 +19,6 @@ use std::path::PathBuf;
 
 use goose_ir::WriteOriginWire;
 
-use crate::CommitOutcome;
 use crate::IoError;
 use crate::LocationPolicy;
 use crate::credentials::StorageCredentials;
@@ -41,6 +40,7 @@ use crate::iceberg::writer::current_timestamp_ms;
 use crate::opendal_store::RemoteCommitArtifacts;
 use crate::opendal_store::is_remote_uri;
 use crate::opendal_store::local_path_from_location;
+use crate::sink::outcome::CommitOutcome;
 
 fn canonicalize_local_for_overlap(path: &Path) -> exn::Result<String, IoError> {
     let abs = crate::absolute_local_path(&path.to_string_lossy())?;

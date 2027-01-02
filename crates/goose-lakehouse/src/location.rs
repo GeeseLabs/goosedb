@@ -1189,6 +1189,7 @@ pub fn same_storage_location(a: &str, b: &str) -> bool {
     ca == cb
 }
 
+#[cfg(feature = "test-utils")]
 pub fn delete_location_directory(
     location: &str,
     credentials: &crate::credentials::StorageCredentials,
@@ -1196,6 +1197,7 @@ pub fn delete_location_directory(
     delete_location_directory_for_host(&crate::object_store::default_host(), location, credentials)
 }
 
+#[cfg(feature = "test-utils")]
 pub fn delete_location_directory_for_host(
     host: &std::sync::Arc<goose_ir::GlobalContext>,
     location: &str,
@@ -1207,6 +1209,7 @@ pub fn delete_location_directory_for_host(
     })
 }
 
+#[cfg(feature = "test-utils")]
 fn delete_location_directory_with(
     host: &std::sync::Arc<goose_ir::GlobalContext>,
     location: &str,

@@ -280,6 +280,7 @@ pub(crate) fn parse_manifest_list_bytes(
     })
 }
 
+#[cfg(feature = "test-utils")]
 pub fn write_manifest_file(
     path: &Path,
     ice_schema: &IcebergSchema,
@@ -624,6 +625,7 @@ pub(crate) fn read_manifest_file_with_schemas(
     parse_manifest_file_bytes_with_schemas(&bytes, &path.to_string_lossy(), historical_schemas)
 }
 
+#[cfg(feature = "test-utils")]
 pub fn read_manifest_file_from_store(
     store: &std::sync::Arc<dyn crate::ObjectStore>,
     key: &str,

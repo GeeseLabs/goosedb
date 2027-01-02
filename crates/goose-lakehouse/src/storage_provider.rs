@@ -32,19 +32,19 @@ use goose_vector::WorkerStorageProvider;
 use crate::IoError;
 use crate::credentials::StorageCredentials;
 use crate::format_spi::FormatRegistry;
+use crate::iceberg::compact::decode_compaction_task_json;
 use crate::iceberg::compact::execute_compaction_group_location;
-use crate::iceberg::decode_compaction_task_json;
 use crate::iceberg::encode_compaction_outcome_json;
 use crate::sink::DriverSinkOutcome;
-use crate::sink::DriverSinkWriter;
 use crate::sink::SinkConfig;
 use crate::sink::cleanup_aborted_remote_sink_in;
 use crate::sink::commit_sink;
-use crate::sink::decode_driver_outcomes_json;
-use crate::sink::encode_driver_outcomes_json;
+use crate::sink::driver::DriverSinkWriter;
 use crate::sink::prepare_remote_sink;
 use crate::sink::sink_spec_to_config;
 use crate::sink::validate_sink_run_id;
+use crate::sink::wire::decode_driver_outcomes_json;
+use crate::sink::wire::encode_driver_outcomes_json;
 
 impl SinkDriverWriter for DriverSinkWriter {
     fn set_io_wait(&mut self, wait: goose_vector::source::SinkIoWait) {
@@ -475,6 +475,7 @@ impl WorkerStorageProvider for IoStorageProvider {
     }
 }
 
+#[cfg(feature = "test-utils")]
 fn shared_provider_for_host(
     host: Arc<goose_ir::GlobalContext>,
     io: Arc<crate::IoGlobalContext>,
@@ -483,16 +484,9 @@ fn shared_provider_for_host(
     Arc::new((*lh.shared_provider).clone().with_host(host, io))
 }
 
+#[cfg(feature = "test-utils")]
 fn shared_provider() -> Arc<IoStorageProvider> {
     let (host, io) = crate::object_store::default_host_and_io();
-    shared_provider_for_host(host, io)
-}
-
-/// Returns the [`WorkerStorageProvider`] for `host` and `io` (zero-disk spill disabled).
-pub fn io_storage_provider_for_host(
-    host: Arc<goose_ir::GlobalContext>,
-    io: Arc<crate::IoGlobalContext>,
-) -> Arc<dyn WorkerStorageProvider> {
     shared_provider_for_host(host, io)
 }
 
@@ -503,6 +497,7 @@ pub fn io_storage_provider_for_host(
 /// with [`io_sink_runtime`] for embedded/local callers; standalone workers should use
 /// [`io_storage_provider_with_spill_dir`], which tightens `http` to
 /// [`crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback`].
+#[cfg(feature = "test-utils")]
 pub fn io_storage_provider() -> Arc<dyn WorkerStorageProvider> {
     shared_provider()
 }
@@ -516,25 +511,13 @@ pub fn io_storage_provider() -> Arc<dyn WorkerStorageProvider> {
 /// stores, sinks, and compaction tasks cannot reach loopback or private-network endpoints, while
 /// preserving coordinator-authorized local paths, `--scratch-dir`, `--cache-dir`, and explicitly
 /// vended storage grants.
+#[cfg(feature = "test-utils")]
 pub fn io_storage_provider_with_spill_dir(
     spill_dir: Option<PathBuf>,
 ) -> Arc<dyn WorkerStorageProvider> {
-    io_storage_provider_with_spill(spill_dir, None)
-}
-
-/// Returns a [`WorkerStorageProvider`] backed by `goose-io`, optionally enabling local-disk
-/// spill under `spill_dir` and/or remote object-store spill under `remote_spill_uri`.
-///
-/// Unconditionally enforces [`crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback`] so
-/// standalone workers cannot reach loopback or private-network HTTP endpoints without explicit
-/// coordinator-vended grants.
-pub fn io_storage_provider_with_spill(
-    spill_dir: Option<PathBuf>,
-    remote_spill_uri: Option<String>,
-) -> Arc<dyn WorkerStorageProvider> {
     let policy = crate::LocationPolicy::default()
         .with_http(crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback);
-    io_storage_provider_with_policy(spill_dir, remote_spill_uri, policy)
+    io_storage_provider_with_policy(spill_dir, None, policy)
 }
 
 /// Returns a [`WorkerStorageProvider`] backed by `goose-io` enforcing an explicit
@@ -564,17 +547,10 @@ pub fn io_storage_provider_with_policy_for_host(
     )
 }
 
-/// Returns the [`SinkRuntime`] for `host` and `io`.
-pub fn io_sink_runtime_for_host(
-    host: Arc<goose_ir::GlobalContext>,
-    io: Arc<crate::IoGlobalContext>,
-) -> Arc<dyn SinkRuntime> {
-    shared_provider_for_host(host, io)
-}
-
 /// Returns the process-wide [`SinkRuntime`] backed by `goose-io`, using
 /// [`crate::LocationPolicy::default`] (`HttpUrlPolicy::BlockMetadataAndLinkLocal`) for local and
 /// embedded callers.
+#[cfg(feature = "test-utils")]
 pub fn io_sink_runtime() -> Arc<dyn SinkRuntime> {
     shared_provider()
 }
