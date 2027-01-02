@@ -121,6 +121,8 @@ pub(in crate::primitives) trait Reduction {
 
 pub(in crate::primitives) enum TileSink<'a> {
     BatchMaterialize(&'a mut Output<'a>),
+    /// A fused driver still holds its aggregate lock during fallback.
+    AggregateInput(&'a mut Output<'a>),
     FixedCapAgg(&'a mut dyn Reduction),
     RadixScatter(crate::primitives::radix_scatter::RadixScatter<'a>),
 }
@@ -698,7 +700,9 @@ impl Morsel<'_> {
 impl Dispatch<'_> {
     fn forward(&mut self, batch: RowVector) -> exn::Result<TileTrap, ExecError> {
         self.stopped = match &mut self.sink {
-            TileSink::BatchMaterialize(emit) => emit(batch)?.is_break(),
+            TileSink::BatchMaterialize(emit) | TileSink::AggregateInput(emit) => {
+                emit(batch)?.is_break()
+            }
             TileSink::RadixScatter(_) => unreachable!("partition output is a row handle"),
             TileSink::FixedCapAgg(sink) => {
                 sink.fallback(batch)?;
@@ -744,30 +748,38 @@ impl TileProgram {
         check: &dyn Fn() -> exn::Result<(), ExecError>,
         mut emit: impl FnMut(RowVector) -> exn::Result<ControlFlow<()>, ExecError>,
     ) -> exn::Result<(), ExecError> {
-        // VALUES and replays can exceed the configured probe batch.
-        // Limit non-expanding input too, including a late-bound probe.
-        if let Some(cap) = self.probe_chunk(batch.active_rows()) {
-            for start in (0..batch.num_rows).step_by(cap) {
-                if self.exhausted() {
-                    break;
-                }
-                check()?;
-                let part = batch.slice(start, cap.min(batch.num_rows - start));
-                if let Some(out) = self.process(part, check)?
-                    && emit(out)?.is_break()
-                {
-                    break;
-                }
-            }
-            return Ok(());
-        }
+        self.feed_output(batch, pairs, check, TileSink::BatchMaterialize(&mut emit))
+    }
+
+    fn feed_output<'a>(
+        &self,
+        batch: RowVector,
+        pairs: Option<Range<usize>>,
+        check: &'a dyn Fn() -> exn::Result<(), ExecError>,
+        sink: TileSink<'a>,
+    ) -> exn::Result<(), ExecError> {
         let mut driver = Dispatch {
             check,
             pairs,
             tiles: 0,
             stopped: false,
-            sink: TileSink::BatchMaterialize(&mut emit),
+            sink,
         };
+        // VALUES and replays can exceed the configured probe batch.
+        // Limit non-expanding input too, including a late-bound probe.
+        if let Some(cap) = self.probe_chunk(batch.active_rows()) {
+            for start in (0..batch.num_rows).step_by(cap) {
+                if self.exhausted() || driver.stopped {
+                    break;
+                }
+                check()?;
+                let part = batch.slice(start, cap.min(batch.num_rows - start));
+                if let Some(out) = self.process_bound(part, &mut driver, true)? {
+                    driver.forward(out)?;
+                }
+            }
+            return Ok(());
+        }
         if let Some(last) = self.process_bound(batch, &mut driver, true)?
             && !driver.stopped
         {
@@ -914,7 +926,10 @@ impl TileProgram {
                 }
             }
         }
-        let mut inputs = ProbeInput::bind(self, batch)?;
+        // Arbitration visits all registered sinks. It must run before taking
+        // any sink lock, including when a fallback splits an oversized batch.
+        let reclaim = matches!(driver.sink, TileSink::BatchMaterialize(_)).then_some(driver.check);
+        let mut inputs = ProbeInput::bind(self, batch, reclaim)?;
         let bindings = ProbeInput::prepare(&mut inputs, self, batch.num_rows);
 
         let mut run = Morsel {
@@ -978,10 +993,15 @@ impl TileProgram {
         // The sink's argument range is outside the producer blocks. A
         // materializing dispatch runs the same prefix without evaluating
         // that range or compiling a new program for every fallback batch.
-        self.feed(batch, None, check, |out| {
-            emit(out)?;
-            Ok(ControlFlow::Continue(()))
-        })
+        self.feed_output(
+            batch,
+            None,
+            check,
+            TileSink::AggregateInput(&mut |out| {
+                emit(out)?;
+                Ok(ControlFlow::Continue(()))
+            }),
+        )
     }
 
     /// Rebind expressions against an unexpected input layout before taking

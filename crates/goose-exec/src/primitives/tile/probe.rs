@@ -42,6 +42,7 @@ use crate::operators::not_in::State;
 use crate::primitives::lane_ir::Reg;
 use crate::primitives::lane_ir::TileFrame;
 use crate::primitives::lane_ir::TileSlice;
+use crate::spill_arbiter::CheckCancelled;
 
 #[derive(Default)]
 pub(super) struct ProbeInput {
@@ -51,8 +52,31 @@ pub(super) struct ProbeInput {
     dictionary: Option<DictionaryVector>,
 }
 
+/// Retry the reservation alone. Key expressions may already have been evaluated.
+fn reserve_scratch(
+    charge: &mut MemoryReservation,
+    reclaim: Option<CheckCancelled<'_>>,
+    bytes: usize,
+) -> exn::Result<(), ExecError> {
+    match charge.try_grow(bytes) {
+        Err(error) if error.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
+            let (Some(check), Some(pool)) = (reclaim, charge.pool()) else {
+                return Err(error);
+            };
+            pool.clone()
+                .spill_arbiter
+                .readmit(|| charge.try_grow(bytes), check)
+        }
+        result => result,
+    }
+}
+
 impl ProbeInput {
-    pub fn bind(program: &TileProgram, batch: &RowVector) -> exn::Result<Vec<Self>, ExecError> {
+    pub fn bind(
+        program: &TileProgram,
+        batch: &RowVector,
+        reclaim: Option<CheckCancelled<'_>>,
+    ) -> exn::Result<Vec<Self>, ExecError> {
         let mut out = Vec::new();
         for (i, plan) in program.probes.iter().enumerate() {
             if let StreamStep::HashJoinProbe {
@@ -74,7 +98,9 @@ impl ProbeInput {
                         &values,
                         &mut charge,
                     )?;
-                    charge.try_grow(
+                    reserve_scratch(
+                        &mut charge,
+                        reclaim,
                         batch
                             .num_rows
                             .saturating_mul(size_of::<u128>())
@@ -94,7 +120,9 @@ impl ProbeInput {
                 {
                     let mut charge =
                         MemoryReservation::new(table.probe_pool.clone(), "Dictionary probe keys");
-                    charge.try_grow(
+                    reserve_scratch(
+                        &mut charge,
+                        reclaim,
                         d.values
                             .len()
                             .saturating_mul(16)
@@ -140,7 +168,7 @@ impl ProbeInput {
                     bytes = bytes.saturating_add(v.decoded_bytes());
                 }
             }
-            charge.try_grow(bytes)?;
+            reserve_scratch(&mut charge, reclaim, bytes)?;
             out.resize_with(i + 1, Self::default);
             out[i].charge = Some(charge);
             out[i].keys = columns
