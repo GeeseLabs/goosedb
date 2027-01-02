@@ -22,6 +22,7 @@
 
 #[cfg(feature = "fuzz")]
 pub mod arrow_ffi;
+mod diff;
 #[cfg(feature = "fuzz")]
 pub mod goose_file;
 #[cfg(feature = "fuzz")]
@@ -34,6 +35,14 @@ pub mod variant;
 #[cfg(feature = "fuzz")]
 pub mod wire;
 
+pub use diff::assert_engine_matches_oracle;
+pub use diff::assert_norec_predicate;
+pub use diff::assert_optimizer_preserves_semantics;
+pub use diff::assert_tlp_partition;
+pub use diff::correlated_subquery_edge_queries;
+pub use diff::plan_uses_only_live_exec_ops;
+pub use diff::run_cross_layer_ssa_fuzz;
+pub use diff::run_deterministic_fuzz;
 pub use mutate::Coverage;
 pub use mutate::Mutator;
 pub use mutate::Smoke;
