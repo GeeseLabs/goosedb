@@ -113,48 +113,64 @@ impl AggregateDriver {
         batch: &RowVector,
         flow_bytes: Option<u64>,
     ) -> exn::Result<(), ExecError> {
-        let _span = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
+        let _observation = self.observe_input(batch, flow_bytes);
+        ingest_slices(batch, true, &mut |slice, record| {
+            self.try_ingest_slice(slice, record)
+        })
+    }
+
+    fn observe_input(
+        &self,
+        batch: &RowVector,
+        flow_bytes: Option<u64>,
+    ) -> (
+        Option<goose_vector::ThreadFlowOpGuard>,
+        goose_ir::timeline::Span,
+    ) {
+        let span = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
             operator: "HashAggregate",
             instance: Some(self.exec.metrics.profile_id()),
             rows: batch.active_rows(),
         });
-        let _flow_op = crate::flow::enter_op(&self.exec.metrics);
+        let flow_op = crate::flow::enter_op(&self.exec.metrics);
         if crate::flow::is_active() {
             let bytes = flow_bytes.unwrap_or_else(|| batch.decoded_bytes() as u64);
             self.exec.metrics.add_bytes_in(bytes);
         }
-        self.ingest_slice(batch, true)
+        (flow_op, span)
     }
 
-    fn ingest_slice(
+    fn try_ingest_slice(
         &mut self,
         batch: &RowVector,
-        record_input: bool,
-    ) -> exn::Result<(), ExecError> {
-        let state = self.state.ordinary()?;
-        if let Ingest::Denied(error) = self.exec.try_ingest_batch(
-            state,
-            batch,
-            self.exec.mode == HashAggMode::Final,
-            record_input,
-            true,
-            Some(&mut self.reservation),
-        )? {
-            if self.spill.is_none() {
-                return Err(error);
+        mut record_input: bool,
+    ) -> exn::Result<Ingest, ExecError> {
+        loop {
+            let state = self.state.ordinary()?;
+            match self.exec.try_ingest_batch(
+                state,
+                batch,
+                self.exec.mode == HashAggMode::Final,
+                record_input,
+                true,
+                Some(&mut self.reservation),
+            )? {
+                Ingest::Applied => {
+                    self.charge_after_ingest()?;
+                    return Ok(Ingest::Applied);
+                }
+                Ingest::Denied(error)
+                    if self.spill.is_none() || error.code != ErrorCode::MemoryLimitExceeded =>
+                {
+                    return Err(error);
+                }
+                denied @ Ingest::Denied(_) if !state.has_groups() => return Ok(denied),
+                Ingest::Denied(_) => {
+                    self.spill_groups(None)?;
+                    record_input = false;
+                }
             }
-            if state.has_groups() {
-                self.spill_groups(None)?;
-                return self.ingest_slice(batch, false);
-            }
-            if batch.num_rows <= 1 {
-                return Err(error);
-            }
-            let mid = batch.num_rows / 2;
-            self.ingest_slice(&batch.slice(0, mid), false)?;
-            return self.ingest_slice(&batch.slice(mid, batch.num_rows - mid), false);
         }
-        self.charge_after_ingest()
     }
 
     /// Only a denied admission leaves the partial batch available for direct spill.
@@ -315,6 +331,24 @@ impl AggregateDriver {
     }
 }
 
+/// A denied slice has not updated any accumulator. A successful left half
+/// must never be replayed when the right half needs to reclaim memory.
+fn ingest_slices(
+    batch: &RowVector,
+    record: bool,
+    apply: &mut impl FnMut(&RowVector, bool) -> exn::Result<Ingest, ExecError>,
+) -> exn::Result<(), ExecError> {
+    if let Ingest::Denied(error) = apply(batch, record)? {
+        if batch.num_rows <= 1 {
+            return Err(error);
+        }
+        let mid = batch.num_rows / 2;
+        ingest_slices(&batch.slice(0, mid), false, apply)?;
+        ingest_slices(&batch.slice(mid, batch.num_rows - mid), false, apply)?;
+    }
+    Ok(())
+}
+
 impl SpillConsumer for Mutex<AggregateDriver> {
     fn reclaimable_bytes(&self) -> usize {
         self.lock().reclaimable_bytes()
@@ -413,14 +447,6 @@ impl AggregateSink {
         }
     }
 
-    pub fn ingest_ordinary(
-        &mut self,
-        batch: &RowVector,
-        bytes: Option<u64>,
-    ) -> exn::Result<(), ExecError> {
-        self.with_driver(|driver| driver.ingest_ordinary(batch, bytes))
-    }
-
     #[cfg(feature = "test-utils")]
     pub fn ingest(&mut self, batch: RowVector, bytes: Option<u64>) -> exn::Result<(), ExecError> {
         self.ingest_with_cancel(batch, bytes, &|| {
@@ -444,6 +470,16 @@ impl AggregateSink {
             Self::Spillable(owner, _) => {
                 locked = owner.lock();
                 let lanes = locked.lane_input(&batch)?;
+                if locked.lanes.is_none() {
+                    let _observation = locked.observe_input(&batch, bytes);
+                    return ingest_slices(&batch, true, &mut |slice, record| {
+                        let result = locked.try_ingest_slice(slice, record)?;
+                        if slice.num_rows == 1 && matches!(result, Ingest::Denied(_)) {
+                            return Self::readmit_row(owner, &mut locked, slice, check);
+                        }
+                        Ok(result)
+                    });
+                }
                 if lanes.is_some() && matches!(locked.state, DriverStateKind::Evicted) {
                     let pool = locked
                         .reservation
@@ -467,6 +503,33 @@ impl AggregateSink {
             driver.reservation.clear();
         }
         Ok(())
+    }
+
+    /// An empty driver cannot free its own memory or split a single row.
+    /// Arbitration visits this driver too, so release its lock before entry.
+    #[cold]
+    fn readmit_row(
+        owner: &Mutex<AggregateDriver>,
+        locked: &mut MutexGuard<'_, AggregateDriver>,
+        row: &RowVector,
+        check: CheckCancelled<'_>,
+    ) -> exn::Result<Ingest, ExecError> {
+        let pool = locked
+            .reservation
+            .pool()
+            .cloned()
+            .expect("registered aggregate");
+        MutexGuard::unlocked(locked, || {
+            pool.spill_arbiter.readmit(
+                || match owner.lock().try_ingest_slice(row, false) {
+                    // Only a pre-mutation refusal is retryable. Return failures
+                    // during update, charging or spill directly to the caller.
+                    Ok(Ingest::Denied(error)) => Err(error),
+                    terminal => Ok(terminal),
+                },
+                check,
+            )
+        })?
     }
 
     /// Arbitration visits every registered driver, including this one. A refused
