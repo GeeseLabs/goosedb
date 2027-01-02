@@ -49,7 +49,8 @@ USAGE:
     cargo x bench [OPTIONS]
 
 OPTIONS:
-    --suite <core|blindspot>      Built-in suite to run (default: core)
+    --suite <core|blindspot|fast-paths>
+                                  Built-in suite to run (default: core)
     --seed <U64>                  Deterministic PRNG seed (default: {DEFAULT_BENCH_SEED:#x})
     --rows <N>                    Fact table rows (default: {DEFAULT_BENCH_ROWS})
     --quick                       Quick mode ({QUICK_BENCH_ROWS} rows, warmup=1, iterations=3)

@@ -241,6 +241,8 @@ pub(crate) fn report_tolerances(report: &BenchReport) -> Vec<FloatTolerance<'_>>
         suite.tolerances()
     } else if report.suite_kind.as_deref() == Some(BenchSuiteKind::Blindspot.as_str()) {
         BLINDSPOT_FLOAT_TOLERANCES.to_vec()
+    } else if report.suite_kind.as_deref() == Some(BenchSuiteKind::FastPaths.as_str()) {
+        Vec::new()
     } else {
         CORE_FLOAT_TOLERANCES.to_vec()
     }

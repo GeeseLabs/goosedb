@@ -18,6 +18,7 @@
 mod blindspot;
 mod compare;
 mod dataset;
+pub mod fast_kernels;
 pub mod fast_paths;
 mod input;
 mod signature;
@@ -81,6 +82,7 @@ pub enum BenchSuiteKind {
     #[default]
     Core,
     Blindspot,
+    FastPaths,
 }
 
 impl BenchSuiteKind {
@@ -88,6 +90,7 @@ impl BenchSuiteKind {
         match self {
             Self::Core => "core",
             Self::Blindspot => "blindspot",
+            Self::FastPaths => "fast-paths",
         }
     }
 
@@ -95,8 +98,9 @@ impl BenchSuiteKind {
         match s {
             "core" => Ok(Self::Core),
             "blindspot" => Ok(Self::Blindspot),
+            "fast-paths" | "fast_paths" => Ok(Self::FastPaths),
             other => Err(BenchError::internal(format!(
-                "Unknown --suite '{other}' (expected 'core' or 'blindspot')"
+                "Unknown --suite '{other}' (expected 'core', 'blindspot', or 'fast-paths')"
             ))
             .into()),
         }
@@ -172,13 +176,20 @@ pub struct WorkloadResult {
     pub p95_ms: f64,
     pub mad_ms: f64,
     pub rows_per_sec: f64,
+    #[serde(default)]
+    pub ns_per_row: f64,
     pub mib_per_sec: f64,
+    #[serde(default)]
+    pub peak_memory_bytes: u64,
     pub spilled_bytes: u64,
     pub pruned_row_groups: u64,
     pub samples_ms: Vec<f64>,
     /// Fast paths whose selection condition held during the first run of this workload.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fast_paths: Vec<String>,
+    /// Target fast paths required for this workload under the fast-paths regression suite.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_fast_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -338,6 +349,29 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
                         BLINDSPOT_FLOAT_TOLERANCES,
                     )
                 }
+                BenchSuiteKind::FastPaths => {
+                    let dataset = fast_kernels::generate_or_load_fast_kernels_dataset(
+                        &data_root,
+                        cfg.seed,
+                        cfg.rows,
+                        cfg.row_group_size,
+                    )?;
+                    let normal_ctx = fast_kernels::build_fast_kernels_context(
+                        &dataset,
+                        cfg.threads,
+                        Some(spill_dir),
+                        cfg.disabled_fast_paths,
+                    )?;
+                    (
+                        normal_ctx,
+                        None,
+                        cfg.rows,
+                        dataset.total_bytes,
+                        dataset.cache_reused,
+                        fast_kernels::fast_kernels_workloads(),
+                        &[][..],
+                    )
+                }
             }
         };
     validate_tolerances(workloads, tolerances)?;
@@ -392,6 +426,7 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
         let mut samples_ms = Vec::with_capacity(iterations);
         let mut last_spilled = 0u64;
         let mut last_pruned = 0u64;
+        let mut peak_memory_bytes = 0u64;
         for _ in 0..iterations {
             let t0 = Instant::now();
             let stream = session
@@ -413,6 +448,7 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
             }
             last_spilled = profile.aggregate_spilled_bytes();
             last_pruned = profile.aggregate_pruned_row_groups();
+            peak_memory_bytes = peak_memory_bytes.max(profile.peak_memory_bytes);
             samples_ms.push(elapsed_ms);
         }
 
@@ -421,6 +457,26 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
                 "Workload {} expected spilled_bytes > 0 under its spill limit",
                 wl.name
             )));
+        }
+
+        let observed_fast_paths = fast_paths.unwrap_or_default();
+        let required_paths: &[goose_exec::FastPath] = if external.is_none()
+            && cfg.suite == BenchSuiteKind::FastPaths
+            && cfg.disabled_fast_paths.is_empty()
+        {
+            fast_kernels::required_fast_paths(wl.name, rows, ctx.config().num_drivers)
+        } else {
+            &[]
+        };
+        for &required in required_paths {
+            if !observed_fast_paths.contains(required) {
+                exn::bail!(BenchError::internal(format!(
+                    "Workload {} did not select required fast path '{}' (observed: {})",
+                    wl.name,
+                    required.id(),
+                    observed_fast_paths
+                )));
+            }
         }
 
         let signature = expected.expect("benchmark runs at least one measured iteration");
@@ -434,6 +490,7 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
         let mad_ms = median_sorted_f64(&abs_devs);
         let secs = (median_ms / 1000.0).max(1e-9);
         let rows_per_sec = (rows as f64) / secs;
+        let ns_per_row = (median_ms * 1_000_000.0) / (rows.max(1) as f64);
         let mib_per_sec = (total_bytes as f64 / (1024.0 * 1024.0)) / secs;
 
         results.push(WorkloadResult {
@@ -448,12 +505,17 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
             p95_ms,
             mad_ms,
             rows_per_sec,
+            ns_per_row,
             mib_per_sec,
+            peak_memory_bytes,
             spilled_bytes: last_spilled,
             pruned_row_groups: last_pruned,
             samples_ms,
-            fast_paths: fast_paths
-                .unwrap_or_default()
+            fast_paths: observed_fast_paths
+                .iter()
+                .map(|path| path.id().to_owned())
+                .collect(),
+            required_fast_paths: required_paths
                 .iter()
                 .map(|path| path.id().to_owned())
                 .collect(),
