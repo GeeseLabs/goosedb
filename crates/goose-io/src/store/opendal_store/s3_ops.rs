@@ -501,14 +501,6 @@ impl OpenDalObjectStore {
         .await
     }
 
-    /// Whether the configured operator can replace an object atomically by ETag.
-    pub fn supports_if_match(&self, key: &str) -> exn::Result<bool, IoError> {
-        Ok(
-            matches!(self.resolve_target(key)?, ResolvedTarget::OpenDal(op, _, _, _)
-            if op.info().capability().write_with_if_match),
-        )
-    }
-
     /// Read a bounded document and its ETag from the same GET. A matching
     /// validator returns None, including on stores that ignore If-None-Match.
     pub async fn read_if_changed(

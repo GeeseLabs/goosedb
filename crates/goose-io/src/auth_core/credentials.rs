@@ -723,14 +723,6 @@ impl StorageCredentials {
         self.resolve_location(location, now_ms).map(|(g, _)| g)
     }
 
-    pub fn for_location_for_host(
-        &self,
-        host: &goose_ir::GlobalContext,
-        location: &str,
-    ) -> Option<&ScopedGrant> {
-        self.for_location(location, epoch_ms_for(host))
-    }
-
     /// Look up the active grant for `location` using the current wall clock.
     pub fn for_location_now(&self, location: &str) -> Option<&ScopedGrant> {
         self.for_location(location, current_epoch_ms())

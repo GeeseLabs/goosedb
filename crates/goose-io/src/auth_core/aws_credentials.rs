@@ -25,8 +25,6 @@ pub mod transport;
 use reqsign_aws_v4::SharedConfig;
 use reqsign_core::Context;
 
-use crate::IoError;
-
 /// AWS signing identity. Material can be forwarded only into a signer or scoped storage grant.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AwsCredentials {
@@ -96,42 +94,6 @@ async fn profile_inputs(ctx: &Context, mode: ProfileLookup) -> reqsign_core::Res
     Ok(ctx.clone().with_file_read(ProfileInputs(files)))
 }
 
-/// Resolve the legacy env/profile expression without enabling metadata or network access.
-pub fn resolve_aws_credentials(
-    host: &std::sync::Arc<goose_ir::GlobalContext>,
-    profile: Option<&str>,
-) -> exn::Result<AwsCredentials, IoError> {
-    let env = environment_identity(host)?;
-    if env
-        .as_ref()
-        .is_some_and(|identity| identity.region.is_some())
-    {
-        return Ok(env.unwrap());
-    }
-    let ctx = host::profile_context(host);
-    let mut loader = SharedConfig::new();
-    if let Some(name) = profile {
-        loader = loader.with_profile(name);
-    }
-    let include_credentials = env.is_none();
-    let selected = crate::object_store::run_io(async move {
-        let ctx = profile_inputs(
-            &ctx,
-            ProfileLookup::Legacy {
-                include_credentials,
-            },
-        )
-        .await?;
-        loader.load(&ctx).await
-    })
-    .map_err(|_| IoError::auth_required("Cannot read AWS profile"))?;
-    if let Some(mut identity) = env {
-        identity.region = selected.region().map(str::to_owned);
-        return Ok(identity);
-    }
-    profile_identity(&selected)
-}
-
 fn resolve_aws_region(host: &goose_ir::GlobalContext) -> Option<String> {
     host.non_empty_env("AWS_REGION")
         .or_else(|| host.non_empty_env("AWS_DEFAULT_REGION"))
@@ -165,40 +127,4 @@ pub fn resolve_aws_region_for_profile(
     })
     .ok()
     .and_then(|selected| selected.region().map(str::to_owned))
-}
-
-fn environment_identity(
-    host: &goose_ir::GlobalContext,
-) -> exn::Result<Option<AwsCredentials>, IoError> {
-    let token = host.non_empty_env("AWS_SESSION_TOKEN");
-    match (
-        host.non_empty_env("AWS_ACCESS_KEY_ID"),
-        host.non_empty_env("AWS_SECRET_ACCESS_KEY"),
-    ) {
-        (Some(access_key_id), Some(secret_access_key)) => Ok(Some(AwsCredentials {
-            access_key_id,
-            secret_access_key,
-            session_token: token,
-            region: resolve_aws_region(host),
-        })),
-        (None, None) if token.is_none() => Ok(None),
-        _ => exn::bail!(IoError::auth_required(
-            "Incomplete AWS environment credentials"
-        )),
-    }
-}
-
-fn profile_identity(p: &reqsign_aws_v4::Profile) -> exn::Result<AwsCredentials, IoError> {
-    let required = |key| {
-        p.get(key)
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| IoError::auth_required("Incomplete AWS profile"))
-    };
-    Ok(AwsCredentials {
-        access_key_id: required("aws_access_key_id")?,
-        secret_access_key: required("aws_secret_access_key")?,
-        session_token: p.get("aws_session_token").map(str::to_owned),
-        region: p.region().map(str::to_owned),
-    })
 }

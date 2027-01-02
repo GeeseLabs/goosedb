@@ -231,15 +231,6 @@ impl ParquetTableSource {
         Self::open_locations_with_hive(name, &locations, credentials, true)
     }
 
-    pub fn open_locations_for_host(
-        host: Arc<goose_ir::GlobalContext>,
-        name: impl Into<String>,
-        locations: Vec<String>,
-        credentials: crate::credentials::StorageCredentials,
-    ) -> exn::Result<Self, IoError> {
-        Self::open_locations_with_hive_for_host(host, name, &locations, credentials, true)
-    }
-
     /// Open the same listing and reader grants with optional partition discovery.
     pub fn open_locations_with_hive(
         name: impl Into<String>,
@@ -692,10 +683,6 @@ impl ParquetTableSource {
         }
     }
 
-    pub(crate) fn prefetch_lazy_files(&self, indices: &[usize]) -> exn::Result<(), IoError> {
-        self.prefetch_lazy_files_with_opts(indices, &self.object_store_opts, &uninterrupted)
-    }
-
     /// Loads deferred footers, polling `interrupt` for every file and while decoding it.
     pub(crate) fn prefetch_lazy_files_with(
         &self,
@@ -786,22 +773,6 @@ impl ParquetTableSource {
         )?;
         let _ = lf.loaded.set(cf);
         Ok(lf.loaded.get().expect("lazy file initialized"))
-    }
-
-    /// Loads and returns metadata for all files in this source (used by maintenance diagnostics).
-    pub fn load_all_files(&self) -> exn::Result<Vec<CachedParquetFile>, IoError> {
-        match &self.files {
-            ParquetFiles::Eager(files) => Ok(files.clone()),
-            ParquetFiles::Lazy(lazy) => {
-                let all_indices: Vec<usize> = (0..lazy.len()).collect();
-                self.prefetch_lazy_files(&all_indices)?;
-                let mut out = Vec::with_capacity(lazy.len());
-                for idx in 0..lazy.len() {
-                    out.push(self.ensure_lazy_file(idx)?.clone());
-                }
-                Ok(out)
-            }
-        }
     }
 
     pub fn keys(&self) -> &[String] {

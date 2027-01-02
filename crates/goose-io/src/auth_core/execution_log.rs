@@ -26,20 +26,8 @@ pub fn event(name: &str, fields: impl FnOnce() -> Value) {
     write(log::Level::Info, name, fields);
 }
 
-pub fn event_for_host(host: &goose_ir::GlobalContext, name: &str, fields: impl FnOnce() -> Value) {
-    write_for_host(host, log::Level::Info, name, fields);
-}
-
 pub fn warning(name: &str, fields: impl FnOnce() -> Value) {
     write(log::Level::Warn, name, fields);
-}
-
-pub fn warning_for_host(
-    host: &goose_ir::GlobalContext,
-    name: &str,
-    fields: impl FnOnce() -> Value,
-) {
-    write_for_host(host, log::Level::Warn, name, fields);
 }
 
 pub fn warn_message(name: &str, message: &str) {

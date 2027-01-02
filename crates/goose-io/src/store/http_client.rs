@@ -67,16 +67,6 @@ pub async fn http_request(
     http_request_with_timeout(method, url, body, extra_headers, None).await
 }
 
-pub async fn http_request_in(
-    io: &crate::IoGlobalContext,
-    method: &str,
-    url: &str,
-    body: Option<&[u8]>,
-    extra_headers: &[(&str, &str)],
-) -> exn::Result<HttpResponse, IoError> {
-    http_request_with_timeout_in(io, method, url, body, extra_headers, None).await
-}
-
 /// Variant of [`http_request`] allowing callers (such as long-running coordinator compaction)
 /// to override the default per-request timeout.
 pub async fn http_request_with_timeout(

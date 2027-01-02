@@ -358,10 +358,6 @@ impl OpenDalObjectStore {
     /// [`crate::LocationPolicy::check_maintain_path`] instead of full `check_write_path`.
     /// Reserved strictly for Iceberg table maintenance (`OPTIMIZE` / `EXPIRE SNAPSHOTS` /
     /// `REWRITE MANIFESTS` / `REMOVE ORPHANS`).
-    pub fn with_credentials_for_maintain(credentials: StorageCredentials) -> Self {
-        Self::with_credentials_for_maintain_for_host(default_host(), credentials)
-    }
-
     pub fn with_credentials_for_maintain_for_host(
         host: Arc<goose_ir::GlobalContext>,
         credentials: StorageCredentials,

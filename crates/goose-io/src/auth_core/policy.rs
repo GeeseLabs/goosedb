@@ -297,16 +297,6 @@ impl LocationPolicy {
         self
     }
 
-    pub fn extend_grants(&mut self, grants: impl IntoIterator<Item = LocationGrant>) {
-        let mut iter = grants.into_iter().peekable();
-        if iter.peek().is_none() {
-            return;
-        }
-        self.grants
-            .get_or_insert_with(Default::default)
-            .extend(iter);
-    }
-
     /// Excludes specific local directory roots from any configured or subsequently added local
     /// location grants.
     pub fn exclude_local_grant_roots(&mut self, excluded: &[PathBuf]) {
