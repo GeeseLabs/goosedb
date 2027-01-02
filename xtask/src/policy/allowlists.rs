@@ -31,6 +31,7 @@ pub const SIMD_DISPATCH_BOUNDARY: &str = "crates/goose-common/src/simd.rs";
 pub const NON_BLOCKING_SCAN_CURSORS: &[&str] = &["crates/goose-io/src/format/scan_cursor.rs"];
 
 pub const LIBRARIES: &[&str] = &[
+    "goose-buffer",
     "goose-common",
     "goose-types",
     "goose-variant",
@@ -55,6 +56,7 @@ pub const LIBRARIES: &[&str] = &[
 ];
 
 pub const CORE_CRATES: &[&str] = &[
+    "goose-buffer",
     "goose-ir",
     "goose-vector",
     "goose-function",
@@ -75,11 +77,12 @@ pub const MAX_SRC_FILE_LINES: usize = 1500;
 pub const SRC_FILE_LINE_ALLOWLIST: &[(&str, usize)] = &[];
 
 /// Foundation crates without a `parking_lot` dependency, which keep `std::sync` locks.
-pub const STD_LOCKS: &[&str] = &["goose-common", "goose-ir", "goose-vector"];
+pub const STD_LOCKS: &[&str] = &["goose-buffer", "goose-common", "goose-ir", "goose-vector"];
 
 /// Core engine and storage crates that must remain CPU-architecture-agnostic so
 /// the compiler chooses instruction scheduling and vectorization uniformly.
 pub const PORTABLE_CORE: &[&str] = &[
+    "goose-buffer",
     "goose-common",
     "goose-types",
     "goose-variant",
@@ -111,6 +114,7 @@ pub const RUNTIME_ADAPTERS: &[&str] = &[
 /// Shipping crates whose production sources must route time, randomness and
 /// concurrency through the runtime boundary, plus the simulation harness itself.
 pub const MANAGED_CRATES: &[&str] = &[
+    "goose-buffer",
     "goose-common",
     "goose-types",
     "goose-variant",
@@ -508,6 +512,7 @@ pub const TASK_LOCAL_ALLOWLIST: &[(&str, usize)] = &[];
 /// caches (scratch buffers, slab pools, counters) should remain; state-carrying TLS entries
 /// must shrink to zero as explicit context derivation lands.
 pub const THREAD_LOCAL_ALLOWLIST: &[(&str, usize)] = &[
+    ("crates/goose-buffer/src/pool.rs", 1),
     ("crates/goose-cli/src/profile/recorder.rs", 1),
     ("crates/goose-common/src/global.rs", 1),
     ("crates/goose-common/src/hash.rs", 1),
@@ -526,7 +531,6 @@ pub const THREAD_LOCAL_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/goose-lakehouse/src/iceberg/reader/deletes.rs", 1),
     ("crates/goose-parquet/src/decoder.rs", 1),
     ("crates/goose-parquet/src/decoder/thrift_scan.rs", 1),
-    ("crates/goose-vector/src/buffer.rs", 1),
     ("crates/goose-vector/src/deadline.rs", 1),
     ("crates/goose-vector/src/eval_memory.rs", 1),
     ("crates/goose-vector/src/io_scheduler.rs", 1),

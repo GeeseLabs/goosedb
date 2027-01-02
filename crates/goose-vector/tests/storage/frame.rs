@@ -27,7 +27,6 @@ use goose_vector::FlatVector;
 use goose_vector::GooseFrame;
 use goose_vector::MutableAlignedSlab;
 use goose_vector::RowVector;
-use goose_vector::StringBuffer;
 use goose_vector::Vector;
 
 #[test]
@@ -170,12 +169,10 @@ fn goose_frame_zero_copy_alignment_pointer_identity_dedup_and_corruption() {
     }
     if let Vector::Flat(FlatVector::Utf8 { buffers, .. }) = mounted.column(2) {
         assert_eq!(buffers.len(), 1);
-        match &buffers[0] {
-            StringBuffer::Aligned(buf) => {
-                assert_zero_copy_ptr(buf.as_slice().as_ptr() as usize, "Utf8 out-of-line slab");
-            }
-            StringBuffer::Owned(_) => panic!("expected zero-copy StringBuffer::Aligned"),
-        }
+        assert_zero_copy_ptr(
+            buffers[0].as_slice().as_ptr() as usize,
+            "Utf8 out-of-line slab",
+        );
     } else {
         panic!("expected FlatVector::Utf8");
     }

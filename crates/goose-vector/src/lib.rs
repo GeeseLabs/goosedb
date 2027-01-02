@@ -99,6 +99,8 @@ pub use bitmap::MutableBitmap;
 pub use bitmap::SelectivityVector;
 pub use buffer::AlignedBuffer;
 pub use buffer::AlignedSlab;
+pub use buffer::BufferAllocError;
+pub use buffer::ByteBuffer;
 pub use buffer::CACHE_LINE_ALIGN;
 pub use buffer::MutableAlignedSlab;
 pub use buffer::MutableBuffer;

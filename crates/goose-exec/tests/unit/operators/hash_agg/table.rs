@@ -134,7 +134,7 @@ mod large_slab_tests {
     fn tuple_arena_rollover_is_atomic_and_releases_capacity() {
         use goose_exec::MemoryPool;
 
-        let pool = MemoryPool::new(1024);
+        let pool = MemoryPool::new(4096);
         let mut arena = arena::TupleArena::<StringBuffer>::with_pool(Some(pool.clone()));
         for _ in 0..2 {
             let mut views = Vec::new();
@@ -150,7 +150,7 @@ mod large_slab_tests {
             }
             assert_eq!(arena.owned_pages(), 3);
             let held = pool.reserved_bytes();
-            let err = arena.push_view(&[1; 1024], 32).unwrap_err();
+            let err = arena.push_view(&[1; 4096], 32).unwrap_err();
             assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
             assert_eq!(pool.reserved_bytes(), held);
             assert_eq!(arena.owned_pages(), 3);
@@ -200,7 +200,7 @@ mod large_slab_tests {
     #[test]
     fn only_copied_pages_drive_growth_and_finish_trims_slack() {
         let mut arena = StringArena::default();
-        let input = Arc::new(vec![StringBuffer::Owned(Arc::new(vec![1; 64])); 8]);
+        let input = Arc::new(vec![StringBuffer::from(vec![1; 64]); 8]);
         assert_eq!(arena.prepare_shared_input(&input, usize::MAX), None);
         assert_eq!(arena.prepare_shared_input(&input, usize::MAX), Some(0));
         arena.seal();
@@ -232,10 +232,8 @@ mod large_slab_tests {
             }
         }
         let output = arena.finish();
-        let StringBuffer::Owned(last) = output.last().unwrap() else {
-            panic!()
-        };
-        assert_eq!(last.capacity(), last.len());
+        let last = output.last().unwrap();
+        assert_eq!(last.backing_bytes(), last.len());
         assert_eq!(last.as_slice(), &[2; 64]);
         assert_eq!(arena.owned_pages(), 0);
         assert_eq!(arena.target_page_bytes(0, usize::MAX), MIN_UTF8_PAGE_BYTES);
@@ -244,8 +242,8 @@ mod large_slab_tests {
     #[test]
     fn substantial_first_batch_reuses_a_large_slab_after_observed_inserts() {
         let size = MAX_ADOPTED_INPUT_SLAB_BYTES * 2;
-        let bytes = Arc::new(vec![b'a'; size]);
-        let input = Arc::new(vec![StringBuffer::Owned(bytes.clone())]);
+        let bytes = StringBuffer::from(vec![b'a'; size]);
+        let input = Arc::new(vec![bytes.clone()]);
         let mut arena = StringArena::default();
         assert!(arena.prepare_shared_input(&input, usize::MAX).is_none());
         let first = StringView::new_out_of_line(&bytes[..size / 4], 0, 0);
@@ -269,8 +267,8 @@ mod large_slab_tests {
     #[test]
     fn large_recurring_slab_adoption_requires_live_keys_and_headroom() {
         let size = MAX_ADOPTED_INPUT_SLAB_BYTES + 4096;
-        let bytes = Arc::new(vec![b'x'; size]);
-        let input = Arc::new(vec![StringBuffer::Owned(bytes.clone())]);
+        let bytes = StringBuffer::from(vec![b'x'; size]);
+        let input = Arc::new(vec![bytes.clone()]);
         let mut arena = StringArena::default();
         assert!(arena.prepare_shared_input(&input, usize::MAX).is_none());
         assert!(arena.prepare_shared_input(&input, usize::MAX).is_none());
@@ -285,7 +283,7 @@ mod large_slab_tests {
             arena.view_bytes(&retained).as_ptr(),
             bytes[size / 2..].as_ptr()
         );
-        let unrelated = Arc::new(vec![StringBuffer::Owned(Arc::new(vec![0; size]))]);
+        let unrelated = Arc::new(vec![StringBuffer::from(vec![0; size])]);
         assert!(arena.prepare_shared_input(&unrelated, usize::MAX).is_none());
         assert!(arena.prepare_shared_input(&unrelated, usize::MAX).is_none());
     }

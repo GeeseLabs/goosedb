@@ -1023,6 +1023,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "goose-buffer"
+version = "0.1.0"
+
+[[package]]
 name = "goose-common"
 version = "0.1.0"
 dependencies = [
@@ -1422,6 +1426,7 @@ name = "goose-vector"
 version = "0.1.0"
 dependencies = [
  "exn",
+ "goose-buffer",
  "goose-ir",
  "macroweave",
  "rkyv",

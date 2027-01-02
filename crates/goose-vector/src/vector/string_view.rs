@@ -19,85 +19,15 @@ use crate::VectorError;
 use crate::bitmap::Bitmap;
 use crate::bitmap::MutableBitmap;
 use crate::buffer::AlignedBuffer;
+use crate::buffer::ByteBuffer;
 use crate::buffer::MutableBuffer;
 use crate::vector::FlatVector;
 
-/// Out-of-line string backing buffer for [`FlatVector::Utf8`].
+/// Out-of-line string backing buffer for [`FlatVector::Utf8`] and [`FlatVector::Binary`].
 ///
-/// Wraps either a builder-produced `Arc<Vec<u8>>` or a zero-copy 64-byte-aligned
-/// [`AlignedBuffer<u8>`] mounted directly from a shared `GooseFrame` slab.
-#[derive(Clone, Debug)]
-pub enum StringBuffer {
-    Owned(Arc<Vec<u8>>),
-    Aligned(AlignedBuffer<u8>),
-}
-
-impl StringBuffer {
-    #[inline]
-    pub fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Owned(v) => v.as_slice(),
-            Self::Aligned(b) => b.as_slice(),
-        }
-    }
-
-    #[inline]
-    pub fn visit_allocation(&self, visit: &mut impl FnMut(usize, usize)) {
-        self.visit_backing_classified(false, &mut |id, bytes, _| visit(id, bytes));
-    }
-
-    pub(crate) fn visit_backing_classified(
-        &self,
-        parent_exclusive: bool,
-        visit: &mut impl FnMut(usize, usize, bool),
-    ) {
-        match self {
-            Self::Owned(v) => {
-                if v.capacity() > 0 {
-                    visit(
-                        v.as_ptr() as usize,
-                        v.capacity(),
-                        parent_exclusive && Arc::strong_count(v) == 1,
-                    );
-                }
-            }
-            Self::Aligned(b) => b.visit_backing_classified(parent_exclusive, visit),
-        }
-    }
-
-    #[inline]
-    pub fn identity_key(&self) -> (usize, usize) {
-        let s = self.as_slice();
-        (s.as_ptr() as usize, s.len())
-    }
-}
-
-impl std::ops::Deref for StringBuffer {
-    type Target = [u8];
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        self.as_slice()
-    }
-}
-
-impl From<Vec<u8>> for StringBuffer {
-    fn from(v: Vec<u8>) -> Self {
-        Self::Owned(Arc::new(v))
-    }
-}
-
-impl From<Arc<Vec<u8>>> for StringBuffer {
-    fn from(v: Arc<Vec<u8>>) -> Self {
-        Self::Owned(v)
-    }
-}
-
-impl From<AlignedBuffer<u8>> for StringBuffer {
-    fn from(b: AlignedBuffer<u8>) -> Self {
-        Self::Aligned(b)
-    }
-}
+/// Unified directly onto [`ByteBuffer`] (`AlignedBuffer<u8>`), eliminating the legacy
+/// `Arc<Vec<u8>>` backing branch.
+pub type StringBuffer = ByteBuffer;
 
 /// 16-byte string view.
 /// - Strings <= 12 bytes are stored completely inline (`inline[0..12]`).
@@ -269,7 +199,7 @@ pub(crate) fn checked_vector_u32(value: usize, what: &str) -> exn::Result<u32, V
 struct ByteViewBuilder<V: Copy + Default + Send + Sync + 'static> {
     views: MutableBuffer<V>,
     buffers: Vec<StringBuffer>,
-    current_buf: Vec<u8>,
+    current_buf: MutableBuffer<u8>,
     nulls: MutableBitmap,
     has_nulls: bool,
     chunk_size: usize,
@@ -283,10 +213,7 @@ impl<V: From<StringView> + Copy + Default + Send + Sync + 'static> ByteViewBuild
             + self
                 .buffers
                 .iter()
-                .map(|b| match b {
-                    StringBuffer::Owned(v) => v.capacity(),
-                    other => other.len(),
-                })
+                .map(ByteBuffer::backing_bytes)
                 .sum::<usize>()
     }
 
@@ -294,7 +221,7 @@ impl<V: From<StringView> + Copy + Default + Send + Sync + 'static> ByteViewBuild
         Self {
             views: MutableBuffer::with_capacity(num_items),
             buffers: Vec::new(),
-            current_buf: Vec::new(),
+            current_buf: MutableBuffer::new(),
             nulls: MutableBitmap::with_capacity(num_items),
             has_nulls: false,
             chunk_size: 1024 * 1024,
@@ -315,7 +242,7 @@ impl<V: From<StringView> + Copy + Default + Send + Sync + 'static> ByteViewBuild
         Self {
             views: MutableBuffer::with_capacity(num_items),
             buffers: Vec::new(),
-            current_buf: Vec::with_capacity(byte_capacity),
+            current_buf: MutableBuffer::with_capacity(byte_capacity),
             nulls: MutableBitmap::with_capacity(num_items),
             has_nulls: false,
             chunk_size: byte_capacity.clamp(4 * 1024, 1024 * 1024),
@@ -333,7 +260,7 @@ impl<V: From<StringView> + Copy + Default + Send + Sync + 'static> ByteViewBuild
                     > self.chunk_size.max(self.current_buf.capacity()))
         {
             let finished = std::mem::take(&mut self.current_buf);
-            self.buffers.push(StringBuffer::from(finished));
+            self.buffers.push(finished.freeze());
         }
         let buf_idx = checked_vector_u32(self.buffers.len(), "Byte view buffer index")?;
         let offset = checked_vector_u32(self.current_buf.len(), "Byte view chunk")?;
@@ -407,10 +334,12 @@ impl<V: From<StringView> + Copy + Default + Send + Sync + 'static> ByteViewBuild
             let (buffer, offset) = view.out_of_line_loc();
             if (buffer as usize) < self.buffers.len() {
                 self.buffers.truncate(buffer as usize + 1);
-                let Some(StringBuffer::Owned(bytes)) = self.buffers.pop() else {
-                    unreachable!("builder owns its sealed chunks")
-                };
-                self.current_buf = Arc::unwrap_or_clone(bytes);
+                let sealed = self.buffers.pop().expect("builder owns its sealed chunks");
+                self.current_buf = sealed.try_into_mutable().unwrap_or_else(|b| {
+                    let mut mb = MutableBuffer::with_capacity(b.len());
+                    mb.extend_from_slice(&b);
+                    mb
+                });
             }
             self.current_buf.truncate(offset as usize);
         }
@@ -429,7 +358,7 @@ impl<V: From<StringView> + Copy + Default + Send + Sync + 'static> ByteViewBuild
             {
                 self.current_buf.shrink_to_fit();
             }
-            self.buffers.push(StringBuffer::from(self.current_buf));
+            self.buffers.push(self.current_buf.freeze());
         }
         let nulls = if self.has_nulls {
             Some(self.nulls.freeze())

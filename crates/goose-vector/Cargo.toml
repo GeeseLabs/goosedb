@@ -28,11 +28,12 @@ version.workspace = true
 workspace = true
 
 [features]
-test-utils = []
+test-utils = ["goose-buffer/test-utils"]
 
 # Columnar vector engine with no Arrow dependencies.
 [dependencies]
 exn = { workspace = true }
+goose-buffer = { workspace = true }
 goose-ir = { workspace = true }
 macroweave = { workspace = true }
 rkyv = { workspace = true }

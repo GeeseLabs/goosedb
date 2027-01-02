@@ -86,6 +86,7 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "serde",
             "serde_json",
         ]),
+        "goose-buffer" => Some(&[]),
         "goose-cli" => Some(&[
             "annotate-snippets",
             "asyncband",
@@ -345,7 +346,7 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
         "goose-types" => Some(&["goose-common", "rkyv"]),
         "goose-value" => Some(&["goose-common", "goose-types", "goose-variant", "rkyv"]),
         "goose-variant" => Some(&["goose-common", "goose-types", "rkyv", "stacksafe"]),
-        "goose-vector" => Some(&["exn", "goose-ir", "macroweave", "rkyv"]),
+        "goose-vector" => Some(&["exn", "goose-buffer", "goose-ir", "macroweave", "rkyv"]),
         "goosedb" => Some(&["exn", "goose-dataframe"]),
         "x" => Some(&["serde", "serde_json", "toml"]),
         _ => None,
@@ -370,7 +371,8 @@ pub fn check_normal_dependencies(
 
     if matches!(
         package_name,
-        "goose-common"
+        "goose-buffer"
+            | "goose-common"
             | "goose-types"
             | "goose-variant"
             | "goose-value"
