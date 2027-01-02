@@ -368,3 +368,143 @@ fn embedded_database_session_enforces_sandbox_scan_bytes_and_timeout() {
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn grant_only_location_policy_opens_local_iceberg_and_blocks_hint_symlink_escape() {
+    let dir = tempfile::tempdir().unwrap();
+    let granted = dir.path().join("granted");
+    let outside = dir.path().join("outside");
+    let tbl_dir = granted.join("tbl");
+    let secret_tbl_dir = outside.join("secret_tbl");
+    std::fs::create_dir_all(&granted).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let mut seed = SessionContext::new().with_location_policy(LocationPolicy::default());
+    for (name, path) in [("t_ok", &tbl_dir), ("t_out", &secret_tbl_dir)] {
+        seed.execute_etl_sql(&format!(
+            "CREATE TABLE {name} (id INT, note VARCHAR) USING ICEBERG LOCATION '{}'",
+            path.display()
+        ))
+        .unwrap();
+        seed.execute_etl_sql(&format!("INSERT INTO {name} VALUES (1, 'a'), (2, 'b')"))
+            .unwrap();
+    }
+
+    for mode in ["r", "m"] {
+        let policy = LocationPolicy::confined(Vec::new()).with_grants(vec![
+            LocationGrant::parse(&format!("{mode}:{}", granted.display())).unwrap(),
+        ]);
+        let mut ctx = SessionContext::new().with_location_policy(policy);
+        let SqlOutput::Rows { batches, .. } = ctx
+            .execute_etl_sql(&format!(
+                "SELECT id FROM read_iceberg('{}') ORDER BY id",
+                tbl_dir.display()
+            ))
+            .unwrap_or_else(|e| panic!("mode `{mode}:` must read granted Iceberg table: {e}"))
+        else {
+            panic!("expected rows");
+        };
+        let ids: Vec<ScalarValue> = batches
+            .iter()
+            .flat_map(|b| b.active_indices().map(|i| b.column(0).get_scalar(i)))
+            .collect();
+        assert_eq!(ids, vec![ScalarValue::Int32(1), ScalarValue::Int32(2)]);
+
+        let gf = format!(
+            "version = 1\n[tables.granted_tbl]\nformat = \"iceberg\"\nuri = \"{}\"\n",
+            tbl_dir.display()
+        );
+        let spec = goose_lakehouse::workspace::WorkspaceSpec::parse(&gf).unwrap();
+        ctx.apply_workspace(&spec, goose_lakehouse::workspace::TrustPosture::TrustedHost)
+            .unwrap_or_else(|e| {
+                panic!("mode `{mode}:` apply_workspace must bind granted Iceberg: {e}")
+            });
+        ctx.execute_etl_sql("SELECT COUNT(*) FROM granted_tbl")
+            .unwrap();
+
+        let outside_err = ctx
+            .execute_etl_sql(&format!(
+                "SELECT * FROM read_iceberg('{}')",
+                secret_tbl_dir.display()
+            ))
+            .unwrap_err();
+        assert_eq!(outside_err.code, ErrorCode::AccessDenied, "{outside_err}");
+    }
+
+    #[cfg(unix)]
+    {
+        let escaped_hint = outside.join("escaped-version-hint.text");
+        std::fs::write(&escaped_hint, "1\n").unwrap();
+        let hint_link = tbl_dir.join("metadata").join("version-hint.text");
+        let _ = std::fs::remove_file(&hint_link);
+        std::os::unix::fs::symlink(&escaped_hint, &hint_link).unwrap();
+
+        let policy = LocationPolicy::confined(Vec::new()).with_grants(vec![
+            LocationGrant::parse(&format!("r:{}", granted.display())).unwrap(),
+        ]);
+        let mut ctx = SessionContext::new().with_location_policy(policy);
+        let escape_err = ctx
+            .execute_etl_sql(&format!(
+                "SELECT * FROM read_iceberg('{}')",
+                tbl_dir.display()
+            ))
+            .unwrap_err();
+        assert_eq!(
+            escape_err.code,
+            ErrorCode::AccessDenied,
+            "symlinked version-hint.text escaping grant must be rejected: {escape_err}"
+        );
+    }
+}
+
+#[test]
+fn sandbox_deny_local_preserves_in_memory_temp_table_and_view_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("probe.csv");
+    std::fs::write(&csv, "a,b\n1,2\n").unwrap();
+    let out_csv = dir.path().join("out.csv");
+
+    let mut ctx = SessionContext::new().with_location_policy(LocationPolicy::default());
+    ctx.execute_etl_sql("CREATE TEMP TABLE mem_t AS SELECT 7 AS x")
+        .unwrap();
+    ctx.execute_etl_sql("CREATE TEMP VIEW mem_v AS SELECT x + 1 AS y FROM mem_t")
+        .unwrap();
+    ctx.execute_etl_sql(&format!("SELECT * FROM '{}'", csv.display()))
+        .unwrap();
+
+    ctx.execute_etl_sql("SET sandbox_deny_local = true")
+        .unwrap();
+    ctx.execute_etl_sql("SET sandbox_lock = true").unwrap();
+
+    let mut forked = ctx.fork();
+    for sess in [&mut ctx, &mut forked] {
+        let SqlOutput::Rows { batches, .. } = sess
+            .execute_etl_sql("SELECT x FROM mem_t")
+            .expect("sandbox_deny_local must still allow in-memory TEMP TABLE")
+        else {
+            panic!("expected rows");
+        };
+        assert_eq!(batches[0].get_row(0), vec![ScalarValue::Int64(7)]);
+
+        let SqlOutput::Rows { batches, .. } = sess
+            .execute_etl_sql("SELECT y FROM mem_v")
+            .expect("sandbox_deny_local must still allow TEMP VIEW over TEMP TABLE")
+        else {
+            panic!("expected rows");
+        };
+        assert_eq!(batches[0].get_row(0), vec![ScalarValue::Int64(8)]);
+
+        let read_err = sess
+            .execute_etl_sql(&format!("SELECT * FROM '{}'", csv.display()))
+            .unwrap_err();
+        assert_eq!(read_err.code, ErrorCode::AccessDenied, "{read_err}");
+
+        let copy_err = sess
+            .execute_etl_sql(&format!(
+                "COPY (SELECT * FROM mem_t) TO '{}' WITH (FORMAT CSV)",
+                out_csv.display()
+            ))
+            .unwrap_err();
+        assert_eq!(copy_err.code, ErrorCode::AccessDenied, "{copy_err}");
+    }
+}

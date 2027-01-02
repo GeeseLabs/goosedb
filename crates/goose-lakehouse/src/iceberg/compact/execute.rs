@@ -207,7 +207,7 @@ fn execute_local(
                 .check_concrete_read_path(&meta_dir.to_string_lossy())?;
             let Some((_, meta_path)) = crate::iceberg::metadata::discover_local_metadata_checked(
                 &meta_dir,
-                &credentials.location_policy().local,
+                credentials.location_policy(),
             )?
             else {
                 return Err(exn::Exn::new(IoError::internal(format!(

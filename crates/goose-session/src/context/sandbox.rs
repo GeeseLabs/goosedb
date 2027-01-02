@@ -326,7 +326,12 @@ impl SessionContext {
         }
         let policy = self.location_policy();
         if let Some(loc) = self.registered_table_location(name) {
-            policy.check_read_path(loc)?;
+            let is_memory = self.sink_targets.get(name).is_some_and(|target| {
+                target.format == goose_ir::SinkFormat::Memory && target.path == loc
+            });
+            if !is_memory {
+                policy.check_read_path(loc)?;
+            }
         }
         if let Some(locs) = self.external_locations(name) {
             for loc in locs {

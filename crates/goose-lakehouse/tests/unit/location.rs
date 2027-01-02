@@ -72,3 +72,28 @@ fn confined_local_ancestor_check_denies_traversing_outside_sandbox() {
         vec![single_parq]
     );
 }
+
+#[test]
+fn grant_only_local_ancestor_check_honors_local_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let granted = dir.path().join("granted");
+    let hive_dir = granted.join("dt=2026-01-01");
+    let outside = dir.path().join("outside").join("dt=2026-01-01");
+    std::fs::create_dir_all(&hive_dir).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let grant =
+        goose_io::policy::LocationGrant::parse(&format!("rw:{}", granted.display())).unwrap();
+    let creds = goose_io::credentials::StorageCredentials::default().with_location_policy(
+        goose_io::LocationPolicy::confined(Vec::new()).with_grants(vec![grant]),
+    );
+
+    let allowed_target = hive_dir.join("part-0.parquet");
+    goose_lakehouse::validate_dataset_ancestors(&allowed_target.to_string_lossy(), &creds)
+        .expect("grant-only local policy must permit ancestor validation inside grant");
+
+    let denied_target = outside.join("part-0.parquet");
+    let err = goose_lakehouse::validate_dataset_ancestors(&denied_target.to_string_lossy(), &creds)
+        .unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::AccessDenied, "{err}");
+}

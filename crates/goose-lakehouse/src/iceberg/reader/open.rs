@@ -102,7 +102,9 @@ pub(crate) fn load_table_metadata_at_location(
     }
     let local_path = crate::absolute_local_path(location)?;
     policy.check_concrete_read_path(&local_path.to_string_lossy())?;
-    if policy.local == crate::LocalPathPolicy::Unrestricted {
+    if policy.local == crate::LocalPathPolicy::Unrestricted
+        && policy.denied_local_roots().is_empty()
+    {
         let metadata_path = if local_path.is_file() {
             local_path.clone()
         } else {
@@ -127,7 +129,7 @@ pub(crate) fn load_table_metadata_at_location(
     } else {
         crate::iceberg::metadata::discover_local_metadata_checked(
             &local_path.join("metadata"),
-            &policy.local,
+            policy,
         )?
         .map(|(_, path)| path)
         .ok_or_else(|| IoError::table_not_found("No Iceberg metadata at the requested location"))?
@@ -383,13 +385,11 @@ impl IcebergTableSource {
             let policy = credentials.location_policy();
             policy.check_concrete_read_path(&local_path.to_string_lossy())?;
             let allowed_paths: HashSet<PathBuf> = allowed_keys.iter().map(PathBuf::from).collect();
-            let (_, meta_path) = metadata::discover_local_metadata_checked(
-                &local_path.join("metadata"),
-                &policy.local,
-            )?
-            .ok_or_else(|| {
-                IoError::table_not_found("No Iceberg metadata at the requested location")
-            })?;
+            let (_, meta_path) =
+                metadata::discover_local_metadata_checked(&local_path.join("metadata"), policy)?
+                    .ok_or_else(|| {
+                        IoError::table_not_found("No Iceberg metadata at the requested location")
+                    })?;
             policy.check_concrete_read_path(&meta_path.to_string_lossy())?;
             let metadata = IcebergTableMetadata::load_from_file(&meta_path)?;
             return Self::open_for_compaction(
