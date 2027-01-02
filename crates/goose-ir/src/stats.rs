@@ -230,7 +230,7 @@ pub fn hash_table_bytes(payload: u64, rows: u64) -> u64 {
 pub(crate) const COST_SCALE_MILLI: u64 = 1_000;
 
 /// Preserve nonzero work for a positive weight, even on a single byte.
-pub const fn scale_milli(bytes: u64, weight: u32) -> u64 {
+pub(crate) const fn scale_milli(bytes: u64, weight: u32) -> u64 {
     let scaled = bytes as u128 * weight as u128 / COST_SCALE_MILLI as u128;
     if scaled > u64::MAX as u128 {
         u64::MAX

@@ -28,17 +28,6 @@ pub struct RelationRef {
 }
 
 impl RelationRef {
-    /// Builds a [`RelationRef`] from ordered identifier segments.
-    pub fn from_parts<I, S>(parts: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        Self {
-            parts: parts.into_iter().map(Into::into).collect(),
-        }
-    }
-
     /// Returns the identifier segments in order.
     pub fn parts(&self) -> &[String] {
         &self.parts
@@ -47,16 +36,6 @@ impl RelationRef {
     /// Consumes the reference and returns its ordered identifier segments.
     pub fn into_parts(self) -> Vec<String> {
         self.parts
-    }
-
-    /// Returns the number of segments in the identifier.
-    pub fn len(&self) -> usize {
-        self.parts.len()
-    }
-
-    /// Returns `true` if the identifier has no segments.
-    pub fn is_empty(&self) -> bool {
-        self.parts.is_empty()
     }
 
     /// Formats ordered identifier segments into the lossless canonical string form.

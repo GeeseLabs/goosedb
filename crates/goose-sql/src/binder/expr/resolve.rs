@@ -162,9 +162,7 @@ impl SqlBinder<'_> {
         if let Some(value) = self.statement_time.get() {
             return Ok(value);
         }
-        let now = self
-            .explicit_statement_time
-            .unwrap_or_else(|| self.provider.statement_time());
+        let now = self.provider.statement_time();
         let micros = match now.duration_since(UNIX_EPOCH) {
             Ok(duration) => duration.as_micros() as i128,
             Err(before) => -(before.duration().as_nanos().div_ceil(1_000) as i128),

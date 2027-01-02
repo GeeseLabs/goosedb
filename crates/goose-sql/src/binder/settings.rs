@@ -90,14 +90,14 @@ pub const SESSION_SETTINGS: &[SettingDescriptor] = &[
 ];
 
 /// Returns the descriptor of a setting by case-insensitive name.
-pub fn lookup_setting(name: &str) -> Option<&'static SettingDescriptor> {
+fn lookup_setting(name: &str) -> Option<&'static SettingDescriptor> {
     SESSION_SETTINGS
         .iter()
         .find(|setting| setting.name.eq_ignore_ascii_case(name))
 }
 
 /// Columns of `system.settings`, also returned by `SET` and `RESET`.
-pub fn settings_schema() -> Schema {
+pub(crate) fn settings_schema() -> Schema {
     let text = |name| Field::new(name, DataType::Utf8, false);
     Schema::new(vec![
         text("name"),

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! End-to-end integration and negative-path boundary coverage for format-neutral
-//! `CommitGovernance` (`expected_version`, `commit.*`, `WriteOrigin`, `goose.managed_by`) and
+//! commit options (`expected_version`, `commit.*`, `WriteOrigin`, `goose.managed_by`) and
 //! format-general built-in CAS catalogs (`type = "cas"` / `_catalog/`).
 
 use goose_ir::ErrorCode;
@@ -307,9 +307,8 @@ type = "cas"
         ]]
     );
 
-    // 5. CommitGovernance: canonical `expected_version` & `commit.*` work on Iceberg alongside
-    //    `expected_snapshot_id` & `summary.*` aliases; non-Iceberg formats return clean capability
-    //    errors.
+    // 5. Iceberg accepts `expected_version` and `commit.*` alongside their `expected_snapshot_id`
+    //    and `summary.*` aliases. Other formats return capability errors.
     let snap_rows = query_rows(
         &ctx,
         "SELECT snapshot_id FROM iceberg_snapshots('lake.sales.ice_orders')",

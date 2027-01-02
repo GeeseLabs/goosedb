@@ -375,7 +375,7 @@ impl Default for CostProfile {
 
 impl CostProfile {
     /// Streaming lookup work per probe row in the local orientation heuristic.
-    pub const PROBE_ROW_BYTES: f64 = 16.0;
+    const PROBE_ROW_BYTES: f64 = 16.0;
 
     /// Multiply `bytes` by a fixed-point milli-unit weight (`weight_milli / 1_000`) without
     /// overflow, preserving non-zero work for non-zero inputs with non-zero weight.
@@ -672,7 +672,7 @@ impl JoinCostModel {
     }
 
     /// Memory-bandwidth and cache-miss component of one hash-join step.
-    pub fn memory_work(
+    fn memory_work(
         self,
         build_rows: f64,
         build_row_bytes: usize,

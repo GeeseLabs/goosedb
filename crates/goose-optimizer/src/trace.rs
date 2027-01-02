@@ -51,7 +51,7 @@ pub enum OptimizerStage {
 }
 
 impl OptimizerStage {
-    pub fn as_str(self) -> &'static str {
+    fn as_str(self) -> &'static str {
         match self {
             Self::Normalize => "normalize",
             Self::Main => "main",
@@ -79,7 +79,7 @@ pub enum VerifyStatus {
 }
 
 impl VerifyStatus {
-    pub fn is_error(&self) -> bool {
+    pub(crate) fn is_error(&self) -> bool {
         matches!(self, Self::Error(_))
     }
 

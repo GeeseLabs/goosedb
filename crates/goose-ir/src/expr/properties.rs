@@ -140,7 +140,7 @@ impl ExprEffects {
     }
 
     #[inline]
-    pub const fn union(self, other: Self) -> Self {
+    const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 
