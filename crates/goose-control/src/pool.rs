@@ -68,7 +68,7 @@ pub struct PoolConfig {
 impl Default for PoolConfig {
     fn default() -> Self {
         Self {
-            scale_out_threshold_bytes: crate::DEFAULT_SCALE_OUT_THRESHOLD_BYTES,
+            scale_out_threshold_bytes: crate::cluster::DEFAULT_SCALE_OUT_THRESHOLD_BYTES,
             max_local_scan_bytes: None,
             target_bytes_per_worker: 256 << 20,
             slots_per_worker: DEFAULT_SLOTS_PER_WORKER,

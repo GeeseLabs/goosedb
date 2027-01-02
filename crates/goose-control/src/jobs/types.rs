@@ -890,14 +890,6 @@ impl JobOptions {
     }
 
     /// Keep two full waves of admitted jobs, with the previous history size as a floor.
-    pub fn memory_job_store_for_host(
-        &self,
-        host: &goose_ir::GlobalContext,
-    ) -> crate::jobs::MemoryJobStore {
-        crate::jobs::MemoryJobStore::new(self.memory_job_store_capacity(host))
-    }
-
-    /// Keep two full waves of admitted jobs, with the previous history size as a floor.
     /// When `max_concurrent_jobs` is unset, `JobManager` scales the store to the bound host
     /// capacity on attachment.
     pub fn memory_job_store(&self) -> crate::jobs::MemoryJobStore {

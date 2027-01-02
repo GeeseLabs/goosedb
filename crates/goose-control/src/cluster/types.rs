@@ -69,15 +69,6 @@ impl WorkerBuildInfo {
     }
 }
 
-/// Validates that a registering worker matches this coordinator's distributed wire protocol
-/// and engine version before it can receive query fragments.
-pub fn validate_worker_version(
-    protocol_version: Option<u32>,
-    engine_version: Option<&str>,
-) -> exn::Result<(), ControlError> {
-    validate_worker_version_with_git_sha("", protocol_version, engine_version, None)
-}
-
 /// Validates worker `protocol_version` and `engine_version` (rejecting mismatches with 409)
 /// and logs a warning when an otherwise compatible worker reports a different `git_sha`.
 pub fn validate_worker_version_with_git_sha(

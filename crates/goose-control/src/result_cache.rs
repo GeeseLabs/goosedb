@@ -31,6 +31,7 @@ pub(crate) use self::probe::CacheProbe;
 pub(crate) use self::probe::CacheProbeContext;
 pub(crate) use self::probe::extract_cache_probe;
 pub(crate) use self::probe::local_goose_revision;
+#[cfg(feature = "test-utils")]
 pub use self::probe::plan_is_deterministic;
 
 pub const DEFAULT_RESULT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -119,7 +120,7 @@ impl ResultCacheConfig {
     }
 
     /// Resolves an explicit byte budget, where zero disables the cache. Without one, uses
-    /// [`DEFAULT_RESULT_CACHE_MAX_BYTES`] or a sixteenth of `memory_limit`, whichever is smaller.
+    /// `DEFAULT_RESULT_CACHE_MAX_BYTES` or a sixteenth of `memory_limit`, whichever is smaller.
     pub fn for_server(max_bytes: Option<usize>, memory_limit: Option<usize>) -> Self {
         let max_bytes = max_bytes.unwrap_or_else(|| {
             memory_limit.map_or(DEFAULT_RESULT_CACHE_MAX_BYTES, |limit| {
@@ -260,10 +261,6 @@ impl ResultCache {
             cfg,
             inner: Mutex::default(),
         }
-    }
-
-    pub fn config(&self) -> &ResultCacheConfig {
-        &self.cfg
     }
 
     pub fn is_active(&self) -> bool {

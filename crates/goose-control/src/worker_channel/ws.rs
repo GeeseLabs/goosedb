@@ -102,7 +102,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
     pub fn into_split(self) -> (WsReader<ReadHalf<S>>, WsWriter<WriteHalf<S>>) {
         (self.reader, self.writer)
     }
+}
 
+#[cfg(feature = "test-utils")]
+impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
     pub async fn read_message(&mut self, max_bytes: usize) -> exn::Result<WsMessage, ControlError> {
         self.reader.read_message(max_bytes).await
     }
@@ -117,14 +120,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
 
     pub async fn write_binary(&mut self, payload: &[u8]) -> exn::Result<(), ControlError> {
         self.writer.write_binary(payload).await
-    }
-
-    pub async fn write_binary_timeout(
-        &mut self,
-        payload: &[u8],
-        timeout: Duration,
-    ) -> exn::Result<(), ControlError> {
-        self.writer.write_binary_timeout(payload, timeout).await
     }
 
     pub async fn write_ping(&mut self, payload: &[u8]) -> exn::Result<(), ControlError> {
