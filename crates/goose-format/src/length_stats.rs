@@ -56,7 +56,7 @@ pub(crate) fn utf8_continuation_bytes(bytes: &[u8]) -> u32 {
 /// Returns `true` when `field` is a `Utf8` or `Binary` column eligible for persisted length stats.
 /// `Variant` and future nested types are explicitly excluded.
 #[inline]
-pub fn field_supports_length_stats(field: &GooseField) -> bool {
+fn field_supports_length_stats(field: &GooseField) -> bool {
     field.physical_type == PhysicalType::Binary
         && matches!(
             field.logical_type,
@@ -104,7 +104,7 @@ impl LengthRange {
     }
 
     /// Exact length range for a single non-null value (e.g. a `Constant` page).
-    pub fn from_single_value(bytes: &[u8], is_utf8: bool) -> Result<Self, FormatError> {
+    pub(crate) fn from_single_value(bytes: &[u8], is_utf8: bool) -> Result<Self, FormatError> {
         let byte_len = u32::try_from(bytes.len())
             .map_err(|_| FormatError::overflow("Goose string length exceeds u32"))?;
         let all_ascii = is_utf8 && bytes.is_ascii();
@@ -280,7 +280,7 @@ impl MergedLengthStats {
         }
     }
 
-    pub fn merge_from(&mut self, other: &Self) {
+    pub(crate) fn merge_from(&mut self, other: &Self) {
         match (*self, *other) {
             (Self::Unknown, _) | (_, Self::Unset) => {}
             (_, Self::Unknown) => *self = Self::Unknown,
@@ -289,7 +289,7 @@ impl MergedLengthStats {
         }
     }
 
-    pub fn record_stripe(&mut self, range: Option<LengthRange>) {
+    pub(crate) fn record_stripe(&mut self, range: Option<LengthRange>) {
         match (*self, range) {
             (Self::Unknown, _) => {}
             (_, None) => *self = Self::Unknown,

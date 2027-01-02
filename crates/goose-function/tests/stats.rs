@@ -85,28 +85,39 @@ fn stats(
     }
 }
 
+fn combined(left: (u64, ColumnStats), right: (u64, ColumnStats)) -> ColumnStats {
+    let report = planning_stats([Some(left), Some(right)].into_iter()).unwrap();
+    ColumnStats::from_ir(&report)
+}
+
 #[test]
-fn merged_bounds_exist_only_when_both_sides_have_them() {
+fn merged_planning_bounds_require_complete_non_null_ranges() {
     let int = |v: i64| Some(ScalarValue::Int64(v));
     let known = stats(int(-3), int(5), Some(1), Some(0));
-    let wide = known.merge(&stats(int(2), int(9), Some(4), Some(0)));
+    let wide = combined(
+        (6, known.clone()),
+        (6, stats(int(2), int(9), Some(4), Some(0))),
+    );
     assert_eq!((wide.min, wide.max), (int(-3), int(9)));
     assert_eq!((wide.null_count, wide.nan_count), (Some(5), Some(0)));
 
-    for (other, min, max) in [
-        (stats(None, None, None, None), None, None),
-        (stats(int(-9), None, Some(0), None), int(-9), None),
-        (stats(None, int(7), Some(0), None), None, int(7)),
+    for other in [
+        stats(None, None, None, None),
+        stats(int(-9), None, Some(0), None),
+        stats(None, int(7), Some(0), None),
     ] {
-        for merged in [known.merge(&other), other.merge(&known)] {
-            assert_eq!((&merged.min, &merged.max), (&min, &max), "{other:?}");
+        for (left, right) in [(&known, &other), (&other, &known)] {
+            let merged = combined((6, left.clone()), (6, right.clone()));
+            assert_eq!((merged.min, merged.max), (None, None), "{other:?}");
             assert_eq!(merged.nan_count, None);
             assert_eq!(merged.null_count, other.null_count.map(|n| n + 1));
         }
     }
     let full = stats(int(0), int(0), Some(u64::MAX), Some(u64::MAX));
-    let merged = full.merge(&stats(int(0), int(0), Some(1), Some(1)));
+    let one = stats(int(0), int(0), Some(1), Some(1));
+    let merged = combined((2, full.clone()), (2, one.clone()));
     assert_eq!((merged.null_count, merged.nan_count), (None, None));
+    assert!(planning_stats([Some((u64::MAX, full)), Some((1, one))].into_iter()).is_none());
 }
 
 /// Merges random units and checks the result against the rows they describe.
@@ -136,8 +147,10 @@ fn merged_float_statistics_never_exclude_a_row() {
             for right in &units {
                 for style in 0..16u8 {
                     let flag = |bit: u8| style >> bit & 1 == 1;
-                    let merged =
-                        describe(left, flag(0), flag(1)).merge(&describe(right, flag(2), flag(3)));
+                    let merged = combined(
+                        (left.len() as u64, describe(left, flag(0), flag(1))),
+                        (right.len() as u64, describe(right, flag(2), flag(3))),
+                    );
                     assert!(merged.min.as_ref().is_none_or(|v| !is_nan(v)), "{merged:?}");
                     assert!(merged.max.as_ref().is_none_or(|v| !is_nan(v)), "{merged:?}");
                     let group = [Some(merged.clone())];
@@ -203,7 +216,10 @@ fn a_known_nan_count_lets_float_bounds_prune() {
         prunes(stats(float(f64::NAN), float(f64::NAN), Some(0), None)),
         [false; 3]
     );
-    assert_eq!(prunes(complete.merge(&complete)), [true, true, true]);
+    assert_eq!(
+        prunes(combined((4, complete.clone()), (4, complete))),
+        [true, true, true]
+    );
 
     // An exact finite float constant carries nan_count = Some(0) and prunes both sides and NaN;
     // an exact NaN constant keeps nan_count unknown and never prunes NaN or > 5.0.

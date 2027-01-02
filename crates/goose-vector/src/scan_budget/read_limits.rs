@@ -44,7 +44,7 @@ impl ReadLimits {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.max_inflight.is_none() && self.stores.is_empty()
     }
 }

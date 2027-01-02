@@ -28,7 +28,7 @@ pub const PG_COMPAT_SERVER_VERSION: &str =
     concat!("15.0 (GooseDB ", env!("CARGO_PKG_VERSION"), ")");
 
 /// Numeric server version string reported by `current_setting('server_version_num')`.
-pub const PG_COMPAT_SERVER_VERSION_NUM: &str = "150000";
+const PG_COMPAT_SERVER_VERSION_NUM: &str = "150000";
 
 /// Descriptor for a binder-lowered SQL compatibility or syntax-macro scalar function surfaced
 /// in `system.functions` and SQL function typo suggestions.

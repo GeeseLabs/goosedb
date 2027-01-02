@@ -31,10 +31,8 @@ use exn::Result;
 
 use crate::FormatError;
 use crate::paged::BitSlice;
-use crate::paged::NullHeaderRaw;
 use crate::paged::SelectionWords;
 use crate::paged::bitpack::bit_width_u64;
-use crate::paged::bitpack::decode_null_header_raw;
 use crate::paged::bitpack::low_bits_mask;
 use crate::paged::bitpack::pack_u64_lanes;
 use crate::paged::bitpack::read_packed_bits;
@@ -118,34 +116,17 @@ fn encode_dict_rle_runs(run_ends: &[u16], run_codes: &[u64], code_bw: u8, out: &
 /// Validated zero-copy borrowed view over a `PageEncoding::DictRle` page.
 #[derive(Clone, Copy, Debug)]
 pub struct DictRlePage<'a> {
-    nulls: NullHeaderRaw<'a>,
     num_rows: usize,
     num_runs: usize,
     code_bw: u8,
-    dict_len: usize,
     run_ends: &'a [u8],
     run_codes: &'a [u8],
 }
 
 impl<'a> DictRlePage<'a> {
-    /// Parses a full uncompressed `DictRle` page (`[NullHeader][DictRleBody]`).
-    pub fn parse(raw: &'a [u8], num_rows: usize, dict_len: usize) -> Result<Self, FormatError> {
-        let (nulls, body_start) = decode_null_header_raw(raw, num_rows)?;
-        Self::parse_body_with_nulls(&raw[body_start..], nulls, num_rows, dict_len)
-    }
-
     /// Parses a `DictRle` body after `NullHeader` has already been stripped.
     pub fn parse_body(
         body: &'a [u8],
-        num_rows: usize,
-        dict_len: usize,
-    ) -> Result<Self, FormatError> {
-        Self::parse_body_with_nulls(body, NullHeaderRaw::AllValid, num_rows, dict_len)
-    }
-
-    fn parse_body_with_nulls(
-        body: &'a [u8],
-        nulls: NullHeaderRaw<'a>,
         num_rows: usize,
         dict_len: usize,
     ) -> Result<Self, FormatError> {
@@ -170,11 +151,9 @@ impl<'a> DictRlePage<'a> {
                 ));
             }
             return Ok(Self {
-                nulls,
                 num_rows: 0,
                 num_runs: 0,
                 code_bw,
-                dict_len,
                 run_ends: &[],
                 run_codes: &[],
             });
@@ -232,43 +211,21 @@ impl<'a> DictRlePage<'a> {
         }
 
         Ok(Self {
-            nulls,
             num_rows,
             num_runs,
             code_bw,
-            dict_len,
             run_ends,
             run_codes,
         })
     }
 
-    #[inline]
-    pub fn nulls(&self) -> NullHeaderRaw<'a> {
-        self.nulls
-    }
-
-    #[inline]
-    pub fn num_rows(&self) -> usize {
-        self.num_rows
-    }
-
-    #[inline]
+    #[cfg(feature = "test-utils")]
     pub fn num_runs(&self) -> usize {
         self.num_runs
     }
 
     #[inline]
-    pub fn code_bit_width(&self) -> u8 {
-        self.code_bw
-    }
-
-    #[inline]
-    pub fn dict_len(&self) -> usize {
-        self.dict_len
-    }
-
-    #[inline]
-    pub fn run_end(&self, run_idx: usize) -> usize {
+    fn run_end(&self, run_idx: usize) -> usize {
         usize::from(u16::from_le_bytes([
             self.run_ends[2 * run_idx],
             self.run_ends[2 * run_idx + 1],
@@ -276,17 +233,7 @@ impl<'a> DictRlePage<'a> {
     }
 
     #[inline]
-    pub fn run_range(&self, run_idx: usize) -> (usize, usize) {
-        let start = if run_idx == 0 {
-            0
-        } else {
-            self.run_end(run_idx - 1)
-        };
-        (start, self.run_end(run_idx))
-    }
-
-    #[inline]
-    pub fn run_code(&self, run_idx: usize) -> u32 {
+    fn run_code(&self, run_idx: usize) -> u32 {
         if self.code_bw == 0 {
             0
         } else {
@@ -300,7 +247,7 @@ impl<'a> DictRlePage<'a> {
 
     /// Locates the run containing `row_idx` in O(log `num_runs`) binary search.
     #[inline]
-    pub fn find_run(&self, row_idx: usize) -> usize {
+    fn find_run(&self, row_idx: usize) -> usize {
         let (mut lo, mut hi) = (0usize, self.num_runs);
         while lo < hi {
             let mid = (lo + hi) / 2;
@@ -311,48 +258,6 @@ impl<'a> DictRlePage<'a> {
             }
         }
         lo
-    }
-
-    /// Returns the dictionary code at `row_idx` in O(log `num_runs`).
-    #[inline]
-    pub fn get_code(&self, row_idx: usize) -> u32 {
-        debug_assert!(row_idx < self.num_rows);
-        let r = self.find_run(row_idx);
-        self.run_code(r)
-    }
-
-    /// Constant-run fast path: returns `Some(dict_code)` if every row of 64-lane tile `tile_idx`
-    /// falls inside a single run.
-    #[inline]
-    pub fn tile_constant_code(&self, tile_idx: usize) -> Option<u32> {
-        let start = tile_idx.saturating_mul(64);
-        if start >= self.num_rows {
-            return None;
-        }
-        let end = (start + 64).min(self.num_rows);
-        let r = self.find_run(start);
-        (self.run_end(r) >= end).then(|| self.run_code(r))
-    }
-
-    /// Unpacks 64-lane tile `tile_idx` into `out` (`[u32; 64]`), returning decoded lane count.
-    #[inline]
-    pub fn unpack_tile_codes(&self, tile_idx: usize, out: &mut [u32; 64]) -> usize {
-        let start = tile_idx.saturating_mul(64);
-        if start >= self.num_rows {
-            return 0;
-        }
-        let count = (self.num_rows - start).min(64);
-        let end = start + count;
-        let mut r = self.find_run(start);
-        let mut pos = start;
-        while pos < end {
-            let run_end = self.run_end(r).min(end);
-            let code = self.run_code(r);
-            out[pos - start..run_end - start].fill(code);
-            pos = run_end;
-            r += 1;
-        }
-        count
     }
 
     /// Unpacks all `num_rows` dictionary codes into `out` (`out.len() == num_rows`).

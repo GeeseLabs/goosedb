@@ -60,11 +60,6 @@ pub struct RowVectorChunkEncoder {
 }
 
 impl RowVectorChunkEncoder {
-    pub fn push(&mut self, batch: &RowVector) {
-        self.try_push(batch)
-            .expect("validated wire chunk dimensions");
-    }
-
     pub fn try_push(&mut self, batch: &RowVector) -> exn::Result<(), VectorError> {
         self.try_push_with_column_codecs(batch, &[], None, None)
             .map(|_| ())
@@ -303,7 +298,9 @@ impl RowVectorChunkEncoder {
 pub fn encode_row_vector_chunk(batches: &[RowVector]) -> Vec<u8> {
     let mut chunk = RowVectorChunkEncoder::default();
     for batch in batches {
-        chunk.push(batch);
+        chunk
+            .try_push(batch)
+            .expect("validated wire chunk dimensions");
     }
     chunk.finish()
 }

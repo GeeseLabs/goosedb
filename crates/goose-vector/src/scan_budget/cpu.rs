@@ -330,11 +330,6 @@ impl ScanByteBudget {
         Self::enter_cpu_target(target)
     }
 
-    pub fn enter_query_cpu_for_host(&self, host: &Arc<goose_ir::GlobalContext>) -> QueryCpuScope {
-        let target = self.progress.as_ref().map(|s| (&s.cpu, host));
-        Self::enter_cpu_target(target)
-    }
-
     fn enter_cpu_target(target: Option<(&Ledger, &Arc<goose_ir::GlobalContext>)>) -> QueryCpuScope {
         let same = ACTIVE.with_borrow(|active| match (active, target) {
             (None, None) => true,
@@ -363,12 +358,6 @@ impl ScanByteBudget {
     pub fn set_cpu_capacity(&self, capacity: usize) {
         if let Some(s) = &self.progress {
             Self::apply_cpu_capacity(&s.cpu, &s.cpu.host, capacity);
-        }
-    }
-
-    pub fn set_cpu_capacity_for_host(&self, host: &goose_ir::GlobalContext, capacity: usize) {
-        if let Some(s) = &self.progress {
-            Self::apply_cpu_capacity(&s.cpu, host, capacity);
         }
     }
 

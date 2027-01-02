@@ -113,7 +113,7 @@ impl FileHeader {
         }
     }
 
-    pub fn encode(self) -> [u8; FILE_HEADER_BYTES] {
+    fn encode(self) -> [u8; FILE_HEADER_BYTES] {
         let mut out = [0u8; FILE_HEADER_BYTES];
         out[0..8].copy_from_slice(MAGIC);
         out[8..10].copy_from_slice(&self.version.to_le_bytes());
@@ -983,14 +983,6 @@ impl GooseFileView {
             .is_some_and(|v| v == "true")
     }
 
-    /// Returns the persisted file-level length range for `col_idx` when present and valid.
-    #[inline]
-    pub fn column_length_range(&self, col_idx: usize) -> Option<LengthRange> {
-        self.column_summaries
-            .get(col_idx)
-            .and_then(|s| s.length_range.known())
-    }
-
     /// Returns the persisted stripe-level length range for `(stripe_idx, col_idx)` (in view
     /// coordinates, respecting `select_stripes`) when present.
     #[inline]
@@ -1055,20 +1047,8 @@ pub struct CountingWriter<W> {
 }
 
 impl<W> CountingWriter<W> {
-    pub fn new(inner: W) -> Self {
+    fn new(inner: W) -> Self {
         Self { inner, offset: 0 }
-    }
-
-    pub fn offset(&self) -> u64 {
-        self.offset
-    }
-
-    pub fn inner(&self) -> &W {
-        &self.inner
-    }
-
-    pub fn into_inner(self) -> W {
-        self.inner
     }
 }
 
@@ -1111,10 +1091,6 @@ impl<W> GooseContainerWriter<W> {
 
     pub fn stripe_count(&self) -> usize {
         self.table.stripes.len()
-    }
-
-    pub fn schema(&self) -> &GooseSchema {
-        &self.table.schema
     }
 
     pub fn output(&self) -> &W {

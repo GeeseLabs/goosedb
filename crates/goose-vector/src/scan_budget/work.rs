@@ -126,14 +126,6 @@ pub struct ScanPass {
 }
 
 impl ScanPass {
-    /// An alternative execution of the same scan, such as speculative grouping.
-    pub fn replay(&self) -> Self {
-        Self {
-            completed: Arc::default(),
-            high: self.high.clone(),
-        }
-    }
-
     pub fn complete(&self, budget: &ScanByteBudget, bytes: u64) {
         let end = self
             .completed

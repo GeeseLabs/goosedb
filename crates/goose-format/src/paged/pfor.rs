@@ -37,9 +37,7 @@
 use exn::Result;
 
 use crate::FormatError;
-use crate::paged::bitpack::NullHeaderRaw;
 use crate::paged::bitpack::bit_width_u64;
-use crate::paged::bitpack::decode_null_header_raw;
 use crate::paged::bitpack::low_bits_mask;
 use crate::paged::bitpack::pack_u64_lanes;
 use crate::paged::bitpack::read_packed_bits;
@@ -206,7 +204,7 @@ impl<'a> PforPage<'a> {
         Ok(page)
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.lanes.len()
     }
 
@@ -214,15 +212,15 @@ impl<'a> PforPage<'a> {
         self.len() == 0
     }
 
-    pub fn base(&self) -> i64 {
+    fn base(&self) -> i64 {
         self.base
     }
 
-    pub fn lanes(&self) -> PackedLanes<'a> {
+    fn lanes(&self) -> PackedLanes<'a> {
         self.lanes
     }
 
-    pub fn exc_count(&self) -> usize {
+    fn exc_count(&self) -> usize {
         self.exc_count
     }
 
@@ -234,7 +232,7 @@ impl<'a> PforPage<'a> {
     }
 
     /// Row and full delta of exception `k`.
-    pub fn exception(&self, k: usize) -> (usize, u64) {
+    fn exception(&self, k: usize) -> (usize, u64) {
         let row = self.exc_row(k);
         let bw = self.lanes.bit_width();
         let high = read_packed_bits(
@@ -246,12 +244,12 @@ impl<'a> PforPage<'a> {
         (row, self.lanes.get(row) | (high << bw))
     }
 
-    pub fn exceptions(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
+    fn exceptions(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
         (0..self.exc_count).map(|k| self.exception(k))
     }
 
     /// Index of the exception at `row`, by binary search over the sorted exception rows.
-    pub fn find_exception(&self, row: usize) -> Option<usize> {
+    fn find_exception(&self, row: usize) -> Option<usize> {
         let (mut lo, mut hi) = (0, self.exc_count);
         while lo < hi {
             let mid = (lo + hi) / 2;
@@ -264,144 +262,8 @@ impl<'a> PforPage<'a> {
         None
     }
 
-    pub fn value(&self, delta: u64) -> i64 {
+    fn value(&self, delta: u64) -> i64 {
         (self.base as u64).wrapping_add(delta) as i64
-    }
-
-    /// Parses a full uncompressed `PforFastLanes1024` page (`[NullHeader][PforBody]`) without
-    /// allocating, returning both the borrowed validity header and validated `PforPage`.
-    pub fn parse_with_nulls(
-        raw: &'a [u8],
-        num_rows: usize,
-    ) -> Result<(NullHeaderRaw<'a>, Self), FormatError> {
-        let (nulls, body_start) = decode_null_header_raw(raw, num_rows)?;
-        let page = Self::parse(&raw[body_start..], num_rows)?;
-        Ok((nulls, page))
-    }
-
-    #[inline]
-    pub fn bit_width(&self) -> u8 {
-        self.lanes.bit_width()
-    }
-
-    #[inline]
-    pub fn exc_bit_width(&self) -> u8 {
-        self.exc_bw
-    }
-
-    /// Reconstructs the full delta for a single row in O(log exc_count).
-    #[inline]
-    pub fn get_delta(&self, row: usize) -> u64 {
-        if self.exc_count > 0
-            && let Some(k) = self.find_exception(row)
-        {
-            return self.exception(k).1;
-        }
-        self.lanes.get(row)
-    }
-
-    /// Reconstructs the `i64` value for a single row in O(log exc_count).
-    #[inline]
-    pub fn get_i64(&self, row: usize) -> i64 {
-        self.value(self.get_delta(row))
-    }
-
-    /// Creates an ascending exception cursor for sequential tile-skipping scans.
-    #[inline]
-    pub fn exception_cursor(&self) -> PforExceptionCursor<'a> {
-        PforExceptionCursor {
-            page: *self,
-            pos: 0,
-        }
-    }
-
-    /// Unpacks 64-lane tile `tile_idx` straight into `out` (`[i64; 64]`), advancing `cursor`
-    /// over only the exceptions that fall inside this tile. Returns the number of lanes decoded.
-    #[inline]
-    pub fn unpack_tile_i64_with_cursor(
-        &self,
-        tile_idx: usize,
-        cursor: &mut PforExceptionCursor<'a>,
-        out: &mut [i64; 64],
-    ) -> usize {
-        let mut deltas = [0u64; 64];
-        let count = self.lanes.unpack_tile_deltas(tile_idx, &mut deltas);
-        if count == 0 {
-            return 0;
-        }
-        let tile_start = tile_idx * 64;
-        cursor.patch_tile_deltas(tile_start, count, &mut deltas);
-        let base = self.base as u64;
-        for i in 0..count {
-            out[i] = base.wrapping_add(deltas[i]) as i64;
-        }
-        count
-    }
-}
-
-/// Ascending cursor over a [`PforPage`]'s sorted exception rows, allowing tile-skipping scans to
-/// patch surviving 64-lane tiles in amortized O(1) without rescanning skipped regions.
-#[derive(Clone, Copy, Debug)]
-pub struct PforExceptionCursor<'a> {
-    page: PforPage<'a>,
-    pos: usize,
-}
-
-impl<'a> PforExceptionCursor<'a> {
-    /// Advances the cursor to the first exception at or after `row_start`.
-    #[inline]
-    pub fn advance_to(&mut self, row_start: usize) {
-        while self.pos < self.page.exc_count && self.page.exc_row(self.pos) < row_start {
-            self.pos += 1;
-        }
-    }
-
-    /// Patches `deltas[..tile_len]` for rows `tile_start..tile_start + tile_len`, advancing the
-    /// cursor past the tile.
-    #[inline]
-    pub fn patch_tile_deltas(&mut self, tile_start: usize, tile_len: usize, deltas: &mut [u64]) {
-        if self.pos >= self.page.exc_count {
-            return;
-        }
-        self.advance_to(tile_start);
-        let tile_end = tile_start + tile_len;
-        let bw = self.page.lanes.bit_width();
-        let exc_bw = usize::from(self.page.exc_bw);
-        let mask = low_bits_mask(self.page.exc_bw);
-        while self.pos < self.page.exc_count {
-            let row = self.page.exc_row(self.pos);
-            if row >= tile_end {
-                break;
-            }
-            let high = read_packed_bits(self.page.exc_high, self.pos * exc_bw, mask);
-            deltas[row - tile_start] |= high << bw;
-            self.pos += 1;
-        }
-    }
-
-    /// Invokes `on_exc(in_tile_lane, full_value)` for every exception in `tile_start..tile_start +
-    /// tile_len`.
-    #[inline]
-    pub fn for_each_in_tile(
-        &mut self,
-        tile_start: usize,
-        tile_len: usize,
-        mut on_exc: impl FnMut(usize, i64),
-    ) {
-        if self.pos >= self.page.exc_count {
-            return;
-        }
-        self.advance_to(tile_start);
-        let tile_end = tile_start + tile_len;
-        while self.pos < self.page.exc_count {
-            let row = self.page.exc_row(self.pos);
-            if row >= tile_end {
-                break;
-            }
-            let (_, delta) = self.page.exception(self.pos);
-            on_exc(row - tile_start, self.page.value(delta));
-            self.pos += 1;
-        }
     }
 }
 

@@ -110,7 +110,8 @@ fn check_cast(value: &ScalarValue, target: &DataType) {
     let scalar = value.cast_to(target).map_err(|error| error.code());
     let registry = FuncRegistry::get();
     let constant = registry
-        .eval_scalar_cast(value, target)
+        .eval_cast(&Vector::new_constant(value.clone(), 1), None, target)
+        .map(|vector| vector.get_scalar(0))
         .map_err(|error| error.code);
     let flat = registry
         .eval_cast(&column(value), None, target)

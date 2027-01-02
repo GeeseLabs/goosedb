@@ -197,10 +197,6 @@ impl WireGrantEntry {
         &self.1
     }
 
-    pub fn expires_at_ms(&self) -> Option<i64> {
-        self.2
-    }
-
     pub fn into_parts(self) -> (String, Vec<(String, String)>, Option<i64>) {
         (self.0, self.1, self.2)
     }

@@ -242,7 +242,7 @@ pub fn eval_abs(vec: &Vector) -> exn::Result<Vector, VectorError> {
     )
 }
 
-pub fn eval_bit_not(vec: &Vector) -> exn::Result<Vector, VectorError> {
+fn eval_bit_not(vec: &Vector) -> exn::Result<Vector, VectorError> {
     if vec.data_type() == DataType::Null {
         return Ok(vec.clone());
     }

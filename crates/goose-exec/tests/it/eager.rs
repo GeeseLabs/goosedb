@@ -20,6 +20,7 @@ use goose_exec::ExecutionConfig;
 use goose_exec::HashAggMode;
 use goose_exec::PhysicalPlan;
 use goose_exec::PhysicalPlanner;
+use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -201,6 +202,39 @@ fn eager_join_pushes_mergeable_aggs_and_rejects_count_distinct_across_workers() 
         "COUNT(DISTINCT) must not push Partial HashAgg below join:\n{}",
         distinct_plan.display_tree()
     );
+
+    // Ordered-set quantiles have no mergeable partial state.
+    for (func, args) in [
+        (AggFunc::Median, vec![col_ref(&amount)]),
+        (
+            AggFunc::PercentileCont,
+            vec![col_ref(&amount), goose_ir::lit(0.5f64)],
+        ),
+    ] {
+        let agg = LogicalPlan::Aggregate {
+            default_groups: vec![],
+            input: Box::new(join.clone()),
+            group_exprs: vec![col_ref(&label)],
+            grouping_sets: vec![],
+            aggr_exprs: vec![Expr::Aggregate {
+                func,
+                args,
+                order_by: vec![],
+                filter: None,
+                distinct: false,
+                data_type: DataType::Float64,
+                ignore_nulls: false,
+                limit: None,
+            }],
+            schema: Schema::new(vec![label.clone(), bind("q", DataType::Float64, true)]),
+        };
+        let planned = planner.plan_for_workers(&agg, 4).unwrap();
+        assert!(
+            !contains_partial_agg(&planned),
+            "{func}: {}",
+            planned.display_tree()
+        );
+    }
 
     // Mergeable SUM / AVG over a high-reduction fact table push Partial HashAgg below the join.
     for (agg_expr, out_ty) in [

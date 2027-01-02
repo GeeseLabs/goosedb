@@ -30,7 +30,7 @@ pub struct FunctionError {
 }
 
 impl FunctionError {
-    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+    fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -45,11 +45,11 @@ impl FunctionError {
         Self::new(ErrorCode::InvalidSql, msg)
     }
 
-    pub fn type_mismatch(msg: impl Into<String>) -> Self {
+    pub(crate) fn type_mismatch(msg: impl Into<String>) -> Self {
         Self::new(ErrorCode::TypeMismatch, msg)
     }
 
-    pub fn overflow(msg: impl Into<String>) -> Self {
+    pub(crate) fn overflow(msg: impl Into<String>) -> Self {
         Self::new(ErrorCode::Overflow, msg)
     }
 
@@ -57,11 +57,11 @@ impl FunctionError {
         Self::new(ErrorCode::InvalidSql, msg)
     }
 
-    pub fn from_ir(err: IrError) -> Self {
+    pub(crate) fn from_ir(err: IrError) -> Self {
         Self::new(err.code(), err.to_string())
     }
 
-    pub fn from_vector(err: exn::Exn<VectorError>) -> exn::Exn<Self> {
+    pub(crate) fn from_vector(err: exn::Exn<VectorError>) -> exn::Exn<Self> {
         let code = err.code;
         let message = err.message.clone();
         err.raise(Self::new(code, message))

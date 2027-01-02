@@ -119,11 +119,6 @@ impl RuntimeFilter {
         self
     }
 
-    /// Attaches the bound [`ColumnId`] from `field`, if present.
-    pub fn for_field(self, field: &Field) -> Self {
-        self.with_column_id(field.column_id())
-    }
-
     /// Resolves this runtime filter against `schema`, preferring typed `target_slot`, then bound
     /// [`ColumnId`], and falling back to `column_name` only when neither typed identifier is set.
     pub fn resolve_index(&self, schema: &Schema) -> Option<usize> {

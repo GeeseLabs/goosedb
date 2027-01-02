@@ -23,7 +23,6 @@ use crate::paged::PAGE_FLAG_TILE_PREFIX;
 use crate::paged::bitpack::decode_null_header_raw;
 use crate::paged::bitpack::low_bits_mask;
 use crate::paged::bitpack::read_packed_bits;
-use crate::paged::bitpack::unpack_bits_with;
 
 const PAGE_KIND_ALL_NULL: u8 = 0;
 const PAGE_KIND_CONSTANT: u8 = 1;
@@ -56,14 +55,16 @@ enum OffsetsPageViewKind<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct OffsetsPageView<'a> {
     num_rows: usize,
-    is_utf8: bool,
-    is_ascii: bool,
     nulls: NullHeaderRaw<'a>,
     kind: OffsetsPageViewKind<'a>,
 }
 
 impl<'a> OffsetsPageView<'a> {
-    pub fn parse(raw: &'a [u8], num_rows: usize, is_utf8: bool) -> Result<Self, FormatError> {
+    pub(crate) fn parse(
+        raw: &'a [u8],
+        num_rows: usize,
+        is_utf8: bool,
+    ) -> Result<Self, FormatError> {
         let Some((&page_flags, rest)) = raw.split_first() else {
             exn::bail!(FormatError::data_corruption(
                 "Empty Goose offsets page record"
@@ -97,8 +98,6 @@ impl<'a> OffsetsPageView<'a> {
                 }
                 Ok(Self {
                     num_rows,
-                    is_utf8,
-                    is_ascii: true,
                     nulls: NullHeaderRaw::AllNull,
                     kind: OffsetsPageViewKind::AllNull,
                 })
@@ -115,8 +114,6 @@ impl<'a> OffsetsPageView<'a> {
                 let byte_len = u32::from_le_bytes(body[0..4].try_into().unwrap());
                 Ok(Self {
                     num_rows,
-                    is_utf8,
-                    is_ascii,
                     nulls,
                     kind: OffsetsPageViewKind::Constant { byte_len },
                 })
@@ -181,8 +178,6 @@ impl<'a> OffsetsPageView<'a> {
                     })?;
                 Ok(Self {
                     num_rows,
-                    is_utf8,
-                    is_ascii,
                     nulls,
                     kind: OffsetsPageViewKind::Variable {
                         tile_prefix,
@@ -195,141 +190,6 @@ impl<'a> OffsetsPageView<'a> {
             _ => exn::bail!(FormatError::data_corruption(
                 "Unknown Goose offsets page kind"
             )),
-        }
-    }
-
-    #[inline]
-    pub fn num_rows(&self) -> usize {
-        self.num_rows
-    }
-
-    #[inline]
-    pub fn is_utf8(&self) -> bool {
-        self.is_utf8
-    }
-
-    #[inline]
-    pub fn is_ascii(&self) -> bool {
-        self.is_ascii
-    }
-
-    #[inline]
-    pub fn nulls(&self) -> NullHeaderRaw<'a> {
-        self.nulls
-    }
-
-    #[inline]
-    pub fn has_tile_prefix(&self) -> bool {
-        matches!(
-            self.kind,
-            OffsetsPageViewKind::Variable {
-                tile_prefix: Some(_),
-                ..
-            }
-        )
-    }
-
-    /// Returns the 64-lane validity mask for `tile_idx` in O(1).
-    #[inline]
-    pub fn tile_validity_word(&self, tile_idx: usize) -> u64 {
-        self.nulls.tile_validity_word(tile_idx, self.num_rows)
-    }
-
-    /// Returns the exact `[start, end)` byte range in the data page covered by 64-lane tile
-    /// `tile_idx` in O(1), or `None` when this is a legacy `Variable` record without
-    /// `PAGE_FLAG_TILE_PREFIX`.
-    #[inline]
-    pub fn tile_byte_range(&self, tile_idx: usize) -> Option<(u32, u32)> {
-        if tile_idx.saturating_mul(64) >= self.num_rows {
-            return None;
-        }
-        match self.kind {
-            OffsetsPageViewKind::AllNull => Some((0, 0)),
-            OffsetsPageViewKind::Constant { byte_len } => Some((0, byte_len)),
-            OffsetsPageViewKind::Variable {
-                tile_prefix: Some(prefix),
-                ..
-            } => {
-                let end = u32::from_le_bytes(
-                    prefix[tile_idx * 4..(tile_idx + 1) * 4].try_into().unwrap(),
-                );
-                let start = if tile_idx == 0 {
-                    0
-                } else {
-                    u32::from_le_bytes(prefix[(tile_idx - 1) * 4..tile_idx * 4].try_into().unwrap())
-                };
-                Some((start, end))
-            }
-            OffsetsPageViewKind::Variable {
-                tile_prefix: None, ..
-            } => None,
-        }
-    }
-
-    /// Unpacks ONLY the `<= 64` per-row byte lengths of 64-lane tile `tile_idx` into `out`,
-    /// returning `(tile_start_byte_offset, lane_count)` where `tile_start_byte_offset` is `Some`
-    /// whenever `PAGE_FLAG_TILE_PREFIX` is present (or `tile_idx == 0` / `Constant` / `AllNull`).
-    pub fn decode_tile_lengths(
-        &self,
-        tile_idx: usize,
-        out: &mut [u32; 64],
-    ) -> Result<(Option<u32>, usize), FormatError> {
-        let start_row = tile_idx.saturating_mul(64);
-        if start_row >= self.num_rows {
-            return Ok((None, 0));
-        }
-        let count = (self.num_rows - start_row).min(64);
-        match self.kind {
-            OffsetsPageViewKind::AllNull => {
-                out[..count].fill(0);
-                Ok((Some(0), count))
-            }
-            OffsetsPageViewKind::Constant { byte_len } => {
-                for (i, slot) in out[..count].iter_mut().enumerate() {
-                    *slot = if self.nulls.is_valid(start_row + i) {
-                        byte_len
-                    } else {
-                        0
-                    };
-                }
-                Ok((Some(0), count))
-            }
-            OffsetsPageViewKind::Variable {
-                tile_prefix,
-                min_len,
-                bw,
-                packed_lens,
-            } => {
-                let tile_start = if tile_idx == 0 {
-                    Some(0)
-                } else {
-                    tile_prefix.map(|prefix| {
-                        u32::from_le_bytes(
-                            prefix[(tile_idx - 1) * 4..tile_idx * 4].try_into().unwrap(),
-                        )
-                    })
-                };
-                if bw == 0 {
-                    out[..count].fill(min_len);
-                } else {
-                    let byte_start = tile_idx * 8 * usize::from(bw);
-                    let byte_len = (count * usize::from(bw)).div_ceil(8);
-                    let slice = &packed_lens[byte_start..byte_start + byte_len];
-                    let mut overflow = false;
-                    unpack_bits_with(slice, count, bw, |i, d| {
-                        match u32::try_from(d).ok().and_then(|dv| min_len.checked_add(dv)) {
-                            Some(v) => out[i] = v,
-                            None => overflow = true,
-                        }
-                    });
-                    if overflow {
-                        exn::bail!(FormatError::data_corruption(
-                            "Goose offsets byte_len value overflow"
-                        ));
-                    }
-                }
-                Ok((tile_start, count))
-            }
         }
     }
 

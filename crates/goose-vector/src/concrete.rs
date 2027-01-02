@@ -345,11 +345,6 @@ impl<'a, T: ConcreteType> VectorView<'a, T> {
     }
 
     #[inline]
-    pub fn data_type(self) -> DataType {
-        T::data_type_with_meta(self.meta())
-    }
-
-    #[inline]
     pub fn len(self) -> usize {
         match self {
             Self::Flat(v) => v.len(),
@@ -361,36 +356,6 @@ impl<'a, T: ConcreteType> VectorView<'a, T> {
     #[inline]
     pub fn is_empty(self) -> bool {
         self.len() == 0
-    }
-
-    #[inline]
-    pub fn is_null(self, i: usize) -> bool {
-        match self {
-            Self::Flat(v) => v.is_null(i),
-            Self::Dictionary {
-                values,
-                indices,
-                nulls,
-            } => {
-                if nulls.is_some_and(|n| !n.is_set(i)) {
-                    return true;
-                }
-                values.is_null(indices[i] as usize)
-            }
-            Self::Const { value, len, .. } => {
-                debug_assert!(i < len);
-                value.is_none()
-            }
-        }
-    }
-
-    #[inline]
-    pub fn may_have_nulls(self) -> bool {
-        match self {
-            Self::Flat(v) => v.nulls().is_some(),
-            Self::Dictionary { values, nulls, .. } => nulls.is_some() || values.nulls().is_some(),
-            Self::Const { value, .. } => value.is_none(),
-        }
     }
 
     #[inline]
@@ -414,7 +379,7 @@ impl<'a, T: ConcreteType> VectorView<'a, T> {
         }
     }
 
-    pub fn borrow(v: &'a Vector) -> Option<Self> {
+    fn borrow(v: &'a Vector) -> Option<Self> {
         match v {
             Vector::Flat(f) => T::FlatView::borrow(f).map(Self::Flat),
             Vector::Dictionary(d) => Some(Self::Dictionary {
@@ -444,10 +409,6 @@ impl<'a, T: ConcreteType> VectorView<'a, T> {
                 })
             }
         }
-    }
-
-    pub fn iter(self) -> impl DoubleEndedIterator<Item = Option<T::DatumRef<'a>>> + 'a {
-        (0..self.len()).map(move |i| self.get(i))
     }
 }
 
@@ -648,17 +609,12 @@ impl<'a, T, P: Copy + Default + Send + Sync + 'static> Copy for PrimFlatView<'a,
 
 impl<'a, T, P: Copy + Default + Send + Sync + 'static> PrimFlatView<'a, T, P> {
     #[inline]
-    pub fn new(values: &'a [P], nulls: Option<&'a Bitmap>) -> Self {
+    fn new(values: &'a [P], nulls: Option<&'a Bitmap>) -> Self {
         Self {
             values,
             nulls,
             _marker: PhantomData,
         }
-    }
-
-    #[inline]
-    pub fn as_slice(self) -> &'a [P] {
-        self.values
     }
 }
 
@@ -678,7 +634,7 @@ impl<T, P: Copy + Default + Send + Sync + 'static> PrimBuilder<T, P> {
     }
 
     #[inline]
-    pub fn push_null(&mut self) {
+    fn push_null(&mut self) {
         let len = self.values.len();
         self.nulls
             .get_or_insert_with(|| MutableBitmap::new_all_set(len))
@@ -687,7 +643,7 @@ impl<T, P: Copy + Default + Send + Sync + 'static> PrimBuilder<T, P> {
     }
 
     #[inline]
-    pub fn push_value(&mut self, v: P) {
+    fn push_value(&mut self, v: P) {
         if let Some(nulls) = &mut self.nulls {
             nulls.push(true);
         }

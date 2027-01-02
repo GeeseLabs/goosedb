@@ -92,15 +92,8 @@ thread_local! {
 
 impl QueryDeadline {
     #[inline]
-    pub fn now_for_host(host: &goose_ir::GlobalContext) -> u64 {
+    fn now_for_host(host: &goose_ir::GlobalContext) -> u64 {
         host.monotonic_ns()
-    }
-
-    pub fn after_for_host(host: &goose_ir::GlobalContext, timeout: Option<Duration>) -> Self {
-        Self(timeout.map(|d| {
-            let delta_ns = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-            Self::now_for_host(host).saturating_add(delta_ns)
-        }))
     }
 
     pub fn after_ms_for_host(host: &goose_ir::GlobalContext, timeout: Option<u64>) -> Self {

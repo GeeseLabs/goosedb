@@ -99,6 +99,7 @@ pub struct SpillWorkspace {
 
 impl SpillWorkspace {
     /// Creates a standalone [`SpillWorkspace`] with `total_bytes` capacity and `max_slots` slots.
+    #[cfg(feature = "test-utils")]
     pub fn new(total_bytes: usize, max_slots: usize) -> Arc<Self> {
         Self::with_effective_slots(total_bytes, max_slots, None)
     }
@@ -187,6 +188,7 @@ impl SpillWorkspace {
     }
 
     /// Wakes all waiting threads (e.g. immediately after setting an external cancellation flag).
+    #[cfg(feature = "test-utils")]
     pub fn notify_waiters(&self) {
         self.cv.notify_all();
     }
@@ -622,26 +624,6 @@ impl SpillWriterCharge {
             workspace,
             bytes: 0,
         }
-    }
-
-    /// Creates an unmetered writer charge (used when no container memory budget is active).
-    pub fn unmetered() -> Self {
-        Self {
-            workspace: None,
-            bytes: 0,
-        }
-    }
-
-    pub fn is_metered(&self) -> bool {
-        self.workspace.is_some()
-    }
-
-    pub fn workspace(&self) -> Option<&Arc<SpillWorkspace>> {
-        self.workspace.as_ref()
-    }
-
-    pub fn bytes(&self) -> usize {
-        self.bytes
     }
 
     pub fn grow_to(&mut self, bytes: usize, owner: &str) -> exn::Result<(), VectorError> {

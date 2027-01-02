@@ -470,19 +470,9 @@ impl OffsetsBlock {
         })
     }
 
-    #[inline]
-    pub fn page_count(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[inline]
-    pub fn is_utf8(&self) -> bool {
-        self.is_utf8
-    }
-
     /// Returns the uncompressed raw bytes of `page_idx`, borrowing directly from `self.bytes`
     /// when `codec == PageCodec::None` or decompressing into `decomp_ctx` scratch otherwise.
-    pub fn page_raw_slice<'a>(
+    fn page_raw_slice<'a>(
         &'a self,
         page_idx: usize,
         decomp: &mut PageDecompressor,
@@ -493,36 +483,6 @@ impl OffsetsBlock {
         })?;
         let slice = &self.bytes[entry.rel_offset..entry.rel_offset + entry.compressed_len];
         decomp.decompress(slice, entry.uncompressed_len, entry.codec, decomp_ctx)
-    }
-
-    /// Returns an owned [`Bytes`] buffer holding the uncompressed `GOF1` record for `page_idx`,
-    /// zero-copy slicing `self.bytes` when stored uncompressed (`PageCodec::None`) so callers can
-    /// retain the record independently of `StripeDecomp` and parse it via `OffsetsPageView::parse`.
-    pub fn page_raw_bytes(
-        &self,
-        page_idx: usize,
-        decomp: &mut PageDecompressor,
-        decomp_ctx: &mut StripeDecomp,
-    ) -> Result<Bytes, FormatError> {
-        let entry = self.entries.get(page_idx).ok_or_else(|| {
-            FormatError::data_corruption("Goose offsets page index out of bounds")
-        })?;
-        let end = entry.rel_offset + entry.compressed_len;
-        if entry.codec == PageCodec::None {
-            if entry.compressed_len != entry.uncompressed_len {
-                exn::bail!(FormatError::data_corruption(
-                    "Uncompressed Goose offsets page length mismatch"
-                ));
-            }
-            return Ok(self.bytes.slice(entry.rel_offset..end));
-        }
-        let raw = decomp.decompress(
-            &self.bytes[entry.rel_offset..end],
-            entry.uncompressed_len,
-            entry.codec,
-            decomp_ctx,
-        )?;
-        Ok(Bytes::copy_from_slice(raw))
     }
 
     /// Parses a zero-copy borrowed view of page `page_idx` for O(1) tile checkpoint and single-row
@@ -890,7 +850,7 @@ fn build_split_plain_into(
 impl DecodedPageOffsets {
     /// Builds a caller-owned validity bitmap directly via `make_bitmap` without intermediate
     /// `Vec<u64>` copies, returning `None` when every selected row is valid.
-    pub fn gather_nulls_into<B>(
+    pub(crate) fn gather_nulls_into<B>(
         &self,
         active_rows: Option<&[u32]>,
         mut make_bitmap: impl FnMut(usize, &mut dyn FnMut(&mut [u64])) -> B,
@@ -940,7 +900,7 @@ impl DecodedPageOffsets {
     }
 
     /// Gathers validity words for all rows or sorted `active_rows`, returning `None` if all valid.
-    pub fn gather_null_words(&self, active_rows: Option<&[u32]>) -> Option<Vec<u64>> {
+    fn gather_null_words(&self, active_rows: Option<&[u32]>) -> Option<Vec<u64>> {
         let bm = self.nulls.as_ref()?;
         match active_rows {
             None => Some(words_from_le_bytes(bm.as_bytes(), bm.len())),
@@ -957,21 +917,6 @@ impl DecodedPageOffsets {
                 any_null.then_some(words)
             }
         }
-    }
-
-    /// Gathers validity words for sub-block slice `row_start..row_start + row_count`.
-    pub fn sub_block_null_words(&self, row_start: usize, row_count: usize) -> Option<Vec<u64>> {
-        let bm = self.nulls.as_ref()?;
-        let mut words = vec![0u64; row_count.div_ceil(64)];
-        let mut any_null = false;
-        for slot in 0..row_count {
-            if bm.is_set(row_start + slot) {
-                words[slot >> 6] |= 1u64 << (slot & 63);
-            } else {
-                any_null = true;
-            }
-        }
-        any_null.then_some(words)
     }
 
     /// Evaluates `LENGTH` / `OCTET_LENGTH` directly from offsets without touching payload pages.
@@ -1313,7 +1258,7 @@ impl DecodedPageOffsets {
 
     /// Selectively decodes sorted `active_rows` from a split-stream `Plain` payload into `slab`
     /// + `sink`, returning `is_ascii`.
-    pub fn decode_plain_payload_selected_into(
+    pub(crate) fn decode_plain_payload_selected_into(
         &self,
         payload: &[u8],
         active_rows: &[u32],

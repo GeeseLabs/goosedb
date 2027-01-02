@@ -39,8 +39,6 @@ use simd::simd_int_add_sub_ss;
 #[cfg(feature = "test-utils")]
 pub use unary::eval_abs;
 pub(crate) use unary::eval_abs_active;
-#[cfg(feature = "test-utils")]
-pub use unary::eval_bit_not;
 pub(crate) use unary::eval_bit_not_active;
 #[cfg(feature = "test-utils")]
 pub use unary::eval_unary_neg;
@@ -87,7 +85,7 @@ pub(crate) fn flatten_dictionary(input: &Vector) -> exn::Result<Cow<'_, Vector>,
 /// An entry may be unreferenced. If any entry fails (for example a zero divisor or an
 /// overflow), returns `None` so the caller evaluates only the referenced rows and reports
 /// exactly the errors that those rows produce.
-pub fn eval_dictionary_broadcast(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> Option<Vector> {
+fn eval_dictionary_broadcast(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> Option<Vector> {
     if !op.is_arithmetic() && !op.is_bitwise() {
         return None;
     }

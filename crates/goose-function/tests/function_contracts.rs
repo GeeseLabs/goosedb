@@ -638,9 +638,13 @@ fn try_cast_and_decimal_roundtrip_identities() {
             let mut any_cast = false;
             for (row, value) in values.iter().enumerate() {
                 let label = format!("CAST({value:?} AS {target})");
-                let cast = reg().eval_scalar_cast(value, target);
+                let constant = Vector::new_constant(value.clone(), 1);
+                let cast = reg()
+                    .eval_cast(&constant, None, target)
+                    .map(|v| v.get_scalar(0));
                 let try_cast = reg()
-                    .eval_scalar_try_cast(value, target)
+                    .eval_try_cast(&constant, None, target)
+                    .map(|v| v.get_scalar(0))
                     .unwrap_or_else(|e| panic!("TRY_{label} errored: {}", e.message));
                 let single = column(source, std::slice::from_ref(value));
                 let flat_try = reg()
@@ -683,12 +687,17 @@ fn try_cast_and_decimal_roundtrip_identities() {
             .expect("VARCHAR -> DECIMAL");
         for (row, value) in values.iter().enumerate() {
             let rendered = reg()
-                .eval_scalar_cast(value, &DataType::Utf8)
-                .expect("scalar DECIMAL -> VARCHAR");
+                .eval_cast(
+                    &Vector::new_constant(value.clone(), 1),
+                    None,
+                    &DataType::Utf8,
+                )
+                .expect("constant DECIMAL -> VARCHAR");
             let parsed = reg()
-                .eval_scalar_cast(&rendered, &dt)
-                .expect("scalar round trip");
-            for (got, how) in [(&parsed, "scalar"), (&back.get_scalar(row), "batch")] {
+                .eval_cast(&rendered, None, &dt)
+                .expect("constant round trip")
+                .get_scalar(0);
+            for (got, how) in [(&parsed, "constant"), (&back.get_scalar(row), "batch")] {
                 assert!(
                     got == value && got.data_type() == dt,
                     "{how} {value:?} -> {rendered:?} -> {got:?}"

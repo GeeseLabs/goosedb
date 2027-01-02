@@ -36,7 +36,7 @@ use crate::kernels::cmp_words::eval_sparse_mask_bits;
 use crate::kernels::cmp_words::map_dictionary_selection;
 
 /// Evaluate a scalar BETWEEN predicate before allocating a filter selection.
-pub fn constant_matches_between(
+fn constant_matches_between(
     c: &goose_vector::ConstantVector,
     low: &ScalarValue,
     high: &ScalarValue,

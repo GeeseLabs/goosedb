@@ -533,15 +533,8 @@ impl FlatVector {
 
     /// Detaches any oversized backing slabs/arenas (including multi-column `GooseFrame` slabs and
     /// partial variable-width buffers) into buffers sized to the vector's live elements.
-    pub fn detach_oversized_slabs_opt(&self) -> Option<Self> {
+    pub(crate) fn detach_oversized_slabs_opt(&self) -> Option<Self> {
         self.repack_slabs_mode_opt(true)
-    }
-
-    /// Repacks sparse out-of-line UTF-8 string slabs in place if utilization is below 25% above
-    /// 64 KiB; returns a cheap clone for all other vector types.
-    pub fn repack_sparse_slabs(&self) -> Self {
-        self.repack_sparse_slabs_opt()
-            .unwrap_or_else(|| self.clone())
     }
 
     pub fn len(&self) -> usize {

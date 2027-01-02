@@ -60,7 +60,7 @@ pub enum SelectionWords {
 
 impl SelectionWords {
     /// Builds a selection from LSB-first 64-bit words, collapsing all-unset / all-set bitmaps.
-    pub fn from_words(mut words: Vec<u64>, len: usize) -> Self {
+    pub(crate) fn from_words(mut words: Vec<u64>, len: usize) -> Self {
         let nwords = len.div_ceil(64);
         debug_assert_eq!(words.len(), nwords);
         let rem = len & 63;
@@ -81,7 +81,7 @@ impl SelectionWords {
     }
 
     #[inline]
-    pub fn len(&self) -> usize {
+    fn len(&self) -> usize {
         match *self {
             Self::Empty { len } | Self::All { len } | Self::Words { len, .. } => len,
         }
@@ -243,7 +243,7 @@ pub fn check_packed_bytes(
 }
 
 /// Splits a signed `ForBitPack` body into `(min_v, bw, packed deltas)` after bounds checking.
-pub fn for_bitpack_header(body: &[u8], num_rows: usize) -> Result<(i64, u8, &[u8]), FormatError> {
+fn for_bitpack_header(body: &[u8], num_rows: usize) -> Result<(i64, u8, &[u8]), FormatError> {
     if body.len() < 9 {
         exn::bail!(FormatError::data_corruption("Truncated FOR page header"));
     }
@@ -661,214 +661,4 @@ pub fn decompress_sub_block(
         sb.codec,
         decomp_ctx,
     )
-}
-
-/// Validated zero-copy borrowed view over an uncompressed `PageEncoding::ForBitPack` page
-/// (`[NullHeader][base: i64][bw: u8][packed_deltas]`).
-///
-/// Because every 64-lane tile spans `64 * bw bits == 8 * bw` exact bytes, dead tiles can be
-/// skipped in O(1) without touching packed payload bytes.
-#[derive(Clone, Copy, Debug)]
-pub struct ForBitPackPage<'a> {
-    nulls: NullHeaderRaw<'a>,
-    base: i64,
-    bw: u8,
-    packed: &'a [u8],
-    num_rows: usize,
-    payload_offset: usize,
-}
-
-impl<'a> ForBitPackPage<'a> {
-    pub fn parse(raw: &'a [u8], num_rows: usize) -> Result<Self, FormatError> {
-        let (nulls, body_start) = decode_null_header_raw(raw, num_rows)?;
-        let (base, bw, packed) = for_bitpack_header(&raw[body_start..], num_rows)?;
-        let payload_offset = body_start + 9;
-        let needed = (num_rows * usize::from(bw)).div_ceil(8);
-        Ok(Self {
-            nulls,
-            base,
-            bw,
-            packed: &packed[..needed],
-            num_rows,
-            payload_offset,
-        })
-    }
-
-    #[inline]
-    pub fn nulls(&self) -> NullHeaderRaw<'a> {
-        self.nulls
-    }
-
-    #[inline]
-    pub fn base(&self) -> i64 {
-        self.base
-    }
-
-    #[inline]
-    pub fn bit_width(&self) -> u8 {
-        self.bw
-    }
-
-    #[inline]
-    pub fn num_rows(&self) -> usize {
-        self.num_rows
-    }
-
-    /// Byte offset of the packed deltas stream relative to the start of the uncompressed page.
-    #[inline]
-    pub fn payload_offset(&self) -> usize {
-        self.payload_offset
-    }
-
-    #[inline]
-    pub fn packed_bytes(&self) -> &'a [u8] {
-        self.packed
-    }
-
-    /// Byte slice of 64-lane tile `tile_idx` (`offset = tile_idx * 8 * bw`), or empty when `bw ==
-    /// 0`.
-    #[inline]
-    pub fn tile_packed_slice(&self, tile_idx: usize) -> &'a [u8] {
-        let start_row = tile_idx.saturating_mul(64);
-        if start_row >= self.num_rows || self.bw == 0 {
-            return &[];
-        }
-        let count = (self.num_rows - start_row).min(64);
-        let byte_start = tile_idx * 8 * usize::from(self.bw);
-        let byte_len = (count * usize::from(self.bw)).div_ceil(8);
-        &self.packed[byte_start..byte_start + byte_len]
-    }
-
-    /// Unpacks 64-lane tile `tile_idx` straight into `out` (`[i64; 64]`), returning decoded lane
-    /// count.
-    #[inline]
-    pub fn unpack_tile_i64(&self, tile_idx: usize, out: &mut [i64; 64]) -> usize {
-        let start_row = tile_idx.saturating_mul(64);
-        if start_row >= self.num_rows {
-            return 0;
-        }
-        let count = (self.num_rows - start_row).min(64);
-        let base = self.base as u64;
-        if self.bw == 0 {
-            out[..count].fill(self.base);
-            return count;
-        }
-        let slice = self.tile_packed_slice(tile_idx);
-        unpack_bits_with(slice, count, self.bw, |i, d| {
-            out[i] = base.wrapping_add(d) as i64;
-        });
-        count
-    }
-
-    /// Unpacks 64-lane tile `tile_idx` straight into `out` (`[u64; 64]`), returning decoded lane
-    /// count.
-    #[inline]
-    pub fn unpack_tile_u64(&self, tile_idx: usize, out: &mut [u64; 64]) -> usize {
-        let start_row = tile_idx.saturating_mul(64);
-        if start_row >= self.num_rows {
-            return 0;
-        }
-        let count = (self.num_rows - start_row).min(64);
-        let base = self.base as u64;
-        if self.bw == 0 {
-            out[..count].fill(base);
-            return count;
-        }
-        let slice = self.tile_packed_slice(tile_idx);
-        unpack_bits_with(slice, count, self.bw, |i, d| {
-            out[i] = base.wrapping_add(d);
-        });
-        count
-    }
-
-    /// Reads a single `u64` value at `row_idx` in O(1).
-    #[inline]
-    pub fn get_u64(&self, row_idx: usize) -> u64 {
-        debug_assert!(row_idx < self.num_rows);
-        if self.bw == 0 {
-            return self.base as u64;
-        }
-        let delta = read_packed_bits(
-            self.packed,
-            row_idx * usize::from(self.bw),
-            low_bits_mask(self.bw),
-        );
-        (self.base as u64).wrapping_add(delta)
-    }
-
-    /// Reads a single `i64` value at `row_idx` in O(1).
-    #[inline]
-    pub fn get_i64(&self, row_idx: usize) -> i64 {
-        self.get_u64(row_idx) as i64
-    }
-}
-
-/// Validated zero-copy borrowed view over an uncompressed fixed-width `PageEncoding::Plain` page
-/// (`[NullHeader][row_bytes * num_rows]`).
-#[derive(Clone, Copy, Debug)]
-pub struct PlainFixedPage<'a> {
-    nulls: NullHeaderRaw<'a>,
-    data: &'a [u8],
-    elem_bytes: usize,
-    num_rows: usize,
-    payload_offset: usize,
-}
-
-impl<'a> PlainFixedPage<'a> {
-    pub fn parse(raw: &'a [u8], num_rows: usize, elem_bytes: usize) -> Result<Self, FormatError> {
-        let (nulls, payload_offset) = decode_null_header_raw(raw, num_rows)?;
-        let need = num_rows
-            .checked_mul(elem_bytes)
-            .ok_or_else(|| FormatError::data_corruption("Plain fixed page byte length overflow"))?;
-        if raw.len() - payload_offset < need {
-            exn::bail!(FormatError::data_corruption("Truncated Plain fixed page"));
-        }
-        Ok(Self {
-            nulls,
-            data: &raw[payload_offset..payload_offset + need],
-            elem_bytes,
-            num_rows,
-            payload_offset,
-        })
-    }
-
-    #[inline]
-    pub fn nulls(&self) -> NullHeaderRaw<'a> {
-        self.nulls
-    }
-
-    #[inline]
-    pub fn elem_bytes(&self) -> usize {
-        self.elem_bytes
-    }
-
-    #[inline]
-    pub fn num_rows(&self) -> usize {
-        self.num_rows
-    }
-
-    #[inline]
-    pub fn payload_offset(&self) -> usize {
-        self.payload_offset
-    }
-
-    /// Returns the raw little-endian bytes of 64-lane tile `tile_idx`.
-    #[inline]
-    pub fn tile_bytes(&self, tile_idx: usize) -> &'a [u8] {
-        let start_row = tile_idx.saturating_mul(64);
-        if start_row >= self.num_rows {
-            return &[];
-        }
-        let count = (self.num_rows - start_row).min(64);
-        let start = start_row * self.elem_bytes;
-        &self.data[start..start + count * self.elem_bytes]
-    }
-
-    /// Returns the raw little-endian bytes of a single row `row_idx`.
-    #[inline]
-    pub fn row_bytes(&self, row_idx: usize) -> &'a [u8] {
-        debug_assert!(row_idx < self.num_rows);
-        let start = row_idx * self.elem_bytes;
-        &self.data[start..start + self.elem_bytes]
-    }
 }

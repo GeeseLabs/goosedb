@@ -282,7 +282,10 @@ fn test_concrete_vector_decimal_meta_and_macroweave_macros() {
     assert_eq!(concrete_dict.get(0), Some(Decimal128(2500)));
     assert_eq!(concrete_dict.get(1), None);
     assert_eq!(concrete_dict.get(2), None);
-    assert_eq!(concrete_dict.data_type(), DataType::Decimal(12, 2));
+    assert_eq!(
+        Decimal128Type::data_type_with_meta(concrete_dict.meta()),
+        DataType::Decimal(12, 2)
+    );
 
     let const_dec = Vector::new_constant(ScalarValue::Decimal128(999, 10, 3), 4);
     let concrete_const = const_dec.view::<Decimal128Type>().unwrap();
@@ -557,7 +560,7 @@ fn test_utf8_null_repack_dict_and_decimal_meta() {
     );
     let untyped_null = Vector::new_null(DataType::Null, 2);
     assert_eq!(
-        untyped_null.view::<Decimal128Type>().unwrap().data_type(),
+        Decimal128Type::data_type_with_meta(untyped_null.view::<Decimal128Type>().unwrap().meta()),
         DataType::Decimal(38, 0)
     );
     let null_dec = Vector::new_null(DataType::Decimal(38, 0), 2);

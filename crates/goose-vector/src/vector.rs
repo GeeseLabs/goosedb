@@ -331,7 +331,7 @@ impl Vector {
 
     /// Visits the backing allocations retained by this vector, reporting whether each
     /// allocation is exclusively owned (`Arc::strong_count == 1` along its ownership chain).
-    pub fn visit_allocations_classified(&self, visit: &mut impl FnMut(usize, usize, bool)) {
+    pub(crate) fn visit_allocations_classified(&self, visit: &mut impl FnMut(usize, usize, bool)) {
         self.visit_backing_classified(true, visit);
     }
 
@@ -851,13 +851,8 @@ impl Vector {
 
     /// Detaches any oversized backing slabs/arenas (such as multi-column `GooseFrame` slabs) into
     /// buffers sized to this vector's live elements.
-    pub fn detach_oversized_slabs_opt(&self) -> Option<Self> {
+    pub(crate) fn detach_oversized_slabs_opt(&self) -> Option<Self> {
         self.repack_slabs_mode_opt(true)
-    }
-
-    /// Detaches any oversized backing slabs/arenas, returning `self` unchanged when already tight.
-    pub fn into_detached_slabs(self) -> Self {
-        self.detach_oversized_slabs_opt().unwrap_or(self)
     }
 
     /// Repacks sparse out-of-line UTF-8 slabs when present.

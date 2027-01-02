@@ -24,14 +24,14 @@
 use bytes::Bytes;
 
 /// Byte width of one Split-Block Bloom Filter block (256 bits = 8 x `u32`).
-pub const SBBF_BLOCK_BYTES: usize = 32;
+const SBBF_BLOCK_BYTES: usize = 32;
 
 /// Parquet-compatible 256-bit Split-Block Bloom Filter over a contiguous byte slice.
 pub struct Sbbf256<B>(B);
 
 impl<B: AsRef<[u8]>> Sbbf256<B> {
     /// Each block must be complete and addressable by the upper 32 hash bits.
-    pub fn new(bytes: B) -> Option<Self> {
+    fn new(bytes: B) -> Option<Self> {
         let len = bytes.as_ref().len();
         let blocks = u32::try_from(len / SBBF_BLOCK_BYTES).ok()?;
         (blocks != 0 && len.is_multiple_of(SBBF_BLOCK_BYTES)).then_some(Self(bytes))
@@ -56,7 +56,7 @@ impl<B: AsRef<[u8]>> Sbbf256<B> {
     }
 
     #[inline]
-    pub fn might_contain(&self, hash: u64) -> bool {
+    fn might_contain(&self, hash: u64) -> bool {
         let (index, bits) = self.probe(hash);
         let (blocks, _) = self.0.as_ref().as_chunks::<SBBF_BLOCK_BYTES>();
         let (words, _) = blocks[index].as_chunks::<4>();
@@ -69,7 +69,7 @@ impl<B: AsRef<[u8]>> Sbbf256<B> {
 
 impl<B: AsRef<[u8]> + AsMut<[u8]>> Sbbf256<B> {
     #[inline]
-    pub fn insert(&mut self, hash: u64) {
+    fn insert(&mut self, hash: u64) {
         let (index, bits) = self.probe(hash);
         let (blocks, _) = self.0.as_mut().as_chunks_mut::<SBBF_BLOCK_BYTES>();
         let (words, _) = blocks[index].as_chunks_mut::<4>();
@@ -80,9 +80,9 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Sbbf256<B> {
 }
 
 /// Largest dictionary that receives a page-level inverted bitmap.
-pub const MAX_PAGE_DICT_MASK_CODES: usize = 4_096;
+pub(crate) const MAX_PAGE_DICT_MASK_CODES: usize = 4_096;
 /// Upper bound on one column chunk's page-level dictionary bitmap.
-pub const MAX_PAGE_DICT_MASK_BYTES: usize = 4 << 10;
+pub(crate) const MAX_PAGE_DICT_MASK_BYTES: usize = 4 << 10;
 const MIN_PAGE_DICT_MASK_BUCKETS: usize = 64;
 
 const BLOOM_VERSION: u8 = 1;
@@ -92,9 +92,11 @@ const BLOOM_BLOCK_BITS: usize = SBBF_BLOCK_BYTES * 8;
 const BLOOM_BITS_PER_KEY: usize = 10;
 const BLOOM_MIN_BITS_PER_KEY: usize = 8;
 const MAX_BLOOM_BLOCKS: usize = 8_192;
-pub const MAX_BLOOM_KEYS: usize = MAX_BLOOM_BLOCKS * BLOOM_BLOCK_BITS / BLOOM_MIN_BITS_PER_KEY;
-pub const MAX_BLOOM_FILTER_BYTES: usize = BLOOM_HEADER_BYTES + MAX_BLOOM_BLOCKS * SBBF_BLOCK_BYTES;
-pub const MIN_BLOOM_VALUES: usize = 1_024;
+pub(crate) const MAX_BLOOM_KEYS: usize =
+    MAX_BLOOM_BLOCKS * BLOOM_BLOCK_BITS / BLOOM_MIN_BITS_PER_KEY;
+pub(crate) const MAX_BLOOM_FILTER_BYTES: usize =
+    BLOOM_HEADER_BYTES + MAX_BLOOM_BLOCKS * SBBF_BLOCK_BYTES;
+const MIN_BLOOM_VALUES: usize = 1_024;
 const MIN_BLOOM_DICT_KEYS: usize = 32;
 
 fn page_dict_mask_rows(dict_len: usize, stride: usize) -> Option<usize> {
@@ -182,7 +184,7 @@ pub fn pages_with_selected_codes(
 }
 
 /// Distinct dictionary entries are already deduplicated. Hash them directly into the blocks.
-pub fn build_stripe_bloom(
+pub(crate) fn build_stripe_bloom(
     non_null: u64,
     hashes: impl ExactSizeIterator<Item = u64>,
 ) -> Option<Bytes> {
@@ -192,7 +194,7 @@ pub fn build_stripe_bloom(
 }
 
 /// Encodes a set of distinct XXH3-64 hashes into a `.goose` Split-Block Bloom Filter.
-pub fn encode_bloom(hashes: impl ExactSizeIterator<Item = u64>) -> Bytes {
+fn encode_bloom(hashes: impl ExactSizeIterator<Item = u64>) -> Bytes {
     let num_blocks = (hashes.len() * BLOOM_BITS_PER_KEY)
         .div_ceil(BLOOM_BLOCK_BITS)
         .clamp(1, MAX_BLOOM_BLOCKS);
@@ -208,7 +210,7 @@ pub fn encode_bloom(hashes: impl ExactSizeIterator<Item = u64>) -> Bytes {
 }
 
 /// Parses a `.goose` Split-Block Bloom Filter header and returns a read-only filter view.
-pub fn decode_bloom(filter: &[u8]) -> Option<Sbbf256<&[u8]>> {
+fn decode_bloom(filter: &[u8]) -> Option<Sbbf256<&[u8]>> {
     let (header, body) = filter.split_first_chunk::<BLOOM_HEADER_BYTES>()?;
     if header[0] != BLOOM_VERSION || header[1] != BLOOM_HASH_XXH3_64 {
         return None;

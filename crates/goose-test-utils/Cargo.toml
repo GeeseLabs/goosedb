@@ -65,6 +65,7 @@ stacksafe = { workspace = true }
 asyncband = { workspace = true }
 fastant = { workspace = true }
 goose-control = { workspace = true, features = ["test-utils"] }
+goose-function = { workspace = true, features = ["test-utils"] }
 goose-ir = { workspace = true, features = ["test-utils"] }
 goose-optimizer = { workspace = true }
 goose-sample = { workspace = true }

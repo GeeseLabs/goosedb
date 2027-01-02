@@ -31,9 +31,6 @@ use crate::schema::PhysicalType;
 /// local batched `pread`/`io_uring` and remote `ObjectStore` Range reads.
 pub const FETCH_COALESCE_GAP_BYTES: u64 = 4_096;
 
-/// Maximum merged physical span for a single coalesced fetch window (16 MiB).
-pub const FETCH_MAX_COALESCED_SPAN_BYTES: u64 = 16 << 20;
-
 /// Single file-absolute byte range `[offset, offset + len)` requested by a sub-page fetch plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ByteFetchRange {

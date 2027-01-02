@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::any::Any;
-use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -498,21 +497,6 @@ impl<'a> ScanPlanRequest<'a> {
     pub const fn with_prefetch_limit(mut self, prefetch_limit: Option<usize>) -> Self {
         self.prefetch_limit = prefetch_limit;
         self
-    }
-
-    /// Returns `filters` extended with zone-map expressions derived from `runtime_filters`
-    /// for `schema` (borrowing `filters` directly when `runtime_filters` is empty).
-    pub fn filters_with_runtime_zone_maps(&self, schema: &Schema) -> Cow<'a, [Expr]> {
-        if self.runtime_filters.is_empty() {
-            return Cow::Borrowed(self.filters);
-        }
-        let mut combined = self.filters.to_vec();
-        combined.extend(
-            self.runtime_filters
-                .iter()
-                .map(|rf| rf.to_zone_map_expr_for_schema(schema)),
-        );
-        Cow::Owned(combined)
     }
 }
 

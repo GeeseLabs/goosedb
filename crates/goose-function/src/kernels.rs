@@ -29,15 +29,11 @@ pub(crate) use arith::eval_abs_active;
 #[cfg(feature = "test-utils")]
 pub use arith::eval_binary;
 pub(crate) use arith::eval_binary_arith;
-#[cfg(feature = "test-utils")]
-pub use arith::eval_bit_not;
 pub(crate) use arith::eval_bit_not_active;
-pub use arith::eval_dictionary_broadcast;
 #[cfg(feature = "test-utils")]
 pub use arith::eval_unary_neg;
 pub(crate) use arith::eval_unary_neg_active;
 pub(crate) use arith::mask_vector;
-pub use between::constant_matches_between;
 pub use between::eval_between_selection;
 pub use cast::cast_vector;
 pub(crate) use cast::cast_vector_with_active;
@@ -63,8 +59,6 @@ pub(crate) use cmp_words::eval_prim_slice_words;
 pub(crate) use cmp_words::eval_sparse_mask_bits;
 pub(crate) use cmp_words::map_dictionary_selection;
 pub use decimal_arith::decimal_magnitude_bound;
-#[cfg(feature = "test-utils")]
-pub use decimal_arith::try_adjusted_decimal_product;
 pub use decimal_arith::try_adjusted_decimal_product_selected;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;

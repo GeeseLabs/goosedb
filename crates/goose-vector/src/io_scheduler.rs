@@ -608,7 +608,6 @@ pub struct DeviceQueues {
 }
 
 impl HostIoScheduler {
-    pub const DEFAULT_CAPACITY: usize = 128;
     const OBJECT_CAPACITY_PER_CORE: usize = 16;
     const MIN_OBJECT_CAPACITY: usize = 16;
     const MAX_OBJECT_CAPACITY: usize = 4096;

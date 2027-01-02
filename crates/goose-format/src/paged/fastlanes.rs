@@ -143,7 +143,7 @@ impl<'a> PackedLanes<'a> {
         })
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.n
     }
 
@@ -151,7 +151,7 @@ impl<'a> PackedLanes<'a> {
         self.n == 0
     }
 
-    pub fn bit_width(&self) -> u8 {
+    pub(crate) fn bit_width(&self) -> u8 {
         self.bw
     }
 
@@ -162,60 +162,6 @@ impl<'a> PackedLanes<'a> {
 
     fn block_bytes(&self) -> usize {
         usize::from(self.bw) * FL_BLOCK_BYTES_PER_BIT
-    }
-
-    /// Number of complete 1,024-row transposed blocks in this view.
-    #[inline]
-    pub fn full_block_count(&self) -> usize {
-        self.n / FL_BLOCK
-    }
-
-    /// Byte range `(offset, len)` within the packed lanes payload for full 1,024-row block
-    /// `block_idx`, or `None` if `block_idx >= full_block_count()`.
-    #[inline]
-    pub fn block_byte_range(&self, block_idx: usize) -> Option<(usize, usize)> {
-        if block_idx >= self.full_block_count() {
-            return None;
-        }
-        let len = self.block_bytes();
-        Some((block_idx * len, len))
-    }
-
-    /// Unpacks ONLY the `<= 64` deltas of 64-lane tile `tile_idx` directly into `out`, returning
-    /// the number of valid lanes populated. Skips all preceding blocks and tiles in O(1).
-    #[inline]
-    pub fn unpack_tile_deltas(&self, tile_idx: usize, out: &mut [u64; 64]) -> usize {
-        let start = tile_idx.saturating_mul(64);
-        if start >= self.n {
-            return 0;
-        }
-        let count = (self.n - start).min(64);
-        if self.bw == 0 {
-            out[..count].fill(0);
-            return count;
-        }
-        let bw = usize::from(self.bw);
-        let mask = low_bits_mask(self.bw);
-        let block_bytes = self.block_bytes();
-        let full_rows = (self.n / FL_BLOCK) * FL_BLOCK;
-        if start + 64 <= full_rows {
-            let b = start / FL_BLOCK;
-            let r0 = (start % FL_BLOCK) / FL_LANES;
-            let words = self.src[b * block_bytes..(b + 1) * block_bytes]
-                .as_chunks::<8>()
-                .0;
-            for t in 0..4 {
-                let row = lane_row(words, bw, mask, r0 + t);
-                out[t * FL_LANES..(t + 1) * FL_LANES].copy_from_slice(&row);
-            }
-            return 64;
-        }
-        let tail = &self.src[(full_rows / FL_BLOCK) * block_bytes..];
-        let rel = start - full_rows;
-        for (i, slot) in out[..count].iter_mut().enumerate() {
-            *slot = read_packed_bits(tail, (rel + i) * bw, mask);
-        }
-        count
     }
 
     /// The delta at `row < len()` in O(1), reading at most two words.
