@@ -23,6 +23,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+#[cfg(feature = "test-utils")]
 use goose_exec::PhysicalPlan;
 use goose_io::TableSource;
 use goose_ir::LogicalPlan;
@@ -415,6 +416,7 @@ impl Drop for ActiveQueryGuard {
     }
 }
 
+#[cfg(feature = "test-utils")]
 pub fn estimate_logical_scan_bytes(
     plan: &LogicalPlan,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
@@ -441,6 +443,7 @@ pub(crate) fn estimate_logical_scan_bytes_with_stats(
     bytes
 }
 
+#[cfg(feature = "test-utils")]
 pub fn estimate_physical_scan_bytes(
     plan: &PhysicalPlan,
     catalog: &HashMap<String, Arc<dyn TableSource>>,

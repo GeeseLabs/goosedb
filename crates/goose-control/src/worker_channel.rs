@@ -22,7 +22,10 @@
 mod client;
 mod queue;
 mod server;
+#[cfg(feature = "test-utils")]
 pub mod ws;
+#[cfg(not(feature = "test-utils"))]
+pub(crate) mod ws;
 
 use std::time::Duration;
 
@@ -33,6 +36,7 @@ use serde::Serialize;
 
 pub use self::client::WorkerChannelClient;
 pub(crate) use self::server::accept_worker_channel;
+#[cfg(feature = "test-utils")]
 pub use self::server::accept_worker_channel_with_timeouts;
 use self::ws::websocket_accept_key;
 use crate::ControlError;

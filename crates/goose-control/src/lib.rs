@@ -14,20 +14,29 @@
 
 //! Stateless SQL coordination, session overlays, worker routing, and protocol gateways.
 
+#[cfg(feature = "test-utils")]
 pub mod authz;
+#[cfg(not(feature = "test-utils"))]
+pub(crate) mod authz;
 pub mod catalog;
 #[cfg(feature = "test-utils")]
 pub mod catalog_refresh;
 #[cfg(not(feature = "test-utils"))]
 mod catalog_refresh;
+#[cfg(feature = "test-utils")]
 pub mod cluster;
+#[cfg(not(feature = "test-utils"))]
+pub(crate) mod cluster;
 mod config;
 mod direct;
 pub mod error;
 mod execution;
 #[cfg(feature = "test-utils")]
 pub mod fuzzing;
+#[cfg(feature = "test-utils")]
 pub mod history;
+#[cfg(not(feature = "test-utils"))]
+pub(crate) mod history;
 #[cfg(feature = "test-utils")]
 pub mod http_protocol;
 #[cfg(not(feature = "test-utils"))]
@@ -53,7 +62,10 @@ pub mod pool;
 mod pool;
 pub mod profile_v1;
 mod reload;
+#[cfg(feature = "test-utils")]
 pub mod result_cache;
+#[cfg(not(feature = "test-utils"))]
+pub(crate) mod result_cache;
 #[cfg(feature = "test-utils")]
 pub mod routing;
 #[cfg(not(feature = "test-utils"))]
@@ -64,7 +76,7 @@ pub mod worker_bootstrap;
 #[cfg(not(feature = "test-utils"))]
 mod worker_bootstrap;
 pub mod worker_channel;
-pub mod workspace_source;
+pub(crate) mod workspace_source;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -85,13 +97,14 @@ pub use cluster::ClusterMetrics;
 pub use cluster::ClusterSnapshot;
 pub use cluster::ClusterState;
 pub use cluster::DEFAULT_MAX_RETIRED_WORKERS;
-pub use cluster::DEFAULT_SCALE_OUT_THRESHOLD_BYTES;
 pub use cluster::ENGINE_VERSION;
 pub use cluster::GIT_SHA;
 pub use cluster::WORKER_PROTOCOL_VERSION;
 pub use cluster::WorkerEntry;
 pub use cluster::WorkerLifecycleState;
+#[cfg(feature = "test-utils")]
 pub use cluster::estimate_logical_scan_bytes;
+#[cfg(feature = "test-utils")]
 pub use cluster::estimate_physical_scan_bytes;
 pub use config::ControlPlaneConfig;
 pub use config::ExplainResponse;
@@ -138,8 +151,8 @@ pub use history::ShuffleProfileDto;
 pub use history::aggregate_bytes_scanned;
 pub use history::batches_to_json_rows;
 pub use history::execution_profile_to_dto;
+#[cfg(feature = "test-utils")]
 pub use history::now_epoch_ms;
-pub use history::now_epoch_ms_for_host;
 pub(crate) use history::rbo_trace_to_dtos;
 pub use history::scalar_to_json;
 pub use http_protocol::HttpResponse;
@@ -413,6 +426,7 @@ pub(crate) fn parse_tenant(id: Option<&str>) -> Result<goose_ir::TenantTag, Cont
 
 /// Acquire the lease before submission. A rejected or discarded task releases
 /// it even if the executor never invokes the closure.
+#[cfg(feature = "test-utils")]
 pub fn background_reconcile_task(
     inflight: &Arc<std::sync::atomic::AtomicBool>,
     spill_due: bool,

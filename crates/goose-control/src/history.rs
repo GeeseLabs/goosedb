@@ -397,6 +397,7 @@ pub fn now_epoch_ms_for_host(host: &goose_ir::GlobalContext) -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(feature = "test-utils")]
 pub fn now_epoch_ms() -> u64 {
     let host = goose_ir::GlobalContext::builder_from_host().build();
     now_epoch_ms_for_host(&host)
@@ -528,10 +529,6 @@ pub fn execution_profile_to_dto(profile: &ExecutionProfile) -> Option<ProfileNod
         task_tails::limit_tree(&mut root);
     }
     Some(root)
-}
-
-pub fn profile_node_to_dto(node: &ExecutionProfileNode) -> ProfileNodeDto {
-    build_profile_tree(node, &mut Default::default())
 }
 
 fn build_profile_tree(

@@ -355,11 +355,3 @@ impl TableRecord {
         }
     }
 }
-
-#[cfg(feature = "test-utils")]
-impl TableRecord {
-    /// Returns `true` when this catalog entry wraps an opaque external [`TableSource`].
-    pub fn is_other_registration_for_test(&self) -> bool {
-        matches!(self.registration, Registration::Other)
-    }
-}

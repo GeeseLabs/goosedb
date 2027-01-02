@@ -25,12 +25,12 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::ControlError;
-use crate::DEFAULT_SCALE_OUT_THRESHOLD_BYTES;
 use crate::FieldDto;
 use crate::ProfileNodeDto;
 use crate::RboTraceDto;
 use crate::ResultCacheConfig;
 use crate::RoutingMode;
+use crate::cluster::DEFAULT_SCALE_OUT_THRESHOLD_BYTES;
 
 /// Optional initial focus target advertised by `goose ui [PATH]` so the embedded Web Console
 /// opens directly on the target file, directory, or catalog.

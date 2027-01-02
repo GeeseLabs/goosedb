@@ -236,32 +236,6 @@ impl ControlPlane {
         warnings
     }
 
-    /// Validates that a proposed auth/access transition does not weaken active authentication
-    /// or catalog access control.
-    pub fn check_auth_transition(
-        &self,
-        auth: &AuthState,
-        access: Option<&Option<CatalogAccessPolicy>>,
-    ) -> exn::Result<(), ControlError> {
-        let generation = self.cluster.generation.read();
-        if (generation.auth.requires_auth() && !auth.requires_auth())
-            || (generation.auth.cluster_auth.count() > 0 && auth.cluster_auth.count() == 0)
-        {
-            exn::bail!(ControlError::invalid_sql(
-                "Reload cannot disable client or cluster authentication"
-            ));
-        }
-        if let Some(next_access) = access
-            && generation.access.is_some()
-            && next_access.is_none()
-        {
-            exn::bail!(ControlError::invalid_sql(
-                "Reload cannot disable catalog access control"
-            ));
-        }
-        Ok(())
-    }
-
     /// Stage all fallible work before publishing the new server generation.
     pub fn reload_server(
         &self,
