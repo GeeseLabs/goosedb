@@ -22,6 +22,7 @@ pub mod error;
 pub mod fault;
 pub mod fixtures;
 pub mod fuzz;
+pub mod meta_fuzz;
 pub mod oracle;
 pub mod slt;
 
@@ -41,9 +42,14 @@ pub use fault::TruncatingReader;
 #[cfg(feature = "test-utils")]
 pub use fault::tight_memory_pool;
 pub use fixtures::TestDir;
+pub use fixtures::compute_result_checksum;
+pub use fixtures::new_test_session;
 #[cfg(feature = "test-utils")]
 pub use goose_dataframe::sql_fixture;
 pub use goose_test_kit::comparison;
+pub use meta_fuzz::FuzzFailure;
+pub use meta_fuzz::MetaFuzzHarness;
+pub use meta_fuzz::SlopeStats;
 pub use oracle::eval_oracle;
 pub use oracle::eval_oracle_expr;
 pub use slt::run_slt_str;

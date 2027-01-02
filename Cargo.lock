@@ -1927,8 +1927,10 @@ dependencies = [
 name = "goose-test-utils"
 version = "0.1.0"
 dependencies = [
+ "asyncband 0.8.0",
  "exn",
  "fastant",
+ "goose-control",
  "goose-dataframe",
  "goose-distributed",
  "goose-exec",
@@ -1948,6 +1950,7 @@ dependencies = [
  "serde_json",
  "stacksafe",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
