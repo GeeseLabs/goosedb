@@ -471,7 +471,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cargo build --locked -p goose-cli -p goose-dataframe
           ./target/debug/goose.exe --version
-          $out = ./target/debug/goose.exe sql --format jsonl "SELECT 42 AS answer"
+          $out = ./target/debug/goose.exe --format jsonl -c "SELECT 42 AS answer"
           if (($out -join "`n").Trim() -cne '{"answer":42}') {
             throw "Unexpected Windows CLI smoke output: $out"
           }
@@ -564,7 +564,7 @@ jobs:
                 exit 1
               fi
               "$bin" --version
-              out="$("$bin" sql --format jsonl "SELECT 42 AS answer")"
+              out="$("$bin" --format jsonl -c "SELECT 42 AS answer")"
               if [ "$out" != "{\"answer\":42}" ]; then
                 printf "Unexpected smoke query output: %s\n" "$out" >&2
                 exit 1
